@@ -873,17 +873,24 @@ integer directly. The store checks its captured callable and live
 destination after the operation-entry checkpoint. On a miss it
 materializes the saved integer and invokes the ordinary continuation
 with the evaluated arguments.
-An untyped loop can use the same reader with an immediate index when its
-private counter starts at zero, advances by one at its only write, and
-continues strictly below an invariant bound. The bound can be a saved result
-of an earlier computation such as LENGTH. A total representation test at
-loop entry admits an i31 bound. Each continued iteration takes a scalar
-snapshot at the comparison and reuses it for the successor and each
-eligible AREF at their original instruction positions. These operations
+The checked induction query audits the original edges of a bounded
+structured loop and the counter cell's uses throughout the function.
+The header has a single setup edge, a strict continuation and a single
+exit. Each interior block is reachable from the continuation and leads
+to the same latch. A private counter starts at zero and advances by one
+at its only write. The query relates the comparison and successor to the
+same SSA read and identifies the already evaluated invariant bound, which
+can be a saved result such as LENGTH. The query and its consumers share
+a bounded work budget. Vector snapshot lowering tests the bound's physical i31
+representation at loop entry. Each continued iteration takes a scalar
+snapshot at the comparison and reuses it for the successor and eligible
+AREF calls whose subscript comes from that read. These operations
 keep their entry checkpoints, and each read resolves the current array
 backing after its checkpoint. A bound outside the immediate representation
 keeps the ordinary comparison, successor and read. Out-of-line NOTINLINE
 calls and other boxed consumers keep their ordinary calling convention.
+Raw and typed AREF index lowering also consults local and proclaimed
+declarations before selecting a specialized reader.
 The runtime LOOP ACROSS expander validates the vector and captures its
 active length during initialization, then reads current elements through
 checked AREF.
@@ -946,6 +953,28 @@ On a latch or a void exit, the emitter settles the exact work performed,
 including the reached polls of a partially completed trip. A denied or
 short grant keeps the ordinary checkpoints. Typed exit payloads,
 unavoidable calls and mutable storage instructions retain ordinary lowering.
+
+A checked integer induction can also support a regional array scan
+when each continuing path either observes a nonmatching element or
+executes the retained match arm and joins at the common latch. The
+compiler relates the AREF index, equality operands and branch to their
+HIR producers. It checks that the skipped path has no other effects and
+that the match edge needs only the transported index and ordinary live
+inputs. Admission depends on the selected operations and the policy
+governing their lowering.
+
+The shared runtime scan validates the physical octet backing and clips
+each granted window by the live storage extent and captured loop bound.
+The unsigned load establishes the byte's integer interval for numeric
+equality against an immediate integer. The scan preserves operation-entry
+checkpoints and settles deferred loop work before resuming the original
+match arm or beginning a new window. The original arm receives the match
+index already observed. Short grants take one checked iteration, while a
+guard failure resumes checked execution at the first unfinished
+observation. The final emitter verifies the relocated helper calls and
+entry wrappers. The worker uses ordinary polls throughout so that
+prepaid epoch credit cannot overlap the scan's accounting. The emitter
+keeps the worker and its wrappers intact during outlining.
 
 A tight cons cursor loop can inline its checked CONSP test when its final
 body exits on an atom and advances one private local through a CAR or CDR

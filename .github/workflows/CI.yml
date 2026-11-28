@@ -18,6 +18,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  compiler-report-check:
+    name: Check compiler report and optimization catalog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: node tests/compiler-report.mjs
+
   host:
     name: Host compilation / ${{ matrix.lisp }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -58,6 +68,7 @@ jobs:
 
   runtime:
     name: Build shared runtime and standalone pages
+    needs: compiler-report-check
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -773,7 +784,7 @@ jobs:
 
   compiler-report:
     name: Collect compiler and prover report
-    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, ansi-reports, browser-examples]
+    needs: [compiler-report-check, host, runtime, core-checks, applications, acl2, coalton, clysm, ansi-reports, browser-examples]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -793,21 +804,39 @@ jobs:
           path: build/compiler-report-input
       - name: Record all CI job outcomes
         uses: actions/github-script@v7
+        continue-on-error: true
         with:
           script: |
             const fs = require('node:fs');
             const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
               ...context.repo, run_id: context.runId, per_page: 100});
-            fs.mkdirSync('build/compiler-report-input', {recursive: true});
+            fs.mkdirSync('build', {recursive: true});
             fs.writeFileSync('build/compiler-report-jobs.json', JSON.stringify({jobs}));
       - name: Render complete or partial compilation report
         run: |
-          node tests/compiler-report.mjs
-          node scripts/build-compiler-report.mjs build/compiler-report-input build/compiler-report/compiler-statistics.html build/compiler-report-jobs.json
-      - uses: actions/upload-artifact@v4
-        if: always()
+          mkdir -p build/compiler-report-input
+          jobs=()
+          if [[ -s build/compiler-report-jobs.json ]]; then
+            jobs=(build/compiler-report-jobs.json)
+          fi
+          node scripts/build-compiler-report.mjs build/compiler-report-input build/compiler-report/compiler-statistics.html "${jobs[@]}"
+          test -s build/compiler-report/compiler-statistics.html
+          test -s build/compiler-report/compiler-statistics.json
+      - name: Upload compiler report
+        uses: actions/upload-artifact@v4
         with:
           name: compiler-statistics
-          path: build/compiler-report/
+          path: |
+            build/compiler-report/compiler-statistics.html
+            build/compiler-report/compiler-statistics.json
           overwrite: true
           if-no-files-found: error
+      - name: Upload compiler report diagnostics
+        uses: actions/upload-artifact@v4
+        if: failure() && !cancelled()
+        with:
+          name: compiler-report-diagnostics-attempt-${{ github.run_attempt }}
+          path: |
+            build/compiler-report-jobs.json
+            build/compiler-report-input/
+          if-no-files-found: warn

@@ -208,6 +208,49 @@
   (assert (= (funcall worker (vector 777) 0) 777))
   (assert (equal (multiple-value-list (funcall packet 42)) '(42 42))))
 
+;; The same recurrence can use a raw AREF index unless a proclamation
+;; requires an out-of-line call. Observe the lowering without redefining AREF.
+(let ((policy (miricl-compiler::compiler-primitive 10 1 "%GLOBAL-INLINE-POLICY")))
+  (progv (list policy) (list nil)
+    (dolist (directive '(nil notinline))
+      (when directive (proclaim (list directive 'aref)))
+      (miricl-compiler:with-compilation-statistics (statistics)
+        (let ((worker (miricl-compiler:compile-native
+                        '(lambda (array)
+                           (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+                           (let ((last nil))
+                             (dotimes (index 4 last)
+                               (setq last (aref array index))))))))
+          (assert (equal (multiple-value-list (funcall worker #(:a :b :c :d))) '(:d)))
+          (assert (eq (null directive)
+                      (not (null (assoc :optimization/raw-aref-index
+                                       (miricl-compiler:compilation-statistics-report statistics)))))))))))
+
+;; Exercise the checked regional scan and its ordinary continuations.
+(dolist (bound '(6 (length input)))
+  (miricl-compiler:with-compilation-statistics (statistics)
+    (let* ((worker (miricl-compiler:compile-native
+                    `(lambda (input)
+                       (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+                       (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
+                         (dotimes (index ,bound matches)
+                           (when (= 23 (aref input index))
+                             (vector-push-extend index matches)))))))
+           (octets (make-array 6 :element-type '(unsigned-byte 8)
+                                 :initial-contents '(7 23 8 23 23 9))))
+      (assert (equalp (multiple-value-list (funcall worker octets)) '(#(1 3 4))))
+      (assert (equalp (multiple-value-list (funcall worker #(7 23.0d0 8 23 23.0 9)))
+                      '(#(1 3 4))))
+      (when (integerp bound)
+        (let ((short (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(7 23))))
+          (assert (handler-case (progn (funcall worker short) nil)
+                    (type-error (error)
+                      (and (eql (type-error-datum error) 2)
+                           (not (typep 2 (type-error-expected-type error)))))))))
+      (assert (equalp (funcall worker octets) #(1 3 4)))
+      (assert (assoc :optimization/array-octet-equality-region
+                     (miricl-compiler:compilation-statistics-report statistics))))))
+
 (let ((single (miricl-compiler:compile-native
                 '(lambda (value factor)
                    (declare (optimize (debug 1) (space 2) (speed 1)))
