@@ -8895,6 +8895,87 @@ the named-entry format for hosts that translate individual Wasm workers."
                 (mapcar (lambda (helper) (list (mapcar #'native-type (second helper)) (mapcar #'native-type (third helper)))) helpers)
                 (concatenate 'vector eligible (make-array (length helpers) :initial-element 0))))))))
 
+(defun native-cursor-guard-body (body consp poll token)
+  (let ((ops (native-read-ops body)) (scopes nil))
+    (loop for op across ops for i from 0 for code = (native-op-code op) do
+      (when (and (eql code #x03) (eql (native-op-argument op) #x40)
+                 (first scopes) (member (native-op-code (first scopes)) '(#x02 #x04))
+                 (eql (native-op-argument (first scopes)) #x40)
+                 (< (+ i 13) (length ops)))
+        (let* ((input (aref ops (+ i 1))) (call (aref ops (+ i 2)))
+               (invert (aref ops (+ i 3))) (exit (aref ops (+ i 4)))
+               (read (aref ops (+ i 5))) (store (aref ops (+ i 10)))
+               (local (native-op-argument input))
+               (start (native-op-end read)) (end (native-op-start store)))
+          ;; No label can enter the middle of the prefix. The original
+          ;; branch excludes atoms and the field read and store use that
+          ;; same private local. Check the actual GC layout operands.
+          (when (and (eql (native-op-code input) #x20)
+                     (eql (native-op-code call) #x10) (eql (native-op-argument call) consp)
+                     (eql (native-op-code invert) #x45)
+                     (eql (native-op-code exit) #x0d) (eql (native-op-argument exit) 1)
+                     (eql (native-op-code read) #x20) (eql (native-op-argument read) local)
+                     (eql (native-op-code store) #x21) (eql (native-op-argument store) local)
+                     (= (- end start) 11)
+                     (member (aref body (+ start 8)) '(4 5))
+                     (not (mismatch body '(#xfb #x1a #xfb #x16 1 #xfb 2 1)
+                                    :start1 start :end1 (+ start 8)))
+                     (= (aref body (+ start 9)) #xfb) (= (aref body (+ start 10)) #x1b))
+            ;; Limit growth to the tight cursor loop with a poll at its latch.
+            ;; The longer form is the existing epoch poll, after relocation.
+            (let* ((next (aref ops (+ i 11)))
+                   (backedge
+                    (cond ((and poll (eql (native-op-code next) #x10)
+                                (eql (native-op-argument next) poll)) (+ i 12))
+                          ((and token (< (+ i 26) (length ops))
+                                (eql (native-op-code next) #x23)
+                                (eql (native-op-argument next) 1)
+                                (eql (native-op-code (aref ops (+ i 21))) #x10)
+                                (eql (native-op-argument (aref ops (+ i 21))) token)) (+ i 25)))))
+              (when (and backedge (eql (native-op-code (aref ops backedge)) #x0c)
+                         (eql (native-op-argument (aref ops backedge)) 0)
+                         (eql (native-op-code (aref ops (1+ backedge))) #x0b))
+                (return-from native-cursor-guard-body
+                  (let ((*wasm-last-local* nil))
+                    (with-wasm-bytes
+                      (wasm-append body 0 (native-op-start input))
+                      ;; Test physical shape before reading the immutable
+                      ;; tag. A non-OBJ is an atom or fails the checked call.
+                      (wasm-local local) (wasm-gc #x1a) (wasm-gc #x14 1)
+                      (wasm-byte #x04) (wasm-type :i32)
+                      (wasm-local local) (wasm-gc #x1a) (wasm-gc #x16 1)
+                      (wasm-gc 2 1 0) (wasm-integer 63) (wasm-byte #x71)
+                      (wasm-integer 7) (wasm-byte #x47)
+                      (wasm-byte #x05)
+                      (wasm-append body (native-op-start input) (native-op-end call))
+                      (wasm-byte #x1a) (wasm-integer 1) (wasm-byte #x0b)
+                      (wasm-append body (native-op-start exit))))))))))
+      (case code
+        ((#x02 #x03 #x04 #x1f) (push op scopes))
+        (#x0b (pop scopes))))))
+
+(defun native-guard-cursor-bodies (bodies policies)
+  ;; Rewrite final bodies, so the checked call uses its resolved import
+  ;; identity and the matched field read already reflects local rewriting
+  ;; and outlining. Linked outlining leaves the rewritten bodies intact.
+  (when (and *wasm-object-types* (not *wasm-debug*) (not *compiler-bootstrapping*)
+             (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
+    (let ((consp (position "native-consp-test" *native-imports* :key #'first :test #'equal))
+          (poll (position "native-poll" *native-imports* :key #'first :test #'equal))
+          (token (position "native-poll-token" *native-imports* :key #'first :test #'equal))
+          (fuel 8192))
+      (when (and consp (or poll token))
+        (loop for cell on bodies for i from 0 for policy across policies
+              for body = (car cell)
+              when (and policy (plusp (logand policy 3)) (< (logand 3 (ash policy -2)) 3)
+                        (<= (length body) 4096 fuel) (position #x03 body))
+              do (decf fuel (length body))
+                 (let ((guarded (native-cursor-guard-body body consp poll token)))
+                   (when guarded
+                     (setf (car cell) guarded (aref policies i) 0)
+                     (native-decision-statistic :optimization/cons-cursor-guard nil)))))))
+  bodies)
+
 (defun native-private-scalar-return-source (function)
   ;; The implicit function block may forward the last result through one
   ;; local edge. The clone returns the dominating raw producer directly.
@@ -9566,8 +9647,9 @@ the named-entry format for hosts that translate individual Wasm workers."
          (bodies (native-prune-module (native-batch-work-bodies bodies epoch-polling) entries))
          (imported-globals (if (assoc "native-poll-token" *native-imports* :test #'equal) 2 0))
          (outlining (multiple-value-list (native-outline-bodies bodies)))
-         (bodies (first outlining)) (outline-signatures (second outlining))
+         (outline-signatures (second outlining))
          (outline-policies (third outlining))
+         (bodies (native-guard-cursor-bodies (first outlining) outline-policies))
          (direct-exports
            (loop for entry in (or entries (list (first *native-functions*))) for i from 0
                  for worker = (or (gethash entry *wasm-boxed-result-workers*) (gethash entry *wasm-direct-workers*))
@@ -9776,6 +9858,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
     native-plan-reusable-scalar native-scalar-float-chain emit-native-scalar-float-chain
     native-reusable-scalar-section native-boxed-scalar-worker
     native-loop-call-free-path-p native-scalar-work-loop native-batch-scalar-work native-epoch-poll-body
+    native-cursor-guard-body native-guard-cursor-bodies
     compilation-statistics-report publish-native-decision-statistics record-native-decision-statistic record-compilation-size
     native-observe-raw-integer-operand native-observe-tail-candidates compiler-input-summary
     hir-assert-form hir-correctable-place-form hir-restart-options

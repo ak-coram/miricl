@@ -947,6 +947,15 @@ including the reached polls of a partially completed trip. A denied or
 short grant keeps the ordinary checkpoints. Typed exit payloads,
 unavoidable calls and mutable storage instructions retain ordinary lowering.
 
+A tight cons cursor loop can inline its checked CONSP test when its final
+body exits on an atom and advances one private local through a CAR or CDR
+field read. The test checks the physical object shape before reading the
+immutable cons tag. The original checked helper handles non-object
+values, including malformed cursors. The field read uses the live cursor,
+and the existing latch checkpoint stays in place. The compiler matches
+the exact local, import and field in the final body after native outlining.
+The rewritten body is excluded from further linked outlining.
+
 Opt-in strip-mining diagnostics record module admission separately from
 body admission. Body coverage counts coalesced bodies before pruning. A
 body reaches the scan after the structured-plan, cleanup, policy, size,

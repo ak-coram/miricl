@@ -1295,6 +1295,18 @@ try {
     return Object.keys(vm.vm).some(name => name.startsWith(`core-array:${type}:l`));
   });
   assert.ok(rank1Private, 'The fixture includes the actual private i64 array payload.');
+  // The entry cursor is a valid cons. Its private tail reaches the compiled
+  // loop's next predicate after the live CDR read.
+  const cursorWalk = packetFunction(`(compile-native '(lambda (cursor)
+    (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+    (do () ((atom cursor) cursor) (setq cursor (cdr cursor)))))`);
+  const cursorTerminal = vm.javascript.makeText('cursor terminal');
+  const healthyCursor = vm.vm['native-cons'](elements[0], cursorTerminal);
+  for (const tail of [privateArray, rank1Private]) {
+    const malformedCursor = vm.vm['native-cons'](elements[0], tail);
+    rejectPacketOperation(() => vm.vm['native-call1'](cursorWalk, malformedCursor));
+    assert.equal(vm.vm['native-call1'](cursorWalk, healthyCursor), cursorTerminal);
+  }
   const rank1BackingSlot = vm.vm[rank1Reader](rank1Numeric).indexOf(rank1Private);
   for (const [kind, precision, marker] of [['double-float', 4, 'd'], ['single-float', 3, 'f']]) {
     const readFloat = (array, index) => vm.vm['native-aref-float-snapshot'](array, null, index, 1, precision);

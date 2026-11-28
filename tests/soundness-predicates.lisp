@@ -33,7 +33,8 @@
                    '(:new)))
     (assert (handler-case (progn (funcall read-replacement cell :invalid) nil)
               (type-error (condition) (eq (type-error-datum condition) :invalid))))
-    (assert (eq (funcall read-replacement cell replacement) (cdr replacement)))))
+    (assert (eq (funcall read-replacement cell replacement) (cdr replacement))))
+  (values))
 
 ;; Executed checks can prove a current SSA observation at any safety level.
 ;; Exercise the immediate, boxed scalar and fallback representations.
