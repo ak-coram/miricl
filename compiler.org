@@ -200,6 +200,9 @@ integer intervals, array ranks and element types. Opaque types and exhausted
 queries supply no proof. Reasoning never executes SATISFIES, expands
 arbitrary DEFTYPE definitions or substitutes host type relationships for
 target rules.
+The compiler frontend uses these target bounds to emit literals for
+references to MOST-POSITIVE-FIXNUM and MOST-NEGATIVE-FIXNUM, including
+during host cross-compilation.
 
 Successful standard operations also contribute result bounds. CHAR-CODE
 has a bounded character-code result, CODE-CHAR can prove a character when

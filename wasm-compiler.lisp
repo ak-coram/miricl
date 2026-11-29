@@ -758,7 +758,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (return-from native-removable-p nil))
   (when (and *wasm-inline-simple-calls*
              (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
-               (or (eq plan :endp-list) (and (consp plan) (plusp (cdr plan))))))
+               (or (member plan '(:endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
     (return-from native-removable-p nil))
   ;; The compound LDB performs the covered BYTE and arithmetic effects. The other
   ;; cases below can disappear when unused without transferring effects.
@@ -858,14 +858,15 @@ Bind to NIL to interpret forms, including forms without native lowering.")
           ;; dynamic environment. Their explicit operands retain evaluation order.
           ;; A singleton shift count is encoded in the instruction. Dropping
           ;; its value does not drop effectful or potentially signaling producers.
-          (if (and (member kind '(#x86 #x87))
+          (if (or (eq kind :typep-cons)
+                  (and (member kind '(#x86 #x87))
                    (or (and *wasm-proven-integer-arithmetic*
                             (gethash instruction *wasm-proven-integer-arithmetic*))
                        (multiple-value-bind (low high known)
                            (hir-integer-bounds
                              (if *wasm-inferred-types* (gethash (fourth inputs) *wasm-inferred-types* t)
                                  (hir-value-type (fourth inputs))))
-                         (and known (= low high)))))
+                         (and known (= low high))))))
               (list (third inputs)) (cddr inputs))
           ;; Scalar runtime calls use the active dynamic state directly. Their
           ;; emitter does not read the HIR environment operand, so it must not
@@ -2964,7 +2965,7 @@ exhausted work budgets keep every incoming value group."
                      (hir-instruction-attributes producer)))
                    (standard-name (native-standard-operation reference))
                    (name (case (first attributes)
-                           ((ash atom listp consp null not car first cdr rest rplaca rplacd endp)
+                           ((ash atom listp consp null not car first cdr rest rplaca rplacd endp typep)
                             (native-scalar-call-name inputs))
                            (otherwise
                             (and (not (eq (second attributes) 'notinline)) (first attributes)))))
@@ -3048,6 +3049,19 @@ exhausted work budgets keep every incoming value group."
                                  (case (length inputs)
                                    (3 :left) (4 :cons) (otherwise :list-star))))
                      (consp (and (= (length inputs) 3) :consp))
+                     (typep
+                      ;; The bare standard type only tests the object's cons
+                      ;; shape. Leave compound and environment-dependent
+                      ;; specifiers to the checked ordinary entry.
+                      (and (eq standard-name 'typep)
+                           (null *wasm-fixed-call-emitter*) (null *wasm-closed-worker-functions*)
+                           (case (length inputs)
+                             (4 t)
+                             (5 (multiple-value-bind (environment known)
+                                    (hir-primary-constant (fifth inputs))
+                                  (and known (null environment)))))
+                           (eq (hir-primary-constant (fourth inputs)) 'cons)
+                           :typep-cons))
                      (atom (and (= (length inputs) 3) :atom))
                      (listp (and (= (length inputs) 3) :listp))
                      (functionp (and (= (length inputs) 3) :functionp))
@@ -4632,6 +4646,17 @@ exhausted work budgets keep every incoming value group."
               (unless (native-value-slot *wasm-live-values* output)
                 (return-from emit-native-instruction nil))
               (wasm-get (third inputs)) (wasm-byte #xd1) (wasm-call "native-boolean"))
+             ((eq kind :typep-cons)
+              ;; Fixed TYPEP validates its operands before the CALL and APPLY
+              ;; checkpoints. Keep the checked shape test even for a dead
+              ;; result. Its immutable truth value can cross both checkpoints.
+              (wasm-get (third inputs))
+              (wasm-call "native-consp-test")
+              (wasm-call "native-apply-checkpoints")
+              (unless (native-value-slot *wasm-live-values* output)
+                (wasm-byte #x1a)
+                (return-from emit-native-instruction nil))
+              (wasm-call "native-boolean"))
              ((eq kind :list) (wasm-list (cddr inputs) nil))
              ((eq kind :list-star) (wasm-list (cddr inputs) t))
              ((eq kind :consp)

@@ -617,6 +617,14 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
 
 (defun hir-read-variable (name environment)
   (declare (type symbol name) (type list environment))
+  ;; The target type library supplies the same bounds on the host and in Wasm.
+  ;; The compiler-free frontend has no target type library.
+  (when (and (or (eq name 'most-positive-fixnum) (eq name 'most-negative-fixnum))
+             (not (assoc name environment))
+             (fboundp 'hir-integer-bounds))
+    (multiple-value-bind (low high) (hir-integer-bounds 'fixnum)
+      (return-from hir-read-variable
+        (hir-constant (if (eq name 'most-positive-fixnum) high low)))))
   (let* ((binding (cdr (assoc name environment)))
          (value (if (and binding (not (hir-binding-special-p binding)))
                     (hir-emit :cell-read (list (hir-cell-for-binding binding)) :single nil :read)
