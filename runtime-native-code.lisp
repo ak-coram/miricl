@@ -637,9 +637,20 @@
   (:export-raw "native-restore-environment")
   (:locals ($context (ref $native-context)))
   #@(local.set $context ,(native-context '(local.get $environment)))
-  #@(global.set $dynamic-variables (struct.get $native-context $variables (local.get $context)))
-  #@(global.set $dynamic-package (struct.get $native-context $packages (local.get $context)))
-  #@(global.set $targets (struct.get $native-context $targets (local.get $context)))
+  ;; Compare all three roots before the grouped write. Even on an exact
+  ;; match the caller's context remains the native environment cache value.
+  (let ((*wat-global-set-hook* nil))
+    #@(if (i32.eqz
+        (i32.and
+          (ref.eq (global.get $dynamic-variables) (struct.get $native-context $variables (local.get $context)))
+          (i32.and
+            (ref.eq (global.get $dynamic-package) (struct.get $native-context $packages (local.get $context)))
+            (ref.eq (global.get $targets) (struct.get $native-context $targets (local.get $context))))))
+      (then
+        (global.set $cached-dynamic-scope (ref.null $objects))
+        (global.set $dynamic-variables (struct.get $native-context $variables (local.get $context)))
+        (global.set $dynamic-package (struct.get $native-context $packages (local.get $context)))
+        (global.set $targets (struct.get $native-context $targets (local.get $context))))))
   #@(global.set $native-environment-cache (local.get $context)))
 
 (define-runtime-function $native-bind
@@ -689,14 +700,23 @@
 
 (define-runtime-function $native-literal-function (($function externref) ($index i32)) (externref)
   (:export-raw "native-literal-function")
-  (:locals ($owner (ref null any)) ($pool :nullable-object) ($data (ref $objects)))
-  #@(local.set $owner (any.convert_extern (local.get $function)))
-  (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $owner))) :malformed-form)
-  #@(local.set $pool (struct.get $obj $a (ref.cast (ref $native-function) (local.get $owner))))
-  (wat-fail-when #@(i32.eqz (ref.test (ref $vector) (local.get $pool))) :malformed-form)
-  #@(local.set $data (struct.get $vector $data (ref.cast (ref $vector) (local.get $pool))))
-  (wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $data))) :malformed-form)
-  #@(extern.convert_any (call $fdefinition (array.get $objects (local.get $data) (local.get $index)))))
+  (:locals ($data (ref $objects)))
+  ;; Narrow each reference before reading its fields. Both failed casts
+  ;; and a bad index enter the same malformed-form path.
+  #@(drop
+    (block $malformed (result (ref null any))
+      (local.set $data
+        (struct.get $vector $data
+          (br_on_cast_fail $malformed (ref null eq) (ref $vector)
+            (struct.get $native-function $a
+              (br_on_cast_fail $malformed (ref null any) (ref $native-function)
+                (any.convert_extern (local.get $function)))))))
+      (drop (br_if $malformed (ref.null any)
+        (i32.ge_u (local.get $index) (array.len (local.get $data)))))
+      (return (extern.convert_any
+        (call $fdefinition (array.get $objects (local.get $data) (local.get $index)))))))
+  (wat-fail :malformed-form)
+  #@(unreachable))
 
 (define-runtime-function $native-entry-valid (($entry funcref) ($direct i32)) (i32)
   (:export-raw "native-entry-valid")
@@ -2165,9 +2185,7 @@
 (define-runtime-function $native-direct-apply-ready
     (($name (ref $native-function)) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($primary i32)) (externref)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
-           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32)
+  (:locals ($scope-snapshot (ref $objects)) ($thrown i32)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
            ($result :nullable-object) ($direct (ref $native-direct-code)) ($proof i32))
   #@(local.set $direct (ref.as_non_null (struct.get $native-function $direct (local.get $name))))
@@ -2198,6 +2216,7 @@
         (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
         (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))
         (call $native-narrow-entry (local.get $direct))))
+    :snapshot t
     :cleanup #@(block
       (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
       (global.set $backtrace-depth (local.get $backtrace-depth)))))

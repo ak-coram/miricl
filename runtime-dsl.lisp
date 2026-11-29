@@ -87,7 +87,7 @@ Keep source order within each index range to preserve compression locality."
       (setf mobile (stable-sort mobile #'> :key (lambda (record) (gethash record short 0))))
       (mapcar (lambda (record) (if (movable-p record) (pop mobile) record)) records))))
 
-(defun runtime-prune-wat (text &key layout-functions)
+(defun runtime-prune-wat (text &key layout-functions audit-dynamic-roots)
   "Remove unreferenced named functions from a generated core WAT module.
 Keep all non-function fields byte-for-byte. Every symbolic function name in
 those fields is a root; every matching name in a function is an edge. This
@@ -95,6 +95,7 @@ deliberately overestimates references through identifier namespace collisions.
 Anonymous and imported definitions are retained; numeric references keep TEXT.
 LAYOUT-FUNCTIONS gives frequently referenced live definitions short indices
 in import-free images while leaving anonymous and inline exports in place.
+AUDIT-DYNAMIC-ROOTS checks the complete emitted module and returns it unchanged.
 This private host pass accepts trusted generated text, not arbitrary user WAT;
 the assembler still validates its output."
   (check-type text string)
@@ -103,8 +104,10 @@ the assembler still validates its output."
          (owner nil) (pending-reference nil) (module-seen nil)
          (layout-supported layout-functions)
          (counts (and layout-functions (make-hash-table :test 'equal)))
-         (previous nil) (before-previous nil))
-    (labels ((unsupported () (return-from runtime-prune-wat (values text nil nil)))
+         (previous nil) (before-previous nil) (global-set-operand nil))
+    (labels ((unsupported ()
+               (when audit-dynamic-roots (error "Cannot audit the generated runtime WAT."))
+               (return-from runtime-prune-wat (values text nil nil)))
              (spacep (char) (find char '(#\Space #\Tab #\Newline #\Return #\Page)))
              (namedp (token) (and (> (length token) 1) (char= (char token 0) #\$)))
              (reference (token)
@@ -132,6 +135,20 @@ the assembler still validates its output."
              (atom-token (token)
                (let* ((frame (car frames)) (head (and frame (svref frame 0))))
                  (unless frame (unsupported))
+                 (when audit-dynamic-roots
+                   ;; The lexer skips quoted strings. A bare dollar token can
+                   ;; introduce a quoted identifier in the Wasmtime parser.
+                   (when (string= token "$") (unsupported))
+                   (cond (global-set-operand
+                          (validate-runtime-global-set token (and owner (svref owner 0)))
+                          (setf global-set-operand nil))
+                         ((string= token "global.set") (setf global-set-operand t)))
+                   (when (and (string= token "global") (cdr frames)
+                              (string= (or (svref (second frames) 0) "") "export"))
+                     (setf global-set-operand :export))
+                   (when (and (member token '("export" "import") :test #'string=) (cdr frames)
+                              (svref (second frames) 2))
+                     (error "Dynamic scope global has an external interface.")))
                  (when layout-supported
                    (when (and (numericp token) (type-operand-p))
                      (setf layout-supported nil))
@@ -162,6 +179,13 @@ the assembler still validates its output."
                           (when (gethash token functions) (unsupported))
                           (setf (svref owner 0) token (gethash token functions) owner))
                         (setf (svref owner 0) :anonymous))))
+                 (when audit-dynamic-roots
+                   (when (and (string= (or head "") "global")
+                              (runtime-dynamic-private-global-p token))
+                     (unless (= depth 2)
+                       (error "Dynamic scope global ~A has an external interface." token))
+                     (setf (svref frame 2) t))
+                   (return-from atom-token nil))
                  (when (namedp token) (reference token))
                  (cond
                    ((member token '("call" "return_call" "ref.func") :test #'string=)
@@ -196,7 +220,7 @@ the assembler still validates its output."
                   (decf comments) (incf position 2))
                  (t (incf position))))))
           ((char= char #\")
-           (when pending-reference (unsupported))
+           (when (or pending-reference global-set-operand) (unsupported))
            (setf previous nil before-previous nil)
            (incf position)
            (loop
@@ -206,13 +230,13 @@ the assembler still validates its output."
                (cond ((char= value #\\) (incf position))
                      ((char= value #\") (return))))))
           ((char= char #\()
-           (when pending-reference (unsupported))
+           (when (or pending-reference global-set-operand) (unsupported))
            (setf previous nil before-previous nil)
            (when (and owner (= depth 2) (null (svref owner 0)))
              (setf (svref owner 0) :anonymous))
-           (push (vector nil position) frames) (incf depth) (incf position))
+           (push (vector nil position nil) frames) (incf depth) (incf position))
           ((char= char #\))
-           (when (or pending-reference (zerop depth)) (unsupported))
+           (when (or pending-reference global-set-operand (zerop depth)) (unsupported))
            (setf previous nil before-previous nil)
            (when (and owner (= depth 2))
              (unless (svref owner 0) (setf (svref owner 0) :anonymous))
@@ -226,7 +250,8 @@ the assembler still validates its output."
                               (not (find (char text position) "();\""))) do (incf position))
              (when (= start position) (unsupported))
              (atom-token (subseq text start position))))))
-      (when (or (not module-seen) (plusp depth) owner pending-reference) (unsupported))
+      (when (or (not module-seen) (plusp depth) owner pending-reference global-set-operand) (unsupported))
+      (when audit-dynamic-roots (return-from runtime-prune-wat text))
       (let ((live (make-hash-table :test 'equal)) (pending roots) (removed nil) (kept nil))
         (dolist (record records)
           (if (eq (svref record 0) :anonymous)
@@ -377,19 +402,80 @@ explicit labels for nested loops. The list local is consumed."
 (defparameter *runtime-dynamic-state*
   '($dynamic-package $dynamic-variables $handlers $restarts $restart-associations $catches $targets))
 
-(defun wat-dynamic-call (expression &key cleanup)
+(defun runtime-dynamic-state-setter (root)
+  (make-symbol (concatenate 'string "$set-" (string-downcase (subseq (string root) 1)))))
+
+(defun runtime-dynamic-private-global-p (name)
+  (or (string-equal name '$cached-dynamic-scope)
+      (member name *runtime-dynamic-state* :test #'string-equal)))
+
+(defun validate-runtime-global-set (name owner)
+  (unless (and (plusp (length name)) (char= (char name 0) #\$))
+    (error "Runtime WAT global operand must be symbolic: ~A." name))
+  (when (runtime-dynamic-private-global-p name)
+    (unless (or (equal owner "$restore-dynamic-scope")
+                (and (string-equal name '$cached-dynamic-scope)
+                     (equal owner "$capture-dynamic-scope"))
+                (and (member name '($dynamic-variables $dynamic-package $targets $cached-dynamic-scope)
+                             :test #'string-equal)
+                     (equal owner "$native-restore-environment"))
+                (if (string-equal name '$cached-dynamic-scope)
+                    (member owner *runtime-dynamic-state*
+                            :key #'runtime-dynamic-state-setter :test #'string=)
+                    (equal owner (symbol-name (runtime-dynamic-state-setter name)))))
+      (error "Dynamic scope global ~A has an untracked write in ~A." name owner))))
+
+(defun wat-dynamic-state-set (form)
+  (destructuring-bind (instruction name &rest value) form
+    (declare (ignore instruction))
+    (if (and (symbolp name) (member name *runtime-dynamic-state* :test #'string-equal))
+        `(call ,(runtime-dynamic-state-setter name) ,@value)
+        form)))
+
+(defun cached-dynamic-scope-wat ()
+  ;; Only these transactions and the explicit native environment restore
+  ;; write dynamic roots directly. They never run Lisp, poll or call the host.
+  (let ((*wat-global-set-hook* nil))
+    (runtime-wat-sequence
+      #@(global $cached-dynamic-scope (mut (ref null $objects)) (ref.null $objects))
+      #@(func $capture-dynamic-scope (result (ref $objects))
+          (local $snapshot (ref $objects))
+          (global.set $cached-dynamic-scope
+            (local.tee $snapshot (array.new_fixed $objects ,(length *runtime-dynamic-state*)
+              ,@(loop for root in *runtime-dynamic-state* collect `(global.get ,root)))))
+          (local.get $snapshot))
+      #@(func $restore-dynamic-scope (param $snapshot (ref $objects))
+          ,@(loop for root in *runtime-dynamic-state* for i from 0 collect
+               `(global.set ,root (array.get $objects (local.get $snapshot) (i32.const ,i))))
+          (global.set $cached-dynamic-scope (local.get $snapshot)))
+      (runtime-wat-forms
+        (loop for root in *runtime-dynamic-state* collect
+          `(func ,(runtime-dynamic-state-setter root) (param $value (ref null eq))
+             (if (i32.eqz (ref.eq (global.get ,root) (local.get $value)))
+               (then (global.set $cached-dynamic-scope (ref.null $objects))
+                 (global.set ,root (local.get $value))))))))))
+
+(defun wat-dynamic-call (expression &key cleanup snapshot)
   "Restore dynamic scope on ordinary returns and guest nonlocal transfers."
   (runtime-wat-sequence
-   (runtime-wat-forms
-    (loop for name in *runtime-dynamic-state* collect `(local.set ,name (global.get ,name))))
+   (if snapshot
+       #@(local.set $scope-snapshot
+           (block $scope-available (result (ref $objects))
+             (br_on_non_null $scope-available (global.get $cached-dynamic-scope))
+             (call $capture-dynamic-scope)))
+       (runtime-wat-forms
+         (loop for name in *runtime-dynamic-state* collect `(local.set ,name (global.get ,name)))))
    #@(block $returned
        (block $thrown
          (try_table (catch $transfer $thrown)
            (local.set $result ,(runtime-wat-sequence expression))
            (br $returned)))
        (local.set $thrown (i32.const 1)))
-   (runtime-wat-forms
-    (loop for name in *runtime-dynamic-state* collect `(global.set ,name (local.get ,name))))
+   (if snapshot
+       #@(if (i32.eqz (ref.eq (local.get $scope-snapshot) (global.get $cached-dynamic-scope)))
+           (then (call $restore-dynamic-scope (local.get $scope-snapshot))))
+       (runtime-wat-forms
+         (loop for name in *runtime-dynamic-state* collect `(global.set ,name (local.get ,name)))))
    (or cleanup (runtime-wat-sequence))
    #@(if (local.get $thrown) (then (throw $transfer)))
    #@(local.get $result)))

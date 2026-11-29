@@ -61,13 +61,14 @@
          (*core-types* nil)
          (*core-roots* nil)
          (*wat-declaration-hook* (unless wasi #'core-wat-declaration))
+         (*wat-global-set-hook* #'wat-dynamic-state-set)
         (*runtime-function-definitions*
           (make-array 0 :adjustable t :fill-pointer 0))
         (miricl-cross::*kernel-shared-workers*
           (when miricl-cross::*kernel-share-helpers* (make-hash-table :test 'equal)))
         (*runtime-output-literals* (make-hash-table :test 'equal))
         (*runtime-output-bytes* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-    #@(module
+    (runtime-prune-wat #@(module
       ,@(when wasi (list (wasi-imports-wat)))
       ,(object-runtime-wat :wasi wasi)
       ,(vector-runtime-wat)
@@ -154,5 +155,7 @@
                                 :reserved-functions (if wasi 7 2)
                                 :references (first *native-compiler-image*))
       ,@(unless wasi (list (core-image-runtime-wat)))
+      ,(cached-dynamic-scope-wat)
 
-      ,(wat-fragment (if *native-compiler-image* (first *native-compiler-image*) "")))))
+      ,(wat-fragment (if *native-compiler-image* (first *native-compiler-image*) "")))
+      :audit-dynamic-roots t)))

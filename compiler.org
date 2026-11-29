@@ -616,17 +616,30 @@ checks its operands before resolving the signed identity and checking
 the selected callable. Dispatch reads the callable's builtin ID before
 the checkpoint and observes live bindings and storage after it.
 
+The checked narrow native entry preserves dynamic scope with a private
+snapshot of the package and special bindings, handlers, restarts, restart
+associations, catches, and nonlocal block and tagbody targets. It reuses the
+snapshot while those roots have the same identities. A changed root invalidates the
+snapshot before the store. After result admission or a caught transfer, the
+frame restores its saved roots if their snapshot is no longer current.
+Binding cells remain live, and the snapshot is local to the runtime process.
+The frame clears multiple-value state on entry and, for primary demand, on
+successful return. Each clear can skip its stores when the count is one and
+all payload slots are already empty.
+
 Native, HIR and source references share a checked resolver for live
 function bindings, including bounded SETF names. Each mode retains its
 original lookup point and saved function objects retain identity after
-rebinding. The native fused lookup checks the owner, literal pool and index
-before resolving the selected name. Native standard references also have
-a dense installed-entry table indexed by exact ANSI identities. Signed
-linkage codes are validated against the inventory before indexing. The
-source evaluator's fixed-call selector reads its cached canonical builtin
-after checking operation and arity eligibility. Permitted generic
-extensions, callbacks and live protocols still use their required dispatch;
-NOTINLINE keeps the call out of line.
+rebinding. The native fused lookup checks the physical types of the owner
+and its literal pool before reading their fields. Failed type checks and
+out-of-range indices share the malformed-form path. Each successful lookup
+resolves the current literal through the live function bindings. Native
+standard references also have a dense installed-entry table indexed by exact
+ANSI identities. Signed linkage codes are validated against the inventory
+before indexing. The source evaluator's fixed-call selector reads its cached
+canonical builtin after checking operation and arity eligibility. Permitted
+generic extensions, callbacks and live protocols still use their required
+dispatch; NOTINLINE keeps the call out of line.
 
 Supported tail calls, including eligible FUNCALL, APPLY and
 MULTIPLE-VALUE-CALL, use Wasm tail operations with their checks, complete

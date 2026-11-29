@@ -5,6 +5,15 @@
 (define-runtime-function $clear-values
     ()
     ()
+  ;; The ordinary single-value count alone does not establish the state of
+  ;; the payload slots. Skip the stores only when every slot is already clear.
+  #@(if (i32.and
+          (i32.and
+            (i32.and (i32.eq (global.get $value-count) (i32.const 1))
+                     (ref.is_null (global.get $extra-values)))
+            (ref.is_null (global.get $secondary-value)))
+          (ref.is_null (global.get $tertiary-value)))
+      (then (return)))
   #@(global.set $extra-values (ref.null eq))
   #@(global.set $secondary-value (ref.null eq))
   #@(global.set $tertiary-value (ref.null eq))

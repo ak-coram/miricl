@@ -4,6 +4,7 @@
 (defstruct (wat-fragment (:constructor wat-fragment (text))) text)
 
 (defvar *wat-declaration-hook* nil)
+(defvar *wat-global-set-hook* nil)
 
 (defun wat-string (form)
   "Render a WAT tree. Strings are WAT strings; WAT-FRAGMENT inserts raw text."
@@ -39,6 +40,9 @@
                     (write-string (map 'string (lambda (char) (if (find char "sfdl") #\e char))
                                        (string-downcase (write-to-string value))) out)))
                  (cons
+                  (when (and *wat-global-set-hook* (symbolp (car value))
+                             (string-equal (car value) 'global.set))
+                    (setf value (funcall *wat-global-set-hook* value)))
                   (write-char #\( out)
                   (loop for rest on value do (emit (car rest))
                         when (cdr rest) do (write-char #\Space out))
