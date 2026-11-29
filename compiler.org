@@ -1268,15 +1268,16 @@ of logical length N holds its elements at offsets 0 through N−1 and its
 identity word at offset N. Allocation reserves the extra slot and leaves
 it NIL, including when the elements have a non-NIL initial value.
 
-Checked access admits the public physical type, verifies the trailer and
-checks the subscript against the logical extent. Generated typed SVREF,
-AREF and ROW-MAJOR-AREF accesses use the canonical array instructions
-after these checks. A constant record slot uses an immediate subscript.
-The cross-compiler adapts these same instructions for linked runtime
-kernels. Sequence operations, structural hashing, and Lisp object codecs
-traverse the logical elements. The saved-image codec additionally records
-the identity word as scalar metadata and restores it before hash tables
-are validated.
+Generated typed SVREF, AREF and ROW-MAJOR-AREF accesses call a shared
+runtime worker for the entire read or write. It checks the physical
+type and identity word, checks the subscript against the logical extent,
+and validates the element it reads or stores. Constant record slots pass
+an immediate subscript. Dynamic indices use the i31 representation when
+available and the checked integer decoder for other Lisp values. The
+cross-compiler calls the same workers from linked runtime kernels.
+Sequence operations, structural hashing, and Lisp object codecs traverse
+the logical elements. The saved-image codec records the identity word as
+scalar metadata and restores it before hash tables are validated.
 
 *** Shared kernels and dispatch
 

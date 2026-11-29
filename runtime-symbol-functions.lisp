@@ -720,7 +720,7 @@
     (readtable-case (wat-arity 2)
       #@(return (call $readtable-case-access (local.get $a) (local.get $value) (i32.const 1))))
     (svref (wat-arity 3)
-      #@(return (call $vector-element (local.get $a) (local.get $b) (local.get $value) (i32.const 1))))
+      #@(return (call $vector-set (local.get $a) (local.get $b) (local.get $value))))
     ((aref bit sbit) (wat-arity 2 2147483647)
       #@(if (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'aref)))
         (then (call $array-bit-check (local.get $a) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'sbit))))))

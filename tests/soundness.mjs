@@ -1040,24 +1040,55 @@ try {
   };
   // Build public arrays independently of the runtime, including physical
   // shapes that a Lisp constructor cannot produce.
-  const publicVector = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
+  const publicVectors = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
     0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [3, 0x50, 0, 0x5e, 0x6d, 1, 0x4f, 1, 0, 0x5e, 0x6d, 1,
-      0x60, 2, 0x7f, 0x6f, 1, 0x6f]),
-    ...section(3, [1, 2]), ...section(7, [1, 4, 109, 97, 107, 101, 0, 0]),
-    ...section(10, [1, ...body([0x20, 1, 0xfb, 0x1a, 0xfb, 0x17, 0x6d,
-      0x20, 0, 0xfb, 6, 1, 0xfb, 0x1b, 0x0b])]),
-  ]))).exports.make;
+    ...section(1, [4, 0x50, 0, 0x5e, 0x6d, 1, 0x4f, 1, 0, 0x5e, 0x6d, 1,
+      0x60, 2, 0x7f, 0x6f, 1, 0x6f, 0x60, 2, 0x6f, 0x6f, 0]),
+    ...section(3, [2, 2, 3]), ...section(7, [2, 4, 109, 97, 107, 101, 0, 0, 3, 115, 101, 116, 0, 1]),
+    ...section(10, [2, ...body([0x20, 1, 0xfb, 0x1a, 0xfb, 0x17, 0x6d,
+      0x20, 0, 0xfb, 6, 1, 0xfb, 0x1b, 0x0b]),
+    ...body([0x20, 0, 0xfb, 0x1a, 0xfb, 0x16, 1, 0x41, 0,
+      0x20, 1, 0xfb, 0x1a, 0xfb, 0x17, 0x6d, 0xfb, 0x0e, 1, 0x0b])]),
+  ]))).exports;
   const vectorType = vm.vm['core-vector-type'].value;
-  const emptyVector = publicVector(1, null);
+  const emptyVector = publicVectors.make(1, null);
   assert.equal(vm.vm['core-object-type'](emptyVector), vectorType);
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
-  for (const invalid of [publicVector(0, null), publicVector(1, 0), publicVector(1, packets.empty())])
+  const invalidVectors = [publicVectors.make(0, null), publicVectors.make(1, 0),
+    publicVectors.make(1, packets.empty()), packets.empty()];
+  for (const invalid of invalidVectors)
     rejectPacketOperation(() => vm.vm['native-vector-length-inline'](invalid));
   rejectPacketOperation(() => vm.vm[`core-read:${vectorType}`](emptyVector, 0));
   rejectPacketOperation(() => vm.vm[`core-set:${vectorType}`](emptyVector, 0, elements[0]));
-  rejectPacketOperation(() => vm.vm['native-vector-length-inline'](packets.empty()));
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
+  // Exercise the native access boundary directly. A foreign array of the
+  // canonical public type can still contain an invalid trailer or element.
+  for (const suffix of ['', '-constant']) {
+    const read = vm.vm['native-vector-ref' + suffix];
+    const write = vm.vm['native-vector-set' + suffix];
+    const vector = publicVectors.make(2, null);
+    const privateArray = packets.empty();
+    for (const invalid of invalidVectors) {
+      rejectPacketOperation(() => read(invalid, 0));
+      rejectPacketOperation(() => write(invalid, 0, elements[0]));
+    }
+    for (const outside of [-1, 1]) {
+      rejectPacketOperation(() => read(vector, outside));
+      rejectPacketOperation(() => write(vector, outside, elements[0]));
+    }
+    if (!suffix)
+      for (const invalid of [privateArray, {}, vm.javascript.makeInteger(1n << 64n)]) {
+        rejectPacketOperation(() => read(vector, invalid));
+        rejectPacketOperation(() => write(vector, invalid, elements[0]));
+      }
+    rejectPacketOperation(() => write(vector, 0, privateArray));
+    assert.equal(read(vector, 0), null);
+    publicVectors.set(vector, privateArray);
+    rejectPacketOperation(() => read(vector, 0));
+    assert.equal(write(vector, 0, elements[0]), elements[0]);
+    assert.equal(read(vector, 0), elements[0]);
+    assert.equal(vm.vm['core-vector-word'](vector), 0);
+  }
   check(`(let ((read-slot (compile-native '(lambda (v i) (declare (type simple-vector v) (type fixnum i))
                                            (svref v i))))
                (write-slot (compile-native '(lambda (v i x) (declare (type simple-vector v) (type fixnum i))

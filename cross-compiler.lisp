@@ -916,8 +916,9 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                  ((string= target "native-integer-flow-box")
                   (write-line "extern.convert_any call $native-integer-flow-object" out))
                  ((string= target "native-unbox-int64") (write-line "call $scalar-integer-value" out))
-                 ((string= target "native-vector-access-data") (write-line "call $vector-access-data" out))
-                 ((string= target "native-vector-constant-data") (write-line "call $vector-constant-data" out))
+                 ((member target '("native-vector-ref" "native-vector-ref-constant" "native-vector-set"
+                                   "native-vector-set-constant") :test #'equal)
+                  (format out "call $~A~%" (subseq target (length "native-"))))
                  ((string= target "native-vector-value") (write-line "call $checked-vector-value" out))
                  ((string= target "native-vector-length-inline") (write-line "call $vector-data call $vector-length call $int" out))
                  ((string= target "native-sbit-raw") (write-line "call $checked-sbit-raw" out))

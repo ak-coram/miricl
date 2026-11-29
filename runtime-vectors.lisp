@@ -5,8 +5,15 @@
   #@(i32.sub (array.len (local.get $data)) (i32.const 1)))
 
 (define-runtime-function $vector-data (($x (ref null any))) ((ref $vector))
-  (wat-fail-when #@(i32.eqz (call $vector-shape-p (local.get $x))) :malformed-form)
-  #@(ref.cast (ref $vector) (local.get $x)))
+  (:locals ($data (ref $vector)))
+  #@(block $invalid (result (ref null any))
+    (local.set $data (br_on_cast_fail $invalid (ref null any) (ref $vector) (local.get $x)))
+    (if (i32.ge_s (call $vector-shape-length (local.get $data)) (i32.const 0))
+      (then (return (local.get $data))))
+    (ref.null any))
+  #@(drop)
+  (wat-fail :malformed-form)
+  #@(unreachable))
 
 (define-runtime-function $vector-allocate (($size i32)) ((ref $vector))
   (wat-fail-when #@(i32.gt_u (local.get $size) (i32.const 536870910)) :allocation)
@@ -53,50 +60,87 @@
   (runtime-function-definition '$vector-reverse-in-place
     (wat-fragment (miricl-cross:runtime-kernel-wat '$vector-reverse-in-place 'miricl-runtime:reverse-simple-vector-in-place))))
 
-(define-runtime-function $vector-access-data
-    (($vector :nullable-object) ($index :nullable-object)) ((ref $vector))
-  (:locals ($length i32) ($wide i64) ($miss i32) ($data (ref $vector)))
-  #@(if (i32.ne (call $tag (local.get $vector)) (i32.const 34))
-    (then (call $type-fail (local.get $vector) (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
-      (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $data (call $vector-data (local.get $vector)))
-  #@(local.set $length (call $vector-length (local.get $data)))
-  #@(call $validate-bit-integer-layout (local.get $index))
-  #@(call $decode-scalar-integer (local.get $index))
-  #@(local.set $miss) #@(local.set $wide)
-  #@(if (i32.or (local.get $miss) (i64.ge_u (local.get $wide) (i64.extend_i32_u (local.get $length))))
-    (then (call $type-fail (local.get $index)
-      (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
-        (call $cons (call $int (i32.const 0))
-          (call $cons (call $cons (call $int (local.get $length)) (ref.null eq)) (ref.null eq))))
-      (i32.const ,(runtime-error-code :expected-designator)))))
+(define-runtime-function $vector-checked-data-length (($value (ref null any))) ((ref $vector) i32)
+  (:locals ($data (ref $vector)) ($length i32))
+  #@(block $wrong-type (result (ref null any))
+    (local.set $data (br_on_cast_fail $wrong-type (ref null any) (ref $vector) (local.get $value)))
+    (local.set $length (call $vector-shape-length (local.get $data)))
+    ,(wat-fail-when #@(i32.lt_s (local.get $length) (i32.const 0)) :malformed-form)
+    (return (local.get $data) (local.get $length)))
+  #@(drop)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
+  #@(call $type-fail (ref.cast (ref null eq) (local.get $value))
+    (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
+    (i32.const ,(runtime-error-code :expected-designator)))
+  #@(unreachable))
+
+(define-runtime-function $vector-index-error (($index :nullable-object) ($length i32)) ()
+  #@(call $type-fail (local.get $index)
+    (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
+      (call $cons (call $int (i32.const 0))
+        (call $cons (call $cons (call $int (local.get $length)) (ref.null eq)) (ref.null eq))))
+    (i32.const ,(runtime-error-code :expected-designator))))
+
+(define-runtime-function $vector-checked-index
+    (($vector (ref null any)) ($index (ref null any))) ((ref $vector) i32)
+  (:locals ($length i32) ($slot i32) ($wide i64) ($miss i32) ($data (ref $vector)))
+  #@(call $vector-checked-data-length (local.get $vector))
+  #@(local.set $length) #@(local.set $data)
+  ;; A physical i31 needs no boxed integer layout check. Keep the full
+  ;; validation path for canonical heap objects and foreign references.
+  #@(if (ref.test (ref i31) (local.get $index))
+    (then
+      (local.set $slot (i31.get_s (ref.cast (ref i31) (local.get $index))))
+      (if (i32.lt_u (local.get $slot) (local.get $length))
+        (then (return (local.get $data) (local.get $slot)))))
+    (else
+      (call $validate-bit-integer-layout (local.get $index))
+      (call $decode-scalar-integer (ref.cast (ref null eq) (local.get $index)))
+      (local.set $miss) (local.set $wide)
+      (if (i32.and (i32.eqz (local.get $miss)) (i64.lt_u (local.get $wide) (i64.extend_i32_u (local.get $length))))
+        (then (return (local.get $data) (i32.wrap_i64 (local.get $wide)))))))
+  #@(call $vector-index-error (ref.cast (ref null eq) (local.get $index)) (local.get $length))
+  #@(unreachable))
+
+(define-runtime-function $vector-constant-data (($vector (ref null any)) ($index i32)) ((ref $vector))
+  (:locals ($length i32) ($data (ref $vector)))
+  #@(call $vector-checked-data-length (local.get $vector))
+  #@(local.set $length) #@(local.set $data)
+  #@(if (i32.ge_u (local.get $index) (local.get $length))
+    (then (call $vector-index-error (call $int (local.get $index)) (local.get $length))))
   #@(local.get $data))
 
-(define-runtime-function $vector-constant-data (($value :nullable-object) ($index i32)) ((ref $vector))
-  ;; Compiler records have small constant slot numbers. Check both the
-  ;; physical representation and logical extent without boxing that subscript.
-  #@(if (call $vector-shape-p (local.get $value))
-    (then (if (i32.lt_u (local.get $index) (call $vector-length (ref.cast (ref $vector) (local.get $value))))
-      (then (return (ref.cast (ref $vector) (local.get $value)))))))
-  #@(return_call $vector-access-data (local.get $value) (call $int (local.get $index))))
-
-(define-runtime-function $checked-vector-value (($value :nullable-object)) (:nullable-object)
+(define-runtime-function $checked-vector-value (($value (ref null any))) (:nullable-object)
   (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
-  #@(local.get $value))
+  #@(ref.cast (ref null eq) (local.get $value)))
 
 (define-runtime-function $vector-slot (($data (ref $vector)) ($index i32)) (:nullable-object)
   (wat-fail-when #@(i32.ge_u (local.get $index) (call $vector-length (local.get $data))) :malformed-form)
   #@(call $checked-vector-value (array.get $vector (local.get $data) (local.get $index))))
 
-(define-runtime-function $vector-element
-    (($vector :nullable-object) ($index :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($data (ref $vector)) ($n i32))
-  #@(local.set $data (call $vector-access-data (local.get $vector) (local.get $index)))
-  #@(local.set $n (i32.wrap_i64 (call $scalar-integer-value (local.get $index))))
-  #@(if (local.get $write)
-    (then (array.set $vector (local.get $data) (local.get $n) (call $checked-vector-value (local.get $value)))
-      (return (local.get $value))))
-  #@(call $checked-vector-value (array.get $vector (local.get $data) (local.get $n))))
+(define-runtime-function $vector-ref (($vector (ref null any)) ($index (ref null any))) (:nullable-object)
+  #@(call $vector-checked-index (local.get $vector) (local.get $index))
+  #@(array.get $vector)
+  #@(call $checked-vector-value))
+
+(define-runtime-function $vector-ref-constant (($vector (ref null any)) ($index i32)) (:nullable-object)
+  #@(call $checked-vector-value
+    (array.get $vector (call $vector-constant-data (local.get $vector) (local.get $index)) (local.get $index))))
+
+(define-runtime-function $vector-set
+    (($vector (ref null any)) ($index (ref null any)) ($value (ref null any))) (:nullable-object)
+  (:locals ($checked :nullable-object))
+  #@(call $vector-checked-index (local.get $vector) (local.get $index))
+  #@(local.tee $checked (call $checked-vector-value (local.get $value)))
+  #@(array.set $vector)
+  #@(local.get $checked))
+
+(define-runtime-function $vector-set-constant
+    (($vector (ref null any)) ($index i32) ($value (ref null any))) (:nullable-object)
+  (:locals ($checked :nullable-object))
+  #@(array.set $vector (call $vector-constant-data (local.get $vector) (local.get $index))
+    (local.get $index) (local.tee $checked (call $checked-vector-value (local.get $value))))
+  #@(local.get $checked))
 
 (defun $vector-equalp-cl ()
   (runtime-function-definition '$vector-equalp-cl
@@ -159,5 +203,7 @@
 
 (define-runtime-section vector-runtime-wat ()
   ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
-  ($vector-access-data) ($vector-constant-data) ($checked-vector-value) ($vector-slot) ($vector-element) ($vector-equalp-cl) ($vector-equalp)
+  ($vector-checked-data-length) ($vector-index-error) ($vector-checked-index) ($vector-constant-data)
+  ($checked-vector-value) ($vector-slot) ($vector-ref) ($vector-ref-constant) ($vector-set) ($vector-set-constant)
+  ($vector-equalp-cl) ($vector-equalp)
   ($source-vector) ($read-vector) ($write-vector) ($print-vector))

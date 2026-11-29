@@ -208,8 +208,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ne-int64" (:i64 :i64) :object)
     ("native-array-octet-equality-region" (:object :i64 :i64 :i32) :i32)
     ("native-array-octet-equality-region-boxed" (:object :object :object :i32) :i32)
-    ("native-vector-access-data" (:object :object) :object)
-    ("native-vector-constant-data" (:object :i32) :object)
+    ("native-vector-ref" (:object :object) :object)
+    ("native-vector-ref-constant" (:object :i32) :object)
+    ("native-vector-set" (:object :object :object) :object)
+    ("native-vector-set-constant" (:object :i32 :object) :object)
     ("native-vector-value" (:object) :object)
     ("native-sbit-raw" (:object :object) :i64)
     ("native-sbit-ref-inline" (:object :object) :object)
@@ -2758,30 +2760,22 @@ exhausted work budgets keep every incoming value group."
                      (native-simple-vector-value-p (third inputs)) (native-integer-width (fourth inputs)))))
     (when (and width (<= width (if (zerop safety) 64 31))) width)))
 
-(defun emit-native-vector-access (vector index width &optional value)
-  ;; ARRAY.LEN includes the identity word. The shared boundary checks logical
-  ;; bounds on the original Lisp index before we narrow it for the instruction.
-  (setq *wasm-object-types* t)
+(defun emit-native-vector-access (vector index &optional value)
+  ;; Keep the original Lisp subscript for the checked dynamic path. The
+  ;; shared helpers access the slot only after validating the logical extent.
   (let* ((literal (hir-primary-constant index))
          (constant (typep literal '(integer 0 536870909))))
     (wasm-get vector)
-    (if constant
-        (progn (wasm-integer literal) (wasm-call "native-vector-constant-data"))
-        (progn (wasm-get index) (wasm-call "native-vector-access-data")))
-    (wasm-gc #x1a) (wasm-gc #x16 4)
-    (if constant (wasm-integer literal)
-        (progn (emit-native-unboxed-integer index width) (wasm-byte #xa7))))
-  (if value
-      (progn (wasm-get value) (wasm-call "native-vector-value")
-             (wasm-gc #x1a) (wasm-gc #x17 #x6d) (wasm-gc #x0e 4)
-             (wasm-get value))
-      (progn (wasm-gc #x0b 4) (wasm-gc #x1b) (wasm-call "native-vector-value"))))
+    (if constant (wasm-integer literal) (wasm-get index))
+    (when value (wasm-get value))
+    (wasm-call (cond (value (if constant "native-vector-set-constant" "native-vector-set"))
+                     (constant "native-vector-ref-constant")
+                     (t "native-vector-ref")))))
 
 (defun emit-native-vector-call (inputs &optional (safety 1))
-  (let ((width (native-vector-call-width inputs safety)))
-    (when width
-      (emit-native-vector-access (third inputs) (fourth inputs) width)
-      t)))
+  (when (native-vector-call-width inputs safety)
+    (emit-native-vector-access (third inputs) (fourth inputs))
+    t))
 
 (defun native-list-value-p (value)
   (declare (type simple-vector value))
@@ -3771,8 +3765,7 @@ exhausted work budgets keep every incoming value group."
   (compiler-statistic :optimization/inline-vector (if (= (length inputs) 5) :write :read))
   (let* ((setter (= (length inputs) 5))
          (operands (if setter (cdddr inputs) (cddr inputs))))
-    (emit-native-vector-access (first operands) (second operands)
-      (native-integer-width (second operands)) (and setter (third inputs)))))
+    (emit-native-vector-access (first operands) (second operands) (and setter (third inputs)))))
 
 (defun native-tail-forward-p (block)
   (declare (type simple-vector block))
