@@ -73,6 +73,29 @@ MULTIPLE-VALUE-BIND, VALUES, APPLY and other supported forms with their
 lexical semantics. The native bundle backend can reconstruct HIR without
 repeating source normalization.
 
+The runtime prepares generated destructuring binders when constructing a
+macro expander whose body has no source declarations. Each generated binder
+with a symbol-only ordinary lambda list and an OPTIONAL, KEY or AUX section
+uses the shared lambda normalizer once. Compound parameter specifications
+use the ordinary closure normalization path. Each expansion still creates the
+binder closure in the live lexical environment and evaluates defaults and
+binding forms for that invocation.
+
+An internal declaration identifies the prepared binder. The source closure
+constructor checks the declaration and binder shape before using it. It
+captures inherited DEBUG when the closure is created and applies stepping
+inside the generated LET* so the argument bindings are already visible on
+the first step. Binders with explicit source declarations retain their usual
+declaration processing. Guest HIR treats the internal declaration as inert,
+portable lambda compilation drops it after validation, and the host bootstrap
+adapter constructs an ordinary lambda for host HIR.
+
+Source function lookup reads the lexical spine after checking each link and
+binding's physical shape. It distinguishes ordinary function and macro
+bindings from SETF function bindings and detects cycles along the search.
+A lexical miss leaves macro and function lookup with the current global
+definitions.
+
 Source, macroexpansion results, public HIR and serialized inputs have checked
 boundaries. The relevant validators check form shape, finite spines, names,
 types, bounds, ownership, SSA dominance and control edges before unchecked
@@ -1313,6 +1336,20 @@ allocates the shell before filling the graph edges. A file registry
 entry holds the cached byte buffer, dirty flag and modification date
 beside its pathname and source text. Both subtypes have ordinary cons
 identity, traversal and mutation semantics.
+
+*** Equality and numeric comparison
+
+The native EQL entries check the representation of each incoming operand
+before identity can decide the result. The checked tags also select the
+comparison for distinct values. EQL and EQUAL share the handler for values
+of the same kind. EQUAL also compares compatible strings and bit vectors
+across storage layouts.
+
+Numeric comparison workers carry checked kinds through fixed binary calls,
+variadic comparison and compatible EQUALP comparisons. The ordered
+operators check for real operands and numeric equality accepts complex
+operands. The comparison workers retain exact integer and rational
+comparisons and the target's float handling.
 
 *** Simple vectors
 

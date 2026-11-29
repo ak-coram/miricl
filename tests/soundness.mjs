@@ -1058,6 +1058,19 @@ try {
     publicVectors.make(1, packets.empty()), packets.empty()];
   for (const invalid of invalidVectors)
     rejectPacketOperation(() => vm.vm['native-vector-length-inline'](invalid));
+  for (const [name, yes, no] of [
+    ['native-eql-test', 1, 0],
+    ['native-eql-inline', vm.javascript.true, null],
+  ]) {
+    const eql = vm.vm[name];
+    for (const invalid of [...invalidVectors, {}]) {
+      rejectPacketOperation(() => eql(invalid, emptyVector));
+      rejectPacketOperation(() => eql(emptyVector, invalid));
+      rejectPacketOperation(() => eql(invalid, invalid));
+    }
+    assert.equal(eql(emptyVector, emptyVector), yes);
+    assert.equal(eql(emptyVector, null), no);
+  }
   rejectPacketOperation(() => vm.vm[`core-read:${vectorType}`](emptyVector, 0));
   rejectPacketOperation(() => vm.vm[`core-set:${vectorType}`](emptyVector, 0, elements[0]));
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);

@@ -562,32 +562,36 @@
   ($numerator)
   ($denominator))
 
-(define-runtime-function $number
-    (($x :nullable-object))
-    (:object)
-  #@(if (i32.or (i32.lt_u (call $tag (local.get $x)) (i32.const 1))
-               (i32.gt_u (call $tag (local.get $x)) (i32.const 5)))
+(define-runtime-function $number-tag (($x :nullable-object)) (i32)
+  (:locals ($kind i32))
+  #@(if (i32.gt_u (i32.sub (local.tee $kind (call $tag (local.get $x))) (i32.const 1)) (i32.const 4))
       (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'number)))
         (i32.const ,(runtime-error-code :expected-number)))))
+  #@(local.get $kind))
+
+(define-runtime-function $number (($x :nullable-object)) (:object)
+  #@(drop (call $number-tag (local.get $x)))
   #@(ref.as_non_null (local.get $x)))
 
-(define-runtime-function $real
-    (($x :nullable-object))
-    (:object)
-  #@(drop (call $number (local.get $x)))
-  #@(if (i32.eq (call $tag (local.get $x)) (i32.const 5))
+(define-runtime-function $real-tag (($x :nullable-object)) (i32)
+  (:locals ($kind i32))
+  #@(if (i32.eq (local.tee $kind (call $number-tag (local.get $x))) (i32.const 5))
       (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'real)))
         (i32.const ,(runtime-error-code :expected-number)))))
+  #@(local.get $kind))
+
+(define-runtime-function $real (($x :nullable-object)) (:object)
+  #@(drop (call $real-tag (local.get $x)))
   #@(ref.as_non_null (local.get $x)))
 
-(define-runtime-function $to-float
-    (($x :object))
+(define-runtime-function $to-float-tagged
+    (($x :object) ($kind i32))
     (f64)
   (:locals ($f f64)
            ($i i32))
-  #@(if (i32.ge_u (call $tag (local.get $x)) (i32.const 3))
+  #@(if (i32.ge_u (local.get $kind) (i32.const 3))
       (then (return (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))
-  #@(if (i32.eq (call $tag (local.get $x)) (i32.const 2))
+  #@(if (i32.eq (local.get $kind) (i32.const 2))
       (then (return (f64.div (call $to-float (call $numerator (local.get $x)))
                             (call $to-float (call $denominator (local.get $x)))))))
   #@(if (call $scalar-integer-p (local.get $x))
@@ -600,6 +604,9 @@
                           (f64.convert_i32_u (call $digit (local.get $x) (local.get $i)))))
     (br $next)))
   #@(f64.mul (local.get $f) (f64.convert_i32_s (call $value-n (local.get $x)))))
+
+(define-runtime-function $to-float (($x :object)) (f64)
+  #@(return_call $to-float-tagged (local.get $x) (call $tag (local.get $x))))
 
 (define-runtime-function $pow2
     (($bits i32))
@@ -755,8 +762,11 @@
                   :f #@(call $checked-float (local.get $kind) (local.get $f))))
 
 (define-runtime-section float-runtime-wat ()
+  ($number-tag)
   ($number)
+  ($real-tag)
   ($real)
+  ($to-float-tagged)
   ($to-float)
   ($pow2)
   ($bitlength)
@@ -1071,80 +1081,90 @@
       (call $real-op (i32.const 1) (call $real-op (i32.const 2) (local.get $ai) (local.get $br))
                                  (call $real-op (i32.const 2) (local.get $ar) (local.get $bi))) (local.get $den))))
 
-(define-runtime-function $comparison-floatp (($x :object)) (i32)
+(define-runtime-function $comparison-floatp (($x :object) ($kind i32)) (i32)
   ;; Every stored float is exactly representable as f64. Three base-2^15
   ;; integer digits also fit exactly; larger integers retain rational comparison.
-  #@(if (i32.ge_u (call $tag (local.get $x)) (i32.const 3))
+  #@(if (i32.ge_u (local.get $kind) (i32.const 3))
     (then (return (i32.const 1))))
-  #@(if (i32.eq (call $tag (local.get $x)) (i32.const 1))
+  #@(if (i32.eq (local.get $kind) (i32.const 1))
     (then (return (i32.le_u (call $integer-length (ref.as_non_null (local.get $x))) (i32.const 3)))))
   #@(i32.const 0))
 
-(define-runtime-function $compare
-    (($a :nullable-object) ($b :nullable-object))
+(define-runtime-function $compare-rationally (($a :object) ($b :object)) (i32)
+  #@(local.set $a (call $rational (local.get $a)))
+  #@(local.set $b (call $rational (local.get $b)))
+  #@(call $value-n (call $iadd
+    (call $imul (call $numerator (local.get $a)) (call $denominator (local.get $b)))
+    (call $negative (call $imul (call $numerator (local.get $b)) (call $denominator (local.get $a)))))))
+
+(define-runtime-function $compare-reals-tagged
+    (($a :object) ($b :object) ($tag-a i32) ($tag-b i32))
     (i32)
-  (:locals ($ar :object)
-           ($br :object)
-           ($difference :object) ($sign-a i32) ($sign-b i32) ($x f64) ($y f64))
-  #@(local.set $ar (call $real (local.get $a)))
-  #@(local.set $br (call $real (local.get $b)))
-  #@(if (i32.and (i32.eq (call $tag (local.get $ar)) (i32.const 1))
-                 (i32.eq (call $tag (local.get $br)) (i32.const 1)))
+  (:locals ($sign-a i32) ($sign-b i32) ($x f64) ($y f64))
+  #@(if (i32.and (i32.eq (local.get $tag-a) (i32.const 1))
+                 (i32.eq (local.get $tag-b) (i32.const 1)))
     (then
-      (if (i32.and (call $scalar-integer-p (local.get $ar)) (call $scalar-integer-p (local.get $br)))
+      (if (i32.and (call $scalar-integer-p (local.get $a)) (call $scalar-integer-p (local.get $b)))
         (then (return (i32.sub
-          (i64.gt_s (call $scalar-integer-value (local.get $ar)) (call $scalar-integer-value (local.get $br)))
-          (i64.lt_s (call $scalar-integer-value (local.get $ar)) (call $scalar-integer-value (local.get $br)))))))
-      (local.set $sign-a (call $value-n (local.get $ar)))
-      (local.set $sign-b (call $value-n (local.get $br)))
+          (i64.gt_s (call $scalar-integer-value (local.get $a)) (call $scalar-integer-value (local.get $b)))
+          (i64.lt_s (call $scalar-integer-value (local.get $a)) (call $scalar-integer-value (local.get $b)))))))
+      (local.set $sign-a (call $value-n (local.get $a)))
+      (local.set $sign-b (call $value-n (local.get $b)))
       (if (i32.ne (local.get $sign-a) (local.get $sign-b))
         (then (return (i32.sub (local.get $sign-a) (local.get $sign-b)))))
-      (return (i32.mul (local.get $sign-a) (call $cmpabs (local.get $ar) (local.get $br))))))
-  #@(if (i32.and (call $comparison-floatp (local.get $ar)) (call $comparison-floatp (local.get $br)))
+      (return (i32.mul (local.get $sign-a) (call $cmpabs (local.get $a) (local.get $b))))))
+  #@(if (i32.and (call $comparison-floatp (local.get $a) (local.get $tag-a))
+                 (call $comparison-floatp (local.get $b) (local.get $tag-b)))
     (then
-      (local.set $x (call $to-float (local.get $ar)))
-      (local.set $y (call $to-float (local.get $br)))
+      (local.set $x (call $to-float-tagged (local.get $a) (local.get $tag-a)))
+      (local.set $y (call $to-float-tagged (local.get $b) (local.get $tag-b)))
       (return (i32.sub (f64.gt (local.get $x) (local.get $y)) (f64.lt (local.get $x) (local.get $y))))))
-  #@(local.set $ar (call $rational (local.get $ar)))
-  #@(local.set $br (call $rational (local.get $br)))
-  #@(local.set $difference (call $iadd
-    (call $imul (call $numerator (local.get $ar)) (call $denominator (local.get $br)))
-    (call $negative (call $imul (call $numerator (local.get $br)) (call $denominator (local.get $ar))))))
-  #@(call $value-n (local.get $difference)))
+  #@(return_call $compare-rationally (local.get $a) (local.get $b)))
+
+(define-runtime-function $compare (($a :nullable-object) ($b :nullable-object)) (i32)
+  (:locals ($tag-a i32) ($tag-b i32))
+  #@(local.set $tag-a (call $real-tag (local.get $a)))
+  #@(local.set $tag-b (call $real-tag (local.get $b)))
+  #@(return_call $compare-reals-tagged
+    (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $tag-a) (local.get $tag-b)))
 
 (define-runtime-function $finite-float-value-p (($value f64)) (i32)
   #@(f64.lt (f64.abs (local.get $value)) (f64.const inf)))
 
-(define-runtime-function $equal
-    (($a :nullable-object) ($b :nullable-object))
+(define-runtime-function $numeric-equal-tagged
+    (($a :object) ($b :object) ($tag-a i32) ($tag-b i32))
     (i32)
-  (:locals ($tag-a i32) ($tag-b i32) ($float f64))
-  #@(drop (call $number (local.get $a)))
-  #@(drop (call $number (local.get $b)))
-  #@(local.set $tag-a (call $tag (local.get $a)))
-  #@(local.set $tag-b (call $tag (local.get $b)))
+  (:locals ($float f64))
   #@(if (i32.or (i32.eq (local.get $tag-a) (i32.const 5))
               (i32.eq (local.get $tag-b) (i32.const 5)))
       (then (return (i32.and
-        (call $equal (call $part (ref.as_non_null (local.get $a)) (i32.const 0))
-                     (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
-        (call $equal (call $part (ref.as_non_null (local.get $a)) (i32.const 1))
-                     (call $part (ref.as_non_null (local.get $b)) (i32.const 1)))))))
+        (call $equal (call $part (local.get $a) (i32.const 0))
+                     (call $part (local.get $b) (i32.const 0)))
+        (call $equal (call $part (local.get $a) (i32.const 1))
+                     (call $part (local.get $b) (i32.const 1)))))))
   ;; BITS-FLOAT can supply values outside ordinary CL arithmetic. A NaN
   ;; is unordered, and an infinity can equal only another float of that sign.
   #@(if (i32.or (i32.ge_u (local.get $tag-a) (i32.const 3))
                 (i32.ge_u (local.get $tag-b) (i32.const 3)))
     (then
-      (if (i32.and (call $comparison-floatp (ref.as_non_null (local.get $a)))
-                   (call $comparison-floatp (ref.as_non_null (local.get $b))))
-        (then (return (f64.eq (call $to-float (ref.as_non_null (local.get $a)))
-                             (call $to-float (ref.as_non_null (local.get $b)))))))
+      (if (i32.and (call $comparison-floatp (local.get $a) (local.get $tag-a))
+                   (call $comparison-floatp (local.get $b) (local.get $tag-b)))
+        (then (return (f64.eq (call $to-float-tagged (local.get $a) (local.get $tag-a))
+                             (call $to-float-tagged (local.get $b) (local.get $tag-b))))))
       (local.set $float (struct.get $obj $f (ref.cast (ref $obj)
         (select (result (ref null eq)) (local.get $a) (local.get $b)
           (i32.ge_u (local.get $tag-a) (i32.const 3))))))
       (if (i32.eqz (call $finite-float-value-p (local.get $float)))
-        (then (return (i32.const 0))))))
-  #@(i32.eqz (call $compare (local.get $a) (local.get $b))))
+        (then (return (i32.const 0))))
+      (return (i32.eqz (call $compare-rationally (local.get $a) (local.get $b))))))
+  #@(i32.eqz (call $compare-reals-tagged (local.get $a) (local.get $b) (local.get $tag-a) (local.get $tag-b))))
+
+(define-runtime-function $equal (($a :nullable-object) ($b :nullable-object)) (i32)
+  (:locals ($tag-a i32) ($tag-b i32))
+  #@(local.set $tag-a (call $number-tag (local.get $a)))
+  #@(local.set $tag-b (call $number-tag (local.get $b)))
+  #@(return_call $numeric-equal-tagged
+    (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $tag-a) (local.get $tag-b)))
 
 (define-runtime-function $extremum (($args :nullable-object) ($minimum i32)) (:nullable-object)
   (:locals ($result :object) ($candidate :object) ($comparison i32))
@@ -1190,5 +1210,7 @@
   ($complex)
   ($op) ($expt-one)
   ($comparison-floatp)
+  ($compare-rationally)
+  ($compare-reals-tagged)
   ($compare)
-  ($finite-float-value-p) ($equal) ($extremum) ($oddp-native))
+  ($finite-float-value-p) ($numeric-equal-tagged) ($equal) ($extremum) ($oddp-native))

@@ -2,7 +2,8 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-;; Lexical function bindings have their own namespace (tags 30/31).
+;; Lexical functions and macros share a namespace (tags 30/31), with a
+;; separate namespace for SETF functions (tag 32).
 (define-runtime-function $lexical-function (($name :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($setf i32))
   #@(if (i32.eq (call $tag (local.get $name)) (i32.const 7))
@@ -10,17 +11,39 @@
   #@(call $lexical-function-id (call $id (local.get $name)) (local.get $env) (local.get $setf)))
 
 (define-runtime-function $lexical-function-id (($id i32) ($env :nullable-object) ($setf i32)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($tag i32))
-  #@(block $done (loop $next
-    (br_if $done (ref.is_null (local.get $env)))
-    (local.set $binding (call $car (local.get $env)))
-    (local.set $tag (call $tag (local.get $binding)))
-    (if (i32.le_u (i32.sub (local.get $tag) (i32.const 30)) (i32.const 2))
-      (then (if (i32.and (i32.eq (call $value-n (local.get $binding)) (local.get $id))
-                   (i32.eq (i32.eq (local.get $tag) (i32.const 32)) (i32.ne (local.get $setf) (i32.const 0))))
-        (then (return (local.get $binding))))))
-    (local.set $env (call $cdr (local.get $env))) (br $next)))
-  #@(ref.null eq))
+  (:locals ($link (ref $cons)) ($binding (ref $obj)) ($tag i32)
+           ($cursor :nullable-object) ($anchor :nullable-object) ($span i64) ($remaining i64))
+  ;; Environments can reach Lisp callbacks. Check the actual shapes and use
+  ;; Brent's cycle detection without reading any link's CDR a second time.
+  #@(local.set $cursor (local.get $env))
+  #@(local.set $anchor (local.get $env))
+  #@(local.set $span (i64.const 1))
+  #@(local.set $remaining (i64.const 1))
+  #@(block $invalid (result (ref null eq))
+    (loop $next
+      (if (ref.is_null (local.get $cursor)) (then (return (ref.null eq))))
+      (local.set $link (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $cursor)))
+      (local.set $binding (br_on_cast_fail $invalid (ref null eq) (ref $obj)
+        (struct.get $cons $car (local.get $link))))
+      (local.set $tag (i32.and (struct.get $obj $tag (local.get $binding)) (i32.const 63)))
+      (if (i32.le_u (i32.sub (local.get $tag) (i32.const 30)) (i32.const 2))
+        (then (if (i32.and (i32.eq (struct.get $obj $n (local.get $binding)) (local.get $id))
+                     (i32.eq (i32.eq (local.get $tag) (i32.const 32)) (i32.ne (local.get $setf) (i32.const 0))))
+          (then (return (local.get $binding)))))
+        (else (if (i32.and (i32.ne (local.get $tag) (i32.const 9)) (i32.ne (local.get $tag) (i32.const 33)))
+          (then (br $invalid (local.get $binding))))))
+      (local.set $cursor (struct.get $cons $cdr (local.get $link)))
+      (if (ref.eq (local.get $cursor) (local.get $anchor))
+        (then (br $invalid (local.get $env))))
+      (if (i64.eqz (local.tee $remaining (i64.sub (local.get $remaining) (i64.const 1))))
+        (then
+          (local.set $anchor (local.get $cursor))
+          (local.set $remaining (local.tee $span (i64.shl (local.get $span) (i64.const 1))))))
+      (br $next))
+    (unreachable))
+  #@(call $hir-invalid
+    ,(wat-text-literal "invalid or circular lexical function environment"))
+  #@(unreachable))
 
 (define-runtime-function $macro-function (($name :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object) ($id i32))

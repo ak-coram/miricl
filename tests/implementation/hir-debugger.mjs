@@ -197,6 +197,34 @@ const cases = [
 ['malformed default debug eval and recovery', `(progn (setq miricl-compiler:*compile-evaluations* :interpreted) (let ((form (list 'progn nil))) (setf (second form) form)
  (list (handler-case (eval (list 'locally '(declare (optimize (debug 3))) form))
    (program-error (c) (not (null (princ-to-string c))))) (eval '(+ 20 22)))))`, '(T 42)\n'],
+['macro argument bindings are visible at the first step under inherited DEBUG', `(let ((inherited (gensym)) (suppressed (gensym)))
+ (unwind-protect
+  (progn
+   (eval \`(locally (declare (optimize (debug 3)))
+     (defmacro ,inherited (&optional value)
+       (list 'quote (list :macro-debug-body value)))
+     (defmacro ,suppressed (&optional value)
+       (declare (optimize (debug 0)))
+       (list 'quote (list :macro-debug-body value)))))
+   (flet ((check (name argument step-p)
+            (let ((first-locals nil) (body-frames nil))
+             (and (let ((miricl-debugger:*step-hook*
+                          (lambda (frame)
+                           (unless (assoc frame first-locals :test #'eq)
+                            (push (cons frame (miricl-debugger:frame-locals frame)) first-locals))
+                           (let ((form (miricl-debugger:frame-form frame)))
+                            (when (and (consp form) (eq (car form) 'list) (eq (cadr form) :macro-debug-body))
+                             (pushnew frame body-frames :test #'eq))))))
+                    (equal (macroexpand-1 (list name argument)) (list 'quote (list :macro-debug-body argument))))
+                  (if step-p
+                      (some (lambda (frame)
+                              (let ((locals (cdr (assoc frame first-locals :test #'eq))))
+                               (eql argument (cdr (assoc 'value locals)))))
+                            body-frames)
+                      (null body-frames))))))
+    (list (check inherited 41 t) (check suppressed 42 nil))))
+  (fmakunbound inherited)
+  (fmakunbound suppressed)))`, '(T T)\n'],
 ['malformed macro syntax and recovery', `(progn (setq miricl-compiler:*compile-evaluations* :interpreted)
  (let ((parameters (list nil)) (definitions (list '(bad () 1))))
   (setf (car parameters) parameters (cdr definitions) definitions)
@@ -273,7 +301,9 @@ try {
     assert.equal(evaluate(`(let ((bad nil)) ${setup}
       (list (handler-case (miricl-compiler::compiler-primitive 48 bad)
               (error (condition) (not (null (princ-to-string condition)))))
-            (funcall (compile nil '(lambda () 42)))))`), '(T 42)\n');
+            (handler-case (progn (macro-function (gensym) bad) nil)
+              (error (condition) (not (null (princ-to-string condition)))))
+            (funcall (compile nil '(lambda () 42)))))`), '(T T 42)\n');
   }
   console.log('HIR debugger: malformed lexical environments reject with recovery.');
 

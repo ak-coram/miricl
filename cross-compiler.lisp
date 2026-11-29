@@ -88,7 +88,13 @@ ADAPTERS explicitly implements the target primitives used by the constructor."
                        (loop for form = (read stream nil stream) until (eq form stream)
                          when (and (consp form) (eq (first form) 'defun) (member (second form) names))
                            collect form))))
-           (adapters (list (cons 'miricl::%member (lambda (item list) (member item list :test #'eq))))))
+           (adapters (list (cons 'miricl::%member (lambda (item list) (member item list :test #'eq)))
+                           ;; Only interpreted guest closures use the prepared
+                           ;; binder. Host HIR keeps the ordinary lambda list.
+                           (cons 'miricl::%destructuring-lambda-form
+                             (lambda (params body prepare)
+                               (declare (ignore prepare))
+                               (list* 'lambda params body))))))
       (unless (= (length source) (length names)) (error "Missing target destructuring constructor source."))
       (setf *bootstrap-destructuring-expander*
               (bootstrap-source-constructor source 'miricl::%destructuring-form adapters)

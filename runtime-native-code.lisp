@@ -1588,13 +1588,27 @@
   (:export-raw "native-eq-test")
   #@(ref.eq ,(native-object '(local.get $left)) ,(native-object '(local.get $right))))
 
-(define-runtime-function $native-eql-inline (($left externref) ($right externref)) (externref)
-  (:export-raw "native-eql-inline")
-  #@(extern.convert_any (call $bool (call $eql ,(native-object '(local.get $left)) ,(native-object '(local.get $right))))))
-
 (define-runtime-function $native-eql-test (($left externref) ($right externref)) (i32)
   (:export-raw "native-eql-test")
-  #@(call $eql ,(native-object '(local.get $left)) ,(native-object '(local.get $right))))
+  (:locals ($a :nullable-object) ($b :nullable-object) ($kind i32))
+  ;; The EQ casts reject foreign references. TAG checks the Lisp shapes,
+  ;; including when both operands are the same reference.
+  #@(block $malformed (result (ref null any))
+    (local.set $a (br_on_cast_fail $malformed (ref null any) (ref null eq)
+      (any.convert_extern (local.get $left))))
+    (local.set $kind (call $tag (local.get $a)))
+    (local.set $b (br_on_cast_fail $malformed (ref null any) (ref null eq)
+      (any.convert_extern (local.get $right))))
+    (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+    (if (i32.ne (local.get $kind) (call $tag (local.get $b))) (then (return (i32.const 0))))
+    (return_call $eql-same-tag (local.get $a) (local.get $b) (local.get $kind)))
+  #@(drop)
+  (wat-fail :malformed-form)
+  #@(unreachable))
+
+(define-runtime-function $native-eql-inline (($left externref) ($right externref)) (externref)
+  (:export-raw "native-eql-inline")
+  #@(extern.convert_any (call $bool (call $native-eql-test (local.get $left) (local.get $right)))))
 
 (define-runtime-function $native-length-inline (($sequence externref)) (externref)
   (:export-raw "native-length-inline")
@@ -3318,7 +3332,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (native-fixed-vector-call-wat 2)
   (wat-symbol-case #@(local.get $id)
     (eq #@(return (extern.convert_any (call $bool (ref.eq (local.get $a) (local.get $b))))))
-    (eql #@(return (extern.convert_any (call $bool (call $eql (local.get $a) (local.get $b))))))
+    (eql #@(return (extern.convert_any (call $bool
+      (if (result i32) (ref.eq (local.get $a) (local.get $b))
+        (then (i32.const 1))
+        (else (if (result i32) (i32.eq (local.get $at) (local.get $bt))
+          (then (call $eql-same-tag (local.get $a) (local.get $b) (local.get $at)))
+          (else (i32.const 0)))))))))
     (string= #@(return (extern.convert_any (call $bool (call $string-equal
       (call $string-contents (call $string-designator (local.get $a)))
       (call $string-contents (call $string-designator (local.get $b))))))))
@@ -3326,7 +3345,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       #@(if (i32.and (i32.le_u (i32.sub (local.get $at) (i32.const 1)) (i32.const 4))
                      (i32.le_u (i32.sub (local.get $bt) (i32.const 1)) (i32.const 4)))
         (then (return (extern.convert_any (call $bool
-          (i32.xor (call $equal (local.get $a) (local.get $b))
+          (i32.xor (call $numeric-equal-tagged
+            (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $at) (local.get $bt))
             (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=))))))))))
     (cons #@(return (extern.convert_any (call $cons (local.get $a) (local.get $b)))))
     (list #@(return (extern.convert_any
@@ -3383,7 +3403,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       #@(if (i32.and (i32.le_u (i32.sub (local.get $at) (i32.const 1)) (i32.const 3))
                      (i32.le_u (i32.sub (local.get $bt) (i32.const 1)) (i32.const 3)))
         (then
-          (local.set $cmp (call $compare (local.get $a) (local.get $b)))
+          (local.set $cmp (call $compare-reals-tagged
+            (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $at) (local.get $bt)))
           (return (extern.convert_any (call $bool
             (if (result i32) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '<)))
               (then (i32.lt_s (local.get $cmp) (i32.const 0)))

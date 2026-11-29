@@ -283,7 +283,7 @@
              (dynamic-extent
               (dolist (name (cdr declaration))
                 (push (if (consp name) (list 'function (hir-code-name (second name))) name) extent)))
-             ((optimize ignore ignorable declaration))
+             ((optimize ignore ignorable declaration miricl::%prepared-destructure))
              (otherwise
               ;; Proclaimed declaration names are not shorthand type names.
               ;; Share the runtime's metadata without consulting host types.

@@ -344,6 +344,10 @@
   (when (fboundp 'miricl-compiler::compiler-lambda-list)
     (miricl-compiler::compiler-lambda-list params)
     (miricl-compiler::compiler-body body))
+  ;; Portable lambda compilation already normalizes before closure capture.
+  ;; Preserve that path's ordinary DEBUG contour for prepared source binders.
+  (when (equal (car body) '(declare (%prepared-destructure)))
+    (setq body (cdr body)))
   (when (intersection params '(&optional &key &aux))
     (let ((normalized (%normalize-lambda params body)))
       (setq params (car normalized) body (cadr normalized))))

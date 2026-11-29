@@ -320,8 +320,15 @@
             (t (setq scanning nil))))
     (append (if doc (list doc) nil) (reverse decls)
       (list (list* 'block (if (symbolp name) name (cadr name)) body)))))
-(defun %destructure-lambda (params whole environment body &optional type-defaults)
-  (let ((ordinary nil) (bindings nil) (prefix nil) (whole-bindings nil) (mode nil))
+(defun %destructuring-lambda-form (params body prepare)
+  (if prepare
+      (let ((normalized (%normalize-lambda params body)))
+        (list* 'lambda (car normalized) (list 'declare (list '%prepared-destructure))
+               (cadr normalized)))
+      (list* 'lambda params body)))
+(defun %destructure-lambda (params whole environment body &optional type-defaults prepare)
+  (let ((ordinary nil) (bindings nil) (prefix nil) (whole-bindings nil) (mode nil)
+        (normalize nil))
     (%%while (consp params)
       (let ((spec (pop params)))
         (cond
@@ -335,7 +342,8 @@
           ((eq spec '&environment) (push (list (pop params) environment) prefix))
           ((or (eq spec '&body) (eq spec '&rest)) (push '&rest ordinary) (setq mode '&rest))
           ((%member spec '(&optional &key &aux &allow-other-keys))
-           (push spec ordinary) (unless (eq spec '&allow-other-keys) (setq mode spec)))
+           (push spec ordinary)
+           (unless (eq spec '&allow-other-keys) (setq mode spec normalize t)))
           (t
            (let* ((compound (and (%member mode '(&optional &key &aux)) (consp spec)))
                   (target (if compound (car spec) spec))
@@ -378,9 +386,13 @@
              (list 'if value (list 'error (list 'quote 'program-error))
                    (cons 'locally body)))
             ((listp target)
-             (list '%%apply (list 'function (%destructure-lambda target value environment body type-defaults)) value))
+             (list '%%apply (list 'function
+               (%destructure-lambda target value environment body type-defaults prepare)) value))
             (t (list* 'let (list (list target value)) body)))))))
-    (let ((function (list* 'lambda (reverse ordinary) body)))
+    ;; Only the generated body envelope and a symbol-only ordinary spine
+    ;; belong to this constructor. A compound spec can share its source tail.
+    (let ((function (%destructuring-lambda-form (reverse ordinary) body
+                     (and prepare normalize (every #'symbolp ordinary)))))
       (if prefix
         (let* ((args (gensym)) (call (list '%%apply (list 'function function) args)))
           ;; &WHOLE bindings, including patterns, precede parameter defaults.
@@ -388,7 +400,7 @@
             (let ((binding (pop whole-bindings)))
               (setq call (list '%%apply
                 (list 'function (%destructure-lambda (car binding) (cadr binding)
-                                  environment (list call) type-defaults))
+                                  environment (list call) type-defaults prepare))
                 (cadr binding)))))
           (list 'lambda (list '&rest args)
             (list 'let* (reverse prefix) call)))
@@ -404,7 +416,8 @@
     (when (and (cdr parsed) (stringp (car parsed))) (setq doc (pop parsed)))
     (list* 'lambda (list whole environment)
       (append (if doc (list doc) nil)
-        (list (list '%%apply (list 'function (%destructure-lambda params whole environment parsed))
+        (list (list '%%apply (list 'function
+          (%destructure-lambda params whole environment parsed nil (eq (caar parsed) 'block)))
           (list 'cdr whole)))))))
 (defun %deftype-lambda (name params body)
   (let ((whole (gensym)) (environment (gensym)))
