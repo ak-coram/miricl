@@ -1,4 +1,4 @@
-;;;; Lexical variables share mutable cells; cell n=2 denotes a symbol macro.
+;;;; Lexical variables and closures share mutable binding cells.
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
@@ -34,21 +34,71 @@
     (local.set $env (struct.get $obj $b (ref.cast (ref $obj) (local.get $env)))) (br $next)))
   #@(ref.null eq))
 
+;; A two-element simple vector participates in the normal Lisp graph codecs.
+;; Its immediate header identifies the record and encodes bound (0), unbound
+;; (1), symbol macro (2), or constant (3). No symbol lookup is needed during
+;; bootstrap. The second slot holds the value, including NIL.
+(defconstant +cell-header+ #x43454c0)
+
+(define-runtime-function $make-cell (($state i32) ($value :nullable-object)) (:object)
+  #@(call $vector-new (array.new_fixed $objects 2
+    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))) (local.get $value))))
+
+(define-runtime-function $cell-state (($cell :nullable-object)) (i32)
+  (:locals ($header :nullable-object) ($number i64) ($miss i32))
+  #@(local.set $header (array.get $objects (call $vector-data (local.get $cell)) (i32.const 0)))
+  #@(if (ref.test (ref i31) (local.get $header))
+    (then (return (i32.sub (i31.get_u (ref.cast (ref i31) (local.get $header))) (i32.const ,+cell-header+)))))
+  ;; File compilation externalizes integers by value; a restored header can
+  ;; have the boxed integer representation. Check all 64 bits before narrowing.
+  #@(call $decode-scalar-integer (local.get $header))
+  #@(local.set $miss) #@(local.set $number)
+  #@(local.set $number (i64.sub (local.get $number) (i64.const ,+cell-header+)))
+  #@(if (result i32) (i32.or (local.get $miss) (i64.gt_u (local.get $number) (i64.const 3)))
+    (then (i32.const -1)) (else (i32.wrap_i64 (local.get $number)))))
+
+(define-runtime-function $cell-record-p (($cell :nullable-object)) (i32)
+  (:locals ($data (ref $objects)) ($value :nullable-object))
+  #@(if (i32.eqz (ref.test (ref $vector) (local.get $cell))) (then (return (i32.const 0))))
+  #@(if (i32.ne (call $tag (local.get $cell)) (i32.const 34)) (then (return (i32.const 0))))
+  #@(local.set $data (call $vector-data (local.get $cell)))
+  #@(if (i32.ne (array.len (local.get $data)) (i32.const 2)) (then (return (i32.const 0))))
+  #@(local.set $value (array.get $objects (local.get $data) (i32.const 1)))
+  #@(i32.and (i32.le_u (call $cell-state (local.get $cell)) (i32.const 3))
+    (i32.or (ref.test (ref null $obj) (local.get $value)) (ref.test (ref i31) (local.get $value)))))
+
+;; Only a bound, writable location can be imported as a live lexical variable.
+(define-runtime-function $cell-p (($cell :nullable-object)) (i32)
+  #@(if (result i32) (call $cell-record-p (local.get $cell))
+    (then (i32.eqz (call $cell-state (local.get $cell)))) (else (i32.const 0))))
+
+(define-runtime-function $require-cell (($cell :nullable-object)) (:object)
+  (wat-fail-when #@(i32.eqz (call $cell-p (local.get $cell))) :malformed-form)
+  #@(ref.as_non_null (local.get $cell)))
+
+(define-runtime-function $cell-value (($cell :nullable-object)) (:nullable-object)
+  #@(array.get $objects (call $vector-data (local.get $cell)) (i32.const 1)))
+
+(define-runtime-function $set-cell-value (($cell :nullable-object) ($value :nullable-object)) ()
+  #@(array.set $objects (call $vector-data (local.get $cell)) (i32.const 1) (local.get $value)))
+
+(define-runtime-function $set-cell-state (($cell :nullable-object) ($state i32)) ()
+  #@(array.set $objects (call $vector-data (local.get $cell)) (i32.const 0)
+    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state)))))
+
 (define-runtime-function $bind
     (($env :nullable-object) ($name :nullable-object) ($value :nullable-object))
     (:object)
   #@(call $check-variable (local.get $name))
   #@(call $cons (call $environment-binding (i32.const 9) (call $id (local.get $name))
-    ;; The existing cell's spare C slot keeps the binding's symbol available to
-    ;; the interpreter debugger, without allocating or registering a name map.
-    (call $node (i32.const 7) (i32.const 0) (local.get $value) (ref.null eq) (local.get $name))
+    (call $make-cell (i32.const 0) (local.get $value))
     (call $symbol (i32.const 1))
     (call $bool (call $specialp (local.get $name))) (local.get $name)) (local.get $env)))
 
 (define-runtime-function $binding-value
     (($binding :nullable-object))
     (:nullable-object)
-  #@(struct.get $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
+  #@(call $cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
 
 (define-runtime-function $lookup
     (($env :nullable-object) ($name :nullable-object))
@@ -59,7 +109,7 @@
       (then (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
                 ;; The symbol-macro path returns; otherwise no callback or
                 ;; checkpoint can change the cell before its unbound test.
-                (then (if (i32.eq (local.tee $state (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))) (i32.const 2))
+                (then (if (i32.eq (local.tee $state (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))) (i32.const 2))
                         (then (return (call $evaluate-in-environment (call $macroexpand-1 (local.get $name) (local.get $env)) (local.get $env)))))
                       ,(wat-fail-when #@(local.get $state) :unbound-variable)
                       (return (call $binding-value (local.get $binding)))))
@@ -83,8 +133,8 @@
       (then (call $check-type (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
             (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
                 (then
-                      (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (local.get $value))
-                      (struct.set $obj $n (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 0)) (return)))))
+                      (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (local.get $value))
+                      (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0)) (return)))))
   #@(drop (call $set-symbol-value (local.get $name) (local.get $value))))
 
 (define-runtime-function $declare-special
@@ -181,7 +231,7 @@
                 (local.get $type) (call $symbol (i32.const 1)) (call $car (local.get $names))) (local.get $env)))
               (local.set $names (call $cdr (local.get $names))) (br $name)))))
       (if (i32.eqz (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
-        (then (if (i32.eq (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 2))
+        (then (if (i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 2))
           (then
             (local.set $env (call $cons (call $make-symbol-macro-binding (call $car (local.get $names))
               (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'the)))
@@ -191,7 +241,7 @@
       ;; An unbound special has no value to constrain. Free SPECIAL
       ;; declarations deliberately carry no lexical value cell.
       (if (i32.eqz (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
-        (then (if (i32.eqz (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
+        (then (if (i32.eqz (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
           (then (call $check-type (call $binding-value (local.get $binding)) (local.get $type))))))
       (local.set $env (call $cons
         (call $environment-binding (i32.const 9) (call $value-n (local.get $binding))
@@ -208,6 +258,7 @@
   #@(global $variables (mut (ref null eq)) (ref.null eq))
   ($find)
   ($environment-binding)
+  ($make-cell) ($cell-state) ($cell-record-p) ($cell-p) ($require-cell) ($cell-value) ($set-cell-value) ($set-cell-state)
   ($bind)
   ($binding-value)
   ($lookup)

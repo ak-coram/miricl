@@ -271,6 +271,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-cons2" (:object :object :object) :object)
     ("native-list2" (:object :object) :object)
     ("native-cell" (:object) :object)
+    ("native-cell-read" (:object) :object)
     ("native-primary" (:object) :object)
     ("native-cell-write" (:object :object) :object)
     ("native-call" (:object :object :object) :object)
@@ -4243,7 +4244,7 @@ exhausted work budgets keep every incoming value group."
       (wasm-get (first inputs))
       (when (and (eq (hir-instruction-opcode instruction) :cell-read)
                  (not (native-value-slot *wasm-local-cells* (first inputs))))
-        (wasm-call "native-primary"))
+        (wasm-call "native-cell-read"))
       (wasm-call "native-check-int64") (wasm-set output)
       (let ((record (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
         (when (and record (eq (svref record 4) :checked-copy))
@@ -4406,7 +4407,7 @@ exhausted work budgets keep every incoming value group."
          (t
           (dolist (input inputs) (wasm-get input))
           (wasm-call (ecase (hir-instruction-opcode instruction)
-                    (:cell-new "native-cell") (:cell-read "native-primary")
+                    (:cell-new "native-cell") (:cell-read "native-cell-read")
                     (:cell-write "native-cell-write") (:primary "native-primary"))))))
       (:call
        (when *wasm-float-pairs*
@@ -8639,50 +8640,6 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                 (compiler-statistic :optimization/literal-function-fusion nil pairs)
                 t))))))))
 
-(defun native-fold-cells (bodies decoded live used)
-  (declare (type list bodies) (type simple-vector decoded live used))
-  ;; CELL is precisely CONS(value,NIL). Reuse an already retained helper;
-  ;; with one-byte final import/type indices this can only shrink the module,
-  ;; including relocations, section lengths and either entry layout.
-  (let* ((cell (position "native-cell" *native-imports* :key #'first :test #'equal))
-         (cons (position "native-cons" *native-imports* :key #'first :test #'equal))
-         (remaining 0) (pairs 0))
-    (declare (type (integer 0 *) remaining pairs))
-    (unless (and cell cons (aref used cell) (aref used cons)
-                 (< (loop for retained across used count retained) 128)
-                 (< (length (remove-duplicates (mapcar #'cdr *native-imports*) :test #'equal)) 120))
-      (return-from native-fold-cells nil))
-    (loop for body in bodies for i from 0 when (aref live i) do
-      (let ((references (aref decoded i)) (candidate nil))
-        (declare (type simple-vector references))
-        (loop for op across references when (and (native-op-code op) (= (native-op-argument op) cons)) do
-          (incf remaining)
-          (when (eql (native-op-code op) #x10) (setq candidate t)))
-        (when candidate
-          ;; The reference-only decoder omits NULL. Decode actual instruction
-          ;; boundaries: matching bytes before a call could be an immediate.
-          (let ((ops (native-read-ops body)) (cursor 0))
-            (declare (type simple-vector ops) (type (unsigned-byte 32) cursor))
-            (loop for op across references when (and (eql (native-op-code op) #x10)
-                                                     (= (native-op-argument op) cons)) do
-              (loop while (< (native-op-start (aref ops cursor)) (native-op-start op)) do (incf cursor))
-              (let ((previous (and (plusp cursor) (aref ops (1- cursor)))))
-                (when (and previous (eql (native-op-code previous) #xd0)
-                           (eql (native-op-argument previous) #x6f)
-                           (= (native-op-end previous) (native-op-start op)))
-                  ;; The relocation now covers NULL plus CALL. Every other
-                  ;; record remains a function reference, including fusion's
-                  ;; removed records; their consumers need no new op kind.
-                  (setf (native-op-start op) (native-op-start previous)
-                        (native-op-argument op) cell)
-                  (incf pairs) (decf remaining))))))))
-    (when (plusp pairs)
-      (setf (aref used cons) (plusp remaining))
-      (incf (gethash "native-cell" *wasm-import-counts* 0) pairs)
-      (decf (gethash "native-cons" *wasm-import-counts* 0) pairs)
-      (compiler-statistic :optimization/cell-folding nil pairs)
-      t)))
-
 (defun native-loop-call-free-path-p (ops first latch poll)
   ;; The audited region has no inner backedge. Sweep backward so each
   ;; marked instruction has a forward path to this latch without a barrier.
@@ -9008,7 +8965,6 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (dotimes (i (length bodies))
       (when (aref live i) (setf (aref functions i) function-count) (incf function-count)))
     (setq fused-p (native-fuse-literal-functions bodies decoded live functions used entries))
-    (when (native-fold-cells bodies decoded live used) (setq fused-p t))
     ;; Emit once against the complete ABI, then choose compact import indices
     ;; from the actual surviving instructions. Frequency order keeps common
     ;; calls within the one-byte LEB tier, including in large application units.
@@ -10399,7 +10355,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    hir-body-declaration-base hir-body-macro-context hir-literal-membership hir-application-form hir-recursive-form hir-form lower-source-to-hir compile-source-hir compile-to-hir compile-module-to-hir compile-native-module
                    make-native-op make-native-flow native-read-uleb native-read-sleb native-read-ops native-read-ops-portable native-op-target native-control-matches native-op-flow native-liveness-blocks native-op-liveness native-op-stack native-scalar-call-effects native-stackify-ops native-stackify-ops-lisp native-coalesce-ops native-forward-locals native-result-blocks native-fold-locals native-optimize-body
                    ;; Compile larger size passes after the frontend and emitter.
-                   native-clean-scopes native-simplify-ops native-fuse-literal-functions native-fold-cells native-prune-module native-batch-work-bodies native-outline-result native-outline-match-region native-outline-region native-outline-site native-outline-code native-outline-bodies
+                   native-clean-scopes native-simplify-ops native-fuse-literal-functions native-prune-module native-batch-work-bodies native-outline-result native-outline-match-region native-outline-region native-outline-site native-outline-code native-outline-bodies
                    symbol-key function-key literal-initializer-p static-type-form-p structure-info class-info method-info
                    definition-info namespace reachability-case-clauses form-written-variables form-references
                    miricl::%normalize-lambda-1 miricl::%normalize-lambda

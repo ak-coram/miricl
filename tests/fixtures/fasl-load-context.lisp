@@ -3,6 +3,17 @@
 (defclass startup-load-probe () ((value :initarg :value :reader startup-load-value)))
 (defvar *startup-load-events* nil)
 (defvar *startup-load-fail* nil)
+;; Both closures capture one location. Its initial value is the reader itself,
+;; so encoding the reader requires reserving its identity before the cell.
+(defparameter *startup-capture-input*
+  (funcall (miricl-compiler:compile-hir
+             '(lambda ()
+                (let* ((value nil)
+                       (reader (lambda () value))
+                       (writer (lambda (new) (setq value new))))
+                  (setq value reader)
+                  (vector reader writer))))))
+(defmacro startup-capture-literal () (list 'quote *startup-capture-input*))
 (defmethod make-load-form ((object startup-load-probe) &optional environment)
   (declare (ignore object environment))
   (values
@@ -21,6 +32,7 @@
            (object (make-instance 'startup-load-probe :value :compile-time)))
        (setf (cdr shared) shared)
        (vector shared object shared #(1 2 3))))
+(defparameter *startup-capture-output* (startup-capture-literal))
 (push :outer *startup-load-events*) (values)" stream))
       (compile-file "/startup-context-inner.lisp" :output-file "/startup-context-inner.wasm" :verbose nil)
       (compile-file "/startup-context-outer.lisp" :output-file "/startup-context-outer.wasm" :verbose nil)
@@ -31,6 +43,13 @@
       (setq *startup-load-fail* nil)
       (setq *startup-load-events* nil)
       (load "/startup-context-outer.wasm" :verbose nil)
+      (let ((reader (svref *startup-capture-output* 0))
+            (writer (svref *startup-capture-output* 1)))
+        (unless (and (not (eq reader (svref *startup-capture-input* 0)))
+                     (eq (funcall reader) reader)
+                     (eq (funcall writer :changed) :changed)
+                     (eq (funcall reader) :changed))
+          (error "Compiled LOAD lost the cycle or shared mutable closure binding.")))
       (let* ((first *startup-load-graph*)
              (valid (and (eq (svref first 0) (svref first 2))
                       (eq (cdr (svref first 0)) (svref first 0))

@@ -2031,9 +2031,18 @@ try {
     rejectPacketOperation(() => call(nextGeneric, vm.vm['native-arguments'](1)));
   }
   const sharedOperand = vm.vm['native-cons'](originalFirst, null);
+  const captured = vm.vm['native-cell'](originalFirst);
+  for (const invalid of [null, sharedOperand, packets.empty(), digits]) {
+    rejectPacketOperation(() => vm.vm['native-cell-read'](invalid));
+    rejectPacketOperation(() => vm.vm['native-cell-write'](invalid, changedFirst));
+  }
+  rejectPacketOperation(() => vm.vm['native-cell-write'](captured, digits));
+  assert.equal(vm.vm['native-cell-read'](captured), originalFirst);
+  assert.equal(vm.vm['native-cell-write'](captured, changedFirst), changedFirst);
+  assert.equal(vm.vm['native-cell-read'](captured), changedFirst);
   const sharedPacket = packets.wide(originalFirst, sharedOperand, ...originalOperands.slice(2));
   const sharedEscaped = vm.vm['native-primary-call'](null, nextGeneric, sharedPacket);
-  vm.vm['native-cell-write'](sharedOperand, changedFirst);
+  vm.vm['native-set-list-path'](changedFirst, sharedOperand, 2);
   const sharedValues = vm.javascript.list(vm.vm['native-call'](null, sharedEscaped, packets.empty()), value => value);
   assert.equal(sharedValues[1], sharedOperand, 'Snapshotting slots preserves referenced Lisp object identity.');
   assert.equal(vm.vm['native-primary'](sharedValues[1]), changedFirst,

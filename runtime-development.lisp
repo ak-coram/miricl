@@ -117,7 +117,7 @@
 (define-runtime-function $make-symbol-macro-binding
     (($name :nullable-object) ($expansion :nullable-object)) (:nullable-object)
   #@(call $environment-binding (i32.const 9) (call $id (local.get $name))
-    (call $node (i32.const 11) (i32.const 2) (local.get $expansion) (ref.null eq) (local.get $name))
+    (call $make-cell (i32.const 2) (local.get $expansion))
     ;; Symbol macro expanders accept a symbol form and its environment. They
     ;; do not need a source closure merely to return their retained expansion.
     (call $constant-function (local.get $expansion) (i32.const 2))
@@ -131,7 +131,7 @@
     (then
       (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
         (then (if (i32.eqz (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
-          (then (if (i32.eq (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 2))
+          (then (if (i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 2))
             (then (return (local.get $binding))))))))
       (return (ref.null eq))))
   #@(if (ref.is_null (global.get $symbol-macros)) (then (return (ref.null eq))))
@@ -740,8 +740,7 @@
         (local.set $name (call $car (local.get $scan)))
         (call $check-variable (local.get $name))
         (local.set $binding (call $node (i32.const 9) (call $id (local.get $name))
-          (call $node (i32.const 11) (ref.is_null (local.get $value))
-            (call $car (local.get $value)) (ref.null eq) (ref.null eq))
+          (call $make-cell (ref.is_null (local.get $value)) (call $car (local.get $value)))
           (call $symbol (i32.const 1)) (call $symbol (i32.const 1))))
         (global.set $dynamic-variables (call $cons (local.get $binding) (global.get $dynamic-variables)))
         (if (i32.eq (call $id (local.get $name)) (i32.const ,(runtime-symbol-id '*package*)))
@@ -826,8 +825,8 @@
     (struct.set $obj $a (ref.cast (ref $obj) (local.get $binding)) (local.get $value))
     (if (i32.and (i32.ne (call $tag (local.get $binding)) (i32.const 31))
           (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))))
-      (then (struct.set $obj $a
-        (ref.cast (ref $obj) (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding)))) (local.get $value))))
+      (then (call $set-cell-value
+        (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))) (local.get $value))))
     (local.set $scan (call $cdr (local.get $scan))) (br $next)))
   #@(call $body (call $cdr (local.get $args)) (local.get $new-env) (local.get $env)))
 
@@ -1451,7 +1450,7 @@
           (i32.le_u (i32.sub (local.get $tag) (i32.const 30)) (i32.const 3))))
       (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "invalid lexical environment binding"))))
     (local.set $id (call $value-n (local.get $binding)))
-    (local.set $cell (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))
+    (local.set $cell (call $hir-lisp-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
     (if (i32.eqz (ref.test (ref $environment-binding) (local.get $binding)))
       (then
         ;; Source function documentation is a nonlexical marker at the head
@@ -1462,7 +1461,7 @@
                 (i32.and (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
                   (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))))) (then (br $next)))
         (call $hir-invalid (local.get $binding) ,(wat-text-literal "lexical binding has no retained name"))))
-    (local.set $name (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $binding))))
+    (local.set $name (call $hir-lisp-value (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $binding)))))
     (if (i32.eq (local.get $tag) (i32.const 33))
       (then
         (call $require-symbol (local.get $name))
@@ -1506,15 +1505,16 @@
             (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "inconsistent lexical variable name"))))
           (local.set $duplicate (call $member-eq (local.get $name) (local.get $variables)))
           (local.set $variables (call $cons (local.get $name) (local.get $variables)))
-          (local.set $type (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
+          (local.set $type (call $hir-lisp-value (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding)))))
           (if (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding)))))
             (then (local.set $kind (i32.const 4)) (local.set $cell (ref.null eq)) (br $classified)))
-          (if (i32.and (i32.eq (call $tag (local.get $cell)) (i32.const 11))
-                (i32.eq (call $value-n (local.get $cell)) (i32.const 2)))
+          (if (i32.eqz (call $cell-record-p (local.get $cell)))
+            (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "invalid lexical value cell"))))
+          (if (i32.eq (call $cell-state (local.get $cell)) (i32.const 2))
             (then (local.set $kind (i32.const 9))
-              (local.set $type (struct.get $obj $a (ref.cast (ref $obj) (local.get $cell))))
+              (local.set $type (call $cell-value (local.get $cell)))
               (local.set $cell (ref.null eq)) (br $classified)))
-          (if (i32.or (i32.ne (call $tag (local.get $cell)) (i32.const 7)) (call $value-n (local.get $cell)))
+          (if (call $cell-state (local.get $cell))
             (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "invalid or unbound lexical value cell"))))
           (br $classified)))
       (if (i32.lt_s (local.get $id) (i32.const 0))
@@ -1540,9 +1540,9 @@
       (local.set $cell (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
       (if (ref.is_null (local.get $cell))
         (then
-          (local.set $cell (call $cons (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (ref.null eq)))
+          (local.set $cell (call $make-cell (i32.const 0) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
           (struct.set $obj $c (ref.cast (ref $obj) (local.get $binding)) (local.get $cell))))
-      (if (i32.ne (call $tag (local.get $cell)) (i32.const 7))
+      (if (i32.eqz (call $cell-p (local.get $cell)))
         (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "invalid lexical function cell"))))
       (local.set $kind (i32.const 2)))
     (br_if $next (local.get $duplicate))
@@ -1573,6 +1573,8 @@
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $c (call $car (call $cdr (call $cdr (local.get $args)))))
+  #@(if (i32.eq (local.get $mode) (i32.const 56))
+    (then (return (call $bool (call $cell-p (local.get $a))))))
   ;; Public extension primitives validate before walking private environments.
   #@(if (i32.or (i32.eq (local.get $mode) (i32.const 53)) (i32.eq (local.get $mode) (i32.const 54)))
     (then

@@ -1068,8 +1068,7 @@ the native kernels' supported inputs.
 
 Module processing pools literals, merges equal code bodies, removes
 unreachable functions and imports, and relocates references. It can fuse
-literal/function lookup sequences and use an existing cell helper for
-CONS with a NIL tail when the final layout permits a smaller encoding.
+literal/function lookup sequences.
 Factory and table layouts are chosen by encoded cost. Equal bodies with
 the same Wasm signature can share code while retaining separate function
 and literal identities.
@@ -1476,7 +1475,11 @@ only the general lowering.
 DISASSEMBLE handles retained HIR. =disassemble-native= accepts the emitted
 bytes and actual function index without changing policy. HIR debugging
 uses live lexical cells, copied and checked frame metadata, checked writes
-and ordinary nonlocal cleanup. Native Wasm has listings and backtraces,
+and ordinary nonlocal cleanup. Named environment entries carry debugger names.
+Boxed bindings share two-element vector records containing a discriminated
+state and a mutable value. Source evaluation, portable HIR and compiled
+closures retain the same cell through capture. File compilation and saved
+images use their vector graph codecs to retain sharing and cycles. Native Wasm has listings and backtraces,
 with interactive stepping available through HIR.
 
 ANSI references include the [[https://www.lispworks.com/documentation/HyperSpec/Body/11_abab.htm][COMMON-LISP package constraints]],

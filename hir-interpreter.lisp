@@ -370,7 +370,7 @@
             ((>= kind 9)
              (push (list kind name type nil) macros))
             ((<= kind 4)
-             (when (and (/= kind 4) (not (consp object)))
+             (when (and (/= kind 4) (not (compiler-primitive 56 object)))
                (hir-code-error object "live lexical binding is not a value cell"))
              (let ((binding (make-hir-binding-record name *hir-function* value (= kind 4))))
                (when (member kind '(2 3)) (setf (hir-binding-local binding) (make-hir-local-record)))

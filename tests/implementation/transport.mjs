@@ -90,9 +90,15 @@ try {
     (unintern *transport-method-key* "KEYWORD")
     (defparameter *transport-new-method-key* (intern "TRANSPORT-SAVED-KEY" "KEYWORD"))
     (values)`, {eof: true});
+  other.mountFile('/cons-graph.lisp', await fs.readFile(new URL('../fixtures/cons-graph.lisp', import.meta.url)));
+  const checkConsGraph = '(check-cons-fixture *saved-cons-graph*)';
+  other.evaluate('(load "/cons-graph.lisp" :verbose nil :print nil) (values)', {eof: true});
+  assert.equal(other.evaluate(checkConsGraph, {eof: true}).output, 'T\n');
   const saved = other.saveImage();
   const restored = await Miricl.instantiate(saved);
   try {
+    assert.equal(restored.evaluate(checkConsGraph, {eof: true}).output, 'T\n',
+      'Image restoration preserves dotted tails, shared conses and cycles.');
     assert.equal(restored.evaluate(`(let* ((generic #'transport-saved-metadata)
         (metadata (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA")))
         (info (funcall (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-INFO")) generic)))

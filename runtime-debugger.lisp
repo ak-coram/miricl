@@ -205,11 +205,12 @@
     (then
       (block $done (loop $next (br_if $done (ref.is_null (local.get $env)))
         (local.set $binding (call $car (local.get $env)))
-        (if (i32.and (i32.eq (call $tag (local.get $binding)) (i32.const 9))
-                    (i32.and (i32.ge_s (call $value-n (local.get $binding)) (i32.const 0))
-                      (i32.eqz (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))))
+        (if (i32.and (ref.test (ref $environment-binding) (local.get $binding))
+                    (i32.and (i32.eq (call $tag (local.get $binding)) (i32.const 9))
+                      (i32.and (i32.ge_s (call $value-n (local.get $binding)) (i32.const 0))
+                      (i32.eqz (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))))
           (then
-            (local.set $name (struct.get $obj $c (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
+            (local.set $name (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $binding))))
             (if (i32.and (i32.eqz (call $member-eq (local.get $name) (local.get $seen)))
                         (i32.ne (call $id (local.get $name)) (call $id ,(clos-library-reference '%debug-level))))
               (then

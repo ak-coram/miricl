@@ -729,6 +729,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
           (when (string= target "native-vector-set-inline") (setf vector-write t))
           (let ((arity (position target '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4") :test #'equal)))
             (when arity (setf call-slots (max call-slots (1+ arity)))))
+          (when (member target '("native-cell" "native-cell-write") :test #'equal)
+            (setf call-slots (max call-slots 1)))
           (when (member target '("native-call" "native-primary-call") :test #'equal)
             (setf call-slots (max call-slots 2)))
           (when (string= target "native-character-ref-inline") (setf call-slots (max call-slots 2)))
@@ -865,6 +867,12 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                   (format out "local.set ~D local.set ~D drop local.get ~D local.get ~D call $native-primary-apply~%"
                     (1+ call-base) call-base call-base (1+ call-base)))
                  ((string= target "native-primary") (write-line "call $car" out))
+                 ((string= target "native-cell-read") (write-line "call $require-cell call $cell-value" out))
+                 ((string= target "native-cell")
+                  (format out "local.set ~D i32.const 0 local.get ~D call $make-cell~%" call-base call-base))
+                 ((string= target "native-cell-write")
+                  (format out "local.set ~D call $require-cell local.get ~D call $set-cell-value local.get ~D~%"
+                    call-base call-base call-base))
                  ((string= target "native-packet-length") (write-line "call $native-packet-length-cl" out))
                  ((string= target "native-packet-ref") (write-line "call $native-packet-ref-cl" out))
                  ((member target '("native-arguments" "native-argument-set" "native-argument"

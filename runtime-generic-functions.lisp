@@ -346,7 +346,7 @@
     (local.set $standard (call $car (call $cdr (local.get $protocol))))
     (local.set $binding (call $function-binding (call $symbol (i32.const ,(runtime-symbol-id 'compute-applicable-methods)))))
     (br_if $miss (ref.is_null (local.get $binding)))
-    (br_if $miss (i32.eqz (ref.eq (call $binding-value (local.get $binding)) (local.get $standard))))
+    (br_if $miss (i32.eqz (ref.eq (call $function-binding-value (local.get $binding)) (local.get $standard))))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $standard))))
     (br_if $miss (i32.ne (call $tag (local.get $standard)) (i32.const 8)))
     (br_if $miss (i32.ne (call $value-n (local.get $standard)) (i32.const 2147483645)))

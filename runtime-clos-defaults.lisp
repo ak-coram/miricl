@@ -872,7 +872,7 @@
     #@(local.set $name (call $car (local.get $entry)))
     #@(local.set $function (call $function-binding (local.get $name)))
     #@(if (ref.is_null (local.get $function)) (then (return (i32.const 0))))
-    #@(local.set $function (call $binding-value (local.get $function)))
+    #@(local.set $function (call $function-binding-value (local.get $function)))
     #@(if (ref.is_null (local.get $function)) (then (return (i32.const 0))))
     #@(if (i32.eqz (ref.eq (local.get $function) (call $car (call $cdr (local.get $entry)))))
       (then (return (i32.const 0))))

@@ -439,12 +439,11 @@
       (:values-list (setf result (hir-input 0)))
       ((:value-ref :checked-argument) (setf result (native-object `(call $native-argument
         (extern.convert_any (call $hir-values ,(hir-input 0))) (local.get $a)))))
-      (:cell-new (setf result `(call $cons ,(hir-input 0) (ref.null eq))))
-      ((:cell-read :primary) (setf result `(call $car ,(hir-input 0))))
+      (:cell-new (setf result `(call $make-cell (i32.const 0) ,(hir-input 0))))
+      (:primary (setf result `(call $car ,(hir-input 0))))
+      (:cell-read (setf result `(call $cell-value (call $require-cell ,(hir-input 0)))))
       (:cell-write
-       (push `(local.set $value ,(hir-input 0)) effects)
-       (push (wat-fail-when #@(i32.ne (call $tag (local.get $value)) (i32.const 7)) :malformed-form) effects)
-       (push `(struct.set $obj $a (ref.cast (ref $obj) (local.get $value)) ,(hir-input 1)) effects)
+       (push `(call $set-cell-value (call $require-cell ,(hir-input 0)) ,(hir-input 1)) effects)
        (setf result (hir-input 1)))
       (:call (setf result `(call $value-list (call $eval-apply ,(hir-input 1) ,(hir-list-inputs 2)))))
       (:call-primary (setf result (hir-primary-call-wat call-arity)))
@@ -674,21 +673,18 @@
     (if (i32.gt_u (local.get $kind) (i32.const 4))
       (then ,(wat-fail-when #@(i32.ne (call $tag (local.get $cell)) (i32.const 21)) :malformed-form)))
     (if (i32.le_u (local.get $kind) (i32.const 3))
-      (then ,(wat-fail-when #@(i32.ne (call $tag (local.get $cell)) (i32.const 7)) :malformed-form)))
+      (then (drop (call $require-cell (local.get $cell)))))
     (if (i32.le_u (local.get $kind) (i32.const 1))
       (then
-        ;; A HIR cons is already the exact mutable value cell. Its spare C
-        ;; field carries the name for the existing debugger inspection API.
-        (struct.set $obj $c (ref.cast (ref $obj) (local.get $cell)) (local.get $name))
-        (local.set $binding (call $node (i32.const 9) (call $id (local.get $name))
-          (local.get $cell) (local.get $type) (ref.null eq))))
+        (local.set $binding (call $environment-binding (i32.const 9) (call $id (local.get $name))
+          (local.get $cell) (local.get $type) (ref.null eq) (local.get $name))))
       (else (if (i32.le_u (local.get $kind) (i32.const 3))
         (then
           (local.set $binding (call $node
             (if (result i32) (call $symbolp (local.get $name)) (then (i32.const 30)) (else (i32.const 32)))
             (call $id (if (result (ref null eq)) (call $symbolp (local.get $name))
               (then (local.get $name)) (else (call $car (call $cdr (local.get $name))))))
-            (call $car (local.get $cell)) (ref.null eq) (ref.null eq))))
+            (call $cell-value (local.get $cell)) (ref.null eq) (ref.null eq))))
         (else (if (i32.eq (local.get $kind) (i32.const 4))
           (then (local.set $binding (call $node (i32.const 9) (call $id (local.get $name))
             (ref.null eq) (local.get $type) (call $symbol (i32.const 1)))))

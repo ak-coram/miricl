@@ -816,7 +816,7 @@
     (then
       (local.set $binding (call $symbol-index-get (global.get $setf-bindings) (local.get $id)))
       (if (i32.eqz (ref.is_null (local.get $binding)))
-        (then (local.set $setter (call $binding-value (local.get $binding)))))
+        (then (local.set $setter (call $function-binding-value (local.get $binding)))))
       (if (ref.is_null (local.get $setter))
         (then (local.set $setter (call $fdefinition
           (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'setf)))

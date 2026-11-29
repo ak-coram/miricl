@@ -26,7 +26,7 @@
     (then (return (i32.const 1))))
   #@(local.set $binding (call $global-binding (local.get $id)))
   #@(if (ref.is_null (local.get $binding)) (then (return (i32.const 0))))
-  #@(i32.eqz (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))))
+  #@(i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 3)))
 
 (define-runtime-function $define-constant (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   #@(call $require-symbol (local.get $name))
@@ -35,14 +35,13 @@
       ,(wat-fail-when #@(i32.eqz (call $eql (call $symbol-value (local.get $name)) (local.get $value))) :malformed-form))
     (else
       (drop (call $set-symbol-value (local.get $name) (local.get $value)))
-      (struct.set $obj $b (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (call $value-binding (local.get $name)))))
-        (call $symbol (i32.const 1)))))
+      (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (call $value-binding (local.get $name)))) (i32.const 3))))
   #@(call $clear-values)
   #@(local.get $name))
 
 (define-runtime-function $install-keyword (($x :nullable-object)) ()
   #@(global.set $variables (call $cons (call $node (i32.const 9) (call $id (local.get $x))
-    (call $node (i32.const 11) (i32.const 0) (local.get $x) (call $symbol (i32.const 1)) (ref.null eq))
+    (call $make-cell (i32.const 3) (local.get $x))
     (call $symbol (i32.const 1)) (ref.null eq)) (global.get $variables)))
   #@(call $register-global-binding (call $car (global.get $variables))))
 
@@ -96,10 +95,10 @@
   #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
       (then (return (if (result i32) (ref.is_null (global.get $dynamic-package))
         (then (global.get $package-bound))
-        (else (i32.eqz (call $value-n (call $car (global.get $dynamic-package)))))))))
+        (else (i32.eqz (call $cell-state (call $car (global.get $dynamic-package)))))))))
   #@(local.set $binding (call $value-binding (local.get $x)))
   #@(if (ref.is_null (local.get $binding)) (then (return (i32.const 0))))
-  #@(i32.eqz (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
+  #@(i32.ne (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 1)))
 
 (define-runtime-function $symbol-value (($x :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object))
@@ -113,7 +112,7 @@
   #@(local.set $binding (call $value-binding (local.get $x)))
   #@(if (ref.is_null (local.get $binding))
     (then (return (call $unbound-value (local.get $x)))))
-  #@(if (call $value-n (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))
+  #@(if (i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 1))
     (then (return (call $unbound-value (local.get $x)))))
   #@(call $binding-value (local.get $binding)))
 
@@ -127,8 +126,8 @@
       (then (global.set $variables (call $bind (global.get $variables) (local.get $x) (local.get $value)))
             (call $register-global-binding (call $car (global.get $variables))))
       (else (call $check-type (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
-            (struct.set $obj $n (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 0))
-            (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (local.get $value))))
+            (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0))
+            (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (local.get $value))))
   #@(local.get $value))
 
 (define-runtime-function $makunbound (($x :nullable-object)) (:nullable-object)
@@ -136,12 +135,12 @@
   #@(call $check-variable (local.get $x))
   #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
       (then (if (ref.is_null (global.get $dynamic-package)) (then (global.set $package-bound (i32.const 0)))
-                (else (struct.set $obj $n (ref.cast (ref $obj) (call $car (global.get $dynamic-package))) (i32.const 1))))
+                (else (call $set-cell-state (call $car (global.get $dynamic-package)) (i32.const 1))))
             (return (local.get $x))))
   #@(local.set $binding (call $value-binding (local.get $x)))
   #@(if (i32.eqz (ref.is_null (local.get $binding)))
-      (then (struct.set $obj $n (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 1))
-            (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (ref.null eq))))
+      (then (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 1))
+            (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (ref.null eq))))
   #@(local.get $x))
 
 (define-runtime-function $symbol-plist (($x :nullable-object)) (:nullable-object)
@@ -413,6 +412,10 @@
     (then (global.get $setf-bindings)) (else (global.get $function-bindings))))
   #@(call $symbol-index-get (local.get $table) (local.get $id)))
 
+(define-runtime-function $function-binding-value (($binding :nullable-object)) (:nullable-object)
+  #@(struct.get $obj $a (ref.cast (ref $obj)
+    (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
+
 (define-runtime-function $fdefinition (($name :nullable-object)) (:nullable-object)
   (:locals ($symbol (ref $obj)) ($binding :nullable-object) ($value :nullable-object))
   #@(block $found
@@ -436,8 +439,7 @@
   ;; A binding can survive FMAKUNBOUND. Read the current value once.
   #@(if (ref.test (ref $obj) (local.get $binding))
     (then
-      (local.set $value (struct.get $obj $a (ref.cast (ref $obj)
-        (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
+      (local.set $value (call $function-binding-value (local.get $binding)))
       (if (i32.eqz (ref.is_null (local.get $value))) (then (return (local.get $value))))))
   #@(global.set $undefined-name (local.get $name))
   (wat-fail :undefined-function)
@@ -609,7 +611,7 @@
   #@(call $require-symbol (local.get $x))
   #@(if (i32.eqz (ref.is_null (local.get $properties)))
     (then (local.set $binding (call $function-binding (local.get $x)))
-      (if (i32.eqz (ref.is_null (local.get $binding))) (then (local.set $function (call $binding-value (local.get $binding)))))))
+      (if (i32.eqz (ref.is_null (local.get $binding))) (then (local.set $function (call $function-binding-value (local.get $binding)))))))
   #@(call $copy-symbol-cl (local.get $x) (local.get $properties) (local.get $function)))
 
 (defun $generated-name-cl ()
@@ -700,7 +702,7 @@
           (then (return (call $symbol (i32.const 1)))))))
       #@(local.set $value (call $function-binding (local.get $a)))
       #@(if (i32.eqz (ref.is_null (local.get $value)))
-          (then (return (call $bool (i32.eqz (ref.is_null (call $binding-value (local.get $value))))))))
+          (then (return (call $bool (i32.eqz (ref.is_null (call $function-binding-value (local.get $value))))))))
       #@(return (call $bool (i32.and (call $native-function-flags (call $id (local.get $a))) (i32.const 12))))))
   (wat-fail :undefined-function)
   #@(ref.null eq))
@@ -835,7 +837,7 @@
   ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
-  ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
+  ($function-binding) ($function-binding-value) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)
   ($initialize-symbol-functions))

@@ -759,16 +759,21 @@
 
 (define-runtime-function $native-cell (($value externref)) (externref)
   (:export-raw "native-cell")
-  #@(extern.convert_any (call $cons ,(native-object '(local.get $value)) (ref.null eq))))
+  #@(extern.convert_any (call $make-cell (i32.const 0) (call $native-checked-value (local.get $value)))))
+
+(define-runtime-function $native-cell-read (($cell externref)) (externref)
+  (:export-raw "native-cell-read")
+  #@(extern.convert_any (call $cell-value (call $require-cell (call $native-checked-object (local.get $cell))))))
 
 (define-runtime-function $native-primary (($values externref)) (externref)
   (:export-raw "native-primary")
-  ;; Value packets, boxed cells and checked CAR calls share this checked read.
+  ;; Value packets and checked CAR calls share this read.
   #@(extern.convert_any (call $car ,(native-object '(local.get $values)))))
 
 (define-runtime-function $native-cell-write (($cell externref) ($value externref)) (externref)
   (:export-raw "native-cell-write")
-  #@(struct.set $obj $a (ref.cast (ref $obj) ,(native-object '(local.get $cell))) ,(native-object '(local.get $value)))
+  #@(call $set-cell-value (call $require-cell (call $native-checked-object (local.get $cell)))
+    (call $native-checked-value (local.get $value)))
   #@(local.get $value))
 
 (define-runtime-function $native-block-enter (($environment externref)) (externref)
@@ -893,8 +898,7 @@
       (block $done (loop $next (br_if $done (ref.is_null (local.get $scan)))
         (local.set $type (call $car (local.get $scan))) (call $check-variable (local.get $type))
         (local.set $binding (call $node (i32.const 9) (call $id (local.get $type))
-          (call $node (i32.const 11) (ref.is_null (local.get $options))
-            (call $car (local.get $options)) (ref.null eq) (ref.null eq))
+          (call $make-cell (ref.is_null (local.get $options)) (call $car (local.get $options)))
           (call $symbol (i32.const 1)) (call $symbol (i32.const 1))))
         (global.set $dynamic-variables (call $cons (local.get $binding) (global.get $dynamic-variables)))
         (if (i32.eq (call $id (local.get $type)) (i32.const ,(runtime-symbol-id '*package*)))
@@ -2380,7 +2384,7 @@
     (br_if $miss (i32.eqz (call $symbolp (local.get $name))))
     (local.set $binding (call $function-binding (local.get $name)))
     (br_if $miss (ref.is_null (local.get $binding)))
-    (local.set $value (call $binding-value (local.get $binding)))
+    (local.set $value (call $function-binding-value (local.get $binding)))
     (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $value))))
     (local.set $body (ref.cast (ref $native-function) (local.get $value)))
     (br_if $miss (ref.test (ref $native-debug-function) (local.get $body)))
@@ -4422,7 +4426,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-block-enter) ($native-block-environment) ($native-block-return) ($native-block-match) ($native-block-values)
   ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-entry-valid) ($native-module-error)
-  ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-primary) ($native-cell-write)
+  ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-cell-read) ($native-primary) ($native-cell-write)
   ($native-call) ($native-primary-call)
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)
   ($native-return) ($native-return1) ($native-return2) ($native-return3)
