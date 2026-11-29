@@ -53,7 +53,9 @@
                    (mapcar (lambda (entry) (list* 'defun (first entry) (cdr (second entry)))) sources))
                  (*hir-grouped-module-definitions* (and (eq sources *image-sources*) definitions))
                  (unit (compile-module-to-hir definitions :inline nil)))
-            (multiple-value-bind (code literals) (emit-native-module-checked unit nil)
+            (multiple-value-bind (code literals)
+                (let ((*wasm-reference-image-unit* (and (eq sources *image-sources*) unit)))
+                  (emit-native-module-checked unit nil))
               ;; One factory shares the module's literals and closes over its
               ;; internal function bindings. Runtime startup recreates the
               ;; same entries from the retained literal graph.

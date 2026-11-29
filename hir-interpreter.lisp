@@ -176,7 +176,7 @@
   (verify-hir unit)
   (emit-hir-code-checked unit))
 
-(defun emit-hir-code-checked (unit &optional executable-p)
+(defun emit-hir-code-checked (unit &optional executable-p file-references)
   ;; UNIT is exclusively compiler-owned or has just crossed a checked public
   ;; boundary. Executable descriptors never escape through the wire API.
   (let* ((functions (hir-unit-functions unit)) (indices (make-hash-table :test 'eq))
@@ -236,6 +236,9 @@
                          (hir-code-error opcode "invalid instruction result"))
                        (unless (and output (>= (svref (svref (gethash (hir-value-owner output) plans) 0)
                                                               (hir-value-id output)) 0))
+                       (when (and file-references (eq opcode :call) (eql (gethash function indices) 1))
+                         (let ((target (gethash (second inputs) (cdr file-references))))
+                           (when target (push (vector (register output) target) (car file-references)))))
                        (when (eq opcode :function-reference)
                          (case (second attributes) (inline (setq number 35)) (notinline (setq number 36))))
                        (when (and (eq opcode :call)

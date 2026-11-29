@@ -1849,9 +1849,13 @@
 
 (define-runtime-function $native-frame-enter (($function externref)) (i32 externref)
   (:export-raw "native-frame-enter")
-  (:locals ($name :nullable-object) ($depth i32) ($frame :nullable-object))
   ;; A suspended/throwing checkpoint has not acquired this activation's frame.
   #@(call $thread-checkpoint)
+  #@(return_call $native-frame-enter-ready (local.get $function)))
+
+(define-runtime-function $native-frame-enter-ready (($function externref)) (i32 externref)
+  (:export-raw "native-frame-enter-ready")
+  (:locals ($name :nullable-object) ($depth i32) ($frame :nullable-object))
   #@(local.set $name (call $native-checked-value (local.get $function)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $name))) :malformed-form)
   #@(local.set $depth (global.get $backtrace-depth))
@@ -3974,6 +3978,52 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(call $clear-values)
   #@(extern.convert_any (local.get $result)))
 
+(define-runtime-function $native-file-entry (($function externref) ($arity i32)) (funcref)
+  (:export-raw "native-file-entry")
+  (:locals ($value :nullable-object) ($body (ref $native-function)) ($direct (ref null $native-direct-code)))
+  ;; The function operand has been evaluated. Observe its attached executable
+  ;; only after the application checkpoint, in the same interval as invocation.
+  #@(call $thread-checkpoint)
+  #@(local.set $value (call $native-checked-value (local.get $function)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $value))))
+    (br_if $miss (ref.test (ref $native-debug-function) (local.get $value)))
+    (local.set $body (ref.cast (ref $native-function) (local.get $value)))
+    (br_if $miss (f64.ne (struct.get $obj $f (local.get $body))
+                         (f64.convert_i32_u (i32.add (local.get $arity) (i32.const 2)))))
+    (local.set $direct (struct.get $native-function $direct (local.get $body)))
+    (br_if $miss (ref.is_null (local.get $direct)))
+    (return (struct.get $native-direct-code $entry (ref.as_non_null (local.get $direct)))))
+  #@(ref.null func))
+
+(define-runtime-function $native-file-call-miss (($function externref) ($arguments externref)) (externref)
+  (:export-raw "native-file-call-miss")
+  (:locals ($name :nullable-object) ($args :nullable-object) ($packet (ref $objects))
+           ($count i32) ($result :nullable-object))
+  #@(local.set $name (call $native-checked-value (local.get $function)))
+  #@(local.set $args (call $native-checked-object (call $native-ingress-arguments (local.get $arguments))))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (local.get $args))) :malformed-form)
+  #@(local.set $count (array.len (local.tee $packet (ref.cast (ref $objects) (local.get $args)))))
+  #@(local.set $result (if (result (ref null eq)) (i32.le_u (local.get $count) (i32.const 4))
+    (then (call $native-fixed-apply-ready (local.get $name)
+      (call $native-packed-argument (local.get $packet) (i32.const 0))
+      (call $native-packed-argument (local.get $packet) (i32.const 1))
+      (call $native-packed-argument (local.get $packet) (i32.const 2))
+      (call $native-packed-argument (local.get $packet) (i32.const 3))
+      (local.get $count) (i32.const 0)))
+    (else (if (result (ref null eq)) (global.get $debug-evaluating)
+      (then (call $apply (local.get $name) (local.get $args)))
+      (else (call $apply0-ready (local.get $name) (local.get $args)))))))
+  #@(call $clear-values)
+  #@(extern.convert_any (call $native-checked-value (extern.convert_any (local.get $result)))))
+
+;; Hosts with a funcref identity operation supply it at native installation.
+;; The portable import is conservative on hosts without that operation.
+(define-runtime-function $native-same-entry (($actual funcref) ($expected funcref)) (i32)
+  (:export-raw "native-same-entry")
+  #@(i32.const 0))
+
 ;; A bounded LOGAND consumer only observes the low 64 bits. This raw
 ;; entry's success status makes no claim about fitting signed i64.
 (define-runtime-function $native-aref-low-word
@@ -4487,7 +4537,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-character-code-at64-inline)
   ($native-character-code-at-unboxed-inline)
   ($native-character-code-at64-unboxed-inline)
-  ($native-primary-apply) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-frame-enter) ($native-frame-leave)
+  ($native-primary-apply) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-frame-enter) ($native-frame-enter-ready) ($native-frame-leave)
+  ($native-file-entry) ($native-file-call-miss) ($native-same-entry)
   ($native-tail-enter) ($native-tail-direct) ($native-tail-call) ($native-generic-tail-call)
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)

@@ -44,6 +44,19 @@ try {
     (equal (multiple-value-list (optimization-tail-indirect ${depth} 'optimization-tail-indirect)) '(42 :indirect)))`);
   // File preparation must retain indirect tail calls and the ordinary SETF
   // calling convention when its resolved forms become native Wasm.
+  for (const name of ['file-reference-provider', 'file-reference-callers']) {
+    await vm.mountFile('/' + name + '.lisp', await fs.readFile(new URL(name + '.lisp', import.meta.url), 'utf8'));
+  }
+  evaluate(`(compile-file '("/file-reference-provider.lisp" "/file-reference-callers.lisp")
+              :output-file "/file-reference.wasm" :block-compile nil :verbose nil)
+    (miricl-compiler:shake-file "/file-reference.wasm" "/file-reference-shaken.wasm"
+      :entry-points '(check-file-reference-bindings) :index-definitions nil)
+    (miricl-compiler:compile-native-bundle "/file-reference-shaken.wasm" "/file-reference-native.wasm")
+    (load "/file-reference-native.wasm") (values)`);
+  check('ordered file definition and call bindings', '(check-file-reference-bindings)');
+  await vm.mountFile('/file-reference-claim.lisp',
+    await fs.readFile(new URL('./file-reference-claim.lisp', import.meta.url), 'utf8'));
+  check('file calls validate the prevailing executable', '(load "/file-reference-claim.lisp")');
   evaluate('(defpackage :optimization-shadow (:use :cl) (:shadow :funcall)) (values)');
   vm.mountFile('/optimization-prepared.lisp', `
     (in-package :cl-user)

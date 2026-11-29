@@ -84,7 +84,7 @@
 (defun native-link-value-type (input)
   (let ((code (native-link-byte input)))
     (or (cdr (assoc code '((#x7f . "i32") (#x7e . "i64") (#x6f . "externref")
-                          (#x70 . "funcref") (#x6c . "i31ref"))))
+                          (#x70 . "funcref") (#x6c . "i31ref") (#x6d . "eqref"))))
         (native-link-fail (native-link-reader-bytes input) "unsupported native value type #x~X" code))))
 
 (defun native-link-signature (type bytes)
@@ -100,7 +100,7 @@
   (native-link-validate engine bytes)
   (let ((input (native-link-reader bytes 8)) (types #()) (imports nil) (tags nil)
         (function-types nil) (bodies nil) (entry-index nil) (canonical-objects nil)
-        (declarations nil) (call-counts (make-hash-table :test 'equal)))
+        (declarations nil) (reference-only (make-hash-table :test 'eql)) (address-taken nil) (call-counts (make-hash-table :test 'equal)))
     ;; Full Wasm validation makes the existing CL type decoder safe to reuse.
     ;; Keep aggregate slots in its type-index space; only the compiler's exact
     ;; canonical object types can be adapted to the runtime's $obj identity.
@@ -150,7 +150,7 @@
            (setq entry-index (native-link-integer section))
            (native-link-finished section))
           (9
-           ;; The final linked table declares every private function. Native
+           ;; The linked entry table supplies the required declarations. Native
            ;; modules use only declarative function segments, never tables or
            ;; instantiation-time element writes.
            (dotimes (i (native-link-integer section))
@@ -178,7 +178,7 @@
              (block-type (input)
                (let ((code (native-link-byte input)))
                  (if (= code #x40) ""
-                     (let ((type (cdr (assoc code '((#x7f . "i32") (#x7e . "i64") (#x6f . "externref"))))))
+                     (let ((type (cdr (assoc code '((#x7f . "i32") (#x7e . "i64") (#x6f . "externref") (#x6d . "eqref"))))))
                        (unless type (native-link-fail bytes "unsupported native block type #x~X" code))
                        (format nil " (result ~A)" type)))))
              (object-types ()
@@ -194,7 +194,12 @@
                 (when (string= function entry)
                   (unless (equal signature '(("externref" "externref") ("externref")))
                     (native-link-fail bytes "native factory must accept the checked packet and return one Lisp value")))
-                (push function declarations)
+                ;; A raw Lisp reference signature is module-private. Exporting
+                ;; all definitions through the restoration table would turn its
+                ;; unchecked call edge into a host-callable function.
+                (if (some (lambda (types) (member "eqref" types :test #'equal)) signature)
+                    (setf (gethash (+ index (length imports)) reference-only) t)
+                    (push function declarations))
                 (dotimes (i (native-link-integer input))
                   (let ((count (native-link-integer input)) (type (native-link-value-type input)))
                     (push (make-list count :initial-element type) locals)))
@@ -211,6 +216,7 @@
                               (loop repeat (1+ (native-link-integer input)) collect (native-link-integer input))))
                       ((#x10 #x12 #xd2)
                        (let ((index (native-link-integer input)))
+                         (when (= code #xd2) (push index address-taken))
                          (when (and (= code #x10) (< index (length imports))) (incf (gethash (aref imports index) call-counts 0)))
                          (format out "~A ~A~%" (case code (#x10 "call") (#x12 "return_call") (#xd2 "ref.func")) (function-name index))))
                       (#x1f
@@ -265,7 +271,9 @@
                            (write-line (miricl-compiler::native-disassembly-instruction
                              (miricl-compiler::make-native-op code nil 0 1) (vector code) #()) out)
                          (error () (native-link-fail bytes "unsupported native instruction #x~X" code)))))))
-                (write-line ")" out))))
+                (write-line ")" out)))
+            (when (some (lambda (index) (gethash index reference-only)) address-taken)
+              (native-link-fail bytes "private reference worker cannot be taken as a function value")))
           (list entry) (nreverse declarations) call-counts)))))
 
 (defun link-native-modules (codes &key (prefix "compiler") (table-name "compiler-entries")

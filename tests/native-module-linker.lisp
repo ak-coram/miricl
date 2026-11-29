@@ -52,6 +52,20 @@
     (loop for suffix in '("foreign" "payload" "catch")
           for reason in '("exception tag" "no payload" "invalid compiler module") do
       (rejected (bytes (pathname (concatenate 'string (namestring input) "." suffix))) reason))
+    ;; A typed helper is usable by a direct edge and stays outside the
+    ;; exported restoration table. Reject attempts to take its address.
+    (let* ((entry "(func (export \"entry\") (param externref externref) (result externref)
+                      local.get 1 any.convert_extern ref.cast (ref null eq)
+                      call $private extern.convert_any)")
+           (private "(func $private (param eqref) (result eqref) local.get 0)"))
+      (rejected (wasmtime:wat-to-wasm
+                  (format nil "(module ~A ~A (elem declare func $private) (func ref.func $private drop))"
+                          entry private)) "cannot be taken")
+      (multiple-value-bind (wat entries declarations)
+          (miricl::link-native-modules (list (wasmtime:wat-to-wasm (format nil "(module ~A ~A)" entry private))))
+        (assert (equal entries declarations))
+        (wasmtime:with-engine (engine)
+          (miricl::native-link-validate engine (wasmtime:wat-to-wasm (format nil "(module ~A)" wat))))))
     (let ((code (bytes input)))
       (rejected (subseq code 0 (1- (length code))) "invalid compiler module")
       (rejected #(0 97 115 109 1 0 0) "bounds")

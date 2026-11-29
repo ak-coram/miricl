@@ -29,6 +29,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *native-function-indices*)
 (defvar *wasm-function-relocations* nil)
 (defvar *wasm-current-function*)
+(defvar *wasm-owned-graph-spines* nil)
 (defvar *wasm-static-closures*)
 (defvar *wasm-label-depths*)
 (defvar *wasm-next-blocks*)
@@ -36,6 +37,13 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-function-plans* nil)
 (defvar *wasm-direct-workers* nil)
 (defvar *wasm-local-call-functions* nil)
+(defvar *wasm-reference-enabled* t)
+(defvar *wasm-reference-image-unit* nil)
+(defvar *wasm-reference-candidates* nil)
+(defvar *wasm-file-reference-targets* nil)
+(defvar *wasm-reference-sites* nil)
+(defvar *wasm-reference-sources* nil)
+(defvar *wasm-reference-workers* nil)
 (defvar *wasm-scoped-call-functions* nil)
 (defvar *wasm-named-recursion* nil)
 (defvar *wasm-named-single-result* nil)
@@ -321,6 +329,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-poll" nil nil)
     ("native-apply-checkpoints" nil nil)
     ("native-frame-enter" (:object) (:i32 :object))
+    ("native-frame-enter-ready" (:object) (:i32 :object))
+    ("native-file-entry" (:object :i32) :function)
+    ("native-same-entry" (:function :function) :i32)
+    ("native-file-call-miss" (:object :object) :object)
     ("native-frame-leave" (:object :i32 :object :i32) :object)
     ("native-return1" (:object) :object)
     ("native-return2" (:object :object) :object)
@@ -402,7 +414,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (let ((bytes (utf8-bytes name))) (wasm-u32 (length bytes))
     (wasm-append bytes)))
 (defun wasm-type (type)
-  (ecase type (:object (wasm-byte #x6f)) (:i32 (wasm-byte #x7f))
+  (ecase type (:object (wasm-byte #x6f)) (:eqref (wasm-byte #x6d)) (:i32 (wasm-byte #x7f))
     (:i64 (wasm-byte #x7e)) (:i31 (wasm-byte #x6c)) (:function (wasm-byte #x70))))
 (defun wasm-section (kind bytes)
   (wasm-byte kind) (wasm-u32 (length bytes)) (wasm-append bytes))
@@ -783,6 +795,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
 (defun native-live-inputs (instruction)
   (declare (type simple-vector instruction))
+  (let ((plan (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*))))
+    (when plan
+      (let* ((inputs (hir-instruction-inputs instruction)) (actual (nth (+ 2 (second plan)) inputs)))
+        (return-from native-live-inputs
+          (cond ((fifth plan) (cdr inputs)) ((fourth plan) (list (second inputs) actual)) (t (list actual)))))))
   (let ((inputs (native-low-field-inputs instruction)))
     (when inputs (return-from native-live-inputs inputs)))
   (let ((inputs (hir-instruction-inputs instruction))
@@ -1983,6 +2000,11 @@ exhausted work budgets keep every incoming value group."
       functions)))
 
 (defun native-result-signature (function)
+  (let ((plan (and *wasm-reference-workers* (gethash function *wasm-reference-workers*))))
+    (when (and plan (eq (first plan) function))
+      (return-from native-result-signature '((:eqref) :eqref)))
+    (when (and plan (eq (fourth plan) function))
+      (return-from native-result-signature '((:object :eqref) :object))))
   (let* ((source (and *wasm-worker-origins* (gethash function *wasm-worker-origins*)))
          (reusable (eq function (first (and *wasm-reusable-scalars*
                                            (gethash source *wasm-reusable-scalars*)))))
@@ -2248,19 +2270,29 @@ exhausted work budgets keep every incoming value group."
                    (member (gethash target *wasm-local-call-functions*) '(:single :primary))))
          (eql (length (cddr inputs)) (gethash target *wasm-scoped-call-functions*)) target)))
 
-(defun native-scoped-call-sites-p (function plan)
-  (some (lambda (block)
-          (some (lambda (instruction)
-                  (and (eq (hir-instruction-opcode instruction) :call)
-                       (not (member instruction (svref plan 13) :test #'eq))
-                       (native-value-slot (svref plan 8) (hir-instruction-output instruction))
-                       (native-scoped-call-target (hir-instruction-inputs instruction))))
-                (hir-block-instructions block)))
-        (hir-function-blocks function)))
+(defmacro native-graph-traversal (operation (item source) body)
+  ;; Only freshly built compiler graphs retain exclusive ownership across
+  ;; poll points. Public HIR emission uses the ordinary validated traversal.
+  (let ((predicate (gensym)) (spine (gensym)))
+    (list 'flet (list (list predicate (list item) body))
+      (list 'let (list (list spine source))
+        (list 'if '*wasm-owned-graph-spines*
+          (hir-stable-list-loop operation item spine (list predicate item))
+          (list operation (list 'function predicate) spine))))))
+(setf (get 'native-graph-traversal 'miricl::runtime-inline-macro) t)
 
-(defun emit-native-call-frame-enter (inputs type)
+(defun native-scoped-call-sites-p (function plan)
+  (native-graph-traversal some (block (hir-function-blocks function))
+    (native-graph-traversal some (instruction (hir-block-instructions block))
+      (and (eq (hir-instruction-opcode instruction) :call)
+           (not (member instruction (svref plan 13) :test #'eq))
+           (native-value-slot (svref plan 8) (hir-instruction-output instruction))
+           (native-scoped-call-target (hir-instruction-inputs instruction))))))
+
+(defun emit-native-call-frame-enter (inputs type &optional ready)
   ;; Enter owns the checkpoint; a transfer before its push needs no cleanup.
-  (wasm-get (second inputs)) (wasm-call "native-frame-enter")
+  (if inputs (wasm-get (second inputs)) (wasm-local 0))
+  (wasm-call (if ready "native-frame-enter-ready" "native-frame-enter"))
   (wasm-byte #x21) (wasm-u32 (second *wasm-call-frame-locals*))
   (wasm-byte #x21) (wasm-u32 (first *wasm-call-frame-locals*))
   (setq *wasm-exceptions* t)
@@ -2328,10 +2360,17 @@ exhausted work budgets keep every incoming value group."
         (wasm-call "native-fixed-call")
         t))))
 
-(defun emit-native-fixed-call (inputs)
+(defun emit-native-fixed-call (inputs &optional instruction)
   (when (and *wasm-fixed-call-emitter* (funcall *wasm-fixed-call-emitter* inputs))
     (return-from emit-native-fixed-call nil))
-  (when (emit-native-local-call inputs) (return-from emit-native-fixed-call nil))
+  (when (and instruction *wasm-reference-candidates*
+             (or (not *wasm-reference-image-unit*)
+                 (and (plusp (car *wasm-reference-candidates*))
+                      (<= (hir-function-value-count *wasm-current-function*) 512)
+                      (progn (decf (car *wasm-reference-candidates*)) t))))
+    (push (cons instruction *wasm-current-function*) (cdr *wasm-reference-candidates*)))
+  (when (emit-native-local-call inputs)
+    (return-from emit-native-fixed-call nil))
   (when (emit-native-scoped-call inputs) (return-from emit-native-fixed-call nil))
   (compiler-statistic :lowering/ordinary-call (length (cddr inputs)))
   (let ((arity (length (cddr inputs))))
@@ -4448,6 +4487,36 @@ exhausted work budgets keep every incoming value group."
                     (:cell-new "native-cell") (:cell-read "native-cell-read")
                     (:cell-write "native-cell-write") (:primary "native-primary"))))))
       (:call
+       (let ((plan (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*))))
+         (when plan
+           ;; Only an observed primary-demand fixed call is replaced. Its
+           ;; enclosing public return still publishes the proper value group.
+           (unless (and (native-value-slot *wasm-single-calls* output)
+                        (not (member instruction *wasm-tail-calls* :test #'eq)))
+             (throw 'native-multiple-result-fallback :retry-reference))
+           (if (fifth plan)
+               (progn
+                 (wasm-get (second inputs)) (wasm-integer (length (cddr inputs)))
+                 (wasm-call "native-file-entry")
+                 (emit-native-reference-edge (fifth plan) t)
+                 (wasm-call "native-same-entry")
+                 (wasm-byte #x04) (wasm-type :object))
+               (unless (fourth plan) (wasm-call "native-poll")))
+           (when (fourth plan) (wasm-get (second inputs)))
+           (let ((actual (nth (+ 2 (second plan)) inputs)))
+             (wasm-get actual)
+             (unless (native-reference-value-p actual) (wasm-call "native-vector-value"))
+             (wasm-gc #x1a) (wasm-gc #x17 #x6d))
+           (emit-native-reference-edge (or (fourth plan) (first plan)))
+           (unless (fourth plan) (wasm-gc #x1b))
+           (when (fifth plan)
+             (wasm-byte #x05)
+             (wasm-get (second inputs)) (wasm-arguments (cddr inputs))
+             (wasm-call "native-file-call-miss")
+             (wasm-byte #x0b))
+           (wasm-set output)
+           (compiler-statistic :optimization/private-reference-call)
+           (return-from emit-native-instruction nil)))
        (when *wasm-float-pairs*
          (let ((record (gethash instruction *wasm-float-pairs*)))
            (when record
@@ -4639,7 +4708,13 @@ exhausted work budgets keep every incoming value group."
                  (wasm-get (fourth inputs)) (wasm-gc #x1a) (wasm-gc #x17 #x6d)
                  (wasm-gc 5 2 (if (eq kind :rplaca-cons) 1 2))
                  (wasm-get (third inputs)))
-                (:eq (wasm-get (fourth inputs)) (wasm-call "native-eq-inline"))
+                (:eq
+                 (if (and (native-reference-value-p (third inputs))
+                          (native-reference-value-p (fourth inputs)))
+                     (progn (wasm-gc #x1a) (wasm-gc #x17 #x6d)
+                            (wasm-get (fourth inputs)) (wasm-gc #x1a) (wasm-gc #x17 #x6d)
+                            (wasm-byte #xd3) (wasm-call "native-boolean"))
+                     (progn (wasm-get (fourth inputs)) (wasm-call "native-eq-inline"))))
                 (:eql (wasm-get (fourth inputs)) (wasm-call "native-eql-inline"))
                 (:cons (wasm-get (fourth inputs)) (wasm-call "native-cons"))
                 (:simple-vector-p (wasm-call "native-simple-vector-p-inline"))
@@ -4785,7 +4860,7 @@ exhausted work budgets keep every incoming value group."
            (unless (or (emit-native-character-call inputs)
                        (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
                        (emit-native-list-call inputs (hir-instruction-safety-level instruction)))
-             (emit-native-fixed-call inputs))
+             (emit-native-fixed-call inputs instruction))
            (let ((usage (native-call-usage inputs))
                  (primary (or (native-value-slot *wasm-scalar-groups* output)
                               (not (native-value-slot *wasm-live-values* output)))))
@@ -5001,7 +5076,9 @@ exhausted work budgets keep every incoming value group."
             ((member kind '(:true :false)) (wasm-integer (if (eq kind :true) 1 0)))
             ((eq kind :null) (wasm-get (third inputs)) (wasm-byte #xd1))
             ((eq kind :eq)
-             (if (null (hir-instruction-attributes call))
+             (if (and (null (hir-instruction-attributes call))
+                      (not (and (native-reference-value-p (third inputs))
+                                (native-reference-value-p (fourth inputs)))))
                  (progn (wasm-get (third inputs)) (wasm-get (fourth inputs))
                    (wasm-call "native-eq-test"))
                  (progn (wasm-get (third inputs)) (wasm-gc #x1a) (wasm-gc #x17 #x6d)
@@ -5608,6 +5685,11 @@ exhausted work budgets keep every incoming value group."
          (if (and (integerp kind) (>= kind #x60))
              (emit-native-integer-box (hir-instruction-output (svref record 0)))
              (wasm-call "native-boolean"))))
+      ((and (eq kind :eq) (every #'native-reference-value-p arguments))
+       (dolist (input arguments)
+         (emit-native-invariant-value input) (wasm-gc #x1a) (wasm-gc #x17 #x6d))
+       (wasm-byte #xd3)
+       (unless (svref record 6) (wasm-call "native-boolean")))
       ((and (svref record 6) (eq kind :eq))
        (if (null (hir-instruction-attributes (svref record 0)))
            (progn
@@ -8265,6 +8347,11 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (or (not valuep) (eql (native-op-argument (aref ops index)) value)))))
       (with-wasm-bytes
         (wasm-append body 0 (native-op-start (aref ops 0)))
+        ;; This fixed body is also reachable through a raw exported entry.
+        ;; Validate every actual before its caller can use a reference proof.
+        (when (and *wasm-reference-sites* (gethash function *wasm-reference-sites*))
+          (dotimes (index arity)
+            (wasm-local (1+ index)) (wasm-call "native-vector-value") (wasm-byte #x1a)))
         (loop for i from 0 below size for record = (aref ops i) for code = (native-op-code record) do
           (cond
             ((op i #x20 1 t)
@@ -8293,6 +8380,255 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (when (and raw-argument (/= raw-reads 1))
           (return-from native-direct-worker-body nil))))))
 
+(defun native-reference-value-p (value &optional (depth 4))
+  ;; :ARGUMENT reads a validated packet or a fixed parameter checked on
+  ;; entry. A private worker returns one checked reference. Follow only
+  ;; copies and the primary projection of that known scalar group.
+  (when (and *wasm-reference-sites* (gethash *wasm-current-function* *wasm-reference-sites*)
+             (plusp depth))
+    (let ((origin (hir-value-producer value)))
+      (and (%hir-instruction-p origin)
+           (or (gethash origin *wasm-reference-sites*)
+               (case (hir-instruction-opcode origin)
+                 (:argument t)
+                 (:cell-read
+                  (let ((sources (and *wasm-reference-sources* (gethash value *wasm-reference-sources*))))
+                    (and sources (null (cdr sources))
+                         (eq (hir-value-owner (first sources)) *wasm-current-function*)
+                         (native-value-slot *wasm-local-cells* (first (hir-instruction-inputs origin)))
+                         (native-reference-value-p (first sources) (1- depth)))))
+                 (:copy (native-reference-value-p (first (hir-instruction-inputs origin)) (1- depth)))
+                 (:primary (let ((group (first (hir-instruction-inputs origin))))
+                             (and (native-value-slot *wasm-single-calls* group)
+                                  (native-reference-value-p group (1- depth)))))))))))
+
+(defun emit-native-reference-edge (worker &optional public-reference)
+  (when public-reference (pushnew worker *wasm-referenced-functions*))
+  (wasm-byte (if public-reference #xd2 #x10))
+  (push (list (length *wasm-bytes*) worker) (gethash *wasm-current-function* *wasm-function-relocations*))
+  (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*))))
+
+(defun native-reference-expression (ops arity)
+  ;; Encode the complete operand expression using symbolic import operands so
+  ;; the final body can be checked again after import pruning and relocation.
+  ;; Every exit must pass through the final RETURN1. A branch to the implicit
+  ;; function label would bypass it, even in otherwise well-typed Wasm.
+  (let ((depth 0) (argument nil) (recipe nil) (count (length ops)))
+    (unless (and (<= 3 count 40)
+                 (= #x0b (native-op-code (aref ops (1- count))))
+                 (let ((ret (aref ops (- count 2))))
+                   (and (member (native-op-code ret) '(#x10 #x12))
+                        (equal (first (nth (native-op-argument ret) *native-imports*)) "native-return1"))))
+      (return-from native-reference-expression nil))
+    (dotimes (i (- count 2))
+      (let* ((op (aref ops i)) (code (native-op-code op)) (operand (native-op-argument op)))
+        (case code
+          (#x20 (unless (and (<= 1 operand arity) (or (null argument) (= argument operand)))
+                  (return-from native-reference-expression nil))
+                (setq argument operand))
+          (#x02 (unless (member operand '(#x40 #x6f)) (return-from native-reference-expression nil))
+                (incf depth))
+          (#x0b (when (minusp (decf depth)) (return-from native-reference-expression nil)))
+          ((#x0c #x0d) (unless (< operand depth) (return-from native-reference-expression nil)))
+          (#x10 (setq operand (first (nth operand *native-imports*)))
+                (unless (member operand '("native-ordered-compare-inline" "native-aref-i31-index"
+                                          "native-primary" "native-cdr-inline-checked" "native-boolean"
+                                          "native-simple-vector-p-inline" "native-integer-p-inline")
+                                :test #'equal)
+                  (return-from native-reference-expression nil)))
+          (#xfb (unless (member operand '(#x1c #x1b)) (return-from native-reference-expression nil)))
+          ((#x41 #xd1))
+          (otherwise (return-from native-reference-expression nil)))
+        (push (cons code operand) recipe)))
+    (when (and argument (zerop depth))
+      (values (nreverse recipe) (1- argument)))))
+
+(defun native-reference-leaf (source body)
+  ;; Match the complete executable, including its final result protocol.
+  ;; Both projections and bounded selectors read one fixed operand. Neither
+  ;; can observe the closure context, restore dynamic state or invoke Lisp.
+  (when (and body (<= (length body) 128))
+    (let* ((arity (native-fixed-arity source)) (fixed (native-direct-worker-body source body))
+           (*wasm-function-relocations* nil)
+           (ops (and fixed (native-read-ops
+                            (native-optimize-typed-body fixed (1+ (native-worker-width arity))))))
+           (size (length ops)))
+      (when (and (member size '(3 4))
+                 (= (native-op-code (aref ops 0)) #x20)
+                 (<= 1 (native-op-argument (aref ops 0)) arity)
+                 (= (native-op-code (aref ops (1- size))) #x0b))
+        (let* ((ret (aref ops (- size 2))) (extra (and (= size 4) (aref ops 1)))
+               (helper (and extra (= (native-op-code extra) #x10)
+                            (first (nth (native-op-argument extra) *native-imports*)))))
+          (when (and (member (native-op-code ret) '(#x10 #x12))
+                     (equal (first (nth (native-op-argument ret) *native-imports*)) "native-return1")
+                     (or (null extra) (member helper '("native-primary" "native-cdr-inline-checked") :test #'equal)))
+            (return-from native-reference-leaf
+              (list (copy-seq source) (1- (native-op-argument (aref ops 0))) helper)))))
+      (multiple-value-bind (recipe argument) (native-reference-expression ops arity)
+        (when recipe (list (copy-seq source) argument recipe))))))
+
+(defun native-image-reference-targets (candidates)
+  ;; Index the creators of each closure once. For one lexical cell every
+  ;; alias must originate in its owner or in a function capturing its binding.
+  ;; Include *every* creator of those capturing functions in the existing
+  ;; executable alias/initialization audit, including non-lexical creators.
+  ;; The other functions have no way to get this cell without an escaping
+  ;; use inside that slice, which the ordinary audit rejects.
+  (let ((sites (make-hash-table :test 'eq)) (leaves (make-hash-table :test 'eq))
+        (cells (make-hash-table :test 'eq))
+        (creators (make-hash-table :test 'eq)) (capturers (make-hash-table :test 'eq))
+        (targets (make-hash-table :test 'eq)) (fuel 524288) (audit-fuel 2097152) (checks 32))
+    (dolist (pair candidates)
+      (let* ((value (second (hir-instruction-inputs (car pair))))
+             (read (hir-value-producer value))
+             (input (and (%hir-instruction-p read) (eq (hir-instruction-opcode read) :cell-read)
+                         (hir-value-producer (first (hir-instruction-inputs read)))))
+             (binding (and (%hir-instruction-p input)
+                           (case (hir-instruction-opcode input)
+                             (:capture (second (hir-instruction-attributes input)))
+                             (:cell-new (first (hir-instruction-attributes input))))))
+             (target (and (%hir-binding-p binding) (hir-binding-local binding)
+                          (hir-local-function (hir-binding-local binding)))))
+        (when (and target (gethash target *wasm-direct-workers*) (zerop (hir-function-debug-level target)))
+          (multiple-value-bind (leaf present) (gethash target leaves)
+            (unless present
+              (setf leaf (native-reference-leaf target (gethash target *wasm-direct-raw-bodies*))
+                    (gethash target leaves) leaf))
+            (when (and leaf (hir-binding-cell binding))
+              (setf (gethash (hir-binding-cell binding) cells) t)
+              (push value (gethash binding sites)))))))
+    (when (zerop (hash-table-count sites)) (return-from native-image-reference-targets nil))
+    (dolist (function (hir-unit-functions *wasm-reference-image-unit*))
+      (when (minusp (decf fuel)) (return-from native-image-reference-targets nil))
+      (dolist (capture (hir-function-captures function))
+        (when (minusp (decf fuel)) (return-from native-image-reference-targets nil))
+        (when (and (%hir-binding-p capture) (gethash (hir-binding-cell capture) cells))
+          (push function (gethash (hir-binding-cell capture) capturers))))
+      (dolist (block (hir-function-blocks function))
+        (when (minusp (decf fuel)) (return-from native-image-reference-targets nil))
+        (dolist (instruction (hir-block-instructions block))
+          (when (minusp (decf fuel)) (return-from native-image-reference-targets nil))
+          (when (eq (hir-instruction-opcode instruction) :closure)
+            (push function (gethash (first (hir-instruction-attributes instruction)) creators))))))
+    (maphash
+      (lambda (binding values)
+        (when (plusp checks)
+          (decf checks)
+          (let ((scope (list (hir-value-owner (hir-binding-cell binding))))
+                (sources (make-hash-table :test 'eq)) (slice (make-hir-unit-record))
+                (target (hir-local-function (hir-binding-local binding))))
+            (dolist (reader (gethash (hir-binding-cell binding) capturers))
+              (when (minusp (decf fuel (1+ (length scope)))) (return-from native-image-reference-targets targets))
+              (pushnew reader scope :test #'eq)
+              (dolist (creator (gethash reader creators))
+                (when (minusp (decf fuel (1+ (length scope)))) (return-from native-image-reference-targets targets))
+                (pushnew creator scope :test #'eq)))
+            ;; Price only the union of owners relevant to this binding. Common
+            ;; helpers can be captured by several large compiler functions.
+            ;; The audit itself charges each actual instruction and operand.
+            (let ((work (min 262144 (+ 4096 (loop for f in scope
+                                              sum (* 12 (+ (hir-function-value-count f)
+                                                           (hir-function-block-count f))))))))
+              (when (<= work audit-fuel)
+                (decf audit-fuel work)
+                (setf (hir-unit-functions slice) scope)
+                (hir-local-callee-flow slice *wasm-optimization-barriers* sources nil work)))
+            (dolist (value values)
+              (let ((origin (first (gethash value sources))))
+                (when (and origin (eq target (hir-result-callee origin)))
+                  (setf (gethash value targets) target)))))))
+      sites)
+    targets))
+
+(defun native-plan-reference-calls (candidates)
+  (let ((seen (make-hash-table :test 'eq)) (callers nil) (workers nil)
+        (image-targets (and *wasm-reference-image-unit* (native-image-reference-targets candidates))))
+    (dolist (pair candidates)
+      (let* ((site (car pair)) (caller (cdr pair)) (inputs (hir-instruction-inputs site))
+             (file (and *wasm-file-reference-targets* (gethash site *wasm-file-reference-targets*)))
+             (target (or (native-known-callee (second inputs))
+                         (and image-targets (gethash (second inputs) image-targets))
+                         (and file (eq (car file) (second inputs)) (cdr file)))))
+        (when (and target (gethash target *wasm-direct-workers*)
+                   (eql (length (cddr inputs)) (native-fixed-arity target))
+                   ;; The image path derives single return, frame omission and
+                   ;; absence of dynamic cleanup directly from the complete
+                   ;; DEBUG 0 executable matched below, independently of tuple
+                   ;; and whole-unit HIR fixed points.
+                   (or (and *wasm-reference-image-unit* (zerop (hir-function-debug-level target)))
+                       (and *wasm-result-arities* (eql (gethash target *wasm-result-arities*) 1)
+                            (or (and (zerop (hir-function-debug-level target)) *wasm-local-call-functions*
+                                     (eq (gethash target *wasm-local-call-functions*) :single))
+                                (and (= (hir-function-debug-level target) 1) *wasm-scoped-call-functions*
+                                     (eql (length (cddr inputs)) (gethash target *wasm-scoped-call-functions*))))))
+                   (not (gethash caller *wasm-optimization-barriers*))
+                   (not (gethash target *wasm-optimization-barriers*)))
+          (multiple-value-bind (plan present) (gethash target seen)
+            (unless present
+              (setq plan (native-reference-leaf target (gethash target *wasm-direct-raw-bodies*)))
+              (when (and plan (= (hir-function-debug-level target) 1))
+                (setq plan (append plan (list (copy-seq target)))))
+              (when (and plan file)
+                (setq plan (list (first plan) (second plan) (third plan) (fourth plan)
+                                 (gethash target *wasm-direct-workers*))))
+              (setf (gethash target seen) plan)
+              (when plan
+                (setf (gethash target *wasm-reference-workers*) plan)
+                (dolist (worker (if (fourth plan) (list (first plan) (fourth plan)) (list (first plan))))
+                  (setf (gethash worker *wasm-worker-origins*) target
+                        (gethash worker *wasm-reference-workers*) plan)
+                  (push worker workers))))
+            (when (and plan (or (null file) (fifth plan)))
+              (setf (gethash site *wasm-reference-sites*) plan
+                    (gethash caller *wasm-reference-sites*) t)
+              (pushnew caller callers :test #'eq))))))
+    (when workers
+      (setq *native-functions* (append *native-functions* workers)
+            *native-function-indices* (native-function-indices *native-functions*)
+            *native-call-stack-effects* (concatenate 'simple-vector *native-call-stack-effects*
+              (mapcar (lambda (worker) (native-signature-stack-effect (native-result-signature worker))) workers))))
+    callers))
+
+(defun native-reference-body (plan source worker)
+  (when (and (fourth plan) (eq worker (fourth plan)))
+    ;; Both operands have been evaluated before the entry checkpoint.
+    ;; One envelope per leaf serves every retained-frame site.
+    (return-from native-reference-body
+      (with-wasm-bytes
+        (wasm-u32 2) (wasm-u32 1) (wasm-type :i32) (wasm-u32 1) (wasm-type :object)
+        (let ((*wasm-call-frame-locals* '(2 3)))
+          (emit-native-call-frame-enter nil :object (fifth plan))
+          (wasm-local 1) (emit-native-reference-edge (first plan)) (wasm-gc #x1b)
+          (emit-native-call-frame-leave nil))
+        (wasm-byte #x0b))))
+  (with-wasm-bytes
+    (wasm-u32 0)
+    (cond ((eq worker (first plan))
+           (if (consp (third plan))
+               (dolist (op (third plan))
+                 (case (car op)
+                   (#x20 (wasm-local 0) (wasm-gc #x1b))
+                   (#x10 (wasm-call (cdr op)))
+                   (#x41 (wasm-integer (cdr op)))
+                   (#xfb (wasm-gc (cdr op)))
+                   ((#x02 #x0c #x0d) (wasm-byte (car op)) (wasm-u32 (cdr op)))
+                   (otherwise (wasm-byte (car op)))))
+               (progn (wasm-local 0)
+                      (when (third plan) (wasm-gc #x1b) (wasm-call (third plan)))))
+           (when (third plan)
+             ;; The exposed cons layout can also be constructed by other
+             ;; Wasm modules. Check its field before reusing Lisp provenance.
+             (wasm-call "native-vector-value") (wasm-gc #x1a) (wasm-gc #x17 #x6d)))
+          (t
+           (dotimes (i (native-fixed-arity source))
+             (wasm-local (1+ i)) (wasm-call "native-vector-value")
+             (unless (= i (second plan)) (wasm-byte #x1a)))
+           (wasm-gc #x1a) (wasm-gc #x17 #x6d)
+           (emit-native-reference-edge (first plan))
+           (wasm-gc #x1b) (wasm-call "native-return1")))
+    (wasm-byte #x0b)))
+
 (defun native-optimize-typed-body (body parameters &optional raw-argument reusable)
   ;; Mixed scalar/reference locals need exact types during coloring. This
   ;; also supplies the direct worker's exact parameter signature.
@@ -8314,6 +8650,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun native-direct-wrapper (function worker)
   (when (and *wasm-shared-entries*
+             (not (and *wasm-reference-workers* (gethash function *wasm-reference-workers*)))
+             (not (and *wasm-reference-sites* (gethash function *wasm-reference-sites*)))
              (not (and *wasm-reusable-scalars* (gethash function *wasm-reusable-scalars*))))
     (return-from native-direct-wrapper
       (with-wasm-bytes
@@ -8324,6 +8662,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (let ((arity (native-fixed-arity function)))
     (with-wasm-bytes
       (wasm-u32 0)
+      (when (or (and *wasm-reference-workers* (gethash function *wasm-reference-workers*))
+                (and *wasm-reference-sites* (gethash function *wasm-reference-sites*)))
+        (wasm-local 1) (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1))
       (wasm-local 1) (wasm-integer arity) (wasm-integer arity) (wasm-call "native-check-arguments")
       (wasm-local 0)
       (dotimes (i (native-worker-width arity))
@@ -8446,10 +8787,22 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
              (dolist (function *native-functions*)
                (unless (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))
                  (setf (gethash function full) (emit-native-function function))))
+             (when *wasm-reference-candidates*
+               (let* ((callers (native-plan-reference-calls (cdr *wasm-reference-candidates*)))
+                      (*wasm-reference-candidates* nil))
+                 (when callers
+                   (setq relocation-functions (coerce *native-functions* 'simple-vector))
+                   (dolist (caller callers)
+                     (remhash caller *wasm-function-plans*)
+                     (setf (gethash caller full) (emit-native-function caller))))))
              (dolist (function *native-functions*)
                (let ((source (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))))
                  (when source
-                   (let* ((adapter (eq function (gethash source *wasm-boxed-result-workers*)))
+                   (let* ((*wasm-current-function* function)
+                          (reference (and *wasm-reference-workers* (gethash source *wasm-reference-workers*)))
+                          (private-reference (and reference (or (eq function (first reference))
+                                                                (eq function (fourth reference)))))
+                          (adapter (eq function (gethash source *wasm-boxed-result-workers*)))
                           (reusable (and *wasm-reusable-scalars* (gethash source *wasm-reusable-scalars*)))
                           (reusable-worker (first reusable))
                           (private-scalar (or (eq function *wasm-private-scalar-worker*)
@@ -8458,7 +8811,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                           (*wasm-private-scalar-type* (if reusable (third reusable) *wasm-private-scalar-type*))
                           (*wasm-private-scalar-argument* (unless reusable *wasm-private-scalar-argument*))
                           (*wasm-private-scalar-framed* (or reusable *wasm-private-scalar-framed*))
-                          (body (cond ((and reusable-worker
+                          (body (cond (reference (native-reference-body reference source function))
+                                      ((and reusable-worker
                                             (eq function (gethash source *wasm-direct-workers*)))
                                        (native-boxed-scalar-worker reusable-worker (fifth reusable) (fourth reusable)))
                                       (adapter (native-boxed-result-worker source))
@@ -8490,13 +8844,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                            (native-direct-worker-body source (emit-native-function-body source)
                                              *wasm-private-scalar-argument* reusable))))
                                       (t (native-direct-worker-body source
-                                           (gethash source *wasm-direct-raw-bodies*)))))
-                          (*wasm-current-function* function))
+                                           (gethash source *wasm-direct-raw-bodies*))))))
                      (when (and private-scalar
                                 (or (null body)
                                     (and (null (seventh reusable)) (> (length body) (if *wasm-private-scalar-type* 200 96)))))
                        (throw 'native-multiple-result-fallback
                          (if *wasm-private-scalar-argument* :retry-sealed-argument :retry-sealed-scalar)))
+                     (when (and (null body) *wasm-reference-sites* (gethash source *wasm-reference-sites*))
+                       (throw 'native-multiple-result-fallback :retry-reference))
                      (when (and (null body) (gethash source *wasm-multiple-result-functions*))
                        ;; Unsupported checked-entry shapes retain the ordinary
                        ;; ABI for this emission, including already emitted callers.
@@ -8521,13 +8876,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (when body
                        (setf (gethash function *wasm-function-relocations*)
                          (native-direct-relocations body relocation-functions))
-                       (unless (or adapter (seventh reusable) (and reusable-worker (not private-scalar)))
+                       (unless (or reference adapter (seventh reusable) (and reusable-worker (not private-scalar)))
                          (setq body (native-optimize-typed-body body (if (and reusable private-scalar) 10
                                           (1+ (native-worker-width (native-fixed-arity source))))
                                       (and private-scalar *wasm-private-scalar-argument*)
                                       (and reusable private-scalar)))))
                      (setf (gethash function workers) (or body (native-direct-fallback source)))
-                     (when (and body (not adapter) (not private-scalar))
+                     (when (and body (not adapter) (not private-reference) (not private-scalar))
                        (setf (gethash source *wasm-function-relocations*) nil
                              (gethash source full) (native-direct-wrapper source
                                (or (gethash source *wasm-boxed-result-workers*) function))))
@@ -9165,8 +9520,10 @@ the named-entry format for hosts that translate individual Wasm workers."
       (if (< (+ (length table) (length compact)) (length named))
           (values table compact) (values nil named)))))
 
-(defun emit-native-module-checked (unit entries &optional (entry-tables t) named-recursion sealed epoch-polling)
-  (let ((*wasm-native-multiple-results* *wasm-native-multiple-results*)
+(defun emit-native-module-checked (unit entries &optional (entry-tables t) named-recursion sealed epoch-polling owned-spines)
+  (let ((*wasm-owned-graph-spines* owned-spines)
+        (*wasm-reference-enabled* *wasm-reference-enabled*)
+        (*wasm-native-multiple-results* *wasm-native-multiple-results*)
         (*wasm-private-scalar-enabled* *wasm-private-scalar-enabled*)
         (*wasm-private-scalar-arguments-enabled* *wasm-private-scalar-arguments-enabled*)
         (*wasm-declared-integer-guards* *wasm-declared-integer-guards*)
@@ -9177,6 +9534,7 @@ the named-entry format for hosts that translate individual Wasm workers."
                         (emit-native-module-with-results unit entries entry-tables named-recursion sealed epoch-polling)))))
         (case result
           (:retry (setq *wasm-native-multiple-results* nil))
+          (:retry-reference (setq *wasm-reference-enabled* nil))
           (:retry-named-recursion
            (compiler-statistic :planning/named-recursion-retry)
            (setq named-recursion nil))
@@ -9222,6 +9580,16 @@ the named-entry format for hosts that translate individual Wasm workers."
                      (* 4 (min (logand 3 (ash previous -2)) (logand 3 (ash policy -2))))
                      (* 16 (max (ash previous -4) (ash policy -4))))
                   policy))))))
+    ;; These bodies and their permitted incoming edges are authenticated after
+    ;; outlining. Do not move an ingress check or private call into a shared
+    ;; helper, including when another source shares the same body index.
+    (when (and *wasm-reference-workers* (plusp (hash-table-count *wasm-reference-workers*)))
+      (dolist (function *native-functions*)
+        (let ((index (gethash function *native-function-indices*))
+              (origin (or (gethash function *wasm-worker-origins*) function)))
+          (when (and index (or (gethash origin *wasm-reference-workers*)
+                               (gethash origin *wasm-reference-sites*)))
+            (setf (aref eligible index) 0)))))
     (when (and *wasm-array-scan-active* (plusp (hash-table-count *wasm-array-scan-active*)))
       ;; Sharing can give an ordinary entry the same wrapper index. Any
       ;; transformed origin vetoes outlining at that index for every owner.
@@ -9233,11 +9601,11 @@ the named-entry format for hosts that translate individual Wasm workers."
     (when (or *wasm-debug* *wasm-closed-worker-functions*
               (not (plusp *native-outlining-budget*)) (< count 2))
       (return-from native-outline-bodies (values bodies nil eligible)))
-    (labels ((raw (type) (list (ecase type (:object #x6f) (:i32 #x7f) (:i64 #x7e) (:i31 #x6c) (:function #x70))))
+    (labels ((raw (type) (list (ecase type (:object #x6f) (:eqref #x6d) (:i32 #x7f) (:i64 #x7e) (:i31 #x6c) (:function #x70))))
              (signature (signature)
                (list (mapcar #'raw (first signature))
                      (mapcar #'raw (if (listp (second signature)) (second signature) (list (second signature))))))
-             (native-type (bytes) (ecase (first bytes) (#x6f :object) (#x7f :i32) (#x7e :i64) (#x6c :i31) (#x70 :function))))
+             (native-type (bytes) (ecase (first bytes) (#x6f :object) (#x6d :eqref) (#x7f :i32) (#x7e :i64) (#x6c :i31) (#x70 :function))))
       (loop for body in bodies for i from 0 do
         (let* ((parameters (first (aref body-signatures i))) (types (mapcar #'raw parameters))
                (position 0) (groups nil))
@@ -9675,6 +10043,61 @@ the named-entry format for hosts that translate individual Wasm workers."
           (ordinary (values (list (first ordinary)) (second ordinary) (first (third ordinary))
                       (second (third ordinary)))))))
 
+(defun native-reference-edges-valid-p (bodies direct-exports entries)
+  ;; Coalescing can share identical private leaves and adapters. Audit using
+  ;; final indices, including code introduced by the outliner. No first-class
+  ;; entry or exported slot may expose the unboxed signature.
+  (let ((private (make-hash-table :test 'eql)) (allowed (make-hash-table :test 'eql))
+        (code (coerce bodies 'vector))
+        (*wasm-current-function* nil) (*wasm-import-counts* nil) (*wasm-function-relocations* (make-hash-table :test 'eq)))
+    (labels ((index (function) (gethash function *native-function-indices*))
+             (check-wrapper (source)
+               (let ((packet (index source)) (worker (or (gethash source *wasm-boxed-result-workers*)
+                                                        (gethash source *wasm-direct-workers*))))
+                 (when (and packet worker)
+                   (unless (and (index worker)
+                                (every (lambda (name) (assoc name *native-imports* :test #'equal))
+                                       '("native-ingress-arguments" "native-check-arguments"))
+                                (or (zerop (native-fixed-arity source))
+                                    (assoc "native-argument" *native-imports* :test #'equal))
+                                (equalp (aref code packet) (native-direct-wrapper source worker)))
+                     (return-from native-reference-edges-valid-p nil))))))
+      (maphash (lambda (source plan)
+                 (when (eq source (gethash (first plan) *wasm-worker-origins*))
+                   (let* ((leaf (first plan)) (frame (fourth plan)) (direct (gethash source *wasm-direct-workers*))
+                          (leaf-index (index leaf)) (frame-index (index frame)) (adapter (index direct)))
+                     (dolist (worker (list leaf frame direct))
+                       (when (and worker (index worker))
+                         (unless (equalp (aref code (index worker)) (native-reference-body plan source worker))
+                           (return-from native-reference-edges-valid-p nil))))
+                     (when leaf-index
+                       (setf (gethash leaf-index private) t)
+                       (when adapter (pushnew leaf-index (gethash adapter allowed))))
+                     (when frame-index
+                       (setf (gethash frame-index private) t)
+                       (pushnew leaf-index (gethash frame-index allowed)))
+                     (check-wrapper source))))
+               *wasm-reference-workers*)
+      (maphash (lambda (site plan)
+                 (if (eq plan t) (check-wrapper site)
+                     (let* ((owner (hir-value-owner (hir-instruction-output site)))
+                            (target (index (or (fourth plan) (first plan)))))
+                       (when target
+                         (dolist (body (list owner (gethash owner *wasm-direct-workers*)))
+                           (let ((caller (index body)))
+                             (when caller (pushnew target (gethash caller allowed)))))))))
+               *wasm-reference-sites*))
+    (labels ((private-p (function)
+               (gethash (gethash function *native-function-indices*) private)))
+      (and (not (some #'private-p (or entries (list (first *native-functions*)))))
+           (not (some (lambda (export) (private-p (second export))) direct-exports))
+           (not (some #'private-p *wasm-referenced-functions*))
+           (loop with imports = (length *native-imports*) for body across code for caller from 0 always
+             (loop for op across (native-read-ops body t)
+                   for target = (- (native-op-argument op) imports)
+                   always (or (not (gethash target private))
+                              (and (= (native-op-code op) #x10) (member target (gethash caller allowed))))))))))
+
 (defun native-private-scalar-edges-valid-p (bodies direct-exports entries)
   ;; Audit final indices after relocation, pruning and outlining. The clone
   ;; can be reached by a typed CALL; no runtime object can acquire its entry.
@@ -10091,6 +10514,23 @@ the named-entry format for hosts that translate individual Wasm workers."
     ;; emitted bodies. Discovering imports no longer requires a throwaway
     ;; emission of every instruction and literal in the application.
     (let* ((*native-imports* *native-imports*)
+         ;; Record only actually emitted primary calls. Keep speculative
+         ;; planning bounded and independent of incompatible worker protocols.
+         (*wasm-reference-candidates*
+           (and *wasm-reference-enabled*
+                (not *wasm-debug*)
+                (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+                (not named-recursion)
+                (not *wasm-private-scalar-worker*) (not *wasm-reusable-scalars*)
+                (cond ((eq unit *wasm-reference-image-unit*) (list 4096))
+                      ((and (not *compiler-bootstrapping*) *wasm-result-arities*
+                            (or *wasm-local-call-functions* *wasm-scoped-call-functions*)
+                            (<= (length *native-functions*) 512)
+                            (<= (loop for f in (hir-unit-functions unit) sum (hir-function-value-count f)) 16384))
+                       (list t)))))
+         (*wasm-reference-sources* (first primary-flow))
+         (*wasm-reference-sites* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
+         (*wasm-reference-workers* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
          (bodies (emit-native-bodies entries))
          (bodies (native-prune-module (native-batch-work-bodies bodies epoch-polling) entries))
          (before-outlining (when (plusp (hash-table-count *wasm-array-scan-active*))
@@ -10117,6 +10557,9 @@ the named-entry format for hosts that translate individual Wasm workers."
                         (gethash (car named-recursion) *wasm-scoped-call-functions*)
                         (not (native-named-worker-edges-valid-p bodies (car named-recursion) direct-exports entries)))
                (throw 'native-multiple-result-fallback :retry-named-recursion))
+             (when (and *wasm-reference-workers* (plusp (hash-table-count *wasm-reference-workers*))
+                        (not (native-reference-edges-valid-p bodies direct-exports entries)))
+               (throw 'native-multiple-result-fallback :retry-reference))
              (when (and *wasm-private-scalar-worker*
                         (not (native-private-scalar-edges-valid-p bodies direct-exports entries)))
                (throw 'native-multiple-result-fallback
@@ -10233,7 +10676,7 @@ the named-entry format for hosts that translate individual Wasm workers."
   (ensure-compiler)
   (let* ((unit (hir-code-to-unit payload)) (root (first (hir-unit-functions unit))))
     (when name (setf (hir-function-name root) name))
-    (multiple-value-bind (bytes literals debug) (emit-native-module-checked unit nil t nil nil t)
+    (multiple-value-bind (bytes literals debug) (emit-native-module-checked unit nil t nil nil t t)
       (multiple-value-bind (function native) (compiler-primitive 17 bytes literals name)
         (unless native (error "This host cannot instantiate compiled Wasm modules."))
         (let ((arity (native-fixed-arity root)))
@@ -10256,7 +10699,7 @@ the named-entry format for hosts that translate individual Wasm workers."
         ;; Lowering and emission retain exclusive ownership of this unit.
         (let ((*wasm-single-use-entry* single-use))
           (emit-native-module-checked unit nil t
-            (when references (cons (first (hir-unit-functions unit)) references)) nil t))
+            (when references (cons (first (hir-unit-functions unit)) references)) nil t t))
       (multiple-value-bind (function native) (compiler-primitive 17 bytes literals name)
         (unless native (error "This host cannot instantiate compiled Wasm modules."))
         (let ((arity (native-fixed-arity (first (hir-unit-functions unit)))))
@@ -10276,7 +10719,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
         (compiler-input-fail "module definition" definition "expected (DEFUN name lambda-list body...)")))
     (setq entry-points (mapcar #'second definitions)))
   (let ((unit (compile-module-to-hir definitions :entry-points entry-points :inline inline)))
-    (multiple-value-bind (bytes literals debug) (emit-native-module-checked unit nil t nil unit t)
+    (multiple-value-bind (bytes literals debug) (emit-native-module-checked unit nil t nil unit t t)
       (multiple-value-bind (factory native) (compiler-primitive 17 bytes literals nil)
         (unless native (error "This host cannot instantiate compiled Wasm modules."))
         (when debug (setq factory (compiler-primitive 34 factory debug 0)))
@@ -10350,6 +10793,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
                    native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands
+                   native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
                    native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call
                    native-named-call-p native-named-call-mode native-named-single-call-p native-plan-named-call-sites native-named-single-result-p native-named-worker-protocol-p native-named-worker-edges-valid-p native-scoped-call-functions native-scoped-call-target native-scoped-call-sites-p emit-native-call-frame-enter emit-native-call-frame-leave emit-native-scoped-call
@@ -10377,7 +10821,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    hir-lexical-function-entry hir-inline-environment hir-function-result-type hir-inline-size hir-inline-cost hir-inline-candidate hir-inline-body hir-shadow-specials
                    compiler-source-policy native-entry-sections
                    hir-bind-value hir-read-variable hir-write-variable hir-function-reference hir-direct-function-reference
-                   hir-small-membership hir-membership-branches hir-call-arguments hir-literal-apply-form hir-case-form hir-macro-environment hir-assert-form
+                   hir-small-membership hir-membership-branches hir-stable-list-loop hir-owned-list-call hir-call-arguments hir-literal-apply-form hir-case-form hir-macro-environment hir-assert-form
                    hir-expand-parallel-places hir-expand-arithmetic-step hir-restart-options hir-correctable-place-form
                    hir-condition-initializer hir-define-condition hir-restart-expression hir-control-form verify-hir verify-hir-contents
                    native-inline-constants native-loop-literals native-loop-dominates-p native-hoist-source native-hoist-width native-hoist-type native-hoist-immediate-result-p native-plan-loop-hoists native-finalize-loop-hoists emit-native-invariant-value emit-native-hoisted-primitive native-tiered-unary native-tiered-source native-plan-tiered-counters native-plan-tiered-comparisons

@@ -953,7 +953,7 @@ With STRIP NIL, retain every definition and compact only the representation."
     (error "Invalid compiled initializer."))
   (case (svref initializer 0)
     (:hir
-     (unless (= (length initializer) 2) (error "Invalid HIR initializer."))
+     (miricl::%check-file-hir-initializer initializer)
      (let* ((wire (svref initializer 1)) (payload (validate-hir-code wire)))
        ;; DEBUG 3 executes the same retained lexical sites as minimal COMPILE.
        ;; Native reconstruction intentionally discards those sites; retain the
@@ -976,10 +976,59 @@ With STRIP NIL, retain every definition and compact only the representation."
                  (list 'funcall function)))))))
     (otherwise (error "Unknown compiled initializer kind."))))
 
+(defun file-installed-child (hir)
+  ;; Accept a straight-line initializer returning its only call, the
+  ;; standard FDEFINITION setter applied to its own closure and a name.
+  (let* ((functions (hir-unit-functions hir)) (root (first functions)) (child (second functions))
+         (block (hir-function-entry root)) (end (hir-block-terminator block)))
+    (when (and child (null (cddr functions)) (eq root (hir-function-parent child))
+               (null (cdr (hir-function-blocks root))) (eq :return (hir-instruction-opcode end)))
+      (let* ((call (hir-value-producer (first (hir-instruction-inputs end))))
+             (inputs (and (%hir-instruction-p call) (eq :call (hir-instruction-opcode call))
+                          (hir-instruction-inputs call))))
+        (when (and (= (length inputs) 4)
+                   (every (lambda (ins)
+                            (or (eq ins call)
+                                (member (hir-instruction-opcode ins)
+                                        '(:check-arguments :constant :closure :function-reference :copy))))
+                          (hir-block-instructions block)))
+          (let ((setter (hir-value-producer (hir-copy-source (second inputs))))
+                (closure (hir-value-producer (hir-copy-source (third inputs))))
+                (name (hir-value-producer (hir-copy-source (fourth inputs)))))
+            (when (and (%hir-instruction-p setter) (eq :function-reference (hir-instruction-opcode setter))
+                       (equal '(setf fdefinition) (first (hir-instruction-attributes setter)))
+                       (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
+                       (eq child (first (hir-instruction-attributes closure)))
+                       (%hir-instruction-p name) (eq :constant (hir-instruction-opcode name)))
+              (values child (first (hir-instruction-attributes name))))))))))
+
+(defun file-reference-targets (hir initializer installed targets)
+  (multiple-value-bind (child name) (file-installed-child hir)
+    (when child
+      (let ((registers (when (plusp (length (svref initializer 3)))
+                         (coerce (hir-function-values child) 'simple-vector))))
+        (loop for site across (svref initializer 3) do
+          (let* ((id (svref site 0)) (target (gethash (svref site 1) installed))
+                 (value (when (< id (length registers)) (svref registers id)))
+                 (producer (and value (hir-value-producer value)))
+                 ;; The compact primary-call opcode reconstructs a call and
+                 ;; a projection. Only this call can consume the permission.
+                 (call (if (and (%hir-instruction-p producer) (eq :primary (hir-instruction-opcode producer)))
+                           (hir-value-producer (first (hir-instruction-inputs producer))) producer))
+                 (reference (when (and (%hir-instruction-p call) (eq :call (hir-instruction-opcode call)))
+                              (hir-value-producer (second (hir-instruction-inputs call))))))
+            (when (and target value (= id (hir-value-id value)) (%hir-instruction-p reference)
+                       (eq :function-reference (hir-instruction-opcode reference))
+                       (not (eq 'notinline (second (hir-instruction-attributes reference))))
+                       (equal (first (hir-instruction-attributes reference)) (car target)))
+              (setf (gethash call targets) (cons (second (hir-instruction-inputs call)) (cdr target))))))
+        (setf (gethash (svref initializer 2) installed) (cons name child))))))
+
 (defun prepare-native-unit (unit count progress load)
   (declare (type ir-unit unit) (type (unsigned-byte 32) count))
   (let ((functions nil) (entries nil) (recipes nil) (initializer-count 0)
         (ordinary (make-hash-table :test 'eq)) (seen (make-hash-table :test 'eq))
+        (installed (make-hash-table)) (targets (make-hash-table :test 'eq))
         (*hir-load-time-recipes* (make-hash-table :test 'eq)))
     (declare (type list functions entries recipes) (type (unsigned-byte 32) initializer-count)
              (type (or null hash-table) ordinary seen *hir-load-time-recipes*))
@@ -996,6 +1045,8 @@ With STRIP NIL, retain every definition and compact only the representation."
           (when progress (funcall progress (ir-unit-source unit) count))
           (let ((hir
                   (initializer-hir-unit form)))
+            (when (and (eq :hir (svref form 0)) (= (length form) 4))
+              (file-reference-targets hir form installed targets))
             (push (first (hir-unit-functions hir)) entries)
             (push (hir-unit-functions hir) functions)
             (when load
@@ -1050,10 +1101,12 @@ With STRIP NIL, retain every definition and compact only the representation."
     (setq ordinary nil seen nil *hir-load-time-recipes* nil)
     (setq entries (nreverse entries))
     (if entries
-        (multiple-value-bind (code literals debug)
-            (emit-native-module-checked (make-hir-unit :functions (apply #'append (nreverse functions)))
-                                       entries)
-          (values code literals debug (mapcar #'car recipes) initializer-count count))
+        (let ((*wasm-file-reference-targets* targets))
+          (declare (special *wasm-file-reference-targets*))
+          (multiple-value-bind (code literals debug)
+              (emit-native-module-checked (make-hir-unit :functions (apply #'append (nreverse functions)))
+                                         entries)
+            (values code literals debug (mapcar #'car recipes) initializer-count count)))
         (values nil nil nil nil initializer-count count))))
 
 (defun native-unit-records (unit count progress load)

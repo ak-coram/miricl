@@ -346,6 +346,46 @@ Checked adapters verify the actual signature against the arity before
 attachment. Operand-use masks do not exempt ignored operands from public
 validation.
 
+A fixed lexical primary call can pass its sole used argument as a nullable
+WasmGC equality reference. The compiler checks the exact Lisp result count
+and matches the complete lowered body. Forwarding, checked CAR/CDR and
+bounded unary expressions can use this convention. An expression can
+branch over immediate constants and use recognized checked predicates,
+comparisons or vector reads. Every branch stays inside the expression,
+and every normal exit reaches the singleton return. Closure-context
+reads, literal-pool lookups and unrecognized instructions prevent
+admission. All argument effects retain their order.
+
+At DEBUG 0 the caller owns the entry checkpoint and the private worker
+returns a reference directly. At DEBUG 1 a leaf certified to preserve the
+activation's dynamic roots has a shared private wrapper. The caller passes
+the actual function object and the selected argument. The wrapper performs
+the entry checkpoint, pushes the callee's debugger frame, and restores the
+displaced frame on normal return and on transfer. Exceptional cleanup
+preserves the transfer's complete value group. Known Lisp references can
+feed EQ directly. Other inputs undergo validation before private use.
+
+The checked packet and padded entries publish the singleton result. Live
+calls select the prevailing definition through ordinary runtime dispatch.
+A provider shared with eligible fixed callers can therefore serve a live
+call through its checked adapter. Independently compiled forwarding and
+accessor leaves retain their compact direct entries. After relocation and
+outlining the compiler verifies the private leaf, frame wrapper, and
+participating packet and fixed leaf adapters against their executable
+forms. Private reference entries are direct-call-only and stay out of the
+linked image's public table.
+
+The disposable bootstrap retains ordinary entries. When the installed
+compiler emits the final grouped compiler factory, it considers primary
+fixed calls in independently bounded caller bodies. For captured lexical
+bindings it indexes the binding owner, each capturing function and every
+site that constructs those closures. It audits the resulting scope for
+cell initialization, aliases, writes and exposure before using a sibling's
+code identity. The complete DEBUG 0 executable establishes its return and
+cleanup contracts. Incomplete proofs keep the ordinary call. This grant
+belongs to the final compiler unit and leaves tuple and scalar protocols
+under their own admission rules.
+
 Native lowering eliminates unused values by following dependencies from
 terminators and instructions it must retain. Eligible pure instructions,
 private allocations and unused closures need no emitted code. Block-local
@@ -928,6 +968,16 @@ The runtime LOOP ACROSS expander validates the vector and captures its
 active length during initialization, then reads current elements through
 checked AREF.
 General mutable list traversal supplies no list-length inference.
+
+Unary element mapping and quantifiers can walk a fresh =LIST= directly when
+the source supplies a function reference or lambda. The loop evaluates the
+callback and input in order, checks =ENDP= on entry, and keeps its backward
+checkpoint. =SOME= returns the first true primary value. =MAPCAR= builds a
+fresh result when needed, and =MAPCAN= retains destructive concatenation.
+Tail-passing callbacks, general input spines, multiple inputs, and =NOTINLINE=
+operations use ordinary dispatch. The native emitter uses the same prefix
+loop for scoped call-site searches on privately constructed or reconstructed
+HIR. Emission from caller-supplied HIR retains the checked mapper.
 
 *** Scheduler work in native code
 

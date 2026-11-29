@@ -66,8 +66,12 @@ try {
         (defparameter *soundness-shared-serial*
           (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 1)))
         (values)`, {eof: true});
+      await generated.mountFile('/soundness-reference-calls.lisp',
+        await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
+      assert.equal(generated.evaluate('(load "/soundness-reference-calls.lisp")', {eof: true}).output, 'T\n');
       const saved = generated.saveImage(); generated.close(); generated = await Miricl.instantiate(saved);
       assert.equal(generated.evaluate(`(and
+        (ref-framed-match nil nil) (check-ref-live-observer)
         (= (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 2))
            (1+ *soundness-shared-serial*))
         (equal (multiple-value-list (funcall *soundness-shared-next*)) '(42 :retained)))`,
@@ -1195,6 +1199,31 @@ try {
     assert.ok(function_, 'The Lisp callback bridge supplied its function.');
     return function_;
   };
+  await vm.mountFile('/soundness-reference-calls.lisp',
+    await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
+  check('(load "/soundness-reference-calls.lisp")');
+  assert.throws(() => evaluate('(cl-user::ref-framed-match :bad nil)'), error =>
+    /\b(?:LAMBDA|REF-FRAMED-CAR)\b[^\n]*\n[\s\S]*\bREF-FRAMED-MATCH\b/.test(error.backtrace ?? ''));
+  check('(cl-user::ref-framed-match nil nil)');
+  assert.throws(() => evaluate('(error "reference frame cleanup")'), error =>
+    typeof error.backtrace === 'string' && !/\bREF-FRAMED-MATCH\b/.test(error.backtrace));
+  const forward = packetFunction("(cdr (assoc 'cl-user::ref-forward cl-user::*soundness-reference-entries*))");
+  const fieldsOf = value => {
+    const type = vm.vm['core-object-type'](value);
+    const reader = Object.keys(vm.vm).find(key => key.startsWith(`core-read:${type}:`));
+    return vm.vm[reader](value);
+  };
+  const forwardSlots = fieldsOf(forward), forwardDirect = fieldsOf(forwardSlots[9])[7];
+  for (const invalid of [privateArray, foreign]) {
+    // Exercise the attached ordinary worker directly, including both of
+    // the positions omitted from the private callee's parameter list.
+    for (let index = 0; index < 3; index++) {
+      const args = [null, elements[0], null];
+      args[index] = invalid;
+      rejectPacketOperation(() => forwardDirect(forward, ...args, null));
+      assert.equal(forwardDirect(forward, null, elements[0], null, null), elements[0]);
+    }
+  }
   // The fixed bitwise paths must reject malformed values in every raw slot.
   const logeqv = packetFunction("#'logeqv"), logeqvCode = canonicalCode('logeqv');
   const scalarBitInputs = [vm.vm['native-int64'](-(1n << 63n)),
@@ -2804,6 +2833,9 @@ try {
         (descriptor (svref (svref wire 1) 0)))
       (setf (svref descriptor (1- (length descriptor))) ${policy})
       (load-hir-code wire))`, /function descriptor/, 'hir-code-input-error');
+  reject(`(let ((wire (emit-hir-code-checked (compile-to-hir '(lambda () (lambda (x) x))))))
+    (initializer-hir-unit (vector :hir wire 1 (vector (vector most-positive-fixnum 0)))))`,
+    /file call register/, 'hir-code-input-error');
   console.log('Soundness: compiler boundaries reject malformed graphs and recover.');
 
   for (const consumer of ['emit-native-module', 'emit-hir-code'])
@@ -4191,6 +4223,8 @@ try {
   }
   const predicateCheckpoints = await fs.readFile(new URL('./soundness-predicate-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(predicateCheckpoints, {eof: true})).output, 'T\n', 'predicate checkpoints');
+  const traversal = await fs.readFile(new URL('./soundness-list-traversal.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(traversal, {eof: true})).output, 'T\n', 'owned list traversal');
   // A private literal bytespec bounds a successful field result. An escaped
   // bytespec and a dynamic width keep the ordinary full-width path.
   check(`(let ((compare (compile-native '(lambda (x)

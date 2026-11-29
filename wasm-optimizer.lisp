@@ -1137,7 +1137,7 @@
            (local-types (mapcar (lambda (index) (aref types index)) temporaries)))
       (unless (or *native-module-stack-effects*
                   (every (lambda (type) (and (= (length type) 1)
-                                             (member (first type) '(#x6f #x7f #x7e #x70 #x6c))))
+                                             (member (first type) '(#x6f #x7f #x7e #x70 #x6c #x6d))))
                          (append parameters results local-types)))
         (return-from native-outline-region nil))
       (dolist (group bucket)

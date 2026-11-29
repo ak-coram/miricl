@@ -70,6 +70,7 @@
 (defvar *hir-specials*)
 (defvar *hir-types* nil)
 (defvar *hir-inline-policy* nil)
+(defvar *hir-file-operator-references* nil)
 (defvar *hir-named-definition* nil)
 (defvar *hir-named-unit* nil)
 (defvar miricl::%global-inline-policy nil)
@@ -1348,6 +1349,60 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (when local (list (hir-target-block target))))
       (throw 'hir-path-ended nil))))
 
+(defun hir-stable-list-loop (operation item source body)
+  ;; SOURCE owns a finite, proper spine. BODY receives an element, never a
+  ;; cursor. Test ENDP on entry (including NIL) and retain the loop backedge.
+  (let ((cursor (gensym)) (result (gensym)) (value (gensym))
+        (next (gensym)) (done (gensym)))
+    (list 'let* (list (list cursor source)
+                      (list result (case operation
+                                     ((every notany) t) (mapc cursor))))
+      (list 'tagbody next (list 'if (list 'endp cursor) (list 'go done))
+        (list 'let (list (list item (list 'car cursor)))
+          (case operation
+            (some (list 'let (list (list value body))
+                    (list 'if value (list 'progn (list 'setq result value) (list 'go done)))))
+            ((every notevery notany)
+             (list 'if (if (eq operation 'notany) body (list 'not body))
+                   (list 'progn (list 'setq result (eq operation 'notevery)) (list 'go done))))
+            ((mapcar mapcan) (list 'setq result (list 'cons body result)))
+            (otherwise body)))
+        (list 'setq cursor (list 'cdr cursor)) (list 'go next) done)
+      (case operation
+        (mapcar (list 'nreverse result))
+        (mapcan (list 'apply '(function nconc) (list 'nreverse result)))
+        (otherwise result)))))
+
+(defun hir-owned-list-call (form variables functions discarded)
+  ;; A direct LIST creates a fresh outer spine even when its operands are
+  ;; shared. A callback receiving a tail (MAPL, MAPLIST, MAPCON) can publish
+  ;; that spine. Leave those, unknown callables and general sequences checked.
+  (let* ((operator (car form))
+         (map-p (eq operator 'map))
+         (operation (if map-p
+                        (cond ((equal (second form) '(quote list)) 'mapcar)
+                              ((member (second form) '(nil (quote nil)) :test #'equal) :discard))
+                        operator))
+         (args (if map-p (cddr form) (cdr form)))
+         (callback (first args)) (source (second args)))
+    (when (and operation (consp callback) (member (car callback) '(function lambda))
+               (consp source) (eq (car source) 'list) (null (cddr args))
+               (< *hir-debug-level* 2)
+               (not (hir-lexical-function-entry operator functions))
+               (not (hir-lexical-function-entry 'list functions))
+               (not (eq 'notinline (or (cdr (assoc operator *hir-inline-policy*))
+                                       (and miricl::%global-inline-policy
+                                            (gethash operator miricl::%global-inline-policy)))))
+               (or (eql (compiler-primitive 8 source) 1)
+                   (not (macro-function 'list (when *hir-macro-context*
+                                                (hir-macro-environment variables functions))))))
+      (let ((function (gensym)) (item (gensym)))
+        (list 'let (list (list function callback))
+              (hir-stable-list-loop
+                ;; MAPCAN still joins the returned lists destructively.
+                (if (and discarded (member operation '(mapc mapcar))) :discard operation)
+                item source (list 'funcall function item)))))))
+
 (defun hir-literal-membership (form functions)
   (declare (type list functions))
   (when (and (consp form) (eq (car form) 'member) (< *hir-debug-level* 2)
@@ -1413,7 +1468,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                (progn
                  (when (cdr forms)
                    (defer (lambda () (body (cdr forms) variables functions targets))))
-                 (lower (car forms) variables functions targets))))
+                 (lower (car forms) variables functions targets (cdr forms)))))
          (arguments (forms values function variables functions targets &optional valuesp inline-decision)
            (if (null forms)
                (setq result
@@ -1431,17 +1486,31 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                           (arguments (cdr forms) (cons (hir-single result) values)
                             function variables functions targets valuesp inline-decision)))
                  (lower (car forms) variables functions targets))))
-         (direct-call (form variables functions targets &optional prepared)
+         (direct-call (form variables functions targets prepared discard)
            (let* ((name (car form))
-                  (decision (and (or *hir-inline-small-functions* *hir-inline-file-bindings* *hir-inline-policy*
+                  (traversal
+                    (and (member name '(some every notany notevery mapcar mapc mapcan map))
+                         (hir-owned-list-call form variables functions discard)))
+                  (decision (and (not traversal)
+                                 (or *hir-inline-small-functions* *hir-inline-file-bindings* *hir-inline-policy*
                                      (and functions *compilation-statistics*))
                                  (hir-inline-candidate name (cdr form) functions))))
-             (arguments (cdr form) nil
+             (if traversal (lower traversal variables functions targets)
+               (arguments (cdr form) nil
                (unless (and decision (not (keywordp decision)))
-                 (if (and (not prepared) (eq name (car *hir-named-definition*)))
-                     (hir-direct-function-reference name functions)
-                     (hir-function-reference name functions)))
-               variables functions targets nil decision)))
+                 (let* ((value (if (and (not prepared) (eq name (car *hir-named-definition*)))
+                                   (hir-direct-function-reference name functions)
+                                   (hir-function-reference name functions)))
+                        (origin (hir-value-producer value)))
+                   (when (and *hir-file-operator-references*
+                              (eq (hir-instruction-opcode origin) :function-reference)
+                              (not (eq 'notinline
+                                     (or (second (hir-instruction-attributes origin))
+                                         (and miricl::%global-inline-policy
+                                              (gethash name miricl::%global-inline-policy))))))
+                     (funcall *hir-file-operator-references* value name))
+                   value))
+               variables functions targets nil decision))))
          (function-call (form variables functions targets)
            (if (hir-lexical-function-entry 'funcall functions)
                (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
@@ -1487,7 +1556,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                        (*hir-types* (hir-type-environment local types))
                        (*hir-inline-policy* (hir-inline-environment functions policy)))
                    (body forms local functions targets))))))
-         (lower (form variables functions targets)
+         (lower (form variables functions targets &optional discard)
            (compiler-source-form form)
            (when (and (consp form) (member form *hir-source-path* :test #'eq))
              (compiler-input-fail "source form" form "circular executable form"))
@@ -1533,7 +1602,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                              (progn
                                (defer (lambda () (setq result (hir-small-membership (hir-single result) (cdr membership)))))
                                (lower (car membership) variables functions targets))
-                             (direct-call form variables functions targets t))))))
+                             (direct-call form variables functions targets t discard))))))
                    ((and *hir-macro-context* (consp form) (symbolp (car form))
                          (macro-function (car form) (hir-macro-environment variables functions)))
                     (lower (macroexpand-1 form (hir-macro-environment variables functions)) variables functions targets))
@@ -1624,12 +1693,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                       (cond
                         (expanded (lower expansion variables functions targets))
                         ((symbolp (car form))
-                         (direct-call form variables functions targets))
+                         (direct-call form variables functions targets nil discard))
                         (t
                          (defer (lambda ()
                                   (arguments (cdr form) nil (hir-single result) variables functions targets)))
                          (lower (car form) variables functions targets)))))))))))
-      (lower form variables functions targets)
+      (lower form variables functions targets discard-result)
       (loop while work do
         (let* ((task (pop work)) (context (sixth task)) (facts (and (consp context) context))
                (*hir-origin* (third task))

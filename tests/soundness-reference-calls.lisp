@@ -1,0 +1,167 @@
+(in-package #:cl-user)
+
+(defparameter *soundness-reference-entries*
+  (miricl-compiler:compile-native-module
+   '((defun ref-forward (before value after)
+       (declare (optimize (debug 0)) (ignore before after))
+       value)
+     (defun ref-first (pair)
+       (declare (optimize (debug 0)))
+       (car pair))
+     (defun ref-rest (pair)
+       (declare (optimize (debug 0)))
+       (cdr pair))
+     (defun ref-match (pair expected touch)
+       (declare (optimize (debug 0)) (notinline ref-forward ref-first ref-rest))
+       (and (eq (ref-forward (funcall touch :before) expected (funcall touch :after))
+                (ref-first pair))
+            (eq (ref-rest pair) expected))))
+   :entry-points '(ref-match ref-forward) :inline nil))
+
+(let* ((match (cdr (assoc 'ref-match *soundness-reference-entries*)))
+       (forward (cdr (assoc 'ref-forward *soundness-reference-entries*)))
+       (item (list :item)) (pair (cons item item)) (effects nil))
+  (flet ((touch (x) (push x effects) (values x :extra)))
+    (assert (equal (multiple-value-list (funcall match pair item #'touch)) '(t)))
+    (assert (equal effects '(:after :before)))
+    (assert (equal (multiple-value-list (funcall match nil nil #'touch)) '(t)))
+    (assert (null (funcall match pair (copy-list item) #'touch)))
+    (assert (handler-case (progn (funcall match 17 item #'touch) nil) (type-error () t)))
+    (assert (eq :stop (catch 'effect
+                        (funcall match pair item (lambda (x) (throw 'effect :stop))))))
+    (assert (equal (multiple-value-list (funcall forward 1 nil 2)) '(nil)))
+    (assert (funcall match pair item #'touch))))
+
+(let ((make (miricl-compiler:compile-native
+             '(lambda (x)
+                (declare (optimize (debug 0)))
+                (flet ((context (y) (list x y '(:literal))))
+                  (declare (notinline context))
+                  (lambda (y) (context y)))))))
+  (let* ((a (funcall make :a)) (b (funcall make :b))
+         (first (funcall a 10)) (second (funcall b 20)))
+    (assert (equal first '(:a 10 (:literal))))
+    (assert (equal second '(:b 20 (:literal))))
+    (assert (eq (third first) (third (funcall a 30))))))
+(values)
+
+(defvar *ref-scope* :outside)
+
+(let ((entries
+        (miricl-compiler:compile-native-module
+         '((defun ref-framed-car (pair) (car pair))
+           (defun ref-framed-cdr (pair) (cdr pair))
+           (defun ref-framed-forward (before token after)
+             (declare (ignore before after))
+             token)
+           (defun ref-framed-order (token touch)
+             (declare (notinline ref-framed-forward))
+             (let ((original token))
+               (eq (ref-framed-forward (funcall touch :before) token
+                                       (progn (setq token nil) (funcall touch :after)))
+                   original)))
+           (defun ref-framed-match (pair token)
+             (declare (notinline ref-framed-car ref-framed-cdr))
+             (and (eq (ref-framed-car pair) token)
+                  (eq (ref-framed-cdr pair) token))))
+         :entry-points '(ref-framed-match ref-framed-car ref-framed-order) :inline nil)))
+  (setf (symbol-function 'ref-framed-match) (cdr (assoc 'ref-framed-match entries))
+        (symbol-function 'ref-live-provider) (cdr (assoc 'ref-framed-car entries))
+        (symbol-function 'ref-framed-order) (cdr (assoc 'ref-framed-order entries))))
+
+(defparameter *ref-live-observer*
+  (miricl-compiler:compile-native
+   '(lambda (pair)
+      (declare (notinline ref-live-provider))
+      (multiple-value-list (ref-live-provider pair)))))
+
+(defun check-ref-live-observer ()
+  (let* ((token (list :token)) (pair (cons token token))
+         (original (symbol-function 'ref-live-provider)) (called nil))
+    (unwind-protect
+         (progn
+           (assert (equal (funcall *ref-live-observer* pair) (list token)))
+           (setf (symbol-function 'ref-live-provider) (lambda (x) (declare (ignore x)) (values)))
+           (assert (null (apply *ref-live-observer* (list pair))))
+           (flet ((replace-provider ()
+                    (push :replace called)
+                    (setf (symbol-function 'ref-live-provider)
+                          (lambda (x) (push :call called) (values (cdr x) nil :third)))))
+             (replace-provider)
+             (assert (equal (funcall *ref-live-observer* pair) (list token nil :third)))
+             (assert (equal called '(:call :replace))))
+           (assert (equal (multiple-value-list (funcall original pair)) (list token))))
+      (setf (symbol-function 'ref-live-provider) original))
+    (assert (equal (funcall *ref-live-observer* pair) (list token)))
+    t))
+
+(let* ((token (list :token)) (pair (cons token token)) (handled nil) (cleanups 0))
+  (assert (equal (multiple-value-list
+                  (catch 'ref-transfer
+                    (let ((*ref-scope* :inside))
+                      (unwind-protect
+                           (handler-bind ((type-error
+                                           (lambda (condition)
+                                             (assert (eq (type-error-datum condition) :bad))
+                                             (assert (ref-framed-match pair token))
+                                             (setq handled t)
+                                             (throw 'ref-transfer (values token :second)))))
+                             (ref-framed-match :bad token))
+                        (assert (eq *ref-scope* :inside))
+                        (incf cleanups)))))
+                 (list token :second)))
+  (assert (and handled (= cleanups 1) (eq *ref-scope* :outside)))
+  (let ((log nil))
+    (assert (ref-framed-order token (lambda (tag) (push tag log))))
+    (assert (equal log '(:after :before)))
+    (assert (eq (catch 'stop-before-entry
+                  (ref-framed-order token
+                    (lambda (tag) (when (eq tag :after) (throw 'stop-before-entry tag)))))
+                :after)))
+  (assert (equal (multiple-value-list (ref-framed-match nil nil)) '(t)))
+  (assert (check-ref-live-observer)))
+(values)
+(in-package #:miricl-compiler)
+
+;; A grouped factory resolves its scaffolding before allocating its lexical
+;; bindings. A forward reference can use the later initialization until an
+;; actual call to the capturing closure is moved before that write.
+(let* ((definitions
+         '((defun ref-image-use (x) (declare (optimize (debug 0))) (cons (ref-image-select x) nil))
+           (defun ref-image-select (x) (declare (optimize (debug 0))) (if (<= x 4) 4 16))))
+       (*hir-grouped-module-definitions* definitions)
+       (unit (compile-module-to-hir definitions :inline nil))
+       (factory (first (hir-unit-functions unit)))
+       (entry (hir-function-entry factory))
+       (instructions (hir-block-instructions entry))
+       (caller (hir-local-function (hir-binding-local
+                 (find 'ref-image-use (hir-function-bindings factory)
+                       :key (lambda (binding) (hir-binding-name binding))))))
+       (read (find :cell-read (hir-block-instructions (hir-function-entry caller))
+                   :key (lambda (ins) (hir-instruction-opcode ins))))
+       (value (hir-instruction-output read))
+       (target (hir-local-function (hir-binding-local
+                 (find 'ref-image-select (hir-function-bindings factory)
+                       :key (lambda (binding) (hir-binding-name binding))))))
+       (closure (find-if (lambda (ins) (and (eq :closure (hir-instruction-opcode ins))
+                                            (eq caller (first (hir-instruction-attributes ins)))))
+                         instructions))
+       (write (find :cell-write instructions :key (lambda (ins) (hir-instruction-opcode ins))))
+       (call (find :call instructions :key (lambda (ins) (hir-instruction-opcode ins))))
+       (actual (find :constant instructions :key (lambda (ins) (hir-instruction-opcode ins)))))
+  (flet ((resolved ()
+           (let ((sources (make-hash-table :test 'eq)))
+             (hir-local-callee-flow unit (hir-optimization-barriers unit) sources)
+             (let ((source (first (gethash value sources))))
+               (and source (hir-result-callee source))))))
+    (assert (verify-hir unit))
+    (assert (eq target (resolved)))
+    (setf (hir-instruction-inputs call)
+          (list (first (hir-instruction-inputs call)) (hir-instruction-output closure) (hir-instruction-output actual))
+          (hir-block-instructions entry)
+          (append (ldiff instructions (member write instructions)) (list call)
+                  (remove call (member write instructions))))
+    (assert (verify-hir unit))
+    (assert (null (resolved)))))
+(in-package #:cl-user)
+(values)

@@ -45,9 +45,9 @@
       (then
         (if (result (ref null eq))
             (ref.is_null (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $name))))
-          (then (ref.cast (ref null eq) (any.convert_extern
+          (then (call $native-checked-value
             (call_ref $native-entry (extern.convert_any (local.get $name)) (extern.convert_any (local.get $args))
-              (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $name)))))))
+              (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $name))))))
           (else (call $native-checked-value
             (call $native-shared-entry (extern.convert_any (local.get $name))
               (extern.convert_any (local.get $args)))))))
@@ -366,9 +366,9 @@
   #@(if (i32.ne (call $tag (local.get $name)) (i32.const 8))
       (then (global.set $undefined-name (local.get $name)) ,(wat-fail :undefined-function)))
   #@(if (ref.test (ref $native-function) (local.get $name))
-    (then (return (ref.cast (ref null eq) (any.convert_extern
+    (then (return (call $native-checked-value
       (call_ref $native-entry (extern.convert_any (local.get $name)) (extern.convert_any (local.get $args))
-        (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $name)))))))))
+        (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $name))))))))
   ;; The resolved function has one immutable dispatch code.
   #@(local.set $code (struct.get $obj $n (ref.cast (ref $obj) (local.get $name))))
   #@(if (i32.eq (local.get $code) (i32.const 2147483645))

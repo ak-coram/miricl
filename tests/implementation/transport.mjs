@@ -34,7 +34,7 @@ assert.equal(new TextDecoder().decode(new Uint8Array(bare.memory.buffer, 0, leng
 
 const output = [];
 const fixture = {
-  unicode: 'λ\0🙂\ud800', large: (1n << 100n) + 17n,
+  current() { return this.value; },
   identity(value) { return value; },
   apply(callback, value) { return callback(value); },
   retain(callback) { this.callback = callback; },
@@ -181,12 +181,16 @@ try {
         (eq (js:from-js (transport-identity js:+undefined+)) js:+undefined+))))`);
   vm.evaluate('(defparameter *transport-instance-value* 17) (values)', {eof: true});
   assert.equal(other.evaluate("(boundp '*transport-instance-value*)").output, 'NIL\n', 'Wasm instances must not share Lisp state.');
-  for (const value of [fixture.unicode, fixture.large, -fixture.large]) {
-    // Pass host values through an explicit import so no process-global fixture is needed.
-    fixture.current = () => value;
-    check(`(progn (js:define-import transport-current ("transport" "current") () :value)
-      (let ((original (transport-current)))
-        (js:strict-equal original (js:to-js (js:from-js original)))))`);
+  check(`(progn (js:define-import transport-current ("transport" "current") () :value) t)`);
+  const large = (1n << 100n) + 17n;
+  for (const [value, predicate] of [
+    ['λ\0🙂', 'stringp'], ['λ\0🙂\ud800', null], ['\udfff', null],
+    [large, 'integerp'], [-large, 'integerp'],
+  ]) {
+    fixture.value = value;
+    check(`(let* ((original (transport-current)) (converted (js:from-js original)))
+      (and ${predicate ? `(${predicate} converted)` : 't'}
+        (js:strict-equal original (js:to-js converted))))`);
   }
   check(`(let ((cleaned nil))
     (and (handler-case (unwind-protect (transport-fail) (setf cleaned t))

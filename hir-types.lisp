@@ -83,7 +83,7 @@ ingress; empty VALUES has no function primary. This is not an escape certificate
                          (gethash parameter sources))))))))))
     sources))
 
-(defun hir-local-callee-flow (unit barriers sources &optional owner)
+(defun hir-local-callee-flow (unit barriers sources &optional owner (fuel 65536))
   "Certify captured lexical function cells from executable initialization.
 LOCAL metadata only selects candidates. Audit every alias, write and closure
 capture; assigned initialization must precede calls/exposure in the owner's entry.
@@ -91,8 +91,7 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
   (let ((certificates (and owner (make-hash-table :test 'eq)))
         (cells (make-hash-table :test 'eq)) (aliases (make-hash-table :test 'eq))
         (writes (make-hash-table :test 'eq)) (bad (make-hash-table :test 'eq))
-        (initialized (make-hash-table :test 'eq)) (reads (make-hash-table :test 'eq))
-        (fuel 65536))
+        (initialized (make-hash-table :test 'eq)) (reads (make-hash-table :test 'eq)))
     (dolist (function (hir-unit-functions unit))
       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
       (unless (or (gethash function barriers) (>= (hir-function-debug-level function) 2))
@@ -159,12 +158,17 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
         (setf (gethash cell initialized) (hir-value-producer cell)))) cells)
     (dolist (function (hir-unit-functions unit))
       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
-      (let ((prefix t) (ready (make-hash-table :test 'eq)))
+      (let ((started nil) (prefix t) (ready (make-hash-table :test 'eq)))
         (dolist (instruction (hir-block-instructions (hir-function-entry function)))
           (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
           (let* ((opcode (hir-instruction-opcode instruction)) (inputs (hir-instruction-inputs instruction))
                  (cell (if (eq opcode :cell-new) (hir-instruction-output instruction) (gethash (first inputs) aliases))))
-            (unless (or (member opcode '(:constant :argument :capture :closure :cell-new :cell-read :copy :primary :values :check-arguments))
+            ;; Effects before this activation allocates its first candidate cell
+            ;; cannot expose that cell. Factory scaffolding can look up functions
+            ;; before entering LABELS. Once allocation starts, all initialization
+            ;; still has to precede any possible call or exposure.
+            (when (and (eq opcode :cell-new) (gethash cell cells)) (setq started t))
+            (unless (or (not started) (member opcode '(:constant :argument :capture :closure :cell-new :cell-read :copy :primary :values :check-arguments))
                         (and (eq opcode :cell-write) (gethash cell cells)))
               (setq prefix nil))
             (when (and prefix (gethash cell cells) (eq (hir-value-owner cell) function))

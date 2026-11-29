@@ -41,7 +41,7 @@ try {
 
 if (wasi) {
   const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',
-    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', wasi], {input: source, encoding: 'utf8'});
+    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', wasi], {input: source + '\n:quit\n', encoding: 'utf8', timeout: 30000});
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /:HASH-CUSTOM-OK/u, result.stdout + result.stderr);

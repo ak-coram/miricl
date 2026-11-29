@@ -12,6 +12,8 @@
 (defvar %fasl-work nil)
 (defvar %file-definition nil)
 (defvar %file-definition-id 0)
+(defvar %file-earlier-defuns nil)
+(defvar %file-defun nil)
 (defvar %file-ir nil)
 (defvar %file-object-references nil)
 (defvar %file-object-barriers nil)
@@ -118,7 +120,15 @@
     function))
 
 (defun %fasl-hir-initializer (form &optional environment source-p)
-  (let ((miricl-compiler::*compiling-evaluation* t)
+  (let* ((references (when %file-defun (list nil)))
+         (miricl-compiler::*hir-file-operator-references*
+           (when references
+             (lambda (value name)
+               (let ((target (gethash name %file-earlier-defuns)))
+                 (when target
+                   (unless (cdr references) (setf (cdr references) (make-hash-table :test 'eq)))
+                   (setf (gethash value (cdr references)) target))))))
+         (miricl-compiler::*compiling-evaluation* t)
         (miricl-compiler::*hir-debug-info-enabled* t)
         (miricl-compiler::*hir-debug-write-types* t)
         (miricl-compiler::*hir-load-time-evaluator*
@@ -127,17 +137,43 @@
               (let ((marker (gensym)))
                 (setf (gethash marker %file-load-values) (list (%compile-form form nil)))
                 marker)))))
-    (vector :hir (miricl-compiler::emit-hir-code-checked
-      (if source-p
-          (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment)
-          (miricl-compiler:compile-to-hir (list 'lambda nil form)))))))
+    (declare (special miricl-compiler::*hir-file-operator-references*))
+    (let* ((unit (if source-p
+                     (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment)
+                     (miricl-compiler:compile-to-hir (list 'lambda nil form))))
+           (wire (miricl-compiler::emit-hir-code-checked unit nil (and (cdr references) references))))
+      ;; The name-returning root following the DEFUN setter has no child.
+      ;; Bundle preparation independently checks the executable setter.
+      (if (and references (= (length (svref wire 1)) 2))
+          (progn
+            (setf (gethash (car %file-defun) %file-earlier-defuns) (cdr %file-defun))
+            (vector :hir wire (cdr %file-defun) (coerce (car references) 'simple-vector)))
+          (vector :hir wire)))))
+
+(defun %check-file-hir-initializer (initializer)
+  (declare (optimize (safety 3)))
+  (unless (= (length initializer) 2)
+    (unless (and (= (length initializer) 4) (typep (svref initializer 2) '(unsigned-byte 31))
+                 (simple-vector-p (svref initializer 3)))
+      (miricl-compiler::hir-code-error initializer "invalid file initializer descriptor"))
+    (let* ((wire (svref initializer 1))
+           (functions (and (simple-vector-p wire) (= (length wire) 2) (svref wire 1)))
+           (child (and (simple-vector-p functions) (= (length functions) 2) (svref functions 1)))
+           (count (and (simple-vector-p child) (> (length child) 1) (svref child 1))))
+      (unless (typep count '(unsigned-byte 31))
+        (miricl-compiler::hir-code-error wire "missing file initializer child"))
+      (loop for site across (svref initializer 3) do
+        (unless (and (simple-vector-p site) (= (length site) 2)
+                     (typep (svref site 0) '(unsigned-byte 31)) (< (svref site 0) count)
+                     (typep (svref site 1) '(unsigned-byte 31)))
+          (miricl-compiler::hir-code-error site "invalid file call register or definition index"))))))
 
 (defun %execute-fasl-initializer (initializer)
   (unless (and (simple-vector-p initializer) (plusp (length initializer)))
     (error "Invalid compiled initializer."))
   (case (svref initializer 0)
     (:hir
-     (unless (= (length initializer) 2) (error "Invalid HIR initializer."))
+     (%check-file-hir-initializer initializer)
      (funcall (miricl-compiler:load-hir-code (svref initializer 1))))
     (:native
      (unless (= (length initializer) 5) (error "Invalid native initializer."))
@@ -467,6 +503,8 @@
   ;; Defining forms establish the compilation environment before later forms
   ;; are read, without making ordinary DEFUN definitions available for use.
   (let* ((operator (and (consp form) (car form)))
+         (%file-defun (if (and %file-earlier-defuns (eq operator 'defun) (null %file-defun))
+                          (cons (second form) (incf %file-definition-id)) %file-defun))
          (%file-definition
            (or %file-definition
                (and (fboundp 'miricl-compiler::definition-info)
@@ -618,7 +656,11 @@
     (when verbose (format t "~&; Compiling ~A~%" *compile-file-truename*))
     (handler-bind ((warning (lambda (condition) (setq warnings t) (unless (typep condition 'style-warning) (setq failure t)))))
       (dolist (input inputs)
-        (let ((*compile-file-pathname* (merge-pathnames input)) (*compile-file-truename* (truename input)))
+        (let ((*compile-file-pathname* (merge-pathnames input)) (*compile-file-truename* (truename input))
+              (%file-defun nil)
+              (%file-earlier-defuns
+                (when (and (null block-compile) (fboundp 'miricl-compiler::ensure-compiler))
+                  (make-hash-table :test 'equal))))
           (with-open-file (stream *compile-file-truename* :external-format external-format)
             (let ((eof (list nil)))
               (loop for form = (read stream nil eof) until (eq form eof) do
