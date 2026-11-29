@@ -62,7 +62,7 @@
     (then (return (call $global-binding (local.get $id)))))
   ;; The newest binding is already a constant-time lookup. In particular,
   ;; reading a freshly rebound special need not evict the caller's cache.
-  #@(local.set $binding (struct.get $obj $a (ref.cast (ref $obj) (global.get $dynamic-variables))))
+  #@(local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (global.get $dynamic-variables))))
   #@(if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
     (then (return (local.get $binding))))
   ;; A single extension preserves every cached lookup except its new head,
@@ -70,7 +70,7 @@
   ;; cache without flushing it on entry and again on return.
   #@(if (i32.eqz (ref.eq (global.get $dynamic-variables) (global.get $binding-cache-environment)))
     (then
-      (if (i32.eqz (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (global.get $dynamic-variables)))
+      (if (i32.eqz (ref.eq (struct.get $cons $cdr (ref.cast (ref $cons) (global.get $dynamic-variables)))
             (global.get $binding-cache-environment)))
         (then
           (array.fill $digits (global.get $binding-cache-ids) (i32.const 0) (i32.const -1) (i32.const 32))
@@ -218,8 +218,8 @@
     (if (local.get $remove)
       (then (if (ref.is_null (local.get $previous))
         (then (local.set $plist (call $cdr (local.get $cell))))
-        (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $previous)) (call $cdr (local.get $cell))))))
-      (else (struct.set $obj $a (ref.cast (ref $obj) (local.get $cell)) (local.get $value))))
+        (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $cell))))))
+      (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))))
     (return (local.get $plist) (i32.const 1)))
   #@(if (i32.eqz (local.get $remove)) (then (local.set $plist
     (call $cons (local.get $indicator) (call $cons (local.get $value) (local.get $plist))))))
@@ -372,15 +372,14 @@
   ;; A foreign canonical cons may contain private GC arrays. Admit the bounded
   ;; function-name grammar before helpers that assume ordinary Lisp values.
   #@(block $invalid
-    (br_if $invalid (i32.eqz (ref.test (ref null $obj) (local.get $name))))
+    (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $name))))
     (if (call $symbolp (local.get $name)) (then (return (local.get $name))))
     (br_if $invalid (i32.ne (call $tag (local.get $name)) (i32.const 7)))
     (local.set $head (call $car (local.get $name)))
     (br_if $invalid (i32.eqz (ref.test (ref null $obj) (local.get $head))))
     (br_if $invalid (i32.ne (call $id (local.get $head)) (i32.const ,(runtime-symbol-id 'setf))))
     (local.set $rest (call $cdr (local.get $name)))
-    (br_if $invalid (i32.eqz (ref.test (ref $obj) (local.get $rest))))
-    (br_if $invalid (i32.ne (call $tag (local.get $rest)) (i32.const 7)))
+    (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $rest))))
     (local.set $symbol (call $car (local.get $rest)))
     (br_if $invalid (i32.eqz (ref.test (ref null $obj) (local.get $symbol))))
     (if (i32.and (ref.is_null (call $cdr (local.get $rest))) (call $symbolp (local.get $symbol)))
@@ -427,7 +426,7 @@
           (then
             (local.set $binding (call $symbol-index-get (global.get $function-bindings) (i32.const 0)))
             (br $found)))
-        ,(wat-fail-when #@(i32.eqz (ref.test (ref i31) (local.get $name))) :malformed-form)
+        ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $name))) :malformed-form)
         (br $other))
       (local.set $symbol)
       (if (i32.eq (i32.and (struct.get $obj $tag (local.get $symbol)) (i32.const 63)) (i32.const 6))

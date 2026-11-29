@@ -5,10 +5,23 @@
 (defconstant +placement-hash-budget+ 48)
 (defconstant +placement-hash-offset+ -2128831035)
 
+;; All mutators run cooperatively. This leaf has no poll or callback between
+;; reading and publishing the hash. The serial and the slot are image state.
+(define-runtime-function $cons-identity-word (($key (ref $cons))) (i32)
+  (:locals ($word i32))
+  #@(if (local.tee $word (struct.get $cons $hash (local.get $key))) (then (return (local.get $word))))
+  #@(global.set $object-serial (i32.add (global.get $object-serial) (i32.const 64)))
+  #@(if (i32.eqz (global.get $object-serial)) (then (global.set $object-serial (i32.const 64))))
+  #@(local.set $word (i32.shr_u (global.get $object-serial) (i32.const 6)))
+  #@(struct.set $cons $hash (local.get $key) (local.get $word))
+  #@(local.get $word))
+
 (define-runtime-function $placement-identity-word (($key :nullable-object)) (i32)
   #@(if (ref.is_null (local.get $key)) (then (return (i32.const 0))))
   #@(if (ref.test (ref i31) (local.get $key))
     (then (return (i31.get_s (ref.cast (ref i31) (local.get $key))))))
+  #@(if (ref.test (ref $cons) (local.get $key))
+    (then (return_call $cons-identity-word (ref.cast (ref $cons) (local.get $key)))))
   ;; The header's serial belongs to the object for its entire lifetime.
   ;; The tag bits are identical for successive allocations of the same type.
   #@(i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $key))) (i32.const 6)))
@@ -28,8 +41,7 @@
   #@(i32.xor (local.get $code) (i32.const 0x43480000)))
 
 (define-runtime-function $placement-check-key (($key :nullable-object)) ()
-  (wat-fail-when #@(i32.eqz (i32.or
-    (ref.test (ref null i31) (local.get $key)) (ref.test (ref $obj) (local.get $key)))) :malformed-form))
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $key))) :malformed-form))
 
 (define-runtime-function $placement-atom-word (($key :nullable-object) ($tag i32) ($fold i32)) (i32)
   (:locals ($length i32) ($index i32) ($hash i32) ($real i32) ($imaginary i32) ($float f64))
@@ -154,7 +166,7 @@
 
 (define-runtime-function $placement-walk
     (($key :nullable-object) ($fold i32) ($hash i32) ($budget i32)) (i32 i32)
-  (:locals ($tag i32) ($cons (ref $obj)))
+  (:locals ($tag i32) ($cons (ref $cons)))
   #@(if (i32.eqz (local.get $budget))
     (then (return (call $hash-mix (local.get $hash) (i32.const 0x454e4442)) (i32.const 0))))
   #@(call $placement-check-key (local.get $key))
@@ -162,12 +174,12 @@
   #@(local.set $budget (i32.sub (local.get $budget) (i32.const 1)))
   #@(if (i32.eq (local.get $tag) (i32.const 7))
     (then
-      (local.set $cons (ref.cast (ref $obj) (local.get $key)))
-      (call $placement-walk (struct.get $obj $a (local.get $cons)) (local.get $fold)
+      (local.set $cons (ref.cast (ref $cons) (local.get $key)))
+      (call $placement-walk (struct.get $cons $car (local.get $cons)) (local.get $fold)
         (call $hash-mix (local.get $hash) (i32.const 0x434f4e53)) (local.get $budget))
       (local.set $budget) (local.set $hash)
       ;; The tail call keeps the common list spine off the Wasm stack.
-      (return_call $placement-walk (struct.get $obj $b (local.get $cons)) (local.get $fold)
+      (return_call $placement-walk (struct.get $cons $cdr (local.get $cons)) (local.get $fold)
         (local.get $hash) (local.get $budget))))
   #@(if (i32.or (i32.eq (local.get $tag) (i32.const 10))
                 (i32.le_u (i32.sub (local.get $tag) (i32.const 34)) (i32.const 2)))
@@ -206,7 +218,7 @@
   #@(return_call $hash-avalanche32 (local.get $word)))
 
 (define-runtime-section hash-placement-runtime-wat ()
-  ($placement-identity-word)
+  ($cons-identity-word) ($placement-identity-word)
   ($placement-scalar-integer-word) ($placement-character-word) ($placement-check-key)
   ($placement-atom-word) ($placement-number-part-word) ($placement-mix-atom) ($placement-array-walk)
   ($placement-walk) ($strong-hash-placement-code))

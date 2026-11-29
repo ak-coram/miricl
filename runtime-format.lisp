@@ -1099,7 +1099,7 @@
         (local.set $count (i32.add (local.get $count) (i32.const 1)))
         (local.set $cell (call $cons (local.get $text) (ref.null eq)))
         (if (ref.is_null (local.get $tail)) (then (local.set $head (local.get $cell)))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $cell))))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
         (local.set $tail (local.get $cell))))
     (br_if $clauses-done (i32.eqz (local.get $found)))
     (local.set $begin (local.get $next)) (br $clause)))

@@ -3,24 +3,6 @@
 (named-readtables:in-readtable :miricl-wat)
 
 ;; Lexical function bindings have their own namespace (tags 30/31).
-(define-runtime-function $function-environment (($env :nullable-object)) (:nullable-object)
-  (:locals ($functions :nullable-object) ($binding :nullable-object) ($tag i32))
-  #@(if (ref.is_null (local.get $env)) (then (return (ref.null eq))))
-  ;; Environment spines are immutable. Cache their projection onto the
-  ;; function namespace in the otherwise unused N/C fields of each cons.
-  ;; Keep binding objects, so LABELS initialization remains visible.
-  #@(if (call $value-n (local.get $env))
-    (then (return (struct.get $obj $c (ref.cast (ref $obj) (local.get $env))))))
-  #@(local.set $functions (call $function-environment (struct.get $obj $b (ref.cast (ref $obj) (local.get $env)))))
-  #@(local.set $binding (struct.get $obj $a (ref.cast (ref $obj) (local.get $env))))
-  #@(local.set $tag (call $tag (local.get $binding)))
-  #@(if (i32.and (i32.ge_u (local.get $tag) (i32.const 30))
-                 (i32.le_u (local.get $tag) (i32.const 32)))
-    (then (local.set $functions (call $cons (local.get $binding) (local.get $functions)))))
-  #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $env)) (local.get $functions))
-  #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $env)) (i32.const 1))
-  #@(local.get $functions))
-
 (define-runtime-function $lexical-function (($name :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($setf i32))
   #@(if (i32.eq (call $tag (local.get $name)) (i32.const 7))
@@ -28,22 +10,16 @@
   #@(call $lexical-function-id (call $id (local.get $name)) (local.get $env) (local.get $setf)))
 
 (define-runtime-function $lexical-function-id (($id i32) ($env :nullable-object) ($setf i32)) (:nullable-object)
-  (:locals ($binding :nullable-object))
-  #@(local.set $env (call $function-environment (local.get $env)))
+  (:locals ($binding :nullable-object) ($tag i32))
   #@(block $done (loop $next
     (br_if $done (ref.is_null (local.get $env)))
-    (local.set $binding (struct.get $obj $a (ref.cast (ref $obj) (local.get $env))))
-    ;; The projection contains only heap bindings with tags 30, 31 and 32.
-    ;; Reject another name before distinguishing ordinary bindings from SETF;
-    ;; keep the binding itself live so LABELS initialization remains visible.
-    (if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
-      (then
-        (if (i32.eq
-              (i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $binding)))
-                        (i32.const 63)) (i32.const 32))
-              (i32.ne (local.get $setf) (i32.const 0)))
-          (then (return (local.get $binding))))))
-    (local.set $env (struct.get $obj $b (ref.cast (ref $obj) (local.get $env)))) (br $next)))
+    (local.set $binding (call $car (local.get $env)))
+    (local.set $tag (call $tag (local.get $binding)))
+    (if (i32.le_u (i32.sub (local.get $tag) (i32.const 30)) (i32.const 2))
+      (then (if (i32.and (i32.eq (call $value-n (local.get $binding)) (local.get $id))
+                   (i32.eq (i32.eq (local.get $tag) (i32.const 32)) (i32.ne (local.get $setf) (i32.const 0))))
+        (then (return (local.get $binding))))))
+    (local.set $env (call $cdr (local.get $env))) (br $next)))
   #@(ref.null eq))
 
 (define-runtime-function $macro-function (($name :nullable-object) ($env :nullable-object)) (:nullable-object)
@@ -821,7 +797,7 @@
           (call $cdr (call $cdr (local.get $definition)))))
         (if (result (ref null eq)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'labels)))
           (then (local.get $new-env)) (else (local.get $env)))
-        (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $definition))) (f64.const 2))))))
+        (i32.eq (call $form-flags (local.get $definition)) (i32.const 2))))))
     (struct.set $obj $a (ref.cast (ref $obj) (local.get $binding)) (local.get $value))
     (if (i32.and (i32.ne (call $tag (local.get $binding)) (i32.const 31))
           (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))))
@@ -1120,9 +1096,9 @@
       #@(local.set $value (call $local-source-file (local.get $a)))
       #@(if (ref.is_null (local.get $value))
         (then (global.set $source-files (call $cons (call $new-source-file (local.get $a) (local.get $b)) (global.get $source-files))))
-        (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $value)) (local.get $b))
+        (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $value)) (local.get $b))
           (call $touch-source-file (local.get $value))
-          (struct.set $obj $c (ref.cast (ref $obj) (local.get $value)) (ref.null eq))))
+          (struct.set $source-entry $buffer (ref.cast (ref $source-entry) (local.get $value)) (ref.null eq))))
       #@(return (local.get $a)))
     (load (wat-arity 1 2147483647)
       #@(return (call $load-source-file (local.get $a) (call $cdr (local.get $args)))))
@@ -1164,13 +1140,24 @@
     (i32.eqz (ref.is_null (local.get $preserve))) (i32.const 0) (local.get $error) (local.get $eof)))
   #@(call $two-values (local.get $value) (call $int (call $value-n (local.get $stream)))))
 
-;; Compiled forms retain their printable Lisp shape. Their immutable F field
+(define-runtime-function $form-flags (($form :nullable-object)) (i32)
+  #@(if (result i32) (ref.test (ref $compiled-form) (local.get $form))
+    (then (struct.get $compiled-form $flags (ref.cast (ref $compiled-form) (local.get $form))))
+    (else (i32.const 0))))
+
+(define-runtime-function $form-cons (($flags i32) ($a :nullable-object) ($b :nullable-object)) (:object)
+  (wat-fail-when #@(i32.gt_u (local.get $flags) (i32.const 2)) :malformed-form)
+  #@(if (result (ref eq)) (local.get $flags)
+    (then (struct.new $compiled-form (i32.const 0) (local.get $a) (local.get $b) (local.get $flags)))
+    (else (call $cons (local.get $a) (local.get $b)))))
+
+;; Compiled forms retain their printable Lisp shape. Their immutable flag
 ;; distinguishes resolved calls (1) and resolved lambda constructors (2).
 (define-runtime-function $eval-compiled (($form :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($name :nullable-object) ($args :nullable-object) ($binding :nullable-object))
-  #@(local.set $name (struct.get $obj $a (ref.cast (ref $obj) (local.get $form))))
-  #@(local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $form))))
-  #@(if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $form))) (f64.const 2))
+  #@(local.set $name (struct.get $cons $car (ref.cast (ref $cons) (local.get $form))))
+  #@(local.set $args (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $form))))
+  #@(if (i32.eq (call $form-flags (local.get $form)) (i32.const 2))
     (then (return (call $marked-closure (call $car (local.get $args)) (call $cdr (local.get $args))
       (local.get $env) (i32.const 1)))))
   #@(local.set $binding (call $lexical-function (local.get $name) (local.get $env)))
@@ -1183,7 +1170,7 @@
   (:locals ($cell :nullable-object) ($flags i32))
   #@(local.set $flags (call $natural-count (call $car (call $cdr (call $cdr (call $cdr
     (array.get $objects (local.get $records) (local.get $index))))))))
-  #@(local.set $cell ,(wat-new-object #@(i32.const 7) :f #@(f64.convert_i32_u (local.get $flags))))
+  #@(local.set $cell (call $form-cons (local.get $flags) (ref.null eq) (ref.null eq)))
   #@(array.set $objects (local.get $values) (local.get $index) (local.get $cell))
   #@(array.set $objects (local.get $states) (local.get $index) (call $int (i32.const 3))))
 
@@ -1339,11 +1326,11 @@
         (local.get $records) (local.get $values) (local.get $states)))))
     (if (i32.and (local.get $frame) (i32.const 1))
       (then
-        (struct.set $obj $b (ref.cast (ref $obj) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
+        (struct.set $cons $cdr (ref.cast (ref $cons) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
         (array.set $objects (local.get $states) (local.get $id) (call $int (i32.const 4)))
         (local.set $depth (i32.sub (local.get $depth) (i32.const 1))))
       (else
-        (struct.set $obj $a (ref.cast (ref $obj) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
+        (struct.set $cons $car (ref.cast (ref $cons) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
         (array.set $digits (local.get $stack) (i32.sub (local.get $depth) (i32.const 1))
           (i32.add (local.get $frame) (i32.const 1)))))
     (br_if $next (local.get $depth)))
@@ -1735,8 +1722,7 @@
             (then (drop (call $function-documentation (local.get $b) (local.get $compiled) (i32.const 1)))))
           (return (local.get $b))))
   #@(if (i32.le_u (local.get $mode) (i32.const 2))
-    (then (return ,(wat-new-object #@(i32.const 7) :f #@(f64.convert_i32_u (local.get $mode))
-      :a #@(local.get $a) :b #@(local.get $b)))))
+    (then (return (call $form-cons (local.get $mode) (local.get $a) (local.get $b)))))
   #@(if (i32.eq (local.get $mode) (i32.const 3))
     (then (return (call $bind (local.get $a) (local.get $b) (ref.null eq)))))
   #@(if (i32.eq (local.get $mode) (i32.const 6))
@@ -1744,10 +1730,10 @@
   #@(if (i32.eq (local.get $mode) (i32.const 7))
     (then (return_call $evaluate-in-environment (local.get $b) (local.get $a))))
   #@(if (i32.eq (local.get $mode) (i32.const 8))
-    (then (return (call $int (i32.trunc_f64_u (struct.get $obj $f (ref.cast (ref $obj) (local.get $a))))))))
+    (then (return (call $int (call $form-flags (local.get $a))))))
   #@(if (i32.eq (local.get $mode) (i32.const 11))
     (then (local.set $compiled (call $bind (local.get $a) (local.get $b) (ref.null eq)))
-      (struct.set $obj $c (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $compiled)))) (call $symbol (i32.const 1)))
+      (struct.set $obj $c (ref.cast (ref $obj) (call $car (local.get $compiled))) (call $symbol (i32.const 1)))
       (return (local.get $compiled))))
   #@(if (i32.eq (local.get $mode) (i32.const 12))
     (then
@@ -1805,8 +1791,8 @@
   #@(global $macro-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   #@(global $source-files (mut (ref null eq)) (ref.null eq))
   ($compiler-macro-access) ($setf-expander-access) ($make-symbol-macro-binding) ($symbol-macro-binding) ($define-symbol-macro)
-  ($fasl-cons-new) ($fasl-atom) ($fasl-object) ($fasl-object-context) ($fasl-cons) ($fasl-cons-context) ($fasl-execute) ($fasl-dependencies) ($evaluate-in-environment) ($source-environment-snapshot) ($compile-primitive)
-  ($function-environment) ($lexical-function-id) ($lexical-function) ($set-macro) ($macro-function) ($constant-function) ($constant-macro-function) ($macroexpand-1) ($prog-expansion-cl) ($prog-expansion) ($values-expansion-cl) ($values-expansion) ($output-string-expansion-cl) ($output-string-expansion) ($input-string-expansion-cl) ($macro-structure-error) ($input-string-error) ($input-string-expansion)
+  ($form-flags) ($form-cons) ($fasl-cons-new) ($fasl-atom) ($fasl-object) ($fasl-object-context) ($fasl-cons) ($fasl-cons-context) ($fasl-execute) ($fasl-dependencies) ($evaluate-in-environment) ($source-environment-snapshot) ($compile-primitive)
+  ($lexical-function-id) ($lexical-function) ($set-macro) ($macro-function) ($constant-function) ($constant-macro-function) ($macroexpand-1) ($prog-expansion-cl) ($prog-expansion) ($values-expansion-cl) ($values-expansion) ($output-string-expansion-cl) ($output-string-expansion) ($input-string-expansion-cl) ($macro-structure-error) ($input-string-error) ($input-string-expansion)
   ($do-expansion-cl) ($do-expansion-list) ($do-expansion)
   ($iteration-expansion-cl) ($iteration-expansion)
   ($modifier-expansion) ($if-form) ($logical-expansion-cl) ($logical-expansion) ($conditional-expansion-cl) ($conditional-expansion) ($case-expansion) ($selection-expansion-cl) ($selection-expansion) ($native-place-p) ($parallel-place-expansion) ($psetq-expansion)

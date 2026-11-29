@@ -77,9 +77,7 @@
   (:locals ($object (ref $obj)) ($digits (ref null $digits)) ($length i32)
            ($tag i32) ($sign i32) ($scalar i64))
   ;; A decoder miss can include a private GC value or a foreign host reference.
-  (wat-fail-when #@(i32.eqz (i32.or
-    (ref.test (ref null i31) (local.get $operand))
-    (ref.test (ref $obj) (local.get $operand)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $operand))) :malformed-form)
   #@(if (ref.test (ref $obj) (local.get $operand))
     (then
       (local.set $object (ref.cast (ref $obj) (local.get $operand)))
@@ -335,8 +333,7 @@
     (then
       ;; Extraction can enter Lisp. Read the live position again before shifting.
       (local.set $position (call $cdr (local.get $a)))
-      ,(wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $position))
-        (ref.test (ref $obj) (local.get $position)))) :malformed-form)
+      ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $position))) :malformed-form)
       (return_call $ash-native (local.get $result) (local.get $position))))
   #@(local.get $result))
 

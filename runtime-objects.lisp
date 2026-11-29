@@ -11,17 +11,27 @@
 (define-runtime-function $tag
     (($x :nullable-object))
     (i32)
+  (:locals ($kind i32))
   #@(if (ref.test (ref i31) (local.get $x)) (then (return (i32.const 1))))
-  #@(if (result i32) (ref.is_null (local.get $x)) (then (i32.const 0))
-      (else (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)))))
-
-;; Portable checked spine walkers must distinguish ordinary terminal atoms
-;; from foreign canonical GC values before using an unchecked object tag.
-(define-runtime-function $checked-consp (($x :nullable-object)) (i32)
-  #@(if (i32.or (ref.is_null (local.get $x)) (ref.test (ref i31) (local.get $x)))
-    (then (return (i32.const 0))))
+  #@(if (ref.is_null (local.get $x)) (then (return (i32.const 0))))
+  #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 7))))
   (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $x))) :malformed-form)
-  #@(i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)) (i32.const 7)))
+  #@(local.set $kind (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)))
+  (wat-fail-when #@(i32.eq (local.get $kind) (i32.const 7)) :malformed-form)
+  #@(local.get $kind))
+
+;; Check the physical representation before any unchecked tag or slot read.
+(define-runtime-function $lisp-value-p (($x (ref null any))) (i32)
+  #@(if (ref.test (ref null i31) (local.get $x)) (then (return (i32.const 1))))
+  #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
+  #@(if (result i32) (ref.test (ref $obj) (local.get $x))
+    (then (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)) (i32.const 7)))
+    (else (i32.const 0))))
+
+(define-runtime-function $checked-consp (($x :nullable-object)) (i32)
+  #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $x))) :malformed-form)
+  #@(i32.const 0))
 
 ;; The N header field denotes sign for integers and metadata for heap objects.
 ;; Immediate integers have no header; obtain their sign with native comparisons.
@@ -31,6 +41,8 @@
     (then (local.set $value (i31.get_s (ref.cast (ref i31) (local.get $x))))
       (return (i32.sub (i32.gt_s (local.get $value) (i32.const 0))
                        (i32.lt_s (local.get $value) (i32.const 0))))))
+  ;; Generic dispatch can ask for numeric metadata before selecting a heap kind.
+  #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 0))))
   #@(struct.get $obj $n (ref.cast (ref $obj) (local.get $x))))
 
 (define-runtime-function $allocate-object-tag (($tag i32)) (i32)
@@ -132,10 +144,14 @@
     (array.new_default $objects (i32.const ,(length *runtime-symbols*)))
     (array.new_default $object-pages (i32.const 0)))))
 
+(defun cons-layout-fields ()
+  (loop for (name type) in (miricl-compiler::native-cons-layout)
+        collect `(field ,(ecase name (:hash '$hash) (:car '$car) (:cdr '$cdr))
+                        (mut ,(ecase type (:i32 'i32) (:eq '(ref null eq)))))))
+
 (define-runtime-section object-runtime-wat (&key wasi)
   ;; Minimal recursive groups are part of the compiled-code ABI. A module
-  ;; defining DIGITS and OBJ alone gets the same canonical WasmGC types; it
-  ;; must not reproduce every unrelated runtime subtype to access a cons.
+  ;; declaring DIGITS, OBJ and CONS shares these identities across modules.
   #@(type $digits (array (mut i32)))
   #@(rec (type $obj (sub (struct
                   (field $tag i32) (field $n (mut i32)) (field $f f64)
@@ -143,6 +159,8 @@
                   (field $a (mut (ref null eq)))
                   (field $b (mut (ref null eq)))
                   (field $c (mut (ref null eq)))))))
+  #@(type $cons (sub (struct ,@(cons-layout-fields))))
+  #@(type $compiled-form (sub final $cons (struct ,@(cons-layout-fields) (field $flags i32))))
   #@(type $objects (array (mut (ref null eq))))
   ;; Specialized numeric payloads are private arrays, never Lisp objects.
   ;; Keep them independent of the minimal DIGITS/OBJ compiled-code groups.
@@ -163,11 +181,8 @@
         (field $digits (ref null $digits))
         (field $a (mut (ref null eq))) (field $b (mut (ref null eq)))
         (field $c (mut (ref null eq))) (field $value i64))))
-  #@(type $source-entry (sub final $obj (struct
-        (field $tag i32) (field $n (mut i32)) (field $f f64)
-        (field $digits (ref null $digits))
-        (field $a (mut (ref null eq))) (field $b (mut (ref null eq)))
-        (field $c (mut (ref null eq))) (field $modified (mut f64)))))
+  #@(type $source-entry (sub final $cons (struct ,@(cons-layout-fields)
+        (field $dirty (mut i32)) (field $buffer (mut (ref null eq))) (field $modified (mut f64)))))
   #@(type $object-pages (array (mut (ref null $objects))))
   #@(type $symbol-index (struct (field $dense (ref $objects)) (field $pages (mut (ref $object-pages)))))
       ;; B stages restored weak entries; C owns the strong backing.
@@ -226,7 +241,7 @@
       ,(if wasi '(throw $guest-error) '(unreachable)))
   ($error-code)
   ($tag)
-  ($checked-consp)
+  ($lisp-value-p) ($checked-consp)
   ($value-n)
   ($allocate-object-tag)
   ($node)

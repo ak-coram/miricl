@@ -370,7 +370,7 @@
     (if (i32.eq (call $value-n (call $car (local.get $scan))) (local.get $id))
       (then
         (if (ref.is_null (local.get $previous)) (then (global.set $threads (call $cdr (local.get $scan))))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $previous)) (call $cdr (local.get $scan)))))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $scan)))))
         (if (ref.eq (global.get $thread-scan) (local.get $scan))
           (then (global.set $thread-scan (call $cdr (local.get $scan)))))
         (br $done)))

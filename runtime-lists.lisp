@@ -5,7 +5,7 @@
 (define-runtime-function $cons
     (($a :nullable-object) ($b :nullable-object))
     (:object)
-  #@(call $node (i32.const 7) (i32.const 0) (local.get $a) (local.get $b) (ref.null eq)))
+  #@(struct.new $cons (i32.const 0) (local.get $a) (local.get $b)))
 
 (define-runtime-function $cons2
     (($a :nullable-object) ($b :nullable-object) ($tail :nullable-object)) (:object)
@@ -15,19 +15,19 @@
     (($x :nullable-object))
     (:nullable-object)
   #@(if (ref.is_null (local.get $x)) (then (return (ref.null eq))))
-  #@(if (i32.ne (call $tag (local.get $x)) (i32.const 7))
+  #@(if (i32.eqz (call $checked-consp (local.get $x)))
     (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'list)))
       (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(struct.get $obj $a (ref.cast (ref $obj) (local.get $x))))
+  #@(struct.get $cons $car (ref.cast (ref $cons) (local.get $x))))
 
 (define-runtime-function $cdr
     (($x :nullable-object))
     (:nullable-object)
   #@(if (ref.is_null (local.get $x)) (then (return (ref.null eq))))
-  #@(if (i32.ne (call $tag (local.get $x)) (i32.const 7))
+  #@(if (i32.eqz (call $checked-consp (local.get $x)))
     (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'list)))
       (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(struct.get $obj $b (ref.cast (ref $obj) (local.get $x))))
+  #@(struct.get $cons $cdr (ref.cast (ref $cons) (local.get $x))))
 
 ;; Checked proper-list count for internal argument spines. Keep the original
 ;; raw ABI while rejecting dotted and cyclic input before unchecked callers.
@@ -41,7 +41,7 @@
     (br_if $done (ref.is_null (local.get $fast)))
     (local.set $fast (call $cdr (local.get $fast)))
     ;; FAST has already checked every cell traversed by SLOW.
-    (local.set $slow (struct.get $obj $b (ref.cast (ref $obj) (local.get $slow))))
+    (local.set $slow (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $slow))))
     (local.set $count (i32.add (local.get $count) (i32.const 1)))
     (if (ref.eq (local.get $fast) (local.get $slow))
       (then (call $type-fail (local.get $list)
@@ -76,9 +76,9 @@
   ;; the original input, preserving dotted/cyclic errors before arity errors.
   #@(block $slow
     (br_if $slow (i32.ne (call $tag (local.get $args)) (i32.const 7)))
-    (local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $args))))
+    (local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $args))))
     (br_if $slow (i32.ne (call $tag (local.get $tail)) (i32.const 7)))
-    (if (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))
+    (if (ref.is_null (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
       (then (return))))
   (wat-fail-when #@(i32.ne (call $length (local.get $args)) (i32.const 2)) :wrong-arity))
 (define-runtime-function $arity3 (($args :nullable-object)) ()

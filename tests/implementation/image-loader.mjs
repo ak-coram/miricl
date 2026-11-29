@@ -43,7 +43,8 @@ async function rejectAliasedHashImages(vm) {
     (defparameter *hash-image-alias-fixture*
       (let ((one (ash 1 100)))
         (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil
-                (vector 0 1.0 1.5 1/2 (/ (1+ one) one) -1/2 (ash 1 40)))))
+                (vector 0 1.0 1.5 1/2 (/ (1+ one) one) -1/2 (ash 1 40))
+                (cons -1 *embedded-image-key*))))
     (dotimes (index 2)
       (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
     (values))`, {eof: true});
@@ -73,6 +74,12 @@ async function rejectAliasedHashImages(vm) {
   const numerics = fields(read(fixtureData, 3)).values.at(-1);
   const [zero, oneFloat, floatSize, half, aboveOne, negativeHalf, boxed] =
     Array.from({length: 7}, (_, index) => read(numerics, index));
+  // Exercise a cons whose hash and CAR could be mistaken for a weak-table
+  // header and mode. This pair has never been a key in a hash table.
+  const pair = read(fixtureData, 4);
+  const [, car, cdr] = fields(pair).values;
+  const hashTag = fields(left).values[0] & 63;
+  core[`core-set:${type(pair)}`](pair, hashTag, car, cdr);
   const leftFields = fields(left);
   const withMetadata = (rehash, threshold) => {
     const values = leftFields.values.slice();
@@ -189,6 +196,10 @@ for (const filename of [image, scripting]) {
       'Saving retains the matching adapter without duplicating it.');
     vm.close(); vm = null;
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    if (filename === image)
+      assert.equal(vm.evaluate(`(let ((pair (svref *hash-image-alias-fixture* 4)))
+        (and (= (car pair) -1) (eq (cdr pair) *embedded-image-key*)))`).output, 'T\n',
+        'Weak tracing preserves both fields of a cons with a colliding hash.');
     assert.equal(vm.evaluate('*embedded-image-value*').output, '42\n', 'The embedded adapter restores saved state.');
     assert.equal(vm.evaluate(`(let ((graph *embedded-image-graph*))
       (and (eq (svref graph 0) (svref graph 1))

@@ -28,7 +28,7 @@
                 (if (i32.eqz (ref.eq (call $car (local.get $storage)) ,(clos-library-reference '%layout)))
                   (then (local.set $part (call $car (call $cdr (local.get $storage))))
                     (if (ref.eq (local.get $part) (local.get $placeholder))
-                      (then (struct.set $obj $a (ref.cast (ref $obj) (call $cdr (local.get $storage))) (local.get $root)))
+                      (then (struct.set $cons $car (ref.cast (ref $cons) (call $cdr (local.get $storage))) (local.get $root)))
                       (else (if (call $source-aggregate-p (local.get $part))
                         (then (local.set $stack (call $cons (local.get $part) (local.get $stack)))))))))
                 (local.set $storage (call $cdr (call $cdr (local.get $storage)))) (br $slots)))
@@ -37,11 +37,11 @@
             (then (local.set $stack (call $cons (struct.get $obj $a (ref.cast (ref $obj) (local.get $value))) (local.get $stack))) (br $next)))
           (if (i32.eq (local.get $tag) (i32.const 7))
             (then
-              ,@(loop for field in '($a $b) collect
+              ,@(loop for field in '($car $cdr) collect
                 `(block $replaced
-                   (local.set $part (struct.get $obj ,field (ref.cast (ref $obj) (local.get $value))))
+                   (local.set $part (struct.get $cons ,field (ref.cast (ref $cons) (local.get $value))))
                    (if (ref.eq (local.get $part) (local.get $placeholder))
-                     (then (struct.set $obj ,field (ref.cast (ref $obj) (local.get $value)) (local.get $root)) (br $replaced)))
+                     (then (struct.set $cons ,field (ref.cast (ref $cons) (local.get $value)) (local.get $root)) (br $replaced)))
                    (if (call $source-aggregate-p (local.get $part))
                      (then (local.set $stack (call $cons (local.get $part) (local.get $stack))))))))
             (else

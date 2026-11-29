@@ -2,9 +2,8 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-;; A registry entry is (canonical-name . cached-source), with its spare C field
-;; holding a byte buffer. The buffer reuses the existing growable stream layout.
-;; Its specialized cons layout also carries an optional modification timestamp.
+;; A registry entry is (canonical-name . cached-source). Its cons subtype holds
+;; a byte buffer in the growable stream layout, a dirty bit and a modification time.
 ;; An open stream owns a private descriptor (entry, original pathname, rollback
 ;; entry), a byte cursor, and five integers: flags, element bytes, sign, last
 ;; character position, and output column. Ordinary string streams stay unchanged.
@@ -17,15 +16,15 @@
       (i32.const 0) (f64.const 0) (i32.const 0)))))
 
 (define-runtime-function $new-source-file (($path :nullable-object) ($text :nullable-object)) (:nullable-object)
-  #@(struct.new $source-entry (i32.const 7) (i32.const 0) (f64.const 0) (ref.null $digits)
-    (local.get $path) (local.get $text) (ref.null eq) (call $file-time)))
+  #@(struct.new $source-entry (i32.const 0) (local.get $path) (local.get $text)
+    (i32.const 0) (ref.null eq) (call $file-time)))
 
 (define-runtime-function $touch-source-file (($entry :nullable-object)) ()
   #@(struct.set $source-entry $modified (ref.cast (ref $source-entry) (local.get $entry)) (call $file-time))
-  #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $entry)) (i32.const 0)))
+  #@(struct.set $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry)) (i32.const 0)))
 
 (define-runtime-function $flush-source-file (($entry :nullable-object)) ()
-  #@(if (call $value-n (local.get $entry)) (then (call $touch-source-file (local.get $entry)))))
+  #@(if (struct.get $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry))) (then (call $touch-source-file (local.get $entry)))))
 
 (define-runtime-function $file-error (($path :nullable-object)) ()
   #@(drop (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'error)))
@@ -45,13 +44,13 @@
 
 (define-runtime-function $file-buffer (($entry :nullable-object)) ((ref $text-stream))
   (:locals ($buffer (ref $text-stream)) ($start i32) ($length i32) ($i i32) ($data :digits))
-  #@(if (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $entry)))))
-    (then (return (ref.cast (ref $text-stream) (struct.get $obj $c (ref.cast (ref $obj) (local.get $entry)))))))
+  #@(if (i32.eqz (ref.is_null (struct.get $source-entry $buffer (ref.cast (ref $source-entry) (local.get $entry)))))
+    (then (return (ref.cast (ref $text-stream) (struct.get $source-entry $buffer (ref.cast (ref $source-entry) (local.get $entry)))))))
   #@(local.set $buffer (ref.cast (ref $text-stream) (call $report-stream)))
-  #@(if (i32.eqz (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))
+  #@(if (i32.eqz (ref.is_null (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $entry)))))
     (then
       (local.set $start (global.get $cursor))
-      (call $print-text (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry))))
+      (call $print-text (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $entry))))
       (local.set $length (i32.sub (global.get $cursor) (local.get $start)))
       (global.set $cursor (local.get $start))
       (local.set $data (array.new_default $digits (local.get $length)))
@@ -60,7 +59,7 @@
         (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
       (struct.set $text-stream $data (local.get $buffer) (local.get $data))
       (struct.set $text-stream $length (local.get $buffer) (local.get $length))))
-  #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $entry)) (local.get $buffer))
+  #@(struct.set $source-entry $buffer (ref.cast (ref $source-entry) (local.get $entry)) (local.get $buffer))
   #@(local.get $buffer))
 
 (defun $compiled-file-p-cl ()
@@ -69,7 +68,7 @@
 
 (define-runtime-function $compiled-file-p (($entry :nullable-object)) (i32)
   (:locals ($buffer (ref $text-stream)) ($data :digits) ($length i32) ($source :nullable-object))
-  #@(local.set $source (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry))))
+  #@(local.set $source (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $entry))))
   #@(local.set $data (if (result (ref $digits)) (ref.is_null (local.get $source))
     (then (local.set $buffer (call $file-buffer (local.get $entry)))
       (local.set $length (struct.get $text-stream $length (local.get $buffer)))
@@ -97,7 +96,7 @@
 
 (define-runtime-function $file-source (($entry :nullable-object)) (:nullable-object)
   (:locals ($buffer (ref $text-stream)) ($data :digits) ($start i32) ($length i32) ($i i32) ($text :nullable-object))
-  #@(local.set $text (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry))))
+  #@(local.set $text (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $entry))))
   #@(if (i32.eqz (ref.is_null (local.get $text))) (then (return (local.get $text))))
   #@(local.set $buffer (call $file-buffer (local.get $entry)))
   #@(local.set $length (struct.get $text-stream $length (local.get $buffer)))
@@ -108,7 +107,7 @@
     (i32.store8 (i32.add (local.get $start) (local.get $i)) (array.get $digits (local.get $data) (local.get $i)))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
   #@(local.set $text (call $decode-text (local.get $start) (local.get $length)))
-  #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $entry)) (local.get $text))
+  #@(struct.set $cons $cdr (ref.cast (ref $cons) (local.get $entry)) (local.get $text))
   #@(local.get $text))
 
 (define-runtime-function $file-grow (($buffer (ref $text-stream)) ($required i32)) (:digits)
@@ -137,7 +136,7 @@
     (if (ref.eq (call $car (local.get $scan)) (local.get $entry))
       (then
         (if (ref.is_null (local.get $previous)) (then (global.set $source-files (call $cdr (local.get $scan))))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $previous)) (call $cdr (local.get $scan)))))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $scan)))))
         (return)))
     (local.set $previous (local.get $scan)) (local.set $scan (call $cdr (local.get $scan))) (br $next))))
 
@@ -206,7 +205,7 @@
     (if (call $string-equal (local.get $path) (call $car (local.get $scan)))
       (then
         (if (ref.is_null (local.get $previous)) (then (global.set $source-directories (call $cdr (local.get $scan))))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $previous)) (call $cdr (local.get $scan)))))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $scan)))))
         (return)))
     (local.set $previous (local.get $scan)) (local.set $scan (call $cdr (local.get $scan))) (br $next)))
   #@(call $file-error (local.get $path)))
@@ -223,7 +222,7 @@
           (if (call $source-deleted-p (local.get $path)) (then (return (ref.null eq))))
           (return (call $cdr (call $host-file (i32.const 0) (local.get $path))))))
       ;; Unflushed output has no committed modification date yet.
-      (if (call $value-n (local.get $entry)) (then (return (ref.null eq))))
+      (if (struct.get $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry))) (then (return (ref.null eq))))
       (local.set $date (struct.get $source-entry $modified (ref.cast (ref $source-entry) (local.get $entry))))
       (return (if (result (ref null eq)) (f64.lt (local.get $date) (f64.const 0))
         (then (ref.null eq)) (else (call $float (i32.const 4) (local.get $date)))))))
@@ -254,7 +253,7 @@
     (else
       (if (i32.eqz (ref.is_null (call $source-file (local.get $value)))) (then (call $file-error (local.get $value))))
       (call $file-unlink (local.get $entry))
-      (struct.set $obj $a (ref.cast (ref $obj) (local.get $entry)) (local.get $value))
+      (struct.set $cons $car (ref.cast (ref $cons) (local.get $entry)) (local.get $value))
       (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))))
   #@(global.set $source-deleted (call $cons (local.get $path) (global.get $source-deleted)))
   #@(call $symbol (i32.const 1)))
@@ -288,7 +287,7 @@
                 (then
                   (local.set $backup (call $apply ,(clos-library-reference '%file-backup-name)
                     (call $cons (local.get $path) (ref.null eq))))
-                  (struct.set $obj $a (ref.cast (ref $obj) (local.get $entry)) (local.get $backup))
+                  (struct.set $cons $car (ref.cast (ref $cons) (local.get $entry)) (local.get $backup))
                   (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))))
               (local.set $entry (ref.null eq))
               (local.set $flags (i32.or (local.get $flags) (i32.const 4)))))))))
@@ -313,14 +312,14 @@
   #@(if (i32.and (local.get $abort)
       (i32.eq (i32.and (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 0)) (i32.const 6)) (i32.const 6)))
     (then
-      (if (ref.eq (call $local-source-file (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry)))) (local.get $entry))
+      (if (ref.eq (call $local-source-file (struct.get $cons $car (ref.cast (ref $cons) (local.get $entry)))) (local.get $entry))
         (then
           (call $file-unlink (local.get $entry))
           (local.set $old (struct.get $obj $c (ref.cast (ref $obj) (local.get $descriptor))))
           (if (i32.eqz (ref.is_null (local.get $old)))
             (then
               (call $file-unlink (local.get $old))
-              (struct.set $obj $a (ref.cast (ref $obj) (local.get $old)) (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))))
+              (struct.set $cons $car (ref.cast (ref $cons) (local.get $old)) (struct.get $cons $car (ref.cast (ref $cons) (local.get $entry))))
               (global.set $source-files (call $cons (local.get $old) (global.get $source-files)))))))))
   #@(call $flush-source-file (local.get $entry))
   #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $stream)) (call $symbol (i32.const 1))))
@@ -351,8 +350,8 @@
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
   #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (i32.add (local.get $position) (local.get $length)))
   #@(array.set $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 4) (local.get $column))
-  #@(if (local.get $length) (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $entry)) (i32.const 1))))
-  #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $entry)) (ref.null eq)))
+  #@(if (local.get $length) (then (struct.set $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry)) (i32.const 1))))
+  #@(struct.set $cons $cdr (ref.cast (ref $cons) (local.get $entry)) (ref.null eq)))
 
 (define-runtime-function $file-byte (($stream :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
   (:locals ($entry :nullable-object) ($buffer (ref $text-stream)) ($data :digits) ($digits :digits)
@@ -419,8 +418,8 @@
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
   #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (i32.add (local.get $position) (local.get $width)))
   #@(if (local.get $write)
-    (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $entry)) (i32.const 1))
-      (struct.set $obj $b (ref.cast (ref $obj) (local.get $entry)) (ref.null eq)) (return (local.get $value))))
+    (then (struct.set $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry)) (i32.const 1))
+      (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $entry)) (ref.null eq)) (return (local.get $value))))
   #@(call $integer (select (i32.const -1) (i32.const 1) (local.get $negative)) (local.get $digits)))
 
 (define-runtime-function $file-character (($stream :nullable-object) ($ahead i32) ($take i32)) (i32)

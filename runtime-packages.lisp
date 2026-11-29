@@ -210,7 +210,7 @@
     (list #@(local.set $tail (local.get $args)))
     (loop repeat count append
       (list (wat-fail-when #@(i32.ne (call $tag (local.get $tail)) (i32.const 7)) :wrong-arity)
-            #@(local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))))
+            #@(local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))))
     (list (wat-fail-when #@(i32.eqz (ref.is_null (local.get $tail))) :wrong-arity)))))
 
 (define-runtime-function $package-entry-primitive (($op i32) ($args :nullable-object)) (:nullable-object)
@@ -442,7 +442,7 @@
     (local.set $found (call $find-global-package (call $car (local.get $next))))
     (if (ref.is_null (local.get $found)) (then (local.set $scan (local.get $next)))
       (else (call $package-cerror ,(wat-text-literal "Omit this nickname.") (local.get $found))
-        (struct.set $obj $b (ref.cast (ref $obj) (local.get $scan)) (call $cdr (local.get $next)))))
+        (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $scan)) (call $cdr (local.get $next)))))
     (br $next)))
   #@(local.set $p (call $node (i32.const 12) (global.get $next-package) (local.get $names) (ref.null eq)
     (call $node (i32.const 15) (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq))))

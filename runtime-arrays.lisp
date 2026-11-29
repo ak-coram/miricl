@@ -67,11 +67,11 @@
   (:locals ($tail :nullable-object))
   #@(local.set $tail (local.get $args))
   (wat-fail-when #@(i32.ne (call $tag (local.get $tail)) (i32.const 7)) :wrong-arity)
-  #@(local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))
+  #@(local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
   (wat-fail-when #@(i32.ne (call $tag (local.get $tail)) (i32.const 7)) :wrong-arity)
-  #@(local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))
+  #@(local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
   (wat-fail-when #@(i32.ne (call $tag (local.get $tail)) (i32.const 7)) :wrong-arity)
-  #@(local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))
+  #@(local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
   (wat-fail-when #@(i32.eqz (ref.is_null (local.get $tail))) :wrong-arity)
   #@(call $array-upgrade-metadata-value (call $car (local.get $args))
     (call $car (call $cdr (local.get $args))) (call $car (call $cdr (call $cdr (local.get $args))))))
@@ -200,8 +200,7 @@
 
 (define-runtime-function $array-byte-value (($value :nullable-object)) (i32)
   (:locals ($wide i64))
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $value))
-                                  (ref.test (ref $obj) (local.get $value)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
   #@(block $wrong
     (if (i32.eqz (call $scalar-integer-p (local.get $value))) (then (br $wrong)))
     ,(wat-fail-when #@(i32.ne (call $tag (local.get $value)) (i32.const 1)) :malformed-form)
@@ -221,8 +220,7 @@
     (then (return_call $array-fixnum-value (local.get $value))))
   #@(if (i32.eq (local.get $kind) (i32.const 6))
     (then (return (i64.extend_i32_u (call $array-byte-value (local.get $value))))))
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $value))
-                                  (ref.test (ref $obj) (local.get $value)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
   #@(local.set $tag (select (i32.const 3) (i32.const 4) (i32.eq (local.get $kind) (i32.const 7))))
   #@(if (i32.ne (call $tag (local.get $value)) (local.get $tag))
     (then (call $type-fail (local.get $value) (call $array-kind-type (local.get $kind))
@@ -1069,7 +1067,7 @@
   #@(call $require-list (local.get $sequence))
   #@(if (ref.is_null (local.get $sequence)) (then (call $index-error (local.get $index) (local.get $i))))
   #@(if (local.get $write)
-    (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $sequence)) (local.get $value)) (return (local.get $value))))
+    (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $sequence)) (local.get $value)) (return (local.get $value))))
   #@(call $car (local.get $sequence)))
 
 (define-runtime-function $character-element

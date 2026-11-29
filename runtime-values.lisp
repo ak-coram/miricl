@@ -145,7 +145,7 @@
       (br_if $invalid (i32.ne (call $tag (local.get $scan)) (i32.const 7)))
       (local.set $cell (call $cons (call $car (local.get $scan)) (ref.null eq)))
       (if (ref.is_null (local.get $tail)) (then (local.set $head (local.get $cell)))
-        (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $cell))))
+        (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
       (local.set $tail (local.get $cell))
       (local.set $scan (call $cdr (local.get $scan)))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))

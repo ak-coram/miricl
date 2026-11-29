@@ -36,7 +36,7 @@
   #@(if (ref.is_null (local.get $cell))
       (then (struct.set $obj $b (ref.cast (ref $obj) (local.get $condition))
         (call $cons (local.get $key) (call $cons (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $condition)))))))
-      (else (struct.set $obj $a (ref.cast (ref $obj) (local.get $cell)) (local.get $value)))))
+      (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value)))))
 
 (define-runtime-function $condition-init-value (($form :nullable-object) ($env :nullable-object)) (:nullable-object)
   #@(if (i32.eq (call $tag (local.get $form)) (i32.const 7))
@@ -634,7 +634,7 @@
         (call $arity (call $car (call $cdr (local.get $spec))) (i32.const 0) (i32.const 1))
         (local.set $function (call $marked-closure (call $car (call $cdr (local.get $spec)))
           (call $cdr (call $cdr (local.get $spec))) (local.get $env)
-          (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $spec))) (f64.const 2)))))
+          (i32.eq (call $form-flags (local.get $spec)) (i32.const 2)))))
       (else (call $arity (local.get $spec) (i32.const 2) (i32.const 2))
         (local.set $function (call $eval (call $car (call $cdr (local.get $spec))) (local.get $env)))))
   #@(call $cons (call $node (i32.const 20) (local.get $case) (local.get $type) (local.get $function) (local.get $target))
@@ -643,7 +643,7 @@
 (define-runtime-function $option-function (($form :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object))
   #@(if (if (result i32) (i32.eq (call $tag (local.get $form)) (i32.const 7))
-      (then (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $form))) (f64.const 2))) (else (i32.const 0)))
+      (then (i32.eq (call $form-flags (local.get $form)) (i32.const 2))) (else (i32.const 0)))
     (then (return (call $eval-compiled (local.get $form) (local.get $env)))))
   #@(if (call $symbolp (local.get $form))
     (then
@@ -695,7 +695,7 @@
     (local.set $options (call $cons (local.get $key) (call $cons (local.get $value) (local.get $options))))
     (local.set $body (call $cdr (local.get $body))) (br $next)))
   #@(if (local.get $case) (then (local.set $function (call $marked-closure (local.get $params) (local.get $body) (local.get $env)
-    (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $spec))) (f64.const 2))))))
+    (i32.eq (call $form-flags (local.get $spec)) (i32.const 2))))))
   #@(call $cons (call $new-restart (local.get $name) (local.get $function) (local.get $target) (local.get $options) (local.get $case))
     (call $restart-bindings (call $cdr (local.get $bindings)) (local.get $env) (local.get $target) (local.get $case))))
 
@@ -894,7 +894,7 @@
         #@(if (i32.eq (call $id (call $car (local.get $spec))) (i32.const ,(runtime-symbol-id :no-error)))
           (then (local.set $no-error (call $marked-closure (call $car (call $cdr (local.get $spec)))
             (call $cdr (call $cdr (local.get $spec))) (local.get $env)
-            (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $spec))) (f64.const 2))))))))
+            (i32.eq (call $form-flags (local.get $spec)) (i32.const 2))))))))
     (ignore-errors
       #@(local.set $new (call $node (i32.const 20) (i32.const 1) (call $symbol (i32.const ,(runtime-symbol-id 'error)))
         (ref.null eq) (local.get $target)))

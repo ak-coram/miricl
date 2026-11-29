@@ -191,11 +191,9 @@
   #@(block $miss (loop $next
     (if (ref.is_null (local.get $properties)) (then (return (local.get $found))))
     (br_if $miss (i32.eqz (local.get $remaining)))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $properties))))
-    (br_if $miss (i32.ne (call $tag (local.get $properties)) (i32.const 7)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $properties))))
     (local.set $cell (call $cdr (local.get $properties)))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $cell))))
-    (br_if $miss (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
     ;; GETF observes the first occurrence, but validate the complete bounded
     ;; spine before admitting even an early property as a speculative fact.
     (if (i32.and (ref.is_null (local.get $found))
@@ -219,18 +217,15 @@
         (block $done (loop $packet
           (br_if $done (i32.eq (local.get $count) (local.get $size)))
           (local.set $item (array.get $objects (ref.cast (ref $objects) (local.get $args)) (local.get $count)))
-          (br_if $miss (i32.eqz (i32.or (ref.is_null (local.get $item))
-            (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))))
+          (br_if $miss (i32.eqz (call $lisp-value-p (local.get $item))))
           (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $packet)))
         (return (local.get $size))))
     (loop $list
       (if (ref.is_null (local.get $args)) (then (return (local.get $count))))
       (br_if $miss (i32.ge_u (local.get $count) (i32.const 4)))
-      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $args))))
-      (br_if $miss (i32.ne (call $tag (local.get $args)) (i32.const 7)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $args))))
       (local.set $item (call $car (local.get $args)))
-      (br_if $miss (i32.eqz (i32.or (ref.is_null (local.get $item))
-        (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))))
+      (br_if $miss (i32.eqz (call $lisp-value-p (local.get $item))))
       (local.set $args (call $cdr (local.get $args)))
       (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $list)))
   #@(i32.const -1))
@@ -249,7 +244,7 @@
     (then
       (if (i32.eqz (ref.test (ref i31) (local.get $object)))
         (then
-          (if (i32.eqz (ref.test (ref $obj) (local.get $object))) (then (return (i32.const 0))))
+          (if (i32.eqz (call $lisp-value-p (local.get $object))) (then (return (i32.const 0))))
           (local.set $tag (call $tag (local.get $object)))
           (if (i32.or (i32.eq (local.get $tag) (i32.const 17))
                 (i32.or (i32.eq (local.get $tag) (i32.const 35))
@@ -271,8 +266,7 @@
   #@(loop $next
     (if (ref.is_null (local.get $cpl)) (then (return (local.get $top))))
     (if (i32.eqz (local.get $remaining)) (then (return (i32.const 0))))
-    (if (i32.eqz (ref.test (ref $obj) (local.get $cpl))) (then (return (i32.const 0))))
-    (if (i32.ne (call $tag (local.get $cpl)) (i32.const 7)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $cpl))) (then (return (i32.const 0))))
     (if (ref.eq (call $car (local.get $cpl)) (call $named-class ,(clos-library-reference t)))
       (then (local.set $top (i32.const 1))))
     (local.set $cpl (call $cdr (local.get $cpl)))
@@ -308,8 +302,7 @@
       `(block
          (local.set $cell (array.get $objects (local.get $cache)
            (i32.const ,(1+ (position name *generic-property-cache-keys*)))))
-         (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $cell))))
-         (br_if $miss (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
+         (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
          ;; A canonical array and its owned marker do not authenticate cached
          ;; cells. Require the first live property cell that CAM will observe.
          (br_if $miss (i32.eqz (ref.eq (local.get $cell)
@@ -324,14 +317,12 @@
       (then
         (local.set $cell (array.get $objects (local.get $cache)
           (i32.const ,(1+ (position :cache-protocol *generic-property-cache-keys*)))))
-        (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $cell))))
-        (br_if $miss (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
         (br_if $miss (i32.eqz (ref.eq (local.get $cell)
           (call $call-next-property-cell (struct.get $obj $b (local.get $info))
             ,(clos-library-reference :cache-protocol)))))
         (local.set $proof (call $car (local.get $cell)))
-        (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $proof))))
-        (br_if $miss (i32.ne (call $tag (local.get $proof)) (i32.const 7)))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $proof))))
         (br_if $miss (i32.eqz (i32.or (ref.test (ref i31) (call $car (local.get $proof)))
           (ref.test (ref $fixnum) (call $car (local.get $proof))))))
         (br_if $miss (i32.eqz (call $eql (call $car (local.get $proof)) (local.get $version))))
@@ -399,8 +390,7 @@
     (block $checked (loop $methods
       (br_if $checked (ref.is_null (local.get $methods)))
       (br_if $miss (i32.eqz (local.get $remaining)))
-      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $methods))))
-      (br_if $miss (i32.ne (call $tag (local.get $methods)) (i32.const 7)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $methods))))
       (local.set $cell (call $car (local.get $methods)))
       (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $cell))))
       (br_if $miss (i32.ne (call $tag (local.get $cell)) (i32.const 23)))

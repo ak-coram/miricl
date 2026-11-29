@@ -561,7 +561,7 @@
             (if (i32.eqz (ref.is_null (local.get $value)))
               (then
                 (if (ref.is_null (local.get $tail)) (then (local.set $result (local.get $value)))
-                  (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $value))))
+                  (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $value))))
                 (local.set $tail (local.get $value))
                 (block $last (loop $advance
                   (local.set $cell (call $cdr (local.get $tail)))
@@ -612,7 +612,7 @@
             (br_if $small-done (i32.ge_s (local.get $index) (local.get $end)))
             (local.set $cell (call $cons (call $int (local.get $index)) (ref.null eq)))
             (if (ref.is_null (local.get $tail)) (then (local.set $result (local.get $cell)))
-              (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $cell))))
+              (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
             (local.set $tail (local.get $cell))
             (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $small-next)))
           (call $assign (local.get $new-env) (local.get $name) (call $int (local.get $index)))
@@ -634,7 +634,7 @@
     (local.set $cell (call $cons (if (result (ref null eq)) (local.get $identity)
       (then (local.get $start)) (else (local.get $value))) (ref.null eq)))
     (if (ref.is_null (local.get $tail)) (then (local.set $result (local.get $cell)))
-      (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $cell))))
+      (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
     (local.set $tail (local.get $cell))
     (local.set $start (call $real-op (i32.const 0) (local.get $start) (call $int (i32.const 1)))) (br $next)))
   #@(call $assign (local.get $new-env) (local.get $name) (local.get $start))

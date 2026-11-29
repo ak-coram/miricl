@@ -280,18 +280,14 @@
 (define-runtime-function $native-checked-object (($value externref)) (:nullable-object)
   (:locals ($object (ref null any)))
   #@(local.set $object (any.convert_extern (local.get $value)))
-  (wat-fail-when #@(i32.eqz (ref.test (ref null eq) (local.get $object))) :malformed-form)
-  (wat-fail-when #@(i32.eqz (i32.or (ref.is_null (local.get $object))
-    (i32.or (ref.test (ref i31) (local.get $object))
-      (i32.or (ref.test (ref $obj) (local.get $object)) (ref.test (ref $objects) (local.get $object)))))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (i32.or (call $lisp-value-p (local.get $object))
+    (ref.test (ref $objects) (local.get $object)))) :malformed-form)
   #@(ref.cast (ref null eq) (local.get $object)))
 
 (define-runtime-function $native-checked-value (($value externref)) (:nullable-object)
   (:locals ($object (ref null any)))
   #@(local.set $object (any.convert_extern (local.get $value)))
-  (wat-fail-when #@(i32.eqz (i32.or
-    (ref.test (ref null i31) (local.get $object))
-    (ref.test (ref $obj) (local.get $object)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $object))) :malformed-form)
   #@(ref.cast (ref null eq) (local.get $object)))
 
 (define-runtime-function $native-arguments (($count i32)) (externref)
@@ -310,8 +306,7 @@
   (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (local.get $value))) :malformed-form)
   #@(local.set $data (ref.cast (ref $objects) (local.get $value)))
   (wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $data))) :malformed-form)
-  (wat-fail-when #@(i32.eqz (i32.or (ref.is_null (local.get $item))
-    (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
   (wat-fail-when #@(i32.or (ref.is_null (global.get $native-argument-empty))
     (i32.eqz (ref.eq (array.get $objects (local.get $data) (local.get $index))
       (global.get $native-argument-empty)))) :malformed-form)
@@ -324,8 +319,7 @@
   #@(block $done (loop $next
     (br_if $done (i32.eq (local.get $index) (array.len (local.get $args))))
     (local.set $item (array.get $objects (local.get $args) (local.get $index)))
-    ,(wat-fail-when #@(i32.eqz (i32.or (ref.is_null (local.get $item))
-      (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))) :malformed-form)
+    ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next))))
 
 (define-runtime-function $native-ingress-arguments (($args externref)) (externref)
@@ -346,8 +340,7 @@
   #@(block $done (loop $copy
     (br_if $done (i32.eq (local.get $index) (local.get $count)))
     (local.set $item (array.get $objects (local.get $source) (local.get $index)))
-    ,(wat-fail-when #@(i32.eqz (i32.or (ref.is_null (local.get $item))
-      (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))) :malformed-form)
+    ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
     (array.set $objects (local.get $packet) (local.get $index) (local.get $item))
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
   #@(extern.convert_any (local.get $packet)))
@@ -508,8 +501,7 @@
       (call $native-check-private-spine (local.get $value))
       (local.set $value (call $native-argument-cl (local.get $value) (call $int (local.get $index))))))
   ;; The container's shape does not establish the shape of its slots.
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $value))
-    (ref.test (ref $obj) (local.get $value)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
   #@(extern.convert_any (local.get $value)))
 
 (defun $native-check-arguments-cl ()
@@ -1095,8 +1087,8 @@
     ,(wat-fail-when #@(i32.eqz (call $checked-consp (local.get $list))) :malformed-form)
     (if (i32.eq (local.get $index) (i32.const 1))
       (then (return (extern.convert_any (call $native-checked-value
-        (extern.convert_any (struct.get $obj $a (ref.cast (ref $obj) (local.get $list)))))))))
-    (local.set $list (struct.get $obj $b (ref.cast (ref $obj) (local.get $list))))
+        (extern.convert_any (struct.get $cons $car (ref.cast (ref $cons) (local.get $list)))))))))
+    (local.set $list (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $list))))
     (local.set $index (i32.sub (local.get $index) (i32.const 1)))
     (if (i32.gt_u (local.get $count) (i32.const 8)) (then (call $native-poll)))
     (br $next))
@@ -1563,8 +1555,8 @@
 (define-runtime-function $native-car-list-inline (($list externref)) (externref)
   (:export-raw "native-car-list-inline")
   #@(if (ref.is_null ,(native-object '(local.get $list))) (then (return (ref.null extern))))
-  #@(extern.convert_any (struct.get $obj $a
-    (ref.cast (ref $obj) ,(native-object '(local.get $list))))))
+  #@(extern.convert_any (struct.get $cons $car
+    (ref.cast (ref $cons) ,(native-object '(local.get $list))))))
 
 (define-runtime-function $native-cdr-inline-checked (($list externref)) (externref)
   (:export-raw "native-cdr-inline-checked")
@@ -1573,8 +1565,8 @@
 (define-runtime-function $native-cdr-list-inline (($list externref)) (externref)
   (:export-raw "native-cdr-list-inline")
   #@(if (ref.is_null ,(native-object '(local.get $list))) (then (return (ref.null extern))))
-  #@(extern.convert_any (struct.get $obj $b
-    (ref.cast (ref $obj) ,(native-object '(local.get $list))))))
+  #@(extern.convert_any (struct.get $cons $cdr
+    (ref.cast (ref $cons) ,(native-object '(local.get $list))))))
 
 (define-runtime-function $native-boolean (($value i32)) (externref)
   (:export-raw "native-boolean")
@@ -3086,13 +3078,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
               (call $symbol (i32.const 1)))))
             (local.set $result (array.get $objects (ref.cast (ref $objects) (local.get $result))
               (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*)))))
-            (br_if $profile-unknown (i32.eqz (ref.test (ref $obj) (local.get $result))))
-            (br_if $profile-unknown (i32.ne (call $tag (local.get $result)) (i32.const 7)))
-            (local.set $result (struct.get $obj $a (ref.cast (ref $obj) (local.get $result))))
-            (br_if $profile-unknown (i32.eqz (ref.test (ref $obj) (local.get $result))))
-            (br_if $profile-unknown (i32.ne (call $tag (local.get $result)) (i32.const 7)))
+            (br_if $profile-unknown (i32.eqz (ref.test (ref $cons) (local.get $result))))
+            (local.set $result (struct.get $cons $car (ref.cast (ref $cons) (local.get $result))))
+            (br_if $profile-unknown (i32.eqz (ref.test (ref $cons) (local.get $result))))
             (br_if $skip-recent (i32.eqz (ref.is_null
-              (struct.get $obj $a (ref.cast (ref $obj) (local.get $result)))))))
+              (struct.get $cons $car (ref.cast (ref $cons) (local.get $result)))))))
           (call $generic-recent-call-ready (local.get $function-object) (i32.const 1)
             (local.get $a) (ref.null eq) (ref.null eq) (ref.null eq))
           (local.set $hit) (local.set $result)

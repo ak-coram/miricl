@@ -135,6 +135,10 @@
         ,@(loop for field in types for index from 0 unless (core-mut-p field)
                 collect `(param ,(core-field-variable index) ,(core-external-type field)))
         (result externref)
+        ,@(when (string-equal name '$compiled-form)
+            (list (wat-fail-when
+                   #@(i32.gt_u (i32.sub (local.get ,(core-field-variable 3)) (i32.const 1)) (i32.const 1))
+                   :malformed-form)))
         (extern.convert_any (struct.new ,name
           ,@(loop for field in types for hidden in transient for index from 0 collect
               (if (or hidden (core-mut-p field)) (core-field-default (core-unmut field))

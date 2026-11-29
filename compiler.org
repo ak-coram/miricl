@@ -994,9 +994,8 @@ keeps the worker and its wrappers intact during outlining.
 
 A tight cons cursor loop can inline its checked CONSP test when its final
 body exits on an atom and advances one private local through a CAR or CDR
-field read. The test checks the physical object shape before reading the
-immutable cons tag. The original checked helper handles non-object
-values, including malformed cursors. The field read uses the live cursor,
+field read. The test recognizes the canonical pair type directly. The original
+checked helper handles every miss, including malformed cursors. The field read uses the live cursor,
 and the existing latch checkpoint stays in place. The compiler matches
 the exact local, import and field in the final body after native outlining.
 The rewritten body is excluded from further linked outlining.
@@ -1162,6 +1161,23 @@ when validation rejects a candidate.
 
 ** Runtime optimization and extensions
 
+*** Cons representation
+
+An ordinary cons is a WasmGC struct with a mutable identity hash and
+two mutable Lisp references for CAR and CDR. NIL is the null reference.
+The source runtime, cross-compiled kernels and generated modules use a
+common field layout and canonical Wasm type. Checked list operations
+distinguish this type from numeric immediates, other heap objects and
+private argument arrays. A proven non-null cons admits a direct field
+read or store. Captured lexical bindings use separate cells.
+
+Two final subtypes extend the pair. A resolved compiler form carries
+its immutable evaluation flag, which the FASL reader installs when it
+allocates the shell before filling the graph edges. A file registry
+entry holds the cached byte buffer, dirty flag and modification date
+beside its pathname and source text. Both subtypes have ordinary cons
+identity, traversal and mutation semantics.
+
 *** Shared kernels and dispatch
 
 Sealed Common Lisp kernels implement portable runtime algorithms above
@@ -1310,6 +1326,14 @@ identity. EQL hashes immediate and boxed integers from their value and
 uses identity for mutable aggregate keys. Every standard test hashes
 symbols by their stable identity. The avalanche finalizer mixes high
 bits into the bits that select the initial slot.
+
+A fresh cons has a zero identity slot. The first identity-hash request
+takes a nonzero serial and stores it on the cons. This read and update
+contains no scheduler checkpoint or callback. Wraparound can produce
+collisions, which the table resolves with its equality test. Images
+preserve the assigned hash, serial counter and bucket placement.
+Weak-table discovery checks the physical table type before interpreting
+its fields.
 
 Structural hashing visits cons cells and vector elements in a deterministic
 order under a shared work budget. A shared subtree contributes the same

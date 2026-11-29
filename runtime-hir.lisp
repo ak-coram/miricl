@@ -38,15 +38,14 @@
 (define-runtime-function $hir-invalid (($value :nullable-object) ($reason :nullable-object)) ()
   (:locals ($datum :nullable-object))
   ;; Private contexts are not Lisp objects and must never reach a Lisp printer.
-  #@(if (i32.or (ref.test (ref null $obj) (local.get $value)) (ref.test (ref i31) (local.get $value)))
+  #@(if (call $lisp-value-p (local.get $value))
     (then (local.set $datum (local.get $value))))
   #@(drop (call $apply ,(clos-library-reference 'miricl-compiler::hir-code-error)
     (call $cons (local.get $datum) (call $cons (local.get $reason) (ref.null eq)))))
   #@(unreachable))
 
 (define-runtime-function $hir-lisp-value (($value :nullable-object)) (:nullable-object)
-  #@(if (i32.eqz (i32.or (ref.test (ref null $obj) (local.get $value))
-    (ref.test (ref i31) (local.get $value))))
+  #@(if (i32.eqz (call $lisp-value-p (local.get $value)))
     (then (call $hir-invalid (local.get $value) ,(wat-text-literal "private context used as a Lisp value"))))
   #@(local.get $value))
 

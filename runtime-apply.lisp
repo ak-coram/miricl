@@ -55,7 +55,7 @@
 
 (define-runtime-function $fixed-byte-apply
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)) (externref)
-  (:locals ($spec (ref $obj)) ($field i64) ($result :nullable-object))
+  (:locals ($spec (ref $cons)) ($field i64) ($result :nullable-object))
   ;; CALL2 has checked the operands, run its checkpoint and selected the
   ;; ordinary APPLY entry. Retain APPLY0's checkpoint before the frame and
   ;; any reads of the bytespec. The admitted ID bounds the canonical lookup.
@@ -83,12 +83,11 @@
         (runtime-wat-sequence
           ;; Read both live slots only after the second checkpoint. A miss
           ;; leaves the original arguments for the signaling worker.
-          #@(br_if $framed (i32.eqz (ref.test (ref $obj) (local.get $a))))
-          #@(local.set $spec (ref.cast (ref $obj) (local.get $a)))
-          #@(br_if $framed (i32.ne (i32.and (struct.get $obj $tag (local.get $spec)) (i32.const 63)) (i32.const 7)))
+          #@(br_if $framed (i32.eqz (ref.test (ref $cons) (local.get $a))))
+          #@(local.set $spec (ref.cast (ref $cons) (local.get $a)))
           #@(block $narrow-miss
             (call $try-scalar-integer-field (local.get $b)
-              (struct.get $obj $a (local.get $spec)) (struct.get $obj $b (local.get $spec)))
+              (struct.get $cons $car (local.get $spec)) (struct.get $cons $cdr (local.get $spec)))
             (br_if $narrow-miss)
             (local.set $field)
             (call $clear-values)
@@ -98,11 +97,10 @@
           ;; A narrow success never executes the width-64 checks. Admit only
           ;; the live canonical LDB bytespec with immediate width and position.
           #@(br_if $framed (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'ldb))))
-          #@(br_if $framed (ref.test (ref $fixnum) (local.get $spec)))
           #@(br_if $framed (i32.eqz (ref.eq
-            (struct.get $obj $a (local.get $spec)) (ref.i31 (i32.const 64)))))
+            (struct.get $cons $car (local.get $spec)) (ref.i31 (i32.const 64)))))
           #@(br_if $framed (i32.eqz (ref.eq
-            (struct.get $obj $b (local.get $spec)) (ref.i31 (i32.const 0)))))
+            (struct.get $cons $cdr (local.get $spec)) (ref.i31 (i32.const 0)))))
           (wat-decode-deposit-scalar '$b '$field '$framed)
           #@(br_if $framed (i64.lt_s (local.get $field) (i64.const 0)))
           ;; All source bits already lie within the requested low 64 bits.
@@ -172,8 +170,8 @@
   #@(block $done (loop $copy-tail
     (br_if $done (i32.eq (local.get $index) (local.get $total)))
     (array.set $objects (local.get $data) (local.get $index)
-      (struct.get $obj $a (ref.cast (ref $obj) (local.get $tail))))
-    (local.set $tail (struct.get $obj $b (ref.cast (ref $obj) (local.get $tail))))
+      (struct.get $cons $car (ref.cast (ref $cons) (local.get $tail))))
+    (local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy-tail)))
   #@(if (result (ref null $objects)) (ref.is_null (local.get $tail))
     (then (local.get $data)) (else (ref.null $objects))))
@@ -208,16 +206,13 @@
         (then
           (br_if $done (ref.is_null (local.get $scan)))
           (br_if $ordinary (i32.eq (local.get $index) (i32.const 4)))
-          (br_if $ordinary (i32.eqz (ref.test (ref $obj) (local.get $scan))))
-          (br_if $ordinary (i32.ne (i32.and
-            (struct.get $obj $tag (ref.cast (ref $obj) (local.get $scan))) (i32.const 63)) (i32.const 7)))
-          (local.set $item (struct.get $obj $a (ref.cast (ref $obj) (local.get $scan))))
-          (local.set $scan (struct.get $obj $b (ref.cast (ref $obj) (local.get $scan)))))
+          (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+          (local.set $item (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
+          (local.set $scan (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $scan)))))
         (else
           (br_if $done (i32.eq (local.get $index) (local.get $size)))
           (local.set $item (array.get $objects (local.get $data) (local.get $index)))))
-      (br_if $ordinary (i32.eqz (i32.or (ref.is_null (local.get $item))
-        (i32.or (ref.test (ref i31) (local.get $item)) (ref.test (ref $obj) (local.get $item))))))
+      (br_if $ordinary (i32.eqz (call $lisp-value-p (local.get $item))))
       (if (i32.eqz (local.get $index)) (then (local.set $a (local.get $item)))
         (else (if (i32.eq (local.get $index) (i32.const 1)) (then (local.set $b (local.get $item)))
           (else (if (i32.eq (local.get $index) (i32.const 2)) (then (local.set $c (local.get $item)))
@@ -336,8 +331,8 @@
           (local.set $env (call $bind (local.get $env) (local.get $param) (call $car (local.get $args))))
           ;; Each checked CAR above proved its current non-NIL cell. Successful
           ;; binding cannot callback or checkpoint before these same-cell reads.
-          (local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $args))))
-          (local.set $params (struct.get $obj $b (ref.cast (ref $obj) (local.get $params)))) (br $next)))
+          (local.set $args (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $args))))
+          (local.set $params (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $params)))) (br $next)))
         ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $args))) :wrong-arity)
         (call $activate-bindings (local.get $env) (local.get $stop))
         (local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $name))))

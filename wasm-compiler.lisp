@@ -569,6 +569,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (wasm-call (if boxedp "native-consp-inline" "native-consp-test"))
     (return-from emit-native-tag-test nil))
   (setq *wasm-object-types* t)
+  (when (= tag 7)
+    (if invariant (emit-native-invariant-value value) (wasm-get value))
+    (wasm-gc #x1a) (wasm-gc (if nullp #x15 #x14) 2)
+    (when boxedp (wasm-call "native-boolean"))
+    (return-from emit-native-tag-test nil))
   (if invariant (emit-native-invariant-value value) (wasm-get value))
   (wasm-gc #x1a) (wasm-gc #x14 1)
   (wasm-byte #x04) (wasm-type :i32)
@@ -651,14 +656,23 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                     (and known (null value))))
                 '(:reads :writes :callbacks :may-signal)))))
 
+(defun native-cons-layout ()
+  '((:hash :i32) (:car :eq) (:cdr :eq)))
+
 (defun emit-native-object-types ()
-  ;; Match runtime-objects.lisp's two minimal canonical type groups exactly.
-  ;; DIGITS is an independent i32 array. OBJ is a nonfinal recursive struct.
+  ;; DIGITS and OBJ have independent canonical groups. The nonfinal pair
+  ;; follows both, using the same fields as the runtime declaration.
   (dolist (byte '(#x5e #x7f 1
                  #x4e 1 #x50 0 #x5f 7
                  #x7f 0 #x7f 1 #x7c 0 #x63 0 0
                  #x6d 1 #x6d 1 #x6d 1))
-    (wasm-byte byte)))
+    (wasm-byte byte))
+  (let ((fields (native-cons-layout)))
+    (dolist (byte '(#x50 0 #x5f)) (wasm-byte byte))
+    (wasm-u32 (length fields))
+    (dolist (field fields)
+      (wasm-byte (ecase (second field) (:i32 #x7f) (:eq #x6d)))
+      (wasm-byte 1))))
 (defun wasm-literal (value)
   (cond ((null value) (wasm-null))
     ((and (integerp value) (<= -1073741824 value 1073741823))
@@ -4585,8 +4599,8 @@ exhausted work budgets keep every incoming value group."
                 (:cdr (wasm-call "native-cdr-list-inline"))
                 ((:car-cons :cdr-cons)
                  (setq *wasm-object-types* t)
-                 (wasm-gc #x1a) (wasm-gc #x16 1)
-                 (wasm-gc 2 1 (if (eq kind :car-cons) 4 5)) (wasm-gc #x1b))
+                 (wasm-gc #x1a) (wasm-gc #x16 2)
+                 (wasm-gc 2 2 (if (eq kind :car-cons) 1 2)) (wasm-gc #x1b))
                 (:checked-car (wasm-call "native-primary"))
                 (:checked-cdr (wasm-call "native-cdr-inline-checked"))
                 (:list-path
@@ -4597,9 +4611,9 @@ exhausted work budgets keep every incoming value group."
                  ;; The proven CONS is mutable; the operation returns that
                  ;; same cons. Keep this store live even if its result is dead.
                  (setq *wasm-object-types* t)
-                 (wasm-gc #x1a) (wasm-gc #x16 1)
+                 (wasm-gc #x1a) (wasm-gc #x16 2)
                  (wasm-get (fourth inputs)) (wasm-gc #x1a) (wasm-gc #x17 #x6d)
-                 (wasm-gc 5 1 (if (eq kind :rplaca-cons) 4 5))
+                 (wasm-gc 5 2 (if (eq kind :rplaca-cons) 1 2))
                  (wasm-get (third inputs)))
                 (:eq (wasm-get (fourth inputs)) (wasm-call "native-eq-inline"))
                 (:eql (wasm-get (fourth inputs)) (wasm-call "native-eql-inline"))
@@ -8685,7 +8699,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                ;; REF.TEST reads the immutable dynamic type. ANY.CONVERT_EXTERN
                ;; and EXTERN.CONVERT_ANY preserve null and convert references
                ;; without invoking the host. REF.I31 constructs an immediate.
-               (unless (member (native-op-argument instruction) '(#x14 #x1a #x1b #x1c))
+               (unless (member (native-op-argument instruction) '(#x14 #x15 #x1a #x1b #x1c))
                  (native-decision-statistic :decision/loop-strip-mining :unsupported-instruction)
                  (return)))
               ((#x02 #x04) (incf nesting))
@@ -9237,8 +9251,8 @@ the named-entry format for hosts that translate individual Wasm workers."
                      (eql (native-op-code read) #x20) (eql (native-op-argument read) local)
                      (eql (native-op-code store) #x21) (eql (native-op-argument store) local)
                      (= (- end start) 11)
-                     (member (aref body (+ start 8)) '(4 5))
-                     (not (mismatch body '(#xfb #x1a #xfb #x16 1 #xfb 2 1)
+                     (member (aref body (+ start 8)) '(1 2))
+                     (not (mismatch body '(#xfb #x1a #xfb #x16 2 #xfb 2 2)
                                     :start1 start :end1 (+ start 8)))
                      (= (aref body (+ start 9)) #xfb) (= (aref body (+ start 10)) #x1b))
             ;; Limit growth to the tight cursor loop with a poll at its latch.
@@ -9259,13 +9273,10 @@ the named-entry format for hosts that translate individual Wasm workers."
                   (let ((*wasm-last-local* nil))
                     (with-wasm-bytes
                       (wasm-append body 0 (native-op-start input))
-                      ;; Test physical shape before reading the immutable
-                      ;; tag. A non-OBJ is an atom or fails the checked call.
-                      (wasm-local local) (wasm-gc #x1a) (wasm-gc #x14 1)
-                      (wasm-byte #x04) (wasm-type :i32)
-                      (wasm-local local) (wasm-gc #x1a) (wasm-gc #x16 1)
-                      (wasm-gc 2 1 0) (wasm-integer 63) (wasm-byte #x71)
-                      (wasm-integer 7) (wasm-byte #x47)
+                      ;; A physical pair supplies its own proof. On a miss
+                      ;; the original checked call diagnoses foreign values.
+                      (wasm-local local) (wasm-gc #x1a) (wasm-gc #x14 2)
+                      (wasm-byte #x04) (wasm-type :i32) (wasm-integer 0)
                       (wasm-byte #x05)
                       (wasm-append body (native-op-start input) (native-op-end call))
                       (wasm-byte #x1a) (wasm-integer 1) (wasm-byte #x0b)
@@ -10086,7 +10097,7 @@ the named-entry format for hosts that translate individual Wasm workers."
              (multiple-value-list
                (native-entry-sections entries direct-exports argument-usages entry-tables imported-globals))))
          (body-types (make-array (length bodies) :initial-element nil))
-         (type-prefix (if *wasm-object-types* 2 0))
+         (type-prefix (if *wasm-object-types* 3 0))
          (signatures (remove-duplicates
                        (append (mapcar #'cdr *native-imports*) (list '((:object :object) :object))
                          (mapcar #'native-result-signature *native-functions*) outline-signatures
@@ -10305,7 +10316,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    verify-hir-code-dominance hir-code-to-unit hir-code-to-unit-checked
                    hir-special-p hir-declarations hir-intersect-types hir-type-environment hir-bound-type-environment hir-declared-argument-types
                    native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
-                   native-canonical-builtin-code emit-native-object-types wasm-literal wasm-list wasm-arguments
+                   native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
                    native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations

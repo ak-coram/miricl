@@ -24,14 +24,14 @@
   ;; public CAR/CDR argument checks on every lexical lookup.
   #@(block $done (loop $next
     (br_if $done (ref.is_null (local.get $env)))
-    (local.set $binding (struct.get $obj $a (ref.cast (ref $obj) (local.get $env))))
+    (local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (local.get $env))))
     ;; Other names need no namespace test; all private bindings are heap records.
     (if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
       (then (if (i32.lt_u
               (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $binding))) (i32.const 63))
               (i32.const 30))
         (then (return (local.get $binding))))))
-    (local.set $env (struct.get $obj $b (ref.cast (ref $obj) (local.get $env)))) (br $next)))
+    (local.set $env (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $env)))) (br $next)))
   #@(ref.null eq))
 
 ;; A two-element simple vector participates in the normal Lisp graph codecs.
@@ -65,7 +65,7 @@
   #@(if (i32.ne (array.len (local.get $data)) (i32.const 2)) (then (return (i32.const 0))))
   #@(local.set $value (array.get $objects (local.get $data) (i32.const 1)))
   #@(i32.and (i32.le_u (call $cell-state (local.get $cell)) (i32.const 3))
-    (i32.or (ref.test (ref null $obj) (local.get $value)) (ref.test (ref i31) (local.get $value)))))
+    (call $lisp-value-p (local.get $value))))
 
 ;; Only a bound, writable location can be imported as a live lexical variable.
 (define-runtime-function $cell-p (($cell :nullable-object)) (i32)

@@ -112,18 +112,18 @@
       (then
         (local.set $cell (call $cons (local.get $cell) (ref.null eq)))
         (if (ref.is_null (local.get $scan)) (then (local.set $result (local.get $cell)))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $scan)) (local.get $cell))))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $scan)) (local.get $cell))))
         (local.set $scan (local.get $cell)))
       (else (if (local.get $cells)
       (then
         (if (i32.eqz (local.get $i)) (then (local.set $result (local.get $cell))))
-        (struct.set $obj $b (ref.cast (ref $obj) (local.get $cell))
+        (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $cell))
           (if (result (ref null eq)) (i32.lt_u (i32.add (local.get $i) (i32.const 1)) (local.get $length))
             (then (array.get $objects (local.get $input) (i32.add (local.get $i) (i32.const 1))))
             (else (ref.null eq)))))
       (else
         (if (local.get $list)
-          (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $scan)) (local.get $cell)) (local.set $scan (call $cdr (local.get $scan))))
+          (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $scan)) (local.get $cell)) (local.set $scan (call $cdr (local.get $scan))))
           (else (drop (call $array-raw-element (local.get $result) (local.get $i) (local.get $cell) (i32.const 1)))))))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $write)))
   #@(call $clear-values) #@(local.get $result))

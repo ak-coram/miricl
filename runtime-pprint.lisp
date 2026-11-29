@@ -77,7 +77,7 @@
     (if (call $object-equal (struct.get $obj $a (ref.cast (ref $obj) (call $car (local.get $scan)))) (local.get $object))
       (then
         (if (ref.is_null (local.get $previous)) (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $table)) (call $cdr (local.get $scan))))
-          (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $previous)) (call $cdr (local.get $scan))))) (br $removed)))
+          (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $scan))))) (br $removed)))
     (local.set $previous (local.get $scan)) (local.set $scan (call $cdr (local.get $scan))) (br $remove)))
   #@(if (i32.eqz (ref.is_null (local.get $function)))
     (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $table))
@@ -114,8 +114,8 @@
       (return (ref.null eq) (ref.null eq) (i32.const 1))))
   #@(local.set $value (call $car (local.get $args)))
   #@(local.set $args (call $cdr (local.get $args)))
-  #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $state)) (local.get $args))
-  #@(struct.set $obj $a (ref.cast (ref $obj) (call $cdr (local.get $state))) (call $iadd (ref.as_non_null (local.get $count)) (call $int (i32.const 1))))
+  #@(struct.set $cons $car (ref.cast (ref $cons) (local.get $state)) (local.get $args))
+  #@(struct.set $cons $car (ref.cast (ref $cons) (call $cdr (local.get $state))) (call $iadd (ref.as_non_null (local.get $count)) (call $int (i32.const 1))))
   #@(local.get $value) #@(local.get $args) #@(i32.const 0))
 
 (define-runtime-function $pretty-next (($state :nullable-object) ($stream :nullable-object)) (:nullable-object)
@@ -157,7 +157,7 @@
     (local.get $value) (local.get $extra)) (ref.null eq)))
   #@(if (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $context))))
     (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $context)) (local.get $cell)))
-    (else (struct.set $obj $b (ref.cast (ref $obj) (struct.get $obj $b (ref.cast (ref $obj) (local.get $context)))) (local.get $cell))))
+    (else (struct.set $cons $cdr (ref.cast (ref $cons) (struct.get $obj $b (ref.cast (ref $obj) (local.get $context)))) (local.get $cell))))
   #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $context)) (local.get $cell)))
 
 (define-runtime-function $pretty-start
@@ -428,11 +428,7 @@
   #@(call $clear-values) #@(ref.null eq))
 
 (define-runtime-function $object-identity (($object :nullable-object)) (:nullable-object)
-  #@(if (ref.is_null (local.get $object)) (then (return (call $int (i32.const 0)))))
-  ;; Immediate integers have no heap header. Their value is a stable identity.
-  #@(if (ref.test (ref i31) (local.get $object))
-    (then (return (call $int (i31.get_s (ref.cast (ref i31) (local.get $object)))))))
-  #@(call $int (i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $object))) (i32.const 6))))
+  #@(call $int (call $placement-identity-word (local.get $object))))
 
 (define-runtime-section pprint-runtime-wat ()
   ($pretty-pop) ($pretty-next) ($pretty-list-body) ($pretty-list-pass) ($pretty-action) ($pretty-list-apply) ($require-pprint-table) ($pprint-initial-table) ($pprint-entry) ($pprint-apply)

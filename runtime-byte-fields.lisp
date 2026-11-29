@@ -25,8 +25,7 @@
   (:locals ($size :nullable-object) ($position :nullable-object))
   ;; CAR/CDR already diagnose ordinary non-list Lisp values. Their tag read
   ;; requires an object or immediate before either access.
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $spec))
-    (ref.test (ref $obj) (local.get $spec)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $spec))) :malformed-form)
   #@(if (ref.test (ref $fixnum) (local.get $spec))
     (then (call $validate-bit-integer-layout (local.get $spec))))
   #@(local.set $size (call $car (local.get $spec)))
@@ -103,24 +102,18 @@
 (define-runtime-function $try-deposit-scalar
     (($new :nullable-object) ($spec :nullable-object) ($x :nullable-object) ($aligned i32)) (:nullable-object)
   (:locals ($value i64) ($replacement i64) ($size i64) ($position i64) ($delta i64)
-           ($bytespec (ref $obj)) ($component :nullable-object))
+           ($bytespec (ref $cons)) ($component :nullable-object))
   #@(block $fallback
     ;; This probe neither polls nor signals. NIL means that the caller still
     ;; owns the original operands, validation order and application frame.
     ,(wat-decode-deposit-scalar '$x '$value '$fallback)
     ,(wat-decode-deposit-scalar '$new '$replacement '$fallback)
-    ;; The numeric subtype must retain its own tag. Ordinary boxed numbers
-    ;; still reach the checked list error for a rejected bytespec.
-    (br_if $fallback (i32.or (i32.eqz (ref.test (ref $obj) (local.get $spec)))
-      (ref.test (ref $fixnum) (local.get $spec))))
-    (local.set $bytespec (ref.cast (ref $obj) (local.get $spec)))
-    (br_if $fallback (i32.ne
-      (i32.and (struct.get $obj $tag (local.get $bytespec)) (i32.const 63))
-      (i32.const 7)))
-    (local.set $component (struct.get $obj $a (local.get $bytespec)))
+    (br_if $fallback (i32.eqz (ref.test (ref $cons) (local.get $spec))))
+    (local.set $bytespec (ref.cast (ref $cons) (local.get $spec)))
+    (local.set $component (struct.get $cons $car (local.get $bytespec)))
     ,(wat-decode-deposit-scalar '$component '$size '$fallback)
     (br_if $fallback (i64.gt_u (local.get $size) (i64.const 63)))
-    (local.set $component (struct.get $obj $b (local.get $bytespec)))
+    (local.set $component (struct.get $cons $cdr (local.get $bytespec)))
     ,(wat-decode-deposit-scalar '$component '$position '$fallback)
     (if (i64.eqz (local.get $size))
       (then

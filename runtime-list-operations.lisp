@@ -42,7 +42,7 @@
   #@(call $pop-argument-cl (local.get $box) (local.get $required)))
 
 (define-runtime-function $list-eq (($left :nullable-object) ($right :nullable-object)) (:nullable-object)
-  (:locals ($left-cell (ref $obj)) ($right-cell (ref $obj)) ($item :nullable-object)
+  (:locals ($left-cell (ref $cons)) ($right-cell (ref $cons)) ($item :nullable-object)
            ($bad :nullable-object) ($allowance i32) ($remaining i32) ($completed i32))
   ;; The first successful pair uses the ordinary backedge, so an empty,
   ;; mismatching or singleton comparison needs no work-limit query.
@@ -54,17 +54,13 @@
           ;; Validate the left cell before observing the right. A null cast
           ;; miss is a normal exit; all other misses preserve the offending tail.
           (local.set $left-cell
-            (br_on_cast_fail $list-end (ref null eq) (ref $obj) (local.get $left)))
-          (if (i32.ne (i32.and (struct.get $obj $tag (local.get $left-cell)) (i32.const 63)) (i32.const 7))
-            (then (br $list-end (local.get $left))))
-          (local.set $item (struct.get $obj $a (local.get $left-cell)))
+            (br_on_cast_fail $list-end (ref null eq) (ref $cons) (local.get $left)))
+          (local.set $item (struct.get $cons $car (local.get $left-cell)))
           (local.set $right-cell
-            (br_on_cast_fail $list-end (ref null eq) (ref $obj) (local.get $right)))
-          (if (i32.ne (i32.and (struct.get $obj $tag (local.get $right-cell)) (i32.const 63)) (i32.const 7))
-            (then (br $list-end (local.get $right))))
-          (br_if $done (i32.eqz (ref.eq (local.get $item) (struct.get $obj $a (local.get $right-cell)))))
-          (local.set $left (struct.get $obj $b (local.get $left-cell)))
-          (local.set $right (struct.get $obj $b (local.get $right-cell)))
+            (br_on_cast_fail $list-end (ref null eq) (ref $cons) (local.get $right)))
+          (br_if $done (i32.eqz (ref.eq (local.get $item) (struct.get $cons $car (local.get $right-cell)))))
+          (local.set $left (struct.get $cons $cdr (local.get $left-cell)))
+          (local.set $right (struct.get $cons $cdr (local.get $right-cell)))
           (br_if $next (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
         ;; Both cursors have advanced. If service runs Lisp or suspends,
         ;; only these cursors carry across it, and their cells are checked anew.
@@ -86,8 +82,7 @@
     (then (call $native-work-complete (local.get $completed))))
   #@(if (i32.eqz (ref.is_null (local.get $bad)))
     (then
-      ,(wat-fail-when #@(i32.eqz (i32.or (ref.test (ref i31) (local.get $bad))
-                                        (ref.test (ref $obj) (local.get $bad)))) :malformed-form)
+      ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $bad))) :malformed-form)
       ;; The legacy checked CAR call observed interrupts on entry for an
       ;; ordinary Lisp atom before issuing the LIST type error.
       (call $thread-checkpoint)

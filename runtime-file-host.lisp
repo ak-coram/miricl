@@ -60,7 +60,7 @@
   #@(struct.set $text-stream $data (local.get $buffer) (local.get $bytes))
   #@(struct.set $text-stream $length (local.get $buffer) (local.get $length))
   #@(local.set $entry (call $new-source-file (local.get $path) (ref.null eq)))
-  #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $entry)) (local.get $buffer))
+  #@(struct.set $source-entry $buffer (ref.cast (ref $source-entry) (local.get $entry)) (local.get $buffer))
   #@(struct.set $source-entry $modified (ref.cast (ref $source-entry) (local.get $entry)) (local.get $date))
   #@(local.get $entry))
 
@@ -144,7 +144,7 @@
     (ref.cast (ref eq) (any.convert_extern (local.get $path))) (local.get $length) (call $file-time)))
   #@(local.set $name (ref.cast (ref eq) (any.convert_extern (call $filesystem-name (local.get $path) (i32.const 0)))))
   #@(call $file-unlink (call $local-source-file (local.get $name)))
-  #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $entry)) (local.get $name))
+  #@(struct.set $cons $car (ref.cast (ref $cons) (local.get $entry)) (local.get $name))
   #@(global.set $source-files (call $cons (local.get $entry) (global.get $source-files))))
 
 (define-runtime-function $filesystem-local-data (($path externref)) (i32 i32)

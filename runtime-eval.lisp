@@ -87,7 +87,7 @@
       (br_if $invalid (i32.ne (call $tag (local.get $scan)) (i32.const 7)))
       (local.set $cell (call $cons (call $eval (call $car (local.get $scan)) (local.get $env)) (ref.null eq)))
       (if (ref.is_null (local.get $tail)) (then (local.set $head (local.get $cell)))
-        (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $cell))))
+        (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
       (local.set $tail (local.get $cell))
       (local.set $scan (call $cdr (local.get $scan)))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
@@ -252,7 +252,7 @@
 (define-runtime-function $eval-backquote
     (($form :nullable-object) ($env :nullable-object) ($depth i32)) (:nullable-object)
   (:locals ($id i32) ($splice i32) ($part :nullable-object) ($left :nullable-object) ($right :nullable-object)
-           ($tail :nullable-object) ($pending :nullable-object) ($next :nullable-object))
+           ($tail :nullable-object) ($splices :nullable-object) ($pending :nullable-object) ($next :nullable-object))
   #@(if (i32.eq (call $tag (local.get $form)) (i32.const 34))
     (then (local.set $left (call $eval-backquote (call $vector-list (local.get $form)) (local.get $env) (local.get $depth)))
       (call $clear-values)
@@ -304,13 +304,14 @@
         (call $arity (call $cdr (local.get $part)) (i32.const 1) (i32.const 1))
         (local.set $left (call $eval (call $car (call $cdr (local.get $part))) (local.get $env))))
       (else (local.set $left (call $eval-backquote (local.get $part) (local.get $env) (local.get $depth)))))
-    (local.set $pending (call $node (i32.const 7) (local.get $splice) (local.get $left) (local.get $pending) (ref.null eq)))
+    (local.set $pending (call $cons (local.get $left) (local.get $pending)))
+    (if (local.get $splice) (then (local.set $splices (call $cons (local.get $pending) (local.get $splices)))))
     (local.set $form (call $cdr (local.get $form))) (br $evaluate)))
   #@(local.set $right (local.get $form))
   #@(block $built (loop $build (br_if $built (ref.is_null (local.get $pending)))
     (local.set $next (call $cdr (local.get $pending)))
-    (if (call $value-n (local.get $pending))
-      (then
+    (if (ref.eq (local.get $pending) (call $car (local.get $splices)))
+      (then (local.set $splices (call $cdr (local.get $splices)))
         ;; Copy after evaluating all unquotes, just as APPEND does after its
         ;; arguments have been evaluated. Comma-dot also permits this copying.
         (local.set $left (call $copy-spine (call $car (local.get $pending)) (i32.const 0)))
@@ -321,9 +322,9 @@
               (local.set $part (call $cdr (local.get $tail)))
               (br_if $last (ref.is_null (local.get $part)))
               (local.set $tail (local.get $part)) (br $advance)))
-            (struct.set $obj $b (ref.cast (ref $obj) (local.get $tail)) (local.get $right))
+            (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $right))
             (local.set $right (local.get $left)))))
-      (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $pending)) (local.get $right))
+      (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $pending)) (local.get $right))
         (local.set $right (local.get $pending))))
     (local.set $pending (local.get $next)) (br $build)))
   #@(call $clear-values)
@@ -368,7 +369,7 @@
             (then (return (local.get $form))))
           (return (call $lookup (local.get $env) (local.get $form)))))
       (return (local.get $form))))
-  #@(local.set $operator (struct.get $obj $a (ref.cast (ref $obj) (local.get $form))))
+  #@(local.set $operator (struct.get $cons $car (ref.cast (ref $cons) (local.get $form))))
   ;; These operators establish no dynamic scope of their own. Their evaluated
   ;; subforms own any bindings and transfers, so another unwind frame here
   ;; only consumes stack during nested conditionals and function bodies.
@@ -400,9 +401,9 @@
            ($params :nullable-object))
   ;; EVAL0 supplies the operator ID after its checkpoint; no callback or
   ;; checkpoint occurs between that query and this entry.
-  #@(local.set $name (struct.get $obj $a (ref.cast (ref $obj) (local.get $form))))
-  #@(local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $form))))
-  #@(if (f64.ne (struct.get $obj $f (ref.cast (ref $obj) (local.get $form))) (f64.const 0))
+  #@(local.set $name (struct.get $cons $car (ref.cast (ref $cons) (local.get $form))))
+  #@(local.set $args (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $form))))
+  #@(if (i32.ne (call $form-flags (local.get $form)) (i32.const 0))
     (then (return_call $eval-compiled (local.get $form) (local.get $env))))
   ;; Standard special operators cannot be rebound as functions or macros.
   ;; Dispatch common forms before unrelated lexical/macro lookup; each keeps
@@ -547,7 +548,7 @@
         #@(if (i32.eqz (ref.is_null (local.get $params)))
           (then
             (if (ref.is_null (local.get $binding)) (then (local.set $bindings (local.get $params)))
-              (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $binding)) (local.get $params))))
+              (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $binding)) (local.get $params))))
             ;; Value spines are private snapshots; join them without recopying.
             (local.set $binding (local.get $params))
             (block $last (loop $next

@@ -106,8 +106,7 @@
   #@(i32.const 0))
 
 (define-runtime-function $hash-callable (($designator :nullable-object)) (:nullable-object)
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $designator))
-                                  (ref.test (ref $obj) (local.get $designator)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $designator))) :malformed-form)
   #@(return_call $callable (local.get $designator)))
 
 (define-runtime-function $hash-register-test
@@ -127,12 +126,10 @@
   #@(if (i32.eqz (call $hash-symbol-value-p (local.get $name))) (then (return (ref.null eq))))
   #@(local.set $record (call $symbol-index-get (global.get $hash-test-registry) (call $id (local.get $name))))
   #@(if (ref.is_null (local.get $record)) (then (return (ref.null eq))))
-  (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $record))) :malformed-form)
-  (wat-fail-when #@(i32.ne (call $tag (local.get $record)) (i32.const 7)) :malformed-form)
+  (wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $record))) :malformed-form)
   #@(if (i32.eqz (ref.eq (call $car (local.get $record)) (local.get $name))) (then (return (ref.null eq))))
   #@(local.set $pair (call $cdr (local.get $record)))
-  (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $pair))) :malformed-form)
-  (wat-fail-when #@(i32.ne (call $tag (local.get $pair)) (i32.const 7)) :malformed-form)
+  (wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $pair))) :malformed-form)
   (wat-fail-when #@(i32.eqz (i32.and (call $hash-function-value-p (call $car (local.get $pair)))
                                     (call $hash-function-value-p (call $cdr (local.get $pair))))) :malformed-form)
   #@(local.get $pair))
@@ -240,7 +237,7 @@
   #@(if (ref.is_null (local.get $scan)) (then (call $clear-values) (return (ref.null eq))))
   #@(call $hash-snapshot-step (ref.as_non_null (local.get $scan)))
   #@(local.set $present) #@(local.set $value) #@(local.set $key) #@(local.set $scan)
-  #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $state)) (local.get $scan))
+  #@(struct.set $cons $car (ref.cast (ref $cons) (local.get $state)) (local.get $scan))
   #@(if (i32.eqz (local.get $present)) (then (call $clear-values) (return (ref.null eq))))
   #@(call $three-values (call $symbol (i32.const 1)) (local.get $key) (local.get $value)))
 
@@ -349,6 +346,11 @@
            ($data (ref $objects)) ($length i32) ($characters i32))
   #@(local.set $tag (call $tag (local.get $x)))
   #@(if (ref.is_null (local.get $x)) (then (return (call $hash-mix (i32.const -2128831035) (i32.const 0)))))
+  #@(if (i32.and (i32.eq (local.get $tag) (i32.const 7))
+            (i32.or (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
+                    (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eql)))))
+    (then (return (call $hash-mix (i32.const -2128831035)
+      (call $cons-identity-word (ref.cast (ref $cons) (local.get $x)))))))
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
     (then (return (call $hash-mix (i32.const -2128831035)
       (if (result i32) (ref.test (ref i31) (local.get $x))
@@ -446,8 +448,7 @@
       ,(wat-fail-when #@(i32.eqz (struct.get $hash-table $hash-test-kind
         (ref.cast (ref $hash-table) (local.get $x)))) :malformed-form)
       (return (ref.cast (ref $hash-table) (local.get $x)))))
-  (wat-fail-when #@(i32.eqz (i32.or (ref.test (ref null i31) (local.get $x))
-                                  (ref.test (ref $obj) (local.get $x)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $x))) :malformed-form)
   #@(call $list-type-error (local.get $x) (i32.const ,(runtime-symbol-id 'hash-table)))
   #@(unreachable))
 
@@ -503,7 +504,7 @@
 
 ;; Image restoration calls this after populating the graph and before publishing roots.
 (define-runtime-function $hash-restored-lisp-value-p (($value :nullable-object)) (i32)
-  #@(i32.or (ref.test (ref null i31) (local.get $value)) (ref.test (ref $obj) (local.get $value))))
+  #@(call $lisp-value-p (local.get $value)))
 
 (define-runtime-function $hash-function-value-p (($value :nullable-object)) (i32)
   #@(if (ref.test (ref $obj) (local.get $value))
@@ -634,11 +635,9 @@
   #@(local.set $power (i64.const 1))
   #@(loop $next
     (if (ref.is_null (local.get $scan)) (then (return (i32.const 1))))
-    (if (i32.eqz (ref.test (ref $obj) (local.get $scan))) (then (return (i32.const 0))))
-    (if (i32.ne (call $tag (local.get $scan)) (i32.const 7)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $scan))) (then (return (i32.const 0))))
     (local.set $pair (call $car (local.get $scan)))
-    (if (i32.eqz (ref.test (ref $obj) (local.get $pair))) (then (return (i32.const 0))))
-    (if (i32.ne (call $tag (local.get $pair)) (i32.const 7)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $pair))) (then (return (i32.const 0))))
     (if (i32.eqz (i32.and
         (call $hash-restored-lisp-value-p (call $car (local.get $pair)))
         (call $hash-restored-lisp-value-p (call $cdr (local.get $pair)))))
