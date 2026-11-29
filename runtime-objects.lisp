@@ -33,9 +33,7 @@
   #@(i32.and (i32.and (i32.ge_u (local.get $kind) (i32.const 1))
     (i32.and (i32.or (i32.ne (local.get $kind) (i32.const 3)) (i32.eqz (call $packed-length (local.get $x))))
       (i32.le_u (local.get $kind) (i32.const 38))))
-    (i32.and (i32.le_u (struct.get $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $x)))
-      (i32.const 67108863))
-      (i32.ge_s (call $array-numeric-capacity (local.get $kind) (local.get $x)) (i32.const 0)))))
+    (i32.ge_s (call $array-numeric-capacity (local.get $kind) (local.get $x)) (i32.const 0))))
 
 (define-runtime-function $header-tag-valid-p (($x :nullable-object) ($kind i32)) (i32)
   #@(if (i32.eq (local.get $kind) (i32.const 35)) (then (return (ref.test (ref $array) (local.get $x)))))

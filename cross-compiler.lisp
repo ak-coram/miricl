@@ -525,10 +525,10 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
     (miricl-compiler::emit-native-module-checked unit entries nil)))
 
 (defun kernel-macroexpand-hook (expander form environment)
-  ;; Use the target's logical expansion: host AND/OR expanders can introduce
-  ;; implementation-private operators unavailable in the shipped runtime.
-  (when (and (consp form) (member (car form) '(and or)))
-    (return-from kernel-macroexpand-hook (miricl-runtime:expand-logical-form form)))
+  ;; Kernel and frontend sources share the target's control-form expansions.
+  (when (and (consp form) (member (car form) '(and or when unless cond)))
+    (return-from kernel-macroexpand-hook
+      (bootstrap-macroexpand-hook expander form environment)))
   ;; The host's SETF expansion may name private operators; a SETF SVREF
   ;; function binding is not required on the host. Preserve place/value order.
   (if (and (consp form) (eq (first form) 'setf) (= (length form) 3)
@@ -1024,6 +1024,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   (let* ((factory (first (miricl-compiler:hir-unit-functions unit)))
          (children (rest (miricl-compiler:hir-unit-functions unit)))
          (members (make-hash-table :test 'eq)) (uses (make-hash-table :test 'eq))
+         (initializers (make-hash-table :test 'eq))
          (closed (make-hash-table :test 'eq)) (budget 32768) (selected nil))
     (unless (and children (<= (length children) 64))
       (error "Runtime helper group exceeds the closed-worker bound: ~S." entry))
@@ -1059,6 +1060,16 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
         (when (equal (miricl-compiler::hir-binding-name binding) entry)
           (setf selected (binding-target binding))))
       (unless selected (fail "entry does not name a retained module child"))
+      ;; Index actual factory writes once. Several children can capture the
+      ;; same LABELS binding, but each cell still needs exactly one initializer.
+      (dolist (block (miricl-compiler::hir-function-blocks factory))
+        (dolist (store (miricl-compiler::hir-block-instructions block))
+          (spend)
+          (when (eq (miricl-compiler::hir-instruction-opcode store) :cell-write)
+            (let* ((inputs (miricl-compiler::hir-instruction-inputs store))
+                   (cell (first inputs)))
+              (setf (gethash cell initializers)
+                    (if (gethash cell initializers) :multiple store))))))
       ;; Build uses once. A capture cell may be read, but never mutated,
       ;; returned, passed to another function, or placed into another closure.
       (dolist (function children)
@@ -1079,20 +1090,11 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
               (let* ((binding (second (miricl-compiler::hir-instruction-attributes instruction)))
                      (target (binding-target binding)))
                 (unless target (fail "capture is not an immutable module function binding"))
-                ;; LABELS initialization is the only admitted write. Check the
-                ;; actual factory rather than relying on a declaration flag.
-                (let ((writes 0))
-                  (dolist (factory-block (miricl-compiler::hir-function-blocks factory))
-                    (dolist (store (miricl-compiler::hir-block-instructions factory-block))
-                      (spend)
-                      (when (and (eq (miricl-compiler::hir-instruction-opcode store) :cell-write)
-                                 (eq (first (miricl-compiler::hir-instruction-inputs store))
-                                     (miricl-compiler::hir-binding-cell binding)))
-                        (incf writes)
-                        (unless (eq (closed-callee
-                                      (second (miricl-compiler::hir-instruction-inputs store))) target)
-                          (fail "module function binding has an unknown write")))))
-                  (unless (= writes 1) (fail "module function binding is not initialized exactly once")))
+                (let ((store (gethash (miricl-compiler::hir-binding-cell binding) initializers)))
+                  (unless (and store (not (eq store :multiple)))
+                    (fail "module function binding is not initialized exactly once"))
+                  (unless (eq (closed-callee (second (miricl-compiler::hir-instruction-inputs store))) target)
+                    (fail "module function binding has an unknown write")))
                 (dolist (use (gethash (miricl-compiler::hir-instruction-output instruction) uses))
                   (spend)
                   (let ((read (car use)))

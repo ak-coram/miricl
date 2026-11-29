@@ -273,8 +273,94 @@
                         (values :ignored nil))))
             (list input 5)))
     (assert (equal (reverse visited) '(1 4)))
+    ;; Multiple hits in a block, matching padding, and matches just outside
+    ;; the captured bound must not change the first reported index.
+    (dolist (size '(0 15 16 17 31 32 33 49))
+      (let ((bytes (make-array size :element-type '(unsigned-byte 8) :initial-element 255))
+            (hits nil))
+        (miricl-threads:without-interrupts
+          (funcall worker bytes size (lambda (index) (error "Unexpected match at ~D" index))))
+        (dolist (index '(0 3 15 16 31 32 48))
+          (when (< index size) (setf (aref bytes index) 0)))
+        (let ((limit (max 0 (1- size))))
+          (miricl-threads:without-interrupts
+            (funcall worker bytes limit (lambda (index) (push index hits))))
+          (assert (equal (reverse hits)
+                         (loop for i below limit when (zerop (aref bytes i)) collect i))))
+        (when (plusp size)
+          (assert (eql 0 (catch 'first-match
+                           (miricl-threads:without-interrupts
+                             (funcall worker bytes size
+                                      (lambda (index) (throw 'first-match index))))
+                           nil))))))
+    (let ((bytes (make-array 49 :element-type '(unsigned-byte 8) :initial-element 255))
+          (hits nil))
+      (setf (aref bytes 2) 0 (aref bytes 7) 0 (aref bytes 48) 0)
+      (miricl-threads:without-interrupts
+        (funcall worker bytes 49
+                 (lambda (index)
+                   (push index hits)
+                   (when (= index 2) (setf (aref bytes 7) 255 (aref bytes 9) 0)))))
+      (assert (equal (reverse hits) '(2 9 48))))
+    (let* ((a (make-array 53 :element-type '(unsigned-byte 8) :initial-element 255))
+           (b (make-array 53 :element-type '(unsigned-byte 8) :initial-element 255))
+           (view (make-array 49 :element-type '(unsigned-byte 8) :adjustable t
+                             :displaced-to a :displaced-index-offset 1))
+           (hits nil))
+      (setf (aref a 3) 0 (aref a 7) 0 (aref b 7) 0 (aref b 34) 0 (aref b 52) 0)
+      (miricl-threads:without-interrupts
+        (funcall worker view 49
+                 (lambda (index)
+                   (push index hits)
+                   (when (= index 2)
+                     (adjust-array view 49 :displaced-to b :displaced-index-offset 3)))))
+      (assert (equal (reverse hits) '(2 4 31))))
+    ;; A valid prefix stays observable even if the displacement target
+    ;; shrinks during the first callback and the whole next window is denied.
+    (let* ((owner (make-array 50 :element-type '(unsigned-byte 8) :adjustable t
+                              :initial-element 255))
+           (view (make-array 49 :element-type '(unsigned-byte 8)
+                             :displaced-to owner :displaced-index-offset 1))
+           (hits nil))
+      (setf (aref view 2) 0 (aref view 6) 0 (aref view 17) 0)
+      (assert (handler-case
+                  (progn
+                    (miricl-threads:without-interrupts
+                      (funcall worker view 49
+                               (lambda (index)
+                                 (push index hits)
+                                 (when (= index 2) (adjust-array owner 12)))))
+                    nil)
+                (error () t)))
+      (assert (equal (reverse hits) '(2 6)))
+      (setf hits nil)
+      (funcall worker view 10 (lambda (index) (push index hits)))
+      (assert (equal (reverse hits) '(2 6))))
     (assert (assoc :optimization/array-octet-equality-region
                    (miricl-compiler:compilation-statistics-report statistics)))))
+
+(loop for (test expected) in
+      '(((= 255 (aref input index)) :high)
+        ((/= (aref input index) 255) :low)
+        ((not (/= (aref input index) 255)) :high)
+        ((= (aref input index) 256) :none)
+        ((/= (aref input index) -1) :all)) do
+  (let ((worker (miricl-compiler:compile-native
+                 `(lambda (input)
+                    (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+                    (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
+                      (dotimes (index 35 matches)
+                        (when ,test (vector-push-extend index matches)))))))
+        (bytes (make-array 37 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (dolist (index '(1 15 16 31 34 35 36)) (setf (aref bytes index) 255))
+    (assert (equalp (miricl-threads:without-interrupts (funcall worker bytes))
+                    (coerce (loop for index below 35
+                                  when (case expected
+                                         (:all t)
+                                         (:high (= 255 (aref bytes index)))
+                                         (:low (zerop (aref bytes index))))
+                                    collect index)
+                            'vector)))))
 
 (let ((single (miricl-compiler:compile-native
                 '(lambda (value factor)

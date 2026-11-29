@@ -843,6 +843,16 @@ occupies a power-of-two slot. Wide integers use two raw i64 lanes, with
 signed extension or unsigned conversion at the Lisp boundary. Logical
 bounds exclude rounded block capacity and writes preserve adjacent slots.
 
+An adjustable packed vector keeps its logical dimension, fill pointer and
+identity hash on the outer array. Its private descriptor can retain capacity
+across shrinkage. Growth within that capacity reuses the blocks. Larger
+growth copies blocks through the old dimension, including inactive elements
+past the fill pointer, and initializes newly exposed lanes before publishing
+the new shape. Initial contents are staged separately so they can refer to
+the original array. A displaced header holds its immediate target and offset
+in logical elements. Scalar access checks the live extent at each link,
+including after an intermediate target changes backing or displacement.
+
 Fixed integer AREF and its setter share the live rank-one probe with the
 checked snapshot reader. The snapshot reader also admits each packed float
 kind and can pass octets to the integer backedge worker. After the entry
@@ -987,20 +997,26 @@ inputs. The retained arm executes its original instructions, including
 calls, at the match. Admission depends on the selected operations and
 the policy governing their lowering.
 
-The shared runtime scan validates the physical octet backing and clips
-each granted window by the live storage extent and captured loop bound.
+The raw and boxed index paths share a runtime scan. Each window is bounded
+by a work grant, the live array dimension and the captured loop bound.
 The unsigned load establishes the byte's integer interval for binary =
 and /= against an immediate integer and for ZEROP. Either /= arm can be
-retained when the opposite path is transparent. The scan preserves the
-checkpoints of the chosen predicate lowering and settles deferred
-loop work before resuming the original match arm or beginning a new
-window. The original arm receives the match index already observed.
-Short grants take one checked iteration, while a
-guard failure resumes checked execution at the first unfinished
-observation. The final emitter verifies the relocated helper calls and
-entry wrappers. The worker uses ordinary polls throughout so that
-prepaid epoch credit cannot overlap the scan's accounting. The emitter
-keeps the worker and its wrappers intact during outlining.
+retained when the opposite path is transparent.
+
+When scheduler checkpoints have no effect, the scan compares sixteen
+octets at a time and returns the earliest matching logical index inside
+the window. A rank-one owner or a single displacement qualifies when
+both endpoints resolve to the same validated backing at the required
+distance. The retained arm executes immediately, and each subsequent
+window resolves the live storage again. When checkpoints can charge work,
+the simple packed-vector path polls at the selected operation entries
+and settles deferred loop work before resuming. Other arrays use checked
+iteration under that scheduler state.
+
+Short grants take one checked iteration. Guard failure resumes checked
+execution at the first unfinished observation. The final emitter verifies
+the relocated helper calls and entry wrappers, keeps them intact during
+outlining and excludes the scan from prepaid epoch accounting.
 
 A tight cons cursor loop can inline its checked CONSP test when its final
 body exits on an atom and advances one private local through a CAR or CDR

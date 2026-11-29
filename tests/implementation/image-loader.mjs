@@ -44,7 +44,8 @@ async function rejectAliasedHashImages(vm) {
       (let ((one (ash 1 100)))
         (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil
                 (vector 0 1.0 1.5 1/2 (/ (1+ one) one) -1/2 (ash 1 40))
-                (cons -1 *embedded-image-key*) (copy-seq "packed"))))
+                (cons -1 *embedded-image-key*) (copy-seq "packed")
+                (make-array 3 :element-type 'bit :adjustable t))))
     (dotimes (index 2)
       (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
     (values))`, {eof: true});
@@ -106,6 +107,10 @@ async function rejectAliasedHashImages(vm) {
   const packed = fields(ordinaryVector);
   const rawBlocks = packed.values[3];
   const duplicate = core[`core-new:${type(ordinaryVector)}`](...packed.values.filter((_, i) => !packed.mutable(i)));
+  const owner = read(fixtureData, 6);
+  const ownerFields = fields(owner).values;
+  const shape = ownerFields[7];
+  const dimension = core[`core-read:${type(shape)}`](shape, 0);
   const rightFields = fields(right);
   const setDescriptor = descriptor => {
     rightFields.values[6] = descriptor;
@@ -117,6 +122,9 @@ async function rejectAliasedHashImages(vm) {
       /shared private storage/u],
     [() => setSlot(fixtureData, 2, leftPairs), () => setSlot(fixtureData, 2, null), /aliased private storage/u],
     [() => setSlot(fixtureData, 2, rawBlocks), () => setSlot(fixtureData, 2, null),
+      /packed vector storage ownership/u],
+    [() => setSlot(shape, 0, dimension + 128), () => setSlot(shape, 0, dimension), /Invalid array header/u],
+    [() => setSlot(fixtureData, 2, ownerFields[4]), () => setSlot(fixtureData, 2, null),
       /packed vector storage ownership/u],
     [() => setSlot(fixtureData, 2, duplicate), () => setSlot(fixtureData, 2, null),
       /Invalid packed vector/u],

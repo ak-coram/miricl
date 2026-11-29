@@ -4186,9 +4186,37 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(drop)
   #@(i32.const -1))
 
+;; Both endpoints lie in one validated backing and the scheduler gate is
+;; inert. A hit beyond STOP belongs to a later observation or to padding.
+(define-runtime-function $native-array-octet-block-scan
+    (($blocks (ref $array-blocks)) ($cursor i32) ($stop i32) ($offset i32)
+     ($target i32) ($invert i32)) (i32)
+  (:locals ($needle v128) ($physical i32) ($lane i32) ($mask i32) ($hit i32))
+  #@(call $clear-values)
+  #@(if (i32.gt_u (local.get $target) (i32.const 255))
+    (then (return (select (i32.sub (i32.const -2) (local.get $cursor))
+      (local.get $stop) (local.get $invert)))))
+  #@(local.set $needle (i8x16.splat (local.get $target)))
+  #@(loop $blocks-loop
+    (local.set $physical (i32.add (local.get $cursor) (local.get $offset)))
+    (local.set $lane (i32.and (local.get $physical) (i32.const 15)))
+    (local.set $mask (i8x16.bitmask (i8x16.eq (local.get $needle)
+      (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $physical) (i32.const 4))))))
+    (if (local.get $invert) (then (local.set $mask (i32.xor (local.get $mask) (i32.const 65535)))))
+    (local.set $mask (i32.shr_u (local.get $mask) (local.get $lane)))
+    (if (local.get $mask)
+      (then
+        (local.set $hit (i32.add (local.get $cursor) (i32.ctz (local.get $mask))))
+        (return (select (i32.sub (i32.const -2) (local.get $hit)) (local.get $stop)
+          (i32.lt_u (local.get $hit) (local.get $stop))))))
+    (local.set $cursor (i32.add (local.get $cursor) (i32.sub (i32.const 16) (local.get $lane))))
+    (br_if $blocks-loop (i32.lt_u (local.get $cursor) (local.get $stop))))
+  #@(local.get $stop))
+
 (define-runtime-function $native-array-octet-equality-scan
     (($array externref) ($index i64) ($bound i64) ($target i32) ($boxed i32)) (i32)
-  (:locals ($backing (ref null $packed-vector))
+  (:locals ($input (ref null any)) ($backing (ref null $packed-vector)) ($view (ref null $array))
+           ($storage :nullable-object) ($offset i32) ($last i32)
            ($bindings (ref null $objects)) ($binding :nullable-object)
            ($extent i32) ($cursor i32) ($count i32) ($stop i32) ($value i32) ($deferred i32)
            ($zero-test i32) ($inequality i32) ($invert i32))
@@ -4210,10 +4238,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i64.ge_u (local.get $index) (local.get $bound)))
     ;; Prove the header layout before reading it. Use its live dimension,
     ;; independently of the bound captured by the original loop.
-    (local.set $backing (block $storage (result (ref $packed-vector))
-      (br_on_cast $storage (ref null any) (ref $packed-vector) (any.convert_extern (local.get $array)))
-      (drop) (br $miss)))
-    (local.set $extent (call $array-numeric-capacity (i32.const 6) (local.get $backing)))
+    (local.set $input (any.convert_extern (local.get $array)))
+    (if (ref.test (ref $packed-vector) (local.get $input))
+      (then
+        (local.set $backing (ref.cast (ref $packed-vector) (local.get $input)))
+        (local.set $extent (call $array-numeric-capacity (i32.const 6) (local.get $backing))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $input))))
+        (local.set $view (ref.cast (ref $array) (local.get $input)))
+        (local.set $extent (call $array-rank1-header-dimension (ref.as_non_null (local.get $view))))))
     (br_if $miss (i32.lt_s (local.get $extent) (i32.const 0)))
     (br_if $miss (i64.ge_u (local.get $index) (i64.extend_i32_u (local.get $extent))))
     ;; Dropping the snapshot before any service prevents later use of the
@@ -4241,10 +4274,31 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (i32.lt_u (local.get $stop) (local.get $extent))))
     (local.set $stop (select (local.get $stop) (i32.add (local.get $cursor) (local.get $count))
       (i32.lt_u (i32.sub (local.get $stop) (local.get $cursor)) (local.get $count))))
+    (block $ordinary-polls
+      ,(wat-fragment (miricl-cross::thread-work-gate-wat '(br $ordinary-polls)))
+      (if (i32.eqz (ref.is_null (local.get $view)))
+        (then
+          ;; Check the immediate displacement target at both ends. A
+          ;; shortened or retargeted header can hide part of its backing.
+          (call $array-rank1-numeric-backing (local.get $view) (local.get $index) (i32.const 6))
+          (drop) (local.set $offset) (local.set $storage)
+          (br_if $miss (ref.is_null (local.get $storage)))
+          (local.set $backing (ref.cast (ref $packed-vector) (local.get $storage)))
+          (local.set $offset (i32.sub (local.get $offset) (local.get $cursor)))
+          (local.set $last (i32.sub (local.get $stop) (i32.const 1)))
+          (call $array-rank1-numeric-backing (local.get $view)
+            (i64.extend_i32_u (local.get $last)) (i32.const 6))
+          (drop) (local.set $value) (local.set $storage)
+          (br_if $miss (i32.eqz (ref.eq (local.get $backing) (local.get $storage))))
+          (br_if $miss (i32.ne (local.get $value) (i32.add (local.get $last) (local.get $offset))))))
+      (return_call $native-array-octet-block-scan
+        (struct.get $packed-vector $blocks (local.get $backing)) (local.get $cursor)
+        (local.get $stop) (local.get $offset) (local.get $target) (local.get $invert)))
+    (br_if $miss (ref.is_null (local.get $backing)))
     (block $observed
       (loop $scan
         (call $native-poll)
-        (local.set $value (call $packed-octet (local.get $backing) (local.get $cursor)))
+        (local.set $value (call $packed-octet (ref.as_non_null (local.get $backing)) (local.get $cursor)))
         (call $clear-values)
         ;; The i31 branch of native-zero-inline has no entry checkpoint.
         (if (i32.eqz (local.get $zero-test)) (then (call $native-poll)))
@@ -4451,6 +4505,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-packed-snapshot)
   ($native-aref-scalar-index) ($native-aref-scalar) ($native-aref-scalar-miss) ($native-aref-int64) ($native-aref-i31-index)
   ($native-array-octet-equality-region) ($native-array-octet-equality-region-boxed) ($native-array-octet-equality-scan)
+  ($native-array-octet-block-scan)
   ($native-tail-dispatch) ($native-tail-arguments) ($native-fixed-tail-call)
   ($native-generic-fixed-tail-call)
   ($native-tail-call0) ($native-tail-call1) ($native-tail-call2) ($native-tail-call3) ($native-tail-call4))

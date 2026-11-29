@@ -172,7 +172,7 @@
   ;; the ordinary checked reader; these are memory limits, not program limits.
   #@(if (i32.gt_u (call $simple-string-length (local.get $bytes)) (i32.const 1024))
     (then (return (ref.null $objects))))
-  #@(local.set $hash (i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $code))) (i32.const 6)))
+  #@(local.set $hash (call $placement-identity-word (local.get $code)))
   #@(local.set $slot (i32.and (i32.xor (local.get $hash) (i32.shr_u (local.get $hash) (i32.const 6))) (i32.const 63)))
   #@(if (i32.eqz (ref.eq (array.get $objects (global.get $hir-cache-keys) (local.get $slot)) (local.get $code)))
     (then

@@ -303,7 +303,7 @@
         (local.set $value (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1))))
         (local.set $hash (if (result i32) (local.get $tiny)
           (then (call $strong-placement-hash (local.get $test) (local.get $key)))
-          (else (i32.wrap_i64 (call $packed-fixnum (local.get $hashes) (local.get $slot))))))
+          (else (i32.wrap_i64 (call $packed-fixnum (ref.as_non_null (local.get $hashes)) (local.get $slot))))))
         (if (i32.and (local.get $tiny) (i32.eqz (call $strong-hash-current-p (local.get $table)
           (local.get $source) (ref.null eq) (local.get $epoch) (local.get $version))))
           (then (return (ref.null eq))))

@@ -369,12 +369,28 @@ function le(w,t,e){
   const packedType = w["core-packed-type"].value;
   const blocksType = w["core-blocks-type"].value;
   const owners = new Set();
+  const backing = new Set();
+  const targets = new Map();
+  const arrayType = w["core-array-type"].value;
   const weakTables = [];
   const privateStorage = new Map();
   const validateHashTable = w["hash-validate-restored"];
   const hashStorage = w["hash-restored-storage"];
   for (let index = 1; index <= m; index++) {
     const layout = x[g[index]];
+    if (layout.type === arrayType || ((R(layout.prefix ?? 0) & 63) === 35 &&
+      layout.signature.startsWith("iIlrRRR"))) {
+      try {
+        const role = w["core-check-array"](A[index]);
+        if (role) {
+          const storage = layout.read(A[index])[4];
+          if (role === 2) targets.set(A[index], storage);
+          else backing.add(storage);
+        }
+      } catch (cause) {
+        throw new Error(`Invalid array header at object ${index} in Miricl image.`, {cause});
+      }
+    }
     if (layout.type === packedType) {
       try {
         if (!w["core-check-packed"](A[index])) throw new Error("Invalid vector layout.");
@@ -410,9 +426,21 @@ function le(w,t,e){
       else throw new Error(`Invalid hash table at object ${index} in Miricl image: shared private storage.`);
     }
   }
+  // Resolve each displacement edge once, including chains sharing a suffix.
+  // A target can have shrunk since the view was made. Access checks its live extent.
+  for (let header of targets.keys()) {
+    const seen = new Set();
+    while (targets.has(header)) {
+      if (seen.has(header)) throw new Error("Cyclic array displacement in Miricl image.");
+      seen.add(header);
+      header = targets.get(header);
+    }
+    for (const view of seen) targets.delete(view);
+  }
   const roots = d.map((value, index) => T(s.signature[index], value));
   for (let index = 1; index <= m; index++) {
-    if (x[g[index]].type === blocksType && (!owners.has(A[index]) || incoming[index] !== 1)) {
+    if ((x[g[index]].type === blocksType && (!owners.has(A[index]) || incoming[index] !== 1)) ||
+        (backing.has(A[index]) && incoming[index] !== 1)) {
       throw new Error(`Invalid packed vector storage ownership at object ${index} in Miricl image.`);
     }
     const claim = privateStorage.get(A[index]);
@@ -426,7 +454,7 @@ function le(w,t,e){
       const [owner, storage, source] = layout.read(A[index]);
       for (const root of [storage, source]) {
         const claim = privateStorage.get(root);
-        if (owners.has(root) || (claim && (!claim.descriptor || claim.table !== owner))) {
+        if (owners.has(root) || backing.has(root) || (claim && (!claim.descriptor || claim.table !== owner))) {
           throw new Error(`Invalid hash table cursor at object ${index} in Miricl image: foreign private storage.`);
         }
       }
