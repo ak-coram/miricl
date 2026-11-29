@@ -251,6 +251,31 @@
       (assert (assoc :optimization/array-octet-equality-region
                      (miricl-compiler:compilation-statistics-report statistics))))))
 
+;; Resuming the matching arm preserves callback order and the next live read.
+(miricl-compiler:with-compilation-statistics (statistics)
+  (let ((worker (miricl-compiler:compile-native
+                 '(lambda (input count visit)
+                    (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+                    (dotimes (index count)
+                      (when (zerop (aref input index))
+                        (funcall visit index)))
+                    (values input count))))
+        (input (make-array 5 :element-type '(unsigned-byte 8)
+                             :initial-contents '(9 0 8 0 7)))
+        (visited nil))
+    (assert
+     (equal (multiple-value-list
+             (funcall worker input 5
+                      (lambda (index)
+                        (push index visited)
+                        (when (= index 1)
+                          (setf (aref input 3) 6 (aref input 4) 0))
+                        (values :ignored nil))))
+            (list input 5)))
+    (assert (equal (reverse visited) '(1 4)))
+    (assert (assoc :optimization/array-octet-equality-region
+                   (miricl-compiler:compilation-statistics-report statistics)))))
+
 (let ((single (miricl-compiler:compile-native
                 '(lambda (value factor)
                    (declare (optimize (debug 1) (space 2) (speed 1)))

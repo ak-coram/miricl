@@ -957,19 +957,22 @@ unavoidable calls and mutable storage instructions retain ordinary lowering.
 A checked integer induction can also support a regional array scan
 when each continuing path either observes a nonmatching element or
 executes the retained match arm and joins at the common latch. The
-compiler relates the AREF index, equality operands and branch to their
+compiler relates the AREF index, predicate operands and branch to their
 HIR producers. It checks that the skipped path has no other effects and
 that the match edge needs only the transported index and ordinary live
-inputs. Admission depends on the selected operations and the policy
-governing their lowering.
+inputs. The retained arm executes its original instructions, including
+calls, at the match. Admission depends on the selected operations and
+the policy governing their lowering.
 
 The shared runtime scan validates the physical octet backing and clips
 each granted window by the live storage extent and captured loop bound.
-The unsigned load establishes the byte's integer interval for numeric
-equality against an immediate integer. The scan preserves operation-entry
-checkpoints and settles deferred loop work before resuming the original
-match arm or beginning a new window. The original arm receives the match
-index already observed. Short grants take one checked iteration, while a
+The unsigned load establishes the byte's integer interval for binary =
+and /= against an immediate integer and for ZEROP. Either /= arm can be
+retained when the opposite path is transparent. The scan preserves the
+checkpoints of the chosen predicate lowering and settles deferred
+loop work before resuming the original match arm or beginning a new
+window. The original arm receives the match index already observed.
+Short grants take one checked iteration, while a
 guard failure resumes checked execution at the first unfinished
 observation. The final emitter verifies the relocated helper calls and
 entry wrappers. The worker uses ordinary polls throughout so that
