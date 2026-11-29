@@ -129,7 +129,7 @@
           quasiquote unquote unquote-splicing unquote-nsplicing
           :execute :compile-toplevel :load-toplevel :if-does-not-exist :external-format
           :allow-other-keys :test :key :test-not :initial-value :start :end :from-end
-          :count :rehash-size :rehash-threshold hash-table list-length nbutlast
+          :count :rehash-size :rehash-threshold :hash-function hash-table list-length nbutlast
           most-positive-fixnum most-negative-fixnum tailp)))))
 ;; Source loading uses portable pathnames in the mounted filesystem.
 (setf *runtime-symbols* (append *runtime-symbols*

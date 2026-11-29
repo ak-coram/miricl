@@ -14,7 +14,7 @@
     %%remove-sequence %%find-sequence %%map-sequences %%case-expander
     %%typecase-expander %%ecase-expander %%etypecase-expander %%ccase-expander %%ctypecase-expander
     %%psetf-expander %%rotatef-expander %%shiftf-expander %%multiple-value-setq-expander
-    %%property-list-edit %%remf-expander %%pushnew-expander %%define-symbol-macro %%psetq-expander %%function-name-symbol %%function-documentation %%hash-test-designator-p %%hash-iterator-state %%hash-iterator-next %%constant-macro-function %%package-iterator-state %%package-iterator-next %%formatter-function %%formatter-expander
+    %%property-list-edit %%remf-expander %%pushnew-expander %%define-symbol-macro %%psetq-expander %%function-name-symbol %%function-documentation %%hash-iterator-state %%hash-iterator-next %%constant-macro-function %%package-iterator-state %%package-iterator-next %%formatter-function %%formatter-expander
     %%pretty-start %%pretty-event %%pretty-finish %%pretty-call %%pretty-reference %%object-identity %%format-logical-body %%pretty-next %%pretty-list-body %%print-structure
     %%reader-string %%reader-dispatch %%reader-quote %%reader-list %%reader-close %%reader-comma %%reader-comment %%reader-backquote %%reader-dispatch-sub
     %%setf-expander %%loop-expander %%logical-expander %%typed-structure-p %%structure-function
@@ -120,6 +120,10 @@
 (setf *clos-primitives* (append *clos-primitives* '(%%allocate-method)))
 (setf *clos-primitives* (append *clos-primitives* '(%%optimize-debug-level)))
 (setf *clos-primitives* (append *clos-primitives* '(%%compiler-list-length)))
+
+(setf *clos-primitives* (append *clos-primitives*
+  '(%%hash-register-test %%hash-table-descriptor %%hash-table-load-shell %%hash-table-load-descriptor
+    %%fasl-builtin-function-code %%fasl-builtin-function)))
 
 (assert (<= (length *clos-primitives*) (- 2147483640 +clos-primitive-base+)))
 

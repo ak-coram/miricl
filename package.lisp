@@ -47,7 +47,7 @@
 
 (defpackage #:miricl-core
   (:use #:cl)
-  (:export #:save-image))
+  (:export #:save-image #:define-hash-table-test))
 
 (defpackage #:miricl-compiler
   (:use #:cl)

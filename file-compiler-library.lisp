@@ -40,16 +40,27 @@
   ;; Hash tables are externalizable literals. Reserve their identity before
   ;; installing entries, so keys/values can share or refer back to the table.
   (let ((entries nil) (entry (gensym "HASH-ENTRY-"))
-        (weakness (and (miricl-js:available-p) (miricl-js:hash-table-weakness object))))
+        (weakness (and (miricl-js:available-p) (miricl-js:hash-table-weakness object)))
+        (test (hash-table-test object))
+        (size (hash-table-size object))
+        (rehash (hash-table-rehash-size object))
+        (threshold (hash-table-rehash-threshold object)))
     (maphash (lambda (key value) (push (cons key value) entries)) object)
-    (values
-      (append (list (if weakness 'miricl-js:make-weak-hash-table 'make-hash-table)
-        :test (list 'quote (hash-table-test object))
-        :size (hash-table-size object) :rehash-size (hash-table-rehash-size object)
-        :rehash-threshold (hash-table-rehash-threshold object))
-        (when weakness (list :weakness weakness)))
-      (list 'dolist (list entry (list 'quote entries))
-        (list 'setf (list 'gethash (list 'car entry) (list 'quote object)) (list 'cdr entry))))))
+    (let ((populate (list 'dolist (list entry (list 'quote entries))
+                      (list 'setf (list 'gethash (list 'car entry) (list 'quote object)) (list 'cdr entry)))))
+      (multiple-value-bind (standard predicate hash) (%%hash-table-descriptor object)
+        (if hash
+            (values (list '%%hash-table-load-shell size rehash threshold)
+                    (list 'progn
+                          (cons '%%hash-table-load-descriptor
+                                (mapcar (lambda (value) (list 'quote value))
+                                        (list object test standard predicate hash)))
+                          populate))
+            (values
+             (append (list (if weakness 'miricl-js:make-weak-hash-table 'make-hash-table)
+                           :test (list 'quote test) :size size :rehash-size rehash :rehash-threshold threshold)
+                     (when weakness (list :weakness weakness)))
+             populate))))))
 
 (defun %fasl-saved-slots (object creation initialization)
   ;; Recognize only the exact standard helper result. A user's MLF method may
@@ -73,18 +84,22 @@
 (defun %fasl-function-record (object)
   ;; Debug metadata can retain lexical macro functions. Preserve their shared
   ;; captures and identity with ordinary graph edges, including recursive cells.
+  (let ((builtin (%%fasl-builtin-function-code object)))
+    (when builtin
+      (return-from %fasl-function-record
+        (list 10 (%fasl-reference (%fasl-hir-initializer (list '%%fasl-builtin-function builtin)))))))
   (let ((recipe (%%compile 49 object)))
     (unless recipe
       (when (and (not (compiled-function-p object))
                  (fboundp 'miricl-compiler::compile-minimal-function))
         (setq recipe (%%compile 49 (miricl-compiler::compile-minimal-function object nil)))))
-    (when recipe
-      (case (svref recipe 0)
-        (0 (list 12 0 (svref recipe 2) (%fasl-reference (svref recipe 1))
-                 (%fasl-reference (svref recipe 3)) (%fasl-reference (svref recipe 4))))
-        (1 (list 12 1 (svref recipe 2) (%fasl-reference (svref recipe 1))
-                 -1 (%fasl-reference (svref recipe 3))))
-        (otherwise (error "Invalid function externalization recipe."))))))
+    (unless recipe (error "Cannot preserve function identity in a compiled file: ~S." object))
+    (case (svref recipe 0)
+      (0 (list 12 0 (svref recipe 2) (%fasl-reference (svref recipe 1))
+               (%fasl-reference (svref recipe 3)) (%fasl-reference (svref recipe 4))))
+      (1 (list 12 1 (svref recipe 2) (%fasl-reference (svref recipe 1))
+               -1 (%fasl-reference (svref recipe 3))))
+      (otherwise (error "Invalid function externalization recipe.")))))
 
 (defun %fasl-load-function (index record)
   (unless (and (= (miricl-compiler::compiler-list-length record "function record") 6)

@@ -41,7 +41,9 @@ const malformedImmutableImage = (vm, bytes, reference) => {
 async function rejectAliasedHashImages(vm) {
   vm.evaluate(`(progn
     (defparameter *hash-image-alias-fixture*
-      (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil))
+      (let ((one (ash 1 100)))
+        (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil
+                (vector 0 1.0 1.5 1/2 (/ (1+ one) one) -1/2 (ash 1 40)))))
     (dotimes (index 2)
       (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
     (values))`, {eof: true});
@@ -68,6 +70,28 @@ async function rejectAliasedHashImages(vm) {
   const fixtureData = fields(fixture).values.at(-1);
   const read = core[`core-read:${type(fixtureData)}`];
   const left = read(fixtureData, 0), right = read(fixtureData, 1);
+  const numerics = fields(read(fixtureData, 3)).values.at(-1);
+  const [zero, oneFloat, floatSize, half, aboveOne, negativeHalf, boxed] =
+    Array.from({length: 7}, (_, index) => read(numerics, index));
+  const leftFields = fields(left);
+  const withMetadata = (rehash, threshold) => {
+    const values = leftFields.values.slice();
+    values[8] = rehash;
+    values[9] = threshold;
+    const table = core[`core-new:${type(left)}`](...values.filter((_, index) => !leftFields.mutable(index)));
+    core[`core-set:${type(left)}`](table, ...values.filter((_, index) => leftFields.mutable(index)));
+    return table;
+  };
+  for (const [rehash, threshold] of [[numerics, half], [boxed, numerics], [zero, half], [oneFloat, half],
+    [half, half], [floatSize, aboveOne], [floatSize, negativeHalf]]) {
+    assert.equal(core['hash-validate-restored'](withMetadata(rehash, threshold)), 0);
+  }
+  for (const [rehash, threshold] of [[boxed, zero], [floatSize, oneFloat], [boxed, half]]) {
+    assert.equal(core['hash-validate-restored'](withMetadata(rehash, threshold)), 1);
+  }
+  assert.equal(vm.evaluate(`(handler-case
+    (make-hash-table :rehash-threshold (cl::bits-float #x7ff8000000000000 0d0))
+    (type-error () t))`).output, 'T\n', 'The constructor rejects unordered thresholds.');
   const [leftDescriptor, , , , , , , , leftPairs, leftRawPairs] = core['hash-restored-storage'](left);
   const [rightDescriptor, rightRawDescriptor, , , , , , , rightPairs] = core['hash-restored-storage'](right);
   assert.ok(leftDescriptor && rightDescriptor && leftRawPairs && rightPairs);
@@ -133,10 +157,13 @@ for (const filename of [image, scripting]) {
           (setf (cdr shared) shared)
           (vector shared shared *embedded-image-key*)))
       (defparameter *embedded-image-weak-key*
-        (js:make-weak-hash-table :test #'eq :weakness :key))
+        (js:make-weak-hash-table :test #'eq :weakness :key
+          :rehash-size (ash 1 40) :rehash-threshold 0.25d0))
       (defparameter *embedded-image-weak-value*
         (js:make-weak-hash-table :test #'eq :weakness :value))
-      (defparameter *embedded-image-strong* (make-hash-table :test 'eq))
+      (defparameter *embedded-image-strong*
+        (let ((one (ash 1 100)))
+          (make-hash-table :test 'eq :rehash-size one :rehash-threshold (/ (1- one) one))))
       (setf (gethash *embedded-image-key* *embedded-image-weak-key*) *embedded-image-graph*
             (gethash :retained-value *embedded-image-weak-value*) *embedded-image-graph*
             (gethash *embedded-image-key* *embedded-image-strong*) *embedded-image-graph*
@@ -169,6 +196,11 @@ for (const filename of [image, scripting]) {
         (eq (svref graph 2) *embedded-image-key*)
         (eq (js:hash-table-weakness *embedded-image-weak-key*) :key)
         (eq (js:hash-table-weakness *embedded-image-weak-value*) :value)
+        (= (hash-table-rehash-size *embedded-image-weak-key*) (ash 1 40))
+        (= (hash-table-rehash-threshold *embedded-image-weak-key*) 0.25d0)
+        (= (hash-table-rehash-size *embedded-image-strong*) (ash 1 100))
+        (let ((one (ash 1 100)))
+          (= (hash-table-rehash-threshold *embedded-image-strong*) (/ (1- one) one)))
         (eq (gethash *embedded-image-key* *embedded-image-weak-key*) graph)
         (eq (gethash :retained-value *embedded-image-weak-value*) graph)
         (eq (gethash *embedded-image-key* *embedded-image-strong*) graph)

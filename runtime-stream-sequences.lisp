@@ -8,12 +8,19 @@
       (array.new_fixed $objects 15
         ,@(loop for name in '(length read-byte read-char write-byte write-char write-sequence write-string write-line
                              %%stream-sequence-metadata make-hash-table gethash (setf gethash) remhash eq error)
-                for code = (cond ((eq name '%%stream-sequence-metadata)
-                                  (+ +clos-primitive-base+ (clos-primitive-op name)))
-                                 ((consp name) (- -1 (runtime-symbol-id (second name))))
-                                 (t (1+ (runtime-symbol-id name))))
-                collect `(call $node (i32.const 8) (i32.const ,code)
-                           (ref.null eq) (ref.null eq) (ref.null eq))))))))
+                collect
+                ;; The traversal passes EQ as a standard hash-table test.
+                ;; Use the same builtin objects as FUNCTION and bootstrap.
+                (cond ((eq name '%%stream-sequence-metadata)
+                       `(call $node (i32.const 8)
+                         (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op name)))
+                         (ref.null eq) (ref.null eq) (ref.null eq)))
+                      ((consp name)
+                       `(call $canonical-builtin-function
+                         (i32.const ,(runtime-symbol-id (second name))) (i32.const 1)))
+                      (t
+                       `(call $canonical-builtin-function
+                         (i32.const ,(runtime-symbol-id name)) (i32.const 0))))))))))
   #@(array.get $objects (call $vector-data (global.get $stream-sequence-functions)) (local.get $index)))
 
 (defun $stream-sequence-control-cl ()

@@ -1,5 +1,12 @@
 (in-package #:miricl-core)
 
+(defun define-hash-table-test (name predicate hash-function)
+  "Register PREDICATE and HASH-FUNCTION under NAME for future hash tables.
+The unary hash must return a stable nonnegative fixnum and agree on keys
+equivalent under the binary predicate. Tables capture both functions when
+created, and an explicit :HASH-FUNCTION overrides the registered hash."
+  (miricl::%%hash-register-test name predicate hash-function))
+
 (defvar *image-toplevel* (list nil))
 
 (miricl-js:define-import %write-image ("miriclCore" "saveImage") (:string) :string)

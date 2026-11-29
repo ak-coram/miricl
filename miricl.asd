@@ -82,6 +82,7 @@
                (:file "runtime-bits")
                (:file "runtime-byte-fields")
                (:file "runtime-hash")
+               (:file "runtime-hash-placement")
                (:file "runtime-hash-storage")
                (:file "runtime-strings")
                (:file "runtime-characters")

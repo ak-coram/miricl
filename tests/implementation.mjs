@@ -5,8 +5,9 @@
 // Hostless source evaluation uses miricl-interpreter.wasm beside IMAGE.wasm.
 const [image = 'miricl.wasm', wasi, ...extra] = process.argv.slice(2);
 if (extra.length) throw new Error('Expected [IMAGE.wasm] [WASI-REPL.wasm]');
-for (const name of ['transport', 'filesystem-archive', 'mounted-filesystem', 'dev-filesystem', 'hir-debugger', 'threads', 'package-local-nicknames', 'image-loader']) {
-  console.log(`Implementation: ${name} (${image}${name === 'threads' && wasi ? `; ${wasi}` : ''})`);
+for (const name of ['transport', 'filesystem-archive', 'mounted-filesystem', 'dev-filesystem', 'hir-debugger', 'threads', 'package-local-nicknames', 'hash-placement', 'hash-custom', 'hash-growth', 'image-loader']) {
+  const usesWasi = (name === 'threads' || name === 'hash-custom') && wasi;
+  console.log(`Implementation: ${name} (${image}${usesWasi ? `; ${wasi}` : ''})`);
   await import(`./implementation/${name}.mjs`);
 }
 console.log('Implementation checks passed.');

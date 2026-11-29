@@ -43,7 +43,10 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
   (let ((options (copy-list arguments)))
     (loop while (remf options :weakness))
     (let ((table (apply #'make-hash-table options)))
-      (when weakness (miricl::%%javascript 15 table weakness nil))
+      (when weakness
+        (when (nth-value 2 (miricl::%%hash-table-descriptor table))
+          (error "Weak hash tables require a standard test with its default hash function."))
+        (miricl::%%javascript 15 table weakness nil))
       table)))
 (defun hash-table-weakness (table)
   (check-type table hash-table)

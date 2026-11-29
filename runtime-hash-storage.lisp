@@ -82,11 +82,13 @@
     (ref.i31 (i32.const 0)) (ref.i31 (i32.const 0)))))
 
 (define-runtime-function $strong-hash-current-p
-    (($table (ref $hash-table)) ($storage :nullable-object) ($epoch :nullable-object) ($version i64))
+    (($table (ref $hash-table)) ($storage :nullable-object) ($prior :nullable-object)
+     ($epoch :nullable-object) ($version i64))
     (i32)
   #@(i32.and (i64.eq (local.get $version) (struct.get $hash-table $hash-version (local.get $table)))
     (i32.and (ref.eq (local.get $storage) (struct.get $obj $c (local.get $table)))
-      (ref.eq (local.get $epoch) (struct.get $hash-table $hash-epoch (local.get $table))))))
+      (i32.and (ref.eq (local.get $prior) (struct.get $hash-table $hash-source (local.get $table)))
+        (ref.eq (local.get $epoch) (struct.get $hash-table $hash-epoch (local.get $table)))))))
 
 (defun strong-hash-version-advance-wat (version epoch)
   ;; An old observation might survive an entire counter cycle. The unexposed
@@ -107,10 +109,11 @@
   (strong-hash-version-advance-wat '$hash-layout-version '$hash-layout-epoch))
 
 (define-runtime-function $strong-hash-checkpoint
-    (($table (ref $hash-table)) ($observed :nullable-object) ($epoch :nullable-object) ($version i64))
+    (($table (ref $hash-table)) ($observed :nullable-object) ($prior :nullable-object)
+     ($epoch :nullable-object) ($version i64))
     (i32)
   #@(call $thread-checkpoint)
-  #@(call $strong-hash-current-p (local.get $table) (local.get $observed) (local.get $epoch) (local.get $version)))
+  #@(call $strong-hash-current-p (local.get $table) (local.get $observed) (local.get $prior) (local.get $epoch) (local.get $version)))
 
 ;; Probe results are live slots, complemented insertion slots, or these
 ;; sentinels outside the private array's index range.
@@ -144,11 +147,15 @@
   #@(i32.xor (local.get $step) (i32.const -1)))
 
 (define-runtime-function $strong-hash-match
-    (($test i32) ($key :nullable-object) ($candidate :nullable-object)) (i32)
+    (($table (ref $hash-table)) ($test i32) ($key :nullable-object) ($candidate :nullable-object)) (i32)
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
     (then (return (ref.eq (local.get $key) (local.get $candidate)))))
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eql)))
     (then (return_call $eql (local.get $key) (local.get $candidate))))
+  #@(if (i32.eq (local.get $test) (i32.const ,+custom-hash-test+))
+    (then (return (i32.eqz (ref.is_null (call $hash-callback-primary
+      (struct.get $hash-table $hash-predicate (local.get $table))
+      (call $cons (local.get $key) (call $cons (local.get $candidate) (ref.null eq)))))))))
   ;; EQUAL extends EQL for selected aggregates. A float takes the EQL result.
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'equal)))
     (then
@@ -157,7 +164,8 @@
   #@(return_call $hash-key-match (local.get $test) (local.get $key) (local.get $candidate)))
 
 (define-runtime-function $strong-hash-probe-slot
-    (($table (ref $hash-table)) ($observed :nullable-object) ($epoch :nullable-object) ($version i64)
+    (($table (ref $hash-table)) ($observed :nullable-object) ($prior :nullable-object)
+     ($epoch :nullable-object) ($version i64)
      ($storage :nullable-object) ($key :nullable-object) ($hash i32) ($test i32)) (i32)
   (:locals ($descriptor (ref $objects)) ($pairs (ref $objects))
            ($controls :nullable-object) ($control-bytes (ref $array-i8-data)) ($hashes (ref $array-i64-data))
@@ -175,9 +183,9 @@
         ;; TEST=0 is reserved for a known-new mapping in a private candidate.
         (br_if $tested (i32.eqz (local.get $test)))
         (local.set $slot (i32.ctz (local.get $live)))
-        (local.set $match (call $strong-hash-match (local.get $test) (local.get $key)
+        (local.set $match (call $strong-hash-match (local.get $table) (local.get $test) (local.get $key)
           (array.get $objects (local.get $pairs) (i32.shl (local.get $slot) (i32.const 1)))))
-        (if (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $observed)
+        (if (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $observed) (local.get $prior)
           (local.get $epoch) (local.get $version)))
           (then (return (i32.const ,+strong-hash-retry+))))
         (if (local.get $match) (then (return (local.get $slot))))
@@ -198,7 +206,7 @@
     (br_if $exhausted (i32.eq (local.get $step) (local.get $capacity)))
     (if (i32.and (i32.ne (local.get $step) (i32.const 0))
           (i32.eqz (i32.and (local.get $step) (i32.const 31))))
-      (then (if (i32.eqz (call $strong-hash-checkpoint (local.get $table) (local.get $observed)
+      (then (if (i32.eqz (call $strong-hash-checkpoint (local.get $table) (local.get $observed) (local.get $prior)
           (local.get $epoch) (local.get $version)))
         (then (return (i32.const ,+strong-hash-retry+))))))
     (local.set $event (call $strong-hash-flat-event (local.get $control-bytes) (local.get $hashes)
@@ -215,9 +223,9 @@
         (then (local.set $reusable (local.get $slot)))))
       (else (if (local.get $test)
         (then
-          (local.set $match (call $strong-hash-match (local.get $test) (local.get $key)
+          (local.set $match (call $strong-hash-match (local.get $table) (local.get $test) (local.get $key)
             (array.get $objects (local.get $pairs) (i32.shl (local.get $slot) (i32.const 1)))))
-          (if (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $observed)
+          (if (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $observed) (local.get $prior)
             (local.get $epoch) (local.get $version)))
             (then (return (i32.const ,+strong-hash-retry+))))
           (if (local.get $match) (then (return (local.get $slot))))))))
@@ -228,29 +236,48 @@
 
 (define-runtime-function $strong-hash-observe
     (($key :nullable-object) ($table (ref $hash-table)) ($insert i32))
-    (:nullable-object :nullable-object i64 i32 i32 i32)
+    (:nullable-object :nullable-object :nullable-object :nullable-object i64 i32 i32 i32)
   (:locals ($storage :nullable-object) ($epoch :nullable-object) ($version i64)
-           ($test i32) ($hash i32) ($slot i32))
-  #@(local.set $test (call $id (struct.get $obj $a (local.get $table))))
+           ($prior :nullable-object) ($found :nullable-object)
+           ($old-slot i32) ($function :nullable-object) ($test i32) ($hash i32) ($slot i32))
   #@(loop $retry
+    (local.set $test (struct.get $hash-table $hash-test-kind (local.get $table)))
+    (local.set $function (struct.get $hash-table $hash-function (local.get $table)))
+    (local.set $hash (i32.const 0))
+    ;; Callback hashes never select the tiny layout. Observe the live
+    ;; backing after the callback, which can edit or replace it.
+    (if (i32.eqz (ref.is_null (local.get $function)))
+      (then (local.set $hash (call $hash-callback-code (local.get $function) (local.get $key)))))
     (local.set $storage (struct.get $obj $c (local.get $table)))
+    (local.set $prior (struct.get $hash-table $hash-source (local.get $table)))
+    (local.set $found (local.get $storage))
     (local.set $epoch (struct.get $hash-table $hash-epoch (local.get $table)))
     (local.set $version (struct.get $hash-table $hash-version (local.get $table)))
-    (local.set $hash (i32.const 0))
-    (if (if (result i32) (ref.is_null (local.get $storage))
+    (if (i32.and (ref.is_null (local.get $function))
+        (if (result i32) (ref.is_null (local.get $storage))
           (then (i32.and (local.get $insert) (i32.eqz (call $strong-hash-tiny-test-p (local.get $test)))))
           (else (i32.eqz (call $scalar-integer-p
-            (array.get $objects (call $vector-data (local.get $storage)) (i32.const 0))))))
+            (array.get $objects (call $vector-data (local.get $storage)) (i32.const 0)))))))
       (then
         (local.set $hash (call $strong-placement-hash (local.get $test) (local.get $key)))
-        (br_if $retry (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $storage)
+        (br_if $retry (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $storage) (local.get $prior)
           (local.get $epoch) (local.get $version))))))
     (local.set $slot (if (result i32) (ref.is_null (local.get $storage))
       (then (i32.const -1))
-      (else (call $strong-hash-probe-slot (local.get $table) (local.get $storage) (local.get $epoch)
+      (else (call $strong-hash-probe-slot (local.get $table) (local.get $storage) (local.get $prior) (local.get $epoch)
         (local.get $version) (local.get $storage) (local.get $key) (local.get $hash) (local.get $test)))))
-    (br_if $retry (i32.eq (local.get $slot) (i32.const ,+strong-hash-retry+))))
-  #@(local.get $storage) #@(local.get $epoch) #@(local.get $version)
+    (br_if $retry (i32.eq (local.get $slot) (i32.const ,+strong-hash-retry+)))
+    (if (i32.and (i32.lt_s (local.get $slot) (i32.const 0))
+                  (i32.eqz (ref.is_null (local.get $prior))))
+      (then
+        (local.set $old-slot (call $strong-hash-probe-slot (local.get $table) (local.get $storage)
+          (local.get $prior) (local.get $epoch) (local.get $version)
+          (local.get $prior) (local.get $key) (local.get $hash) (local.get $test)))
+        (br_if $retry (i32.eq (local.get $old-slot) (i32.const ,+strong-hash-retry+)))
+        (if (i32.ge_s (local.get $old-slot) (i32.const 0))
+          (then (local.set $slot (local.get $old-slot))
+                (local.set $found (local.get $prior)))))))
+  #@(local.get $storage) #@(local.get $prior) #@(local.get $found) #@(local.get $epoch) #@(local.get $version)
   #@(local.get $test) #@(local.get $hash) #@(local.get $slot))
 
 (define-runtime-function $strong-hash-rebuild
@@ -272,7 +299,7 @@
   #@(block $done (loop $copy
     (br_if $done (i32.eq (local.get $slot) (local.get $stop)))
     (if (i32.eqz (i32.and (local.get $slot) (i32.const 31)))
-      (then (if (i32.eqz (call $strong-hash-checkpoint (local.get $table) (local.get $source)
+      (then (if (i32.eqz (call $strong-hash-checkpoint (local.get $table) (local.get $source) (ref.null eq)
         (local.get $epoch) (local.get $version)))
         (then (return (ref.null eq))))))
     (if (call $strong-hash-live-p (local.get $controls) (local.get $slot))
@@ -284,9 +311,9 @@
           (then (call $strong-placement-hash (local.get $test) (local.get $key)))
           (else (i32.wrap_i64 (array.get $array-i64-data (local.get $hashes) (local.get $slot))))))
         (if (i32.and (local.get $tiny) (i32.eqz (call $strong-hash-current-p (local.get $table)
-          (local.get $source) (local.get $epoch) (local.get $version))))
+          (local.get $source) (ref.null eq) (local.get $epoch) (local.get $version))))
           (then (return (ref.null eq))))
-        (local.set $placement (call $strong-hash-probe-slot (local.get $table) (local.get $source)
+        (local.set $placement (call $strong-hash-probe-slot (local.get $table) (local.get $source) (ref.null eq)
           (local.get $epoch) (local.get $version) (local.get $destination)
           (local.get $key) (local.get $hash) (i32.const 0)))
         (if (i32.eq (local.get $placement) (i32.const ,+strong-hash-retry+))
@@ -306,17 +333,109 @@
   (:locals ($storage :nullable-object) ($slot i32))
   #@(call $thread-checkpoint)
   #@(call $strong-hash-observe (local.get $key) (local.get $table) (i32.const 0))
-  #@(local.set $slot) #@(drop) #@(drop) #@(drop) #@(drop) #@(local.set $storage)
+  #@(local.set $slot) #@(drop) #@(drop) #@(drop) #@(drop)
+  #@(local.set $storage) #@(drop) #@(drop)
   #@(if (i32.lt_s (local.get $slot) (i32.const 0))
     (then (return (local.get $default) (i32.const 0))))
   #@(array.get $objects (call $strong-hash-pairs (local.get $storage))
     (i32.add (i32.shl (local.get $slot) (i32.const 1)) (i32.const 1)))
   #@(i32.const 1))
 
+(defconstant +strong-hash-migration-minimum+ 128)
+(defconstant +strong-hash-migration-budget+ 32)
+
+(define-runtime-function $strong-hash-live-count (($storage :nullable-object)) (i32)
+  #@(i32.wrap_i64 (call $scalar-integer-value
+    (array.get $objects (call $vector-data (local.get $storage)) (i32.const 3)))))
+
+(define-runtime-function $strong-hash-reset-migration
+    (($table (ref $hash-table)) ($source :nullable-object)) ()
+  #@(struct.set $hash-table $hash-source (local.get $table) (local.get $source))
+  #@(struct.set $hash-table $hash-source-slot (local.get $table) (i32.const 0))
+  #@(struct.set $hash-table $hash-destination-step (local.get $table) (i32.const 0)))
+
+(define-runtime-function $strong-hash-migration-slice (($table (ref $hash-table))) (i32)
+  (:locals ($source :nullable-object) ($destination :nullable-object)
+           ($source-desc (ref $objects)) ($destination-desc (ref $objects)) ($source-pairs (ref $objects))
+           ($source-controls (ref $array-i8-data)) ($destination-controls (ref $array-i8-data))
+           ($source-hashes (ref $array-i64-data)) ($key :nullable-object) ($value :nullable-object)
+           ($slot i32) ($step i32) ($remaining i32) ($hash i64) ($mask i32)
+           ($offset i32) ($placement i32))
+  #@(local.set $source (struct.get $hash-table $hash-source (local.get $table)))
+  #@(if (ref.is_null (local.get $source)) (then (return (i32.const 0))))
+  #@(block $retire
+    (br_if $retire (i32.eqz (call $strong-hash-live-count (local.get $source))))
+    (local.set $destination (struct.get $obj $c (local.get $table)))
+    (local.set $source-desc (call $vector-data (local.get $source)))
+    (local.set $destination-desc (call $vector-data (local.get $destination)))
+    (local.set $source-controls (ref.cast (ref $array-i8-data) (call $strong-hash-array-data
+      (array.get $objects (local.get $source-desc) (i32.const 0)))))
+    (local.set $source-hashes (ref.cast (ref $array-i64-data) (call $strong-hash-array-data
+      (array.get $objects (local.get $source-desc) (i32.const 1)))))
+    (local.set $source-pairs (call $vector-data
+      (array.get $objects (local.get $source-desc) (i32.const 2))))
+    (local.set $destination-controls (ref.cast (ref $array-i8-data) (call $strong-hash-array-data
+      (array.get $objects (local.get $destination-desc) (i32.const 0)))))
+    (local.set $mask (i32.sub (array.len (local.get $destination-controls)) (i32.const 1)))
+    (local.set $slot (struct.get $hash-table $hash-source-slot (local.get $table)))
+    (local.set $step (struct.get $hash-table $hash-destination-step (local.get $table)))
+    (local.set $remaining (i32.const ,+strong-hash-migration-budget+))
+    (block $pause (loop $scan
+      (br_if $retire (i32.eq (local.get $slot) (array.len (local.get $source-controls))))
+      (br_if $pause (i32.eqz (local.get $remaining)))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+      (if (i32.gt_u (array.get_u $array-i8-data (local.get $source-controls) (local.get $slot))
+            (i32.const 1))
+        (then
+          (local.set $hash (array.get $array-i64-data (local.get $source-hashes) (local.get $slot)))
+          (loop $probe
+            (br_if $pause (i32.eqz (local.get $remaining)))
+            (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+            (local.set $placement (i32.and (local.get $mask)
+              (i32.add (i32.wrap_i64 (local.get $hash)) (local.get $step))))
+            (if (i32.gt_u (array.get_u $array-i8-data (local.get $destination-controls)
+                  (local.get $placement)) (i32.const 1))
+              (then (local.set $step (i32.add (local.get $step) (i32.const 1))) (br $probe))))
+          (local.set $offset (i32.shl (local.get $slot) (i32.const 1)))
+          (local.set $key (array.get $objects (local.get $source-pairs) (local.get $offset)))
+          (local.set $value (array.get $objects (local.get $source-pairs)
+            (i32.add (local.get $offset) (i32.const 1))))
+          ;; A place and its source value are consumed within the same
+          ;; callback-free interval. Count stays constant across the move.
+          (call $strong-hash-edited (local.get $table))
+          (call $strong-hash-layout-edited (local.get $table))
+          (drop (call $strong-hash-slot-install-cl (local.get $destination)
+            (ref.i31 (local.get $placement)) (local.get $key) (local.get $value) (call $int64 (local.get $hash))))
+          (drop (call $strong-hash-slot-remove-cl (local.get $source) (ref.i31 (local.get $slot))))))
+      (local.set $step (i32.const 0))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $scan)))
+    ;; A prior destination slot was live when skipped and can only turn
+    ;; into a tombstone. Lookup at the eventual slot retains reachability.
+    (struct.set $hash-table $hash-source-slot (local.get $table) (local.get $slot))
+    (struct.set $hash-table $hash-destination-step (local.get $table) (local.get $step))
+    (br_if $retire (i32.eqz (call $strong-hash-live-count (local.get $source))))
+    (return (i32.const 1)))
+  #@(call $strong-hash-edited (local.get $table))
+  #@(call $strong-hash-layout-edited (local.get $table))
+  #@(call $strong-hash-reset-migration (local.get $table) (ref.null eq))
+  #@(i32.const 0))
+
+(define-runtime-function $strong-hash-finish-migration (($table (ref $hash-table))) ()
+  #@(block $done (loop $continue
+    (br_if $done (i32.eqz (call $strong-hash-migration-slice (local.get $table))))
+    (br_if $done (i32.eqz (call $strong-hash-checkpoint (local.get $table)
+      (struct.get $obj $c (local.get $table))
+      (struct.get $hash-table $hash-source (local.get $table))
+      (struct.get $hash-table $hash-epoch (local.get $table))
+      (struct.get $hash-table $hash-version (local.get $table)))))
+    (br $continue))))
+
 (define-runtime-function $strong-hash-put
     (($key :nullable-object) ($table (ref $hash-table)) ($value :nullable-object))
     (:nullable-object)
-  (:locals ($source :nullable-object) ($epoch :nullable-object) ($version i64)
+  (:locals ($source :nullable-object) ($prior :nullable-object) ($found :nullable-object)
+           ($epoch :nullable-object) ($version i64) ($begin i32)
            ($destination :nullable-object) ($descriptor (ref $objects)) ($controls :nullable-object)
            ($test i32) ($hash i32) ($slot i32) ($capacity i32) ($tiny i32) ($limit i32)
            ($live i32) ($occupied i32))
@@ -324,17 +443,20 @@
   #@(loop $retry
     (call $strong-hash-observe (local.get $key) (local.get $table) (i32.const 1))
     (local.set $slot) (local.set $hash) (local.set $test)
-    (local.set $version) (local.set $epoch) (local.set $source)
+    (local.set $version) (local.set $epoch)
+    (local.set $found) (local.set $prior) (local.set $source)
     (if (i32.ge_s (local.get $slot) (i32.const 0))
       (then
         (call $strong-hash-edited (local.get $table))
-        (return (call $strong-hash-slot-replace-cl (local.get $source)
+        (return (call $strong-hash-slot-replace-cl (local.get $found)
           (ref.i31 (local.get $slot)) (local.get $value)))))
     (local.set $destination (local.get $source))
+    (local.set $begin (i32.const 0))
     (block $install
       (if (ref.is_null (local.get $source))
         (then
-          (local.set $tiny (call $strong-hash-tiny-test-p (local.get $test)))
+          (local.set $tiny (i32.and (call $strong-hash-tiny-test-p (local.get $test))
+            (ref.is_null (struct.get $hash-table $hash-function (local.get $table)))))
           (local.set $capacity (if (result i32) (local.get $tiny)
             (then (i32.const 8)) (else (call $strong-hash-initial-capacity (local.get $table)))))
           (local.set $destination (call $strong-hash-new (local.get $capacity) (local.get $tiny)))
@@ -347,33 +469,42 @@
           (local.set $capacity (call $strong-hash-initial-capacity (local.get $table)))
           (local.set $hash (call $strong-placement-hash (local.get $test) (local.get $key)))
           (br_if $retry (i32.eqz (call $strong-hash-current-p (local.get $table) (local.get $source)
-            (local.get $epoch) (local.get $version)))))
+            (local.get $prior) (local.get $epoch) (local.get $version)))))
         (else
           (local.set $capacity (call $strong-hash-capacity (local.get $source)))
           (local.set $limit (call $strong-hash-load-limit (local.get $capacity)))
           (local.set $occupied (i32.wrap_i64 (call $scalar-integer-value
             (array.get $objects (local.get $descriptor) (i32.const 4)))))
+          (if (i32.eqz (ref.is_null (local.get $prior)))
+            (then (local.set $occupied (i32.add (local.get $occupied)
+              (call $strong-hash-live-count (local.get $prior))))))
           (if (i32.ne (local.get $slot) (i32.const ,+strong-hash-full+))
             (then
               (br_if $install (i32.lt_u (local.get $occupied) (local.get $limit)))
               (br_if $install (call $strong-hash-control (local.get $controls)
                 (i32.xor (local.get $slot) (i32.const -1))))))
+          (if (i32.eqz (ref.is_null (local.get $prior)))
+            (then
+              (call $strong-hash-finish-migration (local.get $table))
+              (br $retry)))
+          (local.set $begin (i32.ge_u (local.get $capacity) (i32.const ,+strong-hash-migration-minimum+)))
           (local.set $live (i32.add (struct.get $obj $n (local.get $table)) (i32.const 1)))
           (if (i32.gt_u (local.get $live) (i32.shr_u (local.get $capacity) (i32.const 1)))
             (then
               (if (i32.lt_u (local.get $capacity) (i32.const 134217728))
                 (then (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))))
                 (else ,(wat-fail-when #@(i32.gt_u (local.get $live) (local.get $limit)) :allocation)))))))
-      (local.set $destination (call $strong-hash-rebuild (local.get $table) (local.get $source)
-        (local.get $epoch) (local.get $version) (local.get $capacity) (local.get $test)))
+      (local.set $destination (if (result (ref null eq)) (local.get $begin)
+        (then (call $strong-hash-new (local.get $capacity) (i32.const 0)))
+        (else (call $strong-hash-rebuild (local.get $table) (local.get $source)
+          (local.get $epoch) (local.get $version) (local.get $capacity) (local.get $test)))))
       (br_if $retry (ref.is_null (local.get $destination))))
     (if (i32.eqz (ref.eq (local.get $source) (local.get $destination)))
       (then
         (local.set $slot (call $strong-hash-probe-slot (local.get $table) (local.get $source)
-          (local.get $epoch) (local.get $version) (local.get $destination)
+          (local.get $prior) (local.get $epoch) (local.get $version) (local.get $destination)
           (local.get $key) (local.get $hash) (i32.const 0)))
         (br_if $retry (i32.eq (local.get $slot) (i32.const ,+strong-hash-retry+)))))
-    ;; No user code, checkpoint or reentrant import between these writes.
     (call $strong-hash-edited (local.get $table))
     (call $strong-hash-layout-edited (local.get $table))
     (drop (call $strong-hash-slot-install-cl (local.get $destination)
@@ -381,15 +512,21 @@
       (call $int64 (i64.extend_i32_u (local.get $hash)))))
     (struct.set $obj $c (local.get $table) (local.get $destination))
     (struct.set $obj $n (local.get $table)
-      (i32.add (struct.get $obj $n (local.get $table)) (i32.const 1))))
+      (i32.add (struct.get $obj $n (local.get $table)) (i32.const 1)))
+    (if (local.get $begin)
+      (then (call $strong-hash-reset-migration (local.get $table) (local.get $source))))
+    (if (i32.or (local.get $begin) (i32.eqz (ref.is_null (local.get $prior))))
+      (then (drop (call $strong-hash-migration-slice (local.get $table))))))
   #@(local.get $value))
+
 
 (define-runtime-function $strong-hash-remove
     (($key :nullable-object) ($table (ref $hash-table))) (:nullable-object)
   (:locals ($storage :nullable-object) ($slot i32))
   #@(call $thread-checkpoint)
   #@(call $strong-hash-observe (local.get $key) (local.get $table) (i32.const 0))
-  #@(local.set $slot) #@(drop) #@(drop) #@(drop) #@(drop) #@(local.set $storage)
+  #@(local.set $slot) #@(drop) #@(drop) #@(drop) #@(drop)
+  #@(local.set $storage) #@(drop) #@(drop)
   #@(if (i32.lt_s (local.get $slot) (i32.const 0))
     (then (return (ref.null eq))))
   #@(call $strong-hash-edited (local.get $table))
@@ -402,68 +539,80 @@
   #@(call $strong-hash-edited (local.get $table))
   #@(call $strong-hash-layout-edited (local.get $table))
   #@(struct.set $obj $c (local.get $table) (ref.null eq))
+  #@(call $strong-hash-reset-migration (local.get $table) (ref.null eq))
   #@(struct.set $obj $n (local.get $table) (i32.const 0))
   #@(local.get $table))
 
 (define-runtime-function $strong-hash-snapshot (($table (ref $hash-table))) ((ref null $strong-hash-scan))
-  (:locals ($storage :nullable-object))
-  #@(local.set $storage (struct.get $obj $c (local.get $table)))
   #@(if (i32.eqz (struct.get $obj $n (local.get $table)))
     (then (return (ref.null $strong-hash-scan))))
-  #@(struct.new $strong-hash-scan (local.get $table) (ref.as_non_null (local.get $storage))
+  #@(struct.new $strong-hash-scan (local.get $table)
+    (ref.as_non_null (struct.get $obj $c (local.get $table)))
+    (struct.get $hash-table $hash-source (local.get $table))
     (i32.const 0) (struct.get $hash-table $hash-layout-version (local.get $table))
     (struct.get $hash-table $hash-layout-epoch (local.get $table))))
 
 (define-runtime-function $strong-hash-scan-current-p
-    (($scan (ref $strong-hash-scan)) ($table (ref $hash-table)) ($storage :object)) (i32)
-  #@(i32.and (ref.eq (local.get $storage) (struct.get $obj $c (local.get $table)))
-    (i32.and
-      (i64.eq (struct.get $strong-hash-scan $version (local.get $scan))
-        (struct.get $hash-table $hash-layout-version (local.get $table)))
-      (ref.eq (struct.get $strong-hash-scan $epoch (local.get $scan))
-        (struct.get $hash-table $hash-layout-epoch (local.get $table))))))
+    (($scan (ref $strong-hash-scan)) ($table (ref $hash-table))) (i32)
+  #@(i32.and (ref.eq (struct.get $strong-hash-scan $storage (local.get $scan))
+               (struct.get $obj $c (local.get $table)))
+    (i32.and (ref.eq (struct.get $strong-hash-scan $prior (local.get $scan))
+               (struct.get $hash-table $hash-source (local.get $table)))
+      (i32.and
+        (i64.eq (struct.get $strong-hash-scan $version (local.get $scan))
+          (struct.get $hash-table $hash-layout-version (local.get $table)))
+        (ref.eq (struct.get $strong-hash-scan $epoch (local.get $scan))
+          (struct.get $hash-table $hash-layout-epoch (local.get $table)))))))
 
 (define-runtime-function $strong-hash-snapshot-step (($scan (ref $strong-hash-scan)))
     ((ref null $strong-hash-scan) :nullable-object :nullable-object i32)
-  (:locals ($table (ref $hash-table)) ($storage :object) ($descriptor (ref $objects))
-           ($pairs (ref $objects)) ($controls :nullable-object) ($slot i32) ($capacity i32) ($offset i32))
+  (:locals ($table (ref $hash-table)) ($destination :object) ($prior :nullable-object)
+           ($descriptor (ref $objects)) ($pairs (ref $objects)) ($next i32)
+           ($slot i32) ($boundary i32) ($capacity i32) ($offset i32))
   #@(local.set $table (struct.get $strong-hash-scan $owner (local.get $scan)))
-  #@(local.set $storage (struct.get $strong-hash-scan $storage (local.get $scan)))
   #@(block $done
-    (br_if $done (i32.eqz (call $strong-hash-scan-current-p
-      (local.get $scan) (local.get $table) (local.get $storage))))
+    (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
     (br_if $done (i32.eqz (struct.get $obj $n (local.get $table))))
-    (local.set $descriptor (call $vector-data (local.get $storage)))
-    (local.set $pairs (call $vector-data (array.get $objects (local.get $descriptor) (i32.const 2))))
-    (local.set $capacity (i32.shr_u (array.len (local.get $pairs)) (i32.const 1)))
+    (local.set $destination (struct.get $strong-hash-scan $storage (local.get $scan)))
+    (local.set $prior (struct.get $strong-hash-scan $prior (local.get $scan)))
+    (local.set $boundary (call $strong-hash-capacity (local.get $destination)))
+    (local.set $capacity (local.get $boundary))
+    (if (i32.eqz (ref.is_null (local.get $prior)))
+      (then (local.set $capacity (i32.add (local.get $capacity)
+        (call $strong-hash-capacity (local.get $prior))))))
     (loop $advance
-      (local.set $slot (struct.get $strong-hash-scan $next (local.get $scan)))
-      (br_if $done (i32.ge_u (local.get $slot) (local.get $capacity)))
-      (if (i32.eqz (i32.and (local.get $slot) (i32.const 31)))
+      (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
+      (br_if $done (i32.ge_u (local.get $next) (local.get $capacity)))
+      (if (i32.eqz (i32.and (local.get $next) (i32.const 31)))
         (then
           (call $thread-checkpoint)
-          (br_if $done (i32.eqz (call $strong-hash-scan-current-p
-            (local.get $scan) (local.get $table) (local.get $storage))))
-          ;; The same iterator may have been advanced by an interrupt.
-          ;; Read the live cursor and controls after the checkpoint.
-          (local.set $slot (struct.get $strong-hash-scan $next (local.get $scan)))
-          (br_if $done (i32.ge_u (local.get $slot) (local.get $capacity)))))
-      (local.set $controls (array.get $objects (local.get $descriptor) (i32.const 0)))
-      (struct.set $strong-hash-scan $next (local.get $scan) (i32.add (local.get $slot) (i32.const 1)))
-      (if (call $strong-hash-live-p (local.get $controls) (local.get $slot))
+          (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
+          (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
+          (br_if $done (i32.ge_u (local.get $next) (local.get $capacity)))))
+      (local.set $slot (local.get $next))
+      (local.set $descriptor (if (result (ref $objects))
+          (i32.lt_u (local.get $next) (local.get $boundary))
+        (then (call $vector-data (local.get $destination)))
+        (else
+          (local.set $slot (i32.sub (local.get $next) (local.get $boundary)))
+          (call $vector-data (local.get $prior)))))
+      (struct.set $strong-hash-scan $next (local.get $scan) (i32.add (local.get $next) (i32.const 1)))
+      (if (call $strong-hash-live-p (array.get $objects (local.get $descriptor) (i32.const 0)) (local.get $slot))
         (then
+          (local.set $pairs (call $vector-data (array.get $objects (local.get $descriptor) (i32.const 2))))
           (local.set $offset (i32.shl (local.get $slot) (i32.const 1)))
-          (return (local.get $scan)
-            (array.get $objects (local.get $pairs) (local.get $offset))
+          (return (local.get $scan) (array.get $objects (local.get $pairs) (local.get $offset))
             (array.get $objects (local.get $pairs) (i32.add (local.get $offset) (i32.const 1)))
             (i32.const 1))))
       (br $advance)))
   #@(ref.null $strong-hash-scan) #@(ref.null eq) #@(ref.null eq) #@(i32.const 0))
 
+
 (define-runtime-section strong-hash-storage-wat ()
   #@(type $strong-hash-scan (struct
     (field $owner (ref $hash-table))
     (field $storage (ref eq))
+    (field $prior (ref null eq))
     (field $next (mut i32))
     (field $version i64)
     (field $epoch (ref null eq))))
@@ -475,5 +624,6 @@
   ($strong-hash-load-limit) ($strong-hash-initial-capacity) ($strong-hash-new)
   ($strong-hash-current-p) ($strong-hash-edited) ($strong-hash-layout-edited) ($strong-hash-checkpoint)
   ($strong-hash-probe-slot) ($strong-hash-observe) ($strong-hash-rebuild)
-  ($strong-hash-lookup) ($strong-hash-put) ($strong-hash-remove) ($strong-hash-clear)
+  ($strong-hash-live-count) ($strong-hash-reset-migration) ($strong-hash-migration-slice)
+  ($strong-hash-finish-migration) ($strong-hash-lookup) ($strong-hash-put) ($strong-hash-remove) ($strong-hash-clear)
   ($strong-hash-snapshot) ($strong-hash-scan-current-p) ($strong-hash-snapshot-step))

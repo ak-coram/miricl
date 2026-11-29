@@ -1,0 +1,31 @@
+(progn
+  (defparameter *saved-custom-graph*
+    (let* ((table nil)
+           (predicate (lambda (left right)
+                        (cond ((eq left :self) (eq right table))
+                              ((eq right :self) (eq left table))
+                              (t (eql left right)))))
+           (code (lambda (key) (if (or (eq key table) (eq key :self)) 0 key))))
+      (miricl-core:define-hash-table-test 'saved-custom-name predicate code)
+      (setf table (make-hash-table :test 'saved-custom-name))
+      (setf (gethash table table) :captured
+            (gethash 12 table) predicate)
+      (vector table predicate code)))
+  (miricl-core:define-hash-table-test 'saved-custom-name 'eql 'identity)
+
+  (defun hash-custom-image-check ()
+    (let ((table (aref *saved-custom-graph* 0))
+          (predicate (aref *saved-custom-graph* 1))
+          (hash (aref *saved-custom-graph* 2))
+          (new (make-hash-table :test 'saved-custom-name))
+          (standard (make-hash-table :test #'eql)))
+      (and (eq (hash-table-test table) 'saved-custom-name)
+           (eq (gethash :self table) :captured)
+           (eq (gethash 12 table) predicate)
+           (funcall predicate :self table)
+           (= (funcall hash :self) 0)
+           (equalp new standard))))
+
+  (defun hash-custom-image-objects ()
+    (list (aref *saved-custom-graph* 0) (aref *saved-custom-graph* 2)))
+  (values))

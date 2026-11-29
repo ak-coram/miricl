@@ -179,7 +179,13 @@
         (field $size-hint (ref null eq)) (field $rehash-size (ref null eq))
         (field $rehash-threshold (ref null eq))
         (field $hash-version (mut i64)) (field $hash-epoch (mut (ref null eq)))
-        (field $hash-layout-version (mut i64)) (field $hash-layout-epoch (mut (ref null eq))))))
+        (field $hash-layout-version (mut i64)) (field $hash-layout-epoch (mut (ref null eq)))
+        (field $hash-test-kind (mut i32))
+        (field $hash-predicate (mut (ref null eq)))
+        (field $hash-function (mut (ref null eq)))
+        (field $hash-source (mut (ref null eq)))
+        (field $hash-source-slot (mut i32))
+        (field $hash-destination-step (mut i32)))))
       ;; Only vectors carry a reference array; ordinary objects keep their layout.
   #@(type $vector (sub final $obj (struct
         (field $tag i32) (field $n (mut i32)) (field $f f64)

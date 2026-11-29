@@ -91,6 +91,7 @@
       ,(integer-bits-runtime-wat)
       ,(byte-fields-runtime-wat)
       ,(hash-runtime-wat)
+      ,(hash-placement-runtime-wat)
       ,(strong-hash-storage-wat)
       ,(string-runtime-wat)
       ,(character-runtime-wat)

@@ -797,8 +797,8 @@
            ;; Hash tables: CLHS 18.2. Extended tests may invoke callbacks;
            ;; neither table identity nor a constant table value proves purity.
            ((:result-count 1 :result-type hash-table :arity (0 . nil)
-             :keywords (:test :size :rehash-size :rehash-threshold)
-             :requirements (:hash-test-designator :valid-rehash-parameters)
+             :keywords (:test :size :rehash-size :rehash-threshold :hash-function)
+             :requirements (:valid-rehash-parameters)
              :allocation :fresh :may-signal t) make-hash-table)
            ((:argument-types (t hash-table t) :keywords nil :may-signal t) gethash)
            ((:result-count 1 :arity (2 . 2) :keywords nil

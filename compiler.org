@@ -1297,57 +1297,101 @@ equivalent key. An empty slot ends the search.
 
 The owner tracks live and occupied counts, with tombstones included in
 occupancy. When a distinct insertion needs a new empty slot at the
-three-quarters occupancy limit, a private rebuild compacts the table
-at the same capacity if at most half the slots will be live. Otherwise
-it doubles capacity when the allocation bound permits. It copies flat
-entries using cached hashes. Promotion computes hashes for the live
-tiny entries. The constructor hints are stored independently of the
-backing layout, and a bounded capacity reservation uses the size hint.
+three-quarters occupancy limit, maintenance compacts the table at the
+same capacity if at most half the slots will be live. Otherwise it
+doubles capacity when the allocation bound permits. Maintenance copies
+flat entries using cached hashes. Promotion computes hashes for the
+live tiny entries. The constructor hints are stored independently of
+the backing layout, and a bounded capacity reservation uses the size hint.
 
 **** Hash and equality
 
-A 32-bit xor-and-multiply mixer produces the placement digest. Strong
-EQL and EQUAL tables apply an avalanche finalizer to floating-point
-keys so high hash bits influence the low bits that select the initial
-slot. EQ uses object identity. EQL hashes immediate and boxed integers
-from their value and uses identity information for mutable aggregate keys.
-Symbol names supply the digest for symbol keys under EQL, EQUAL, and
-EQUALP. Structural cons hashing limits both descent depth and the
-number of list cells examined at each level. EQUALP hashing normalizes
-numeric representations, folds character case, and observes active
-array contents across their supported layouts. SXHASH shares hashing
-workers and selects its own mode to retain image-independent symbol
-hashes and bounded hashing of circular structures.
+Standard table tests use private 32-bit placement digests. EQ uses object
+identity. EQL hashes immediate and boxed integers from their value and
+uses identity for mutable aggregate keys. Every standard test hashes
+symbols by their stable identity. The avalanche finalizer mixes high
+bits into the bits that select the initial slot.
+
+Structural hashing visits cons cells and vector elements in a deterministic
+order under a shared work budget. A shared subtree contributes the same
+digest as equivalent copies in those positions. EQUALP uses active vector
+lengths and elements across backing layouts, folds character case, and
+normalizes finite numeric values across representations. Numeric equality
+treats NaNs as unordered and distinguishes infinities by sign. Hashing
+those values uses fixed words, and an existing key remains reachable
+through object identity. Pathnames use a type marker. EQUALP uses
+coarse markers for structures and nested tables and samples the shape of
+higher-rank arrays. SXHASH retains its image-independent symbol hashing
+and bounded hashing of circular structures.
+
+MIRICL extends MAKE-HASH-TABLE with a custom binary :TEST and unary
+:HASH-FUNCTION. The constructor resolves function and symbol designators
+and captures the callables. The primary hash result must be a nonnegative
+fixnum, stable for an unchanged key and equal for equivalent keys. The
+placement mixer incorporates both halves of the target fixnum. A
+standard predicate can also use an explicit hash callback. Custom
+callbacks use flat probing, and a candidate for an arbitrary predicate
+always goes through that predicate.
+
+MIRICL-CORE:DEFINE-HASH-TABLE-TEST registers a predicate and hash for
+future constructors using its name. An explicit :HASH-FUNCTION overrides
+the registered hash. HASH-TABLE-TEST reports the canonical standard test
+symbol, the registered name, or the explicit custom designator.
+EQUALP compares captured predicate identities and looks up each key with
+the destination table's own hash. Mutating either table across a callback
+or checkpoint invalidates the observed comparison.
 
 **** Checkpoints, growth, and traversal
 
-A probe captures the owner's backing, mutation counter, and epoch
-identity. Flat scans read the typed backing arrays directly and stop
-at a candidate or a 32-slot boundary.
+A probe captures the owner's destination and optional source backing,
+mutation counter, and epoch identity. Flat scans read the typed
+backing arrays directly and stop at a candidate or a 32-slot boundary.
 After a checkpoint or a comparison that can reenter Lisp, the driver
 validates the observation before consuming a hit, miss, or write
 location. Invalidated probes restart against the live table.
 Slot edits, reference clearing, counts, and version updates commit
 without polling or invoking callbacks. Counter wrap establishes a fresh
-epoch. A rebuild publishes its private backing only while its source
-observation is current. Clearing detaches the backing in a bounded
-edit and leaves reclamation to GC.
+epoch.
+
+Tiny promotion and maintenance below 128 flat slots use a private
+rebuild and publish it while the source observation is current. For
+larger flat tables, the owner publishes the destination with a
+searchable source. Lookups check the destination first. Updates and
+removals use the generation containing the mapping. A distinct
+insertion goes into the destination and pays for a bounded slice of
+migration, counting source slots and destination probe steps. The
+owner can resume a long placement from a cursor. Moving a mapping
+installs it in the destination and tombstones the source in one
+commit. The occupancy limit reserves room for the remaining source
+mappings. Before an insertion exhausts this reservation, it drains
+the source in slices with checkpoints. Clearing detaches both roots
+and resets the cursors in a bounded edit.
 
 MAPHASH, WITH-HASH-TABLE-ITERATOR, LOOP, and internal traversal share
-the strong cursor. It checks the backing and layout generation,
-advances before invoking a callback, and reads each value when it
-reaches the slot. Insertion and clear advance the layout generation.
-Replacement and removal preserve later slots and allow edits to the
-current mapping. Traversal order is unspecified.
+the strong cursor. It checks both backing roots and the layout
+generation, scans both generations when present, and reads each
+value when it reaches the slot. It advances before invoking a
+callback. Insertion, migration, and clear advance the layout
+generation. Replacement and removal preserve later slots and allow
+edits to the current mapping. Traversal order is unspecified.
 
 **** Serialization
 
 Image restore validates table storage before publishing roots. It
-checks backing shapes and lengths, counts, controls, probe
-reachability, and private storage ownership. FASL reconstruction
-creates tables and populates them through the public operations,
-preserving sharing and cycles. Weak tables keep adapter-managed
-storage and stage their live entries separately during image restore.
+checks backing shapes and lengths, counts, controls, probe reachability,
+callback descriptors, and private storage ownership. A table with a live
+migration source also validates both roots, their combined occupancy
+reservation, and the cursors' placement prefix. Construction, FASL,
+and image restore share callback-free type and range checks for size
+and rehash metadata. FASL reconstruction
+reserves a table identity before attaching its captured callbacks and
+populating logical entries. This preserves sharing and cycles, including
+closures that refer back to the table. Unsupported callback objects
+produce a Lisp condition. Weak tables use the four standard predicates
+with adapter-managed storage and stage their live entries separately
+during image restore. Their adapter rechecks its backing after nested
+comparisons. Callbacks reached through the adapter follow the existing
+JavaScript suspension rules.
 
 *** Extension boundaries
 

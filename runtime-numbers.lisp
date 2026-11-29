@@ -1112,18 +1112,38 @@
     (call $negative (call $imul (call $numerator (local.get $br)) (call $denominator (local.get $ar))))))
   #@(call $value-n (local.get $difference)))
 
+(define-runtime-function $finite-float-value-p (($value f64)) (i32)
+  #@(f64.lt (f64.abs (local.get $value)) (f64.const inf)))
+
 (define-runtime-function $equal
     (($a :nullable-object) ($b :nullable-object))
     (i32)
+  (:locals ($tag-a i32) ($tag-b i32) ($float f64))
   #@(drop (call $number (local.get $a)))
   #@(drop (call $number (local.get $b)))
-  #@(if (i32.or (i32.eq (call $tag (local.get $a)) (i32.const 5))
-              (i32.eq (call $tag (local.get $b)) (i32.const 5)))
+  #@(local.set $tag-a (call $tag (local.get $a)))
+  #@(local.set $tag-b (call $tag (local.get $b)))
+  #@(if (i32.or (i32.eq (local.get $tag-a) (i32.const 5))
+              (i32.eq (local.get $tag-b) (i32.const 5)))
       (then (return (i32.and
         (call $equal (call $part (ref.as_non_null (local.get $a)) (i32.const 0))
                      (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
         (call $equal (call $part (ref.as_non_null (local.get $a)) (i32.const 1))
                      (call $part (ref.as_non_null (local.get $b)) (i32.const 1)))))))
+  ;; BITS-FLOAT can supply values outside ordinary CL arithmetic. A NaN
+  ;; is unordered, and an infinity can equal only another float of that sign.
+  #@(if (i32.or (i32.ge_u (local.get $tag-a) (i32.const 3))
+                (i32.ge_u (local.get $tag-b) (i32.const 3)))
+    (then
+      (if (i32.and (call $comparison-floatp (ref.as_non_null (local.get $a)))
+                   (call $comparison-floatp (ref.as_non_null (local.get $b))))
+        (then (return (f64.eq (call $to-float (ref.as_non_null (local.get $a)))
+                             (call $to-float (ref.as_non_null (local.get $b)))))))
+      (local.set $float (struct.get $obj $f (ref.cast (ref $obj)
+        (select (result (ref null eq)) (local.get $a) (local.get $b)
+          (i32.ge_u (local.get $tag-a) (i32.const 3))))))
+      (if (i32.eqz (call $finite-float-value-p (local.get $float)))
+        (then (return (i32.const 0))))))
   #@(i32.eqz (call $compare (local.get $a) (local.get $b))))
 
 (define-runtime-function $extremum (($args :nullable-object) ($minimum i32)) (:nullable-object)
@@ -1171,4 +1191,4 @@
   ($op) ($expt-one)
   ($comparison-floatp)
   ($compare)
-  ($equal) ($extremum) ($oddp-native))
+  ($finite-float-value-p) ($equal) ($extremum) ($oddp-native))
