@@ -487,11 +487,10 @@ of blocks that forward an inlined helper's result to a loop update. Each
 edge stores the value from its verified incoming operand, and reference
 consumers still materialize the Lisp value.
 
-Checked array snapshots can read an owned fixnum backing or flat packed
-bit storage into the integer transport. The checked integer store accepts
-exactly zero and one on its packed path. It reads and updates the live word
-after the checkpoint, preserving the neighboring bits. The general paths
-retain displacement, other array kinds, and ordinary error handling.
+Checked integer AREF and SBIT snapshots read packed slots directly. Integer
+consumers receive an i64 when the actual value fits the signed transport.
+Larger values enter the ordinary bignum continuation. Stores check the full
+logical range before updating the selected slot after the entry checkpoint.
 For an index produced by checked CHAR-CODE, the compiler can use the i32
 index convention and keep its immediate integer materialization on a miss.
 Discarded canonical CHAR stores can consume a private worker's raw character
@@ -824,16 +823,25 @@ and argument-shape checks also admit compact MAKE-ARRAY and MAKE-STRING
 paths, primary GETHASH and checked SETF GETHASH. EQL can use identity when
 proved operand types rule out its numeric and character comparisons.
 
-Proved simple-vector reads and writes can pass a scalar index to a
-specialized helper under SAFETY 0. Fixed AREF reads and writes can access
-owned rank-one numeric backing. Fixnum and double-float arrays use separate
-element kinds with the same i64 backing layout. Single-float arrays use
-binary32 backing. SHORT-FLOAT and LONG-FLOAT name the same target precisions
-as SINGLE-FLOAT and DOUBLE-FLOAT, respectively. Bounded integer element types
-within 0 through 255 upgrade to packed octets when bit storage does not
-cover them. WasmGC i8 reads zero-extend octets, and stores check the value
-before changing an element. Arithmetic on an octet uses ordinary integer
-semantics, including promotion to a bignum.
+Typed simple-vector accesses check the logical extent before narrowing the
+index for a direct array read or write. Fixed AREF reads and writes can access
+owned rank-one numeric backing. Simple specialized vectors hold an identity
+hash, logical dimension, upgraded element kind and a typed reference to a
+mutable WasmGC array of v128 blocks. Strings and bit vectors use the same
+layout for reader literals, sequence operations and array construction.
+CHARACTER slots store Unicode scalar codes in 32 bits. Float slots store
+binary32 or binary64, with SHORT-FLOAT and LONG-FLOAT mapped to those
+target precisions respectively. BIT packs 128 elements in a block.
+
+The integer kind registry describes signedness and logical width. Both byte
+families specialize power-of-two widths through 128. The signed family
+also covers each positive power of two minus one. The unsigned fixed
+points include intersections with signed ranges, down to singleton zero.
+Bounded integer intervals select the smallest covering kind. FIXNUM and
+BIT share their kinds with the corresponding byte ranges. Each element
+occupies a power-of-two slot. Wide integers use two raw i64 lanes, with
+signed extension or unsigned conversion at the Lisp boundary. Logical
+bounds exclude rounded block capacity and writes preserve adjacent slots.
 
 Fixed integer AREF and its setter share the live rank-one probe with the
 checked snapshot reader. The snapshot reader also admits each packed float
@@ -849,7 +857,9 @@ Sequence construction passes the upgraded element type to the same array
 allocator for vector results, including conversions and concatenation.
 
 A rank-one AREF followed by a single use through a bounded LOGAND mask
-can retain the checked read as a raw i64 or its original Lisp result.
+can retain the low word of the checked read or its original Lisp result.
+The sole masked consumer can read this word even for a wide integer
+outside the signed i64 range. Full-value consumers use the exact transport.
 Inline-call discovery identifies candidate bodies before the bounded
 snapshot pass checks reachability, ownership and uses.
 An explicit status distinguishes the two arms. The mask consumes the
@@ -1178,6 +1188,25 @@ entry holds the cached byte buffer, dirty flag and modification date
 beside its pathname and source text. Both subtypes have ordinary cons
 identity, traversal and mutation semantics.
 
+*** Simple vectors
+
+A simple vector with element type T is a single mutable WasmGC reference
+array. Its canonical type is a final subtype of a dedicated array root.
+Private native argument packets use a distinct final array type. A vector
+of logical length N holds its elements at offsets 0 through N−1 and its
+identity word at offset N. Allocation reserves the extra slot and leaves
+it NIL, including when the elements have a non-NIL initial value.
+
+Checked access admits the public physical type, verifies the trailer and
+checks the subscript against the logical extent. Generated typed SVREF,
+AREF and ROW-MAJOR-AREF accesses use the canonical array instructions
+after these checks. A constant record slot uses an immediate subscript.
+The cross-compiler adapts these same instructions for linked runtime
+kernels. Sequence operations, structural hashing, and Lisp object codecs
+traverse the logical elements. The saved-image codec additionally records
+the identity word as scalar metadata and restores it before hash tables
+are validated.
+
 *** Shared kernels and dispatch
 
 Sealed Common Lisp kernels implement portable runtime algorithms above
@@ -1327,8 +1356,9 @@ uses identity for mutable aggregate keys. Every standard test hashes
 symbols by their stable identity. The avalanche finalizer mixes high
 bits into the bits that select the initial slot.
 
-A fresh cons has a zero identity slot. The first identity-hash request
-takes a nonzero serial and stores it on the cons. This read and update
+A fresh cons has a zero identity slot and a fresh simple vector has a NIL
+trailer. The first identity-hash request takes a nonzero serial and stores
+it in the corresponding slot. This read and update
 contains no scheduler checkpoint or callback. Wraparound can produce
 collisions, which the table resolves with its equality test. Images
 preserve the assigned hash, serial counter and bucket placement.
@@ -1456,7 +1486,9 @@ Saved images retain reachable state, native code and captures. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. The codec shares layout descriptors, omits default
 fields and uses short scalar prefixes, compact references and packed
-byte-valued arrays. It reconstructs immutable references before dependent
+byte-valued arrays. It encodes each SIMD block as two i64 words and validates
+packed descriptor shape, character and float payloads, and block ownership
+before publishing roots. It reconstructs immutable references before dependent
 objects and fills mutable references while preserving cycles and sharing.
 Transient scheduler, decoder and executable-permission state is rebuilt
 or falls back after restoration.

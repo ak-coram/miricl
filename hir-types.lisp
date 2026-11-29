@@ -515,7 +515,7 @@ string/simple-string/sequence. Parameterized array element types are invariant."
              (cond ((eq element t) (when simple (setq mask (logior mask 256))))
                    ;; These built-in element types upgrade only within the
                    ;; target's character family. No user DEFTYPE is queried.
-                   ((member element '(character base-char standard-char))
+                   ((member element '(character base-char standard-char nil extended-char))
                     (setq mask (logior mask (if simple 1536 512)))))))
          mask))
       (otherwise 0))))

@@ -12,11 +12,11 @@
      ($fast i32) ($negate i32) ($reverse i32)) (:nullable-object)
   (:locals ($result :nullable-object))
   #@(local.set $result (call $mismatch-characters-cl (local.get $a) (local.get $b)
-    (call $vector-new (array.new_fixed $objects 6
+    (array.new_fixed $vector 7
       (call $int (local.get $first1)) (call $int (local.get $stop1))
       (call $int (local.get $first2)) (call $int (local.get $stop2))
       (call $int (i32.or (local.get $negate) (i32.shl (local.get $reverse) (i32.const 1))))
-      (call $sequence-character-fold-function (i32.eq (local.get $fast) (i32.const 3)))))))
+      (call $sequence-character-fold-function (i32.eq (local.get $fast) (i32.const 3))) (ref.null eq))))
   #@(call $clear-values) #@(local.get $result))
 
 (defun $mismatch-sequence-value-cl ()
@@ -38,10 +38,10 @@
           (local.get $fast) (local.get $negate) (local.get $reverse)))))))
   #@(call $clear-values)
   #@(call $mismatch-sequence-value-cl (local.get $a) (local.get $b) (local.get $function)
-    (call $vector-new (array.new_fixed $objects 6 (local.get $key)
+    (array.new_fixed $vector 7 (local.get $key)
       (call $int (local.get $first1)) (call $int (local.get $stop1))
       (call $int (local.get $first2)) (call $int (local.get $stop2))
-      (call $int (i32.or (local.get $negate) (i32.shl (local.get $reverse) (i32.const 1))))))))
+      (call $int (i32.or (local.get $negate) (i32.shl (local.get $reverse) (i32.const 1)))) (ref.null eq))))
 
 ;; The CL worker retains KMP for canonical equivalences only.
 (defun $search-characters-cl ()
@@ -49,14 +49,14 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$search-characters-cl 'miricl-runtime:search-character-regions))))
 
 (define-runtime-function $search-characters
-    (($pattern :digits) ($source :digits) ($first1 i32) ($stop1 i32) ($first2 i32) ($stop2 i32)
+    (($pattern :nullable-object) ($source :nullable-object) ($first1 i32) ($stop1 i32) ($first2 i32) ($stop2 i32)
      ($fold i32) ($reverse i32)) (:nullable-object)
   (:locals ($result :nullable-object))
-  #@(local.set $result (call $search-characters-cl (call $text (local.get $pattern)) (call $text (local.get $source))
-    (call $vector-new (array.new_fixed $objects 6
+  #@(local.set $result (call $search-characters-cl (local.get $pattern) (local.get $source)
+    (array.new_fixed $vector 7
       (call $int (local.get $first1)) (call $int (local.get $stop1))
       (call $int (local.get $first2)) (call $int (local.get $stop2))
-      (call $bool (local.get $reverse)) (call $sequence-character-fold-function (local.get $fold))))))
+      (call $bool (local.get $reverse)) (call $sequence-character-fold-function (local.get $fold)) (ref.null eq))))
   #@(call $clear-values) #@(local.get $result))
 
 (defun $search-sequence-value-cl ()
@@ -79,15 +79,15 @@
       (local.set $fast (call $sequence-character-kind (local.get $function)))
       (if (local.get $fast)
         (then (return (call $search-characters
-          (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $a))))
-          (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $b))))
+          (local.get $a)
+          (local.get $b)
           (local.get $first1) (local.get $stop1) (local.get $first2) (local.get $stop2)
           (i32.eq (local.get $fast) (i32.const 3)) (local.get $reverse)))))))
   #@(call $search-sequence-value-cl (local.get $a) (local.get $b) (local.get $function)
-    (call $vector-new (array.new_fixed $objects 6 (local.get $key)
+    (array.new_fixed $vector 7 (local.get $key)
       (call $int (local.get $first1)) (call $int (local.get $stop1))
       (call $int (local.get $first2)) (call $int (local.get $stop2))
-      (call $int (i32.or (local.get $negate) (i32.shl (local.get $reverse) (i32.const 1))))))))
+      (call $int (i32.or (local.get $negate) (i32.shl (local.get $reverse) (i32.const 1)))) (ref.null eq))))
 
 ;; Both sequence bounds are validated even when an empty region determines
 ;; the result. SEEN distinguishes missing bounds from explicit NIL starts.

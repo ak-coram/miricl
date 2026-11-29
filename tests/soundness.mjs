@@ -81,39 +81,47 @@ try {
     const numericCheck = source => assert.equal(numeric.evaluate(source, {eof: true}).output, 'T\n', source);
     try {
       numeric.evaluate('(setq miricl-compiler:*compile-evaluations* nil) (values)', {eof: true});
-      numericCheck(`(and
-        (every (lambda (type) (eq (upgraded-array-element-type type) 'fixnum))
-          '(fixnum (signed-byte 8) (signed-byte 64) (unsigned-byte 63)
-            (or bit (signed-byte 8))))
-        (every (lambda (type) (equal (upgraded-array-element-type type) '(unsigned-byte 8)))
-          '((unsigned-byte 8) (member 0 2) (or bit (integer 2 5)) (and fixnum (integer 2 5))))
-        (eq (upgraded-array-element-type '(unsigned-byte 1)) 'bit)
-        (eq (upgraded-array-element-type '(unsigned-byte 64)) t)
-        (eq (upgraded-array-element-type '(and (member 0 :non-integer) integer)) 'bit)
-        (eq (upgraded-array-element-type '(and (or bit character) integer)) 'bit)
-        (eq (upgraded-array-element-type (cons 'or (make-list 9000 :initial-element 'fixnum))) 'fixnum)
-        (eq (upgraded-array-element-type
-              (cons 'or (make-list 9000 :initial-element '(signed-byte 8)))) 'fixnum)
-        (every (lambda (type)
-          (equal (upgraded-array-element-type (list 'or type type))
-              (upgraded-array-element-type type)))
-          '((signed-byte 64) (unsigned-byte 63) (unsigned-byte 64)
-            (unsigned-byte 1) (integer 0 1) (integer (0) (3))))
-        (eq (upgraded-array-element-type
-              '(and (signed-byte 8) (integer 0 1))) 'bit)
-        (eq (upgraded-array-element-type
-              '(and (member 0 #\\a) integer)) 'bit)
-        (eq (upgraded-array-element-type
-              '(or character (unsigned-byte 1))) t)
-        (eq (upgraded-array-element-type
-              (list 'and (cons 'or (make-list 9000 :initial-element '(eql 2))) 'fixnum)) 'fixnum)
-        (let ((array (make-array 1 :element-type '(signed-byte 8) :initial-element 127)))
-          (and (eq (array-element-type array) 'fixnum)
-            (= (setf (aref array 0) 1000) 1000)
-            (= (aref array 0) 1000)
-            (handler-case
-              (progn (make-array 1 :element-type '(signed-byte 8) :initial-element 128) nil)
-              (type-error () t)))))`);
+      numericCheck(`(flet ((upgrade= (type reference)
+                        (equal (upgraded-array-element-type type)
+                               (upgraded-array-element-type reference))))
+        (and
+          (every (lambda (type) (upgrade= type 'fixnum)) '(fixnum (signed-byte 64)))
+          (every (lambda (type) (upgrade= type '(signed-byte 8)))
+                 '((signed-byte 8) (or bit (signed-byte 8))))
+          (upgrade= '(member 0 2) '(unsigned-byte 2))
+          (upgrade= '(or bit (integer 2 5)) '(unsigned-byte 3))
+          (upgrade= '(and fixnum (integer 2 5)) '(unsigned-byte 3))
+          (eq (upgraded-array-element-type '(unsigned-byte 1)) 'bit)
+          (equal (upgraded-array-element-type '(unsigned-byte 64)) '(unsigned-byte 64))
+          (upgrade= '(and (member 0 :non-integer) integer) '(integer 0 0))
+          (eq (upgraded-array-element-type '(and (member 0 3 :x) (integer 1 2))) nil)
+          (upgrade= '(and (member 0 3 :x) (member 1 3 :y) integer) '(eql 3))
+          (upgrade= '(and (or bit character) integer) 'bit)
+          (upgrade= (cons 'or (make-list 9000 :initial-element 'fixnum)) 'fixnum)
+          (upgrade= (cons 'or (make-list 9000 :initial-element '(signed-byte 8))) '(signed-byte 8))
+          (every (lambda (type) (upgrade= (list 'or type type) type))
+                 '((signed-byte 64) (unsigned-byte 63) (unsigned-byte 64)
+                   (unsigned-byte 1) (integer 0 1) (integer (0) (3))))
+          (upgrade= '(and (signed-byte 8) (integer 0 1)) 'bit)
+          (upgrade= '(and (member 0 #\\a) integer) '(integer 0 0))
+          (upgrade= '(and (signed-byte 1) bit) '(integer 0 0))
+          (upgrade= '(and (signed-byte 127) (unsigned-byte 128)) '(unsigned-byte 126))
+          (upgrade= '(or (signed-byte 127) (unsigned-byte 127)) '(signed-byte 128))
+          (eq (upgraded-array-element-type '(or character (unsigned-byte 1))) t)
+          (eq (upgraded-array-element-type '(double-float (0d0) 0d0)) nil)
+          (eq (upgraded-array-element-type
+                (list 'and (cons 'or (make-list 9000 :initial-element '(eql 2))) 'fixnum)) 'fixnum)
+          (let ((array (make-array 1 :element-type '(signed-byte 8) :initial-element 127)))
+            (and (equal (array-element-type array) '(signed-byte 8))
+                 (= (setf (aref array 0) -128) -128)
+                 (every (lambda (invalid)
+                          (handler-case (progn (setf (aref array 0) invalid) nil)
+                            (type-error () (= (aref array 0) -128))))
+                        '(-129 128 1000))
+                 (= (setf (aref array 0) 127) (aref array 0) 127)
+                 (handler-case
+                     (progn (make-array 1 :element-type '(signed-byte 8) :initial-element 128) nil)
+                   (type-error () t))))))`);
       for (const safety of [0, 1, 3]) {
         numericCheck(`(let* ((values '(0 -1 -9223372036854775808 9223372036854775807 9007199254740993))
             (array (make-array (length values) :element-type 'fixnum :initial-contents values))
@@ -196,9 +204,13 @@ try {
               (type-error () (= (aref *soundness-byte-view* 1) 255)))
             (handler-case (progn (funcall shift *soundness-byte-view* 80 t) nil)
               (type-error () (= (aref *soundness-byte-view* 1) 255))))))`);
+      await numeric.mountFile('/packed-vectors.lisp',
+        await fs.readFile(new URL('./fixtures/packed-vectors.lisp', import.meta.url), 'utf8'));
+      numericCheck('(load "/packed-vectors.lisp")');
       const restored = await Miricl.instantiate(numeric.saveImage());
       try {
         assert.equal(restored.evaluate(`(and
+          (cl-user::check-packed-round-trip)
           (eq (array-element-type *soundness-fixnum-base*) 'fixnum)
           (eq (array-displacement *soundness-fixnum-view*) *soundness-fixnum-base*)
           (= (aref *soundness-fixnum-view* 0) -9223372036854775808)
@@ -1022,6 +1034,37 @@ try {
     }, error => error.code > 0 && error.message.length > 0);
     recover();
   };
+  // Build public arrays independently of the runtime, including physical
+  // shapes that a Lisp constructor cannot produce.
+  const publicVector = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [3, 0x50, 0, 0x5e, 0x6d, 1, 0x4f, 1, 0, 0x5e, 0x6d, 1,
+      0x60, 2, 0x7f, 0x6f, 1, 0x6f]),
+    ...section(3, [1, 2]), ...section(7, [1, 4, 109, 97, 107, 101, 0, 0]),
+    ...section(10, [1, ...body([0x20, 1, 0xfb, 0x1a, 0xfb, 0x17, 0x6d,
+      0x20, 0, 0xfb, 6, 1, 0xfb, 0x1b, 0x0b])]),
+  ]))).exports.make;
+  const vectorType = vm.vm['core-vector-type'].value;
+  const emptyVector = publicVector(1, null);
+  assert.equal(vm.vm['core-object-type'](emptyVector), vectorType);
+  assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
+  for (const invalid of [publicVector(0, null), publicVector(1, 0), publicVector(1, packets.empty())])
+    rejectPacketOperation(() => vm.vm['native-vector-length-inline'](invalid));
+  rejectPacketOperation(() => vm.vm[`core-read:${vectorType}`](emptyVector, 0));
+  rejectPacketOperation(() => vm.vm[`core-set:${vectorType}`](emptyVector, 0, elements[0]));
+  rejectPacketOperation(() => vm.vm['native-vector-length-inline'](packets.empty()));
+  assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
+  check(`(let ((read-slot (compile-native '(lambda (v i) (declare (type simple-vector v) (type fixnum i))
+                                           (svref v i))))
+               (write-slot (compile-native '(lambda (v i x) (declare (type simple-vector v) (type fixnum i))
+                                            (setf (svref v i) x)))))
+           (every (lambda (v)
+                    (let ((n (length v)))
+                      (and (handler-case (progn (funcall read-slot v n) nil) (error () t))
+                           (handler-case (progn (funcall write-slot v n :bad) nil) (error () t))
+                           (or (zerop n) (and (eq (funcall write-slot v 0 :ok) :ok)
+                                             (eq (funcall read-slot v 0) :ok))))))
+                  (list (vector) (vector nil))))`);
   const workLimit = vm.vm['native-work-limit'];
   const workComplete = vm.vm['native-work-complete'];
   for (const invalid of [0, -1, 0x7fffffff]) {
@@ -1258,13 +1301,17 @@ try {
     return copy;
   };
   const rank1FlatString = rank1Value('(copy-seq "abc")'), rank1FlatBits = rank1Value('(copy-seq #*010)');
-  const rank1BrokenString = rank1Clone(rank1FlatString, fields => {fields[3] = null;});
-  const rank1ShortBits = rank1Clone(rank1FlatBits, fields => {fields[1] = 33;});
-  const rank1BrokenBits = rank1Clone(rank1FlatBits, fields => {fields[3] = null;});
+  const packedType = vm.vm['core-object-type'](rank1FlatString);
+  const packedReader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${packedType}:`));
+  const packedBlocks = array => vm.vm[packedReader](array)[3];
+  const emptyBlocks = packedBlocks(rank1Value('(make-string 0)'));
+  const rank1BrokenString = rank1Clone(rank1FlatString, fields => {fields[3] = emptyBlocks;});
+  const rank1ShortBits = rank1Clone(rank1FlatBits, fields => {fields[1] = 129;});
+  const rank1BrokenBits = rank1Clone(rank1FlatBits, fields => {fields[3] = emptyBlocks;});
   for (const [array, index, value] of [
     [rank1BrokenString, rank1Index, rank1Value('#\\z')],
     [rank1BrokenString, rank1Value('-1'), rank1Value('#\\z')],
-    [rank1ShortBits, rank1Value('32'), rank1Value('1')],
+    [rank1ShortBits, rank1Value('128'), rank1Value('1')],
     [rank1BrokenBits, rank1Index, rank1Value('1')],
     [rank1Value('""'), rank1Value('0'), rank1Value('#\\a')],
     [rank1Value('#*'), rank1Value('0'), rank1Value('1')],
@@ -1289,12 +1336,9 @@ try {
   rejectPacketOperation(() => vm.vm['native-call3'](rank1Svset, rank1New, rank1Numeric, rank1Index));
   const rank1Type = vm.vm['core-object-type'](rank1Numeric);
   const rank1Reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${rank1Type}:`));
-  const rank1Private = vm.vm[rank1Reader](rank1Numeric).find(value => {
-    if (value === null || typeof value !== 'object') return false;
-    const type = vm.vm['core-object-type'](value);
-    return Object.keys(vm.vm).some(name => name.startsWith(`core-array:${type}:l`));
-  });
-  assert.ok(rank1Private, 'The fixture includes the actual private i64 array payload.');
+  const rank1Private = packedBlocks(rank1FlatBits);
+  const rank1BackingSlot = vm.vm[rank1Reader](rank1View).indexOf(rank1Base);
+  assert.notEqual(rank1BackingSlot, -1, 'The displaced view stores its immediate target.');
   const rawHashGet = vm.vm['native-gethash-inline'];
   const rawHashPrimary = vm.vm['native-gethash-primary-inline'];
   const rawHashSet = vm.vm['native-puthash-inline'];
@@ -1338,7 +1382,6 @@ try {
     rejectPacketOperation(() => vm.vm['native-call1'](cursorWalk, malformedCursor));
     assert.equal(vm.vm['native-call1'](cursorWalk, healthyCursor), cursorTerminal);
   }
-  const rank1BackingSlot = vm.vm[rank1Reader](rank1Numeric).indexOf(rank1Private);
   for (const [kind, precision, marker] of [['double-float', 4, 'd'], ['single-float', 3, 'f']]) {
     const readFloat = (array, index) => vm.vm['native-aref-float-snapshot'](array, null, index, 1, precision);
     const floatFlow = (op, ...args) => vm.vm['native-float-flow'](op, precision, ...args);
@@ -1363,15 +1406,15 @@ try {
   }
   for (const kind of ['(unsigned-byte 8)', 'single-float']) {
     const array = rank1Value(`(make-array 1 :element-type '${kind})`);
-    const privateBacking = vm.vm[rank1Reader](array)[rank1BackingSlot];
+    const privateBacking = packedBlocks(array);
     rejectPacketOperation(() => vm.vm['native-aref-snapshot64'](privateBacking, 0n));
-    const malformed = rank1Clone(array, fields => {fields[rank1BackingSlot] = rank1Private;});
+    const malformed = rank1Clone(array, fields => {fields[3] = emptyBlocks;});
     rejectPacketOperation(() => rank1ReadRaw(malformed, 0n));
   }
-  const rank1ShortBacking = vm.vm[rank1Reader](rank1Value("(make-array 1 :element-type 'fixnum)"))[rank1BackingSlot];
+  const rank1ShortBacking = rank1Value("(make-array 1 :element-type 'fixnum)");
   const rank1BrokenNumeric = rank1Clone(rank1Numeric, fields => {fields[rank1BackingSlot] = rank1ShortBacking;});
   const rank1WrongNumericBacking = rank1Clone(rank1Numeric, fields => {fields[rank1BackingSlot] = rank1Base;});
-  const rank1FalseHeaders = [34, 35].map(tag => rank1Clone(rank1FlatString, fields => {
+  const rank1FalseHeaders = [10, 34, 35, 36].map(tag => rank1Clone(rank1Value('(make-pathname :name "fixture")'), fields => {
     fields[0] = (fields[0] & ~63) | tag;
   }));
   // A zero-offset view exposes index zero of malformed backing unless the
@@ -1496,6 +1539,14 @@ try {
   const scalarInput = rank1Value('(make-array 2 :initial-contents (list 512 753))');
   const scalarCall = vm.vm['native-scalar-call2'];
   assert.deepEqual(scalarCall(scalarReader, scalarInput, rank1Index), [241n, 1, null]);
+  for (const [type, value, expected] of [
+    ['unsigned-byte', '(+ (ash 1 126) (ash 1 63) 173)', 173n],
+    ['signed-byte', '(- 83 (ash 1 125))', 83n],
+  ]) {
+    const wide = rank1Value(`(make-array 2 :element-type '(${type} 128) :initial-element ${value})`);
+    assert.deepEqual(scalarCall(scalarReader, wide, rank1Index), [expected, 1, null]);
+    rank1Equal(rank1ReadRaw(wide, 1n), rank1Value(value));
+  }
   const copiedReader = rank1Clone(scalarReader, () => {});
   const [, admitted, ordinary] = scalarCall(copiedReader, scalarInput, rank1Index);
   assert.equal(admitted, 0);
@@ -1916,12 +1967,12 @@ try {
       rejectPacketOperation(() => lookupLiteral(setterOwner, index));
       assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
     }
-    const poolData = coreFields(literalPool).values.at(-1);
+    const setLiteral = vm.vm[`core-set:${vm.vm['core-object-type'](literalPool)}`];
     for (const invalid of [packets.empty(), digits]) {
-      packets.set(poolData, 0, invalid);
+      setLiteral(literalPool, 0, invalid);
       rejectPacketOperation(() => lookupLiteral(setterOwner, 0));
       rejectPacketOperation(() => vm.vm['native-argument'](literalPool, 0));
-      packets.set(poolData, 0, setterName);
+      setLiteral(literalPool, 0, setterName);
       assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
       assert.equal(vm.vm['native-argument'](literalPool, 0), setterName);
     }

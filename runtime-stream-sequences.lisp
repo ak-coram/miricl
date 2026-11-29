@@ -4,8 +4,7 @@
 
 (define-runtime-function $stream-sequence-function (($index i32)) (:nullable-object)
   #@(if (ref.is_null (global.get $stream-sequence-functions))
-    (then (global.set $stream-sequence-functions (call $vector-new
-      (array.new_fixed $objects 15
+    (then (global.set $stream-sequence-functions (array.new_fixed $vector 16
         ,@(loop for name in '(length read-byte read-char write-byte write-char write-sequence write-string write-line
                              %%stream-sequence-metadata make-hash-table gethash (setf gethash) remhash eq error)
                 collect
@@ -20,8 +19,8 @@
                          (i32.const ,(runtime-symbol-id (second name))) (i32.const 1)))
                       (t
                        `(call $canonical-builtin-function
-                         (i32.const ,(runtime-symbol-id name)) (i32.const 0))))))))))
-  #@(array.get $objects (call $vector-data (global.get $stream-sequence-functions)) (local.get $index)))
+                         (i32.const ,(runtime-symbol-id name)) (i32.const 0))))) (ref.null eq)))))
+  #@(array.get $vector (call $vector-data (global.get $stream-sequence-functions)) (local.get $index)))
 
 (defun $stream-sequence-control-cl ()
   (runtime-function-definition '$stream-sequence-control-cl
@@ -42,7 +41,7 @@
 ;; MODE: READ-SEQUENCE=0, WRITE-SEQUENCE=1, WRITE-STRING=2, WRITE-LINE=3.
 (define-runtime-function $stream-sequence-arguments
     (($args :nullable-object) ($mode i32)) (:nullable-object :nullable-object i32 i32)
-  (:locals ($saved :nullable-object) ($count i32) ($packet :nullable-object) ($data (ref $objects)))
+  (:locals ($saved :nullable-object) ($count i32) ($packet :nullable-object) ($data (ref $vector)))
   #@(local.set $saved (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
   #@(block $failed (try_table (catch $transfer $failed)
@@ -56,10 +55,10 @@
     (local.set $data (call $vector-data (local.get $packet)))
     (global.set $extra-values (local.get $saved))
     (global.set $value-count (local.get $count))
-    (return (array.get $objects (local.get $data) (i32.const 0))
-      (array.get $objects (local.get $data) (i32.const 1))
-      (call $natural-count (array.get $objects (local.get $data) (i32.const 2)))
-      (call $natural-count (array.get $objects (local.get $data) (i32.const 3))))))
+    (return (array.get $vector (local.get $data) (i32.const 0))
+      (array.get $vector (local.get $data) (i32.const 1))
+      (call $natural-count (array.get $vector (local.get $data) (i32.const 2)))
+      (call $natural-count (array.get $vector (local.get $data) (i32.const 3))))))
   #@(global.set $extra-values (local.get $saved))
   #@(global.set $value-count (local.get $count))
   #@(throw $transfer))
@@ -80,7 +79,7 @@
     (then
       (if (i32.eq (call $tag (local.get $sequence)) (i32.const 10))
         (then (if (i32.and (i32.eqz (local.get $first))
-                    (i32.eq (local.get $count) (array.len (struct.get $obj $digits (ref.cast (ref $obj) (local.get $sequence))))))
+                    (i32.eq (local.get $count) (call $simple-string-length (local.get $sequence))))
           (then (return (local.get $sequence))))))
       (return (call $subsequence-native (local.get $sequence) (call $int (local.get $first))
         (call $int (i32.add (local.get $first) (local.get $count))) (ref.null eq) (i32.const 0)))))
@@ -116,9 +115,9 @@
         (i32.add (local.get $from) (i32.sub (local.get $stop) (local.get $first))))))
     (drop (call $stream-sequence-function (i32.const 0)))
     (local.set $result (call $stream-sequence-transfer-cl (local.get $sequence) (local.get $peer)
-      (call $vector-new (array.new_fixed $objects 5
+      (array.new_fixed $vector 6
         (call $int (local.get $first)) (call $int (local.get $stop)) (call $int (local.get $from))
-        (call $int (local.get $mode)) (call $bool (local.get $binary))))
+        (call $int (local.get $mode)) (call $bool (local.get $binary)) (ref.null eq))
       (global.get $stream-sequence-functions)))
     (global.set $extra-values (local.get $saved))
     (global.set $value-count (local.get $count))
@@ -141,10 +140,10 @@
 (define-runtime-function $stream-forward-overlap
     (($target :nullable-object) ($source :nullable-object) ($to i32) ($from i32) ($count i32)) (i32)
   #@(if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
-  #@(block $target-done (loop $target (br_if $target-done (i32.ne (call $tag (local.get $target)) (i32.const 35)))
+  #@(block $target-done (loop $target (br_if $target-done (i32.eqz (ref.test (ref $array) (local.get $target))))
     (local.set $to (i32.add (local.get $to) (struct.get $array $offset (ref.cast (ref $array) (local.get $target)))))
     (local.set $target (struct.get $obj $a (ref.cast (ref $obj) (local.get $target)))) (br $target)))
-  #@(block $source-done (loop $source (br_if $source-done (i32.ne (call $tag (local.get $source)) (i32.const 35)))
+  #@(block $source-done (loop $source (br_if $source-done (i32.eqz (ref.test (ref $array) (local.get $source))))
     (local.set $from (i32.add (local.get $from) (struct.get $array $offset (ref.cast (ref $array) (local.get $source)))))
     (local.set $source (struct.get $obj $a (ref.cast (ref $obj) (local.get $source)))) (br $source)))
   #@(i32.and (ref.eq (local.get $target) (local.get $source))
@@ -171,8 +170,8 @@
       (drop (call $gray-call (select (i32.const 24) (i32.const 26)
           (i32.eq (local.get $mode) (i32.const 1)))
         (local.get $stream) (local.get $sequence)
-        (call $vector-new (array.new_fixed $objects 2 (call $int (local.get $first))
-          (call $int (i32.add (local.get $first) (local.get $count)))))))
+        (array.new_fixed $vector 3 (call $int (local.get $first))
+          (call $int (i32.add (local.get $first) (local.get $count))) (ref.null eq))))
       (if (i32.eq (local.get $mode) (i32.const 3))
         (then (drop (call $gray-call (i32.const 27) (local.get $stream) (ref.null eq) (ref.null eq)))))
       (call $clear-values) (return)))
@@ -195,7 +194,7 @@
 ;; detection; leaf output delegates platform emission and existing CL workers.
 (define-runtime-function $stream-sequence-metadata
     (($stream :nullable-object) ($selector i32) ($packet :nullable-object)) (:nullable-object)
-  (:locals ($kind i32) ($children :nullable-object) ($data (ref $objects))
+  (:locals ($kind i32) ($children :nullable-object) ($data (ref $vector))
            ($sequence :nullable-object) ($first i32) ($count i32) ($mode i32))
   #@(if (i32.eqz (call $streamp (local.get $stream)))
     (then (call $list-type-error (local.get $stream) (i32.const ,(runtime-symbol-id 'stream)))))
@@ -242,17 +241,17 @@
   #@(if (i32.ne (call $tag (local.get $packet)) (i32.const 34))
     (then (call $list-type-error (local.get $packet) (i32.const ,(runtime-symbol-id 'simple-vector)))))
   #@(local.set $data (call $vector-data (local.get $packet)))
-  #@(if (i32.ne (array.len (local.get $data)) (i32.const 4))
+  #@(if (i32.ne (call $vector-length (local.get $data)) (i32.const 4))
     (then (call $type-fail (local.get $packet)
       (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
         (call $cons (call $int (i32.const 4)) (ref.null eq)))
       (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $sequence (array.get $objects (local.get $data) (i32.const 0)))
-  #@(local.set $first (call $sequence-index (array.get $objects (local.get $data) (i32.const 1))))
-  #@(local.set $count (call $sequence-index (array.get $objects (local.get $data) (i32.const 2))))
-  #@(local.set $mode (call $bounded-index (array.get $objects (local.get $data) (i32.const 3)) (i32.const 3)))
+  #@(local.set $sequence (array.get $vector (local.get $data) (i32.const 0)))
+  #@(local.set $first (call $sequence-index (array.get $vector (local.get $data) (i32.const 1))))
+  #@(local.set $count (call $sequence-index (array.get $vector (local.get $data) (i32.const 2))))
+  #@(local.set $mode (call $bounded-index (array.get $vector (local.get $data) (i32.const 3)) (i32.const 3)))
   #@(if (i32.eqz (local.get $mode))
-    (then (call $type-fail (array.get $objects (local.get $data) (i32.const 3))
+    (then (call $type-fail (array.get $vector (local.get $data) (i32.const 3))
       (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
         (call $cons (call $int (i32.const 1)) (call $cons (call $int (i32.const 3)) (ref.null eq))))
       (i32.const ,(runtime-error-code :expected-designator)))))
@@ -290,8 +289,8 @@
       (else
         (drop (call $stream-sequence-function (i32.const 0)))
         (drop (call $stream-broadcast-sequence-cl (local.get $sequence) (local.get $stream)
-          (call $vector-new (array.new_fixed $objects 4 (local.get $sequence)
-            (call $int (local.get $first)) (call $int (local.get $count)) (call $int (local.get $mode))))
+          (array.new_fixed $vector 5 (local.get $sequence)
+            (call $int (local.get $first)) (call $int (local.get $count)) (call $int (local.get $mode)) (ref.null eq))
           (global.get $stream-sequence-functions)))))
     (global.set $extra-values (local.get $saved))
     (global.set $value-count (local.get $saved-count))
@@ -312,7 +311,7 @@
       (if (call $gray-p (local.get $stream))
         (then
           (local.set $value (call $gray-call (i32.const 23) (local.get $stream) (local.get $sequence)
-            (call $vector-new (array.new_fixed $objects 2 (call $int (local.get $first)) (call $int (local.get $stop))))))
+            (array.new_fixed $vector 3 (call $int (local.get $first)) (call $int (local.get $stop)) (ref.null eq))))
           (drop (call $bounded-index (local.get $value) (local.get $stop)))
           (call $clear-values) (return (local.get $value))))
       (if (i32.ne (call $tag (local.get $stream)) (i32.const 39))

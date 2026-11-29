@@ -82,7 +82,7 @@
 (define-runtime-function $filesystem-result
     (($op i32) ($path externref) ($length i32) ($date f64) ($previous externref)) (externref)
   (:export-raw "filesystem-result")
-  (:locals ($value :nullable-object) ($name :nullable-object) ($prefix :digits) ($child :digits)
+  (:locals ($value :nullable-object) ($name :nullable-object) ($prefix :nullable-object) ($child :nullable-object)
            ($joined :digits) ($end i32))
   #@(local.set $value (ref.cast (ref null eq) (any.convert_extern (local.get $path))))
   #@(if (i32.eqz (local.get $op))
@@ -93,12 +93,12 @@
     (then (return (extern.convert_any (call $filesystem-file
       (local.get $value) (local.get $length) (local.get $date))))))
   #@(local.set $name (call $decode-text (global.get $cursor) (local.get $length)))
-  #@(local.set $child (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $name)))))
-  #@(local.set $prefix (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $value)))))
+  #@(local.set $child (local.get $name))
+  #@(local.set $prefix (local.get $value))
   #@(local.set $end (call $path-directory-end (local.get $prefix)))
-  #@(local.set $joined (array.new_default $digits (i32.add (local.get $end) (array.len (local.get $child)))))
-  #@(array.copy $digits $digits (local.get $joined) (i32.const 0) (local.get $prefix) (i32.const 0) (local.get $end))
-  #@(array.copy $digits $digits (local.get $joined) (local.get $end) (local.get $child) (i32.const 0) (array.len (local.get $child)))
+  #@(local.set $joined (array.new_default $digits (i32.add (local.get $end) (call $simple-string-length (local.get $child)))))
+  #@(call $copy-string-digits (local.get $joined) (i32.const 0) (local.get $prefix) (i32.const 0) (local.get $end))
+  #@(call $copy-string-digits (local.get $joined) (local.get $end) (local.get $child) (i32.const 0) (call $simple-string-length (local.get $child)))
   #@(extern.convert_any (call $cons
     (call $cons (call $text (local.get $joined)) (call $bool (f64.eq (local.get $date) (f64.const 2))))
     (ref.cast (ref null eq) (any.convert_extern (local.get $previous))))))

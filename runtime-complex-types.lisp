@@ -45,12 +45,12 @@
     (then
       (local.set $class (call $subtype-class (local.get $type)))
       (if (ref.is_null (local.get $class)) (then (return (ref.null eq))))
-      (return (call $vector-new (array.new_fixed $objects 3 (local.get $class)
+      (return (array.new_fixed $vector 4 (local.get $class)
         (call $car (call $property-cell
           (struct.get $obj $b (ref.cast (ref $obj) (call $named-class (call $symbol (i32.const ,(runtime-symbol-id 'complex))))))
           ,(clos-library-reference :cpl)))
         (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
-          ,(clos-library-reference :finalized))))))))
+          ,(clos-library-reference :finalized))) (ref.null eq)))))
   ;; Proof requests carry (target . environment), preserving arbitrary target
   ;; environment objects without inspecting their representation.
   (wat-fail-when #@(i32.ne (call $tag (local.get $argument)) (i32.const 7)) :malformed-type)
@@ -71,13 +71,13 @@
   #@(block $failed (try_table (catch $transfer $failed)
     (call $check-type-control-structure (local.get $a))
     (if (i32.eq (local.get $mode) (i32.const 1))
-      (then (call $check-type-control-structure (array.get $objects (call $vector-data (local.get $b)) (i32.const 0)))))
+      (then (call $check-type-control-structure (array.get $vector (call $vector-data (local.get $b)) (i32.const 0)))))
     (local.set $result (if (result (ref null eq)) (i32.eqz (local.get $mode))
       (then (call $int (call $complex-type-mask-native (local.get $a) (local.get $b))))
       (else (if (result (ref null eq)) (i32.eq (local.get $mode) (i32.const 1))
         (then (call $int (call $complex-subtype-native (local.get $a)
-          (array.get $objects (call $vector-data (local.get $b)) (i32.const 0))
-          (array.get $objects (call $vector-data (local.get $b)) (i32.const 1)))))
+          (array.get $vector (call $vector-data (local.get $b)) (i32.const 0))
+          (array.get $vector (call $vector-data (local.get $b)) (i32.const 1)))))
         (else (call $upgraded-complex-part-native (local.get $a) (local.get $b)))))))
     (global.set $extra-values (local.get $saved)) (global.set $value-count (local.get $count))
     (return (local.get $result))))

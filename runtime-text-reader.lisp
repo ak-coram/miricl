@@ -317,7 +317,7 @@
   #@(local.set $old-stream (global.get $reader-stream))
   #@(local.set $stream (local.get $old-stream))
   #@(if (ref.is_null (local.get $stream))
-    (then (local.set $stream (call $make-input-stream (call $text (global.get $source))
+    (then (local.set $stream (call $make-input-stream (global.get $source)
       (call $int (global.get $source-position)) (call $int (global.get $source-end))))))
   #@(if (i32.eq (call $tag (local.get $stream)) (i32.const 39))
     (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (global.get $source-position))))

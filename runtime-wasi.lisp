@@ -204,7 +204,7 @@
           (br $handled)))
       ;; Boundary errors and transfers from terminal I/O share this recovery path.
       (call $unwind)
-      (global.set $source (array.new_default $digits (i32.const 0)))
+      (global.set $source (ref.null eq))
       (global.set $source-end (i32.const 0))
       (global.set $cursor (global.get $text-output-length)) ,(emit-text "Error: ") (call $print-error)
       (call $emit-char (i32.const 10)) (call $print-backtrace)

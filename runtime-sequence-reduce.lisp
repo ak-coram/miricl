@@ -46,10 +46,10 @@
   #@(local.set $function (call $callable (local.get $function)))
   #@(if (i32.eqz (ref.is_null (local.get $key))) (then (local.set $key (call $callable (local.get $key)))))
   #@(local.set $result (call $reduce-sequence-cl (local.get $function) (local.get $sequence) (local.get $key)
-    (call $vector-new (array.new_fixed $objects 4 (call $int (local.get $first)) (call $int (local.get $stop))
+    (array.new_fixed $vector 5 (call $int (local.get $first)) (call $int (local.get $stop))
       (local.get $initial)
       (call $int (i32.or (local.get $reverse)
-        (i32.shr_u (i32.and (local.get $seen) (i32.const 8)) (i32.const 2))))))))
+        (i32.shr_u (i32.and (local.get $seen) (i32.const 8)) (i32.const 2)))) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $result))
 

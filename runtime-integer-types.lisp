@@ -14,21 +14,21 @@
 (define-runtime-function $integer-endpoint-sign (($value :object)) (i32)
   #@(if (i32.eq (call $tag (local.get $value)) (i32.const 1))
     (then (return (call $value-n (local.get $value)))))
-  #@(call $value-n (array.get $objects (call $vector-data (local.get $value)) (i32.const 0))))
+  #@(call $value-n (array.get $vector (call $vector-data (local.get $value)) (i32.const 0))))
 
 ;; Keep the current private vector representation at the checked metadata ABI.
 (define-runtime-function $integer-power-endpoint (($exponent :object) ($sign i32) ($ones i32)) (:object)
   #@(if (i32.eqz (call $value-n (local.get $exponent)))
     (then (return (call $int (select (i32.const 0) (local.get $sign) (local.get $ones))))))
-  #@(call $vector-new (array.new_fixed $objects 3
-    (call $int (local.get $sign)) (local.get $exponent) (call $bool (local.get $ones)))))
+  #@(array.new_fixed $vector 4
+    (call $int (local.get $sign)) (local.get $exponent) (call $bool (local.get $ones)) (ref.null eq)))
 
 (define-runtime-function $integer-endpoint-width (($x :object)) (:object)
   #@(if (i32.eq (call $tag (local.get $x)) (i32.const 1))
     (then (return (call $int (call $bitlength (local.get $x))))))
-  #@(if (result (ref eq)) (ref.is_null (array.get $objects (call $vector-data (local.get $x)) (i32.const 2)))
-    (then (call $iadd (ref.as_non_null (array.get $objects (call $vector-data (local.get $x)) (i32.const 1))) (call $int (i32.const 1))))
-    (else (ref.as_non_null (array.get $objects (call $vector-data (local.get $x)) (i32.const 1))))))
+  #@(if (result (ref eq)) (ref.is_null (array.get $vector (call $vector-data (local.get $x)) (i32.const 2)))
+    (then (call $iadd (ref.as_non_null (array.get $vector (call $vector-data (local.get $x)) (i32.const 1))) (call $int (i32.const 1))))
+    (else (ref.as_non_null (array.get $vector (call $vector-data (local.get $x)) (i32.const 1))))))
 
 (define-runtime-function $integer-endpoint-compare (($a :object) ($b :object)) (i32)
   (:locals ($sign i32) ($cmp i32) ($width :object))
@@ -43,13 +43,13 @@
   #@(local.set $cmp (call $compare (local.get $width) (call $integer-endpoint-width (local.get $b))))
   #@(if (local.get $cmp) (then (return (i32.mul (local.get $sign) (local.get $cmp)))))
   #@(if (i32.eq (call $tag (local.get $b)) (i32.const 1))
-    (then (local.set $cmp (if (result i32) (ref.is_null (array.get $objects (call $vector-data (local.get $a)) (i32.const 2)))
+    (then (local.set $cmp (if (result i32) (ref.is_null (array.get $vector (call $vector-data (local.get $a)) (i32.const 2)))
       (then (i32.sub (call $integer-power-of-two-p (local.get $b)) (i32.const 1)))
       (else (i32.sub (i32.const 1) (call $integer-all-ones-p (local.get $b)))))))
     (else
-      (if (ref.eq (array.get $objects (call $vector-data (local.get $a)) (i32.const 2)) (array.get $objects (call $vector-data (local.get $b)) (i32.const 2))) (then (return (i32.const 0))))
+      (if (ref.eq (array.get $vector (call $vector-data (local.get $a)) (i32.const 2)) (array.get $vector (call $vector-data (local.get $b)) (i32.const 2))) (then (return (i32.const 0))))
       (if (call $eql (local.get $width) (call $int (i32.const 1))) (then (return (i32.const 0))))
-      (local.set $cmp (select (i32.const -1) (i32.const 1) (ref.is_null (array.get $objects (call $vector-data (local.get $a)) (i32.const 2)))))))
+      (local.set $cmp (select (i32.const -1) (i32.const 1) (ref.is_null (array.get $vector (call $vector-data (local.get $a)) (i32.const 2)))))))
   #@(i32.mul (local.get $sign) (local.get $cmp)))
 
 ;; Normalize real interval designators to the integer points they contain.
@@ -282,8 +282,8 @@
       (then
         (call $integer-type-interval (local.get $a) (local.get $coverage) (local.get $env))
         (local.set $kind) (local.set $upper) (local.set $lower)
-        (local.set $result (call $vector-new (array.new_fixed $objects 3
-          (local.get $lower) (local.get $upper) (call $int (local.get $kind))))))
+        (local.set $result (array.new_fixed $vector 4
+          (local.get $lower) (local.get $upper) (call $int (local.get $kind)) (ref.null eq))))
       (else
         (local.set $result (call $integer-subtypep (local.get $a) (local.get $b) (local.get $env)))
         (local.set $result (call $int

@@ -20,14 +20,14 @@
 (define-runtime-function $sequence-character-fold-function (($fold i32)) (:nullable-object)
   #@(if (i32.eqz (local.get $fold)) (then (return (ref.null eq))))
   #@(call $initialize-case-string-functions)
-  #@(array.get $objects (call $vector-data (global.get $case-string-functions)) (i32.const 2)))
+  #@(array.get $vector (call $vector-data (global.get $case-string-functions)) (i32.const 2)))
 
 (defun $sequence-character-scan-cl ()
   (runtime-function-definition '$sequence-character-scan-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$sequence-character-scan-cl 'miricl-runtime:scan-character-region))))
 
 (define-runtime-function $sequence-character-scan
-    (($data :digits) ($first i32) ($stop i32) ($needle i32) ($fold i32)
+    (($data :nullable-object) ($first i32) ($stop i32) ($needle i32) ($fold i32)
      ($negate i32) ($from-end i32) ($count-result i32)) (i32)
   (:locals ($saved-extra :nullable-object) ($saved-count i32) ($result i32))
   ;; The raw scanner never owns Lisp multiple-value state. Canonical folding
@@ -35,12 +35,12 @@
   #@(local.set $saved-extra (call $extra-value-list))
   #@(local.set $saved-count (global.get $value-count))
   #@(local.set $result (i32.wrap_i64 (call $scalar-integer-value
-    (call $sequence-character-scan-cl (call $text (local.get $data))
-      (call $vector-new (array.new_fixed $objects 5
+    (call $sequence-character-scan-cl (local.get $data)
+      (array.new_fixed $vector 6
         (call $int (local.get $first)) (call $int (local.get $stop)) (call $int (local.get $needle))
         (call $int (i32.or (local.get $negate)
           (i32.or (i32.shl (local.get $from-end) (i32.const 1)) (i32.shl (local.get $count-result) (i32.const 2)))))
-        (call $sequence-character-fold-function (local.get $fold))))))))
+        (call $sequence-character-fold-function (local.get $fold)) (ref.null eq))))))
   #@(global.set $extra-values (local.get $saved-extra))
   #@(global.set $value-count (local.get $saved-count))
   #@(local.get $result))
@@ -49,7 +49,7 @@
   (runtime-function-definition '$list-cursor-buffer
     (wat-fragment (miricl-cross:runtime-kernel-wat '$list-cursor-buffer 'miricl-runtime:list-cursor-buffer))))
 
-(define-runtime-function $sequence-list-buffer (($cursor :nullable-object) ($count i32)) ((ref $objects))
+(define-runtime-function $sequence-list-buffer (($cursor :nullable-object) ($count i32)) ((ref $vector))
   #@(call $vector-data (call $list-cursor-buffer (local.get $cursor) (call $int (local.get $count)))))
 
 (define-runtime-function $make-string-native
@@ -58,8 +58,7 @@
   #@(local.set $size-value (call $bounded-index (local.get $size) (i32.const 536870910)))
   #@(local.set $code (call $character-code (local.get $initial)))
   (wat-fail-when #@(i32.and (local.get $nil-element) (local.get $size-value)) :unsupported)
-  (wat-new-object :string :n #@(local.get $nil-element)
-    :digits #@(array.new $digits (local.get $code) (local.get $size-value))))
+  #@(call $simple-string-new (local.get $size-value) (local.get $code) (local.get $nil-element)))
 
 (defun $concatenate-native-cl ()
   (runtime-function-definition '$concatenate-native-cl
@@ -132,18 +131,17 @@
   ;; These private canonical objects preserve the existing primitive contract
   ;; even if user code replaces a global character function binding.
   #@(if (ref.is_null (global.get $case-string-functions))
-    (then (global.set $case-string-functions (call $vector-new
-      (array.new_fixed $objects 6
+    (then (global.set $case-string-functions (array.new_fixed $vector 7
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'char-upcase))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'char-downcase))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'unicode-char-upcase))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'unicode-char-downcase))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'alphanumericp))) (ref.null eq) (ref.null eq) (ref.null eq))
-        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'subseq))) (ref.null eq) (ref.null eq) (ref.null eq))))))))
+        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'subseq))) (ref.null eq) (ref.null eq) (ref.null eq)) (ref.null eq))))))
 
 (define-runtime-function $string-case-native
     (($string :nullable-object) ($start :nullable-object) ($end :nullable-object) ($write i32) ($mode i32)) (:nullable-object)
-  (:locals ($first i32) ($stop i32) ($length i32) ($offset i32) ($functions (ref $objects)))
+  (:locals ($first i32) ($stop i32) ($length i32) ($offset i32) ($functions (ref $vector)))
   #@(if (local.get $write)
     (then (if (i32.eqz (call $stringp-native (local.get $string)))
       (then (call $type-fail (local.get $string) (call $symbol (i32.const ,(runtime-symbol-id 'string)))
@@ -157,14 +155,14 @@
   #@(local.set $functions (call $vector-data (global.get $case-string-functions)))
   #@(local.set $offset (i32.shr_u (i32.and (local.get $mode) (i32.const 4)) (i32.const 1)))
   #@(call $case-string-region-cl (local.get $string) (call $int (local.get $first)) (call $int (local.get $stop))
-    (call $vector-new (array.new_fixed $objects 5
+    (array.new_fixed $vector 6
       (call $int (i32.or (local.get $write)
         (i32.or (i32.shl (i32.and (local.get $mode) (i32.const 1)) (i32.const 1))
           (i32.shl (i32.eq (i32.and (local.get $mode) (i32.const 3)) (i32.const 2)) (i32.const 2)))))
-      (array.get $objects (local.get $functions) (local.get $offset))
-      (array.get $objects (local.get $functions) (i32.add (local.get $offset) (i32.const 1)))
-      (array.get $objects (local.get $functions) (i32.const 4))
-      (array.get $objects (local.get $functions) (i32.const 5))))))
+      (array.get $vector (local.get $functions) (local.get $offset))
+      (array.get $vector (local.get $functions) (i32.add (local.get $offset) (i32.const 1)))
+      (array.get $vector (local.get $functions) (i32.const 4))
+      (array.get $vector (local.get $functions) (i32.const 5)) (ref.null eq))))
 
 (define-runtime-function $concatenate-apply (($args :nullable-object)) (:nullable-object)
   (wat-arity 1 2147483647)

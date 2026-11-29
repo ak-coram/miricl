@@ -42,10 +42,10 @@
 (define-runtime-function $report-text (($stream :nullable-object)) (:nullable-object)
   (:locals ($value (ref $text-stream)) ($text :nullable-object))
   #@(local.set $value (call $require-output-stream (local.get $stream)))
+  #@(if (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $stream))))
+    (then (return (call $simple-string-new (i32.const 0) (i32.const 0) (i32.const 1)))))
   #@(local.set $text (call $slice (struct.get $text-stream $data (local.get $value))
     (i32.const 0) (struct.get $text-stream $length (local.get $value))))
-  #@(if (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $stream))))
-    (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $text)) (i32.const 1))))
   #@(local.get $text))
 
 (define-runtime-function $report-write (($stream :nullable-object) ($text :nullable-object)) ()
@@ -54,7 +54,7 @@
   #@(local.set $value (call $require-open-output-stream (local.get $stream)))
   #@(local.set $text (call $string-contents (local.get $text)))
   #@(local.set $a (struct.get $text-stream $data (local.get $value)))
-  #@(local.set $b (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $text)))))
+  #@(local.set $b (call $simple-string-digits (local.get $text)))
   #@(local.set $length (array.len (local.get $b)))
   #@(if (i32.eqz (local.get $length)) (then (return)))
   #@(if (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $stream))))
@@ -90,7 +90,7 @@
   #@(local.set $array (call $require-fill-pointer (local.get $target)))
   #@(local.set $fill (struct.get $array $fill (local.get $array)))
   #@(local.set $length (call $array-length (local.get $target)))
-  #@(local.set $required (array.len (struct.get $obj $digits (ref.cast (ref $obj) (local.get $text)))))
+  #@(local.set $required (call $simple-string-length (local.get $text)))
   (wat-fail-when #@(i32.gt_u (local.get $required) (i32.sub (i32.const 536870910) (local.get $fill))) :allocation)
   #@(local.set $required (i32.add (local.get $fill) (local.get $required)))
   #@(if (i32.gt_u (local.get $required) (local.get $length))
@@ -230,7 +230,7 @@
   #@(throw $transfer))
 
 (define-runtime-function $print-format (($control :nullable-object) ($args :nullable-object)) (:nullable-object)
-  (:locals ($digits :digits) ($stream :nullable-object) ($parent i32))
+  (:locals ($digits :nullable-object) ($stream :nullable-object) ($parent i32))
   #@(if (i32.eq (call $tag (local.get $control)) (i32.const 8))
       (then
         (local.set $parent (i32.eqz (ref.is_null (global.get $format-stream))))
@@ -243,8 +243,8 @@
           (else (call $print-text (call $report-text (local.get $stream)))))
         (return (local.get $args))))
   #@(local.set $control (call $string-contents (local.get $control)))
-  #@(local.set $digits (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $control)))))
-  #@(call $format-run (local.get $digits) (i32.const 0) (array.len (local.get $digits)) (local.get $args) (ref.null eq) (local.get $args))
+  #@(local.set $digits (local.get $control))
+  #@(call $format-run (local.get $digits) (i32.const 0) (call $simple-string-length (local.get $digits)) (local.get $args) (ref.null eq) (local.get $args))
   #@(drop))
 
 (define-runtime-function $render-text-body

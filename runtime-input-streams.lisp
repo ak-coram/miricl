@@ -43,7 +43,7 @@
   (:locals ($source :nullable-object))
   #@(local.set $source (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream))))
   #@(if (i32.eq (call $tag (local.get $source)) (i32.const 10))
-    (then (return (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $source))) (local.get $position)))))
+    (then (return (call $simple-string-code (local.get $source) (local.get $position)))))
   #@(call $value-n (call $array-raw-element (local.get $source) (local.get $position) (ref.null eq) (i32.const 0))))
 
 (define-runtime-function $input-eof
@@ -69,7 +69,7 @@
   #@(local.set $position (i32.add (local.get $position) (local.get $newline)))
   #@(call $commit-input-position (local.get $stream) (local.get $position) (i32.sub (local.get $position) (i32.const 1)))
   #@(local.set $source (call $string-contents (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream)))))
-  #@(call $two-values (call $slice (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $source)))) (local.get $first) (local.get $count))
+  #@(call $two-values (call $simple-string-slice (local.get $source) (local.get $first) (local.get $count))
     (call $bool (i32.eqz (local.get $newline)))))
 
 ;; The flat string reader retains its bulk path. Other input streams use this
@@ -391,7 +391,7 @@
 (define-runtime-function $read-input-action
     (($stream :nullable-object) ($preserve i32) ($recursive i32) ($error :nullable-object) ($eof :nullable-object)
      ($operation i32) ($character i32) ($number :nullable-object)) (:nullable-object)
-  (:locals ($source :digits) ($old-stream :nullable-object) ($labels :nullable-object) ($value :nullable-object)
+  (:locals ($source :nullable-object) ($old-stream :nullable-object) ($labels :nullable-object) ($value :nullable-object)
            ($generic i32) ($position i32) ($end i32) ($depth i32) ($bq i32) ($status i32) ($suppress i32) ($thrown i32))
   #@(local.set $stream (call $input-stream-designator (local.get $stream)))
   #@(local.set $generic (global.get $source-generic))
@@ -406,8 +406,7 @@
   #@(local.set $suppress (global.get $source-suppress))
   #@(if (i32.eq (call $tag (local.get $stream)) (i32.const 39))
     (then
-      (global.set $source (ref.as_non_null (struct.get $obj $digits
-        (ref.cast (ref $obj) (call $string-contents (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream))))))))
+      (global.set $source (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream))))
       (global.set $source-end (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 1)))
       (global.set $source-position (call $value-n (local.get $stream))))
     (else

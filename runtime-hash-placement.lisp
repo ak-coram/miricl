@@ -7,12 +7,25 @@
 
 ;; All mutators run cooperatively. This leaf has no poll or callback between
 ;; reading and publishing the hash. The serial and the slot are image state.
+(define-runtime-function $next-identity-word () (i32)
+  #@(global.set $object-serial (i32.add (global.get $object-serial) (i32.const 64)))
+  #@(if (i32.eqz (global.get $object-serial)) (then (global.set $object-serial (i32.const 64))))
+  #@(i32.shr_u (global.get $object-serial) (i32.const 6)))
+
+(define-runtime-function $vector-identity-word (($key (ref $vector))) (i32)
+  (:locals ($index i32) ($slot (ref null eq)) ($word i32))
+  #@(local.set $index (call $vector-length (local.get $key)))
+  #@(local.set $slot (array.get $vector (local.get $key) (local.get $index)))
+  #@(if (ref.is_null (local.get $slot))
+    (then (local.set $word (call $next-identity-word))
+      (array.set $vector (local.get $key) (local.get $index) (ref.i31 (local.get $word)))
+      (return (local.get $word))))
+  #@(i31.get_u (ref.cast (ref i31) (local.get $slot))))
+
 (define-runtime-function $cons-identity-word (($key (ref $cons))) (i32)
   (:locals ($word i32))
   #@(if (local.tee $word (struct.get $cons $hash (local.get $key))) (then (return (local.get $word))))
-  #@(global.set $object-serial (i32.add (global.get $object-serial) (i32.const 64)))
-  #@(if (i32.eqz (global.get $object-serial)) (then (global.set $object-serial (i32.const 64))))
-  #@(local.set $word (i32.shr_u (global.get $object-serial) (i32.const 6)))
+  #@(local.set $word (call $next-identity-word))
   #@(struct.set $cons $hash (local.get $key) (local.get $word))
   #@(local.get $word))
 
@@ -22,6 +35,13 @@
     (then (return (i31.get_s (ref.cast (ref i31) (local.get $key))))))
   #@(if (ref.test (ref $cons) (local.get $key))
     (then (return_call $cons-identity-word (ref.cast (ref $cons) (local.get $key)))))
+  #@(if (ref.test (ref $vector) (local.get $key))
+    (then (return_call $vector-identity-word (ref.cast (ref $vector) (local.get $key)))))
+  #@(if (ref.test (ref $packed-vector) (local.get $key))
+    (then
+      (if (i32.eqz (struct.get $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $key))))
+        (then (struct.set $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $key)) (call $next-identity-word))))
+      (return (struct.get $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $key))))))
   ;; The header's serial belongs to the object for its entire lifetime.
   ;; The tag bits are identical for successive allocations of the same type.
   #@(i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $key))) (i32.const 6)))
@@ -110,7 +130,7 @@
 (define-runtime-function $placement-array-walk
     (($array :nullable-object) ($tag i32) ($fold i32) ($hash i32) ($budget i32)) (i32 i32)
   (:locals ($rank i32) ($length i32) ($kind i32) ($index i32) ($sample i32) ($code i32)
-           ($value :nullable-object) ($data (ref null $digits)))
+           ($value :nullable-object) ($data :nullable-object))
   #@(call $array-check-raw-read-miss (local.get $array))
   #@(local.set $rank (call $array-rank-value (local.get $array)))
   #@(if (i32.eqz (local.get $fold))
@@ -139,7 +159,7 @@
   #@(local.set $length (call $array-sequence-length (local.get $array)))
   #@(local.set $hash (call $hash-mix (local.get $hash) (local.get $length)))
   #@(if (i32.eq (local.get $tag) (i32.const 10))
-    (then (local.set $data (struct.get $obj $digits (ref.cast (ref $obj) (local.get $array))))
+    (then (local.set $data (local.get $array))
       ,(wat-fail-when #@(ref.is_null (local.get $data)) :malformed-form)))
   ;; Hash the whole short vector. For a long vector, visit both ends
   ;; first so common prefixes do not consume the entire sample.
@@ -153,7 +173,7 @@
           (then (local.set $sample (i32.sub (i32.sub (local.get $length) (i32.const 1)) (local.get $sample)))))))
     (if (i32.eq (local.get $tag) (i32.const 10))
       (then
-        (local.set $code (array.get $digits (ref.as_non_null (local.get $data)) (local.get $sample)))
+        (local.set $code (call $simple-string-code (local.get $data) (local.get $sample)))
         (local.set $hash (call $placement-mix-atom (local.get $hash)
           (call $placement-character-word (local.get $code) (local.get $fold))))
         (local.set $budget (i32.sub (local.get $budget) (i32.const 1))))
@@ -218,7 +238,7 @@
   #@(return_call $hash-avalanche32 (local.get $word)))
 
 (define-runtime-section hash-placement-runtime-wat ()
-  ($cons-identity-word) ($placement-identity-word)
+  ($next-identity-word) ($vector-identity-word) ($cons-identity-word) ($placement-identity-word)
   ($placement-scalar-integer-word) ($placement-character-word) ($placement-check-key)
   ($placement-atom-word) ($placement-number-part-word) ($placement-mix-atom) ($placement-array-walk)
   ($placement-walk) ($strong-hash-placement-code))

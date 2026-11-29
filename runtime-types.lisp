@@ -120,7 +120,7 @@
       ,(wat-fail-when #@(i32.eqz (ref.is_null (call $cdr (local.get $args)))) :malformed-type)
       (local.set $bound (call $car (local.get $args)))
       (if (i32.eq (call $id (local.get $bound)) (i32.const ,(runtime-symbol-id '*))) (then (return (i32.const 1))))
-      (return (i32.eq (call $sequence-index (local.get $bound)) (array.len (call $vector-data (local.get $x)))))))
+      (return (i32.eq (call $sequence-index (local.get $bound)) (call $vector-length (call $vector-data (local.get $x)))))))
   #@(if (i32.or (i32.eq (call $id (local.get $bound)) (i32.const ,(runtime-symbol-id 'array)))
       (i32.or (i32.eq (call $id (local.get $bound)) (i32.const ,(runtime-symbol-id 'simple-array)))
               (i32.eq (call $id (local.get $bound)) (i32.const ,(runtime-symbol-id 'vector)))))

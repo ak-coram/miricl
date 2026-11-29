@@ -64,7 +64,8 @@
   #@(global.set $reader-readtable (ref.null eq))
   #@(global.set $reader-standard-syntax (i32.const 1))
   #@(global.set $reader-object-present (i32.const 1))
-  #@(global.set $source-end (array.len (global.get $source)))
+  #@(global.set $source-end (if (result i32) (ref.is_null (global.get $source)) (then (i32.const 0))
+    (else (call $array-sequence-length (global.get $source)))))
   #@(global.set $method-print-depth (i32.const 0))
   #@(global.set $circle-phase (i32.const 0))
   #@(global.set $circle-label (i32.const 0))
@@ -234,13 +235,12 @@
 
 (define-runtime-function $package-entry-function (($index i32)) (:nullable-object)
   #@(if (ref.is_null (global.get $package-entry-functions))
-    (then (global.set $package-entry-functions (call $vector-new
-      (array.new_fixed $objects 4
+    (then (global.set $package-entry-functions (array.new_fixed $vector 5
         (call $node (i32.const 8) (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%package-node-ref))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%package-present-entry))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%package-inherited-entry))) (ref.null eq) (ref.null eq) (ref.null eq))
-        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'symbol-name))) (ref.null eq) (ref.null eq) (ref.null eq)))))))
-  #@(array.get $objects (call $vector-data (global.get $package-entry-functions)) (local.get $index)))
+        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'symbol-name))) (ref.null eq) (ref.null eq) (ref.null eq)) (ref.null eq)))))
+  #@(array.get $vector (call $vector-data (global.get $package-entry-functions)) (local.get $index)))
 
 (defun $present-entry-cl ()
   (runtime-function-definition '$present-entry-cl
@@ -515,13 +515,12 @@
   ;; Private canonical accessors preserve package operations when a global
   ;; public function binding changes. Only their representation lives here.
   #@(if (ref.is_null (global.get $package-kernel-functions))
-    (then (global.set $package-kernel-functions (call $vector-new
-      (array.new_fixed $objects 4
+    (then (global.set $package-kernel-functions (array.new_fixed $vector 5
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'package-name))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'package-use-list))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'package-nicknames))) (ref.null eq) (ref.null eq) (ref.null eq))
-        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'find-symbol))) (ref.null eq) (ref.null eq) (ref.null eq)))))))
-  #@(array.get $objects (call $vector-data (global.get $package-kernel-functions)) (local.get $index)))
+        (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'find-symbol))) (ref.null eq) (ref.null eq) (ref.null eq)) (ref.null eq)))))
+  #@(array.get $vector (call $vector-data (global.get $package-kernel-functions)) (local.get $index)))
 
 (define-runtime-function $used-by (($p :nullable-object)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
@@ -726,8 +725,8 @@
   #@(local.set $position (i32.add (local.get $position) (i32.const 1)))
   #@(local.set $digits (array.new_default $digits (i32.add (local.get $prefix) (local.get $length))))
   #@(if (local.get $prefix)
-    (then (array.copy $digits $digits (local.get $digits) (i32.const 0)
-      (struct.get $obj $digits (ref.cast (ref $obj) (local.get $previous))) (i32.const 0) (local.get $prefix))))
+    (then (call $copy-string-digits (local.get $digits) (i32.const 0)
+      (local.get $previous) (i32.const 0) (local.get $prefix))))
   #@(block $done (loop $copy
     (br_if $done (i32.eq (local.get $i) (local.get $length)))
     (array.set $digits (local.get $digits) (i32.add (local.get $prefix) (local.get $i))
@@ -907,9 +906,9 @@
     (call $int (local.get $mask))
     ;; The cursor owns its callback slots; exposing a private cursor must not
     ;; expose the global canonical function cache for mutation.
-    (call $vector-new (array.new_fixed $objects 4
+    (array.new_fixed $vector 5
       (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))
-      (call $package-entry-function (i32.const 2)) (call $package-entry-function (i32.const 3))))))
+      (call $package-entry-function (i32.const 2)) (call $package-entry-function (i32.const 3)) (ref.null eq))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
@@ -919,20 +918,20 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$next-package-symbol-cl 'miricl-runtime:next-package-symbol))))
 
 (define-runtime-function $package-iterator-next (($state :nullable-object)) (:nullable-object)
-  (:locals ($result :nullable-object) ($data (ref $objects)) ($callbacks (ref $objects)) ($status i32))
+  (:locals ($result :nullable-object) ($data (ref $vector)) ($callbacks (ref $vector)) ($status i32))
   ;; Only canonical callback objects may reach the unchecked field contracts.
   ;; A serialized/forged cursor cannot install arbitrary callback functions.
   #@(if (i32.ne (call $tag (local.get $state)) (i32.const 34))
     (then (call $type-fail (local.get $state) (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(local.set $data (call $vector-data (local.get $state)))
-  (wat-fail-when #@(i32.ne (array.len (local.get $data)) (i32.const 10)) :malformed-form)
-  #@(if (i32.ne (call $tag (array.get $objects (local.get $data) (i32.const 6))) (i32.const 34))
-    (then (call $type-fail (array.get $objects (local.get $data) (i32.const 6))
+  (wat-fail-when #@(i32.ne (call $vector-length (local.get $data)) (i32.const 10)) :malformed-form)
+  #@(if (i32.ne (call $tag (array.get $vector (local.get $data) (i32.const 6))) (i32.const 34))
+    (then (call $type-fail (array.get $vector (local.get $data) (i32.const 6))
       (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
       (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $callbacks (call $vector-data (array.get $objects (local.get $data) (i32.const 6))))
-  (wat-fail-when #@(i32.ne (array.len (local.get $callbacks)) (i32.const 4)) :malformed-form)
+  #@(local.set $callbacks (call $vector-data (array.get $vector (local.get $data) (i32.const 6))))
+  (wat-fail-when #@(i32.ne (call $vector-length (local.get $callbacks)) (i32.const 4)) :malformed-form)
   #@(if (i32.eqz
       ,(reduce (lambda (left right) `(i32.and ,left ,right))
          (loop for code in (append
@@ -940,9 +939,9 @@
                              '(%%package-node-ref %%package-present-entry %%package-inherited-entry))
                            (list (1+ (runtime-symbol-id 'symbol-name))))
                for index from 0 collect
-               `(i32.eq (call $native-builtin-id (array.get $objects (local.get $callbacks) (i32.const ,index)))
+               `(i32.eq (call $native-builtin-id (array.get $vector (local.get $callbacks) (i32.const ,index)))
                         (i32.const ,(1- code))))))
-    (then (call $type-fail (array.get $objects (local.get $data) (i32.const 6))
+    (then (call $type-fail (array.get $vector (local.get $data) (i32.const 6))
       (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'eql)))
         (call $cons (global.get $package-entry-functions) (ref.null eq)))
       (i32.const ,(runtime-error-code :expected-designator)))))
@@ -951,14 +950,14 @@
   #@(if (ref.is_null (local.get $result)) (then (return (ref.null eq))))
   #@(local.set $data (call $vector-data (local.get $result)))
   #@(local.set $status (i32.wrap_i64 (call $scalar-integer-value
-    (array.get $objects (local.get $data) (i32.const 1)))))
-  #@(global.set $extra-values (call $cons (array.get $objects (local.get $data) (i32.const 0))
+    (array.get $vector (local.get $data) (i32.const 1)))))
+  #@(global.set $extra-values (call $cons (array.get $vector (local.get $data) (i32.const 0))
     (call $cons (call $symbol
       (if (result i32) (i32.eq (local.get $status) (i32.const 1))
         (then (i32.const ,(runtime-symbol-id :internal)))
         (else (if (result i32) (i32.eq (local.get $status) (i32.const 2))
           (then (i32.const ,(runtime-symbol-id :external))) (else (i32.const ,(runtime-symbol-id :inherited)))))))
-      (call $cons (array.get $objects (local.get $data) (i32.const 2)) (ref.null eq)))))
+      (call $cons (array.get $vector (local.get $data) (i32.const 2)) (ref.null eq)))))
   #@(global.set $value-count (i32.const 4))
   #@(call $symbol (i32.const 1)))
 
@@ -982,7 +981,7 @@
 
 (define-runtime-function $package-fold-function () (:nullable-object)
   #@(call $initialize-case-string-functions)
-  #@(array.get $objects (call $vector-data (global.get $case-string-functions)) (i32.const 2)))
+  #@(array.get $vector (call $vector-data (global.get $case-string-functions)) (i32.const 2)))
 
 (defun $package-name-contains-folded-cl ()
   (runtime-function-definition '$package-name-contains-folded-cl
@@ -1232,8 +1231,8 @@
       (wat-arity 1)
       #@(local.set $a (call $string-contents (call $string-designator (local.get $a))))
       #@(local.set $result (call $find-all-package-symbols-cl (local.get $a) (global.get $packages)
-        (call $vector-new (array.new_fixed $objects 2
-          (call $package-kernel-function (i32.const 0)) (call $package-kernel-function (i32.const 3))))))
+        (array.new_fixed $vector 3
+          (call $package-kernel-function (i32.const 0)) (call $package-kernel-function (i32.const 3)) (ref.null eq))))
       #@(call $clear-values)
       #@(return (local.get $result))))
   (wat-arity 1 2)

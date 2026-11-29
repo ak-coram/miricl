@@ -34,7 +34,7 @@ const malformedImmutableImage = (vm, bytes, reference) => {
   const count = new Uint8Array(4); new DataView(count.buffer).setUint32(0, 1, true);
   // References are relative to object 1: 2 encodes itself; 6 encodes object 2.
   return section(bytes, 'miricl.core', Uint8Array.from([
-    ...word(2), ...Array.from(roots, () => 0), ...count,
+    ...word(3), ...Array.from(roots, () => 0), ...count,
     ...word(0), ...word(Number(type[1])), ...word(2 ** slot), ...word(reference),
   ]));
 };
@@ -44,7 +44,7 @@ async function rejectAliasedHashImages(vm) {
       (let ((one (ash 1 100)))
         (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil
                 (vector 0 1.0 1.5 1/2 (/ (1+ one) one) -1/2 (ash 1 40))
-                (cons -1 *embedded-image-key*))))
+                (cons -1 *embedded-image-key*) (copy-seq "packed"))))
     (dotimes (index 2)
       (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
     (values))`, {eof: true});
@@ -68,10 +68,10 @@ async function rejectAliasedHashImages(vm) {
   };
   const setSlot = (array, index, value) => core[`core-set:${type(array)}`](array, index, value);
   const fixture = vm.javascript.link(3, lookup);
-  const fixtureData = fields(fixture).values.at(-1);
+  const fixtureData = fixture;
   const read = core[`core-read:${type(fixtureData)}`];
   const left = read(fixtureData, 0), right = read(fixtureData, 1);
-  const numerics = fields(read(fixtureData, 3)).values.at(-1);
+  const numerics = read(fixtureData, 3);
   const [zero, oneFloat, floatSize, half, aboveOne, negativeHalf, boxed] =
     Array.from({length: 7}, (_, index) => read(numerics, index));
   // Exercise a cons whose hash and CAR could be mistaken for a weak-table
@@ -99,23 +99,27 @@ async function rejectAliasedHashImages(vm) {
   assert.equal(vm.evaluate(`(handler-case
     (make-hash-table :rehash-threshold (cl::bits-float #x7ff8000000000000 0d0))
     (type-error () t))`).output, 'T\n', 'The constructor rejects unordered thresholds.');
-  const [leftDescriptor, , , , , , , , leftPairs, leftRawPairs] = core['hash-restored-storage'](left);
-  const [rightDescriptor, rightRawDescriptor, , , , , , , rightPairs] = core['hash-restored-storage'](right);
-  assert.ok(leftDescriptor && rightDescriptor && leftRawPairs && rightPairs);
+  const [leftDescriptor, , , , , leftPairs] = core['hash-restored-storage'](left);
+  const [rightDescriptor, , , , , rightPairs] = core['hash-restored-storage'](right);
+  assert.ok(leftDescriptor && rightDescriptor && leftPairs && rightPairs);
+  const ordinaryVector = read(fixtureData, 5);
+  const packed = fields(ordinaryVector);
+  const rawBlocks = packed.values[3];
+  const duplicate = core[`core-new:${type(ordinaryVector)}`](...packed.values.filter((_, i) => !packed.mutable(i)));
   const rightFields = fields(right);
   const setDescriptor = descriptor => {
     rightFields.values[6] = descriptor;
     core[`core-set:${type(right)}`](right, ...rightFields.values.filter((_, index) => rightFields.mutable(index)));
   };
-  const pairFields = fields(rightPairs);
-  pairFields.values[pairFields.values.length - 1] = leftRawPairs;
-  const foreignData = core[`core-new:${type(rightPairs)}`](
-    ...pairFields.values.filter((_, index) => !pairFields.mutable(index)));
   for (const [poison, recover, error] of [
     [() => setDescriptor(leftDescriptor), () => setDescriptor(rightDescriptor), /shared private storage/u],
-    [() => setSlot(rightRawDescriptor, 2, foreignData), () => setSlot(rightRawDescriptor, 2, rightPairs),
+    [() => setSlot(rightDescriptor, 2, leftPairs), () => setSlot(rightDescriptor, 2, rightPairs),
       /shared private storage/u],
     [() => setSlot(fixtureData, 2, leftPairs), () => setSlot(fixtureData, 2, null), /aliased private storage/u],
+    [() => setSlot(fixtureData, 2, rawBlocks), () => setSlot(fixtureData, 2, null),
+      /packed vector storage ownership/u],
+    [() => setSlot(fixtureData, 2, duplicate), () => setSlot(fixtureData, 2, null),
+      /Invalid packed vector/u],
   ]) {
     let saved;
     try {
@@ -163,6 +167,14 @@ for (const filename of [image, scripting]) {
         (let ((shared (list :shared)))
           (setf (cdr shared) shared)
           (vector shared shared *embedded-image-key*)))
+      (defparameter *embedded-vector-keys*
+        (let ((a (vector :same)) (b (vector :same))
+              (eq-table (make-hash-table :test 'eq)) (eql-table (make-hash-table :test 'eql)))
+          (dolist (table (list eq-table eql-table))
+            (setf (gethash a table) :first (gethash b table) :second)
+            (dotimes (i 128) (setf (gethash i table) i)))
+          (setf (svref a 0) a)
+          (vector a b eq-table eql-table)))
       (defparameter *embedded-image-weak-key*
         (js:make-weak-hash-table :test #'eq :weakness :key
           :rehash-size (ash 1 40) :rehash-threshold 0.25d0))
@@ -200,6 +212,12 @@ for (const filename of [image, scripting]) {
       assert.equal(vm.evaluate(`(let ((pair (svref *hash-image-alias-fixture* 4)))
         (and (= (car pair) -1) (eq (cdr pair) *embedded-image-key*)))`).output, 'T\n',
         'Weak tracing preserves both fields of a cons with a colliding hash.');
+    assert.equal(vm.evaluate(`(let* ((keys *embedded-vector-keys*) (a (svref keys 0)) (b (svref keys 1)))
+      (and (eq (svref a 0) a) (eq (svref b 0) :same)
+        (every (lambda (table)
+          (and (eq (gethash a table) :first) (eq (gethash b table) :second)))
+          (list (svref keys 2) (svref keys 3)))))`).output, 'T\n',
+      'A mutated cyclic vector and a distinct vector remain separate keys after growth and restore.');
     assert.equal(vm.evaluate('*embedded-image-value*').output, '42\n', 'The embedded adapter restores saved state.');
     assert.equal(vm.evaluate(`(let ((graph *embedded-image-graph*))
       (and (eq (svref graph 0) (svref graph 1))

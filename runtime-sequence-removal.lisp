@@ -2,28 +2,21 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-;; The private marker array uses the same least-significant-bit-first words
-;; as a simple bit-vector. The view shares storage and adds only its header.
-(define-runtime-function $sequence-mark-view (($data :digits) ($bits i32)) (:object)
-  (wat-fail-when #@(i64.gt_u (i64.extend_i32_u (local.get $bits))
-    (i64.shl (i64.extend_i32_u (array.len (local.get $data))) (i64.const 5))) :malformed-form)
-  (wat-new-object :bit-vector :n #@(local.get $bits) :digits #@(local.get $data)))
-
 (defun $remove-marked-values-cl ()
   (runtime-function-definition '$remove-marked-values-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$remove-marked-values-cl 'miricl-runtime:remove-marked-values))))
 
 (define-runtime-function $copy-with-removals
     (($sequence :nullable-object) ($length i32) ($first i32) ($stop i32)
-     ($marks :digits) ($removed i32) ($write i32)) (:nullable-object)
+     ($marks :object) ($removed i32) ($write i32)) (:nullable-object)
   (:locals ($result :nullable-object))
   #@(call $clear-values)
   #@(if (i32.eqz (local.get $removed)) (then (return (local.get $sequence))))
   #@(local.set $result (call $remove-marked-values-cl (local.get $sequence)
-    (call $sequence-mark-view (local.get $marks) (i32.sub (local.get $stop) (local.get $first)))
-    (call $vector-new (array.new_fixed $objects 5 (call $int (local.get $length))
+    (local.get $marks)
+    (array.new_fixed $vector 6 (call $int (local.get $length))
       (call $int (local.get $first)) (call $int (local.get $stop)) (call $int (local.get $removed))
-      (call $bool (local.get $write))))))
+      (call $bool (local.get $write)) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $result))
 
@@ -34,7 +27,7 @@
 ;; Copying already uses the shared compiled CL subsequence kernel. This
 ;; adapter selects that existing implementation before the marked write loop.
 (define-runtime-function $copy-with-substitutions
-    (($sequence :nullable-object) ($first i32) ($stop i32) ($marks :digits)
+    (($sequence :nullable-object) ($first i32) ($stop i32) ($marks :object)
      ($changed i32) ($write i32) ($new :nullable-object)) (:nullable-object)
   #@(call $clear-values)
   #@(if (i32.eqz (local.get $changed)) (then (return (local.get $sequence))))
@@ -42,8 +35,8 @@
     (then (local.set $sequence (call $subsequence-native (local.get $sequence) (call $int (i32.const 0))
       (ref.null eq) (ref.null eq) (i32.const 0)))))
   #@(local.set $sequence (call $substitute-marked-values-cl (local.get $sequence)
-    (call $sequence-mark-view (local.get $marks) (i32.sub (local.get $stop) (local.get $first))) (local.get $new)
-    (call $vector-new (array.new_fixed $objects 2 (call $int (local.get $first)) (call $int (local.get $stop))))))
+    (local.get $marks) (local.get $new)
+    (array.new_fixed $vector 3 (call $int (local.get $first)) (call $int (local.get $stop)) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $sequence))
 
@@ -58,7 +51,7 @@
      ($count :nullable-object) ($write i32) ($new :nullable-object) ($substitute i32)) (:nullable-object)
   (:locals ($length i32) ($first i32) ($stop i32) ($selected i32) ($limit i32)
            ($reverse i32) ($string i32) ($removed i32) ($needle i32) ($fast-character i32)
-           ($function :nullable-object) ($marks (ref $digits)))
+           ($function :nullable-object) ($marks :object))
   #@(local.set $length (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end))
     (then (local.get $length)) (else (call $bounded-index (local.get $end) (local.get $length)))))
@@ -91,16 +84,16 @@
       (if (local.get $fast-character)
         (then (local.set $needle (call $sequence-character-needle (local.get $fast-character) (local.get $item)))))))
   ;; One bit per selected position; predicates run before DELETE relinks cells.
-  #@(local.set $marks (array.new_default $digits (i32.shr_u (i32.add (local.get $selected) (i32.const 31)) (i32.const 5))))
+  #@(local.set $marks (call $array-numeric-new (i32.const 2) (local.get $selected) (i64.const 0)))
   #@(local.set $removed (i32.wrap_i64 (call $scalar-integer-value
     (call $mark-sequence-values-cl (local.get $item) (local.get $sequence)
-      (call $sequence-mark-view (local.get $marks) (local.get $selected))
-      (call $vector-new (array.new_fixed $objects 11 (call $int (local.get $mode))
+      (local.get $marks)
+      (array.new_fixed $vector 12 (call $int (local.get $mode))
         (local.get $key) (local.get $function) (call $bool (local.get $negate))
         (call $int (local.get $first)) (call $int (local.get $stop))
         (call $bool (local.get $reverse)) (call $int (local.get $limit))
         (call $int (local.get $fast-character)) (call $int (local.get $needle))
-        (call $sequence-character-fold-function (i32.eq (local.get $fast-character) (i32.const 3)))))))))
+        (call $sequence-character-fold-function (i32.eq (local.get $fast-character) (i32.const 3))) (ref.null eq))))))
   #@(if (local.get $substitute)
     (then (return (call $copy-with-substitutions (local.get $sequence) (local.get $first) (local.get $stop)
       (local.get $marks) (local.get $removed) (local.get $write) (local.get $new)))))
@@ -108,5 +101,5 @@
     (local.get $marks) (local.get $removed) (local.get $write)))
 
 (define-runtime-section sequence-removal-runtime-wat ()
-  ($sequence-mark-view) ($remove-marked-values-cl) ($copy-with-removals)
+  ($remove-marked-values-cl) ($copy-with-removals)
   ($substitute-marked-values-cl) ($copy-with-substitutions) ($mark-sequence-values-cl) ($remove-sequence-native))

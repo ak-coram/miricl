@@ -96,12 +96,12 @@
 
 (define-runtime-function $real-type-interval
     (($type :nullable-object) ($coverage i32)) (:nullable-object :nullable-object i32 i32)
-  (:locals ($parts (ref $objects)))
+  (:locals ($parts (ref $vector)))
   #@(local.set $parts (call $vector-data (call $real-type-worker (local.get $type) (call $bool (local.get $coverage)) (i32.const 0))))
-  #@(array.get $objects (local.get $parts) (i32.const 0))
-  #@(array.get $objects (local.get $parts) (i32.const 1))
-  #@(i32.wrap_i64 (call $scalar-integer-value (array.get $objects (local.get $parts) (i32.const 2))))
-  #@(i32.wrap_i64 (call $scalar-integer-value (array.get $objects (local.get $parts) (i32.const 3)))))
+  #@(array.get $vector (local.get $parts) (i32.const 0))
+  #@(array.get $vector (local.get $parts) (i32.const 1))
+  #@(i32.wrap_i64 (call $scalar-integer-value (array.get $vector (local.get $parts) (i32.const 2))))
+  #@(i32.wrap_i64 (call $scalar-integer-value (array.get $vector (local.get $parts) (i32.const 3)))))
 
 ;; Adjacent representable value, with infinities used only as internal empty
 ;; interval sentinels. Both zero signs have the same ordering for type bounds.
@@ -125,8 +125,8 @@
     (($bound :nullable-object) ($exclusive i32) ($kind i32) ($lower i32)) (f64)
   (:locals ($result :object))
   #@(local.set $result (ref.as_non_null (call $real-type-worker (local.get $bound)
-    (call $vector-new (array.new_fixed $objects 3 (call $bool (local.get $exclusive))
-      (call $int (local.get $kind)) (call $bool (local.get $lower)))) (i32.const 1))))
+    (array.new_fixed $vector 4 (call $bool (local.get $exclusive))
+      (call $int (local.get $kind)) (call $bool (local.get $lower)) (ref.null eq)) (i32.const 1))))
   #@(if (call $scalar-integer-p (local.get $result))
     (then (return (f64.copysign (f64.const inf) (f64.convert_i64_s (call $scalar-integer-value (local.get $result)))))))
   #@(call $to-float (local.get $result)))

@@ -342,8 +342,11 @@ of converting them to the ordinary top-level host trap."
            (every (lambda (char) (< (char-code char) 128)) string))
       (let ((entry (runtime-text-literal-entry string)))
         `(call $ascii-text-literal (i32.const ,(car entry)) (i32.const ,(cdr entry))))
-      `(call $text (array.new_fixed $digits ,(length string)
-                     ,@(loop for char across string collect `(i32.const ,(char-code char)))))))
+      `(struct.new $packed-vector (i32.const 0) (i32.const ,(length string)) (i32.const 1)
+         (array.new_fixed $array-blocks ,(ceiling (length string) 4)
+           ,@(loop for start from 0 below (length string) by 4 collect
+               `(v128.const i32x4 ,@(loop for i from start below (+ start 4)
+                                       collect (if (< i (length string)) (char-code (char string i)) 0))))))))
 
 (defun emit-text (string)
   ;; Static printer text can go directly to its UTF-8 output buffer. Keep

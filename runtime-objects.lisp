@@ -8,6 +8,40 @@
   (:export "error-code")
   #@(global.get $error))
 
+(define-runtime-function $vector-shape-p (($x (ref null any))) (i32)
+  (:locals ($data (ref $vector)) ($length i32) ($word (ref null eq)))
+  #@(if (i32.eqz (ref.test (ref $vector) (local.get $x))) (then (return (i32.const 0))))
+  #@(local.set $data (ref.cast (ref $vector) (local.get $x)))
+  #@(local.set $length (array.len (local.get $data)))
+  #@(if (i32.gt_u (i32.sub (local.get $length) (i32.const 1)) (i32.const 536870910))
+    (then (return (i32.const 0))))
+  #@(local.set $word (array.get $vector (local.get $data) (i32.sub (local.get $length) (i32.const 1))))
+  #@(if (ref.is_null (local.get $word)) (then (return (i32.const 1))))
+  #@(if (i32.eqz (ref.test (ref i31) (local.get $word))) (then (return (i32.const 0))))
+  #@(i32.lt_u (i32.sub (i31.get_u (ref.cast (ref i31) (local.get $word))) (i32.const 1))
+    (i32.const 67108863)))
+
+(define-runtime-function $packed-kind (($x :nullable-object)) (i32)
+  #@(struct.get $packed-vector $kind (ref.cast (ref $packed-vector) (local.get $x))))
+
+(define-runtime-function $packed-length (($x :nullable-object)) (i32)
+  #@(struct.get $packed-vector $dimension (ref.cast (ref $packed-vector) (local.get $x))))
+
+(define-runtime-function $packed-valid-p (($x :nullable-object)) (i32)
+  (:locals ($kind i32))
+  #@(local.set $kind (call $packed-kind (local.get $x)))
+  #@(i32.and (i32.and (i32.ge_u (local.get $kind) (i32.const 1))
+    (i32.and (i32.or (i32.ne (local.get $kind) (i32.const 3)) (i32.eqz (call $packed-length (local.get $x))))
+      (i32.le_u (local.get $kind) (i32.const 38))))
+    (i32.and (i32.le_u (struct.get $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $x)))
+      (i32.const 67108863))
+      (i32.ge_s (call $array-numeric-capacity (local.get $kind) (local.get $x)) (i32.const 0)))))
+
+(define-runtime-function $header-tag-valid-p (($x :nullable-object) ($kind i32)) (i32)
+  #@(if (i32.eq (local.get $kind) (i32.const 35)) (then (return (ref.test (ref $array) (local.get $x)))))
+  #@(i32.and (i32.ne (local.get $kind) (i32.const 7)) (i32.and (i32.ne (local.get $kind) (i32.const 34))
+    (i32.and (i32.ne (local.get $kind) (i32.const 10)) (i32.ne (local.get $kind) (i32.const 36))))))
+
 (define-runtime-function $tag
     (($x :nullable-object))
     (i32)
@@ -15,18 +49,29 @@
   #@(if (ref.test (ref i31) (local.get $x)) (then (return (i32.const 1))))
   #@(if (ref.is_null (local.get $x)) (then (return (i32.const 0))))
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 7))))
+  #@(if (call $vector-shape-p (local.get $x)) (then (return (i32.const 34))))
+  #@(if (ref.test (ref $packed-vector) (local.get $x))
+    (then
+      ,(wat-fail-when #@(i32.eqz (call $packed-valid-p (local.get $x))) :malformed-form)
+      (local.set $kind (call $packed-kind (local.get $x)))
+      (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 3))) (then (return (i32.const 10))))
+      (if (i32.eq (local.get $kind) (i32.const 2)) (then (return (i32.const 36))))
+      (return (i32.const 35))))
   (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $x))) :malformed-form)
   #@(local.set $kind (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)))
-  (wat-fail-when #@(i32.eq (local.get $kind) (i32.const 7)) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $header-tag-valid-p (local.get $x) (local.get $kind))) :malformed-form)
   #@(local.get $kind))
 
 ;; Check the physical representation before any unchecked tag or slot read.
 (define-runtime-function $lisp-value-p (($x (ref null any))) (i32)
+  (:locals ($kind i32))
   #@(if (ref.test (ref null i31) (local.get $x)) (then (return (i32.const 1))))
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
+  #@(if (ref.test (ref $packed-vector) (local.get $x)) (then (return_call $packed-valid-p (ref.cast (ref $packed-vector) (local.get $x)))))
   #@(if (result i32) (ref.test (ref $obj) (local.get $x))
-    (then (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)) (i32.const 7)))
-    (else (i32.const 0))))
+    (then (local.set $kind (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $x))) (i32.const 63)))
+      (call $header-tag-valid-p (ref.cast (ref $obj) (local.get $x)) (local.get $kind)))
+    (else (call $vector-shape-p (local.get $x)))))
 
 (define-runtime-function $checked-consp (($x :nullable-object)) (i32)
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
@@ -41,6 +86,14 @@
     (then (local.set $value (i31.get_s (ref.cast (ref i31) (local.get $x))))
       (return (i32.sub (i32.gt_s (local.get $value) (i32.const 0))
                        (i32.lt_s (local.get $value) (i32.const 0))))))
+  #@(if (ref.test (ref $vector) (local.get $x)) (then (return (i32.const 0))))
+  #@(if (ref.test (ref $packed-vector) (local.get $x))
+    (then
+      (if (i32.eq (call $packed-kind (local.get $x)) (i32.const 2))
+        (then (return_call $packed-length (local.get $x))))
+      (if (i32.eq (call $packed-kind (local.get $x)) (i32.const 3)) (then (return (i32.const 1))))
+      (if (i32.eq (call $packed-kind (local.get $x)) (i32.const 1)) (then (return (i32.const 0))))
+      (return_call $array-kind-flags (call $packed-kind (local.get $x)))))
   ;; Generic dispatch can ask for numeric metadata before selecting a heap kind.
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 0))))
   #@(struct.get $obj $n (ref.cast (ref $obj) (local.get $x))))
@@ -164,9 +217,9 @@
   #@(type $objects (array (mut (ref null eq))))
   ;; Specialized numeric payloads are private arrays, never Lisp objects.
   ;; Keep them independent of the minimal DIGITS/OBJ compiled-code groups.
-  #@(type $array-f32-data (array (mut f32)))
-  #@(type $array-i64-data (array (mut i64)))
-  #@(type $array-i8-data (array (mut i8)))
+  #@(type $array-blocks (array (mut v128)))
+  #@(type $packed-vector (struct (field $hash (mut i32)) (field $dimension i32)
+    (field $kind i32) (field $blocks (ref $array-blocks))))
   ;; Source lexical environments retain the actual name object. Transient
   ;; gensyms are deliberately absent from the global symbol-ID registry.
   #@(type $environment-binding (sub final $obj (struct
@@ -202,11 +255,9 @@
         (field $hash-source-slot (mut i32))
         (field $hash-destination-step (mut i32)))))
       ;; Only vectors carry a reference array; ordinary objects keep their layout.
-  #@(type $vector (sub final $obj (struct
-        (field $tag i32) (field $n (mut i32)) (field $f f64)
-        (field $digits (ref null $digits))
-        (field $a (mut (ref null eq))) (field $b (mut (ref null eq)))
-        (field $c (mut (ref null eq))) (field $data (ref $objects)))))
+  ;; The plain final $objects type remains the private packet ABI.
+  #@(type $vector-base (sub (array (mut (ref null eq)))))
+  #@(type $vector (sub final $vector-base (array (mut (ref null eq)))))
       ;; General arrays own mutable shape/view metadata, not extra fields in OBJ.
   #@(type $array (sub final $obj (struct
         (field $tag i32) (field $n (mut i32)) (field $f f64)
@@ -240,7 +291,7 @@
   #@(func $trap
       ,(if wasi '(throw $guest-error) '(unreachable)))
   ($error-code)
-  ($tag)
+  ($vector-shape-p) ($packed-kind) ($packed-length) ($packed-valid-p) ($header-tag-valid-p) ($tag)
   ($lisp-value-p) ($checked-consp)
   ($value-n)
   ($allocate-object-tag)

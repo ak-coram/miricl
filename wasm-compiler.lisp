@@ -200,10 +200,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ne-int64" (:i64 :i64) :object)
     ("native-array-octet-equality-region" (:object :i64 :i64 :i32) :i32)
     ("native-array-octet-equality-region-boxed" (:object :object :object :i32) :i32)
-    ("native-vector-ref" (:object :i32) :object)
-    ("native-vector-ref-trusted" (:object :i32) :object)
-    ("native-vector-ref-inline" (:object :i64) :object)
-    ("native-vector-set-inline" (:object :object :i64) :object)
+    ("native-vector-access-data" (:object :object) :object)
+    ("native-vector-constant-data" (:object :i32) :object)
+    ("native-vector-value" (:object) :object)
+    ("native-sbit-raw" (:object :object) :i64)
     ("native-sbit-ref-inline" (:object :object) :object)
     ("native-row-major-ref-inline" (:object :object) :object)
     ("native-row-major-set-inline" (:object :object :object) :object)
@@ -307,6 +307,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-standard-call4" (:i32 :object :object :object :object) :object)
     ("native-aref-int64" (:object :i64) :object)
     ("native-aref-i31-index" (:object :i32) :object)
+    ("native-aref-low-word" (:object :object :i64 :i32) (:i64 :i32 :object))
+    ("native-aref-low-word64" (:object :i64) (:i64 :i32 :object))
     ("native-aref-snapshot" (:object :object) (:i64 :i32 :object))
     ("native-aref-snapshot64" (:object :i64) (:i64 :i32 :object))
     ("native-aref-snapshot-transport" (:object :object :i64 :i32) (:i64 :i32 :object))
@@ -672,7 +674,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (wasm-u32 (length fields))
     (dolist (field fields)
       (wasm-byte (ecase (second field) (:i32 #x7f) (:eq #x6d)))
-      (wasm-byte 1))))
+      (wasm-byte 1)))
+  ;; A nonfinal root distinguishes the public subtype from private final arrays.
+  (dolist (byte '(#x50 0 #x5e #x6d 1 #x4f 1 3 #x5e #x6d 1))
+    (wasm-byte byte)))
 (defun wasm-literal (value)
   (cond ((null value) (wasm-null))
     ((and (integerp value) (<= -1073741824 value 1073741823))
@@ -2711,16 +2716,30 @@ exhausted work budgets keep every incoming value group."
                      (native-simple-vector-value-p (third inputs)) (native-integer-width (fourth inputs)))))
     (when (and width (<= width (if (zerop safety) 64 31))) width)))
 
+(defun emit-native-vector-access (vector index width &optional value)
+  ;; ARRAY.LEN includes the identity word. The shared boundary checks logical
+  ;; bounds on the original Lisp index before we narrow it for the instruction.
+  (setq *wasm-object-types* t)
+  (let* ((literal (hir-primary-constant index))
+         (constant (typep literal '(integer 0 536870909))))
+    (wasm-get vector)
+    (if constant
+        (progn (wasm-integer literal) (wasm-call "native-vector-constant-data"))
+        (progn (wasm-get index) (wasm-call "native-vector-access-data")))
+    (wasm-gc #x1a) (wasm-gc #x16 4)
+    (if constant (wasm-integer literal)
+        (progn (emit-native-unboxed-integer index width) (wasm-byte #xa7))))
+  (if value
+      (progn (wasm-get value) (wasm-call "native-vector-value")
+             (wasm-gc #x1a) (wasm-gc #x17 #x6d) (wasm-gc #x0e 4)
+             (wasm-get value))
+      (progn (wasm-gc #x0b 4) (wasm-gc #x1b) (wasm-call "native-vector-value"))))
+
 (defun emit-native-vector-call (inputs &optional (safety 1))
   (let ((width (native-vector-call-width inputs safety)))
-    (unless width (return-from emit-native-vector-call nil))
-    (wasm-get (third inputs))
-    (emit-native-unboxed-integer (fourth inputs) width)
-    (when (<= width 31) (wasm-byte #xa7))
-    (wasm-call (cond ((not (zerop safety)) "native-vector-ref")
-                     ((<= width 31) "native-vector-ref-trusted")
-                     (t "native-vector-ref-inline")))
-    t))
+    (when width
+      (emit-native-vector-access (third inputs) (fourth inputs) width)
+      t)))
 
 (defun native-list-value-p (value)
   (declare (type simple-vector value))
@@ -3710,11 +3729,8 @@ exhausted work budgets keep every incoming value group."
   (compiler-statistic :optimization/inline-vector (if (= (length inputs) 5) :write :read))
   (let* ((setter (= (length inputs) 5))
          (operands (if setter (cdddr inputs) (cddr inputs))))
-    (when setter (wasm-get (third inputs)))
-    (wasm-get (first operands))
-    (let ((index (second operands)))
-      (emit-native-unboxed-integer index (native-integer-width index)))
-    (wasm-call (if setter "native-vector-set-inline" "native-vector-ref-inline"))))
+    (emit-native-vector-access (first operands) (second operands)
+      (native-integer-width (second operands)) (and setter (third inputs)))))
 
 (defun native-tail-forward-p (block)
   (declare (type simple-vector block))
@@ -4074,7 +4090,7 @@ exhausted work budgets keep every incoming value group."
            ;; Checked SBIT already produces the immediate bit value. Carry
            ;; its bits and a valid status only for the paired retained call.
            (wasm-get (third inputs)) (wasm-get (fourth inputs))
-           (wasm-call "native-sbit-ref-inline") (wasm-call "native-unbox-int64")
+           (wasm-call "native-sbit-raw")
            (wasm-integer 1) (wasm-null))
           ((and producer (eql kind 2))
            (wasm-get (third inputs))
@@ -4113,7 +4129,7 @@ exhausted work budgets keep every incoming value group."
                     (wasm-byte #x21) (wasm-u32 (svref record 0)))
           ((/= kind 2) (wasm-byte #x1a) (wasm-byte #x1a)))))
 
-(defun emit-native-aref-snapshot (instruction inputs &optional precision)
+(defun emit-native-aref-snapshot (instruction inputs &optional precision low-word)
   (wasm-get (third inputs))
   (let ((index (native-raw-aref-index instruction inputs :standard-call *wasm-unboxed-values*))
         (argument (and *wasm-reusable-scalar-arguments*
@@ -4124,6 +4140,14 @@ exhausted work budgets keep every incoming value group."
            (wasm-integer (if index 1 0))
            (wasm-integer precision)
            (wasm-call "native-aref-float-snapshot"))
+          (low-word
+           (cond (index (wasm-local (svref index 0)) (wasm-call "native-aref-low-word64"))
+                 (t (wasm-get (fourth inputs))
+                    (if argument
+                        (progn (emit-native-scalar-argument argument)
+                               (emit-native-scalar-argument-status argument 0))
+                        (progn (wasm-byte #x42) (wasm-s32 0) (wasm-integer 0)))
+                    (wasm-call "native-aref-low-word"))))
           (argument (wasm-get (fourth inputs))
                     (emit-native-scalar-argument argument)
                     (emit-native-scalar-argument-status argument 0)
@@ -4136,7 +4160,7 @@ exhausted work budgets keep every incoming value group."
     ((and raw (member (svref raw 4) '(:array-snapshot :call-snapshot)))
      (if (eq (svref raw 4) :call-snapshot)
          (emit-native-retained-scalar-call inputs 1)
-         (emit-native-aref-snapshot instruction inputs))
+         (emit-native-aref-snapshot instruction inputs nil (and (> (length raw) 7) (svref raw 7))))
      (wasm-set output)
      (wasm-byte #x21) (wasm-u32 (svref raw 6))
      (wasm-byte #x21) (wasm-u32 (svref raw 0))
@@ -6684,7 +6708,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                               ((member snapshot '(:load :call))
                                (prog1 (vector (+ offset count) output 64 nil
                                               (if (eq snapshot :load) :array-snapshot :call-snapshot)
-                                              0 (+ offset statuses))
+                                              0 (+ offset statuses) nil)
                                  (incf statuses)))
                               (plan (vector (+ offset count) output bits nil :result 0 type plan))
                               ((and width (<= width 64)
@@ -6694,6 +6718,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                            (or character-type *wasm-private-scalar-type*))
                                    (vector (+ offset count) output width nil :result 0))))))
                   (when record
+                    ;; NATIVE-SNAPSHOT-MASKS proves the unique same-block use.
+                    ;; Mark the read only when that exact consumer was admitted.
+                    ;; Joined parameters have no AREF producer record.
+                    (when (and (eq (first plan) :mask) (second plan)
+                               (eq (svref (second plan) 4) :array-snapshot)
+                               (> (length (second plan)) 7))
+                      (setf (svref (second plan) 7) t))
                     ;; Snapshot arithmetic needs a previously admitted exact
                     ;; typed result. Initial argument records cannot seed it.
                     (when (or plan character-type (and private *wasm-private-scalar-type*))
@@ -9650,7 +9681,7 @@ the named-entry format for hosts that translate individual Wasm workers."
   (let* ((worker *wasm-private-scalar-worker*)
          (index (gethash worker *native-function-indices*))
          (read (and *wasm-private-scalar-argument*
-                    (position "native-aref-snapshot64" *native-imports* :key #'first :test #'equal)))
+                    (position "native-aref-low-word64" *native-imports* :key #'first :test #'equal)))
          (callers (make-hash-table :test 'eq)) (allowed (make-hash-table :test 'eql))
          (seen (make-hash-table :test 'eql)) (fuel 65536))
     (unless (and index (or read (null *wasm-private-scalar-argument*))
@@ -10097,7 +10128,7 @@ the named-entry format for hosts that translate individual Wasm workers."
              (multiple-value-list
                (native-entry-sections entries direct-exports argument-usages entry-tables imported-globals))))
          (body-types (make-array (length bodies) :initial-element nil))
-         (type-prefix (if *wasm-object-types* 3 0))
+         (type-prefix (if *wasm-object-types* 5 0))
          (signatures (remove-duplicates
                        (append (mapcar #'cdr *native-imports*) (list '((:object :object) :object))
                          (mapcar #'native-result-signature *native-functions*) outline-signatures
@@ -10327,7 +10358,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-result-signature emit-native-result emit-native-results native-local-result-groups native-call-frame-elidable-p native-multiple-call-count emit-native-multiple-call
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box
                    emit-native-unboxed-integer native-integer-result-fits-p native-inline-shift-opcode native-inline-nonnegative-division-opcode native-inline-integer-opcode emit-native-integer-chain emit-native-inline-integer emit-native-i31-operand emit-native-i31-step emit-native-i31-comparison emit-native-integer-call
-                   native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-call emit-native-list-call emit-native-character-call
+                   native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-access emit-native-vector-call emit-native-list-call emit-native-character-call
                    native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
                    native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
                    native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call

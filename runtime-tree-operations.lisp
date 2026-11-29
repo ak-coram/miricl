@@ -10,9 +10,9 @@
     (($tree :nullable-object) ($item :nullable-object) ($new :nullable-object)
      ($key :nullable-object) ($function :nullable-object) ($mode i32) ($negate i32) ($write i32) ($alist i32)) (:nullable-object)
   #@(call $substitute-tree-values-cl (local.get $tree) (local.get $item) (local.get $new)
-    (call $vector-new (array.new_fixed $objects 6 (local.get $key) (local.get $function)
+    (array.new_fixed $vector 7 (local.get $key) (local.get $function)
       (call $int (local.get $mode)) (call $bool (local.get $negate))
-      (call $bool (local.get $write)) (call $bool (local.get $alist))))))
+      (call $bool (local.get $write)) (call $bool (local.get $alist)) (ref.null eq))))
 
 (defun $tree-equal-native-cl ()
   (runtime-function-definition '$tree-equal-native-cl

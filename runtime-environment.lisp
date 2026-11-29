@@ -41,12 +41,12 @@
 (defconstant +cell-header+ #x43454c0)
 
 (define-runtime-function $make-cell (($state i32) ($value :nullable-object)) (:object)
-  #@(call $vector-new (array.new_fixed $objects 2
-    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))) (local.get $value))))
+  #@(array.new_fixed $vector 3
+    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))) (local.get $value) (ref.null eq)))
 
 (define-runtime-function $cell-state (($cell :nullable-object)) (i32)
   (:locals ($header :nullable-object) ($number i64) ($miss i32))
-  #@(local.set $header (array.get $objects (call $vector-data (local.get $cell)) (i32.const 0)))
+  #@(local.set $header (array.get $vector (call $vector-data (local.get $cell)) (i32.const 0)))
   #@(if (ref.test (ref i31) (local.get $header))
     (then (return (i32.sub (i31.get_u (ref.cast (ref i31) (local.get $header))) (i32.const ,+cell-header+)))))
   ;; File compilation externalizes integers by value; a restored header can
@@ -58,12 +58,12 @@
     (then (i32.const -1)) (else (i32.wrap_i64 (local.get $number)))))
 
 (define-runtime-function $cell-record-p (($cell :nullable-object)) (i32)
-  (:locals ($data (ref $objects)) ($value :nullable-object))
+  (:locals ($data (ref $vector)) ($value :nullable-object))
   #@(if (i32.eqz (ref.test (ref $vector) (local.get $cell))) (then (return (i32.const 0))))
   #@(if (i32.ne (call $tag (local.get $cell)) (i32.const 34)) (then (return (i32.const 0))))
   #@(local.set $data (call $vector-data (local.get $cell)))
-  #@(if (i32.ne (array.len (local.get $data)) (i32.const 2)) (then (return (i32.const 0))))
-  #@(local.set $value (array.get $objects (local.get $data) (i32.const 1)))
+  #@(if (i32.ne (call $vector-length (local.get $data)) (i32.const 2)) (then (return (i32.const 0))))
+  #@(local.set $value (array.get $vector (local.get $data) (i32.const 1)))
   #@(i32.and (i32.le_u (call $cell-state (local.get $cell)) (i32.const 3))
     (call $lisp-value-p (local.get $value))))
 
@@ -77,13 +77,13 @@
   #@(ref.as_non_null (local.get $cell)))
 
 (define-runtime-function $cell-value (($cell :nullable-object)) (:nullable-object)
-  #@(array.get $objects (call $vector-data (local.get $cell)) (i32.const 1)))
+  #@(array.get $vector (call $vector-data (local.get $cell)) (i32.const 1)))
 
 (define-runtime-function $set-cell-value (($cell :nullable-object) ($value :nullable-object)) ()
-  #@(array.set $objects (call $vector-data (local.get $cell)) (i32.const 1) (local.get $value)))
+  #@(array.set $vector (call $vector-data (local.get $cell)) (i32.const 1) (local.get $value)))
 
 (define-runtime-function $set-cell-state (($cell :nullable-object) ($state i32)) ()
-  #@(array.set $objects (call $vector-data (local.get $cell)) (i32.const 0)
+  #@(array.set $vector (call $vector-data (local.get $cell)) (i32.const 0)
     (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state)))))
 
 (define-runtime-function $bind

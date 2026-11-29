@@ -185,7 +185,7 @@
 
 (define-runtime-function $clos-method-metadata-value
     (($selector-value :nullable-object) ($object :nullable-object) ($extra :nullable-object)) (:nullable-object)
-  (:locals ($selector i32) ($count i32) ($data (ref $objects)))
+  (:locals ($selector i32) ($count i32) ($data (ref $vector)))
   #@(local.set $selector (call $natural-count (local.get $selector-value)))
   #@(if (i32.eq (local.get $selector) (i32.const 0))
     (then (return ,(clos-default-call 'class-finalized-p (list #@(local.get $object))))))
@@ -242,20 +242,20 @@
       (if (i32.ne (call $tag (local.get $object)) (i32.const 34))
         (then (call $list-type-error (local.get $object) (i32.const ,(runtime-symbol-id 'simple-vector)))))
       (local.set $data (call $vector-data (local.get $object)))
-      (if (i32.ne (array.len (local.get $data)) (i32.const 3))
+      (if (i32.ne (call $vector-length (local.get $data)) (i32.const 3))
         (then (call $type-fail (local.get $object)
           (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
             (call $cons (call $int (i32.const 3)) (ref.null eq)))
           (i32.const ,(runtime-error-code :expected-designator)))))
       (if (i32.eq (local.get $selector) (i32.const 6))
         (then (return ,(clos-default-call 'slot-boundp-using-class
-          (loop for i below 3 collect #@(array.get $objects (local.get $data) (i32.const ,i)))))))
+          (loop for i below 3 collect #@(array.get $vector (local.get $data) (i32.const ,i)))))))
       (return (call $apply
         (call $fdefinition ,(clos-default-arguments
           (list (clos-library-reference 'setf) (clos-library-reference 'slot-value-using-class))))
         ,(clos-default-arguments
           (cons #@(local.get $extra)
-            (loop for i below 3 collect #@(array.get $objects (local.get $data) (i32.const ,i)))))))))
+            (loop for i below 3 collect #@(array.get $vector (local.get $data) (i32.const ,i)))))))))
   (wat-fail :malformed-form)
   #@(unreachable))
 
@@ -302,13 +302,13 @@
 (define-runtime-function $standard-check-initargs
     (($object :nullable-object) ($args :nullable-object) ($names :nullable-object)
      ($slot-names :nullable-object) ($previous :nullable-object)) (:nullable-object)
-  (:locals ($state (ref $objects)) ($result :nullable-object))
-  #@(local.set $state (array.new_default $objects (i32.const 3)))
-  #@(array.set $objects (local.get $state) (i32.const 0) (local.get $names))
-  #@(array.set $objects (local.get $state) (i32.const 1) (local.get $slot-names))
-  #@(array.set $objects (local.get $state) (i32.const 2) (local.get $previous))
+  (:locals ($state (ref $vector)) ($result :nullable-object))
+  #@(local.set $state (call $vector-allocate (i32.const 3)))
+  #@(array.set $vector (local.get $state) (i32.const 0) (local.get $names))
+  #@(array.set $vector (local.get $state) (i32.const 1) (local.get $slot-names))
+  #@(array.set $vector (local.get $state) (i32.const 2) (local.get $previous))
   #@(local.set $result (call $clos-check-initargs-cl (local.get $object) (local.get $args)
-    (call $vector-new (local.get $state))
+    (local.get $state)
     (call $clos-initarg-metadata-function)))
   #@(call $clear-values)
   #@(local.get $result))
@@ -1187,7 +1187,7 @@
 
 (define-runtime-function $clos-initarg-metadata-value
     (($selector-value :nullable-object) ($object :nullable-object) ($extra :nullable-object)) (:nullable-object)
-  (:locals ($selector i32) ($class :nullable-object) ($metaclass :nullable-object) ($data (ref $objects))
+  (:locals ($selector i32) ($class :nullable-object) ($metaclass :nullable-object) ($data (ref $vector))
            ($methods :nullable-object) ($hit i32) ($ll :nullable-object) ($profile :nullable-object))
   #@(local.set $selector (call $natural-count (local.get $selector-value)))
   #@(if (i32.eq (local.get $selector) (i32.const 31))
@@ -1240,7 +1240,7 @@
       (if (i32.ne (call $tag (local.get $object)) (i32.const 34))
         (then (call $list-type-error (local.get $object) (i32.const ,(runtime-symbol-id 'simple-vector)))))
       (local.set $data (call $vector-data (local.get $object)))
-      (if (i32.ne (array.len (local.get $data)) (i32.const 3))
+      (if (i32.ne (call $vector-length (local.get $data)) (i32.const 3))
         (then (call $type-fail (local.get $object)
           (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
             (call $cons (call $int (i32.const 3)) (ref.null eq)))

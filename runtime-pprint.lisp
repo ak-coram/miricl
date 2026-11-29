@@ -332,7 +332,7 @@
   #@(local.set $text (call $report-text (local.get $stream)))
   #@(block $scanned (loop $scan
     (br_if $scanned (i32.ge_u (local.get $i) (call $array-sequence-length (local.get $text))))
-    (if (i32.eq (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $text))) (local.get $i)) (i32.const 10))
+    (if (i32.eq (call $simple-string-code (local.get $text) (local.get $i)) (i32.const 10))
       (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $context)) (i32.const 1)) (br $scanned)))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $scan)))
   #@(if (i32.eqz (ref.is_null (call $pretty-context (local.get $target))))

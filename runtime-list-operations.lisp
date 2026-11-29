@@ -509,10 +509,10 @@
           ((identity car cdr char-code char-int 1+ 1-) #@(local.set $key-id (i32.const 0))))
         (if (local.get $key-id) (then (local.set $hash-test (i32.const 0)))))))
   #@(local.set $result (call $list-set-values-cl (local.get $a) (local.get $b) (local.get $key)
-    (call $vector-new (array.new_fixed $objects 4 (call $int (local.get $mode))
+    (array.new_fixed $vector 5 (call $int (local.get $mode))
       (local.get $test) (local.get $test-not)
       (if (result (ref null eq)) (local.get $hash-test)
-        (then (call $symbol (local.get $hash-test))) (else (ref.null eq)))))))
+        (then (call $symbol (local.get $hash-test))) (else (ref.null eq))) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $result))
 
@@ -616,16 +616,16 @@
         (then
           (local.set $needle (call $sequence-character-needle (local.get $character-kind) (local.get $item)))
           (local.set $count (call $sequence-character-scan
-            (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $sequence))))
+            (local.get $sequence)
             (local.get $i) (local.get $stop) (local.get $needle)
             (i32.eq (local.get $character-kind) (i32.const 3)) (local.get $negate)
             (i32.eqz (ref.is_null (local.get $from-end))) (i32.const 1)))
           (call $clear-values) (return (call $int (local.get $count)))))))
   #@(local.set $value (call $count-sequence-value-cl (local.get $item) (local.get $sequence) (local.get $function)
-    (call $vector-new (array.new_fixed $objects 4 (local.get $key) (call $int (local.get $i))
+    (array.new_fixed $vector 5 (local.get $key) (call $int (local.get $i))
       (call $int (local.get $stop))
       (call $int (i32.or (local.get $mode) (i32.or (i32.shl (local.get $negate) (i32.const 2))
-        (i32.shl (i32.eqz (ref.is_null (local.get $from-end))) (i32.const 3)))))))))
+        (i32.shl (i32.eqz (ref.is_null (local.get $from-end))) (i32.const 3))))) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $value))
 

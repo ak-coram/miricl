@@ -17,8 +17,8 @@
   (runtime-function-definition '$ordering-merge-runs-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$ordering-merge-runs-cl 'miricl-runtime:merge-ordering-buffers))))
 
-(define-runtime-function $ordering-merge-runs (($input (ref $objects)) ($output (ref $objects)) ($first i32) ($middle i32) ($stop i32) ($cells i32) ($key :nullable-object) ($function :nullable-object) ($id i32)) ()
-  #@(drop (call $ordering-merge-runs-cl (call $vector-new (local.get $input)) (call $vector-new (local.get $output))
+(define-runtime-function $ordering-merge-runs (($input (ref $vector)) ($output (ref $vector)) ($first i32) ($middle i32) ($stop i32) ($cells i32) ($key :nullable-object) ($function :nullable-object) ($id i32)) ()
+  #@(drop (call $ordering-merge-runs-cl (local.get $input) (local.get $output)
     (call $cons (call $int (local.get $first)) (call $cons (call $int (local.get $middle))
       (call $cons (call $int (local.get $stop)) (call $cons (call $bool (local.get $cells))
         (call $cons (local.get $key) (call $cons (local.get $function) (ref.null eq))))))))))
@@ -27,8 +27,8 @@
   (runtime-function-definition '$ordering-read-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$ordering-read-cl 'miricl-runtime:read-ordering-buffer))))
 
-(define-runtime-function $ordering-read (($sequence :nullable-object) ($buffer (ref $objects)) ($offset i32) ($count i32) ($cells i32)) ()
-  #@(drop (call $ordering-read-cl (local.get $sequence) (call $vector-new (local.get $buffer))
+(define-runtime-function $ordering-read (($sequence :nullable-object) ($buffer (ref $vector)) ($offset i32) ($count i32) ($cells i32)) ()
+  #@(drop (call $ordering-read-cl (local.get $sequence) (local.get $buffer)
     (call $cons (call $int (local.get $offset)) (call $cons (call $int (local.get $count)) (call $cons (call $bool (local.get $cells)) (ref.null eq)))))))
 
 (defun $merge-list-runs ()
@@ -47,7 +47,7 @@
      ($key :nullable-object) ($function :nullable-object) ($merge i32)) (:nullable-object)
   (:locals ($length i32) ($count1 i32) ($count2 i32) ($cells i32) ($list i32) ($id i32)
            ($width i32) ($first i32) ($middle i32) ($stop i32) ($i i32) ($new-list i32)
-           ($input (ref $objects)) ($output (ref $objects)) ($swap (ref $objects))
+           ($input (ref $vector)) ($output (ref $vector)) ($swap (ref $vector))
            ($result :nullable-object) ($scan :nullable-object) ($cell :nullable-object))
   #@(local.set $count1 (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $length (local.get $count1))
@@ -73,7 +73,7 @@
                     (local.get $key) (local.get $function)))))))
             (local.set $new-list (i32.const 1)) (br $allocated)))
         (if (i32.eq (call $id (local.get $type)) (i32.const ,(runtime-symbol-id 'vector)))
-          (then (local.set $result (call $vector-new (array.new_default $objects (local.get $length)))) (br $allocated)))
+          (then (local.set $result (call $vector-allocate (local.get $length))) (br $allocated)))
         (local.set $result (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'make-sequence)))
           (call $cons (local.get $type) (call $cons (call $int (local.get $length)) (ref.null eq))))))
       (local.set $list (i32.eqz (call $arrayp-native (local.get $result)))))
@@ -82,8 +82,8 @@
         (then (call $clear-values) (return (local.get $sequence))))
       (local.set $cells (local.get $list)) (local.set $result (local.get $sequence))))
   #@(local.set $id (i32.sub (call $value-n (local.get $function)) (i32.const 1)))
-  #@(local.set $input (array.new_default $objects (local.get $length)))
-  #@(local.set $output (array.new_default $objects (local.get $length)))
+  #@(local.set $input (call $vector-allocate (local.get $length)))
+  #@(local.set $output (call $vector-allocate (local.get $length)))
   #@(call $ordering-read (local.get $sequence) (local.get $input) (i32.const 0) (local.get $count1) (local.get $cells))
   #@(if (local.get $merge)
     (then
@@ -107,7 +107,7 @@
         (local.set $width (i32.shl (local.get $width) (i32.const 1))) (br $pass)))))
   #@(local.set $scan (local.get $result))
   #@(block $done (loop $write (br_if $done (i32.eq (local.get $i) (local.get $length)))
-    (local.set $cell (array.get $objects (local.get $input) (local.get $i)))
+    (local.set $cell (array.get $vector (local.get $input) (local.get $i)))
     (if (local.get $new-list)
       (then
         (local.set $cell (call $cons (local.get $cell) (ref.null eq)))
@@ -119,7 +119,7 @@
         (if (i32.eqz (local.get $i)) (then (local.set $result (local.get $cell))))
         (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $cell))
           (if (result (ref null eq)) (i32.lt_u (i32.add (local.get $i) (i32.const 1)) (local.get $length))
-            (then (array.get $objects (local.get $input) (i32.add (local.get $i) (i32.const 1))))
+            (then (array.get $vector (local.get $input) (i32.add (local.get $i) (i32.const 1))))
             (else (ref.null eq)))))
       (else
         (if (local.get $list)

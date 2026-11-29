@@ -17,7 +17,7 @@
     $derived-types $derived-type-first $condition-classes $condition-class-index $class-bindings $clos-library-symbols
     $macro-bindings $compiler-macros $setf-expanders $symbol-macros $loop-library-symbols
     $loop-expansions $loop-expansion-slot $source-files $source-directories $source-deleted
-    $standard-dispatch-functions $character-alpha-ranges $character-names $character-name-index
+    $standard-dispatch-functions $character-alpha-table $character-names $character-name-index
     $two-over-pi $random-seeder))
 
 (defun core-mut-p (type)
@@ -98,19 +98,53 @@
         ,@(loop for (name type) in roots for index from 0
                 collect `(global.set ,name ,(core-field-write type `(local.get ,(core-field-variable index)))))))))
 
+;; The image wire stores each SIMD block as two little-endian i64 words.
+;; v128 never crosses the JavaScript calling convention.
+(defun core-block-array-functions (id)
+  (let* ((blocks '(ref.cast (ref $array-blocks) (any.convert_extern (local.get $array))))
+         (bound (wat-fail-when (wat-fragment (wat-string
+                  `(i32.ge_u (i32.shr_u (local.get $index) (i32.const 1)) (array.len ,blocks))))
+                  :malformed-form)))
+    `((func (export ,(format nil "core-array:~D:l" id))
+        (param $array externref) (result i32)
+        (i32.shl (array.len ,blocks) (i32.const 1)))
+      (func (export ,(format nil "core-new:~D" id))
+        (param $length i32) (result externref)
+        ,(wat-fail-when #@(i32.or (i32.lt_s (local.get $length) (i32.const 0))
+          (i32.and (local.get $length) (i32.const 1))) :malformed-form)
+        (extern.convert_any (array.new_default $array-blocks
+          (i32.shr_u (local.get $length) (i32.const 1)))))
+      (func (export ,(format nil "core-read:~D" id))
+        (param $array externref) (param $index i32) (result i64)
+        ,bound (call $array-word-get ,blocks (local.get $index)))
+      (func (export ,(format nil "core-set:~D" id))
+        (param $array externref) (param $index i32) (param $element i64)
+        ,bound (call $array-word-set ,blocks (local.get $index) (local.get $element))))))
+
 (defun core-array-functions (name id type)
-  (let ((value `(ref.cast (ref ,name) (any.convert_extern (local.get $array))))
+  (when (string-equal name '$array-blocks)
+    (return-from core-array-functions (core-block-array-functions id)))
+  (let ((value (if (string-equal name '$vector)
+                   '(call $vector-data (any.convert_extern (local.get $array)))
+                   `(ref.cast (ref ,name) (any.convert_extern (local.get $array)))))
         (packed (and (symbolp type) (string-equal type 'i8))))
     `((func (export ,(format nil "core-array:~D:~C" id (core-field-code type)))
-        (param $array externref) (result i32) (array.len ,value))
+        (param $array externref) (result i32) ,(if (string-equal name '$vector) `(call $vector-length ,value) `(array.len ,value)))
       (func (export ,(format nil "core-read:~D" id))
         (param $array externref) (param $index i32) (result ,(core-external-type type))
+        ,@(when (string-equal name '$vector)
+            (list (wat-fail-when (wat-fragment (wat-string
+              `(i32.ge_u (local.get $index) (call $vector-length ,value)))) :malformed-form)))
         ,(core-field-read type `(,(if packed 'array.get_u 'array.get) ,name ,value (local.get $index))))
       (func (export ,(format nil "core-new:~D" id))
         (param $length i32) (result externref)
-        (extern.convert_any (array.new_default ,name (local.get $length))))
+        (extern.convert_any ,(if (string-equal name '$vector) '(call $vector-allocate (local.get $length))
+                                  `(array.new_default ,name (local.get $length)))))
       (func (export ,(format nil "core-set:~D" id))
         (param $array externref) (param $index i32) (param $element ,(core-external-type type))
+        ,@(when (string-equal name '$vector)
+            (list (wat-fail-when (wat-fragment (wat-string
+              `(i32.ge_u (local.get $index) (call $vector-length ,value)))) :malformed-form)))
         ,@(when packed
             (list (wat-fail-when #@(i32.gt_u (local.get $element) (i32.const 255)) :malformed-form)))
         (array.set ,name ,value (local.get $index) ,(core-field-write type '(local.get $element)))))))
@@ -155,14 +189,47 @@
   (let ((types (remove-if (lambda (type)
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
-                 (member (car type) '($bootstrap-bytes $bootstrap-names $hir-decoded-instruction $secondary-values
+                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $hir-decoded-instruction $secondary-values
                                       $native-scalar-worker $native-scalar-registry)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
     (runtime-wat-forms
       (append
         (core-root-functions)
-        `((global $core-hash-table-type i32
+        `((global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
+          (export "core-vector-type" (global $core-vector-type))
+          (func (export "core-vector-word") (param $data externref) (result i32)
+            (local $vector (ref $vector)) (local $word (ref null eq))
+            (local.set $vector (call $vector-data (any.convert_extern (local.get $data))))
+            (local.set $word (array.get $vector (local.get $vector) (call $vector-length (local.get $vector))))
+            (if (result i32) (ref.is_null (local.get $word)) (then (i32.const 0))
+              (else (i31.get_u (ref.cast (ref i31) (local.get $word))))))
+          (func (export "core-set-vector-word") (param $data externref) (param $word i32)
+            (local $vector (ref $vector))
+            ,(wat-fail-when #@(i32.gt_u (local.get $word) (i32.const 67108863)) :malformed-form)
+            (local.set $vector (call $vector-data (any.convert_extern (local.get $data))))
+            (array.set $vector (local.get $vector) (call $vector-length (local.get $vector))
+              (if (result (ref null eq)) (local.get $word) (then (ref.i31 (local.get $word))) (else (ref.null eq)))))
+          (global $core-packed-type i32 (i32.const ,(position '$packed-vector types :key #'car :test #'string-equal)))
+          (export "core-packed-type" (global $core-packed-type))
+          (global $core-blocks-type i32 (i32.const ,(position '$array-blocks types :key #'car :test #'string-equal)))
+          (export "core-blocks-type" (global $core-blocks-type))
+          (func (export "core-check-packed") (param $external externref) (result i32)
+            (local $packed (ref $packed-vector)) (local $kind i32) (local $i i32) (local $length i32)
+            (local.set $packed (ref.cast (ref $packed-vector) (any.convert_extern (local.get $external))))
+            (if (i32.eqz (call $packed-valid-p (local.get $packed))) (then (return (i32.const 0))))
+            (local.set $kind (call $packed-kind (local.get $packed)))
+            (if (i32.or (i32.eq (local.get $kind) (i32.const 1))
+              (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7))))
+              (then
+                (local.set $length (call $packed-length (local.get $packed)))
+                (block $done (loop $check (br_if $done (i32.eq (local.get $i) (local.get $length)))
+                  (if (i32.eq (local.get $kind) (i32.const 1))
+                    (then (drop (call $simple-string-code (local.get $packed) (local.get $i))))
+                    (else (drop (call $array-numeric-get (local.get $kind) (local.get $packed) (local.get $i)))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $check)))))
+            (i32.const 1))
+          (global $core-hash-table-type i32
             (i32.const ,(position '$hash-table types :key #'car :test #'string-equal)))
           (export "core-hash-table-type" (global $core-hash-table-type))
           (global $core-strong-hash-scan-type i32
@@ -181,10 +248,7 @@
           (func (export "core-checkpoint-safe") (result i32)
             (ref.is_null (call $cdr (global.get $threads))))
           (func (export "core-native-code") (param $storage externref) (param $start i32) (param $size i32)
-            (result externref) (local $value (ref null eq)) (local $data (ref $digits)) (local $index i32)
-            (local.set $value (ref.cast (ref null eq) (any.convert_extern (local.get $storage))))
-            (if (i32.eq (call $tag (local.get $value)) (i32.const 10))
-              (then (return (extern.convert_any (struct.get $obj $digits (ref.cast (ref $obj) (local.get $value)))))))
+            (result externref) (local $data (ref $digits)) (local $index i32)
             (local.set $data (array.new_default $digits (local.get $size)))
             (block $done (loop $copy
               (br_if $done (i32.ge_u (local.get $index) (local.get $size)))

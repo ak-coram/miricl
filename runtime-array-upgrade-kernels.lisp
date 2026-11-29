@@ -20,61 +20,88 @@
     (rplacd (the cons (cdr (the cons output))) integer-type)
     nil))
 
+;; Negative codes denote signed widths, nonnegative codes unsigned widths.
+;; Zero is the singleton {0}. The unsigned fixed points include intersections
+;; with the signed family to keep upgrading monotone.
+(defun array-integer-kind-width (kind)
+  (declare (type (integer 0 38) kind) (optimize (safety 0) (debug 0)))
+  (case kind
+    (2 1) (4 -64) (6 8)
+    (8 0) (9 2) (10 3) (11 4) (12 6) (13 7)
+    (14 14) (15 15) (16 16) (17 30) (18 31) (19 32)
+    (20 62) (21 63) (22 64) (23 126) (24 127) (25 128)
+    (26 -1) (27 -2) (28 -3) (29 -4) (30 -7) (31 -8) (32 -15)
+    (33 -16) (34 -31) (35 -32) (36 -63) (37 -127) (38 -128)))
+
+(defun %array-upgrade-width-kind (signed width)
+  (declare (type integer width) (optimize (safety 0) (debug 0))
+           (inline abs < <= >= = + - ash))
+  ;; Binary search the ordered fixed points. BIT, octet and FIXNUM occupy
+  ;; earlier slots in the physical kind registry.
+  (let ((low 0) (high (if signed 13 19)) (answer 0))
+    (declare (type (integer 0 20) low) (type (integer -1 19) high)
+             (type (integer 0 38) answer))
+    (tagbody search
+       (if (> low high) (go done))
+       (let* ((mid (ash (+ low high) -1))
+              (kind (if signed (cond ((< mid 11) (+ mid 26)) ((= mid 11) 4) (t (+ mid 25)))
+                        (cond ((= mid 0) 8) ((= mid 1) 2) ((< mid 7) (+ mid 7))
+                              ((= mid 7) 6) (t (+ mid 6))))))
+         (if (>= (abs (the integer (array-integer-kind-width kind))) width)
+             (setq answer kind high (1- mid))
+             (setq low (1+ mid))))
+       (go search)
+     done)
+    answer))
+
+(defun %array-upgrade-endpoint-bits (endpoint)
+  ;; INTEGER-LENGTH uses the complement of a negative number. Symbolic
+  ;; endpoints are sign * (2^exponent - ones); avoid forming that power or
+  ;; traversing its exponent. The metadata boundary checked this shape.
+  (declare (optimize (safety 0) (debug 0))
+           (inline integerp integer-length svref = < > 1+))
+  (if (integerp endpoint)
+      (integer-length endpoint)
+      (let ((sign (svref (the simple-vector endpoint) 0))
+            (exponent (svref (the simple-vector endpoint) 1))
+            (ones (svref (the simple-vector endpoint) 2)))
+        (cond ((> (the integer exponent) 128) 129)
+              ((< (the integer sign) 0)
+               (if (and ones (= exponent 1)) 0 exponent))
+              (ones exponent)
+              (t (1+ exponent))))))
+
 (defun %array-upgrade-range-kind (lower upper context)
   (declare (optimize (safety 0) (debug 0))
-           (inline car cdr cons rplaca rplacd null consp eq eql characterp integerp symbolp = < > <= >= svref))
-  (let* ((metadata (car (the cons (cdr (the cons context)))))
-         (bounds (cdr (the cons (cdr (the cons (cdr (the cons context)))))))
-         (minimum (car (the cons bounds)))
-         (maximum (car (the cons (cdr (the cons bounds))))))
-    (if (and lower upper)
-        (if (> (the integer (funcall metadata 2 lower upper)) 0)
-            3
-            (if (and (>= (the integer (funcall metadata 2 lower 0)) 0)
-                     (<= (the integer (funcall metadata 2 upper 1)) 0))
-                2
-                (if (and (>= (the integer (funcall metadata 2 lower 0)) 0)
-                         (<= (the integer (funcall metadata 2 upper 255)) 0))
-                    6
-                    (if (and (>= (the integer (funcall metadata 2 lower minimum)) 0)
-                             (<= (the integer (funcall metadata 2 upper maximum)) 0))
-                        4
-                        0))))
-        0)))
-
-(defun %array-upgrade-integer-kind-p (kind)
-  (declare (type (integer 0 6) kind) (optimize (safety 0) (debug 0)) (inline =))
-  (or (= kind 2) (= kind 4) (= kind 6)))
+           (inline car cdr >= > < max 1+))
+  (let ((metadata (car (the cons (cdr (the cons context))))))
+    (cond ((or (null lower) (null upper)) 0)
+          ((> (the integer (funcall metadata 2 lower upper)) 0) 3)
+          ((>= (the integer (funcall metadata 2 lower 0)) 0)
+           (%array-upgrade-width-kind nil (%array-upgrade-endpoint-bits upper)))
+          (t (%array-upgrade-width-kind t
+               (1+ (max (the integer (%array-upgrade-endpoint-bits lower))
+                        (the integer (%array-upgrade-endpoint-bits upper)))))))))
 
 (defun %array-upgrade-join-kind (a b)
   (declare (optimize (safety 0) (debug 0))
-           (inline car cdr cons rplaca rplacd null consp eq eql characterp integerp symbolp = < > <= >= svref))
-
-  (if (= a 3)
-      b
-      (if (= b 3)
-          a
-          (if (= a b)
-              a
-              (if (and (%array-upgrade-integer-kind-p a) (%array-upgrade-integer-kind-p b))
-                  (if (or (= a 4) (= b 4)) 4 6)
-                  0)))))
+           (inline = < min max 1+ -))
+  (cond ((= a 3) b) ((= b 3) a) ((= a b) a)
+        (t (let ((x (array-integer-kind-width a)) (y (array-integer-kind-width b)))
+             (cond ((or (null x) (null y)) 0)
+                   ((and (< x 0) (< y 0)) (if (< x y) a b))
+                   ((and (>= x 0) (>= y 0)) (if (> x y) a b))
+                   (t (%array-upgrade-width-kind t (max (- (min x y)) (1+ (max x y))))))))))
 
 (defun %array-upgrade-meet-kind (a b)
   (declare (optimize (safety 0) (debug 0))
-           (inline car cdr cons rplaca rplacd null consp eq eql characterp integerp symbolp = < > <= >= svref))
-
-  (if (or (= a 3) (= b 3))
-      3
-      (if (= a 0)
-          b
-          (if (= b 0)
-              a
-              (if (= a b)
-                  a
-                  (if (and (%array-upgrade-integer-kind-p a) (%array-upgrade-integer-kind-p b))
-                      (if (or (= a 2) (= b 2)) 2 6)
-                      3))))))
+           (inline = < min max - 1-))
+  (cond ((= a 0) b) ((= b 0) a) ((= a b) a)
+        (t (let ((x (array-integer-kind-width a)) (y (array-integer-kind-width b)))
+             (cond ((or (null x) (null y)) 3)
+                   ((and (< x 0) (< y 0)) (if (> x y) a b))
+                   ((and (>= x 0) (>= y 0)) (if (< x y) a b))
+                   (t (%array-upgrade-width-kind nil (min (max x y) (1- (- (min x y)))))))))))
 
 (defun %array-upgrade-fixed-kind (specifier)
   (declare (optimize (safety 0) (debug 0))
@@ -187,7 +214,7 @@
                                   0
                                   (if (= other 4)
                                       minimum
-                                      (if (or (= other 1) (= other 3))
+                                      (if (or (= other 1) (= other 3) (= other 5) (= other 7))
                                           1
                                           (if (eq part 'unsigned-byte)
                                               0
@@ -196,7 +223,7 @@
                                   1
                                   (if (= other 4)
                                       maximum
-                                      (if (or (= other 1) (= other 3))
+                                      (if (or (= other 1) (= other 3) (= other 5) (= other 7))
                                           0
                                           nil)))))
                       ;; Retain exact endpoints, rather than widening each
@@ -208,7 +235,7 @@
                           (progn (setq kind (%array-upgrade-join-kind kind other))
                             (if (= other 3) nil
                                 (setq integers (and integers integer-type)))
-                            (if (or (= other 1) (= other 3)) nil
+                            (if (or (= other 1) (= other 3) (= other 5) (= other 7)) nil
                                 (if first
                                     (setq lower lo upper hi first nil)
                                     (progn
@@ -230,6 +257,47 @@
               (%array-upgrade-store-result result-lower result-upper result-integers context)
               result-kind))))))
 
+;; Intersect explicit finite conjuncts only within the shared work bound.
+;; A missed comparison retains a conservative finite cover. Both spines
+;; were copied while visiting their conjunct and contain ordinary EQL data.
+(defun %array-upgrade-common-members (left right context)
+  (declare (optimize (safety 0) (debug 0))
+           (inline car cdr cons null < - * length member rplaca))
+  (let ((cost (* (length left) (length right))) (result nil))
+    (when (> cost (car (the cons context))) (return-from %array-upgrade-common-members left))
+    (rplaca (the cons context) (- (car (the cons context)) cost))
+    (tagbody next
+       (when (null left) (go done))
+       (when (member (car left) right) (setq result (cons (car left) result)))
+       (setq left (cdr left)) (go next)
+     done)
+    result))
+
+(defun %array-upgrade-filter-members (members kind integers lower upper context)
+  (declare (optimize (safety 0) (debug 0))
+           (inline car cdr null integerp characterp < > =))
+  (let ((metadata (car (the cons (cdr (the cons context)))))
+        (int-kind (array-integer-kind-width kind))
+        (low nil) (high nil) (nonintegers 3))
+    (tagbody next
+       (when (null members) (go done))
+       (let ((value (car members)))
+         (cond ((integerp value)
+                (when (and (or int-kind (= kind 0))
+                           (or (null lower) (>= (the integer (funcall metadata 2 value lower)) 0))
+                           (or (null upper) (<= (the integer (funcall metadata 2 value upper)) 0)))
+                  (when (or (null low) (< value low)) (setq low value))
+                  (when (or (null high) (> value high)) (setq high value))))
+               ((and (null integers) (null int-kind))
+                (let ((other (cond ((characterp value) 1) ((typep value 'single-float) 7)
+                                   ((typep value 'double-float) 5) (t 0))))
+                  (when (or (= kind 0) (= kind other))
+                    (setq nonintegers (%array-upgrade-join-kind nonintegers other)))))))
+       (setq members (cdr members)) (go next)
+     done)
+    (%array-upgrade-store-result (if low low 1) (if high high 0) (= nonintegers 3) context)
+    (%array-upgrade-join-kind nonintegers (if low (%array-upgrade-range-kind low high context) 3))))
+
 (defun %array-upgrade-walk (specifier depth context)
   (declare (optimize (safety 0) (debug 0))
            (inline car cdr cons rplaca rplacd null consp eq eql characterp integerp symbolp = < > <= >= svref))
@@ -248,8 +316,8 @@
                 ;; Even exhausted recursive analysis retains exact fixed target
                 ;; facts. A surrounding AND can still use a known storage cover.
                 (case specifier
-                  ((double-float long-float) (return-from %array-upgrade-walk 5))
-                  ((single-float short-float) (return-from %array-upgrade-walk 7))
+                  ((double-float long-float) (setq output-lower 1 output-upper 0) (return-from %array-upgrade-walk 5))
+                  ((single-float short-float) (setq output-lower 1 output-upper 0) (return-from %array-upgrade-walk 7))
                   (fixnum (return-from %array-upgrade-walk (let* ((result-kind 4)
                              (result-lower minimum) (result-upper maximum) (result-integers t))
                         (setq output-lower result-lower output-upper result-upper output-integers result-integers)
@@ -279,8 +347,8 @@
                     (let ((class (funcall metadata 5 specifier nil)))
                       (if class (setq specifier (car class)))))
                 (case specifier
-                  ((double-float long-float) (return-from %array-upgrade-walk 5))
-                  ((single-float short-float) (return-from %array-upgrade-walk 7))
+                  ((double-float long-float) (setq output-lower 1 output-upper 0) (return-from %array-upgrade-walk 5))
+                  ((single-float short-float) (setq output-lower 1 output-upper 0) (return-from %array-upgrade-walk 7))
                   (fixnum (return-from %array-upgrade-walk (let* ((result-kind 4)
                              (result-lower minimum) (result-upper maximum) (result-integers t))
                         (setq output-lower result-lower output-upper result-upper output-integers result-integers)
@@ -341,6 +409,7 @@
                         result-kind))))
                   (case name
                     ((double-float long-float single-float short-float)
+                     (setq output-lower 1 output-upper 0)
                      (return-from %array-upgrade-walk (funcall metadata 6 specifier name)))
                     ((member eql)
                      (let ((scan (%array-upgrade-snapshot-parts arguments context)) (kind 3) (lower nil) (upper nil)
@@ -387,7 +456,8 @@
                        (rplaca (the cons context) (- (car (the cons context)) cost)))
                      (let ((unionp (eq name 'or)) (first t)
                            (kind (if (eq name 'or) 3 0))
-                           (lower nil) (upper nil) (integers (eq name 'or)) (left count))
+                           (lower nil) (upper nil) (integers (eq name 'or)) (left count)
+                           (finitep nil) (members nil))
                        (let ((scan arguments))
                          (tagbody upgrade-next-3
                            (if (null scan) (go upgrade-done-3))
@@ -400,10 +470,18 @@
                         (setq output-lower result-lower output-upper result-upper output-integers result-integers)
                         result-kind))))
                            (setq left (1- left))
-                           (let* ((other (%array-upgrade-walk (car scan) (1+ depth) context))
+                           (let* ((part (car scan))
+                                  (snapshot (when (and (null unionp) (consp part)
+                                        (or (eq (car part) 'eql) (eq (car part) 'member)))
+                                            (%array-upgrade-snapshot-parts (cdr part) context)))
+                                  (other (%array-upgrade-walk part (1+ depth) context))
                                   (lo (car (the cons output)))
                                   (hi (car (the cons (cdr (the cons output)))))
                                   (integer-type (cdr (the cons (cdr (the cons output))))))
+                             (when snapshot
+                               (setq members (if finitep (%array-upgrade-common-members members snapshot context)
+                                                 snapshot)
+                                     finitep t))
                              (if unionp
                                  (progn
                                    (setq kind (%array-upgrade-join-kind kind other))
@@ -433,6 +511,10 @@
                        (if (and unionp first) (setq lower 1 upper 0))
                        (if integers
                            (setq kind (%array-upgrade-meet-kind kind (%array-upgrade-range-kind lower upper context))))
+                       (when (and finitep (/= kind 3))
+                         (setq kind (%array-upgrade-filter-members members kind integers lower upper context)
+                               lower (car (the cons output)) upper (car (the cons (cdr (the cons output))))
+                               integers (cdr (the cons (cdr (the cons output))))))
                        (if (and integers (= kind 1)) (setq kind 3))
                        (return-from %array-upgrade-walk (let* ((result-kind kind)
                              (result-lower lower) (result-upper upper) (result-integers integers))
@@ -450,7 +532,7 @@
         kind))))
 
 (defun upgraded-array-kind-value (type environment metadata)
-  "Return target storage kind: object0, character1, bit2, empty3, fixnum4, binary64 kind 5, octet6, binary32 kind 7.
+  "Return the canonical target array specialization, including the integer fixed points.
 METADATA supplies target expansion and integer endpoints. This bounded walk
 never executes SATISFIES and never depends on host integer representation."
   (declare (type function metadata) (optimize (safety 0) (debug 0))
@@ -460,7 +542,8 @@ never executes SATISFIES and never depends on host integer representation."
     ((t) (return-from upgraded-array-kind-value 0))
     ((nil) (return-from upgraded-array-kind-value 3))
     (bit (return-from upgraded-array-kind-value 2))
-    (character (return-from upgraded-array-kind-value 1))
+    ((character base-char standard-char) (return-from upgraded-array-kind-value 1))
+    (extended-char (return-from upgraded-array-kind-value 3))
     (fixnum (return-from upgraded-array-kind-value 4))
     ((double-float long-float) (return-from upgraded-array-kind-value 5))
     ((single-float short-float) (return-from upgraded-array-kind-value 7)))

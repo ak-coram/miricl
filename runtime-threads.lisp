@@ -30,7 +30,7 @@
       ($reader-object-present i32 (i32.const 1))
       ($circle-table (ref null eq) (ref.null eq))
       ($circle-stream (ref null eq) (ref.null eq))
-      ($source (ref $digits) (array.new_default $digits (i32.const 0)))
+      ($source (ref null eq) (ref.null eq))
       ($backtrace-frames (ref $objects) (array.new_default $objects (i32.const 64)))
       ($backtrace-saved (ref $objects) (array.new_default $objects (i32.const 64))))))
 

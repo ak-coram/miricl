@@ -224,9 +224,7 @@
   #@(memory.init $character-property-data (i32.const 0) (i32.const 0) (global.get $limit))
   #@(data.drop $character-property-data)
   #@(call $prepare-library-reader)
-  #@(global.set $character-alpha-ranges (ref.as_non_null
-    (struct.get $obj $digits (ref.cast (ref $obj) (call $read-library-literal)))))
-  #@(global.set $character-alpha-table (call $text (global.get $character-alpha-ranges)))
+  #@(global.set $character-alpha-table (call $read-library-literal))
   #@(global.set $character-names (call $read-library-literal))
   #@(call $reset-library-reader)
   #@(global.set $character-name-index (array.new_default $objects
@@ -303,15 +301,14 @@
     (then (local.set $name (call $character-name (call $character-code (local.get $x))))
       (if (ref.is_null (local.get $name)) (then (return (ref.null eq))))
       ;; Keep the internal reader/printer table independent of mutable results.
-      (return (call $slice (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $name))))
-        (i32.const 0) (array.len (struct.get $obj $digits (ref.cast (ref $obj) (local.get $name))))))))
+      (return (call $simple-string-slice (local.get $name)
+        (i32.const 0) (call $simple-string-length (local.get $name))))))
   #@(local.set $code (call $character-name-code (call $string-contents (call $string-designator (local.get $x)))))
   #@(if (i32.lt_s (local.get $code) (i32.const 0)) (then (return (ref.null eq))))
   #@(call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq)))
 
 (define-runtime-section character-runtime-wat ()
   #@(data $character-property-data ,(character-property-data))
-  #@(global $character-alpha-ranges (mut (ref $digits)) (array.new_default $digits (i32.const 0)))
   #@(global $character-alpha-table (mut (ref null eq)) (ref.null eq))
   #@(global $character-digit-table (mut (ref null eq)) (ref.null eq))
   #@(global $character-names (mut (ref null eq)) (ref.null eq))

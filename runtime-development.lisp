@@ -216,7 +216,7 @@
   #@(local.set $condition (call $make-condition
     ,(clos-library-reference '%macro-structure-error)
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id :format-control)))
-      (call $cons (array.get $objects
+      (call $cons (array.get $vector
         (call $vector-data (local.get $controls))
         (local.get $reason))
         (call $cons (call $symbol (i32.const ,(runtime-symbol-id :format-arguments)))
@@ -254,11 +254,11 @@
     (then (call $macro-structure-error (local.get $variable)
       (call $symbol-value ,(clos-library-reference '%iteration-body-error-controls)) (i32.const 2))))
   #@(call $iteration-expansion-cl (local.get $variable) (local.get $source) (local.get $result)
-    (call $vector-new (array.new_fixed $objects 4
+    (array.new_fixed $vector 5
       (local.get $body)
       (call $int (if (result i32) (ref.eq (local.get $mode) ,(clos-library-reference :symbols))
         (then (i32.const 2)) (else (i32.eqz (ref.is_null (local.get $mode))))))
-      ,(loop-library-reference '%%while) ,(clos-library-reference '%%symbol-iterate)))))
+      ,(loop-library-reference '%%while) ,(clos-library-reference '%%symbol-iterate) (ref.null eq))))
 
 (define-runtime-function $do-expansion-list
     (($datum :nullable-object) ($minimum i64) ($maximum i64) ($reason i32)) ()
@@ -828,8 +828,8 @@
   (runtime-function-definition '$path-component-match-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$path-component-match-cl 'miricl-runtime:path-component-value-p :result :truth))))
 
-(define-runtime-function $path-component-match (($x :digits) ($i i32) ($end i32) ($pattern :digits) ($p i32) ($stop i32)) (i32)
-  #@(call $path-component-match-cl (call $text (local.get $x)) (call $text (local.get $pattern))
+(define-runtime-function $path-component-match (($x :nullable-object) ($i i32) ($end i32) ($pattern :nullable-object) ($p i32) ($stop i32)) (i32)
+  #@(call $path-component-match-cl (local.get $x) (local.get $pattern)
     (call $cons (call $int (local.get $i)) (call $cons (call $int (local.get $end))
       (call $cons (call $int (local.get $p)) (call $cons (call $int (local.get $stop)) (ref.null eq)))))))
 
@@ -837,29 +837,29 @@
   (runtime-function-definition '$path-directory-end-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$path-directory-end-cl 'miricl-runtime:path-directory-end-value))))
 
-(define-runtime-function $path-directory-end (($chars :digits)) (i32)
-  #@(i32.wrap_i64 (call $scalar-integer-value (call $path-directory-end-cl (call $text (local.get $chars))))))
+(define-runtime-function $path-directory-end (($chars :nullable-object)) (i32)
+  #@(i32.wrap_i64 (call $scalar-integer-value (call $path-directory-end-cl (local.get $chars)))))
 
 (defun $path-name-end-cl ()
   (runtime-function-definition '$path-name-end-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$path-name-end-cl 'miricl-runtime:path-name-end-value))))
 
-(define-runtime-function $path-name-end (($chars :digits) ($i i32)) (i32)
-  #@(i32.wrap_i64 (call $scalar-integer-value (call $path-name-end-cl (call $text (local.get $chars)) (call $int (local.get $i))))))
+(define-runtime-function $path-name-end (($chars :nullable-object) ($i i32)) (i32)
+  #@(i32.wrap_i64 (call $scalar-integer-value (call $path-name-end-cl (local.get $chars) (call $int (local.get $i))))))
 
 (defun $path-directories-match-cl ()
   (runtime-function-definition '$path-directories-match-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$path-directories-match-cl 'miricl-runtime:path-directory-value-p :result :truth))))
 
-(define-runtime-function $path-directories-match (($x :digits) ($i i32) ($end i32) ($pattern :digits) ($p i32) ($stop i32)) (i32)
-  #@(call $path-directories-match-cl (call $text (local.get $x)) (call $text (local.get $pattern))
+(define-runtime-function $path-directories-match (($x :nullable-object) ($i i32) ($end i32) ($pattern :nullable-object) ($p i32) ($stop i32)) (i32)
+  #@(call $path-directories-match-cl (local.get $x) (local.get $pattern)
     (call $cons (call $int (local.get $i)) (call $cons (call $int (local.get $end))
       (call $cons (call $int (local.get $p)) (call $cons (call $int (local.get $stop)) (ref.null eq)))))))
 
-(define-runtime-function $source-path-match (($x :digits) ($pattern :digits)) (i32)
+(define-runtime-function $source-path-match (($x :nullable-object) ($pattern :nullable-object)) (i32)
   (:locals ($dir i32) ($pdir i32) ($name i32) ($pname i32) ($end i32) ($stop i32))
-  #@(local.set $end (array.len (local.get $x)))
-  #@(local.set $stop (array.len (local.get $pattern)))
+  #@(local.set $end (call $simple-string-length (local.get $x)))
+  #@(local.set $stop (call $simple-string-length (local.get $pattern)))
   #@(local.set $dir (call $path-directory-end (local.get $x)))
   #@(local.set $pdir (call $path-directory-end (local.get $pattern)))
   #@(if (i32.eqz (call $path-directories-match (local.get $x) (i32.const 0) (local.get $dir)
@@ -873,21 +873,21 @@
     (local.get $pattern) (i32.add (local.get $pname) (i32.lt_u (local.get $pname) (local.get $stop))) (local.get $stop)))
 
 (define-runtime-function $directory-add
-    (($chars :digits) ($size i32) ($directory i32) ($wild :digits) ($directories i32) ($result :nullable-object)) (:nullable-object)
+    (($chars :nullable-object) ($size i32) ($directory i32) ($wild :nullable-object) ($directories i32) ($result :nullable-object)) (:nullable-object)
   (:locals ($copy :digits) ($length i32) ($path :nullable-object) ($scan :nullable-object))
   #@(if (i32.and (local.get $directories) (i32.eqz (local.get $directory)))
     (then (return (local.get $result))))
   ;; Root participates in directory patterns, but is not its own child in '*'.
   #@(if (i32.and (i32.eqz (local.get $size))
-    (i32.and (i32.eqz (local.get $directories)) (i32.ne (array.len (local.get $wild)) (i32.const 0))))
+    (i32.and (i32.eqz (local.get $directories)) (i32.ne (call $simple-string-length (local.get $wild)) (i32.const 0))))
     (then (return (local.get $result))))
   #@(local.set $length (i32.add (local.get $size)
     (i32.and (i32.and (local.get $directory) (local.get $directories)) (i32.ne (local.get $size) (i32.const 0)))))
   #@(local.set $copy (array.new_default $digits (local.get $length)))
-  #@(array.copy $digits $digits (local.get $copy) (i32.const 0) (local.get $chars) (i32.const 0) (local.get $size))
+  #@(call $copy-string-digits (local.get $copy) (i32.const 0) (local.get $chars) (i32.const 0) (local.get $size))
   #@(if (i32.gt_u (local.get $length) (local.get $size))
     (then (array.set $digits (local.get $copy) (local.get $size) (i32.const 47))))
-  #@(if (i32.eqz (call $source-path-match (local.get $copy) (local.get $wild)))
+  #@(if (i32.eqz (call $source-path-match (call $text (local.get $copy)) (local.get $wild)))
     (then (return (local.get $result))))
   ;; Every result is a private absolute pathname, including the trailing slash
   ;; on directories. Several mounted files can imply the same parent directory.
@@ -895,7 +895,7 @@
     (i32.and (local.get $directory) (i32.ne (local.get $size) (i32.const 0)))))
   #@(local.set $copy (array.new_default $digits (local.get $length)))
   #@(array.set $digits (local.get $copy) (i32.const 0) (i32.const 47))
-  #@(array.copy $digits $digits (local.get $copy) (i32.const 1) (local.get $chars) (i32.const 0) (local.get $size))
+  #@(call $copy-string-digits (local.get $copy) (i32.const 1) (local.get $chars) (i32.const 0) (local.get $size))
   #@(if (i32.and (local.get $directory) (i32.ne (local.get $size) (i32.const 0)))
     (then (array.set $digits (local.get $copy) (i32.sub (local.get $length) (i32.const 1)) (i32.const 47))))
   #@(local.set $path (call $text (local.get $copy)))
@@ -907,32 +907,32 @@
     (local.get $path) (ref.null eq) (ref.null eq)) (local.get $result)))
 
 (define-runtime-function $directory-path
-    (($path :nullable-object) ($directory i32) ($wild :digits) ($directories i32) ($result :nullable-object)) (:nullable-object)
-  (:locals ($chars :digits) ($i i32))
-  #@(local.set $chars (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $path)))))
-  #@(local.set $result (call $directory-add (local.get $chars) (array.len (local.get $chars))
+    (($path :nullable-object) ($directory i32) ($wild :nullable-object) ($directories i32) ($result :nullable-object)) (:nullable-object)
+  (:locals ($chars :nullable-object) ($i i32))
+  #@(local.set $chars (local.get $path))
+  #@(local.set $result (call $directory-add (local.get $chars) (call $simple-string-length (local.get $chars))
     (local.get $directory) (local.get $wild) (local.get $directories) (local.get $result)))
   #@(block $done (loop $next
-    (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $chars))))
-    (if (i32.eq (array.get $digits (local.get $chars) (local.get $i)) (i32.const 47))
+    (br_if $done (i32.ge_u (local.get $i) (call $simple-string-length (local.get $chars))))
+    (if (i32.eq (call $simple-string-code (local.get $chars) (local.get $i)) (i32.const 47))
       (then (local.set $result (call $directory-add (local.get $chars) (local.get $i)
         (i32.const 1) (local.get $wild) (local.get $directories) (local.get $result)))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
   #@(local.get $result))
 
 (define-runtime-function $directory-native (($pattern :nullable-object) ($directories i32)) (:nullable-object)
-  (:locals ($scan :nullable-object) ($result :nullable-object) ($wild :digits) ($copy :digits) ($size i32))
-  #@(local.set $wild (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $pattern)))))
+  (:locals ($scan :nullable-object) ($result :nullable-object) ($wild :nullable-object) ($copy :digits) ($size i32))
+  #@(local.set $wild (local.get $pattern))
   ;; Canonical storage names omit trailing separators. Preserve the pathname's
   ;; directory component when matching a pattern such as 'src/*/'.
-  #@(local.set $size (array.len (local.get $wild)))
+  #@(local.set $size (call $simple-string-length (local.get $wild)))
   #@(if (i32.and (local.get $directories) (i32.ne (local.get $size) (i32.const 0)))
     (then
       (local.set $copy (array.new_default $digits (i32.add (local.get $size) (i32.const 1))))
-      (array.copy $digits $digits (local.get $copy) (i32.const 0) (local.get $wild) (i32.const 0) (local.get $size))
+      (call $copy-string-digits (local.get $copy) (i32.const 0) (local.get $wild) (i32.const 0) (local.get $size))
       (array.set $digits (local.get $copy) (local.get $size) (i32.const 47))
-      (local.set $wild (local.get $copy))))
-  #@(local.set $result (call $directory-add (array.new_default $digits (i32.const 0)) (i32.const 0)
+      (local.set $wild (call $text (local.get $copy)))))
+  #@(local.set $result (call $directory-add ,(wat-text-literal "") (i32.const 0)
     (i32.const 1) (local.get $wild) (local.get $directories) (ref.null eq)))
   #@(local.set $scan (global.get $source-files))
   (wat-list-loop ($scan)
@@ -942,7 +942,7 @@
   (wat-list-loop ($scan)
     #@(local.set $result (call $directory-path (call $car (local.get $scan))
       (i32.const 1) (local.get $wild) (local.get $directories) (local.get $result))))
-  #@(local.set $scan (call $host-file (i32.const 2) (call $text (local.get $wild))))
+  #@(local.set $scan (call $host-file (i32.const 2) (local.get $wild)))
   (wat-list-loop ($scan)
     #@(if (i32.eqz (call $source-deleted-p (call $car (call $car (local.get $scan)))))
       (then (local.set $result (call $directory-path (call $car (call $car (local.get $scan)))
@@ -954,7 +954,7 @@
 (define-runtime-function $load-source-file (($path :nullable-object) ($options :nullable-object)) (:nullable-object)
   (:locals ($entry :nullable-object) ($value :nullable-object) ($env :nullable-object) ($options-value :nullable-object)
            ($pathname :nullable-object) ($truename :nullable-object)
-           ($source :digits) ($source-end i32) ($generic i32) ($reader-stream :nullable-object) ($position i32) ($depth i32) ($bq-depth i32) ($labels :nullable-object) ($status i32) ($suppress i32) ($thrown i32))
+           ($source :nullable-object) ($source-end i32) ($generic i32) ($reader-stream :nullable-object) ($position i32) ($depth i32) ($bq-depth i32) ($labels :nullable-object) ($status i32) ($suppress i32) ($thrown i32))
   #@(local.set $options-value (call $apply ,(clos-library-reference '%load-options) (local.get $options)))
   #@(if (call $streamp (local.get $path))
     (then (return (call $apply ,(clos-library-reference '%load-stream)
@@ -986,8 +986,8 @@
   #@(local.set $labels (global.get $source-labels))
   #@(local.set $status (global.get $text-status))
   #@(local.set $suppress (global.get $source-suppress))
-  #@(global.set $source (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (call $file-source (local.get $entry))))))
-  #@(global.set $source-end (array.len (global.get $source)))
+  #@(global.set $source (call $file-source (local.get $entry)))
+  #@(global.set $source-end (call $simple-string-length (global.get $source)))
   #@(global.set $source-generic (i32.const 0))
   #@(global.set $reader-stream (call $make-input-stream (call $file-source (local.get $entry)) (call $int (i32.const 0)) (ref.null eq)))
   #@(global.set $source-position (i32.const 0))
@@ -1166,13 +1166,13 @@
   #@(return_call $eval-apply (local.get $name) (call $eval-list (local.get $args) (local.get $env))))
 
 (define-runtime-function $fasl-cons-new
-    (($index i32) ($records (ref $objects)) ($values (ref $objects)) ($states (ref $objects))) ()
+    (($index i32) ($records (ref $vector)) ($values (ref $vector)) ($states (ref $vector))) ()
   (:locals ($cell :nullable-object) ($flags i32))
   #@(local.set $flags (call $natural-count (call $car (call $cdr (call $cdr (call $cdr
-    (array.get $objects (local.get $records) (local.get $index))))))))
+    (array.get $vector (local.get $records) (local.get $index))))))))
   #@(local.set $cell (call $form-cons (local.get $flags) (ref.null eq) (ref.null eq)))
-  #@(array.set $objects (local.get $values) (local.get $index) (local.get $cell))
-  #@(array.set $objects (local.get $states) (local.get $index) (call $int (i32.const 3))))
+  #@(array.set $vector (local.get $values) (local.get $index) (local.get $cell))
+  #@(array.set $vector (local.get $states) (local.get $index) (call $int (i32.const 3))))
 
 (define-runtime-function $fasl-atom (($record :nullable-object)) (:nullable-object i32)
   (:locals ($kind i32) ($value :nullable-object) ($text :nullable-object) ($package :nullable-object)
@@ -1185,7 +1185,7 @@
     (if (i32.eq (local.get $kind) (i32.const 1))
       (then
         ;; Integer records need neither the Lisp reader nor dynamic float bindings.
-        (local.set $data (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $text)))))
+        (local.set $data (call $simple-string-digits (local.get $text)))
         (block $integer (loop $digit
           (br_if $integer (i32.eq (local.get $i) (array.len (local.get $data))))
           (local.set $code (array.get $digits (local.get $data) (local.get $i)))
@@ -1203,7 +1203,7 @@
         (return (call $node (i32.const 16) (local.get $code)
           (ref.null eq) (ref.null eq) (ref.null eq)) (i32.const 1))))
     (if (i32.eq (local.get $kind) (i32.const 3))
-      (then (local.set $data (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $text)))))
+      (then (local.set $data (call $simple-string-digits (local.get $text)))
         (return (call $slice (local.get $data) (i32.const 0) (array.len (local.get $data))) (i32.const 1))))
     (if (i32.eq (local.get $kind) (i32.const 4))
       (then (local.set $record (call $cdr (local.get $record)))
@@ -1227,7 +1227,7 @@
     (call $vector-data (call $symbol-value ,(clos-library-reference '%fasl-states)))))
 
 (define-runtime-function $fasl-object-context
-    (($root :nullable-object) ($records (ref $objects)) ($values (ref $objects)) ($states (ref $objects)))
+    (($root :nullable-object) ($records (ref $vector)) ($values (ref $vector)) ($states (ref $vector)))
     (:nullable-object)
   (:locals ($index i32) ($state i32) ($kind i32) ($handled i32) ($i i32)
            ($record :nullable-object) ($value :nullable-object) ($type :nullable-object)
@@ -1235,12 +1235,12 @@
   #@(block $slow
     (br_if $slow (i32.ne (call $tag (local.get $root)) (i32.const 1)))
     (local.set $index (call $natural-count (local.get $root)))
-    (br_if $slow (i32.ge_u (local.get $index) (array.len (local.get $records))))
-    (local.set $state (call $natural-count (array.get $objects (local.get $states) (local.get $index))))
+    (br_if $slow (i32.ge_u (local.get $index) (call $vector-length (local.get $records))))
+    (local.set $state (call $natural-count (array.get $vector (local.get $states) (local.get $index))))
     (if (i32.ge_u (local.get $state) (i32.const 3))
-      (then (return (array.get $objects (local.get $values) (local.get $index)))))
+      (then (return (array.get $vector (local.get $values) (local.get $index)))))
     (br_if $slow (local.get $state))
-    (local.set $record (array.get $objects (local.get $records) (local.get $index)))
+    (local.set $record (array.get $vector (local.get $records) (local.get $index)))
     (local.set $kind (call $natural-count (call $car (local.get $record))))
     (if (i32.eq (local.get $kind) (i32.const 5))
       (then (return (call $fasl-cons-context (local.get $root)
@@ -1253,8 +1253,8 @@
         (local.set $value (call $make-array-native (call $car (local.get $record))
           (call $upgraded-array-kind (local.get $type)) (ref.null eq) (ref.null eq)
           (i32.const 0) (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (local.get $type)))
-        (array.set $objects (local.get $values) (local.get $index) (local.get $value))
-        (array.set $objects (local.get $states) (local.get $index) (call $int (i32.const 3)))
+        (array.set $vector (local.get $values) (local.get $index) (local.get $value))
+        (array.set $vector (local.get $states) (local.get $index) (call $int (i32.const 3)))
         (local.set $elements (call $car (call $cdr (call $cdr (local.get $record)))))
         (block $filled (loop $fill (br_if $filled (ref.is_null (local.get $elements)))
           (drop (call $array-raw-element (local.get $value) (local.get $i)
@@ -1263,12 +1263,12 @@
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (local.set $elements (call $cdr (local.get $elements)))
           (call $thread-checkpoint) (br $fill)))
-        (array.set $objects (local.get $states) (local.get $index) (call $int (i32.const 4)))
+        (array.set $vector (local.get $states) (local.get $index) (call $int (i32.const 4)))
         (return (local.get $value))))
     (call $fasl-atom (local.get $record)) (local.set $handled) (local.set $value)
     (br_if $slow (i32.eqz (local.get $handled)))
-    (array.set $objects (local.get $values) (local.get $index) (local.get $value))
-    (array.set $objects (local.get $states) (local.get $index) (call $int (i32.const 4)))
+    (array.set $vector (local.get $values) (local.get $index) (local.get $value))
+    (array.set $vector (local.get $states) (local.get $index) (call $int (i32.const 4)))
     (return (local.get $value)))
   #@(return_call $apply ,(clos-library-reference '%fasl-object-slow)
     (call $cons (local.get $root) (ref.null eq))))
@@ -1282,7 +1282,7 @@
     (call $vector-data (call $symbol-value ,(clos-library-reference '%fasl-states)))))
 
 (define-runtime-function $fasl-cons-context
-    (($root :nullable-object) ($records (ref $objects)) ($values (ref $objects)) ($states (ref $objects)))
+    (($root :nullable-object) ($records (ref $vector)) ($values (ref $vector)) ($states (ref $vector)))
     (:nullable-object)
   (:locals ($stack :digits) ($new :digits) ($index i32) ($id i32) ($child i32) ($state i32)
            ($frame i32) ($depth i32) ($capacity i32) ($record :nullable-object) ($value :nullable-object) ($handled i32))
@@ -1296,12 +1296,12 @@
     (call $thread-checkpoint)
     (local.set $frame (array.get $digits (local.get $stack) (i32.sub (local.get $depth) (i32.const 1))))
     (local.set $id (i32.shr_u (local.get $frame) (i32.const 1)))
-    (local.set $record (call $cdr (array.get $objects (local.get $records) (local.get $id))))
+    (local.set $record (call $cdr (array.get $vector (local.get $records) (local.get $id))))
     (if (i32.and (local.get $frame) (i32.const 1)) (then (local.set $record (call $cdr (local.get $record)))))
     (local.set $child (call $natural-count (call $car (local.get $record))))
-    (local.set $state (call $natural-count (array.get $objects (local.get $states) (local.get $child))))
+    (local.set $state (call $natural-count (array.get $vector (local.get $states) (local.get $child))))
     (if (i32.and (i32.eqz (local.get $state))
-          (i32.eq (call $natural-count (call $car (array.get $objects (local.get $records) (local.get $child)))) (i32.const 5)))
+          (i32.eq (call $natural-count (call $car (array.get $vector (local.get $records) (local.get $child)))) (i32.const 5)))
       (then
         (call $fasl-cons-new (local.get $child) (local.get $records) (local.get $values) (local.get $states))
         (if (i32.eq (local.get $depth) (local.get $capacity))
@@ -1314,27 +1314,27 @@
         (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
         (br $next)))
     (if (i32.eqz (local.get $state))
-      (then (call $fasl-atom (array.get $objects (local.get $records) (local.get $child)))
+      (then (call $fasl-atom (array.get $vector (local.get $records) (local.get $child)))
         (local.set $handled) (local.set $value)
         (if (local.get $handled)
-          (then (array.set $objects (local.get $values) (local.get $child) (local.get $value))
-            (array.set $objects (local.get $states) (local.get $child) (call $int (i32.const 4)))
+          (then (array.set $vector (local.get $values) (local.get $child) (local.get $value))
+            (array.set $vector (local.get $states) (local.get $child) (call $int (i32.const 4)))
             (local.set $state (i32.const 4))))))
     (local.set $value (if (result (ref null eq)) (i32.ge_u (local.get $state) (i32.const 3))
-      (then (array.get $objects (local.get $values) (local.get $child)))
+      (then (array.get $vector (local.get $values) (local.get $child)))
       (else (call $fasl-object-context (call $int (local.get $child))
         (local.get $records) (local.get $values) (local.get $states)))))
     (if (i32.and (local.get $frame) (i32.const 1))
       (then
-        (struct.set $cons $cdr (ref.cast (ref $cons) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
-        (array.set $objects (local.get $states) (local.get $id) (call $int (i32.const 4)))
+        (struct.set $cons $cdr (ref.cast (ref $cons) (array.get $vector (local.get $values) (local.get $id))) (local.get $value))
+        (array.set $vector (local.get $states) (local.get $id) (call $int (i32.const 4)))
         (local.set $depth (i32.sub (local.get $depth) (i32.const 1))))
       (else
-        (struct.set $cons $car (ref.cast (ref $cons) (array.get $objects (local.get $values) (local.get $id))) (local.get $value))
+        (struct.set $cons $car (ref.cast (ref $cons) (array.get $vector (local.get $values) (local.get $id))) (local.get $value))
         (array.set $digits (local.get $stack) (i32.sub (local.get $depth) (i32.const 1))
           (i32.add (local.get $frame) (i32.const 1)))))
     (br_if $next (local.get $depth)))
-  #@(array.get $objects (local.get $values) (local.get $index)))
+  #@(array.get $vector (local.get $values) (local.get $index)))
 
 (define-runtime-function $fasl-execute (($roots :nullable-object) ($print :nullable-object)) (:nullable-object)
   (:locals ($form :nullable-object) ($value :nullable-object))
@@ -1356,7 +1356,7 @@
 ;; Visit each record once per recipe. Follow the array type before elements
 ;; and the car before the cdr, in the same order as object reconstruction.
 (define-runtime-function $fasl-dependencies (($root :nullable-object) ($complete :nullable-object)) (:nullable-object)
-  (:locals ($records (ref $objects)) ($states (ref $objects)) ($seen :nullable-object)
+  (:locals ($records (ref $vector)) ($states (ref $vector)) ($seen :nullable-object)
            ($work :nullable-object) ($dependencies :nullable-object) ($key :nullable-object)
            ($record :nullable-object) ($index i32) ($kind i32))
   #@(local.set $records (call $vector-data (call $symbol-value ,(clos-library-reference '%fasl-records))))
@@ -1373,7 +1373,7 @@
     (br_if $next (call $hash-key-present (local.get $key) (local.get $seen)))
     (drop (call $puthash-native (local.get $key) (local.get $seen) (call $symbol (i32.const 1))))
     (local.set $index (call $natural-count (local.get $key)))
-    (local.set $record (array.get $objects (local.get $records) (local.get $index)))
+    (local.set $record (array.get $vector (local.get $records) (local.get $index)))
     (local.set $kind (call $natural-count (call $car (local.get $record))))
     (local.set $record (call $cdr (local.get $record)))
     ;; Allocated conses and arrays may still be waiting for their contents.
@@ -1382,7 +1382,7 @@
                  (i32.or (i32.le_u (i32.sub (local.get $kind) (i32.const 5)) (i32.const 1))
                    (i32.eq (local.get $kind) (i32.const 12))))
       (then
-        (if (i32.eq (call $natural-count (array.get $objects (local.get $states) (local.get $index))) (i32.const 3))
+        (if (i32.eq (call $natural-count (array.get $vector (local.get $states) (local.get $index))) (i32.const 3))
           (then (return (call $symbol (i32.const 1)))))))
     (if (i32.le_u (i32.sub (local.get $kind) (i32.const 9)) (i32.const 3))
       (then (local.set $dependencies (call $cons (local.get $key) (local.get $dependencies))) (br $next)))
@@ -1418,7 +1418,7 @@
            ($variables :nullable-object) ($functions :nullable-object) ($setters :nullable-object)
            ($blocks :nullable-object) ($tags :nullable-object) ($seen :nullable-object)
            ($scope (ref $objects)) ($registers (ref $objects))
-           ($scope-copy (ref $objects)) ($register-copy (ref $objects))
+           ($scope-copy (ref $vector)) ($register-copy (ref $vector))
            ($length i32) ($count i32) ($offset i32) ($kind i32) ($tag i32) ($id i32) ($duplicate i32))
   ;; The compiler primitive is public. Validate the whole spine before walking
   ;; private binding records or allocating register storage from its length.
@@ -1542,17 +1542,17 @@
     (array.set $objects (local.get $scope) (i32.add (local.get $offset) (i32.const 3)) (local.get $type))
     (array.set $objects (local.get $registers) (local.get $count) (local.get $cell))
     (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $next)))
-  #@(local.set $scope-copy (array.new_default $objects (i32.mul (local.get $count) (i32.const 4))))
-  #@(array.copy $objects $objects (local.get $scope-copy) (i32.const 0) (local.get $scope) (i32.const 0)
-    (array.len (local.get $scope-copy)))
-  #@(local.set $register-copy (array.new_default $objects (local.get $count)))
-  #@(array.copy $objects $objects (local.get $register-copy) (i32.const 0) (local.get $registers) (i32.const 0) (local.get $count))
-  #@(call $vector-new (array.new_fixed $objects 3 (call $vector-new (local.get $scope-copy))
-    (call $vector-new (local.get $register-copy)) (call $vector-new (array.new_default $objects (i32.const 0))))))
+  #@(local.set $scope-copy (call $vector-allocate (i32.mul (local.get $count) (i32.const 4))))
+  #@(array.copy $vector $objects (local.get $scope-copy) (i32.const 0) (local.get $scope) (i32.const 0)
+    (call $vector-length (local.get $scope-copy)))
+  #@(local.set $register-copy (call $vector-allocate (local.get $count)))
+  #@(array.copy $vector $objects (local.get $register-copy) (i32.const 0) (local.get $registers) (i32.const 0) (local.get $count))
+  #@(array.new_fixed $vector 4 (local.get $scope-copy)
+    (local.get $register-copy) (call $vector-allocate (i32.const 0)) (ref.null eq)))
 
 (define-runtime-function $compile-primitive (($args :nullable-object)) (:nullable-object)
   (:locals ($mode i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)
-           ($compiled :nullable-object) ($symbols (ref $objects)) ($i i32) ($namespace i32)
+           ($compiled :nullable-object) ($symbols (ref $objects)) ($encoded (ref $vector)) ($i i32) ($namespace i32)
            ($start i32) ($length i32))
   (wat-arity 2 4)
   #@(local.set $mode (call $natural-count (call $car (local.get $args))))
@@ -1602,8 +1602,8 @@
         (block $identity-end (loop $identity-next
           (br_if $identity-end (i32.eq (local.get $i) (array.len (local.get $symbols))))
           (if (ref.eq (local.get $a) (array.get $objects (local.get $symbols) (local.get $i)))
-            (then (return (call $vector-new (array.new_fixed $objects 2
-              (call $int (local.get $namespace)) (call $int (local.get $i)))))))
+            (then (return (array.new_fixed $vector 3
+              (call $int (local.get $namespace)) (call $int (local.get $i)) (ref.null eq)))))
           (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $identity-next)))
         (br_if $identity-done (i32.eq (local.get $namespace) (i32.const 2)))
         (local.set $namespace (i32.const 2)) (br $identity-namespace)))
@@ -1742,12 +1742,12 @@
       (call $print-text (call $string-contents (local.get $a)))
       (local.set $length (i32.sub (global.get $cursor) (local.get $start)))
       (global.set $cursor (local.get $start))
-      (local.set $symbols (array.new_default $objects (local.get $length)))
+      (local.set $encoded (call $vector-allocate (local.get $length)))
       (block $done (loop $copy (br_if $done (i32.eq (local.get $i) (local.get $length)))
-        (array.set $objects (local.get $symbols) (local.get $i)
+        (array.set $vector (local.get $encoded) (local.get $i)
           (call $int (i32.load8_u (i32.add (local.get $start) (local.get $i)))))
         (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
-      (return (call $vector-new (local.get $symbols)))))
+      (return (local.get $encoded))))
   #@(if (i32.ge_u (local.get $mode) (i32.const 9))
     (then
       (local.set $namespace (i32.const 1))

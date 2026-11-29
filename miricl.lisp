@@ -342,6 +342,30 @@ COMPILER NIL writes the smaller interpreter-only image."
           id))))
 
 
+(defun wire-array-element-type (kind)
+  ;; Host FIXNUM need not cover the target's full signed 64-bit interval.
+  (case kind
+    (0 t) (1 'character) (2 'bit) (3 nil) (5 'double-float) (7 'single-float)
+    (otherwise
+     (let ((width (miricl-runtime::array-integer-kind-width kind)))
+       (cond ((zerop width) '(mod 1))
+             ((minusp width) (list 'signed-byte (- width)))
+             (t (list 'unsigned-byte width)))))))
+
+(defun wire-array-kind (type)
+  ;; This is the actual element type of a host array being transferred.
+  ;; Compare its extent with the target's registered fixed points.
+  (cond ((null type) 3) ((subtypep type 'character) 1)
+        ((subtypep type 'double-float) 5) ((subtypep type 'single-float) 7)
+        ((subtypep type 'integer)
+         (let ((unsigned (subtypep type '(integer 0 *))) (best 0) (best-width 129))
+           (loop for kind below 39 for width = (miricl-runtime::array-integer-kind-width kind)
+                 when (and width (if unsigned (not (minusp width)) (minusp width)) (< (abs width) best-width)
+                           (subtypep type (wire-array-element-type kind)))
+                   do (setf best kind best-width (abs width)))
+           best))
+        (t 0)))
+
 (defun encode-form (interpreter form)
   (let ((bytes (make-array 64 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
         (active (make-hash-table :test 'eq)))
@@ -396,7 +420,7 @@ COMPILER NIL writes the smaller interpreter-only image."
                         (encode tail))
                       (loop repeat count for cell = value then (cdr cell)
                             do (remhash cell active)))))
-                 (simple-string (u32 10) (u32 0) (u32 (length value))
+                 (simple-string (u32 10) (u32 (if (null (array-element-type value)) 1 0)) (u32 (length value))
                          (loop for char across value do (u32 (char-code char))))
                  (simple-vector
                   (when (gethash value active) (error "Circular forms are not supported."))
@@ -413,17 +437,7 @@ COMPILER NIL writes the smaller interpreter-only image."
                   (when (gethash value active) (error "Circular forms are not supported."))
                   (setf (gethash value active) t)
                   (unwind-protect
-                    (let* ((element-type (array-element-type value))
-                           (kind (cond ((null element-type) 3)
-                                       ((subtypep element-type 'character) 1)
-                                       ((subtypep element-type 'bit) 2)
-                                       ((subtypep element-type '(unsigned-byte 8)) 6)
-                                       ;; Compare host element sets with the
-                                       ;; TARGET interval, not host FIXNUM.
-                                       ((subtypep element-type '(integer -9223372036854775808 9223372036854775807)) 4)
-                                       ((subtypep element-type 'double-float) 5)
-                                       ((subtypep element-type 'single-float) 7)
-                                       (t 0))))
+                    (let ((kind (wire-array-kind (array-element-type value))))
                       (u32 35) (u32 (logior (logand kind 3) (ash (logandc2 kind 3) 2)
                                            (if (adjustable-array-p value) 4 0)))
                       (u32 (array-rank value)) (mapc #'u32 (array-dimensions value))
@@ -464,7 +478,7 @@ COMPILER NIL writes the smaller interpreter-only image."
                            (setf (bit result (+ first j)) (ldb (byte 1 j) word)))) result))
                  (35 (let* ((flags (u32)) (rank (u32))
                             (kind (logior (logand flags 3) (logandc2 (ash flags -2) 3)))
-                            (valid (unless (and (zerop (logandc2 flags 23)) (<= kind 7) (< rank 256))
+                            (valid (unless (and (not (logbitp 3 flags)) (<= kind 38) (< rank 256))
                                      (error "Invalid guest array flags or rank.")))
                             (dimensions (loop repeat rank collect (u32))) (fill (u32))
                             (valid-dimensions
@@ -476,7 +490,7 @@ COMPILER NIL writes the smaller interpreter-only image."
                                            (or (= fill #xffffffff) (and (= rank 1) (<= fill size)))
                                            (or (= kind 3) (<= size (floor (- (length bytes) position) 4))))
                                 (error "Invalid or truncated guest array storage.")))
-                            (options (append (list :element-type (nth kind '(t character bit nil (signed-byte 64) double-float (unsigned-byte 8) single-float))
+                            (options (append (list :element-type (wire-array-element-type kind)
                                                    :adjustable (logbitp 2 flags))
                                              (unless (= fill #xffffffff) (list :fill-pointer fill))))
                             (result (apply #'make-array dimensions options)))
@@ -510,7 +524,17 @@ COMPILER NIL writes the smaller interpreter-only image."
                         (u32)
                         (setf (cdr tail) (cons (decode) nil) tail (cdr tail)))
                       (setf (cdr tail) (decode)) head))
-                 (10 (u32) (coerce (loop repeat (u32) collect (code-char (u32))) 'string))
+                 (10 (let ((nil-kind (u32)) (length (u32)))
+                       (unless (and (<= nil-kind 1) (or (zerop nil-kind) (zerop length))
+                                    (<= length (floor (- (length bytes) position) 4)))
+                         (error "Invalid guest string layout."))
+                       (let ((result (make-array length :element-type (if (zerop nil-kind) 'character nil))))
+                         (dotimes (index length result)
+                           (let ((code (u32)))
+                             (unless (and (<= code #x10ffff) (not (<= #xd800 code #xdfff)))
+                               (error "Invalid guest character code ~S." code))
+                             (setf (aref result index)
+                                   (or (code-char code) (error "Host cannot represent character ~S." code))))))))
                  (otherwise (error "Invalid guest result tag.")))))
       (unless (= 14 (u32)) (error "Missing guest values packet."))
       (let ((values (decode)))
