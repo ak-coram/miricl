@@ -9,7 +9,7 @@
     %%list-copy %%make-list %%pairlis %%nthcdr %%list-last %%list-butlast
     %%tail-difference %%list-length %%reverse-onto %%reverse-sequence
     %%map-lists %%count-sequence %%fresh-line %%search-list %%oddp %%string-element %%list-set %%directory
-    %%structure-access %%structure-copy %%structure-make %%sequence-construction %%hash-cell
+    %%structure-access %%structure-copy %%structure-make %%sequence-construction
     %%incf-expander %%decf-expander %%when-expander %%unless-expander %%cond-expander
     %%remove-sequence %%find-sequence %%map-sequences %%case-expander
     %%typecase-expander %%ecase-expander %%etypecase-expander %%ccase-expander %%ctypecase-expander
@@ -847,8 +847,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (ref.null eq) (ref.null eq)))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%make-hash-table)))
     (then ,(wat-arity 1)
-      (return (call $make-hash-table-object (local.get $a) (call $int (i32.const 16))
-        (call $int (i32.const 2)) (call $int (i32.const 1))))))
+      (return (call $make-scratch-hash-table (local.get $a)))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%named-class)))
     (then ,(wat-arity 1) (return (call $named-class (local.get $a)))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-named-class)))

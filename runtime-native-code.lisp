@@ -1614,38 +1614,36 @@
 (define-runtime-function $native-gethash-inline
     (($key externref) ($table externref) ($default externref) ($full i32)) (externref)
   (:export-raw "native-gethash-inline")
-  (:locals ($cell :nullable-object) ($value :nullable-object))
-  #@(local.set $cell (call $hash-cell-native
-    ,(native-object '(local.get $key)) ,(native-object '(local.get $table))))
-  #@(local.set $value (if (result (ref null eq)) (ref.is_null (local.get $cell))
-    (then ,(native-object '(local.get $default))) (else (call $cdr (local.get $cell)))))
+  (:locals ($present i32) ($value :nullable-object))
+  #@(call $hash-lookup (call $native-checked-value (local.get $key))
+    (call $native-checked-value (local.get $table)) (call $native-checked-value (local.get $default)))
+  #@(local.set $present) #@(local.set $value)
   #@(if (local.get $full)
     (then (local.set $value (call $cons (local.get $value)
-      (call $cons (call $bool (i32.eqz (ref.is_null (local.get $cell)))) (ref.null eq))))))
+      (call $cons (call $bool (local.get $present)) (ref.null eq))))))
   #@(extern.convert_any (local.get $value)))
 
 (define-runtime-function $checked-gethash-primary (($key :nullable-object) ($table :nullable-object)) (:nullable-object)
-  (:locals ($cell :nullable-object) ($values :nullable-object) ($count i32))
+  (:locals ($value :nullable-object) ($values :nullable-object) ($count i32))
   ;; User hash predicates can return extra values. A primary-only lookup must
   ;; not expose those through a raw runtime caller's pending value packet.
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
-  #@(local.set $cell (call $hash-cell-native (local.get $key) (local.get $table)))
+  #@(local.set $value (call $hash-lookup-value (local.get $key) (local.get $table)))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
-  #@(if (result (ref null eq)) (ref.is_null (local.get $cell))
-    (then (ref.null eq)) (else (call $cdr (local.get $cell)))))
+  #@(local.get $value))
 
 (define-runtime-function $native-gethash-primary-inline (($key externref) ($table externref)) (externref)
   (:export-raw "native-gethash-primary-inline")
   #@(extern.convert_any (call $checked-gethash-primary
-    ,(native-object '(local.get $key)) ,(native-object '(local.get $table)))))
+    (call $native-checked-value (local.get $key)) (call $native-checked-value (local.get $table)))))
 
 (define-runtime-function $native-puthash-inline
     (($value externref) ($key externref) ($table externref)) (externref)
   (:export-raw "native-puthash-inline")
-  #@(extern.convert_any (call $puthash-native ,(native-object '(local.get $key))
-    ,(native-object '(local.get $table)) ,(native-object '(local.get $value)))))
+  #@(extern.convert_any (call $puthash-native (call $native-checked-value (local.get $key))
+    (call $native-checked-value (local.get $table)) (call $native-checked-value (local.get $value)))))
 
 (define-runtime-function $native-consp-inline (($value externref)) (externref)
   (:export-raw "native-consp-inline")
@@ -2498,7 +2496,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (%%list-copy 2 $list-copy-fixed)
     (%cell 2 $property-cell)
     (%list-eq 2 $list-eq)
-    (%%hash-cell 2 $hash-cell-native)
     (%%package-present-entry 2 $present)
     (%%package-inherited-entry 2 $inherited)
     (%%package-node-ref 3 $package-node-ref-value)
@@ -3298,7 +3295,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (($function-object :nullable-object) ($a :nullable-object) ($b :nullable-object) ($id i32) ($check-array i32))
     (externref)
   (:locals ($direct-result :nullable-object) ($hit i32) ($at i32) ($bt i32) ($index i32) ($cmp i32)
-           ($cell :nullable-object) ($vector (ref $array)))
+           ($vector (ref $array)))
   #@(if (ref.test (ref $native-function) (local.get $function-object))
     (then (if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $function-object))) (f64.const 4))
       (then ,(native-direct-call-wat 2 t '(local.get $function-object) '((local.get $a) (local.get $b)) nil t)
@@ -3345,9 +3342,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
               (return (extern.convert_any (call $int (local.get $index)))))))))
     (gethash
       #@(if (i32.eq (local.get $bt) (i32.const 29))
-        (then (local.set $cell (call $hash-cell-native (local.get $a) (local.get $b)))
-          (return (extern.convert_any (if (result (ref null eq)) (ref.is_null (local.get $cell))
-            (then (ref.null eq)) (else (call $cdr (local.get $cell)))))))))
+        (then (return (extern.convert_any (call $checked-gethash-primary (local.get $a) (local.get $b)))))))
     ((bit sbit)
       #@(if (i32.and (i32.eq (local.get $at) (i32.const 36)) (i32.eq (local.get $bt) (i32.const 1)))
         (then

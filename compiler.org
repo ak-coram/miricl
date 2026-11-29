@@ -1172,6 +1172,10 @@ inputs before unchecked traversal. Fixed callback linkage requires a
 privately established identity and preserves callback effects. Host kernel
 caching tracks live backend definitions so changes to passes reach
 recompiled kernels.
+For both worker widths, the linker verifies that closure and padding
+slots are unused. Checked simple-vector reads retain their bounds
+conditions when linked into the runtime.
+
 The linker can share exact translated bodies of closed DEBUG 0 workers
 across kernel groups. It resolves literal and dependency references and
 normalizes self recursion before matching bodies. Distinct wrappers can
@@ -1264,6 +1268,86 @@ finalized standard classes with canonical initialization methods and
 matching initargs. Each hit rechecks method, class and protocol identities
 and allocates fresh instance storage. Custom methods, defaults and more
 general layouts use ordinary construction.
+
+*** Hash tables
+
+Public tables and runtime scratch tables share a checked WasmGC layout.
+Interpreted and compiled calls use the same strong storage for EQ, EQL,
+EQUAL, and EQUALP. Lookup returns the value and presence independently,
+so NIL can be a key or a value. Native primary-only lookups preserve
+the caller's pending multiple values. The raw native and weak adapter
+entries validate operand shapes before hashing or reading headers.
+
+**** Storage and probing
+
+Empty tables allocate storage on the first insertion. EQ and EQL
+initially use eight interleaved key/value pairs and a live-slot bit
+mask. Lookup scans live keys directly. Deletion clears both references
+and the live bit. The ninth distinct insertion promotes to flat
+storage. EQUAL and EQUALP allocate flat storage from the first insertion.
+
+Flat storage has power-of-two capacity. It stores interleaved key/value
+pairs, one control byte per slot, and full placement digests in an
+unboxed fixnum array. Control 0 marks an empty slot, 1 marks a tombstone,
+and 2 through 129 encode seven hash bits. Low hash bits select the
+initial slot and a linear probe wraps at capacity. A live slot reaches
+key comparison only when both its fingerprint and full digest match.
+A probe remembers the first tombstone and continues checking for an
+equivalent key. An empty slot ends the search.
+
+The owner tracks live and occupied counts, with tombstones included in
+occupancy. When a distinct insertion needs a new empty slot at the
+three-quarters occupancy limit, a private rebuild compacts the table
+at the same capacity if at most half the slots will be live. Otherwise
+it doubles capacity when the allocation bound permits. It copies flat
+entries using cached hashes. Promotion computes hashes for the live
+tiny entries. The constructor hints are stored independently of the
+backing layout, and a bounded capacity reservation uses the size hint.
+
+**** Hash and equality
+
+A 32-bit xor-and-multiply mixer produces the placement digest. Strong
+EQL and EQUAL tables apply an avalanche finalizer to floating-point
+keys so high hash bits influence the low bits that select the initial
+slot. EQ uses object identity. EQL hashes immediate and boxed integers
+from their value and uses identity information for mutable aggregate keys.
+Symbol names supply the digest for symbol keys under EQL, EQUAL, and
+EQUALP. Structural cons hashing limits both descent depth and the
+number of list cells examined at each level. EQUALP hashing normalizes
+numeric representations, folds character case, and observes active
+array contents across their supported layouts. SXHASH shares hashing
+workers and selects its own mode to retain image-independent symbol
+hashes and bounded hashing of circular structures.
+
+**** Checkpoints, growth, and traversal
+
+A probe captures the owner's backing, mutation counter, and epoch
+identity. Flat scans read the typed backing arrays directly and stop
+at a candidate or a 32-slot boundary.
+After a checkpoint or a comparison that can reenter Lisp, the driver
+validates the observation before consuming a hit, miss, or write
+location. Invalidated probes restart against the live table.
+Slot edits, reference clearing, counts, and version updates commit
+without polling or invoking callbacks. Counter wrap establishes a fresh
+epoch. A rebuild publishes its private backing only while its source
+observation is current. Clearing detaches the backing in a bounded
+edit and leaves reclamation to GC.
+
+MAPHASH, WITH-HASH-TABLE-ITERATOR, LOOP, and internal traversal share
+the strong cursor. It checks the backing and layout generation,
+advances before invoking a callback, and reads each value when it
+reaches the slot. Insertion and clear advance the layout generation.
+Replacement and removal preserve later slots and allow edits to the
+current mapping. Traversal order is unspecified.
+
+**** Serialization
+
+Image restore validates table storage before publishing roots. It
+checks backing shapes and lengths, counts, controls, probe
+reachability, and private storage ownership. FASL reconstruction
+creates tables and populates them through the public operations,
+preserving sharing and cycles. Weak tables keep adapter-managed
+storage and stage their live entries separately during image restore.
 
 *** Extension boundaries
 

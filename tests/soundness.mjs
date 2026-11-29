@@ -1295,6 +1295,37 @@ try {
     return Object.keys(vm.vm).some(name => name.startsWith(`core-array:${type}:l`));
   });
   assert.ok(rank1Private, 'The fixture includes the actual private i64 array payload.');
+  const rawHashGet = vm.vm['native-gethash-inline'];
+  const rawHashPrimary = vm.vm['native-gethash-primary-inline'];
+  const rawHashSet = vm.vm['native-puthash-inline'];
+  const weakHashBridge = vm.vm['weak-hash-bridge'];
+  const hashTable = rank1Value('(make-hash-table)');
+  const weakHashTable = rank1Value("(js:make-weak-hash-table :test 'eq :weakness :key)");
+  const hashKey = rank1Value('10');
+  const hashValue = rank1Value('20');
+  rawHashSet(hashValue, hashKey, hashTable);
+  for (const invalid of [foreign, privateArray, rank1Private]) {
+    for (const reject of [
+      () => rawHashPrimary(invalid, hashTable),
+      () => rawHashPrimary(hashKey, invalid),
+      () => rawHashGet(invalid, hashTable, null, 1),
+      () => rawHashGet(hashKey, invalid, null, 1),
+      () => rawHashGet(hashKey, hashTable, invalid, 1),
+      () => rawHashSet(null, invalid, hashTable),
+      () => rawHashSet(null, hashKey, invalid),
+      () => rawHashSet(invalid, hashKey, hashTable),
+      () => weakHashBridge(0, invalid, null, null),
+      () => weakHashBridge(1, weakHashTable, invalid, null),
+      () => weakHashBridge(2, weakHashTable, invalid, hashKey),
+      () => weakHashBridge(2, weakHashTable, hashKey, invalid),
+    ]) {
+      rejectPacketOperation(reject);
+      rank1Equal(rawHashPrimary(hashKey, hashTable), hashValue);
+    }
+  }
+  rejectPacketOperation(() => weakHashBridge(5, hashTable, null, null));
+  rank1Equal(rawHashPrimary(hashKey, hashTable), hashValue);
+  assert.equal(weakHashBridge(0, weakHashTable, null, null), 1);
   // The entry cursor is a valid cons. Its private tail reaches the compiled
   // loop's next predicate after the live CDR read.
   const cursorWalk = packetFunction(`(compile-native '(lambda (cursor)

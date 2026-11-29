@@ -12,11 +12,8 @@
       (i32.le_u (i32.sub (local.get $tag) (i32.const 34)) (i32.const 2)))))
 
 (define-runtime-function $circle-record (($x :nullable-object)) (:nullable-object)
-  (:locals ($cell :nullable-object))
   #@(if (i32.eqz (global.get $circle-phase)) (then (return (ref.null eq))))
-  #@(local.set $cell (call $hash-cell-native (local.get $x) (global.get $circle-table)))
-  #@(if (ref.is_null (local.get $cell)) (then (return (ref.null eq))))
-  #@(struct.get $obj $b (ref.cast (ref $obj) (local.get $cell))))
+  #@(call $hash-lookup-value (local.get $x) (global.get $circle-table)))
 
 (define-runtime-function $circle-reference (($x :nullable-object)) (i32)
   (:locals ($record :nullable-object) ($label i32))
@@ -57,8 +54,7 @@
   #@(local.set $start (global.get $cursor))
   #@(local.set $column (global.get $format-column))
   #@(global.set $circle-label (i32.const 0))
-  #@(global.set $circle-table (call $node (i32.const 29) (i32.const 0)
-    (call $symbol (i32.const ,(runtime-symbol-id 'eq))) (ref.null eq) (ref.null eq)))
+  #@(global.set $circle-table (call $make-scratch-hash-table (call $symbol (i32.const ,(runtime-symbol-id 'eq)))))
   #@(global.set $circle-stream (if (result (ref null eq)) (ref.is_null (local.get $stream))
     (then (call $report-stream)) (else (local.get $stream))))
   #@(global.set $circle-phase (i32.const 1))

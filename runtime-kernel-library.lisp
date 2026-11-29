@@ -17,7 +17,7 @@
            #:integer-gcd #:integer-lcm-list #:integer-square-root #:integer-bit-present-p #:integer-all-ones-p #:integer-power-of-two-p #:deposit-integer-field #:text-equal-p #:text-fold-equal-p #:text-designator #:ascii-white-p #:ascii-upper-code #:ascii-digit-value #:integer-power #:calendar-part-value #:calendar-days-before-year #:calendar-days-before-month
            #:if-expression #:expand-values-form #:expand-logical-form #:expand-conditional-form #:expand-selection-form #:function-block-forms #:split-function-documentation #:condition-operator-name-p
            #:allocate-like-vector #:reverse-vector-value #:fill-array-values #:slice-simple-vector #:vector-elements-equalp #:fill-sequence-values #:copy-sequence-values #:copy-subsequence-values #:concatenate-sequence-values #:character-bag-member-p #:trim-text-value #:generated-symbol-text #:copy-symbol-value #:format-index-value #:format-parameter-value #:format-comparison-value #:format-escape-value-p #:format-minimum-column #:flatten-value-groups #:standard-syntax-code
-           #:checked-integer-value #:checked-float-value #:checked-readtable-value #:checked-hash-table-value #:checked-random-state-value #:checked-stream-value #:checked-character-value #:checked-bit-value #:checked-fill-pointer-value #:checked-bit-array-value #:calendar-zone-value #:argument-value #:rest-argument-values #:check-private-arguments #:path-component-value-p #:path-directory-end-value #:path-name-end-value #:path-prefix-value-p #:hash-key-value-p #:loop-word-value-p #:spread-call-arguments #:integer-interval-bound-value
+           #:checked-integer-value #:checked-float-value #:checked-readtable-value #:checked-random-state-value #:checked-stream-value #:checked-character-value #:checked-bit-value #:checked-fill-pointer-value #:checked-bit-array-value #:calendar-zone-value #:argument-value #:rest-argument-values #:check-private-arguments #:path-component-value-p #:path-directory-end-value #:path-name-end-value #:path-prefix-value-p #:hash-key-value-p #:loop-word-value-p #:spread-call-arguments #:integer-interval-bound-value
            #:proper-list-count #:check-arity-count #:check-zero-arity #:check-one-arity #:check-two-arity #:check-three-arity #:sequence-index-value #:native-list-tail-value #:arrays-same-shape-p #:array-contents-count #:array-subscript-value #:complex-component-type #:cons-type-components #:printer-limit-value #:pretty-tab-distance #:compiled-byte-header-p #:text-position-column #:read-ordering-buffer #:merge-ordering-buffers #:loop-syntax-equal-p #:copy-loop-syntax #:tree-value-equal-p #:path-directory-value-p #:format-small-integer))
 (in-package #:miricl-runtime)
 
@@ -1500,9 +1500,6 @@ uses this worker for physical storage beyond a vector's fill pointer."
 (defun checked-readtable-value (object)
   (declare (optimize (safety 0) (debug 0)))
   (values (if (readtablep object) object (error 'type-error :datum object :expected-type 'readtable))))
-(defun checked-hash-table-value (object)
-  (declare (optimize (safety 0) (debug 0)))
-  (values (if (hash-table-p object) object (error 'type-error :datum object :expected-type 'hash-table))))
 (defun checked-random-state-value (object)
   (declare (optimize (safety 0) (debug 0)))
   (values (if (random-state-p object) object (error 'type-error :datum object :expected-type 'random-state))))

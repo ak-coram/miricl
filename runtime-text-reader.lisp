@@ -28,9 +28,9 @@
       (then (local.set $entry (call $readtable-entry (global.get $reader-readtable) (local.get $c)))
         (if (i32.eqz (ref.is_null (local.get $entry)))
           (then (if (i32.eqz (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))
-            (then (br_if $done (i32.eqz (ref.is_null (call $hash-cell-native
+            (then (br_if $done (call $hash-key-present
               (call $int (call $string-case-code (call $source-at (i32.add (global.get $source-position) (i32.const 1))) (i32.const 0)))
-              (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))))))))))
+              (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))))))))
     (local.set $c (call $source-at (i32.add (global.get $source-position) (i32.const 1))))
     ;; Under suppression #n= is whitespace, including immediately before ')'.
     (if (global.get $source-suppress)
@@ -441,7 +441,8 @@
   #@(call $source-token (i32.const 0) (i32.const 0)))
 
 (define-runtime-function $source-dispatch (($character i32)) (:nullable-object)
-  (:locals ($entry :nullable-object) ($cell :nullable-object) ($number :nullable-object) ($code i32) ($upper i32))
+  (:locals ($entry :nullable-object) ($function :nullable-object) ($number :nullable-object)
+           ($code i32) ($upper i32) ($present i32))
   #@(if (i32.eqz (global.get $reader-standard-syntax))
     (then (local.set $entry (call $readtable-entry (global.get $reader-readtable) (local.get $character)))))
   #@(local.set $code (call $source-take))
@@ -457,9 +458,11 @@
   #@(if (i32.eqz (ref.is_null (local.get $entry)))
     (then
       (if (i32.eqz (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))
-        (then (local.set $cell (call $hash-cell-native (call $int (local.get $upper)) (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry)))))
-          (if (i32.eqz (ref.is_null (local.get $cell)))
-            (then (return (call $source-reader-callback (struct.get $obj $b (ref.cast (ref $obj) (local.get $cell)))
+        (then (call $hash-lookup (call $int (local.get $upper))
+                (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry))) (ref.null eq))
+          (local.set $present) (local.set $function)
+          (if (local.get $present)
+            (then (return (call $source-reader-callback (local.get $function)
               (call $cons (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))
                 (call $cons (local.get $number) (ref.null eq)))))))))
       ,(wat-fail-when #@(i32.ne (call $value-n (local.get $entry)) (i32.const 35)) :reader-syntax)))

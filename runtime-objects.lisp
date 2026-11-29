@@ -170,14 +170,16 @@
         (field $c (mut (ref null eq))) (field $modified (mut f64)))))
   #@(type $object-pages (array (mut (ref null $objects))))
   #@(type $symbol-index (struct (field $dense (ref $objects)) (field $pages (mut (ref $object-pages)))))
-      ;; Public tables retain constructor hints without changing the trie fields.
+      ;; B stages restored weak entries; C owns the strong backing.
   #@(type $hash-table (sub final $obj (struct
         (field $tag i32) (field $n (mut i32)) (field $f f64)
         (field $digits (ref null $digits))
         (field $a (mut (ref null eq))) (field $b (mut (ref null eq)))
         (field $c (mut (ref null eq)))
         (field $size-hint (ref null eq)) (field $rehash-size (ref null eq))
-        (field $rehash-threshold (ref null eq)))))
+        (field $rehash-threshold (ref null eq))
+        (field $hash-version (mut i64)) (field $hash-epoch (mut (ref null eq)))
+        (field $hash-layout-version (mut i64)) (field $hash-layout-epoch (mut (ref null eq))))))
       ;; Only vectors carry a reference array; ordinary objects keep their layout.
   #@(type $vector (sub final $obj (struct
         (field $tag i32) (field $n (mut i32)) (field $f f64)

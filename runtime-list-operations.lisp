@@ -700,7 +700,6 @@
         (%%structure-make 3 $structure-make (0 1 2))
         (%%typed-structure-p 2 $typed-structure-p (0 1))
         (%%structure-function 4 $direct-function (0 1 2 (:index 3)))
-        (%%hash-cell 2 $hash-cell-native (0 1))
         (%%incf-expander 2 $modifier-expansion (0 1 (:constant 0)))
         (%%decf-expander 2 $modifier-expansion (0 1 (:constant 1)))
         (%%when-expander 2 $conditional-expansion (0 (:constant 0)))

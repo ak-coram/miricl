@@ -157,7 +157,15 @@
     (runtime-wat-forms
       (append
         (core-root-functions)
-        `((export "core-restart" (func $evaluate-source))
+        `((global $core-hash-table-type i32
+            (i32.const ,(position '$hash-table types :key #'car :test #'string-equal)))
+          (export "core-hash-table-type" (global $core-hash-table-type))
+          (global $core-strong-hash-scan-type i32
+            (i32.const ,(position '$strong-hash-scan types :key #'car :test #'string-equal)))
+          (export "core-strong-hash-scan-type" (global $core-strong-hash-scan-type))
+          (export "core-restart" (func $evaluate-source))
+          (export "hash-validate-restored" (func $hash-validate-restored))
+          (export "hash-restored-storage" (func $hash-restored-storage))
           (func (export "core-object-type") (param $object externref) (result i32)
             (local $value (ref null any))
             (local.set $value (any.convert_extern (local.get $object)))

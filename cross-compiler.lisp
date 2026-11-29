@@ -598,7 +598,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
     "runtime-clos-method-kernels.lisp"
     "runtime-real-type-kernels.lisp" "runtime-array-upgrade-kernels.lisp"
     "runtime-clos-initarg-kernels.lisp"
-    "runtime-generic-dispatch-kernels.lisp" "runtime-compound-type-kernels.lisp"))
+    "runtime-generic-dispatch-kernels.lisp" "runtime-compound-type-kernels.lisp"
+    "runtime-hash-probe-kernels.lisp"))
 
 (defun kernel-definitions ()
   ;; One closed group lets private helpers inline across migration batches.
@@ -691,8 +692,6 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   (multiple-value-bind (body imports offset signature)
       (miricl-compiler::native-disassembly-body bytes index)
     (declare (ignore offset))
-    (unless (equal signature '(("externref" "externref" "externref" "externref" "externref") ("externref")))
-      (error "Unsupported runtime worker signature: ~S." signature))
     (let* ((imports (map 'vector (lambda (import)
                                   (list (first import) (kernel-import-name import))) imports))
            (fixed-imports (kernel-fixed-imports))
@@ -701,6 +700,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
            (vector-read nil) (vector-write nil) (vector-index nil) (vector-object nil) (vector-value nil)
            (parameters (1+ (miricl-compiler::native-worker-width arity)))
            (call-slots 0) (call-base 0) (integer-call nil) (integer-left 0) (integer-right 0))
+      (unless (equal signature (list (make-list parameters :initial-element "externref") '("externref")))
+        (error "Unsupported runtime worker signature: ~S." signature))
       (dotimes (i (miricl-compiler::module-uleb input))
         (let ((count (miricl-compiler::module-uleb input))
               (type (miricl-compiler::module-byte input)))
@@ -722,7 +723,9 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
             when (and (= (miricl-compiler::native-op-code op) #x10)
                       (< (miricl-compiler::native-op-argument op) (length imports))) do
         (let ((target (second (aref imports (miricl-compiler::native-op-argument op)))))
-          (when (string= target "native-vector-ref-inline") (setf vector-read t))
+          (when (member target '("native-vector-ref" "native-vector-ref-trusted" "native-vector-ref-inline")
+                        :test #'equal)
+            (setf vector-read t))
           (when (string= target "native-vector-set-inline") (setf vector-write t))
           (let ((arity (position target '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4") :test #'equal)))
             (when arity (setf call-slots (max call-slots (1+ arity)))))
@@ -913,11 +916,14 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                  ((string= target "native-integer-flow-box")
                   (write-line "extern.convert_any call $native-integer-flow-object" out))
                  ((string= target "native-unbox-int64") (write-line "call $scalar-integer-value" out))
-                 ;; These imports already represent proven simple-vector
-                 ;; operations. Lower their access directly in the core ABI;
-                 ;; extra helper calls substantially slow the swap loop.
-                 ((string= target "native-vector-ref-inline")
-                  (format out "i32.wrap_i64 local.set ~D call $vector-data local.get ~D array.get $objects~%"
+                 ((string= target "native-vector-ref")
+                  (format out "local.set ~D extern.convert_any local.get ~D call $native-vector-ref any.convert_extern ref.cast (ref null eq)~%"
+                    vector-index vector-index))
+                 ;; Trusted accesses preserve the i32 or i64 index transport
+                 ;; already chosen by the compiler.
+                 ((member target '("native-vector-ref-trusted" "native-vector-ref-inline") :test #'equal)
+                  (when (string= target "native-vector-ref-inline") (write-line "i32.wrap_i64" out))
+                  (format out "local.set ~D call $vector-data local.get ~D array.get $objects~%"
                     vector-index vector-index))
                  ((string= target "native-vector-set-inline")
                   (format out "i32.wrap_i64 local.set ~D local.set ~D local.set ~D~%"

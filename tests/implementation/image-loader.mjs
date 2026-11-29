@@ -38,6 +38,66 @@ const malformedImmutableImage = (vm, bytes, reference) => {
     ...word(0), ...word(Number(type[1])), ...word(2 ** slot), ...word(reference),
   ]));
 };
+async function rejectAliasedHashImages(vm) {
+  vm.evaluate(`(progn
+    (defparameter *hash-image-alias-fixture*
+      (vector (make-hash-table :test 'equal) (make-hash-table :test 'equal) nil))
+    (dotimes (index 2)
+      (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
+    (values))`, {eof: true});
+  let lookup;
+  const callback = vm.javascript.callback;
+  vm.javascript.callback = function (value) {
+    lookup = value;
+    return callback.call(this, value);
+  };
+  try {
+    vm.evaluate('(progn (js:callback (lambda () *hash-image-alias-fixture*)) (values))', {eof: true});
+  } finally {vm.javascript.callback = callback;}
+  assert.ok(lookup, 'The callback supplied the fixture lookup.');
+
+  const core = vm.vm;
+  const type = value => core['core-object-type'](value);
+  const fields = value => {
+    const name = Object.keys(core).find(name => name.startsWith(`core-read:${type(value)}:`));
+    const signature = name.split(':')[2];
+    return {values: core[name](value), mutable: index => /[A-Z]/u.test(signature[index])};
+  };
+  const setSlot = (array, index, value) => core[`core-set:${type(array)}`](array, index, value);
+  const fixture = vm.javascript.link(3, lookup);
+  const fixtureData = fields(fixture).values.at(-1);
+  const read = core[`core-read:${type(fixtureData)}`];
+  const left = read(fixtureData, 0), right = read(fixtureData, 1);
+  const [leftDescriptor, , , , , , , , leftPairs, leftRawPairs] = core['hash-restored-storage'](left);
+  const [rightDescriptor, rightRawDescriptor, , , , , , , rightPairs] = core['hash-restored-storage'](right);
+  assert.ok(leftDescriptor && rightDescriptor && leftRawPairs && rightPairs);
+  const rightFields = fields(right);
+  const setDescriptor = descriptor => {
+    rightFields.values[6] = descriptor;
+    core[`core-set:${type(right)}`](right, ...rightFields.values.filter((_, index) => rightFields.mutable(index)));
+  };
+  const pairFields = fields(rightPairs);
+  pairFields.values[pairFields.values.length - 1] = leftRawPairs;
+  const foreignData = core[`core-new:${type(rightPairs)}`](
+    ...pairFields.values.filter((_, index) => !pairFields.mutable(index)));
+  for (const [poison, recover, error] of [
+    [() => setDescriptor(leftDescriptor), () => setDescriptor(rightDescriptor), /shared private storage/u],
+    [() => setSlot(rightRawDescriptor, 2, foreignData), () => setSlot(rightRawDescriptor, 2, rightPairs),
+      /shared private storage/u],
+    [() => setSlot(fixtureData, 2, leftPairs), () => setSlot(fixtureData, 2, null), /aliased private storage/u],
+  ]) {
+    let saved;
+    try {
+      poison();
+      assert.equal(core['hash-validate-restored'](left), 1, 'The left table passes local validation.');
+      assert.equal(core['hash-validate-restored'](right), 1, 'The right table passes local validation.');
+      saved = vm.saveImage();
+    } finally {recover();}
+    await assert.rejects(loadMiricl(saved), error);
+    assert.equal(vm.evaluate(`(eq :value (gethash :key (svref *hash-image-alias-fixture* 1)))`).output, 'T\n',
+      'Rejecting the aliased image leaves the live worker usable.');
+  }
+}
 const header = Uint8Array.from([0,97,115,109,1,0,0,0]);
 const fake = gzipSync('export const Miricl = {instantiate() {return {};}}');
 await assert.rejects(getMiriclAdapter(header), /embedded MIRICL JavaScript adapter/u);
@@ -76,8 +136,12 @@ for (const filename of [image, scripting]) {
         (js:make-weak-hash-table :test #'eq :weakness :key))
       (defparameter *embedded-image-weak-value*
         (js:make-weak-hash-table :test #'eq :weakness :value))
+      (defparameter *embedded-image-strong* (make-hash-table :test 'eq))
       (setf (gethash *embedded-image-key* *embedded-image-weak-key*) *embedded-image-graph*
-            (gethash :retained-value *embedded-image-weak-value*) *embedded-image-graph*)
+            (gethash :retained-value *embedded-image-weak-value*) *embedded-image-graph*
+            (gethash *embedded-image-key* *embedded-image-strong*) *embedded-image-graph*
+            (gethash *embedded-image-graph* *embedded-image-strong*) *embedded-image-strong*
+            (gethash nil *embedded-image-strong*) nil)
       (values))`, {eof: true});
     if (filename === image) {
       assert.equal(vm.evaluate(`(let ((f (miricl-compiler:compile-native
@@ -86,6 +150,7 @@ for (const filename of [image, scripting]) {
       const fixture = await fs.readFile(new URL('../fixtures/fasl-load-context.lisp', import.meta.url), 'utf8');
       assert.equal((await vm.evaluateAsync(fixture, {eof: true})).output, 'T\n',
         'Nested compiled LOAD preserves the outer reconstruction context and shared literal graph.');
+      await rejectAliasedHashImages(vm);
     }
     for (const reference of [2, 6]) {
       await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, reference)),
@@ -105,8 +170,11 @@ for (const filename of [image, scripting]) {
         (eq (js:hash-table-weakness *embedded-image-weak-key*) :key)
         (eq (js:hash-table-weakness *embedded-image-weak-value*) :value)
         (eq (gethash *embedded-image-key* *embedded-image-weak-key*) graph)
-        (eq (gethash :retained-value *embedded-image-weak-value*) graph)))`, {eof: true}).output,
-      'T\n', 'Restoration preserves weak tables, sharing and mutable cycles.');
+        (eq (gethash :retained-value *embedded-image-weak-value*) graph)
+        (eq (gethash *embedded-image-key* *embedded-image-strong*) graph)
+        (eq (gethash graph *embedded-image-strong*) *embedded-image-strong*)
+        (equal '(nil t) (multiple-value-list (gethash nil *embedded-image-strong* :missing)))))`, {eof: true}).output,
+      'T\n', 'Restoration preserves strong and weak tables, sharing and mutable cycles.');
   } finally {vm?.close();}
 }
 
