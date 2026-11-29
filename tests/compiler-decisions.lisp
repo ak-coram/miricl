@@ -227,20 +227,23 @@
                                        (miricl-compiler:compilation-statistics-report statistics)))))))))))
 
 ;; Exercise the checked regional scan and its ordinary continuations.
-(dolist (bound '(6 (length input)))
+(loop for (predicate bound) in '((= 6) (= (length input)) (eql 6) (eql (length input))) do
   (miricl-compiler:with-compilation-statistics (statistics)
     (let* ((worker (miricl-compiler:compile-native
                     `(lambda (input)
                        (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
                        (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
                          (dotimes (index ,bound matches)
-                           (when (= 23 (aref input index))
+                           (when ,(if (integerp bound)
+                                      `(,predicate 23 (aref input index))
+                                      `(,predicate (aref input index) 23))
                              (vector-push-extend index matches)))))))
            (octets (make-array 6 :element-type '(unsigned-byte 8)
                                  :initial-contents '(7 23 8 23 23 9))))
       (assert (equalp (multiple-value-list (funcall worker octets)) '(#(1 3 4))))
+      (assert (equalp (miricl-threads:without-interrupts (funcall worker octets)) #(1 3 4)))
       (assert (equalp (multiple-value-list (funcall worker #(7 23.0d0 8 23 23.0 9)))
-                      '(#(1 3 4))))
+                      (if (eq predicate '=) '(#(1 3 4)) '(#(3)))))
       (when (integerp bound)
         (let ((short (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(7 23))))
           (assert (handler-case (progn (funcall worker short) nil)
@@ -251,13 +254,26 @@
       (assert (assoc :optimization/array-octet-equality-region
                      (miricl-compiler:compilation-statistics-report statistics))))))
 
-;; Resuming the matching arm preserves callback order and the next live read.
 (miricl-compiler:with-compilation-statistics (statistics)
   (let ((worker (miricl-compiler:compile-native
-                 '(lambda (input count visit)
+                 '(lambda (input)
+                    (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)) (notinline eql))
+                    (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
+                      (dotimes (index (length input) matches)
+                        (when (eql (aref input index) 23)
+                          (vector-push-extend index matches))))))))
+    (assert (equalp (funcall worker #(23.0 23 4)) #(1)))
+    (assert (null (assoc :optimization/array-octet-equality-region
+                         (miricl-compiler:compilation-statistics-report statistics))))))
+
+;; Resuming the matching arm preserves callback order and the next live read.
+(dolist (test '((zerop (aref input index)) (eql (aref input index) 0)))
+ (miricl-compiler:with-compilation-statistics (statistics)
+  (let ((worker (miricl-compiler:compile-native
+                 `(lambda (input count visit)
                     (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
                     (dotimes (index count)
-                      (when (zerop (aref input index))
+                      (when ,test
                         (funcall visit index)))
                     (values input count))))
         (input (make-array 5 :element-type '(unsigned-byte 8)
@@ -337,30 +353,41 @@
       (funcall worker view 10 (lambda (index) (push index hits)))
       (assert (equal (reverse hits) '(2 6))))
     (assert (assoc :optimization/array-octet-equality-region
-                   (miricl-compiler:compilation-statistics-report statistics)))))
+                   (miricl-compiler:compilation-statistics-report statistics))))))
 
-(loop for (test expected) in
+(loop for (test expected false-arm) in
       '(((= 255 (aref input index)) :high)
+        ((= (aref input index) 255) :low t)
         ((/= (aref input index) 255) :low)
         ((not (/= (aref input index) 255)) :high)
+        ((eql 255 (aref input index)) :high)
+        ((not (eql (aref input index) 255)) :low)
+        ((eql (aref input index) 255) :low t)
+        ((eql (aref input index) -1) :none)
+        ((not (eql (aref input index) 256)) :all)
+        ((zerop (aref input index)) :high t)
         ((= (aref input index) 256) :none)
         ((/= (aref input index) -1) :all)) do
-  (let ((worker (miricl-compiler:compile-native
-                 `(lambda (input)
-                    (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
-                    (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
-                      (dotimes (index 35 matches)
-                        (when ,test (vector-push-extend index matches)))))))
-        (bytes (make-array 37 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (dolist (index '(1 15 16 31 34 35 36)) (setf (aref bytes index) 255))
-    (assert (equalp (miricl-threads:without-interrupts (funcall worker bytes))
-                    (coerce (loop for index below 35
-                                  when (case expected
-                                         (:all t)
-                                         (:high (= 255 (aref bytes index)))
-                                         (:low (zerop (aref bytes index))))
-                                    collect index)
-                            'vector)))))
+  (miricl-compiler:with-compilation-statistics (statistics)
+    (let* ((keep '(vector-push-extend index matches))
+           (worker (miricl-compiler:compile-native
+                    `(lambda (input)
+                       (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
+                       (let ((matches (make-array 0 :adjustable t :fill-pointer 0)))
+                         (dotimes (index 35 matches)
+                           (if ,test ,(unless false-arm keep) ,(when false-arm keep)))))))
+           (bytes (make-array 37 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (dolist (index '(1 15 16 31 34 35 36)) (setf (aref bytes index) 255))
+      (assert (equalp (miricl-threads:without-interrupts (funcall worker bytes))
+                      (coerce (loop for index below 35
+                                    when (case expected
+                                           (:all t)
+                                           (:high (= 255 (aref bytes index)))
+                                           (:low (zerop (aref bytes index))))
+                                      collect index)
+                              'vector)))
+      (assert (assoc :optimization/array-octet-equality-region
+                     (miricl-compiler:compilation-statistics-report statistics))))))
 
 (let ((single (miricl-compiler:compile-native
                 '(lambda (value factor)

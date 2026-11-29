@@ -24,13 +24,26 @@
       (else (if (result (ref null eq)) (local.get $negate)
         (then (local.get $test-not)) (else (local.get $test)))))))
   #@(if (i32.eqz (local.get $remaining)) (then (call $clear-values) (return (ref.null eq))))
-  #@(local.set $string (i32.eq (call $tag (local.get $sequence)) (i32.const 10)))
-  #@(if (i32.and (local.get $string) (i32.and (i32.eqz (local.get $mode)) (ref.is_null (local.get $key))))
-    (then (local.set $fast-character (call $sequence-character-kind (local.get $function)))
-      (if (local.get $fast-character)
-        (then (local.set $needle (call $sequence-character-needle (local.get $fast-character) (local.get $item)))))))
-  #@(if (local.get $fast-character)
+  #@(if (i32.and (i32.eqz (local.get $mode)) (ref.is_null (local.get $key)))
     (then
+      (local.set $fast-character (call $sequence-character-kind (local.get $function)))
+      (if (i32.le_u (i32.sub (local.get $fast-character) (i32.const 1)) (i32.const 1))
+        (then
+          (local.set $index (call $try-packed-item-scan (local.get $item) (local.get $sequence)
+            (local.get $first) (local.get $stop)
+            ,(wat-packed-scan-flags :invert '(local.get $negate) :reverse '(local.get $from-end))
+            (i32.eq (local.get $fast-character) (i32.const 2))))
+          (if (i32.ne (local.get $index) (i32.const -2))
+            (then
+              (call $clear-values)
+              (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (ref.null eq))))
+              (if (local.get $position) (then (return (call $int (local.get $index)))))
+              (return (call $array-raw-element
+                (local.get $sequence) (local.get $index) (ref.null eq) (i32.const 0)))))))))
+  #@(local.set $string (i32.eq (call $tag (local.get $sequence)) (i32.const 10)))
+  #@(if (i32.and (local.get $string) (i32.ne (local.get $fast-character) (i32.const 0)))
+    (then
+      (local.set $needle (call $sequence-character-needle (local.get $fast-character) (local.get $item)))
       (local.set $source (local.get $sequence))
       (local.set $index (call $sequence-character-scan (ref.as_non_null (local.get $source))
         (local.get $first) (local.get $stop) (local.get $needle)

@@ -1518,6 +1518,56 @@ try {
   }
   rank1Equal(vm.vm['native-call2'](rank1Read, rank1Numeric, rank1Index), rank1Value('9223372036854775807'));
   console.log('Soundness: fixed rank-one array access preserves live dimensions, backing, element checks and rejection recovery.');
+
+  const bulkCopy = packetFunction("#'copy-seq"), bulkReplace = packetFunction("#'replace");
+  const bulkFill = packetFunction("#'fill"), bulkSubseq = packetFunction("#'subseq");
+  const bulkPosition = packetFunction("#'position"), bulkCount = packetFunction("#'count");
+  const bulkMismatch = packetFunction("#'mismatch"), bulkBitNot = packetFunction("#'bit-not");
+  const octets = rank1Value("(make-array 48 :element-type '(unsigned-byte 8) :initial-element 41)");
+  for (const invalid of [rank1Private, rank1FalseHeaders[2], rank1BrokenBits, rank1BadTargets[0], rank1Cycle]) {
+    rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, invalid));
+    rank1Equal(rank1ReadRaw(vm.vm['native-call1'](bulkCopy, octets), 47n), rank1Value('41'));
+  }
+  rejectPacketOperation(() => vm.vm['native-call2'](bulkFill, rank1BrokenBits, rank1Index));
+  assert.equal(vm.vm['native-call2'](bulkFill, octets, rank1Index), octets);
+  rank1Equal(rank1ReadRaw(octets, 47n), rank1Index);
+  for (const invalid of [rank1Private, rank1BrokenBits, rank1Cycle]) {
+    rejectPacketOperation(() => vm.vm['native-call1'](bulkBitNot, invalid));
+    const result = vm.vm['native-call1'](bulkBitNot, rank1Value('(make-array 257 :element-type \'bit :initial-element 0)'));
+    rank1Equal(rank1ReadRaw(result, 256n), rank1Index);
+  }
+
+  // Malform one interior lane through the actual image wire accessors. The
+  // source prefix is still readable, including the good lanes in that block.
+  for (const [kind, value, sentinel, lane, wordsAreLanes, invalidBits] of [
+    ['character', '#\\A', '#\\z', 18, false, 0xd800n],
+    ['single-float', '1.0f0', '2.0f0', 18, false, 0x7f800000n],
+    ['double-float', '1.0d0', '2.0d0', 17, true, 0x7ff8000000000000n],
+  ]) {
+    const source = rank1Value(`(make-array 24 :element-type '${kind} :initial-element ${value})`);
+    const target = rank1Value(`(make-array 24 :element-type '${kind} :initial-element ${sentinel})`);
+    const blocks = packedBlocks(source), type = vm.vm['core-object-type'](blocks);
+    const word = wordsAreLanes ? lane : lane / 2;
+    const payload = wordsAreLanes ? invalidBits
+      : (vm.vm[`core-read:${type}`](blocks, word) & ~0xffffffffn) | invalidBits;
+    vm.vm[`core-set:${type}`](blocks, word, payload);
+    const ordinaryElement = rank1Value(value), boxedLane = rank1Value(`${lane}`);
+    const previousIndex = rank1Value(`${lane - 1}`);
+    rank1Equal(vm.vm['native-call4'](bulkPosition,
+      ordinaryElement, source, rank1Value(':start'), previousIndex), previousIndex);
+    rank1Equal(vm.vm['native-call4'](bulkCount, ordinaryElement, source, rank1Value(':end'), boxedLane), boxedLane);
+    rank1Equal(vm.vm['native-call2'](bulkMismatch, target, source), rank1Value('0'));
+    rejectPacketOperation(() => vm.vm['native-call2'](bulkCount, ordinaryElement, source));
+    rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, source));
+    rejectPacketOperation(() => vm.vm['native-call2'](bulkReplace, target, source));
+    rank1Equal(rank1ReadRaw(target, 0n), rank1Value(sentinel));
+    const prefix = vm.vm['native-call3'](bulkSubseq, source, rank1Value('0'), boxedLane);
+    assert.equal(vm.vm['native-call2'](bulkReplace, target, prefix), target);
+    rank1Equal(rank1ReadRaw(target, BigInt(lane - 1)), rank1Value(value));
+    rank1Equal(rank1ReadRaw(target, BigInt(lane)), rank1Value(sentinel));
+    rejectPacketOperation(() => vm.vm['native-call2'](bulkMismatch, target, source));
+  }
+  console.log('Soundness: packed bulk operations reject malformed layouts and lanes and recover on valid regions.');
   const rank1Snapshot = vm.vm['native-aref-snapshot'];
   const rank1WideSnapshot = vm.vm['native-aref-snapshot64'];
   const integerFlow = vm.vm['native-integer-flow'];

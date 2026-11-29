@@ -324,7 +324,7 @@
 
 (define-runtime-function $adjust-packed-vector
     (($array (ref $array)) ($length i32) ($kind i32) ($element v128) ($fill :nullable-object)) (:object)
-  (:locals ($old i32) ($scale i32) ($shift i32) ($first i32) ($count i32) ($capacity i32)
+  (:locals ($old i32) ($scale i32) ($shift i32) ($count i32) ($capacity i32)
            ($storage :nullable-object) ($blocks (ref $array-blocks)) ($fresh (ref $array-blocks))
            ($shape :digits) ($flags i32) ($filled i32))
   #@(local.set $filled (call $array-adjust-fill (local.get $array) (local.get $fill) (local.get $length)))
@@ -358,23 +358,12 @@
           (local.set $storage (struct.new $packed-vector (i32.const 0)
             (select (local.get $capacity) (i32.const 536870910) (i32.lt_u (local.get $capacity) (i32.const 536870910)))
             (local.get $kind) (local.get $blocks)))))
-      ;; Keep the retained prefix in the first partial block. Padding after
-      ;; the new logical end is private and may receive the same initializer.
+      ;; Initialize only newly exposed elements, retaining the prefix even
+      ;; when both intervals occupy the same block.
       (if (i32.lt_u (local.get $old) (local.get $length))
         (then
-          (block $aligned (loop $edge
-            (br_if $aligned (i32.eqz (i32.and (local.get $old)
-              (i32.sub (i32.shl (i32.const 1) (local.get $shift)) (i32.const 1)))))
-            (call $array-slot-set (local.get $blocks) (local.get $old) (local.get $scale)
-              (i64x2.extract_lane 0 (local.get $element)))
-            (local.set $old (i32.add (local.get $old) (i32.const 1)))
-            (br_if $edge (i32.lt_u (local.get $old) (local.get $length)))))
-          (if (i32.lt_u (local.get $old) (local.get $length))
-            (then
-              (local.set $first (i32.shr_u (local.get $old) (local.get $shift)))
-              (array.fill $array-blocks (local.get $blocks) (local.get $first)
-                (call $packed-splat (local.get $scale) (local.get $element))
-                (i32.sub (local.get $count) (local.get $first)))))))))
+          (call $packed-fill-region (local.get $blocks) (local.get $old)
+            (i32.sub (local.get $length) (local.get $old)) (local.get $scale) (local.get $element))))))
   #@(struct.set $obj $a (local.get $array) (local.get $storage))
   #@(struct.set $obj $n (local.get $array) (i32.and (local.get $flags) (i32.const -9)))
   #@(struct.set $array $offset (local.get $array) (i32.const 0))

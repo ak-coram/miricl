@@ -72,7 +72,45 @@
   (runtime-function-definition '$copy-sequence-region-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-sequence-region-cl 'miricl-runtime:copy-sequence-values))))
 
+(define-runtime-function $try-packed-copy-region
+    (($target :nullable-object) ($source :nullable-object) ($first i32) ($from i32)
+     ($count i32) ($active i32)) (i32)
+  (:locals ($target-blocks (ref null $array-blocks)) ($source-blocks (ref null $array-blocks))
+           ($kind i32) ($source-kind i32) ($shift i32))
+  #@(block $miss
+    (br_if $miss (i32.eqz (call $packed-bulk-inert-p)))
+    (call $packed-region (local.get $target) (local.get $first) (local.get $count) (local.get $active))
+    (local.set $kind) (local.set $first) (local.set $target-blocks)
+    (br_if $miss (ref.is_null (local.get $target-blocks)))
+    (call $packed-region (local.get $source) (local.get $from) (local.get $count) (local.get $active))
+    (local.set $source-kind) (local.set $from) (local.set $source-blocks)
+    (br_if $miss (i32.or (ref.is_null (local.get $source-blocks))
+      (i32.ne (local.get $kind) (local.get $source-kind))))
+    (local.set $shift (i32.sub (i32.const 7) (call $array-kind-scale (local.get $kind))))
+    ;; The scalar fallback reads the complete source before committing any
+    ;; stores. Malformed payloads must reach its checked read path.
+    (br_if $miss (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $source-blocks))
+      (local.get $from) (local.get $count) (local.get $kind) (local.get $shift))))
+    (call $packed-copy-region (ref.as_non_null (local.get $target-blocks)) (ref.as_non_null (local.get $source-blocks))
+      (local.get $first) (local.get $from) (local.get $count) (local.get $shift))
+    (return (i32.const 1)))
+  #@(i32.const 0))
+
+;; Sealed CONCATENATE/COERCE kernels offer one segment at a time. A miss
+;; retains their scalar conversion and checked source traversal.
+(define-runtime-function $copy-packed-segment
+    (($target :nullable-object) ($source :nullable-object)
+     ($first :nullable-object) ($count :nullable-object)) (:nullable-object)
+  #@(if (i32.eqz (i32.and (ref.test (ref i31) (local.get $first)) (ref.test (ref i31) (local.get $count))))
+    (then (return (ref.null eq))))
+  #@(call $bool (call $try-packed-copy-region (local.get $target) (local.get $source)
+    (i31.get_s (ref.cast (ref i31) (local.get $first))) (i32.const 0)
+    (i31.get_s (ref.cast (ref i31) (local.get $count))) (i32.const 1))))
+
 (define-runtime-function $copy-sequence-region (($target :nullable-object) ($source :nullable-object) ($first i32) ($from i32) ($count i32)) ()
+  #@(if (call $try-packed-copy-region (local.get $target) (local.get $source)
+    (local.get $first) (local.get $from) (local.get $count) (i32.const 0))
+    (then (return)))
   #@(drop (call $copy-sequence-region-cl (local.get $target) (local.get $source)
     (call $cons (call $int (local.get $first)) (call $cons (call $int (local.get $from)) (call $cons (call $int (local.get $count)) (ref.null eq)))))))
 
@@ -81,10 +119,21 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$fill-sequence-native-cl 'miricl-runtime:fill-sequence-values))))
 
 (define-runtime-function $fill-sequence-native (($sequence :nullable-object) ($value :nullable-object) ($start :nullable-object) ($end :nullable-object)) (:nullable-object)
-  (:locals ($size i32) ($first i32) ($stop i32))
+  (:locals ($size i32) ($first i32) ($stop i32) ($count i32) ($offset i32) ($kind i32)
+           ($blocks (ref null $array-blocks)))
   #@(local.set $size (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end)) (then (local.get $size)) (else (call $bounded-index (local.get $end) (local.get $size)))))
   #@(local.set $first (call $bounded-index (local.get $start) (local.get $stop)))
+  #@(local.set $count (i32.sub (local.get $stop) (local.get $first)))
+  #@(block $scalar
+    (br_if $scalar (i32.or (i32.eqz (local.get $count)) (i32.eqz (call $packed-bulk-inert-p))))
+    (call $packed-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
+    (local.set $kind) (local.set $offset) (local.set $blocks)
+    (br_if $scalar (ref.is_null (local.get $blocks)))
+    (call $packed-fill-region (ref.as_non_null (local.get $blocks)) (local.get $offset) (local.get $count)
+      (call $array-kind-scale (local.get $kind)) (call $array-pack-value (local.get $kind) (local.get $value)))
+    (call $clear-values)
+    (return (local.get $sequence)))
   #@(call $fill-sequence-native-cl (local.get $sequence) (local.get $value) (call $int (local.get $first)) (call $int (local.get $stop))))
 
 (define-runtime-function $replace-sequence-native
@@ -111,16 +160,33 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$subsequence-native-cl 'miricl-runtime:copy-subsequence-values))))
 
 (define-runtime-function $subsequence-native (($sequence :nullable-object) ($start :nullable-object) ($end :nullable-object) ($new :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($size i32) ($first i32) ($stop i32) ($count i32) ($new-length i32))
+  (:locals ($size i32) ($first i32) ($stop i32) ($count i32) ($new-length i32)
+           ($blocks (ref null $array-blocks)) ($offset i32) ($kind i32) ($scale i32) ($shift i32)
+           ($result :nullable-object))
   #@(local.set $size (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end)) (then (local.get $size)) (else (call $bounded-index (local.get $end) (local.get $size)))))
   #@(local.set $first (call $bounded-index (local.get $start) (local.get $stop)))
+  #@(local.set $count (i32.sub (local.get $stop) (local.get $first)))
   #@(if (local.get $write)
-    (then (local.set $count (i32.sub (local.get $stop) (local.get $first)))
-      (local.set $new-length (call $proper-sequence-length (local.get $new)))
+    (then (local.set $new-length (call $proper-sequence-length (local.get $new)))
       (if (i32.lt_u (local.get $new-length) (local.get $count)) (then (local.set $count (local.get $new-length))))
       (call $copy-sequence-region (local.get $sequence) (local.get $new) (local.get $first) (i32.const 0) (local.get $count))
       (return (local.get $new))))
+  #@(block $scalar
+    (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
+    (call $packed-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
+    (local.set $kind) (local.set $offset) (local.set $blocks)
+    (br_if $scalar (ref.is_null (local.get $blocks)))
+    (local.set $scale (call $array-kind-scale (local.get $kind)))
+    (local.set $shift (i32.sub (i32.const 7) (local.get $scale)))
+    (br_if $scalar (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $blocks))
+      (local.get $offset) (local.get $count) (local.get $kind) (local.get $shift))))
+    ;; Fresh owned storage is private until the copy finishes.
+    (local.set $result (call $packed-new (local.get $kind) (local.get $count) (i64x2.splat (i64.const 0))))
+    (call $packed-copy-region (call $packed-blocks (local.get $result)) (ref.as_non_null (local.get $blocks))
+      (i32.const 0) (local.get $offset) (local.get $count) (local.get $shift))
+    (call $clear-values)
+    (return (local.get $result)))
   #@(call $subsequence-native-cl (local.get $sequence) (call $int (local.get $first)) (call $int (local.get $stop))))
 
 (defun $case-string-region-cl ()
@@ -300,5 +366,6 @@
 (define-runtime-section sequence-construction-runtime-wat ()
   #@(global $case-string-functions (mut (ref null eq)) (ref.null eq))
   ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($list-cursor-buffer) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl) ($concatenate-native)
-  ($copy-sequence-region-cl) ($copy-sequence-region) ($fill-sequence-native-cl) ($fill-sequence-native) ($replace-sequence-native)
+  ($copy-sequence-region-cl) ($try-packed-copy-region) ($copy-packed-segment) ($copy-sequence-region)
+  ($fill-sequence-native-cl) ($fill-sequence-native) ($replace-sequence-native)
   ($subsequence-native-cl) ($subsequence-native) ($case-string-region-cl) ($initialize-case-string-functions) ($string-case-native) ($concatenate-apply) ($coerce-native) ($sequence-construction-primitive))

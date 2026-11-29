@@ -18,7 +18,7 @@
            #:if-expression #:expand-values-form #:expand-logical-form #:expand-conditional-form #:expand-selection-form #:function-block-forms #:split-function-documentation #:condition-operator-name-p
            #:allocate-like-vector #:reverse-vector-value #:fill-array-values #:slice-simple-vector #:vector-elements-equalp #:fill-sequence-values #:copy-sequence-values #:copy-subsequence-values #:concatenate-sequence-values #:character-bag-member-p #:trim-text-value #:generated-symbol-text #:copy-symbol-value #:format-index-value #:format-parameter-value #:format-comparison-value #:format-escape-value-p #:format-minimum-column #:flatten-value-groups #:standard-syntax-code
            #:checked-integer-value #:checked-float-value #:checked-readtable-value #:checked-random-state-value #:checked-stream-value #:checked-character-value #:checked-bit-value #:checked-fill-pointer-value #:checked-bit-array-value #:calendar-zone-value #:argument-value #:rest-argument-values #:check-private-arguments #:path-component-value-p #:path-directory-end-value #:path-name-end-value #:path-prefix-value-p #:hash-key-value-p #:loop-word-value-p #:spread-call-arguments #:integer-interval-bound-value
-           #:proper-list-count #:check-arity-count #:check-zero-arity #:check-one-arity #:check-two-arity #:check-three-arity #:sequence-index-value #:native-list-tail-value #:arrays-same-shape-p #:array-contents-count #:array-subscript-value #:complex-component-type #:cons-type-components #:printer-limit-value #:pretty-tab-distance #:compiled-byte-header-p #:text-position-column #:read-ordering-buffer #:merge-ordering-buffers #:loop-syntax-equal-p #:copy-loop-syntax #:tree-value-equal-p #:path-directory-value-p #:format-small-integer))
+           #:proper-list-count #:check-arity-count #:check-zero-arity #:check-one-arity #:check-two-arity #:check-three-arity #:sequence-index-value #:native-list-tail-value #:array-contents-count #:array-subscript-value #:complex-component-type #:cons-type-components #:printer-limit-value #:pretty-tab-distance #:compiled-byte-header-p #:text-position-column #:read-ordering-buffer #:merge-ordering-buffers #:loop-syntax-equal-p #:copy-loop-syntax #:tree-value-equal-p #:path-directory-value-p #:format-small-integer))
 (in-package #:miricl-runtime)
 
 (define-condition miricl::%optimization-quality-error (program-error type-error) ())
@@ -1315,6 +1315,11 @@ uses this worker for physical storage beyond a vector's fill pointer."
               (setq index (the (integer 0 #x7fffffff) (1+ index)) first (the (integer 0 #x7fffffff) (1+ first)))
               (go next-vector))))))))
 
+(defun copy-packed-segment-p (target source start count)
+  ;; The sealed Wasm kernel links this hook to the checked packed copy probe.
+  (declare (ignore target source start count))
+  nil)
+
 (defun concatenate-sequence-values (sequences element-type)
   (declare (optimize (safety 0) (debug 0))
            (inline car cdr eq listp length = 1+ + > cons rplacd))
@@ -1336,6 +1341,9 @@ uses this worker for physical storage beyond a vector's fill pointer."
         (let* ((input (car (the cons scan))) (count (length input)) (index 0)
                (list-p (listp input)))
           (declare (type (integer 0 #x7fffffff) count index))
+          (if (and (not list-result) (not list-p) (/= count 0)
+                   (copy-packed-segment-p result input output count))
+              (setq output (the (integer 0 #x1ffffffe) (+ output count)) index count))
           (tagbody copy
             (if (= index count) (go copied))
             (let ((value (if list-p (car (the cons input)) (elt input index))))
@@ -1795,16 +1803,6 @@ PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
 (defun native-list-tail-value (arguments index)
   (declare (type (integer 0 #x7fffffff) index) (optimize (safety 0) (debug 0)) (inline nthcdr-bounded))
   (values (nthcdr-bounded index arguments)))
-(defun arrays-same-shape-p (left right)
-  (declare (type array left right) (optimize (safety 0) (debug 0)) (inline = 1+))
-  (values (block done
-    (let ((rank (array-rank left)) (index 0))
-      (declare (type (integer 0 255) rank index))
-      (if (= rank (array-rank right)) nil (return-from done nil))
-      (tagbody next
-        (if (= index rank) (return-from done t))
-        (if (= (array-dimension left index) (array-dimension right index)) nil (return-from done nil))
-        (setq index (the (integer 0 255) (1+ index))) (go next))))))
 (defun array-contents-count (contents reader)
   (declare (optimize (safety 0) (debug 0))
            (inline consp cdr 1+ vectorp length eq not))

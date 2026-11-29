@@ -137,11 +137,21 @@
       (call $array-block-count (local.get $length) (i32.const 5)))))
 
 (define-runtime-function $simple-string-slice (($source :nullable-object) ($start i32) ($length i32)) (:object)
-  (:locals ($target :object) ($index i32) ($size i32))
+  (:locals ($target :object) ($index i32) ($size i32) ($blocks (ref $array-blocks)))
   #@(local.set $size (call $simple-string-length (local.get $source)))
   (wat-fail-when #@(i32.or (i32.gt_u (local.get $start) (local.get $size))
     (i32.gt_u (local.get $length) (i32.sub (local.get $size) (local.get $start)))) :malformed-form)
   #@(local.set $target (call $simple-string-new (local.get $length) (i32.const 0) (i32.const 0)))
+  ;; Simple slices already own checked flat bounds and run without polls.
+  ;; Use the shared worker when the region spans at least a block of lanes.
+  #@(block $scalar
+    (br_if $scalar (i32.lt_u (local.get $length) (i32.const 4)))
+    (local.set $blocks (call $packed-blocks (local.get $source)))
+    (br_if $scalar (i32.eqz (call $packed-payload-valid-p (local.get $blocks)
+      (local.get $start) (local.get $length) (i32.const 1) (i32.const 2))))
+    (call $packed-copy-region (call $packed-blocks (local.get $target)) (local.get $blocks)
+      (i32.const 0) (local.get $start) (local.get $length) (i32.const 2))
+    (return (local.get $target)))
   #@(block $done (loop $copy (br_if $done (i32.eq (local.get $index) (local.get $length)))
     (call $simple-string-set-code (local.get $target) (local.get $index)
       (call $simple-string-code (local.get $source) (i32.add (local.get $start) (local.get $index))))
@@ -174,15 +184,21 @@
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
   #@(local.get $text))
 
-;; Bootstrap and ordinary flat-string equality share this loop.
-
+;; Bootstrap and ordinary flat-string equality make no Lisp calls.
 (define-runtime-function $bootstrap-string-equal (($a :nullable-object) ($b :nullable-object)) (i32)
-  (:locals ($i i32) ($n i32) ($left :nullable-object) ($right :nullable-object))
+  (:locals ($i i32) ($n i32) ($difference i32) ($left :nullable-object) ($right :nullable-object))
   #@(if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
   #@(local.set $left (local.get $a))
   #@(local.set $right (local.get $b))
   #@(local.set $n (call $simple-string-length (local.get $left)))
   #@(if (i32.ne (local.get $n) (call $simple-string-length (local.get $right))) (then (return (i32.const 0))))
+  #@(if (i32.ge_u (local.get $n) (i32.const 8))
+    (then
+      (local.set $difference (call $packed-match-scan (call $packed-blocks (local.get $a))
+        (i32.const 0) (local.get $n) (i32.const 1) (call $packed-blocks (local.get $b))
+        (i32.const 0) (i64x2.splat (i64.const 0)) (i32.const ,+packed-scan-invert+)))
+      (if (i32.ne (local.get $difference) (i32.const -2))
+        (then (return (i32.eq (local.get $difference) (i32.const -1)))))))
   #@(block $done (loop $next (br_if $done (i32.eq (local.get $i) (local.get $n)))
     (if (i32.ne (call $simple-string-code (local.get $left) (local.get $i))
                  (call $simple-string-code (local.get $right) (local.get $i)))
@@ -204,10 +220,24 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$string-fold-equal-cl 'miricl-runtime:text-fold-equal-p :result :truth))))
 
 (define-runtime-function $string-fold-equal (($a :nullable-object) ($b :nullable-object)) (i32)
+  (:locals ($length i32) ($difference i32))
   #@(if (i32.ne (call $tag (local.get $a)) (i32.const 10))
     (then (call $list-type-error (local.get $a) (i32.const ,(runtime-symbol-id 'string)))))
   #@(if (i32.ne (call $tag (local.get $b)) (i32.const 10))
     (then (call $list-type-error (local.get $b) (i32.const ,(runtime-symbol-id 'string)))))
+  #@(if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+  #@(if (call $packed-bulk-inert-p)
+    (then
+      (local.set $length (call $simple-string-length (local.get $a)))
+      (if (i32.ne (local.get $length) (call $simple-string-length (local.get $b)))
+        (then (return (i32.const 0))))
+      (if (i32.ge_u (local.get $length) (i32.const 8))
+        (then
+          (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
+            (i32.const 0) (i32.const 0) (local.get $length) (i32.const 1)
+            (i32.const ,+packed-scan-invert+) (i32.const 1) (i32.const 1)))
+          (if (i32.ne (local.get $difference) (i32.const -2))
+            (then (return (i32.eq (local.get $difference) (i32.const -1)))))))))
   #@(call $string-fold-equal-cl (local.get $a) (local.get $b)))
 
 (defun $string-designator-cl ()
@@ -253,7 +283,7 @@
            ($start2 :nullable-object) ($end2 :nullable-object)
            ($seen i32) ($bit i32) ($key-index i32) ($unknown i32) ($allow i32)
            ($i i32) ($j i32) ($stop1 i32) ($stop2 i32) ($length1 i32) ($length2 i32)
-           ($c1 i32) ($c2 i32) ($fold i32) ($cmp i32) ($match i32)
+           ($c1 i32) ($c2 i32) ($fold i32) ($cmp i32) ($difference i32) ($common i32)
            ($saved-extra :nullable-object) ($saved-count i32) ($result :nullable-object))
   ;; Bind keywords directly: no rest closure, environment, or per-character
   ;; Lisp calls. SEEN preserves the leftmost occurrence, including NIL bounds
@@ -314,6 +344,47 @@
         (i32.and (i32.eq (local.get $stop1) (local.get $length1))
                  (i32.eq (local.get $stop2) (local.get $length2)))))
     (then (return (call $bool (call $string-equal (local.get $a) (local.get $b))))))
+  #@(if (call $packed-bulk-inert-p)
+    (then
+      (local.set $length1 (i32.sub (local.get $stop1) (local.get $i)))
+      (local.set $length2 (i32.sub (local.get $stop2) (local.get $j)))
+      (local.set $common (select (local.get $length1) (local.get $length2)
+        (i32.lt_u (local.get $length1) (local.get $length2))))
+      (local.set $difference (i32.const -1))
+      (if (i32.eqz (i32.and (ref.eq (local.get $a) (local.get $b))
+           (i32.and (i32.eq (local.get $i) (local.get $j)) (i32.eq (local.get $stop1) (local.get $stop2)))))
+        (then (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
+          (local.get $i) (local.get $j) (local.get $common) (i32.const 1)
+          (i32.const ,+packed-scan-invert+) (local.get $fold) (i32.const 1)))))
+      (if (i32.ne (local.get $difference) (i32.const -2))
+        (then
+          (if (i32.ge_s (local.get $difference) (i32.const 0))
+            (then
+              (local.set $i (i32.add (local.get $i) (local.get $difference)))
+              (local.set $j (i32.add (local.get $j) (local.get $difference)))
+              (local.set $c1 (call $simple-string-code (local.get $a) (local.get $i)))
+              (local.set $c2 (call $simple-string-code (local.get $b) (local.get $j)))
+              (if (local.get $fold)
+                (then
+                  (local.set $c1 (call $string-upcase-code (local.get $c1)))
+                  (local.set $c2 (call $string-upcase-code (local.get $c2))))))
+            (else
+              (local.set $i (i32.add (local.get $i) (local.get $common)))
+              (local.set $c1 (local.get $length1))
+              (local.set $c2 (local.get $length2))))
+          (local.set $cmp (i32.sub (i32.gt_u (local.get $c1) (local.get $c2))
+            (i32.lt_u (local.get $c1) (local.get $c2))))
+          (if (i32.eqz (local.get $op))
+            (then (return (call $bool (i32.eqz (local.get $cmp))))))
+          (if (i32.eq (local.get $op) (i32.const 1))
+            (then (return (if (result (ref null eq)) (local.get $cmp)
+              (then (call $int (local.get $i))) (else (ref.null eq))))))
+          (if (select
+            (i32.lt_s (local.get $cmp) (i32.shr_u (local.get $op) (i32.const 2)))
+            (i32.gt_s (local.get $cmp) (i32.sub (i32.const 0) (i32.shr_u (local.get $op) (i32.const 2))))
+            (i32.eqz (i32.and (local.get $op) (i32.const 1))))
+            (then (return (call $int (local.get $i)))))
+          (return (ref.null eq))))))
   #@(local.set $saved-extra (call $extra-value-list))
   #@(local.set $saved-count (global.get $value-count))
   #@(local.set $result (call $compare-character-regions-cl (local.get $a) (local.get $b)

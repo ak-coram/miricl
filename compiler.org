@@ -911,6 +911,55 @@ preserve the specialized kind and backing.
 Sequence construction passes the upgraded element type to the same array
 allocator for vector results, including conversions and concatenation.
 
+Packed sequence fill and copy use a checked region probe. It bounds the
+original sequence by its active length and later displacement links by
+their current row-major extents. Internal storage callers use row-major
+extent from the start. The probe checks header shape, element kind,
+displacement arithmetic and physical block capacity. Deeper views follow
+the scalar resolver. Sequence paths that bypass scalar checkpoints
+require inert scheduling and inactive debugger evaluation.
+
+FILL packs the item once for a nonempty region. It shares full-block
+initialization with packed vector adjustment. With matching element kinds,
+REPLACE, SUBSEQ, its setter, COPY-SEQ and eligible CONCATENATE segments
+use the same packed move. Equal phases move complete blocks with WasmGC
+array copy. Differing phases shift the loaded source block and move a
+chunk bounded by both block edges. Masked stores preserve neighboring
+elements. Aliases copy in physical overlap order, including the boundary
+stores. Character and float copies validate the selected Unicode scalars
+and finite exponents with SIMD masks before committing stores. Fresh
+copies retain the upgraded element kind and own independent storage.
+Internal simple string slices use the checked move when at least a
+block of lanes fits. Mixed kinds and failed probes use scalar workers.
+
+Bit-array Boolean operations check rank, dimensions and row-major backing
+before mutation or result allocation. A shared loop applies the Boolean
+opcode to complete SIMD blocks when the input and destination phases agree.
+The boundary stores use the packed range masks to preserve adjacent bits.
+Partial overlaps capture the source region before any destination store,
+retaining a common block phase when possible. Differing phases use the
+32-bit workers. The active sequence length does not limit these array operations.
+
+Callback-free COUNT, FIND, POSITION, MISMATCH and singleton SEARCH
+use the packed region probe for supported canonical tests with no key.
+A common SIMD predicate supplies count, first-hit and last-hit queries.
+Two-input traversal clips each chunk to both block edges and aligns
+the loaded lanes when phases differ. Integer comparisons ignore
+physical padding, including narrow and sub-byte slots. EQL observes
+the float format and zero sign, while EQUALP compares corresponding
+float elements numerically. FIND boxes the matching element.
+MISMATCH searches the common prefix or suffix and returns the original
+sequence bounding index.
+
+The pair worker also serves packed EQUAL and EQUALP and the exact and
+ASCII-folded string relations. It validates observed character and
+float lanes before selecting a hit and replays checked traversal when
+an invalid lane could affect match or error order. Unequal non-ASCII
+lanes use the Unicode folding path when case is ignored. Flat string
+equality can use the WAT worker during bootstrap. Mixed kinds, callbacks
+and active scheduling or debugger evaluation in checkpointed paths
+use checked scalar traversal.
+
 A rank-one AREF followed by a single use through a bounded LOGAND mask
 can retain the low word of the checked read or its original Lisp result.
 The sole masked consumer can read this word even for a wide integer
@@ -1054,9 +1103,11 @@ the policy governing their lowering.
 
 The raw and boxed index paths share a runtime scan. Each window is bounded
 by a work grant, the live array dimension and the captured loop bound.
-The unsigned load establishes the byte's integer interval for binary =
-and /= against an immediate integer and for ZEROP. Either /= arm can be
-retained when the opposite path is transparent.
+The unsigned load establishes the byte's integer interval for binary EQL,
+= and /= against an immediate integer and for ZEROP. The compiler admits
+the canonical branch-test lowering of EQL and tracks any consumed inline
+NULL or NOT calls. Either arm can be retained when the opposite path is
+transparent. The runtime comparison uses the polarity of the retained arm.
 
 When scheduler checkpoints have no effect, the scan compares sixteen
 octets at a time and returns the earliest matching logical index inside
@@ -1065,8 +1116,9 @@ both endpoints resolve to the same validated backing at the required
 distance. The retained arm executes immediately, and each subsequent
 window resolves the live storage again. When checkpoints can charge work,
 the simple packed-vector path polls at the selected operation entries
-and settles deferred loop work before resuming. Other arrays use checked
-iteration under that scheduler state.
+and settles deferred loop work before resuming. The EQL and ZEROP
+lowerings have no comparator checkpoint for these operands. Other arrays
+use checked iteration under that scheduler state.
 
 Short grants take one checked iteration. Guard failure resumes checked
 execution at the first unfinished observation. The final emitter verifies

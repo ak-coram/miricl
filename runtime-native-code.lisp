@@ -4218,10 +4218,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 ;; The returned index is the next unfinished trip. -1 leaves the remaining
 ;; loop checked, 0 runs one checked trip before retrying, and -2-index carries
-;; an already observed match to the original matching arm. The target is a
-;; signed i31 for = or #x40000000 for the poll-free inline ZEROP. The /=
-;; encodings add an octet or 256 (an always-unequal literal) to #x40000200
-;; for its true arm or #x40000400 for its false arm.
+;; an already observed match to the original matching arm. The low nine bits
+;; of the target carry the needle (256 never matches), followed by an inversion
+;; bit and the comparison kind: inline EQL or ZEROP, ordinary =, or ordinary /=.
 (define-runtime-function $native-array-octet-equality-region
     (($array externref) ($index i64) ($bound i64) ($target i32)) (i32)
   (:export-raw "native-array-octet-equality-region")
@@ -4257,8 +4256,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(loop $blocks-loop
     (local.set $physical (i32.add (local.get $cursor) (local.get $offset)))
     (local.set $lane (i32.and (local.get $physical) (i32.const 15)))
-    (local.set $mask (i8x16.bitmask (i8x16.eq (local.get $needle)
-      (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $physical) (i32.const 4))))))
+    (local.set $mask (i8x16.bitmask
+      ,(wat-packed-lane-equal 3 '(local.get $needle)
+        '(array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $physical) (i32.const 4))))))
     (if (local.get $invert) (then (local.set $mask (i32.xor (local.get $mask) (i32.const 65535)))))
     (local.set $mask (i32.shr_u (local.get $mask) (local.get $lane)))
     (if (local.get $mask)
@@ -4276,21 +4276,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($storage :nullable-object) ($offset i32) ($last i32)
            ($bindings (ref null $objects)) ($binding :nullable-object)
            ($extent i32) ($cursor i32) ($count i32) ($stop i32) ($value i32) ($deferred i32)
-           ($zero-test i32) ($inequality i32) ($invert i32))
+           ($comparison-poll i32) ($inequality i32) ($invert i32))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
-    (local.set $zero-test (i32.eq (local.get $target) (i32.const 1073741824)))
-    (if (local.get $zero-test)
-      (then (local.set $target (i32.const 0)))
-      (else
-        (if (i32.gt_u (i32.add (local.get $target) (i32.const ,#x40000000)) (i32.const ,#x7fffffff))
-          (then
-            (local.set $value (i32.sub (local.get $target) (i32.const ,#x40000200)))
-            (br_if $miss (i32.gt_u (local.get $value) (i32.const 768)))
-            (local.set $target (i32.and (local.get $value) (i32.const 511)))
-            (br_if $miss (i32.gt_u (local.get $target) (i32.const 256)))
-            (local.set $inequality (i32.const 1))
-            (local.set $invert (i32.lt_u (local.get $value) (i32.const 512)))))))
+    (br_if $miss (i32.gt_u (local.get $target) (i32.const ,#xb00)))
+    (local.set $comparison-poll (i32.ge_u (local.get $target) (i32.const ,#x400)))
+    (local.set $inequality (i32.ge_u (local.get $target) (i32.const ,#x800)))
+    (local.set $invert (i32.and (i32.shr_u (local.get $target) (i32.const 9)) (i32.const 1)))
+    (local.set $target (i32.and (local.get $target) (i32.const 511)))
+    (br_if $miss (i32.gt_u (local.get $target) (i32.const 256)))
     (br_if $miss (i64.gt_u (local.get $bound) (i64.const 2147483647)))
     (br_if $miss (i64.ge_u (local.get $index) (local.get $bound)))
     ;; Prove the header layout before reading it. Use its live dimension,
@@ -4310,7 +4304,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ;; header or shape if the original array is changed by an interrupt.
     (local.set $bindings (struct.get $symbol-index $dense (global.get $standard-function-bindings)))
     ,(native-canonical-binding-wat 'aref)
-    (if (i32.eqz (local.get $zero-test))
+    (if (local.get $comparison-poll)
       (then
         (if (local.get $inequality)
           (then ,(native-canonical-binding-wat '/=))
@@ -4357,8 +4351,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (call $native-poll)
         (local.set $value (call $packed-octet (ref.as_non_null (local.get $backing)) (local.get $cursor)))
         (call $clear-values)
-        ;; The i31 branch of native-zero-inline has no entry checkpoint.
-        (if (i32.eqz (local.get $zero-test)) (then (call $native-poll)))
+        ;; Native EQL and the i31 branch of native-zero-inline have no
+        ;; comparison entry checkpoint.
+        (if (local.get $comparison-poll) (then (call $native-poll)))
         (if (i32.xor (i32.eq (local.get $value) (local.get $target)) (local.get $invert))
           (then
             (local.set $stop (i32.sub (i32.const -2) (local.get $cursor)))

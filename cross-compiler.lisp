@@ -494,6 +494,12 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
           (miricl-compiler::wasm-call (first entry))
           t)))))
 
+(defun kernel-direct-adapters ()
+  ;; These operations exist only in the trusted host kernel linker.
+  '((miricl-runtime:packet-length "native-packet-length" 1 "$native-packet-length-cl")
+    (miricl-runtime:packet-ref "native-packet-ref" 2 "$native-packet-ref-cl")
+    (miricl-runtime::copy-packed-segment-p "native-copy-packed-segment" 4 "$copy-packed-segment")))
+
 (defun kernel-emit-native-module (unit selected descriptor entries)
   ;; Kernel literals are resolved by the worker adapter before whole-image
   ;; outlining. Its selected worker ABI does not include private helpers.
@@ -507,8 +513,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                         (name (and (miricl-compiler::%hir-instruction-p producer)
                                    (eq (miricl-compiler::hir-instruction-opcode producer) :function-reference)
                                    (first (miricl-compiler::hir-instruction-attributes producer))))
-                        (entry (assoc name '((miricl-runtime:packet-length "native-packet-length" 1)
-                                             (miricl-runtime:packet-ref "native-packet-ref" 2)))))
+                        (entry (assoc name (kernel-direct-adapters))))
                    ;; These representation operations exist only in the
                    ;; trusted host kernel linker; ordinary Lisp compilation
                    ;; retains the normal function binding contracts.
@@ -517,8 +522,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                      (miricl-compiler::wasm-call (second entry)) t)))))
          (miricl-compiler::*native-imports*
            (append miricl-compiler::*native-imports*
-             '(("native-packet-length" (:object) :object)
-               ("native-packet-ref" (:object :object) :object))
+             (loop for (nil name arity) in (kernel-direct-adapters) collect
+               (list name (make-list arity :initial-element :object) :object))
              (when facts
                (loop for (name arity) in (kernel-fixed-imports) collect
                  (list name (make-list arity :initial-element :object) :object))))))
@@ -567,6 +572,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
     (fdefinition 'kernel-fixed-callback-descriptor)
     (fdefinition 'kernel-fixed-callback-facts)
     (fdefinition 'kernel-fixed-callback-emitter)
+    (copy-tree (kernel-direct-adapters))
     (fdefinition 'kernel-emit-native-module)
     (when (fboundp 'miricl::native-fixed-primitive-entries)
       (fdefinition 'miricl::native-fixed-primitive-entries))
@@ -605,14 +611,15 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   ;; One closed group lets private helpers inline across migration batches.
   ;; Read the sources on each query so persistent host REPL edits invalidate
   ;; the existing source-keyed cache without rebuilding the compiler image.
-  (loop for file in *kernel-source-files* append
+  (loop with adapters = (kernel-direct-adapters)
+        for file in *kernel-source-files* append
     (with-open-file (stream (if (uiop:absolute-pathname-p file)
                                file
                                (asdf:system-relative-pathname :miricl file)))
       (let ((*package* (find-package :miricl-runtime)) (*read-eval* nil))
         (loop for form = (read stream nil stream) until (eq form stream)
               when (and (consp form) (eq (car form) 'defun)
-                        (not (member (second form) '(miricl-runtime:packet-length miricl-runtime:packet-ref))))
+                        (not (assoc (second form) adapters)))
                 collect form)))))
 
 (defun kernel-export-index (bytes name)
@@ -640,6 +647,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
 (defun kernel-literal-plan (ops imports literals)
   "Resolve bootstrap symbols, setter references and integers without a pool."
   (let ((replacements (make-hash-table)) (skipped (make-hash-table))
+        (adapters (kernel-direct-adapters))
         (flow (map 'vector #'copy-seq ops)))
     (loop for op across ops for i from 0
           when (and (= (miricl-compiler::native-op-code op) #x10)
@@ -663,22 +671,34 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                              (consp (cdr literal)) (null (cddr literal))
                              (symbolp (second literal))
                              (position (second literal) miricl::*runtime-symbols*)))
-             (setter-reference
-               (and setter-id (or fused (and (< (1+ i) (length ops))
-                    (let ((next (aref ops (1+ i))))
-                      (and (= (miricl-compiler::native-op-code next) #x10)
-                           (< (miricl-compiler::native-op-argument next) (length imports))
-                           (string= (second (aref imports (miricl-compiler::native-op-argument next)))
-                                    "native-function-reference"))))))))
-        (unless (or id setter-reference
+             (reference-end
+               (cond (fused i)
+                     ((and (< (1+ i) (length ops))
+                           (let* ((next (aref ops (1+ i)))
+                                  (target (miricl-compiler::native-op-argument next)))
+                             (and (= (miricl-compiler::native-op-code next) #x10)
+                                  (< target (length imports))
+                                  (string= (second (aref imports target)) "native-function-reference"))))
+                      (1+ i))))
+             (setter-reference (and setter-id reference-end))
+             ;; A kernel-only adapter has no runtime binding. Its direct
+             ;; call may leave a function lookup whose result is discarded.
+             ;; Accept precisely that final code shape, even after rewriting.
+             (discarded-adapter
+               (and (null id) (assoc literal adapters) reference-end
+                    (< (1+ reference-end) (length ops))
+                    (= (miricl-compiler::native-op-code (aref ops (1+ reference-end))) #x1a))))
+        (unless (or id setter-reference discarded-adapter
                     (and (integerp literal) (<= -9223372036854775808 literal 9223372036854775807)))
           (error "Runtime kernel requires a bootstrap literal at slot ~S: ~A." slot
             (let ((*print-circle* t) (*print-length* 10) (*print-level* 5))
               (write-to-string literal))))
-        (when (and setter-reference (not fused)) (setf (gethash (1+ i) skipped) t))
+        (when (and (or setter-reference discarded-adapter) (not fused))
+          (setf (gethash (1+ i) skipped) t))
         (setf (gethash (- i 2) replacements)
                 (cond (id (cons (if fused :function :symbol) id))
                       (setter-reference (cons :setter-function setter-id))
+                      (discarded-adapter (list :discarded-adapter))
                       (t (cons :integer literal)))
               (gethash (1- i) skipped) t (gethash i skipped) t
               ;; Remove only the proved constant lookup's closure dependency
@@ -695,6 +715,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
     (let* ((imports (map 'vector (lambda (import)
                                   (list (first import) (kernel-import-name import))) imports))
            (fixed-imports (kernel-fixed-imports))
+           (direct-adapters (kernel-direct-adapters))
            (ops (miricl-compiler::native-read-ops body))
            (input (miricl-compiler::wasm-input body)) (locals nil) (raw-truth nil)
            (parameters (1+ (miricl-compiler::native-worker-width arity)))
@@ -785,6 +806,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                  (:function (format out "i32.const ~D call $symbol call $kernel-function-reference~%" (cdr replacement)))
                  (:setter-function
                   (format out "i32.const ~D call $kernel-setter-function-reference~%" (cdr replacement)))
+                 (:discarded-adapter (write-line "ref.null eq" out))
                  (:integer (format out "i64.const ~D call $int64~%" (cdr replacement))))))
             ((and (= code #x0b) last)
              (when (and (eq result :truth) (not raw-truth)) (write-line "ref.is_null i32.eqz" out)))
@@ -865,8 +887,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                  ((string= target "native-cell-write")
                   (format out "local.set ~D call $require-cell local.get ~D call $set-cell-value local.get ~D~%"
                     call-base call-base call-base))
-                 ((string= target "native-packet-length") (write-line "call $native-packet-length-cl" out))
-                 ((string= target "native-packet-ref") (write-line "call $native-packet-ref-cl" out))
+                 ((find target direct-adapters :key #'second :test #'equal)
+                  (format out "call ~A~%" (fourth (find target direct-adapters :key #'second :test #'equal))))
                  ((member target '("native-arguments" "native-argument-set" "native-argument"
                                    "native-rest-argument" "native-prepare-dynamic-rest" "native-dynamic-rest-length"
                                    "native-check-arguments" "native-argument-present"

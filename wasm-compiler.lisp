@@ -7361,6 +7361,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (end (hir-block-terminator body))
            (targets (hir-instruction-attributes end))
            (match (first targets)) (no-match (second targets))
+           (branch (native-active-branch-test end))
+           (branch-call (second branch)) (consumed (fifth branch))
            (all (make-hash-table :test 'eq))
            (aliases (make-hash-table :test 'eq)) (reuse-current nil)
            (boxed (unless rawp raw)))
@@ -7402,8 +7404,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                        (setf (gethash result aliases) t)
                        (push instruction reuse-current))))))
         (unless (and (eq (hir-instruction-opcode end) :branch)
-                     (let ((branch (native-active-branch-test end)))
-                       (and (null (second branch)) (null (fourth branch))))
+                     (or (null branch-call) (eq branch-call (first consumed)))
                      (not (nth-value 1 (native-proven-truth
                                          (first (hir-instruction-inputs end))
                                          (hir-instruction-safety-level end))))
@@ -7411,9 +7412,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (not (or (eq match latch) (eq no-match latch)))
                      (jump-to-latch match) (jump-to-latch no-match))
           (decline))
-        (let* ((predicate (call (first (hir-instruction-inputs end))))
+        (let* ((predicate (or branch-call (call (or (first branch) (first (hir-instruction-inputs end))))))
+               (negations (if branch-call (rest consumed) consumed))
                (operands (and predicate (cddr (hir-instruction-inputs predicate))))
-               (name (cond ((native-checked-loop-call-p predicate 'zerop 1 :zero-number) 'zerop)
+               (name (cond (branch-call
+                            (when (and (eq (third branch) :eql)
+                                       (native-checked-loop-call-p predicate 'eql 2 :eql))
+                              'eql))
+                           ((native-checked-loop-call-p predicate 'zerop 1 :zero-number) 'zerop)
                            ((native-checked-loop-call-p predicate '= 2 :standard-call) '=)
                            ((native-checked-loop-call-p predicate '/= 2 :standard-call) '/=)))
                (zero-test (eq name 'zerop))
@@ -7423,13 +7429,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                (other (second operands)))
           (unless (and name (or zero-test (not (every #'native-integer-width operands))))
             (decline))
-          ;; Binary /= can express either a match or a nonmatch test. Keep
-          ;; its true arm unless only its true arm can be skipped.
-          (when (and (eq name '/=)
-                     (loop for instruction in (hir-block-instructions no-match)
-                           do (charge)
-                           thereis (or (eq (hir-instruction-opcode instruction) :cell-read)
-                                       (not (transparent instruction no-match)))))
+          ;; The branch planner can consume a chain of canonical NULL/NOT
+          ;; calls. Their emitted inversion does not poll or materialize a
+          ;; result, and every consumed output still enters the edge audit.
+          (dolist (negation negations)
+            (charge)
+            (unless (or (native-checked-loop-call-p negation 'not 1 :null)
+                        (native-checked-loop-call-p negation 'null 1 :null))
+              (decline)))
+          ;; Prefer to skip the false arm when both are transparent.
+          (when (loop for instruction in (hir-block-instructions no-match)
+                      do (charge)
+                      thereis (or (eq (hir-instruction-opcode instruction) :cell-read)
+                                  (not (transparent instruction no-match))))
             (rotatef match no-match)
             (setq false-match t))
           (when (hir-block-parameters match) (decline))
@@ -7480,6 +7492,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                          (unless (and (eq block body) seen-read) (decline))
                          (setq seen-predicate t)
                          (setf (gethash (hir-instruction-output predicate) all) body))
+                        ((member instruction negations :test #'eq)
+                         (unless (and (eq block body) seen-predicate) (decline))
+                         (setf (gethash (hir-instruction-output instruction) all) body))
                         ;; The original match arm executes in place. Its
                         ;; inputs still participate in the cross-edge audit.
                         ((eq block match))
@@ -7504,15 +7519,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                          (eq value current)))
                                (not (gethash value aliases)))
                       (decline))))))
-            ;; The runtime target is signed i31 for =. Outside that range,
-            ;; #x40000000 selects ZEROP and the next two 512-aligned ranges
-            ;; select the original /= true or false branch respectively.
-            ;; Target 256 in those ranges compares unequal to every octet.
-            (let ((target (case name
-                            (zerop #x40000000)
-                            (/= (+ (if false-match #x40000400 #x40000200)
-                                   (if (<= 0 literal 255) literal 256)))
-                            (t literal))))
+            ;; The low nine bits encode the needle (256 never matches).
+            ;; Then follow the polarity bit and the runtime comparison kind.
+            (let* ((predicate-true (eq (fourth branch) false-match))
+                   (inverted (if (eq name '/=) predicate-true (not predicate-true)))
+                   (needle (cond (zero-test 0) ((<= 0 literal 255) literal) (t 256)))
+                   (target (+ needle (if inverted #x200 0) (case name (= #x400) (/= #x800) (t 0)))))
               (vector header read match bound current cell (nreverse reuse-current)
                       array target rawp nil nil))))))))
 

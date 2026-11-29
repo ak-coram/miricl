@@ -525,10 +525,15 @@
     (call $bounded-index-cl (local.get $x) (call $int (local.get $limit))))))
 
 (define-runtime-function $sequence-character-kind (($function :nullable-object)) (i32)
+  (:locals ($id i32))
+  #@(if (i32.eqz (ref.test (ref $obj) (local.get $function))) (then (return (i32.const 0))))
+  #@(local.set $id (call $value-n (local.get $function)))
   (runtime-wat-forms
-    (loop for name in '(eql char= char-equal) for kind from 1 collect
-      `(if (i32.eq (call $value-n (local.get $function)) (i32.const ,(1+ (runtime-symbol-id name))))
-        (then (return (i32.const ,kind))))))
+    (loop for name in '(eql char= char-equal) for kind from 1
+      for id = (runtime-symbol-id name) collect
+      `(if (i32.eq (local.get $id) (i32.const ,(1+ id)))
+        (then (return (select (i32.const ,kind) (i32.const 0)
+          (ref.eq (local.get $function) (call $canonical-builtin-function (i32.const ,id) (i32.const 0)))))))))
   #@(i32.const 0))
 
 (define-runtime-function $sequence-character-needle (($kind i32) ($item :nullable-object)) (i32)
@@ -608,10 +613,22 @@
     (then (local.set $function (call $callable (local.get $item))))
     (else (local.set $function (call $callable (if (result (ref null eq)) (local.get $negate)
       (then (local.get $test-not)) (else (local.get $test)))))))
+  #@(if (i32.and (i32.ne (local.get $left) (i32.const 0))
+                 (i32.and (i32.eqz (local.get $mode)) (ref.is_null (local.get $key))))
+    (then
+      (local.set $character-kind (call $sequence-character-kind (local.get $function)))
+      (if (i32.le_u (i32.sub (local.get $character-kind) (i32.const 1)) (i32.const 1))
+        (then
+          (local.set $count (call $try-packed-item-scan (local.get $item) (local.get $sequence)
+            (local.get $i) (local.get $stop)
+            ,(wat-packed-scan-flags :invert '(local.get $negate)
+                 :reverse '(i32.eqz (ref.is_null (local.get $from-end))) :count '(i32.const 1))
+            (i32.eq (local.get $character-kind) (i32.const 2))))
+          (if (i32.ge_s (local.get $count) (i32.const 0))
+            (then (call $clear-values) (return (call $int (local.get $count)))))))))
   #@(if (i32.and (i32.ne (local.get $left) (i32.const 0)) (i32.and (local.get $string)
         (i32.and (i32.eqz (local.get $mode)) (ref.is_null (local.get $key)))))
     (then
-      (local.set $character-kind (call $sequence-character-kind (local.get $function)))
       (if (local.get $character-kind)
         (then
           (local.set $needle (call $sequence-character-needle (local.get $character-kind) (local.get $item)))
