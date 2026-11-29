@@ -346,20 +346,21 @@ Checked adapters verify the actual signature against the arity before
 attachment. Operand-use masks do not exempt ignored operands from public
 validation.
 
-A fixed lexical primary call can pass its sole used argument as a nullable
-WasmGC equality reference. The compiler checks the exact Lisp result count
+A fixed lexical primary call can pass up to two used arguments as nullable
+WasmGC equality references. The compiler checks the exact Lisp result count
 and matches the complete lowered body. Forwarding, checked CAR/CDR and
-bounded unary expressions can use this convention. An expression can
+bounded expressions can use this convention. An expression can
 branch over immediate constants and use recognized checked predicates,
 comparisons or vector reads. Every branch stays inside the expression,
 and every normal exit reaches the singleton return. Closure-context
 reads, literal-pool lookups and unrecognized instructions prevent
 admission. All argument effects retain their order.
+Two-operand workers require a lexical caller whose SPEED exceeds SPACE.
 
 At DEBUG 0 the caller owns the entry checkpoint and the private worker
 returns a reference directly. At DEBUG 1 a leaf certified to preserve the
 activation's dynamic roots has a shared private wrapper. The caller passes
-the actual function object and the selected argument. The wrapper performs
+the actual function object and the selected arguments. The wrapper performs
 the entry checkpoint, pushes the callee's debugger frame, and restores the
 displaced frame on normal return and on transfer. Exceptional cleanup
 preserves the transfer's complete value group. Known Lisp references can
@@ -481,6 +482,10 @@ and checked array observations followed by a bounded mask return i64. An
 admitted checked CHAR returns an i32 character code. The caller carries that
 scalar as a character through copies and produces a separate integer value
 at CHAR-CODE. The current character plan requires raw-only uses.
+An admitted EQ, EQL, NULL or NOT leaf returns a Wasm i32 condition to a
+caller that observes the result only in a branch. The ordinary entry still
+returns one Lisp value, T or NIL. The caller retains the call checkpoint and
+the debugger frame when required.
 
 A bounded scan considers DEBUG 0 and 1 callers at SPACE levels 0 through 2.
 SPACE 3 keeps the ordinary call convention for these calls.

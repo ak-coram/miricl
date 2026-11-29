@@ -1202,8 +1202,9 @@ try {
   await vm.mountFile('/soundness-reference-calls.lisp',
     await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
   check('(load "/soundness-reference-calls.lisp")');
+  // Installing the same callee as REF-LIVE-PROVIDER can give it that debugger name.
   assert.throws(() => evaluate('(cl-user::ref-framed-match :bad nil)'), error =>
-    /\b(?:LAMBDA|REF-FRAMED-CAR)\b[^\n]*\n[\s\S]*\bREF-FRAMED-MATCH\b/.test(error.backtrace ?? ''));
+    /\b(?:LAMBDA|REF-FRAMED-CAR|REF-LIVE-PROVIDER)\b[^\n]*\n[\s\S]*\bREF-FRAMED-MATCH\b/.test(error.backtrace ?? ''));
   check('(cl-user::ref-framed-match nil nil)');
   assert.throws(() => evaluate('(error "reference frame cleanup")'), error =>
     typeof error.backtrace === 'string' && !/\bREF-FRAMED-MATCH\b/.test(error.backtrace));

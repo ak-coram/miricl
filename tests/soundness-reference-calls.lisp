@@ -1,5 +1,31 @@
 (in-package #:cl-user)
 
+(let* ((entries
+         (miricl-compiler:compile-native-module
+          '((defun ref-binary-eql (left right)
+              (declare (optimize (debug 0)))
+              (eql right left))
+            (defun ref-binary-less (left right)
+              (< right left))
+            (defun ref-binary-branch (left right touch)
+              (declare (optimize (speed 3) (space 1)))
+              (declare (notinline ref-binary-eql ref-binary-less))
+              (if (ref-binary-eql (funcall touch left) (funcall touch right))
+                  :same
+                  (if (ref-binary-less left right) :right-first :left-first))))
+          :entry-points '(ref-binary-branch ref-binary-eql ref-binary-less) :inline nil))
+       (branch (cdr (assoc 'ref-binary-branch entries)))
+       (less (cdr (assoc 'ref-binary-less entries)))
+       (log nil))
+  (flet ((touch (value) (push value log) (values value :secondary)))
+    (assert (equal (multiple-value-list (funcall branch 2 1 #'touch)) '(:right-first)))
+    (assert (equal log '(1 2)))
+    (assert (eq (funcall branch 1 2 #'touch) :left-first))
+    (assert (eq (funcall branch nil nil #'touch) :same))
+    (assert (handler-case (progn (funcall branch :bad 1 #'touch) nil) (type-error () t)))
+    (assert (equal (multiple-value-list (funcall less 2 1)) '(t)))
+    (assert (eq (funcall branch 3 3 #'touch) :same))))
+
 (defparameter *soundness-reference-entries*
   (miricl-compiler:compile-native-module
    '((defun ref-forward (before value after)

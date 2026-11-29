@@ -311,7 +311,7 @@ export const optimizationCatalog = Object.freeze([
     'single-argument calls and no-prefix APPLY calls', 'Captures and projects present components from checked result transport without allocating a Lisp spine.'),
 
   entry('private-scalar-call', 'Private exact-scalar native calls', 'scalar-workers', 'Native',
-    'retained call sites examined by the sealed scalar consumer planner', 'Uses audited fixed workers to carry integer or character results directly to compatible callers.', ['private-scalar-call']),
+    'retained call sites examined by the sealed scalar consumer planner', 'Uses audited fixed workers to carry integer, character or truth results directly to compatible callers.', ['private-scalar-call']),
   entry('private-raw-index-worker', 'Private worker with a raw i64 index', 'scalar-workers', 'Native',
     'private scalar workers', 'Shares a worker that accepts an existing exact i64 index and checks live array storage and bounds.'),
   entry('reusable-scalar-worker', 'Reusable native scalar workers', 'scalar-workers', 'Native',

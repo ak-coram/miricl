@@ -391,6 +391,25 @@
   (assert (= (funcall function "A" 0) 65)))
 
 (let* ((entries (miricl-compiler:compile-native-module
+                 '((defun diagnostic-truth (left right)
+                     (eql left right))
+                   (defun diagnostic-truth-branch (left right visit)
+                     (declare (notinline diagnostic-truth))
+                     (if (diagnostic-truth (funcall visit left) (funcall visit right))
+                         (values :same :second)
+                         (values :different))))
+                 :entry-points '(diagnostic-truth-branch) :inline nil))
+       (worker (cdr (assoc 'diagnostic-truth-branch entries)))
+       (log nil))
+  (flet ((visit (value) (push value log) (values value :ignored)))
+    (assert (equal (multiple-value-list (funcall worker 1 2 #'visit)) '(:different)))
+    (assert (equal log '(2 1)))
+    (assert (equal (multiple-value-list (funcall worker nil nil #'visit)) '(:same :second)))
+    (let ((large (ash 1 100)))
+      (assert (equal (multiple-value-list (funcall worker large (+ large 0) #'visit))
+                     '(:same :second))))))
+
+(let* ((entries (miricl-compiler:compile-native-module
                   '((defun diagnostic-raw-entry ()
                       (declare (optimize (debug 0) (safety 1) (speed 3) (space 1)))
                       (locally (declare (notinline diagnostic-raw-leaf))

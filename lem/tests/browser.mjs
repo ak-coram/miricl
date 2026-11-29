@@ -497,12 +497,12 @@ try {
                        (lem-lisp-mode/connection:local-request-service *browser-test-pending-query*))) t))`), 'T\n');
   await queue('(lem-core::dismiss-typeout-window) (lem:switch-to-buffer *browser-test-original-buffer*)');
   stage='ordered-stop';
-  await queue(`(setf *browser-test-popup* (lem:display-popup-message "Pending at STOP" :timeout 5))`);
+  await queue(`(setf *browser-test-popup* (lem:display-popup-message "Pending at STOP" :timeout 60))`);
   await lisp(`(defparameter *browser-test-old-browser* lem-browser:*browser*)
     (defparameter *browser-test-old-frame* (lem:current-frame))
     (defparameter *browser-test-old-view* (lem:window-view *browser-test-popup*))
-    (defparameter *browser-test-old-deadline* (lem-browser::popup-entry-deadline
-      (find *browser-test-popup* (lem-browser::browser-popups lem-browser:*browser*) :key #'lem-browser::popup-entry-window)))
+    (defparameter *browser-test-pending-expiry-entry*
+      (find *browser-test-popup* (lem-browser::browser-popups lem-browser:*browser*) :key #'lem-browser::popup-entry-window))
     (values)`);
   await lisp('(defparameter *browser-test-stopped-buffer* (lem:window-buffer (lem:current-window))) (values)');
   await key('S');
@@ -511,17 +511,17 @@ try {
   await lisp(`(defparameter *browser-test-queued-expiry-entry* nil)
     (defparameter *browser-test-queued-expiry-proved* nil)
     (lem:send-event (lambda ()
-      (let ((pending (find *browser-test-popup* (lem-browser::browser-popups lem-browser:*browser*)
-                           :key #'lem-browser::popup-entry-window)))
-        (assert pending)
+      (let ((pending *browser-test-pending-expiry-entry*))
+        (assert (member pending (lem-browser::browser-popups lem-browser:*browser*)))
         (assert (eq :pending (lem-browser::popup-entry-state pending)))
-        (assert (< (get-internal-real-time) *browser-test-old-deadline*)))
+        (assert (lem-browser::popup-entry-deadline pending)))
       (let ((window (lem:display-popup-message "Already queued at STOP" :timeout 0)))
         (setf *browser-test-queued-expiry-entry*
           (find window (lem-browser::browser-popups lem-browser:*browser*) :key #'lem-browser::popup-entry-window))
         (lem-browser::enqueue-popup-expirations lem-browser:*browser*)
         (assert (eq :queued (lem-browser::popup-entry-state *browser-test-queued-expiry-entry*)))
         (lem-browser:stop-editor)
+        (assert (null (lem-browser::popup-entry-owner *browser-test-pending-expiry-entry*)))
         (assert (null (lem-browser::popup-entry-owner *browser-test-queued-expiry-entry*)))
         (setf *browser-test-queued-expiry-proved* t)
         (lem-browser::enqueue-input lem-browser:*browser* (list :key "X" nil nil nil nil))
@@ -562,11 +562,15 @@ try {
     (string= *browser-test-pending-query-text* (lem:buffer-text *browser-test-pending-query-buffer*))
     (string= *browser-test-earlier-expansion-text* (lem:buffer-text *browser-test-earlier-expansion*))
     (= *browser-test-query-calls-before-stop* *browser-test-one-step-calls*) t)`), 'T\n');
-  const remainingMs=Number(await lisp('(max 0 (ceiling (* 1000 (- *browser-test-old-deadline* (get-internal-real-time))) internal-time-units-per-second))'));
-  assert.ok(remainingMs>0,'Restart did not precede the retained old deadline');
-  await new Promise(resolve=>setTimeout(resolve,remainingMs+150));
-  assert.equal(await lisp('(and (>= (get-internal-real-time) *browser-test-old-deadline*) (not (lem:deleted-window-p *browser-test-popup*)) (string= "New lifecycle remains" (lem:buffer-text (lem:window-buffer *browser-test-popup*))))'),'T\n');
-  observations.push({stopRestartPastOldDeadline:true,remainingMs});
+  // Replay delayed expiration on the restarted editor thread.
+  await queue(`(lem-browser::expire-popup-entry *browser-test-pending-expiry-entry*)
+    (lem-browser::expire-popup-entry *browser-test-queued-expiry-entry*)`);
+  assert.equal(await lisp(`(and
+    (eq :invalid (lem-browser::popup-entry-state *browser-test-pending-expiry-entry*))
+    (eq :invalid (lem-browser::popup-entry-state *browser-test-queued-expiry-entry*))
+    (not (lem:deleted-window-p *browser-test-popup*))
+    (string= "New lifecycle remains" (lem:buffer-text (lem:window-buffer *browser-test-popup*))))`), 'T\n');
+  observations.push({stopRestartRejectsStaleExpirations:true});
   await lisp('(lem-browser:stop-editor) (values)');
   await wait(async () => await lisp('(getf (lem-browser:editor-status) :state)') === ':STOPPED\n', 'Restarted editor did not stop');
   await wait(async()=>await lisp('(null (set-exclusive-or *browser-test-threads* (bt2:all-threads) :test #\'eq))')==='T\n','Restart left owned threads');

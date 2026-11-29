@@ -35,6 +35,7 @@ try {
     for (const result of ['i64', 'f32', 'f64', 'character'])
       assert.ok(has('decision/reusable-scalar-worker', detail => detail === `applied/${result}`), `${result} worker claim`);
     assert.ok(has('decision/private-scalar-call', detail => detail === 'applied/i64'), 'sealed call reaches i64 worker');
+    assert.ok(has('decision/private-scalar-call', detail => detail === 'applied/boolean'), 'sealed branch reaches truth worker');
     for (const rule of ['lowering/wasm-input-bytes', 'lowering/wasm-output-bytes', 'size-units/wasm-body-optimization'])
       assert.ok(has(rule, detail => detail === ''), `Wasm optimizer reports ${rule}`);
     for (const field of ['input', 'output', 'units'])
