@@ -440,6 +440,16 @@ identities. Repeated literal and global-name identities can use cached
 locals when the emitted cost justifies the setup. Live binding lookup
 still happens at its original observation.
 
+Late lowering can combine a live literal-name lookup, canonical materialization
+of a signed i64 operand, and a primary-result unary application. The pass
+matches the emitted operations after local optimization and admits the combined
+entry when it reduces the module size. The operand is already computed. The
+checked runtime entry selects the current function before the application
+checkpoint and holds that function across the checkpoint. It consults the
+current attachment and debugger state afterward. A runtime-owned executable
+grant permits direct transfer to an eligible worker. Other definitions use
+ordinary unary application and preserve its value protocol.
+
 Uncaptured lexical bindings can use mutable locals, and a captured binding
 with no assignments can carry its value without a separate cell.
 Closures with only inherited captures, or no captures, can reuse a cached

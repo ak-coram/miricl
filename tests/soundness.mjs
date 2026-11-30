@@ -2069,9 +2069,22 @@ try {
     "(lambda () (vector '(setf soundness-shaped-lookup) 23))"));
   const literalOwner = pool => vm.vm['core-native-function'](rawEntries.entry, pool, null, 0, null);
   const lookupLiteral = vm.vm['native-literal-function'];
+  const callLiteral = vm.vm['native-literal-call1-int64'];
   const setterOwner = literalOwner(literalPool);
+  const rejectLiteral = (owner, index) => {
+    rejectPacketOperation(() => lookupLiteral(owner, index));
+    rejectPacketOperation(() => callLiteral(owner, index, -23n));
+  };
+  const checkLiteralRecovery = () => {
+    assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
+    assert.equal(callLiteral(setterOwner, 0, -23n), -23);
+  };
   try {
     installLookup(setterName, lookupFunctions[0]);
+    for (const bits of [-(1n << 63n), -(1n << 30n) - 1n, -(1n << 30n),
+      (1n << 30n) - 1n, 1n << 30n, (1n << 63n) - 1n]) {
+      assert.equal(vm.javascript.integer(callLiteral(setterOwner, 0, bits)), bits);
+    }
     for (const invalid of [packets.empty(), digits]) {
       for (const malformed of [
         vm.vm['native-cons'](invalid, vm.vm['native-cons'](targetSymbol, null)),
@@ -2087,27 +2100,31 @@ try {
     installLookup(setterName, lookupFunctions[1]);
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[1]);
     vm.vm['native-call1'](lookupUnset, setterName);
-    rejectPacketOperation(() => lookupLiteral(setterOwner, 0));
+    rejectLiteral(setterOwner, 0);
     installLookup(setterName, lookupFunctions[0]);
     for (const invalid of [null, foreign, packets.empty(), digits, literalPool, literalOwner(digits)]) {
-      rejectPacketOperation(() => lookupLiteral(invalid, 0));
-      assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
+      rejectLiteral(invalid, 0);
+      checkLiteralRecovery();
     }
     for (const index of [-1, 1, 2]) {
-      rejectPacketOperation(() => lookupLiteral(setterOwner, index));
-      assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
+      rejectLiteral(setterOwner, index);
+      checkLiteralRecovery();
     }
     const setLiteral = vm.vm[`core-set:${vm.vm['core-object-type'](literalPool)}`];
+    setLiteral(literalPool, 0, vm.vm['native-cons'](setfSymbol, packets.empty()));
+    rejectLiteral(setterOwner, 0);
+    setLiteral(literalPool, 0, setterName);
+    checkLiteralRecovery();
     for (const invalid of [packets.empty(), digits]) {
       setLiteral(literalPool, 0, invalid);
-      rejectPacketOperation(() => lookupLiteral(setterOwner, 0));
+      rejectLiteral(setterOwner, 0);
       rejectPacketOperation(() => vm.vm['native-argument'](literalPool, 0));
       setLiteral(literalPool, 0, setterName);
-      assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
       assert.equal(vm.vm['native-argument'](literalPool, 0), setterName);
+      checkLiteralRecovery();
     }
   } finally {vm.vm['native-call1'](lookupUnset, setterName);}
-  console.log('Soundness: checked names and literal lookups preserve live SETF bindings and recover from malformed inputs.');
+  console.log('Soundness: checked literal lookup and unary application handle live SETF bindings, signed i64 and malformed-input recovery.');
   const applyArguments = vm.vm['native-cons'](elements[0], null);
   for (const mode of [0, 1, 2, 3]) {
     const result = vm.vm['native-apply-list'](provedRoot, applyArguments, mode);

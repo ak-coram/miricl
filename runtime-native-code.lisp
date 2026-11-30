@@ -698,25 +698,40 @@
   #@(extern.convert_any (call $standard-function-reference
     (call $native-checked-value (local.get $name)))))
 
-(define-runtime-function $native-literal-function (($function externref) ($index i32)) (externref)
-  (:export-raw "native-literal-function")
-  (:locals ($data (ref $vector)))
-  ;; Narrow each reference before reading its fields. Both failed casts
-  ;; and a bad index enter the same malformed-form path.
-  #@(drop
-    (block $malformed (result (ref null any))
-      (local.set $data
-        (call $vector-data
+(defun native-literal-function-wat ()
+  ;; The owner and its literal pool can come from untrusted Wasm. Narrow
+  ;; each before reading fields and check the pool shape and index.
+  #@(block $resolved (result (ref null eq))
+    (drop
+      (block $malformed (result (ref null any))
+        (local.set $data
           (br_on_cast_fail $malformed (ref null eq) (ref $vector)
             (struct.get $native-function $a
               (br_on_cast_fail $malformed (ref null any) (ref $native-function)
-                (any.convert_extern (local.get $function)))))))
-      (drop (br_if $malformed (ref.null any)
-        (i32.ge_u (local.get $index) (call $vector-length (local.get $data)))))
-      (return (extern.convert_any
-        (call $fdefinition (call $vector-slot (local.get $data) (local.get $index)))))))
-  (wat-fail :malformed-form)
-  #@(unreachable))
+                (any.convert_extern (local.get $owner))))))
+        (local.set $length (call $vector-shape-length (local.get $data)))
+        (drop (br_if $malformed (ref.null any)
+          (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+                  (i32.ge_u (local.get $index) (local.get $length)))))
+        (local.set $literal (array.get $vector (local.get $data) (local.get $index)))
+        (drop
+          (block $other-name (result (ref null eq))
+            (local.set $symbol
+              (br_on_cast_fail $other-name (ref null eq) (ref $obj) (local.get $literal)))
+            (if (i32.eq (i32.and (struct.get $obj $tag (local.get $symbol)) (i32.const 63)) (i32.const 6))
+              (then
+                (br_on_non_null $resolved
+                  (call $symbol-index-get (global.get $function-bindings)
+                    (struct.get $obj $n (local.get $symbol))))))
+            (local.get $literal)))
+        (br $resolved (call $fdefinition (call $checked-vector-value (local.get $literal))))))
+    ,(wat-fail :malformed-form)
+    unreachable))
+
+(define-runtime-function $native-literal-function (($owner externref) ($index i32)) (externref)
+  (:export-raw "native-literal-function")
+  (:locals ($data (ref $vector)) ($length i32) ($literal :nullable-object) ($symbol (ref $obj)))
+  #@(extern.convert_any ,(wat-fragment (native-literal-function-wat))))
 
 (define-runtime-function $native-entry-valid (($entry funcref) ($direct i32)) (i32)
   (:export-raw "native-entry-valid")
@@ -2167,12 +2182,15 @@
   #@(struct.set $native-function $direct (local.get $fn) (local.get $code))
   #@(extern.convert_any (local.get $fn)))
 
-(defun native-call-proof-wat ()
+(defun native-call-proof-wat (&optional arity)
   #@(i32.and
     (ref.eq (local.get $direct) (array.get $objects (global.get $native-call-proofs)
       (i32.and (i32.shr_u (local.get $proof) (i32.const 5)) (i32.const 15))))
-    (f64.eq (struct.get $obj $f (ref.cast (ref $native-function) (local.get $name)))
-      (f64.convert_i32_u (i32.add (i32.and (local.get $proof) (i32.const 31)) (i32.const 1))))))
+    ,(wat-fragment
+       (if arity
+           #@(i32.eq (i32.and (local.get $proof) (i32.const 31)) (i32.const ,(1+ arity)))
+           #@(f64.eq (struct.get $obj $f (ref.cast (ref $native-function) (local.get $name)))
+             (f64.convert_i32_u (i32.add (i32.and (local.get $proof) (i32.const 31)) (i32.const 1))))))))
 
 (define-runtime-function $native-direct-apply
     (($name (ref $native-function)) ($a :nullable-object) ($b :nullable-object)
@@ -3234,6 +3252,56 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(call $native-capture-result
     (call $native-call-values1-ready (local.get $function) (local.get $value)) (i32.const 1)))
 
+(defun native-unary-apply-ready-wat ()
+  (runtime-wat-sequence
+    (native-direct-call-wat 1 t '(local.get $function-object) '((local.get $a)) '(local.get $native-function) t)
+    #@(return (extern.convert_any (call $native-primary-apply
+      (local.get $function-object) (array.new_fixed $objects 1 (local.get $a)))))))
+
+(define-runtime-function $native-literal-call1-int64
+    (($owner externref) ($index i32) ($bits i64)) (externref)
+  (:export-raw "native-literal-call1-int64")
+  (:locals ($data (ref $vector)) ($length i32) ($literal :nullable-object) ($symbol (ref $obj))
+           ($a :nullable-object) ($function-object :nullable-object)
+           ($native-function (ref $native-function)) ($direct (ref $native-direct-code)) ($proof i32))
+  #@(local.set $function-object ,(wat-fragment (native-literal-function-wat)))
+  ;; Match INTEGER-FLOW-BOX status 1, including signed i64 values outside
+  ;; the immediate tier. Only materialization follows the literal lookup.
+  #@(local.set $a
+    (if (result (ref eq))
+      (i64.lt_u (i64.add (local.get $bits) (i64.const 1073741824)) (i64.const 2147483648))
+      (then (ref.i31 (i32.wrap_i64 (local.get $bits))))
+      (else (call $box-int64 (local.get $bits)))))
+  #@(drop
+    (block $ordinary (result (ref null eq))
+      (local.set $native-function
+        (br_on_cast_fail $ordinary (ref null eq) (ref $native-function) (local.get $function-object)))
+      (drop (br_if $ordinary (ref.null eq)
+        (i32.or (i32.ne (i32.and (struct.get $obj $tag (local.get $native-function)) (i32.const 63))
+                        (i32.const 8))
+                (f64.ne (struct.get $obj $f (local.get $native-function)) (f64.const 3)))))
+      ;; Hold the selected function over the ordinary application poll. A
+      ;; callback may rebind the name or change the held function's attachment.
+      ,(wat-fragment (miricl-cross::thread-checkpoint-wat))
+      (block $fallback
+        (br_if $fallback (i32.or (global.get $debug-evaluating)
+          (ref.test (ref $native-debug-function) (local.get $native-function))))
+        (local.set $direct
+          (br_on_null $fallback (struct.get $native-function $direct (local.get $native-function))))
+        (local.set $proof (struct.get $native-direct-code $call-proof (local.get $direct)))
+        (br_if $fallback (i32.eqz ,(wat-fragment (native-call-proof-wat 1))))
+        (drop
+          (block $wrong-entry (result (ref func))
+            (return_call_ref $native-direct-entry
+              (extern.convert_any (local.get $native-function)) (extern.convert_any (local.get $a))
+              (ref.null extern) (ref.null extern) (ref.null extern)
+              (br_on_cast_fail $wrong-entry (ref func) (ref $native-direct-entry)
+                (struct.get $native-direct-code $entry (local.get $direct)))))))
+      ,(native-unary-apply-ready-wat)
+      unreachable))
+  #@(return_call $native-call1
+    (extern.convert_any (local.get $function-object)) (extern.convert_any (local.get $a))))
+
 (define-runtime-function $native-call1 (($function externref) ($value externref)) (externref)
   (:export-raw "native-call1")
   (:locals ($direct-result :nullable-object) ($hit i32) ($id i32) ($tag i32) ($accessor i32)
@@ -3244,9 +3312,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $native-function) (local.get $function-object))
     (then (if (f64.eq (struct.get $obj $f
         (local.tee $native-function (ref.cast (ref $native-function) (local.get $function-object)))) (f64.const 3))
-      (then ,(native-direct-call-wat 1 t '(local.get $function-object) '((local.get $a)) '(local.get $native-function) t)
-        (return (extern.convert_any (call $native-primary-apply
-        (local.get $function-object) (array.new_fixed $objects 1 (local.get $a)))))))))
+      (then ,(native-unary-apply-ready-wat)))))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
   #@(local.set $tag (call $tag (local.get $a)))
   (native-fixed-vector-call-wat 1)
@@ -5426,7 +5492,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-tail-enter) ($native-tail-direct) ($native-tail-call) ($native-generic-tail-call)
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
-  ($native-call0) ($native-call1) ($native-call2) ($native-call2-checked) ($native-call2-ready)
+  ($native-call0) ($native-call1) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
