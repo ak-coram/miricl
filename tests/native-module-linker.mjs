@@ -504,8 +504,8 @@ const outlineInputs = [0n, -1n, 0x123456789abcdefn, -(1n << 63n), (1n << 63n) - 
 // helper cost. The two-operand case exercises short-region discovery; longer
 // folds retain the large-region checks after local simplification.
 const outlineNames = Array.from({length: 64}, (_, i) => `fold-${i}`);
-// Exercise SPACE 3 short-region discovery regardless of the default policy.
-const outlinePolicy = [...word(outlineNames.length), ...outlineNames.map(() => 16 + 4 * 3 + 1)]
+// Give the first fold the ordinary application policy in an otherwise SPACE 3 module.
+const outlinePolicy = [...word(outlineNames.length), ...outlineNames.map((_, i) => 16 + 4 * (i ? 3 : 2) + 1)]
   .map(byte => `\\${byte.toString(16).padStart(2, '0')}`).join('');
 const outlineOperands = count => Array.from({length: count}, (_, i) =>
   0x123456789abcdefn ^ (BigInt(i + 1) * 0x100000001n));
@@ -537,7 +537,7 @@ const outliningLoopFixture = count => `(module
 const callPairRepetitions = 160;
 const callPair = 'local.get 0 local.get 1 call $divide call $subtract';
 const callPairFixture = `(module
-  (@custom "miricl.policy" "\\04\\00\\00\\19\\00")
+  (@custom "miricl.policy" "\\04\\1d\\00\\1d\\00")
   (tag $transfer (param i32))
   (global $counter (export "counter") (mut i32) (i32.const 0))
   (func $divide (export "native-literal") (param i32) (result i32)

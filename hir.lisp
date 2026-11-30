@@ -1573,13 +1573,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                               (gethash name miricl::%global-inline-policy))))))
                      (funcall *hir-file-operator-references* value name))
                    value))
-               variables functions targets nil decision
-               (when (and functions (or (null decision) (keywordp decision))
-                          (consp (cdddr form)) (null (cddddr form)))
-                 (let ((binding (cdr (hir-lexical-function-entry name functions))))
-                   (when (and binding (hir-binding-local binding)
-                              (not (eq (cdr (assoc binding *hir-inline-policy*)) 'notinline)))
-                     '(:lexical-word))))))))
+               variables functions targets nil decision))))
          (function-call (form variables functions targets)
            (if (hir-lexical-function-entry 'funcall functions)
                (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
@@ -2399,8 +2393,7 @@ global definitions. Internal calls refer to this group's lexical definitions."
                  (compiler-input-fail "HIR environment" opcode "instruction must produce a dynamic environment")))
              (case opcode
                (:call
-                (unless (or (null attributes) (equal attributes '(:speed))
-                            (and (equal attributes '(:lexical-word)) (= (length inputs) 5)))
+                (unless (or (null attributes) (equal attributes '(:speed)))
                   (compiler-input-fail "HIR call policy" attributes "invalid policy for these call operands")))
                ((:argument :rest-argument :dynamic-rest-argument :argument-present :check-apply-arguments :checked-argument :value-ref :capture)
                 (unless (typep (first attributes) '(unsigned-byte 32))

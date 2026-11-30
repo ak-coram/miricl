@@ -35,7 +35,7 @@ assert.deepEqual(sourceRawRules, new Set(Object.keys(optimizationRawRules)));
 assert.deepEqual(sourceDecisionIds, new Set(decisionIds));
 assert.deepEqual(sourceCoverageIds, new Set(decisionIds));
 
-const loop = 'loop-strip-mining', branch = 'constant-branch', inline = 'lexical-inline';
+const arithmetic = 'checked-integer-arithmetic', branch = 'constant-branch', inline = 'lexical-inline';
 const decide = (family, detail, count) => ({rule: 'decision/' + family, detail, count});
 const coverage = (family, detail, count) => ({rule: 'decision-coverage/' + family, detail, count});
 const stage = (workload, phase, counters, overrides = {}) => ({
@@ -44,26 +44,26 @@ const stage = (workload, phase, counters, overrides = {}) => ({
   collectionKind: 'compiler', compilationMode: 'native', ...overrides,
 });
 const records = [
-  stage('alpha', 'abandoned first attempt', [decide(loop, 'applied', 80)]),
-  stage('alpha', 'native build', [decide(loop, 'other-call', 8), decide(loop, 'applied', 2),
-    coverage(loop, 'measured', 3), decide(inline, 'applied', 4)], {attempt: '2'}),
-  stage('alpha', 'mixed setup', [decide(loop, 'applied', 3)], {attempt: '2', compilationMode: 'mixed'}),
-  stage('beta', 'native build', [decide(loop, 'applied', 1), coverage(branch, 'measured', 2)]),
-  stage('beta', 'incomplete pass', [decide(loop, 'other-call', 10)], {status: 'failed'}),
-  stage('gamma', 'native build', [coverage(loop, 'module-debug', 12)]),
+  stage('alpha', 'abandoned first attempt', [decide(arithmetic, 'applied', 80)]),
+  stage('alpha', 'native build', [decide(arithmetic, 'other-call', 8), decide(arithmetic, 'applied', 2),
+    coverage(arithmetic, 'measured', 3), decide(inline, 'applied', 4)], {attempt: '2'}),
+  stage('alpha', 'mixed setup', [decide(arithmetic, 'applied', 3)], {attempt: '2', compilationMode: 'mixed'}),
+  stage('beta', 'native build', [decide(arithmetic, 'applied', 1), coverage(branch, 'measured', 2)]),
+  stage('beta', 'incomplete pass', [decide(arithmetic, 'other-call', 10)], {status: 'failed'}),
+  stage('gamma', 'native build', [coverage(arithmetic, 'debug', 12)]),
   stage('lem', 'native build', [], {status: 'skipped'}),
   stage('lem', 'portable ASDF', [decide(branch, 'unknown-test', 7)],
     {compilationMode: 'portable', recordType: 'measurement'}),
   stage('lem', 'artifact size', [decide(branch, 'applied', 200)],
     {compilationMode: 'portable', collectionKind: 'measurement', recordType: 'measurement'}),
   stage('compiler-bootstrap', 'bootstrap native functions', [decide(branch, 'unknown-test', 5)], {workloadScope: 'compiler'}),
-  stage('compiler-bootstrap', 'sealed compiler module', [decide(loop, 'applied', 23)], {workloadScope: 'compiler'}),
-  stage('compiler-replay', 'Frozen compiler sources (SPACE 2)', [decide(branch, 'applied', 2), decide(loop, 'other-call', 4)],
+  stage('compiler-bootstrap', 'sealed compiler module', [decide(arithmetic, 'applied', 23)], {workloadScope: 'compiler'}),
+  stage('compiler-replay', 'Frozen compiler sources (SPACE 2)', [decide(branch, 'applied', 2), decide(arithmetic, 'other-call', 4)],
     {workloadScope: 'compiler'}),
-  stage('compiler-replay', 'failed replay', [decide(loop, 'applied', 50)],
+  stage('compiler-replay', 'failed replay', [decide(arithmetic, 'applied', 50)],
     {workloadScope: 'compiler', status: 'failed'}),
-  stage('compiler-decisions', 'smoke test', [decide(loop, 'applied', 42)], {workloadScope: 'diagnostic'}),
-  stage('rerun-without-artifact', 'old artifact', [decide(loop, 'applied', 55)]),
+  stage('compiler-decisions', 'smoke test', [decide(arithmetic, 'applied', 42)], {workloadScope: 'diagnostic'}),
+  stage('rerun-without-artifact', 'old artifact', [decide(arithmetic, 'applied', 55)]),
   stage('legacy', '</th><script>INJECTION</script>', [{rule: 'optimization/hir-constant-branch', detail: '', count: 5}],
     {collectionKind: undefined, compilationMode: undefined, timingIncludesCollection: true}),
 ];
@@ -82,32 +82,32 @@ const app = (mode, family, name) => rule(mode, family).apps.find(row => row.name
 const outcomes = row => [row.candidates, row.applied, row.rejected];
 
 assert.equal(db.defaultMode, 'all');
-assert.deepEqual(outcomes(rule('native', loop).total), [11, 3, 8]);
+assert.deepEqual(outcomes(rule('native', arithmetic).total), [11, 3, 8]);
 assert.deepEqual(outcomes(view('native').total), [15, 7, 8]);
 assert.deepEqual(outcomes(view('native').apps.find(row => row.name === 'alpha')), [14, 6, 8]);
-assert.deepEqual(outcomes(view('native').groups.find(group => group.id === 'scheduler-passes').apps.find(row => row.name === 'beta')), [1, 1, 0]);
-assert.equal(rule('native', loop).total.reasons.get('other-call'), 8);
-assert.equal(rule('native', loop).total.coverage.get('module-debug'), 12);
-assert.equal(app('native', loop, 'gamma').observed, false);
-assert.equal(app('native', loop, 'clysm').jobResult, 'success');
+assert.deepEqual(outcomes(view('native').groups.find(group => group.id === 'integer-lowering').apps.find(row => row.name === 'beta')), [1, 1, 0]);
+assert.equal(rule('native', arithmetic).total.reasons.get('other-call'), 8);
+assert.equal(rule('native', arithmetic).total.coverage.get('debug'), 12);
+assert.equal(app('native', arithmetic, 'gamma').observed, false);
+assert.equal(app('native', arithmetic, 'clysm').jobResult, 'success');
 assert.equal(app('native', branch, 'beta').observed, true);
 assert.deepEqual(outcomes(app('native', branch, 'beta')), [0, 0, 0]);
 assert.equal(app('native', branch, 'lem').observed, false);
 assert.equal(app('all', branch, 'legacy').observed, false);
 assert.deepEqual(outcomes(rule('portable', branch).total), [7, 0, 7]);
-assert.deepEqual(outcomes(rule('mixed', loop).total), [3, 3, 0]);
-assert.deepEqual(outcomes(rule('all', loop).total), [14, 6, 8]);
-assert.deepEqual(outcomes(rule('all', loop).compiler), [27, 23, 4]);
+assert.deepEqual(outcomes(rule('mixed', arithmetic).total), [3, 3, 0]);
+assert.deepEqual(outcomes(rule('all', arithmetic).total), [14, 6, 8]);
+assert.deepEqual(outcomes(rule('all', arithmetic).compiler), [27, 23, 4]);
 assert.deepEqual(outcomes(view('all').compiler), [34, 25, 9]);
 assert.deepEqual(outcomes(view('native').compiler), outcomes(view('all').compiler));
 assert.equal(view('portable').compiler.observed, false);
-assert.deepEqual(outcomes(view('all').groups.find(group => group.id === 'scheduler-passes').compiler), [27, 23, 4]);
+assert.deepEqual(outcomes(view('all').groups.find(group => group.id === 'integer-lowering').compiler), [27, 23, 4]);
 const replay = phase => view('all').compiler.stages.find(stage => stage.record.phase === phase);
 assert.deepEqual(outcomes(replay('Frozen compiler sources (SPACE 2)')), [6, 2, 4]);
 assert.deepEqual(outcomes(replay('failed replay')), [50, 50, 0]);
-assert.deepEqual(outcomes(rule('all', loop).diagnostic), [42, 42, 0]);
+assert.deepEqual(outcomes(rule('all', arithmetic).diagnostic), [42, 42, 0]);
 assert.ok(!latestStageRecords(records, jobs).some(record => ['old artifact', 'abandoned first attempt'].includes(record.phase)));
-const diagnostic = stage('compiler-decisions', 'prior diagnostics', [decide(loop, 'applied', 7)],
+const diagnostic = stage('compiler-decisions', 'prior diagnostics', [decide(arithmetic, 'applied', 7)],
   {job: 'core-checks', workloadScope: 'diagnostic'});
 assert.deepEqual(latestStageRecords([diagnostic], [{name: 'Core checks beyond ANSI', run_attempt: 2}]), []);
 
@@ -123,7 +123,7 @@ assert.match(html, /bootstrap native functions<small>Compiler bootstrap · Nativ
 assert.match(html, /sealed compiler module<small>Compiler bootstrap · Native · observed/);
 assert.match(html, /Frozen compiler sources \(SPACE 2\)<small>Compiled compiler replay · Native · observed/);
 assert.match(html, /failed replay<small>Compiled compiler replay · Native · failed · excluded from decision totals/);
-assert.match(html, /Polling and loop batching by application/);
+assert.match(html, /Integer unboxing by application/);
 assert.match(html, /alpha by phase/);
 assert.match(html, /Top rejection reason/);
 assert.match(html, /Fewest opportunities/);
@@ -168,7 +168,7 @@ function testControls() {
   const unobserved = row('Unobserved', -1, -1, -1, '');
   const rows = [rare, unobserved, frequent, zero];
   const body = {rows, append(...rows) { this.rows = rows; }};
-  const searchItems = ['Scalar worker', 'Checked comparison'].map(label => ({dataset: {search: label}}));
+  const searchItems = ['Integer arithmetic', 'Checked comparison'].map(label => ({dataset: {search: label}}));
   const category = {querySelector() { return searchItems.find(item => !item.hidden); }};
   const selectors = {'[data-sort-rows]': [body], '[data-decision-filter]': rows,
     '[data-catalog-item]': searchItems, '[data-catalog-category]': [category]};
@@ -210,11 +210,11 @@ const sizePair = (input, output, batches) => [
   raw('lowering/wasm-input-bytes', input), raw('lowering/wasm-output-bytes', output),
   ...(batches === undefined ? [] : [raw('size-units/wasm-body-optimization', batches)]),
 ];
-const scalar = 'reusable-scalar-worker';
+const family = 'checked-integer-arithmetic';
 const sizeReport = {...report, jobs: [], records: [
-  stage('alpha', 'worker emission', [decide(scalar, 'applied/i64', 5), decide(scalar, 'applied', 1),
-    decide(scalar, 'applied/f32', 2), decide(scalar, 'applied/character', 4),
-    decide(scalar, 'wrapper/identity', 2), decide(scalar, 'wrapper', 1),
+  stage('alpha', 'worker emission', [decide(family, 'applied/i64', 5), decide(family, 'applied', 1),
+    decide(family, 'applied/f32', 2), decide(family, 'applied/character', 4),
+    decide(family, 'wrapper/identity', 2), decide(family, 'wrapper', 1),
     raw('optimization/character-code-fusion', 3),
     raw('optimization/unboxed-result-read', 10), ...sizePair(100, 70, 2),
     raw('size-input/wasm-outlining', 200), raw('size-output/wasm-outlining', 150), raw('size-units/wasm-outlining', 1)]),
@@ -226,21 +226,21 @@ const sizeReport = {...report, jobs: [], records: [
   stage('beta', 'artifact only', sizePair(490, 20, 4), {collectionKind: 'measurement'}),
   stage('beta', 'portable batch', [...sizePair(10, 0, 1), coverage('raw-integer-operand', 'measured', 4)],
     {compilationMode: 'portable'}),
-  stage('beta', 'mixed worker emission', [decide(scalar, 'applied/f64', 3)], {compilationMode: 'mixed'}),
+  stage('beta', 'mixed worker emission', [decide(family, 'applied/f64', 3)], {compilationMode: 'mixed'}),
   stage('compiler-bootstrap', 'compiled batch',
-    [decide(scalar, 'applied/character', 7), raw('optimization/unboxed-result-read', 21), ...sizePair(50, 44, 1)],
+    [decide(family, 'applied/character', 7), raw('optimization/unboxed-result-read', 21), ...sizePair(50, 44, 1)],
     {workloadScope: 'compiler'}),
 ]};
 const enriched = buildDecisionViews(sizeReport);
 const enrichedNative = enriched.views.find(view => view.mode === 'native');
 const allMechanisms = enrichedNative.groups.flatMap(group => group.decisions);
-const scalarWorker = allMechanisms.find(row => row.family === scalar);
-assert.deepEqual(outcomes(scalarWorker.total), [15, 12, 3]);
-assert.deepEqual(outcomes(enrichedNative.total), outcomes(scalarWorker.total));
-assert.deepEqual(outcomes(enrichedNative.compiler), outcomes(scalarWorker.compiler));
-assert.deepEqual([...scalarWorker.total.reasons], [['wrapper', 3]]);
-assert.deepEqual([...scalarWorker.total.appliedVariants], [['i64', 5], ['f32', 2], ['character', 4]]);
-assert.deepEqual([...scalarWorker.total.rejectedVariants], [['wrapper/identity', 2]]);
+const arithmeticRule = allMechanisms.find(row => row.family === family);
+assert.deepEqual(outcomes(arithmeticRule.total), [15, 12, 3]);
+assert.deepEqual(outcomes(enrichedNative.total), outcomes(arithmeticRule.total));
+assert.deepEqual(outcomes(enrichedNative.compiler), outcomes(arithmeticRule.compiler));
+assert.deepEqual([...arithmeticRule.total.reasons], [['wrapper', 3]]);
+assert.deepEqual([...arithmeticRule.total.appliedVariants], [['i64', 5], ['f32', 2], ['character', 4]]);
+assert.deepEqual([...arithmeticRule.total.rejectedVariants], [['wrapper/identity', 2]]);
 const rawOperand = allMechanisms.find(row => row.family === 'raw-integer-operand');
 assert.equal(rawOperand.total.observed, false);
 assert.equal(rawOperand.events.find(event => event.rule === 'optimization/unboxed-result-read').count, 10);
@@ -283,23 +283,11 @@ for (const mode of enriched.views.map(view => view.mode)) {
       const catalogTarget = `catalog-${mode}-${category}-lowering`;
       assert.ok(row.includes(`href="#${catalogTarget}"`));
       assert.ok(modeHTML(mode).includes(`<details id="${catalogTarget}"`));
-      const workerTarget = row.match(/href="#([^"]+)" data-open-details>Recorded reusable worker ABI claims/)?.[1];
-      const workerDestination = scope === 'All applications'
-        ? `id="${workerTarget}" class="decision-breakdown">\n<summary>Reusable native scalar workers`
-        : `id="${workerTarget}" data-sort-name="Reusable native scalar workers"`;
-      assert.ok(modeHTML(mode).includes(workerDestination));
     }
   }
 }
 const applicationUnboxing = (mode, label) => unboxingRow(categoryTable(mode, 'All applications'), label);
-assert.match(applicationUnboxing('native', 'Integer'), /claims<\/a> · i64 5/);
-assert.match(applicationUnboxing('native', 'Floating-point'), /claims<\/a> · f32 2 · f64 0/);
-assert.match(applicationUnboxing('all', 'Floating-point'), /claims<\/a> · f32 2 · f64 3/);
-assert.match(applicationUnboxing('mixed', 'Floating-point'), /claims<\/a> · f32 0 · f64 3/);
-assert.match(applicationUnboxing('portable', 'Floating-point'), /claims<\/a> · Unobserved/);
 assert.match(applicationUnboxing('portable', 'Integer'), /<td>0<\/td><td>0<\/td><td>0<\/td>/);
-assert.match(applicationUnboxing('native', 'Character'), /claims<\/a> · character 4/);
-assert.match(unboxingRow(categoryTable('native', 'Compiler workload'), 'Character'), /claims<\/a> · character 7/);
 assert.match(modeHTML('native'), /catalog-native-character-lowering[^]*?CHAR and CHAR-CODE fusion · No decision coverage · Raw events/);
 
 const malformedMetadata = {
@@ -342,7 +330,7 @@ assert.doesNotMatch(metadataHTML, /Superseded by a newer job attempt/);
 
 const equivalentCopy = Object.fromEntries(Object.entries(records[1]).reverse());
 const duplicated = validateCompilerReport({...report, records: [records[1], equivalentCopy,
-  {...records[1], counters: [decide(loop, 'applied', 200)]}, records[3]]});
+  {...records[1], counters: [decide(arithmetic, 'applied', 200)]}, records[3]]});
 assert.deepEqual(duplicated.records, [records[1], records[3]]);
 assert.deepEqual(duplicated.diagnostics, [`Conflicting record ${records[1].id}`]);
 assert.deepEqual(validateCompilerReport(duplicated), duplicated);

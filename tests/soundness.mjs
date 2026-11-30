@@ -16,6 +16,7 @@ const check = source => assert.equal(evaluate(source), 'T\n', source);
 const recover = () => assert.equal(evaluate("(funcall (compile-native '(lambda (x) (+ x 1))) 41)"), '42\n');
 try {
   evaluate('(in-package :miricl-compiler) (setq *compile-evaluations* nil) (ensure-compiler) (values)');
+  check(await fs.readFile(new URL('./soundness-outlining.lisp', import.meta.url), 'utf8'));
   await checkPollImports(image);
   await checkScalarTransport(image);
   // Lazy builtin condition classes can invoke Lisp during a cache lookup.
@@ -1667,22 +1668,20 @@ try {
     (declare (optimize (debug 1) (space 2) (speed 1)))
     (logand (aref array index) 255)))`);
   const scalarInput = rank1Value('(make-array 2 :initial-contents (list 512 753))');
-  const scalarCall = vm.vm['native-scalar-call2'];
-  assert.deepEqual(scalarCall(scalarReader, scalarInput, rank1Index), [241n, 1, null]);
+  const scalarCall = vm.vm['native-call2'];
+  rank1Equal(scalarCall(scalarReader, scalarInput, rank1Index), rank1Value('241'));
   for (const [type, value, expected] of [
     ['unsigned-byte', '(+ (ash 1 126) (ash 1 63) 173)', 173n],
     ['signed-byte', '(- 83 (ash 1 125))', 83n],
   ]) {
     const wide = rank1Value(`(make-array 2 :element-type '(${type} 128) :initial-element ${value})`);
-    assert.deepEqual(scalarCall(scalarReader, wide, rank1Index), [expected, 1, null]);
+    rank1Equal(scalarCall(scalarReader, wide, rank1Index), rank1Value(String(expected)));
     rank1Equal(rank1ReadRaw(wide, 1n), rank1Value(value));
   }
   const copiedReader = rank1Clone(scalarReader, () => {});
-  const [, admitted, ordinary] = scalarCall(copiedReader, scalarInput, rank1Index);
-  assert.equal(admitted, 0);
-  rank1Equal(ordinary, rank1Value('241'));
+  rank1Equal(scalarCall(copiedReader, scalarInput, rank1Index), rank1Value('241'));
   rejectPacketOperation(() => scalarCall(scalarReader, rank1Private, rank1Index));
-  assert.deepEqual(scalarCall(scalarReader, scalarInput, rank1Index), [241n, 1, null]);
+  rank1Equal(scalarCall(scalarReader, scalarInput, rank1Index), rank1Value('241'));
   check(`(let ((caller (compile-native '(lambda (array index)
                    (declare (optimize (debug 1) (space 2) (speed 1)))
                    (logand (soundness-replaceable-scalar array index) 127))))
@@ -1704,7 +1703,7 @@ try {
                               (handler-case (progn (funcall caller input 0) nil)
                                 (undefined-function () t)))))
              (fmakunbound 'soundness-replaceable-scalar)))`);
-  console.log('Soundness: reusable scalar entries bind to their installed owner and preserve live user calls.');
+  console.log('Soundness: fixed calls preserve masked array reads, replacement and undefined-function recovery.');
   check(`(let* ((worker (compile-native '(lambda (array limit)
                   (declare (optimize (safety 1) (debug 1) (space 3) (speed 1)))
                   (do ((index 0 (1+ index)) (sum 0 (+ sum (aref array index))))
@@ -2438,10 +2437,8 @@ try {
     (declare (type (signed-byte 31) value) (optimize (debug 1) (space 2) (speed 1)))
     value))`);
   const boxedOne = boxedInteger(1n);
-  assert.deepEqual(vm.vm['native-scalar-call'](immediateIdentity, freshOne, null, null, null, 1, 1),
-    [1n, 1, null]);
-  assert.deepEqual(vm.vm['native-scalar-call'](immediateIdentity, boxedOne, null, null, null, 1, 1),
-    [0n, 0, boxedOne]);
+  for (const value of [freshOne, boxedOne])
+    rank1Equal(vm.vm['native-call1'](immediateIdentity, value), freshOne);
   for (const value of [freshZero, freshOne, boxedInteger(1n), boxedInteger(-(1n << 63n)),
     boxedInteger((1n << 63n) - 1n)]) {
     assert.equal(vm.vm['native-check-int64'](value), value,
@@ -2460,51 +2457,6 @@ try {
     ...mutableIntegerFields.map(index => malformedIntegerFields[index]));
   rejectPacketOperation(() => vm.vm['native-check-int64'](malformedInteger));
   assert.equal(vm.vm['native-check-int64'](boxedOne), boxedOne);
-  const lowFieldAdd = vm.vm['native-low-field-add'];
-  rejectPacketOperation(() => lowFieldAdd(3, malformedInteger, freshOne));
-  rejectPacketOperation(() => lowFieldAdd(3, freshOne, malformedInteger));
-  assert.equal(vm.javascript.integer(lowFieldAdd(3, freshOne, byteInput)), 7n);
-  const malformedSign = boxedInteger((1n << 63n) - 1n);
-  const malformedSignFields = vm.vm[integerReader](malformedSign);
-  malformedSignFields[mutableIntegerFields[integerSignArgument]] = 0;
-  vm.vm[`core-set:${integerType}`](malformedSign,
-    ...mutableIntegerFields.map(index => malformedSignFields[index]));
-  const lowFieldAsh = vm.vm['native-low-field-ash'];
-  const lowFieldTransport = vm.vm['native-low-field-transport'];
-  for (const operands of [[malformedSign, freshOne], [freshOne, malformedSign]]) {
-    rejectPacketOperation(() => lowFieldAdd(3, ...operands));
-    rejectPacketOperation(() => lowFieldAsh(3, ...operands));
-    rejectPacketOperation(() => lowFieldTransport(0, 3, ...operands, 0n, 0n, 0));
-    rejectPacketOperation(() => lowFieldTransport(1, 3, ...operands, 0n, 0n, 0));
-  }
-  const unsignedWord = 0x8000000000000001n, wideWord = freshInteger(unsignedWord);
-  for (const count of [-65n, -1n, 1n, 63n, 64n]) {
-    const shifted = count < 0n ? unsignedWord >> -count : unsignedWord << count;
-    assert.equal(vm.javascript.integer(lowFieldAsh(64, wideWord, freshInteger(count))),
-      BigInt.asUintN(64, shifted));
-  }
-  assert.deepEqual(lowFieldTransport(0, 3, null, null, 1n, 6n, 3), [7n, 1, null]);
-  const snapshotInteger = vm.vm['native-try-integer-snapshot'];
-  for (const input of [freshOne, boxedOne]) assert.deepEqual(snapshotInteger(input), [1n, 1]);
-  for (const input of [foreign, packets.empty(), null, malformedSign, freshInteger(1n << 80n)])
-    assert.deepEqual(snapshotInteger(input), [0n, 0]);
-  const wordCall = vm.vm['native-word-call2'];
-  const ordinaryWord = packetFunction(`(compile-native '(lambda (left right)
-    (declare (ignore left)) (values right :secondary)))`);
-  assert.deepEqual(wordCall(ordinaryWord, null, boxedOne, 0xffffffffn, 0n, 1), [0n, 0, boxedOne]);
-  rejectPacketOperation(() => wordCall(ordinaryWord, freshOne, boxedOne, 0n, 0n, 1));
-  const wordFields = coreFields(ordinaryWord);
-  const wordMutable = Array.from(wordFields.signature, (kind, index) => index)
-    .filter(index => wordFields.signature[index] !== wordFields.signature[index].toLowerCase());
-  const builtinSlot = wordMutable.find(index => wordFields.signature[index] === 'I');
-  assert.equal(wordFields.values[builtinSlot], 0);
-  const setWordFields = vm.vm[`core-set:${wordFields.type}`];
-  const writeWordHeader = n => setWordFields(ordinaryWord,
-    ...wordMutable.map(index => index === builtinSlot ? n : wordFields.values[index]));
-  writeWordHeader(canonicalCode('+'));
-  try { rejectPacketOperation(() => wordCall(ordinaryWord, freshOne, freshOne, 0n, 0n, 0)); }
-  finally { writeWordHeader(0); }
-  assert.deepEqual(wordCall(ordinaryWord, freshOne, boxedOne, 0n, 0n, 0), [0n, 0, boxedOne]);
   for (const [name, expected] of [['add', 2n], ['sub', 0n], ['mul', 1n]]) {
     const operation = vm.vm[`native-${name}-integer`];
     assert.equal(operation(freshOne, freshOne), freshInteger(expected),
@@ -2554,13 +2506,10 @@ try {
       rejectPacketOperation(() => multiplyInteger(aValue, bValue));
       rejectPacketOperation(() => multiplyInteger(bValue, aValue));
       rejectPacketOperation(() => nativeMod(bValue, aValue));
-      rejectPacketOperation(() => lowFieldAsh(64, aValue, freshOne));
-      rejectPacketOperation(() => lowFieldAsh(64, wideWord, aValue));
     } finally {
       setDigit(bigintDigits, index, original);
     }
     assert.equal(vm.javascript.integer(multiplyInteger(aValue, bValue)), -aNumber * bNumber);
-    assert.equal(vm.javascript.integer(lowFieldAsh(64, wideWord, freshOne)), 2n);
     const remainder = bNumber % aNumber;
     assert.equal(vm.javascript.integer(nativeMod(bValue, aValue)), remainder - aNumber);
   }
@@ -4391,19 +4340,12 @@ try {
       (= (funcall function 1000) 1001)))`);
   // Standard result facts remain valid for out-of-line calls. Result counts
   // are independent of primary types and remain unknown for forwarded values.
-  check(`(with-compilation-statistics (statistics)
-    (let ((function (compile-native '(lambda (value)
+  check(`(let ((function (compile-native '(lambda (value)
       (declare (optimize (safety 3) (debug 0)))
       (if (typep value '(integer 0 10)) (values (+ value 1) :inside)
           (values 0 :outside))))))
       (and (equal (multiple-value-list (funcall function 7)) '(8 :inside))
-        (equal (multiple-value-list (funcall function -1)) '(0 :outside))
-        (let ((rows (compilation-statistics-report statistics)))
-          (and (assoc :proof/branch-premise rows)
-            (every (lambda (row)
-              (and (keywordp (first row))
-                   (or (symbolp (second row)) (integerp (second row)))
-                   (typep (third row) '(integer 0 *)))) rows))))))`);
+        (equal (multiple-value-list (funcall function -1)) '(0 :outside))))`);
   check(`(and
     (hir-type-proves-p
       (soundness-proven-result '(lambda (x) (declare (notinline abs)) (abs x))) 'real)
@@ -4666,25 +4608,16 @@ try {
     (and (equal (multiple-value-list (funcall function -3)) '(0 :done))
       (equal (multiple-value-list (funcall function 0)) '(0 :done))
       (equal (multiple-value-list (funcall function 7)) '(7 :done))))`);
-  // Statistics distinguish accepted plans from emitted arithmetic. Checked
-  // fixed calls remain available under NOTINLINE; expansion honors its veto.
-  check(`(with-compilation-statistics (statistics)
-    (let ((function (compile-native
+  check(`(let ((function (compile-native
         '(lambda (x)
            (declare (optimize (safety 1) (debug 0)))
            (1+ (logand x 1023))))))
-      (and (= (funcall function 7) 8)
-        (let ((rows (compilation-statistics-report statistics)))
-          (and (assoc :proof/integer-arithmetic-i32 rows)
-               (not (null (assoc :optimization/integer-arithmetic-i32 rows))))))))`);
-  check(`(with-compilation-statistics (statistics)
-    (let ((function (compile-native
+      (= (funcall function 7) 8))`);
+  check(`(let ((function (compile-native
         '(lambda (x)
            (declare (notinline + - 1+ 1-) (optimize (safety 1) (debug 0)))
            (let ((a (logand x 1023))) (1+ (- (+ a 17) 3)))))))
-      (and (= (funcall function 7) 22)
-        (not (assoc :proof/integer-arithmetic-i32
-               (compilation-statistics-report statistics))))))`);
+      (= (funcall function 7) 22))`);
   // A proved integer range is independent of storage representation. Outside
   // the range, ordinary arithmetic preserves floating point and large values.
   check(`(let ((function (compile-native

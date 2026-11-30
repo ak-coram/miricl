@@ -226,9 +226,9 @@ export function buildDecisionViews(report, records = latestStageRecords(report.r
       name, ...summarize(rows.map(row => row.apps[index])),
     }));
     const groups = [...categoriesById.values()].filter(category => categories.has(category.id)).map(category => {
-      const {id, label, parent, workerResults} = category, decisions = categories.get(id);
+      const {id, label, parent} = category, decisions = categories.get(id);
       const apps = summarizeApplications(decisions);
-      return {id, name: label, parent, workerResults, decisions, apps, total: summarize(apps), compiler: summarize(decisions.map(row => row.compiler)),
+      return {id, name: label, parent, decisions, apps, total: summarize(apps), compiler: summarize(decisions.map(row => row.compiler)),
         measuredApps: apps.filter(app => app.observed).length};
     });
     const sizes = [...windows].map(([id, definition]) => {
@@ -283,22 +283,6 @@ const topReason = (row, escape) => {
   return entry ? `${escape(humanize(entry[0]))} <b>${formatCount(entry[1])}</b>` : '—';
 };
 
-const loopCoverage = {
-  measured: 'Wasm bodies scanned',
-  'module-measured': 'Wasm modules admitted',
-  'module-debug': 'Wasm modules excluded by debug policy',
-  'module-bootstrap': 'Wasm modules excluded during bootstrap',
-  'module-fixed-call-emitter': 'Wasm modules excluded by fixed-call emission',
-  'module-closed-workers': 'Wasm modules excluded by closed workers',
-  'module-no-poll': 'Wasm modules without a scheduling poll',
-  'body-no-structured-plan': 'Wasm bodies without a structured plan',
-  'body-dynamic-cleanup': 'Wasm bodies excluded by dynamic cleanup',
-  'body-policy': 'Wasm bodies excluded by optimization policy',
-  'body-coalesced-entry': 'Wasm bodies with a coalesced entry',
-  'body-size': 'Wasm bodies excluded by size',
-  'body-module-fuel': 'Wasm bodies excluded by the module work budget',
-  'body-exception-control': 'Wasm bodies excluded by exception control',
-};
 const branchCoverage = {
   measured: 'HIR functions with completed branch analysis',
   debug: 'HIR functions excluded by debug policy',
@@ -306,7 +290,6 @@ const branchCoverage = {
   'analysis-budget': 'HIR functions excluded by the analysis budget',
 };
 const coverageLabels = {
-  'loop-strip-mining': loopCoverage,
   'constant-branch': branchCoverage,
   'lexical-inline': {measured: 'Source HIR units examined for lexical calls'},
   'checked-integer-arithmetic': {
@@ -317,8 +300,6 @@ const coverageLabels = {
     'optimization-barrier': 'Functions with an optimization barrier',
     'planner-unavailable': 'Functions where the planner was unavailable',
   },
-  'reusable-scalar-worker': {measured: 'Functions offered for a reusable scalar worker'},
-  'private-scalar-call': {measured: 'Private call sites audited for scalar transport'},
   'native-tail-call': {measured: 'Native functions whose reachable tail-call sites were audited'},
   'raw-integer-operand': {measured: 'Emitted nonliteral integer operand reads'},
 };
@@ -480,7 +461,6 @@ export function renderDecisionViews(model, escape) {
   return `<section id="decisions"><h2>Optimization decisions</h2>
 <p>Workload totals use completed stages in the selected mode. Applied rate divides total applications of a rule by all its applied and rejected decisions.</p>
 <p>Candidate counts and rejection reasons show where a rule is rarely attempted or frequently blocked. Category and application totals sum decisions across passes, which can examine different kinds of candidates. Pass coverage counts examined and excluded compiler work separately.</p>
-<p>Reusable worker ABI claims are shown by result type beside the unboxing categories. The Native scalar workers and calls category counts these claims in its decision totals.</p>
 <p class="muted">A zero means the pass was observed. Unobserved entries include cached, skipped and uninstrumented stages. All modes includes each stage once. Native, Portable and Mixed filter by the recorded stage label. Counters cover all compilation within the stage, including incidental compilation in the hosting VM.</p></section>
 <div class="toolbar" id="decision-controls" hidden>
 <label>Mode <select id="decision-mode">${Object.entries(decisionModes).map(([mode, label]) => `<option value="${mode}"${mode === defaultMode ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
@@ -492,28 +472,21 @@ ${views.map(view => {
     const allMechanisms = view.groups.flatMap(group => group.decisions);
     const ruleIds = new Map(allMechanisms.map((row, index) => [row.family, `decision-${view.mode}-${index}`]));
     const measuredGroups = view.groups.filter(group => group.decisions.some(row => row.rules.length));
-    const overviewGroups = view.groups.filter(group => group.workerResults?.length || measuredGroups.includes(group));
+    const overviewGroups = view.groups.filter(group => ['integer-lowering', 'character-lowering', 'float-lowering'].includes(group.id) || measuredGroups.includes(group));
     const rules = allMechanisms.filter(row => row.rules.length);
     const categoryIds = new Map(measuredGroups.map((group, index) => [group.id, `category-${view.mode}-${index}`]));
-    const worker = rules.find(row => row.family === 'reusable-scalar-worker');
     const overview = (row, count) => `${metricCells(row, escape)}<td>${topReason(row, escape)}</td><td>${count} / ${applicationCount}</td>`;
     const columns = summaryHeader + '<th scope="col">Top rejection reason</th><th scope="col">Applications observed</th>';
     const categoryRows = scope => overviewGroups.map(group => {
-      const applications = scope === 'total', row = group[scope], workerResults = group.workerResults ?? [];
+      const applications = scope === 'total', row = group[scope];
       const decisionId = categoryIds.get(group.id);
       const catalogId = `catalog-${view.mode}-${group.id}`;
       const link = (id, label) => `<a href="#${id}" data-open-details>${escape(label)}</a>`;
-      const heading = applications || workerResults.length
-        ? link((applications && decisionId) || catalogId, group.name) : escape(group.name);
-      const catalogLink = applications && decisionId && workerResults.length ? `<small>${link(catalogId, 'Catalog')}</small>` : '';
-      const workerId = `${ruleIds.get(worker.family)}${applications ? '' : '-compiler'}`;
-      const variants = workerResults.length ? `<small>${link(workerId, 'Recorded reusable worker ABI claims')}${worker[scope].observed
-        ? workerResults.map(variant => ` · ${escape(variant)} ${formatCount(worker[scope].appliedVariants.get(variant) ?? 0)}`).join('')
-        : ' · Unobserved'}</small>` : '';
+      const heading = link((applications && decisionId) || catalogId, group.name);
       const metrics = decisionId ? `${metricCells(row, escape)}<td>${topReason(row, escape)}</td>${applications
         ? `<td>${group.measuredApps} / ${applicationCount}</td>` : ''}`
         : `<td colspan="${applications ? 6 : 5}" class="muted-cell">No type-specific decision coverage</td>`;
-      return `<tr ${rowAttributes(group.name, row, escape)}><th scope="row">${heading}${catalogLink}${variants}</th>${metrics}</tr>`;
+      return `<tr ${rowAttributes(group.name, row, escape)}><th scope="row">${heading}</th>${metrics}</tr>`;
     }).join('');
     return `<div data-decision-mode="${view.mode}"${view.mode === defaultMode ? '' : ' hidden'}>
 <section><nav aria-label="Optimization report sections"><a href="#catalog-${view.mode}">Optimization catalog</a>

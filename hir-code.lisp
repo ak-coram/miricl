@@ -30,8 +30,7 @@
     (:call 2 nil 0 t nil :speed) (:call-primary 2 nil 0 t nil :speed)
     (:argument-present 0 0 1 t) (:keyword-present 0 0 2 t)
     (:keyword-argument 0 0 2 t) (:check-keywords 0 0 2 nil)
-    (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)
-    (:call 5 5 0 t nil :lexical-word) (:call-primary 5 5 0 t nil :lexical-word)) 'simple-vector))
+    (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)) 'simple-vector))
 
 (defun hir-code-error (object reason)
   (error 'hir-code-input-error :datum object :reason reason))

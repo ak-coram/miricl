@@ -48,7 +48,8 @@
         ;; bindings while standard CL calls use their ANSI definitions. Factories preserve
         ;; the actual private symbols and general (including SETF) function names.
         (dolist (sources (cons *image-sources* (mapcar #'list *image-runtime-sources*)))
-          (let* ((*wasm-bootstrap-direct-workers* t)
+          (let* ((*outlining-compiler-payload* (eq sources *image-sources*))
+                 (*wasm-bootstrap-direct-workers* t)
                  (definitions
                    (mapcar (lambda (entry) (list* 'defun (first entry) (cdr (second entry)))) sources))
                  (*hir-grouped-module-definitions* (and (eq sources *image-sources*) definitions))

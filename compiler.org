@@ -121,8 +121,11 @@ this metadata.
 
 The default compilation policy is =(optimize (space 2) (speed 1))=.
 Image packaging uses a SPACE 3 default when compiling the shipped compiler
-and runtime kernels and outlining runtime code without policy metadata.
-Explicit source policies and recorded Wasm policies still apply.
+and runtime kernels. Optional outlining requires effective SPACE 3 in
+application code. The image builder also admits eligible bodies while
+emitting the shipped compiler payload. Body policies carry that decision
+through linking. Shared bodies respect the most restrictive owner, and
+modules with no eligible bodies skip outline discovery.
 SPEED and SPACE guide growth and code sharing. COMPILATION-SPEED separately
 bounds analysis. Visibility and STRIP are explicit controls. SAFETY and
 DEBUG retain lexical scope, including across deferred work and inlining.
@@ -528,45 +531,6 @@ cached result and argument locals, first-read cache initialization, checked
 copies and ordinary object extraction. Separate body emissions can read
 the same source operand.
 
-In a source-owned sealed module, a retained non-tail call can use a
-private fixed worker for an exact scalar result. Admitted integer arithmetic
-and checked array observations followed by a bounded mask return i64. An
-admitted checked CHAR returns an i32 character code. The caller carries that
-scalar as a character through copies and produces a separate integer value
-at CHAR-CODE. The current character plan requires raw-only uses.
-An admitted EQ, EQL, NULL or NOT leaf returns a Wasm i32 condition to a
-caller that observes the result only in a branch. The ordinary entry still
-returns one Lisp value, T or NIL. The caller retains the call checkpoint and
-the debugger frame when required.
-
-A bounded scan considers DEBUG 0 and 1 callers at SPACE levels 0 through 2.
-SPACE 3 keeps the ordinary call convention for these calls.
-The compiler requires a sealed binding, an exact one-value proof, a nonescaping
-straight-line callee, and a caller plan that consumes the scalar without
-boxing. The ordinary object entry remains available for closure attachment.
-When a checked array observation uses a fixed parameter as its index, sites
-with an existing exact i64 index can share one worker with a raw parameter.
-The caller passes the evaluated SSA value, and the worker checks the current
-array backing and bounds. The checked read retains its general array path.
-Sites without a compatible representation retain object arguments. The
-compiler admits the caller plans and the worker together and retries with the
-object-argument convention if rewriting or the final edge audit fails.
-A DEBUG 1 callee uses the scoped call protocol. Frame entry owns the
-checkpoint, and the raw result crosses normal cleanup in a typed Wasm block.
-Exceptional cleanup restores the prior frame before propagating the transfer.
-A DEBUG 0 callee can omit the frame while retaining its entry poll and
-one-value cleanup. The emitter bounds body duplication and audits the final
-call and any required frame protocol after relocation and outlining. A failed
-audit disables the scalar worker for that emission and keeps the sealed
-binding analysis.
-
-Private scalar call diagnostics count unique producer call sites traced from
-the supported raw consumers after the primary-call and inline exclusions.
-They report target and consumer checks, admission through the caller plan,
-and the representation of each selected site after the final edge audit.
-Several consumers can observe the same producer. One compatible consumer
-is sufficient to advance that site's decision through the remaining gates.
-
 For acyclic control flow without captured landing entries or dynamic
 bindings, the planner can assign an i64 local to a join whose incoming
 values already have compatible exact raw representations. The ordinary
@@ -590,66 +554,6 @@ Larger values enter the ordinary bignum continuation. Stores check the full
 logical range before updating the selected slot after the entry checkpoint.
 For an index produced by checked CHAR-CODE, the compiler can use the i32
 index convention and keep its immediate integer materialization on a miss.
-Discarded canonical CHAR stores can consume a private worker's raw character
-code directly. The checked store validates the character code and current
-string storage, and materializes a character for its general continuation.
-
-A checked forward octet XOR loop can process a bounded prefix in the
-runtime. The compiler proves the private cursor recurrence, ordered array
-accesses, bit operation and exact setter. It checks the emitted fast path,
-scalar continuation and scheduling cost at the actual native entry. The
-runtime validates the complete ranges and processes equal-phase direct
-packed arrays with SIMD loads and stores. Masked stores preserve neighboring
-octets, and forward order preserves sharing between the arrays. A successful
-prefix updates the four cursor locals before returning to the loop header.
-A declined prefix leaves the ordinary trip in place, including any pending
-scheduler observation.
-
-A bounded direct worker can combine two adjacent octet accesses into a
-packed read or write. The compiler follows the final local and stack values
-through the offset step, byte operations and single result. It derives byte
-order from the positions of the low and high octets and verifies the chosen
-guard and complete ordinary continuation after rewriting. The runtime checks
-the actual integer representations, full packed span, callable observations
-and work credit before using the combined access. A write returns its
-original argument and preserves neighboring bytes. The ordinary path retains
-the order in which errors, partial stores and checkpoints become observable.
-
-Two checked adjacent two-octet calls can share one four-octet access when
-their final direct workers and enclosing byte operations establish the same
-byte order. The loader verifies the final caller and leaf bodies and checks
-each live binding against the actual direct executable entry. The runtime
-validates the full four-octet span and both setter literal pools in the same
-quiet interval before it charges work. A declined transfer resumes the
-original calls, allowing a checkpoint to observe earlier writes and change
-the next binding or operand. Restoring a module reestablishes its executable
-proofs from its retained bytes.
-
-A private literal BYTE feeding LDB can also start a bounded search for
-packed integer reads in an arithmetic expression. Array types supply the
-candidate element interval. Each read keeps its original checkpoint and
-establishes the interval from the signed scalar transport and a range check.
-Exact bounded arithmetic, shifts and Boolean reductions carry successful
-results in i64 locals with separate status and boxed miss values. Each
-consumer uses the raw path when its operand checks succeeded. On a miss it
-uses the values already read by the original operations. Literal field
-extraction participates in the same flow, so the value can continue into
-another operation or a checked store. An ordinary value observation
-materializes the exact integer. Lexical binding and call permissions
-determine which operations the compiler can expand.
-
-A bounded dependency search in a forward body can also connect a packed
-read to a same-block arithmetic result consumed through the ordinary
-boxed convention. The search retains snapshots only when a raw consumer
-still uses their dependency chain. A snapshot of an existing Lisp object
-keeps that object alongside the checked payload. It leaves the object's
-evaluation, effects and value group at their original positions. Fixed
-binary calls can carry these words across module boundaries using an
-authorized scalar entry. The ordinary binary dispatcher receives the
-same evaluated callable and operands on a miss.
-Speed-first policy can cover additional bounded windows in the same
-function when their packed inputs and raw consumers independently admit.
-
 Binary addition, subtraction and multiplication can carry a float result
 to a single same-block consumer of its primary value. A precision hint
 selects a checked plan. Both operations inspect the actual boxed inputs
@@ -662,197 +566,12 @@ intermediate at its original precision and uses ordinary numeric
 dispatch. Boxed float objects are used at the boundaries of the same-block
 transport.
 
-Fixed-arity functions with a proved single result can retain scalar workers
-in independently installed modules and compact production bundles. The
-compiler establishes a contract while it owns the HIR. The worker receives
-the closure, the evaluated boxed operands, and checked raw payloads with
-validity bits for selected operands. The argument descriptor distinguishes
-boxed values, signed i64, physical i31, bits, characters, and both float
-precisions. Extraction requires the actual runtime representation. A
-failed guard leaves the original operand available to the ordinary
-operation, including for bignums and mixed numeric inputs. Raw results use
-the requested scalar representation or carry the original boxed result.
-The boxed adapter publishes exactly one Lisp value.
-
-The compiler checks the final packet and boxed entries after relocation and
-outlining. A custom section identifies the candidate entries and transport
-descriptors. The loader checks the adapter instructions, imported operation
-identities and Wasm signatures before binding the executable references.
-Root installation and compact closure attachment grant authority to the
-actual function object and its direct entry, literal pool and capture
-environment. The process-local registry can discard grants. Saved images
-preserve the executable code and reconstruct authority from the same checks
-after restoring the objects.
-
-Reusable integer workers share checked low-field addition, shift and rotate
-operations. A rotate candidate matches the complete ordinary body for the
-OR of a low left-shift field and its complementary right shift. The new
-boxed and raw entries test the actual width, word and count. The admitted
-rotate uses a machine rotate or bounded shifts and charges the original
-field checkpoints before returning. The loader matches both executable
-bodies, including their operation, field width and operands, before
-authorizing raw inputs in either argument slot. On a miss the bodies apply
-the original operations in order, using the original boxed operands and
-materializing any omitted integers exactly.
-
-Adjacent low-field additions can share one runtime call when all operands
-and function references are already available and each intermediate has
-one use. The runtime checks that the captured callables share the same
-live, authorized ADD entry and validates the unsigned inputs. The recorded
-field width comes from the complete boxed and raw worker audit. A bounded
-work debit requires enough credit for all replaced checkpoints and no
-pending delivery. The successful path carries the exact low field to the
-original result consumers. The ordinary continuation replays the calls in
-source order with their captured callables when any check fails.
-
-An audited private 64-bit field at position zero can consume an ASH result
-without materializing the full shift. The runtime checks the unsigned input
-and the signed shift count, computes the low word directly and constructs the
-exact Lisp integer. The full use audit preserves any independently observed
-shift result. The planner also honors NOTINLINE from portable source and the
-current declaration environment. Other operands and counts use the original
-arithmetic and field extraction in order.
-
-Bounded word regions combine checked 32-bit addition, rotation and Boolean
-operations into one numeric worker. The compiler identifies the available
-operands, callable observations, complete uses and ordinary continuation.
-The loader checks the final worker's signature and arithmetic before it
-binds the module's private import to that executable. The runtime rechecks
-the live low-field recipes and exact input words. A success consumes the
-required work credit and returns the raw words to the continuation. A miss
-keeps the original instructions and their evaluation order.
-
-A word region can include a non-inlined three-argument call through a lexical
-binding. The compact HIR records eligible call sites in both primary and
-grouped positions and honors the binding's scoped NOTINLINE declaration.
-The planner replays a bounded recipe for the direct callee with the observed
-arguments and captured word providers. A quiet hit carries raw bits and
-status through the continuation. Boxed outlets use the same integer
-constructor as the ordinary producer. An ambiguous outlet keeps the original
-instructions. Compact policy limits the number of sites per caller, while
-speed-first policy can share a worker across multiple sites.
-
-The compiler rechecks the actual closure receiver, result publications and
-caller routes after final rewriting. The JavaScript loader independently
-compares the emitted arithmetic, ordinary continuation and work charge. It
-admits one verified lexical descriptor and one packet/direct entry pair per
-module. When the loader exposes temporary entries, it checks the new exports
-before binding the grant to the validated instance. The Wasm forwarder keeps
-the operands and results on the Wasm side and sends the live closure's two
-entry references to the adapter for identity comparison. The runtime checks
-provider identities, operands and work credit before committing. The loader
-can use the same checks through the JavaScript bridge. A declined proof or
-failed runtime check takes the original branch. A restored instance derives
-its authority again from the module bytes and installed entries.
-
-A structured loop can use the same operation proofs for a sequence of
-constant-index updates to one packed unsigned 32-bit vector. It snapshots
-the actual reference in a dedicated local at the proved definition. Both
-loop paths retain that reference through the next probe. The runtime checks
-the current storage and callable bindings, reads four WasmGC blocks and
-commits all output blocks within a callback-free interval. The ordinary
-loop test, increment and backedge remain in the caller. The success and
-miss paths therefore reach scheduling and publication in source order.
-
-The packed planner tracks each slot value through the updates. It emits
-scalar words or groups four independent, isomorphic computations into SIMD
-lanes. Constant shuffles connect compatible layouts between groups. The
-loader verifies the final scalar or SIMD instructions against the slot
-recurrence and derives the work charge from the checked operations. Saved
-images reestablish the module-local authority from the executable bytes.
-Speed-first policy can split one region at an independently closed update
-boundary. Both regions reuse the original receiver observation and make
-their own admission checks. Each region keeps the corresponding original
-instructions for its ordinary continuation. When a larger interval misses,
-the caller can try up to eight smaller intervals that end at complete
-stores. The planner balances their work within the available worker slots
-and checks each interval for escaping uses. Every retry checks live
-bindings and storage and keeps its own executable proof and ordinary
-continuation. The loader shares a fixed verification budget across all
-packed workers and declines further proofs when it runs out.
-Scalar workers extract words read before their first write and replace
-only the output lanes that change. Untouched lanes come from the original
-vectors.
-
-An indexed word region can carry four ordered packed reads through shifts,
-rotates, additions and Boolean operations to one write. The compiler proves
-one receiver, one exact integer subscript observation and constant offsets
-for all five accesses. It retains the receiver and subscript at their
-proved definitions and keeps the ordinary loop latch. The runtime checks
-the complete index interval in widened arithmetic before narrowing any
-index, then checks storage, callable recipes and scheduler credit. The
-loader binds the executable word graph and its verified recipe to the
-module's private import. The successful write preserves neighboring lanes.
-
-The structured word planners share an eligibility scan before building their
-use tables. A candidate block needs direct array reads and a direct setter.
-The scan can rule out complete blocks with too few accesses. When its budget
-runs out, the full planners can still inspect the function.
-
-Reusable scalar worker diagnostics count each function offered to the
-bounded planner. They record its first admission failure or the result
-representation published in the final wrapper claim.
-
-Bounded LOGAND, CHAR-CODE and selected binary arithmetic operations can
-consume scalar primary results of retained calls. The caller encodes the
-requested arity and representation and keeps its original function
-observation and operand evaluation order. A new native definition carries
-its applicable worker when the function object is published. The runtime
-checks the selected owner's registration after the entry checkpoint and
-invokes a matching worker with normal frame and dynamic cleanup. Missing
-or incompatible registrations use the ordinary entry and the same
-evaluated operands. Calls with full value demand use the ordinary result
-convention. DEBUG levels 0 and 1 and SPACE levels 0 through 2 admit the
-transport independently of SPEED.
-
-A named call in a bounded packed word computation can carry raw operands and
-receive an exact signed integer from a reusable worker on the selected
-function. The planner follows demand from a field extraction or a checked
-store and keeps a call plan when guarded raw producers or integer literals
-supply both operands. At least one operand must benefit from transport. The
-ordinary entry receives the same evaluated operands when the live function
-has no matching worker. Full Lisp value demand retains ordinary dispatch
-and result handling.
-
-Fixed-arity generic calls can use this result convention after the runtime
-selects a cached effective plan consisting of a single primary method. The
-selected method body must have a matching, authenticated scalar entry.
-Dispatch and authority checks run after the entry checkpoint. The runtime
-commits to the worker without an intervening poll or callback and supplies
-its method context when needed. A representation or worker miss uses
-the selected boxed plan. A dispatch miss resumes live dispatch.
-
-An eligible retained call can carry raw inputs in any of its three public
-method operand positions. Each position has its own representation and
-validity, so a call can mix scalar kinds with each other and with boxed
-operands. The selector checks the live class and EQL profiles for every
-omitted position. The loader audits the complete installed worker for
-simultaneous omission and checks that the worker leaves the hidden method
-context unused. Admitted bodies forward a scalar or consume it through
-checked arithmetic, which can retain an intermediate through a second
-operation. The ordinary boxed wrapper uses the same worker.
-
-The raw call boundary validates every supplied position and payload.
-On a dispatch or worker miss, the runtime reconstructs the original operand
-values and resumes live boxed dispatch.
-Arithmetic fallback inside an admitted worker likewise reconstructs the
-values used by the operation. Method changes, live function bindings,
-custom discriminators and full-value calls retain their existing call
-semantics.
-
-Retained result statistics count one emission per call, by requested result
-representation. Retained operand statistics count one emission per raw
-operand position, by input representation. Runtime dispatch and worker
-admission determine which invocations take the raw path.
-
 Ordinary non-tail dispatch passes up to four operands directly to a shared
 adapter. Calls with more operands pass a checked argument packet to keep
 dispatch frames compact during recursion. The shared packet entry unpacks
 arguments for a matching fixed worker. Eligible lexical calls and tail
 dispatch can pass up to sixteen operands directly without retaining a wide
-dispatch frame. Reusable raw scalar transport
-retains its four-operand signature. On a binary dispatch miss, fixed and
-scalar callers share ordinary binary call storage selection. Native, HIR
+dispatch frame. Native, HIR
 and generic entries can receive owned slots, while list consumers receive
 a fresh argument spine directly. The ordinary invocation owns frames and
 values after this selection. General application retains the
@@ -1301,80 +1020,6 @@ Native BLOCK exits can bypass runtime target and environment objects when
 the target is uncaptured. Adjacent restores to the same environment can
 share the first checked restore.
 
-Native compilation can batch checkpoints in a structured loop at the default
-optimization levels. Maximum SPACE or SPEED 0 retains ordinary checkpoints.
-The compiler audits the emitted Wasm after arity adaptation and local
-optimization, so admission is independent of source syntax. A scheduler grant
-bounds the work in each strip. The trip count can be unknown and the loop
-can have dynamic exits or run indefinitely.
-
-The audit requires a common latch and a fixed number of polls on every path
-that reaches it. It accepts a set of total scalar instructions including
-null and immediate i31 reference construction, internal/external reference
-conversions and nontrapping reference tests. It also accepts private local
-operations and poll-free forward control flow. The ordinary and admitted
-paths share the body. A bounded set of conditional direct calls is allowed
-when a forward path to the latch bypasses all of them. Before a call on
-the other path, the emitter charges the polls reached so far and clears
-the grant. The call retains its effects and checkpoints, and the rest of
-the trip uses ordinary polls. The latch can then request a fresh grant.
-On a latch or a void exit, the emitter settles the exact work performed,
-including the reached polls of a partially completed trip. A denied or
-short grant keeps the ordinary checkpoints. Typed exit payloads,
-unavoidable calls and mutable storage instructions retain ordinary lowering.
-
-A checked integer induction can also support a regional array scan
-when each continuing path either observes a nonmatching element or
-executes the retained match arm and joins at the common latch. The
-compiler relates the AREF index, predicate operands and branch to their
-HIR producers. It checks that the skipped path has no other effects and
-that the match edge needs only the transported index and ordinary live
-inputs. The retained arm executes its original instructions, including
-calls, at the match. Admission depends on the selected operations and
-the policy governing their lowering.
-
-The raw and boxed index paths share a runtime scan. Each window is bounded
-by a work grant, the live array dimension and the captured loop bound.
-The unsigned load establishes the byte's integer interval for binary EQL,
-= and /= against an immediate integer and for ZEROP. The compiler admits
-the canonical branch-test lowering of EQL and tracks any consumed inline
-NULL or NOT calls. Either arm can be retained when the opposite path is
-transparent. The runtime comparison uses the polarity of the retained arm.
-
-When scheduler checkpoints have no effect, the scan compares sixteen
-octets at a time and returns the earliest matching logical index inside
-the window. A rank-one owner or a single displacement qualifies when
-both endpoints resolve to the same validated backing at the required
-distance. The retained arm executes immediately, and each subsequent
-window resolves the live storage again. When checkpoints can charge work,
-the simple packed-vector path polls at the selected operation entries
-and settles deferred loop work before resuming. The EQL and ZEROP
-lowerings have no comparator checkpoint for these operands. Other arrays
-use checked iteration under that scheduler state.
-
-Short grants take one checked iteration. Guard failure resumes checked
-execution at the first unfinished observation. The final emitter verifies
-the relocated helper calls and entry wrappers, keeps them intact during
-outlining and excludes the scan from prepaid epoch accounting.
-
-A tight cons cursor loop can inline its checked CONSP test when its final
-body exits on an atom and advances one private local through a CAR or CDR
-field read. The test recognizes the canonical pair type directly. The original
-checked helper handles every miss, including malformed cursors. The field read uses the live cursor,
-and the existing latch checkpoint stays in place. The compiler matches
-the exact local, import and field in the final body after native outlining.
-The rewritten body is excluded from further linked outlining.
-
-Opt-in strip-mining diagnostics record module admission separately from
-body admission. Body coverage counts coalesced bodies before pruning. A
-body reaches the scan after the structured-plan, cleanup, policy, size,
-module budget and exception-control checks, and can contain zero audited
-loops. Each void loop the scanner actually visits receives its first
-rejection reason or an applied outcome after its rewrite. The scanner stops
-at the first matching loop in each body, including when the matched loop
-cannot reserve additional locals. Native emission retries discard their
-provisional decision and coverage rows.
-
 Structured native loops that keep ordinary polls can use epoch polling at
 their existing poll sites. Each invocation holds a token combining the
 scheduler epoch and prepaid work credit. A matching token with credit pays
@@ -1468,8 +1113,9 @@ limit when outlining the final import-free image with the precompiled
 compiler. Discovery retains its work bounds and caller policies. A second pass
 in that image shares adjacent direct calls to two runtime transport
 entries when the first result exactly matches the last parameter of the
-second call. The first body must be short, straight-line and read-only,
-including its direct callees. The private helper copies the first body
+second call. Both the caller and the copied first body must admit outlining.
+The first body must be short, straight-line and read-only, including its
+direct callees. The private helper copies the first body
 and tail-calls the second entry with the original operands, preserving
 traps, live effects and handler continuations. Explicit caller policies
 and helper costs limit site selection. The host validates the finished
@@ -1733,9 +1379,8 @@ operands.
 For a single primary method whose adapter accepts the original arguments,
 a short fixed call can pass the selected method and all its operands to
 the ordinary method invoker. This preserves the dynamic next-method
-context, callbacks, nonlocal cleanup and all returned values. A scalar
-caller that omitted a boxed operand first materializes the argument and
-reenters dispatch. Other interpreted adapters can still match a row's
+context, callbacks, nonlocal cleanup and all returned values. Other
+interpreted adapters can still match a row's
 key and require the ordinary dispatcher to select that row again.
 Checking entry eligibility earlier could avoid repeated key tests,
 provided the check observes the current method adapter and still admits

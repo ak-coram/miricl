@@ -25,9 +25,8 @@
                           ,@(cdddr scalar))))
              stopped-at)))
 
-;; A conditional call allows polling to be batched along the call-free path.
-;; The call can still leave the loop nonlocally or return to its ordinary latch.
-(miricl-compiler:with-compilation-statistics (statistics)
+;; The callback can leave the loop nonlocally or return to its latch.
+(progn
   (let* ((limit 65530)
          (stop (* 3 (ceiling limit 3)))
          (last-trip (- stop 3))
@@ -49,17 +48,11 @@
                                        (push :return visits)
                                        (values nil :unused))))
                    (list stop)))
-    (assert (equal visits '(:return :escape)))
-    (assert (find-if (lambda (row)
-                       (and (eq (first row) :decision/loop-strip-mining)
-                            (eq (second row) :applied)
-                            (plusp (third row))))
-                     (miricl-compiler:compilation-statistics-report statistics)))))
+    (assert (equal visits '(:return :escape)))))
 
-;; Keep the exact saved object and result count across each strip. Assigning
-;; NIL and a small integer exercises the two constant-reference paths.
+;; Keep the saved object and result count across loop iterations.
 (dolist (value '(nil 9))
-  (miricl-compiler:with-compilation-statistics (statistics)
+  (progn
     (let ((function (miricl-compiler:compile-native
                      `(lambda (initial)
                         (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
@@ -68,12 +61,7 @@
                               ((>= position 65530) (values position saved))
                             (setq saved ,value)))))))
       (assert (equal (multiple-value-list (funcall function :initial))
-                     (list (* 3 (ceiling 65530 3)) value)))
-      (assert (find-if (lambda (row)
-                         (and (eq (first row) :decision/loop-strip-mining)
-                              (eq (second row) :applied)
-                              (plusp (third row))))
-                       (miricl-compiler:compilation-statistics-report statistics))))))
+                     (list (* 3 (ceiling 65530 3)) value))))))
 
 (let ((branch (miricl-compiler:compile-native
                 '(lambda (choice)
@@ -83,19 +71,14 @@
 
 ;; The executable bounds on the loop state justify keeping a signed right
 ;; shift raw through the bitwise operations and the next iteration.
-(miricl-compiler:with-compilation-statistics (statistics)
+(progn
   (let ((worker (miricl-compiler:compile-native
                   '(lambda ()
                      (declare (optimize (space 2) (speed 1) (safety 1)))
                      (let ((state 1))
                        (dotimes (index 10000 state)
                          (setq state (logand (logior (ash state -1) index) 65535))))))))
-    (assert (equal (multiple-value-list (funcall worker)) '(16383)))
-    (assert (find-if (lambda (row)
-                       (and (eq (first row) :decision/loop-strip-mining)
-                            (eq (second row) :applied)
-                            (plusp (third row))))
-                     (miricl-compiler:compilation-statistics-report statistics)))))
+    (assert (equal (multiple-value-list (funcall worker)) '(16383)))))
 
 (let ((inline (miricl-compiler:compile-native
                 '(lambda (value)
@@ -123,8 +106,7 @@
                           (miricl-compiler:compilation-statistics-report statistics)))))))
 
 ;; Automatic inlining exposes a literal step. Explicit INLINE exposes an
-;; arithmetic result that must cross the helper's implicit block exit before
-;; the loop can be strip-mined. Check both native compilation paths.
+;; arithmetic result that crosses the helper's implicit block exit.
 (let ((entry 'diagnostic-block-loop)
       (helper 'diagnostic-block-step)
       (source "/compiler-decisions-block.lisp")
@@ -144,7 +126,6 @@
            (assert (equal (multiple-value-list (funcall function)) expected))))
     (dolist (directive '(nil inline notinline))
       (let* ((decision (if (eq directive 'notinline) :notinline :applied))
-             (strip-decision (if (eq directive 'notinline) :other-call :applied))
              (definitions
               `((defun ,helper ,(when directive '(position))
                   (declare ,policy)
@@ -157,7 +138,6 @@
         (miricl-compiler:with-compilation-statistics (statistics)
           (let ((entries (miricl-compiler:compile-native-module definitions :entry-points (list entry))))
             (check-decision statistics :decision/lexical-inline decision :sealed-module)
-            (check-decision statistics :decision/loop-strip-mining strip-decision :sealed-module)
             (check-entry (cdr (assoc entry entries)) t)))
         (with-open-file (stream source :direction :output :if-exists :supersede)
           (dolist (definition definitions)
@@ -169,9 +149,7 @@
           (check-decision statistics :decision/lexical-inline decision :file-block))
         (load portable :verbose nil)
         (check-entry (fdefinition entry))
-        (miricl-compiler:with-compilation-statistics (statistics)
-          (miricl-compiler:compile-native-bundle portable native)
-          (check-decision statistics :decision/loop-strip-mining strip-decision :native-bundle))
+        (miricl-compiler:compile-native-bundle portable native)
         (fmakunbound entry)
         (load native :verbose nil)
         (check-entry (fdefinition entry) t)
@@ -226,7 +204,7 @@
                       (not (null (assoc :optimization/raw-aref-index
                                        (miricl-compiler:compilation-statistics-report statistics)))))))))))
 
-;; Exercise the checked regional scan and its ordinary continuations.
+;; Check equality and bounds on specialized and general arrays.
 (loop for (predicate bound) in '((= 6) (= (length input)) (eql 6) (eql (length input))) do
   (miricl-compiler:with-compilation-statistics (statistics)
     (let* ((worker (miricl-compiler:compile-native
@@ -250,9 +228,7 @@
                     (type-error (error)
                       (and (eql (type-error-datum error) 2)
                            (not (typep 2 (type-error-expected-type error)))))))))
-      (assert (equalp (funcall worker octets) #(1 3 4)))
-      (assert (assoc :optimization/array-octet-equality-region
-                     (miricl-compiler:compilation-statistics-report statistics))))))
+      (assert (equalp (funcall worker octets) #(1 3 4))))))
 
 (miricl-compiler:with-compilation-statistics (statistics)
   (let ((worker (miricl-compiler:compile-native
@@ -262,9 +238,7 @@
                       (dotimes (index (length input) matches)
                         (when (eql (aref input index) 23)
                           (vector-push-extend index matches))))))))
-    (assert (equalp (funcall worker #(23.0 23 4)) #(1)))
-    (assert (null (assoc :optimization/array-octet-equality-region
-                         (miricl-compiler:compilation-statistics-report statistics))))))
+    (assert (equalp (funcall worker #(23.0 23 4)) #(1)))))
 
 ;; Resuming the matching arm preserves callback order and the next live read.
 (dolist (test '((zerop (aref input index)) (eql (aref input index) 0)))
@@ -351,9 +325,7 @@
       (assert (equal (reverse hits) '(2 6)))
       (setf hits nil)
       (funcall worker view 10 (lambda (index) (push index hits)))
-      (assert (equal (reverse hits) '(2 6))))
-    (assert (assoc :optimization/array-octet-equality-region
-                   (miricl-compiler:compilation-statistics-report statistics))))))
+      (assert (equal (reverse hits) '(2 6)))))))
 
 (loop for (test expected false-arm) in
       '(((= 255 (aref input index)) :high)
@@ -385,9 +357,7 @@
                                            (:high (= 255 (aref bytes index)))
                                            (:low (zerop (aref bytes index))))
                                       collect index)
-                              'vector)))
-      (assert (assoc :optimization/array-octet-equality-region
-                     (miricl-compiler:compilation-statistics-report statistics))))))
+                              'vector))))))
 
 (let ((single (miricl-compiler:compile-native
                 '(lambda (value factor)

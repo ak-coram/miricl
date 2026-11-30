@@ -914,7 +914,7 @@
 ;; selection through the fixed-arity proof is nonpolling; execution can yield.
 (define-runtime-function $generic-recent-plan-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($d :nullable-object) ($omitted i32))
+     ($c :nullable-object))
     (:nullable-object :nullable-object :nullable-object :nullable-object :nullable-object)
   (:locals ($info (ref $obj)) ($metadata :nullable-object) ($recent (ref $objects))
            ($row-object :nullable-object) ($row (ref $objects)) ($phase i32) ($mode i32) ($target-mode i32)
@@ -969,9 +969,6 @@
         (local.set $mode (call $natural-count (array.get $objects (local.get $row) (i32.const 3))))
         (br_if $row-miss (i32.eqz (local.get $mode)))
         (br_if $row-miss (i32.ne (i32.and (local.get $mode) (i32.const 7)) (local.get $count)))
-        ;; The owned row encodes the live class and EQL dispatch profiles.
-        (br_if $row-miss (i32.and (local.get $mode)
-          (i32.mul (local.get $omitted) (i32.const 272))))
         (if (i32.and (local.get $mode) (i32.const 4096))
           (then (br_if $row-miss (i32.eqz (ref.eq (global.get $slot-access-token)
             (array.get $objects (local.get $row) (i32.const 5)))))))
@@ -1031,7 +1028,6 @@
                   ;; dynamic method context. Retain the selected method and
                   ;; let INVOKE-METHOD enter the actual adapter with all args.
                   (br_if $row-miss (i32.ne (local.get $target-mode) (i32.const 8)))
-                  (br_if $row-miss (local.get $omitted))
                   (br_if $row-miss (i32.eqz (i32.or
                     (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))) (i32.const 10))
                     (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))) (i32.const 17)))))
@@ -1089,7 +1085,7 @@
   (:locals ($selected :nullable-object) ($function :nullable-object)
            ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
   #@(call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-    (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0))
+    (local.get $a) (local.get $b) (local.get $c))
   #@(local.set $next) #@(local.set $rest) #@(local.set $method)
   #@(local.set $function) #@(local.set $selected)
   #@(if (ref.is_null (local.get $selected)) (then (return (ref.null eq) (i32.const 0))))

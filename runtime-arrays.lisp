@@ -759,101 +759,6 @@
 
 ;; Check the complete requested interval. A shortened grant must not hide
 ;; the bounds or layout miss that belongs to the ordinary scalar path.
-(define-runtime-function $packed-direct-octet-blocks
-    (($raw externref) ($first i32) ($count i32)) ((ref null $array-blocks))
-  (:locals ($array (ref null any)) ($packed (ref $packed-vector)) ($extent i32))
-  #@(block $miss
-    (local.set $array (any.convert_extern (local.get $raw)))
-    (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (local.get $array))))
-    (local.set $packed (ref.cast (ref $packed-vector) (local.get $array)))
-    (local.set $extent (call $array-numeric-capacity (i32.const 6) (local.get $packed)))
-    (br_if $miss (i32.lt_s (local.get $extent) (i32.const 0)))
-    (br_if $miss (i32.gt_u (local.get $first) (local.get $extent)))
-    (br_if $miss (i32.gt_u (local.get $count) (i32.sub (local.get $extent) (local.get $first))))
-    (return (struct.get $packed-vector $blocks (local.get $packed))))
-  #@(ref.null $array-blocks))
-
-(define-runtime-function $packed-octet-xor-region
-    (($a externref) ($raw-a-start externref) ($b externref) ($raw-b-start externref)
-     ($dst externref) ($raw-dst-start externref) ($raw-count externref) ($trip-cost i32)) (i32)
-  (:locals ($operand (ref null any)) ($a-start i32) ($b-start i32) ($dst-start i32) ($count i32)
-           ($a-blocks (ref null $array-blocks)) ($b-blocks (ref null $array-blocks))
-           ($dst-blocks (ref null $array-blocks)) ($a-block i32) ($b-block i32) ($dst-block i32)
-           ($lane i32) ($grant i32) ($done i32) ($left i32) ($span i32) ($step i32) ($value v128))
-  #@(block $miss
-    (br_if $miss (global.get $debug-evaluating))
-    ,@(loop for (raw local) in '(($raw-count $count) ($raw-a-start $a-start)
-                                 ($raw-b-start $b-start) ($raw-dst-start $dst-start))
-            append `((local.set $operand (any.convert_extern (local.get ,raw)))
-                     (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $operand))))
-                     (local.set ,local (i31.get_s (ref.cast (ref i31) (local.get $operand))))))
-    (br_if $miss (i32.le_s (local.get $count) (i32.const 0)))
-    ;; With equal phases, exact and shifted aliases both follow the original
-    ;; forward order. A nonzero displacement between the starts is at least
-    ;; one block. Reload both inputs before each store for cross-block aliases.
-    (br_if $miss (i32.and (i32.or (i32.xor (local.get $a-start) (local.get $dst-start))
-                                (i32.xor (local.get $b-start) (local.get $dst-start))) (i32.const 15)))
-    ,@(loop for (raw start blocks) in '(($a $a-start $a-blocks) ($b $b-start $b-blocks)
-                                       ($dst $dst-start $dst-blocks))
-            append `((local.set ,blocks (call $packed-direct-octet-blocks
-                       (local.get ,raw) (local.get ,start) (local.get $count)))
-                     (br_if $miss (ref.is_null (local.get ,blocks)))))
-    ;; Pending delivery and exhausted budgets stay with the ordinary trip.
-    ;; Leave a positive residue so completion cannot service the queue.
-    (local.set $grant (call $native-work-limit (i32.const ,(symbol-value '+thread-work-max-units+))))
-    (br_if $miss (i32.le_u (local.get $grant) (local.get $trip-cost)))
-    (local.set $grant (i32.div_u (i32.sub (local.get $grant) (i32.const 1)) (local.get $trip-cost)))
-    (local.set $done (select (local.get $count) (local.get $grant)
-      (i32.lt_u (local.get $count) (local.get $grant))))
-    (local.set $left (local.get $done))
-    (local.set $lane (i32.and (local.get $dst-start) (i32.const 15)))
-    (local.set $a-block (i32.shr_u (local.get $a-start) (i32.const 4)))
-    (local.set $b-block (i32.shr_u (local.get $b-start) (i32.const 4)))
-    (local.set $dst-block (i32.shr_u (local.get $dst-start) (i32.const 4)))
-    (loop $next
-      (local.set $span (i32.sub (i32.const 16) (local.get $lane)))
-      (local.set $step (select (local.get $left) (local.get $span)
-        (i32.lt_u (local.get $left) (local.get $span))))
-      (local.set $value (v128.xor
-        (array.get $array-blocks (local.get $a-blocks) (local.get $a-block))
-        (array.get $array-blocks (local.get $b-blocks) (local.get $b-block))))
-      (if (i32.eq (local.get $step) (i32.const 16))
-        (then (array.set $array-blocks (local.get $dst-blocks) (local.get $dst-block) (local.get $value)))
-        (else (call $packed-write-fringe (ref.as_non_null (local.get $dst-blocks))
-          (i32.or (i32.shl (local.get $dst-block) (i32.const 4)) (local.get $lane))
-          (local.get $step) (i32.const 4) (local.get $value))))
-      (local.set $left (i32.sub (local.get $left) (local.get $step)))
-      (if (local.get $left)
-        (then
-          (local.set $lane (i32.const 0))
-          (local.set $a-block (i32.add (local.get $a-block) (i32.const 1)))
-          (local.set $b-block (i32.add (local.get $b-block) (i32.const 1)))
-          (local.set $dst-block (i32.add (local.get $dst-block) (i32.const 1)))
-          (br $next))))
-    (call $clear-values)
-    (call $native-work-complete (i32.mul (local.get $done) (local.get $trip-cost)))
-    (return (local.get $done)))
-  #@(i32.const 0))
-
-(define-runtime-function $native-array-octet-xor-region
-    (($a externref) ($a-start externref) ($b externref) ($b-start externref)
-     ($dst externref) ($dst-start externref) ($count externref)) (i32)
-  (:export-raw "native-array-octet-xor-region")
-  ;; Two reads, XOR, one write, four cursor updates and the latch.
-  #@(return_call $packed-octet-xor-region (local.get $a) (local.get $a-start)
-    (local.get $b) (local.get $b-start) (local.get $dst) (local.get $dst-start) (local.get $count)
-    (i32.const 9)))
-
-(define-runtime-function $native-array-octet-xor-region-write-polls
-    (($a externref) ($a-start externref) ($b externref) ($b-start externref)
-     ($dst externref) ($dst-start externref) ($count externref)) (i32)
-  (:export-raw "native-array-octet-xor-region-write-polls")
-  ;; The private assignment-check lowering contributes four retained polls.
-  #@(return_call $packed-octet-xor-region (local.get $a) (local.get $a-start)
-    (local.get $b) (local.get $b-start) (local.get $dst) (local.get $dst-start) (local.get $count)
-    (i32.const 13)))
-
-;; The caller supplies the checked interval and a lane accepted by the packer.
 (define-runtime-function $packed-fill-region
     (($blocks (ref $array-blocks)) ($first i32) ($count i32) ($scale i32) ($value v128)) ()
   (:locals ($shift i32) ($head i32) ($middle i32) ($tail i32))
@@ -2078,8 +1983,6 @@
   ($array-check-raw-read-miss) ($array-header-extent) ($array-check-header-layout)
   ($packed-region) ($packed-bulk-inert-p) ($packed-region-parts)
   ($packed-low-word-mask) ($packed-block-mask) ($packed-fringe-mask) ($packed-write-fringe)
-  ($packed-direct-octet-blocks) ($packed-octet-xor-region)
-  ($native-array-octet-xor-region) ($native-array-octet-xor-region-write-polls)
   ($packed-fill-region) ($packed-invalid-lanes) ($packed-payload-valid-p)
   ($packed-match-lanes) ($packed-align-block) ($packed-logical-lanes) ($packed-eql-needle)
   ($packed-ascii-uppercase) ($packed-match-scan) ($try-packed-item-scan) ($try-packed-compare)

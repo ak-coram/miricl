@@ -129,6 +129,15 @@
                (simplified (let ((miricl-compiler::*native-outlining-budget* 0))
                              (miricl-compiler::optimize-wasm-module bytes)))
                (outlined (miricl-compiler::outline-wasm-module simplified)))
+          (flet ((first-body (module)
+                   (let ((input (miricl-compiler::wasm-input module 8)))
+                     (loop for id = (miricl-compiler::module-byte input)
+                           for payload = (miricl-compiler::module-span input (miricl-compiler::module-uleb input))
+                           when (= id 10) return
+                             (let ((code (miricl-compiler::wasm-input payload)))
+                               (miricl-compiler::module-uleb code)
+                               (miricl-compiler::module-span code (miricl-compiler::module-uleb code)))))))
+            (assert (equalp (first-body simplified) (first-body outlined))))
           (loop for pathname in (list original plain shared)
                 for contents in (list bytes simplified outlined) do
             (with-open-file (output pathname :direction :output
@@ -144,7 +153,8 @@
     (uiop:run-program (list "node" (namestring script) "prepare-call-pairs" (namestring source))
                       :output *standard-output* :error-output *error-output*)
     (let ((wat (uiop:read-file-string source))
-          (miricl-compiler::*native-outlining-minimum-saving* 128))
+          (miricl-compiler::*native-outlining-minimum-saving* 128)
+          (miricl-compiler::*native-outlining-minimum-bytes* 65536))
       (loop for pathname in (list plain shared) for pairs in '(nil t) do
         (with-open-file (output pathname :direction :output :element-type '(unsigned-byte 8))
           (write-sequence (miricl::optimize-runtime-wat wat :runtime-call-pairs pairs) output))))
@@ -188,6 +198,7 @@
          (miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal)))
     (wasmtime:with-engine (engine)
       (miricl::native-link-validate engine raw)
+      (assert (eq raw (miricl-compiler::outline-wasm-module raw)))
       (loop for (space speed eligible-p) in '((2 1 nil) (3 3 nil) (3 1 t))
             for policy = `((declare (optimize (space ,space) (speed ,speed))))
             do (setf (gethash "policy" miricl-compiler::*wasm-outline-policies*)

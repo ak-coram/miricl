@@ -1216,7 +1216,7 @@ Return replacement bodies and (body parameters results) helper records."
           (let* ((function (if short (- (length records) ordinal 1) ordinal))
                  (record (aref records function)))
             (when (and record (aref eligible function) (plusp work)
-                       (plusp (logand 3 (ash (aref eligible function) -2)))
+                       (= 3 (logand 3 (ash (aref eligible function) -2)))
                        (<= (logand 3 (aref eligible function)) (logand 3 (ash (aref eligible function) -2))))
               (let* ((body (first record)) (ops (second record)) (types (third record))
                      (policy (aref eligible function))

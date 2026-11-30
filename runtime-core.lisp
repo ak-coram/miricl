@@ -251,8 +251,7 @@
   (let ((types (remove-if (lambda (type)
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
-                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $hir-decoded-instruction $secondary-values
-                                      $native-scalar-worker $native-scalar-registry)
+                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $hir-decoded-instruction $secondary-values)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
     (runtime-wat-forms

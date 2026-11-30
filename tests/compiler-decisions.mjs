@@ -22,20 +22,14 @@ try {
       return rows.some(row => row.rule === rule && row.count > 0 && detail(row.detail));
     }
     const applied = detail => detail === 'applied' || detail.startsWith('applied/');
-    for (const family of ['loop-strip-mining', 'constant-branch', 'lexical-inline', 'checked-integer-arithmetic',
-      'native-tail-call', 'raw-integer-operand', 'reusable-scalar-worker']) {
+    for (const family of ['constant-branch', 'lexical-inline', 'checked-integer-arithmetic',
+      'native-tail-call', 'raw-integer-operand']) {
       assert.ok(has(`decision/${family}`, applied), `${family} applies`);
       assert.ok(has(`decision/${family}`, detail => !applied(detail)), `${family} records a rejection`);
       assert.ok(has(`decision-coverage/${family}`, detail => detail === 'measured'), `${family} records coverage`);
     }
-    assert.ok(has('decision/loop-strip-mining', detail => detail === 'other-call'), 'loop with a callback');
-    assert.ok(has('decision-coverage/loop-strip-mining', detail => detail === 'body-policy'), 'loop skipped at SPACE 3');
     assert.ok(has('decision/lexical-inline', detail => detail === 'notinline'), 'local NOTINLINE veto');
     assert.ok(has('decision/native-tail-call', detail => detail === 'debug-policy'), 'tail call debug veto');
-    for (const result of ['i64', 'f32', 'f64', 'character'])
-      assert.ok(has('decision/reusable-scalar-worker', detail => detail === `applied/${result}`), `${result} worker claim`);
-    assert.ok(has('decision/private-scalar-call', detail => detail === 'applied/i64'), 'sealed call reaches i64 worker');
-    assert.ok(has('decision/private-scalar-call', detail => detail === 'applied/boolean'), 'sealed branch reaches truth worker');
     for (const rule of ['lowering/wasm-input-bytes', 'lowering/wasm-output-bytes', 'size-units/wasm-body-optimization'])
       assert.ok(has(rule, detail => detail === ''), `Wasm optimizer reports ${rule}`);
     for (const field of ['input', 'output', 'units'])

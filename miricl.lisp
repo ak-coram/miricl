@@ -179,7 +179,7 @@
     (or (handler-case
             (let* ((miricl-compiler::*native-outlining-budget* 0)
                    (optimized (miricl-compiler::optimize-wasm-module outlined
-                                :default-outline-policy 29)))
+                                :default-outline-policy 25)))
               (unless (eq optimized outlined)
                 (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
                   (native-link-validate engine raw)
@@ -199,14 +199,14 @@
           (native-link-validate engine bytes)
           (multiple-value-bind (optimized changed unsupported first-helper)
               (miricl-compiler::optimize-wasm-module bytes
-                :default-outline-policy 29 :runtime-call-pairs t)
+                :default-outline-policy 25 :runtime-call-pairs t)
             (declare (ignore changed unsupported))
             (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
               (native-link-validate engine raw)
               (if layout-functions
                   (values raw (compact-outlined-runtime-code engine raw first-helper))
                   raw))))
-        (miricl-compiler::optimize-wasm-module bytes :default-outline-policy 29))))
+        (miricl-compiler::optimize-wasm-module bytes :default-outline-policy 25))))
 
 (defun interpreter-wasm (&key wasi native-compiler debug-names (compiler t))
   "Return the interpreter binary. NATIVE-COMPILER includes the bootstrapped
