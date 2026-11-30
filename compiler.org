@@ -1705,12 +1705,30 @@ context. Method specializers supply no unchecked method-body type
 declaration. The narrow fixed selector leaves one worker slot for
 hidden context. Wider calls retain packet dispatch.
 
-Small fixed calls can select from bounded recent rows stored in flat Wasm
-arrays. The selector uses already known dispatch classes and positive
-identity EQL keys. It can use checked standard slot access or reuse direct
-entry metadata. A compatible worker can omit argument packet and method
-context construction when it needs neither. Unknown keys, classes and
-changed protocol state reenter live dispatch with the evaluated operands.
+Small fixed calls and calls using owned argument packets share the same
+recent-row key check. It uses already known dispatch classes and positive
+identity EQL keys over the required argument prefix. Packet calls retain
+optional, rest and keyword arguments for the ordinary arity and effective
+method checks. After a potentially polling check, the runtime verifies the
+versions, backing roots and depended-on keys before committing the plan.
+
+The runtime stores up to eight recent rows in flat Wasm arrays. Fixed
+selector hits leave their order alone. The backing lookup moves a matching
+row to the front or admits a history entry there, and replacing the backing
+history clears the rows. The fixed selector can use checked standard slot
+access or reuse direct entry metadata. A compatible worker can omit argument
+packet and method context construction when it needs neither. Unknown keys,
+classes and changed protocol state reenter live dispatch with the evaluated
+operands.
+
+When a generic has several warmed resident rows and the native compiler is
+ready, general application can generate a discriminator over the known
+classes and positive identity EQL operands. The generated Common Lisp
+function returns the backing entry as a hint. The runtime invokes it through
+ordinary application and checks the live cache state and nominated key
+before entering the effective method with the original arguments. A bounded
+process-local registry holds these selectors for their owning history and
+protocol epoch. The fixed ready shortcut can still commit directly.
 
 Owned metadata can cache normalized method keyword lists and validated
 generic property-spine shape. Queries preserve live METHOD-LAMBDA-LIST
