@@ -2394,13 +2394,11 @@
 ;; binding and admit its exact attached worker without polling or calling Lisp.
 (define-runtime-function $native-symbol-fixed-function
     (($name :nullable-object) ($count i32)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($value :nullable-object) ($body (ref $native-function)))
+  (:locals ($value :nullable-object) ($body (ref $native-function)))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (call $symbolp (local.get $name))))
-    (local.set $binding (call $function-binding (local.get $name)))
-    (br_if $miss (ref.is_null (local.get $binding)))
-    (local.set $value (call $function-binding-value (local.get $binding)))
+    (local.set $value (call $function-binding (local.get $name)))
     (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $value))))
     (local.set $body (ref.cast (ref $native-function) (local.get $value)))
     (br_if $miss (ref.test (ref $native-debug-function) (local.get $body)))

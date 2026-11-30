@@ -200,9 +200,11 @@ are explicit. Multiple-value groups have a distinct representation from
 primary values.
 
 Retained code packs block descriptors into a single byte string and uses
-an identity-keyed literal pool across the functions in a unit. The emitter
-can alias a private unmodified cell to its initializer register when the
-reads add no scoped type information. Uncaptured local exits can use
+an identity-keyed literal pool across the functions in a unit. For
+compiler-owned HIR, the emitter can alias a private unmodified cell
+to its initializer register. A read with its own scoped type information
+becomes a copy that carries the original metadata for native
+reconstruction. Uncaptured local exits can use
 direct transfers without allocating a runtime target, while preserving
 required environment restoration. Captured bindings and control targets
 retain their runtime representation. Public loading copies executable
@@ -700,7 +702,9 @@ all payload slots are already empty.
 Native, HIR and source references share a checked resolver for live
 function bindings, including bounded SETF names. Each mode retains its
 original lookup point and saved function objects retain identity after
-rebinding. The native fused lookup checks the physical types of the owner
+rebinding. Each live function index stores the current callable directly.
+Restoring an image validates the index storage and slots before publishing
+the roots. The native fused lookup checks the physical types of the owner
 and its literal pool before reading their fields. Failed type checks and
 out-of-range indices share the malformed-form path. Each successful lookup
 resolves the current literal through the live function bindings. Native
@@ -829,6 +833,14 @@ local initialized at its dominating argument check. Copy chains can share
 that local, while the original checked object remains available to other
 uses. Private raw cells need proofs for the initial value,
 each write and every relevant use, and reads retain independent snapshots.
+A strict counted loop can use the same executable proof for a private
+induction cell initialized to zero. The planner checks the loop's incoming
+edges and unique successor store, including that the store increments the
+snapshot tested by the loop condition. The cell carries i64 bits across
+iterations. A boxed observation materializes a Lisp integer, using an
+immediate when the value fits and a heap fixnum otherwise. Internal
+operations that require the heap representation retain their applicable
+lowering.
 Speed-oriented policy can also select guarded arithmetic or tiered storage
 for some private counters. The ordinary numeric path handles unsupported
 representations and overflow. Broad REAL declarations establish no

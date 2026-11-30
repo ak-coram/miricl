@@ -411,12 +411,8 @@
     (then (global.get $setf-bindings)) (else (global.get $function-bindings))))
   #@(call $symbol-index-get (local.get $table) (local.get $id)))
 
-(define-runtime-function $function-binding-value (($binding :nullable-object)) (:nullable-object)
-  #@(struct.get $obj $a (ref.cast (ref $obj)
-    (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
-
 (define-runtime-function $fdefinition (($name :nullable-object)) (:nullable-object)
-  (:locals ($symbol (ref $obj)) ($binding :nullable-object) ($value :nullable-object))
+  (:locals ($symbol (ref $obj)) ($value :nullable-object))
   #@(block $found
     (block $other
       (block $heap (result (ref $obj))
@@ -424,22 +420,18 @@
         (drop)
         (if (ref.is_null (local.get $name))
           (then
-            (local.set $binding (call $symbol-index-get (global.get $function-bindings) (i32.const 0)))
+            (local.set $value (call $symbol-index-get (global.get $function-bindings) (i32.const 0)))
             (br $found)))
         ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $name))) :malformed-form)
         (br $other))
       (local.set $symbol)
       (if (i32.eq (i32.and (struct.get $obj $tag (local.get $symbol)) (i32.const 63)) (i32.const 6))
         (then
-          (local.set $binding (call $symbol-index-get (global.get $function-bindings)
+          (local.set $value (call $symbol-index-get (global.get $function-bindings)
             (struct.get $obj $n (local.get $symbol))))
           (br $found))))
-    (local.set $binding (call $function-binding (local.get $name))))
-  ;; A binding can survive FMAKUNBOUND. Read the current value once.
-  #@(if (ref.test (ref $obj) (local.get $binding))
-    (then
-      (local.set $value (call $function-binding-value (local.get $binding)))
-      (if (i32.eqz (ref.is_null (local.get $value))) (then (return (local.get $value))))))
+    (local.set $value (call $function-binding (local.get $name))))
+  #@(if (i32.eqz (ref.is_null (local.get $value))) (then (return (local.get $value))))
   #@(global.set $undefined-name (local.get $name))
   (wat-fail :undefined-function)
   #@(unreachable))
@@ -471,10 +463,7 @@
       (i32.shl (i32.and (local.get $id) (i32.const 15)) (i32.const 1)))))
 
 (define-runtime-function $register-standard-function
-    (($name :nullable-object) ($value :nullable-object)) ()
-  (:locals ($id i32) ($setf i32))
-  #@(local.set $setf (i32.eqz (call $symbolp (local.get $name))))
-  #@(local.set $id (call $id (call $function-name-symbol (local.get $name))))
+    (($id i32) ($setf i32) ($value :nullable-object)) ()
   #@(if (i32.and (call $standard-function-flags (local.get $id))
       (i32.shl (i32.const 1) (local.get $setf)))
     (then (call $symbol-index-set
@@ -570,29 +559,24 @@
       (call $cons (call $symbol (local.get $id)) (ref.null eq)))))
 
 (define-runtime-function $store-function (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($standard-name :nullable-object) ($setf i32) ($table (ref $symbol-index)) ($id i32))
-  #@(call $invalidate-slot-access (local.get $name))
-  #@(local.set $standard-name (local.get $name))
+  (:locals ($symbol :nullable-object) ($setf i32) ($id i32))
+  #@(local.set $symbol (call $invalidate-slot-access (local.get $name)))
+  #@(local.set $setf (i32.eqz (ref.eq (local.get $name) (local.get $symbol))))
+  #@(local.set $id (call $id (local.get $symbol)))
   ;; Initializer closures acquire their global name when installed. Preserve
   ;; that name when the same function is subsequently installed as an alias.
   #@(if (ref.test (ref $native-function) (local.get $value))
     (then (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $value))))
       (then (struct.set $obj $c (ref.cast (ref $obj) (local.get $value)) (local.get $name))))))
-  #@(local.set $binding (call $function-binding (local.get $name)))
-  #@(if (ref.is_null (local.get $binding))
-      (then (if (i32.eq (call $tag (local.get $name)) (i32.const 7))
-                (then (local.set $setf (i32.const 1)) (local.set $name (call $car (call $cdr (local.get $name))))))
-            (local.set $binding (call $node (i32.const 9) (call $id (local.get $name))
-              (call $node (i32.const 11) (i32.const 0) (local.get $value) (ref.null eq) (ref.null eq))
-              (call $symbol (i32.const 1)) (ref.null eq)))
-            (local.set $id (call $id (local.get $name)))
-            (local.set $table (if (result (ref $symbol-index)) (local.get $setf)
-              (then (global.get $setf-bindings)) (else (global.get $function-bindings))))
-            (call $symbol-index-set (local.get $table) (local.get $id) (local.get $binding)))
-      (else (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (local.get $value))))
+  ;; A live slot holds the callable itself. NIL clears the slot and leaves
+  ;; any never-used sparse page unallocated.
+  #@(call $symbol-index-set
+    (if (result (ref $symbol-index)) (local.get $setf)
+      (then (global.get $setf-bindings)) (else (global.get $function-bindings)))
+    (local.get $id) (local.get $value))
   ;; Track actual installation, including source-to-native replacement and
   ;; ordinary-to-generic promotion. Never freeze a public binding on lookup.
-  #@(call $register-standard-function (local.get $standard-name) (local.get $value))
+  #@(call $register-standard-function (local.get $id) (local.get $setf) (local.get $value))
   #@(local.get $value))
 
 (define-runtime-function $set-fdefinition (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
@@ -606,11 +590,10 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-symbol-cl 'miricl-runtime:copy-symbol-value))))
 
 (define-runtime-function $copy-symbol (($x :nullable-object) ($properties :nullable-object)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($function :nullable-object))
+  (:locals ($function :nullable-object))
   #@(call $require-symbol (local.get $x))
   #@(if (i32.eqz (ref.is_null (local.get $properties)))
-    (then (local.set $binding (call $function-binding (local.get $x)))
-      (if (i32.eqz (ref.is_null (local.get $binding))) (then (local.set $function (call $function-binding-value (local.get $binding)))))))
+    (then (local.set $function (call $function-binding (local.get $x)))))
   #@(call $copy-symbol-cl (local.get $x) (local.get $properties) (local.get $function)))
 
 (defun $generated-name-cl ()
@@ -701,7 +684,7 @@
           (then (return (call $symbol (i32.const 1)))))))
       #@(local.set $value (call $function-binding (local.get $a)))
       #@(if (i32.eqz (ref.is_null (local.get $value)))
-          (then (return (call $bool (i32.eqz (ref.is_null (call $function-binding-value (local.get $value))))))))
+          (then (return (call $symbol (i32.const 1)))))
       #@(return (call $bool (i32.and (call $native-function-flags (call $id (local.get $a))) (i32.const 12))))))
   (wat-fail :undefined-function)
   #@(ref.null eq))
@@ -836,7 +819,7 @@
   ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
-  ($function-binding) ($function-binding-value) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
+  ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)
   ($initialize-symbol-functions))

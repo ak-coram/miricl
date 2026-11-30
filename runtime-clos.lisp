@@ -805,7 +805,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%invalidate-slot-access)))
     (then ,(wat-arity 0 1)
       (if (ref.is_null (local.get $args)) (then (return (global.get $slot-access-token))))
-      (call $invalidate-slot-access (call $car (local.get $args)))
+      (drop (call $invalidate-slot-access (call $car (local.get $args))))
       (call $clear-values) (return (ref.null eq))))
   #@(if (i32.le_u (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%js-available)))
         (i32.const ,(- (clos-primitive-op (second (car (last *native-javascript-functions*))))

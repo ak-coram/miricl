@@ -63,7 +63,7 @@
   #@(local.set $scan (call $cdr (local.get $args)))
   #@(local.set $function (call $car (local.get $scan)))
   #@(if (i32.and (i32.eqz (ref.is_null (local.get $function))) (i32.ne (call $tag (local.get $function)) (i32.const 8)))
-    (then (drop (call $function-binding (local.get $function)))))
+    (then (drop (call $function-name-symbol (local.get $function)))))
   #@(local.set $scan (call $cdr (local.get $scan)))
   #@(local.set $priority (if (result (ref null eq)) (ref.is_null (local.get $scan))
     (then (call $int (i32.const 0))) (else (call $car (local.get $scan)))))

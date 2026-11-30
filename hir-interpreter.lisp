@@ -72,39 +72,42 @@
                     (list (hir-code-name (hir-binding-name identity)) (if (hir-binding-local identity) 1 0))
                     (list (hir-target-name identity) 2))) 'simple-vector)))
 
-(defun hir-code-cell-aliases (function captured)
-  ;; Prove from actual uses, not mutable record flags, that a cell has no
-  ;; observable identity and never changes. Typed reads may carry a stronger
-  ;; scoped assertion; retain those rather than moving that fact to its input.
+(defun hir-code-cell-aliases (function captured scoped-copies-p)
+  ;; Prove from actual uses that a cell has no observable identity and
+  ;; never changes. Retain each stronger scoped assertion at its read.
   (let* ((count (hir-function-value-count function))
          (candidates (make-array count :initial-element nil))
-         (reads (make-array count :initial-element nil))
          (aliases (make-array count :initial-element -1)))
     (when (>= (hir-function-debug-level function) 3) (return-from hir-code-cell-aliases aliases))
     (dolist (value (hir-function-values function))
       (let ((producer (hir-value-producer value)))
         (when (and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :cell-new)
+                   (eq (hir-value-kind value) :single)
+                   (eq (hir-value-kind (first (hir-instruction-inputs producer))) :single)
                    (not (gethash value captured)))
           (setf (svref candidates (hir-value-id value)) t))))
     (dolist (block (hir-function-blocks function))
       (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-        (loop for input in (hir-instruction-inputs instruction) for position from 0 do
-          (let ((id (hir-value-id input)))
-            (if (and (zerop position) (eq (hir-instruction-opcode instruction) :cell-read))
-                (push instruction (svref reads id))
-                (setf (svref candidates id) nil))))))
+        (let ((output (hir-instruction-output instruction)))
+          (loop for input in (hir-instruction-inputs instruction) for position from 0 do
+            (unless (and (zerop position) (eq (hir-instruction-opcode instruction) :cell-read)
+                         output (eq (hir-value-kind output) :single))
+              (setf (svref candidates (hir-value-id input)) nil))))))
     (dolist (value (hir-function-values function))
-      (let ((id (hir-value-id value)))
-        (when (svref candidates id)
-          (let* ((initial (first (hir-instruction-inputs (hir-value-producer value))))
-                 (initial-type (hir-value-type initial)) (all t))
-            (dolist (read (svref reads id))
-              (let ((output (hir-instruction-output read)))
-                (if (and output (not (hir-value-declaration output))
-                         (or (eq (hir-value-type output) t) (equal (hir-value-type output) initial-type)))
-                    (setf (svref aliases (hir-value-id output)) (hir-value-id initial))
-                    (setq all nil))))
-            (when all (setf (svref aliases id) (hir-value-id initial)))))))
+      (let ((producer (hir-value-producer value)) (id (hir-value-id value)))
+        (cond ((eq (svref candidates id) t)
+               (setf (svref aliases id) (hir-value-id (first (hir-instruction-inputs producer)))))
+              ((and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :cell-read))
+               (let* ((cell (first (hir-instruction-inputs producer))) (cell-id (hir-value-id cell)))
+                 (when (svref candidates cell-id)
+                   (let ((initial (first (hir-instruction-inputs (hir-value-producer cell)))))
+                     (cond ((and (not (hir-value-declaration value))
+                                 (or (eq (hir-value-type value) t)
+                                     (equal (hir-value-type value) (hir-value-type initial))))
+                            (setf (svref aliases id) (hir-value-id initial)))
+                           ((not scoped-copies-p)
+                            (setf (svref candidates cell-id) :keep-cell
+                                  (svref aliases cell-id) -1))))))))))
     aliases))
 
 (defun hir-code-register (value plans)
@@ -174,9 +177,11 @@
   "Emit a portable wire payload from caller-owned HIR."
   (declare (optimize (safety 3)))
   (verify-hir unit)
-  (emit-hir-code-checked unit))
+  ;; Retain scoped reads of caller-owned cells. The compiler-free frontend
+  ;; does not carry the native dominance verifier for arbitrary HIR graphs.
+  (emit-hir-code-checked unit nil nil nil))
 
-(defun emit-hir-code-checked (unit &optional executable-p file-references)
+(defun emit-hir-code-checked (unit &optional executable-p file-references (scoped-copies-p t))
   ;; UNIT is exclusively compiler-owned or has just crossed a checked public
   ;; boundary. Executable descriptors never escape through the wire API.
   (let* ((functions (hir-unit-functions unit)) (indices (make-hash-table :test 'eq))
@@ -194,7 +199,7 @@
         (setf (gethash (if (%hir-binding-p identity) (hir-binding-cell identity)
                           (hir-target-token identity)) captured) t)))
     (dolist (function functions)
-      (let* ((aliases (hir-code-cell-aliases function captured))
+      (let* ((aliases (hir-code-cell-aliases function captured scoped-copies-p))
              (single (hir-code-single-calls function))
              (registers (make-array (length aliases) :initial-element -1)) (count 0))
         (hir-code-scope-aliases function captured aliases)
@@ -215,7 +220,8 @@
                  (if found index (setf (gethash object literal-indices) (vector-push-extend object literals)))))
              (register (value) (hir-code-register value plans))
              (block-code (block function)
-               (let ((bytes (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)))
+               (let ((bytes (make-array 0 :element-type 'character :adjustable t :fill-pointer 0))
+                     (aliases (svref (gethash function plans) 0)))
                  (labels ((word (n)
                             (unless (typep n '(unsigned-byte 31)) (hir-code-error n "operand exceeds 31 bits"))
                             (loop (vector-push-extend (code-char (logior (logand n 127) (if (> n 127) 128 0))) bytes)
@@ -225,6 +231,14 @@
                             (inputs (hir-instruction-inputs instruction))
                             (output (hir-instruction-output instruction))
                             (attributes (hir-instruction-attributes instruction))
+                            ;; An aliased cell's register supplies the initializer.
+                            ;; The copy keeps the read's result and scoped safety.
+                            (opcode (if (and (eq opcode :cell-read)
+                                             (>= (svref aliases (hir-value-id (first inputs))) 0)
+                                             (let ((producer (hir-value-producer (first inputs))))
+                                               (and (%hir-instruction-p producer)
+                                                    (eq (hir-instruction-opcode producer) :cell-new))))
+                                        :copy opcode))
                             (local-exit (and (eq opcode :block-return) attributes
                               (>= (svref (svref (gethash (hir-value-owner (second inputs)) plans) 0)
                                          (hir-value-id (second inputs))) 0)))

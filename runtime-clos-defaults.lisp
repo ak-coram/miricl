@@ -636,17 +636,18 @@
   #@(call $constructor-plan-build (local.get $class) (local.get $initargs) (local.get $object))
   #@(local.get $object))
 
-(define-runtime-function $invalidate-slot-access (($name :nullable-object)) ()
-  (:locals ($id i32))
+(define-runtime-function $invalidate-slot-access (($name :nullable-object)) (:nullable-object)
+  (:locals ($symbol :nullable-object) ($id i32))
   #@(if (ref.eq (local.get $name) (call $symbol (i32.const 1)))
-    (then (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq))) (return)))
-  #@(local.set $id (call $id (call $function-name-symbol (local.get $name))))
+    (then (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq))) (return (local.get $name))))
+  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
+  #@(local.set $id (call $id (local.get $symbol)))
   (wat-symbol-case #@(local.get $id)
     ((class-slots class-finalized-p slot-definition-name slot-definition-allocation
       slot-definition-type slot-value-using-class compute-applicable-methods
       compute-effective-method compute-discriminating-function method-lambda-list)
       #@(global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq)))))
-  #@(nop))
+  #@(local.get $symbol))
 
 (define-runtime-function $slot-protocols-standard-p
     (($class :nullable-object) ($object :nullable-object) ($slot :nullable-object)) (i32)
@@ -859,8 +860,6 @@
     #@(local.set $entry (call $car (local.get $scan)))
     #@(local.set $name (call $car (local.get $entry)))
     #@(local.set $function (call $function-binding (local.get $name)))
-    #@(if (ref.is_null (local.get $function)) (then (return (i32.const 0))))
-    #@(local.set $function (call $function-binding-value (local.get $function)))
     #@(if (ref.is_null (local.get $function)) (then (return (i32.const 0))))
     #@(if (i32.eqz (ref.eq (local.get $function) (call $car (call $cdr (local.get $entry)))))
       (then (return (i32.const 0))))

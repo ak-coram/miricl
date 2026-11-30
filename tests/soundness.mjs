@@ -2713,6 +2713,14 @@ try {
       (block (first (hir-function-blocks function)))
       (instruction (first (hir-block-instructions block))))
     ${mutation} (${consumer} unit))`, reason);
+  reject(`(let* ((unit (lower-source-to-hir
+        '(lambda (value) (let ((context-value value))
+                          (declare (special context-value)) context-value))))
+      (function (first (hir-unit-functions unit)))
+      (bind (find :dynamic-bind (hir-block-instructions (hir-function-entry function))
+                  :key (lambda (instruction) (hir-instruction-opcode instruction)))))
+    (setf (hir-value-kind (hir-instruction-output bind)) :single)
+    (emit-hir-code unit))`, /must produce a dynamic environment/);
   // Type inference and native scalar admission depend on dominating definitions.
   for (const consumer of ['emit-native-module', 'infer-hir-types'])
     reject(`(let* ((unit (lower-source-to-hir '(lambda () (values 7 9))))
@@ -3036,6 +3044,32 @@ try {
       (list (load-hir-code exported) (compile-native-hir exported)
             (compile-native-hir (emit-hir-code rebuilt)))))`);
   console.log('Soundness: retained code preserves parallel loop transfers, effects and values, and rejects malformed metadata with recovery.');
+
+  // Lower without the native optimizer to exercise the portable emitter used
+  // by COMPILE-FILE. The callback changes the captured original between reads.
+  check(`(let* ((wire (emit-hir-code-checked (lower-source-to-hir
+        '(lambda (x typed callback)
+           (declare (optimize (safety 1) (debug 1)))
+           (let ((snapshot x))
+             (if typed
+                 (locally (declare (fixnum snapshot))
+                   (values snapshot (funcall callback (lambda (next) (setq x next)))
+                           snapshot x (1+ snapshot)))
+                 (values snapshot x)))))))
+      (exported (copy-hir-code (validate-hir-code wire)))
+      (rebuilt (hir-code-to-unit exported)))
+    (every (lambda (function)
+      (let ((updates 0))
+        (flet ((update (write)
+                 (incf updates) (funcall write :replacement) (values :updated :extra)))
+          (and (equal (multiple-value-list (funcall function :outside nil #'update))
+                      '(:outside :outside))
+               (zerop updates)
+               (equal (multiple-value-list (funcall function 41 t #'update))
+                      '(41 :updated 41 :replacement 42))
+               (= updates 1)))))
+      (list (load-hir-code exported) (compile-native-hir exported)
+            (compile-native-hir (emit-hir-code rebuilt)))))`);
 
   // Shared branch tails must remain valid through public retained-code
   // validation and reconstruction, including definitions no longer executed.

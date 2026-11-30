@@ -86,17 +86,78 @@
 (defun core-field-variable (index)
   (make-symbol (format nil "$value~D" index)))
 
-(defun core-root-functions ()
+(defun core-root-functions (layouts)
   (assert (= (length *core-root-names*) (length *core-roots*)))
-  (let* ((roots (reverse *core-roots*)) (types (mapcar #'second roots)))
-    `((func (export ,(concatenate 'string "core-roots:" (core-field-signature types)))
+  (let* ((roots (reverse *core-roots*))
+         (types (mapcar #'second roots))
+         (bindings (mapcar (lambda (name) (position name roots :key #'first :test #'string-equal))
+                           '($function-bindings $setf-bindings
+                             $standard-function-bindings $standard-setf-bindings)))
+         (binding-layout (append
+                           (mapcar (lambda (name) (position name layouts :key #'car :test #'string-equal))
+                                   '($symbol-index $objects $object-pages))
+                           bindings)))
+    `((func $core-callable-slots-valid (param $slots (ref $objects)) (result i32)
+        (local $index i32) (local $value (ref null eq))
+        (block $done (loop $next
+          (br_if $done (i32.eq (local.get $index) (array.len (local.get $slots))))
+          (local.set $value (array.get $objects (local.get $slots) (local.get $index)))
+          (if (i32.eqz (ref.is_null (local.get $value)))
+            (then
+              (if (i32.eqz (ref.test (ref $obj) (local.get $value)))
+                (then (return (i32.const 0))))
+              (if (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $value)))
+                                    (i32.const 63)) (i32.const 8))
+                (then (return (i32.const 0))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $next)))
+        (i32.const 1))
+      (func $core-function-index-valid (param $root (ref $symbol-index)) (result i32)
+        (local $dense (ref $objects)) (local $pages (ref $object-pages))
+        (local $page (ref null $objects)) (local $index i32)
+        (local.set $dense (struct.get $symbol-index $dense (local.get $root)))
+        (if (i32.ne (array.len (local.get $dense)) (i32.const ,(length *runtime-symbols*)))
+          (then (return (i32.const 0))))
+        (if (i32.eqz (call $core-callable-slots-valid (local.get $dense)))
+          (then (return (i32.const 0))))
+        (local.set $pages (struct.get $symbol-index $pages (local.get $root)))
+        (block $done (loop $next
+          (br_if $done (i32.eq (local.get $index) (array.len (local.get $pages))))
+          (local.set $page (array.get $object-pages (local.get $pages) (local.get $index)))
+          (if (i32.eqz (ref.is_null (local.get $page)))
+            (then
+              (if (i32.ne (array.len (local.get $page)) (i32.const 256))
+                (then (return (i32.const 0))))
+              (if (i32.eqz (call $core-callable-slots-valid (ref.as_non_null (local.get $page))))
+                (then (return (i32.const 0))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $next)))
+        (i32.const 1))
+      (func (export "core-function-binding-layout") (result ,@(mapcar (constantly 'i32) binding-layout))
+        ,@(loop for index in binding-layout collect `(i32.const ,index)))
+      (func (export ,(concatenate 'string "core-roots:" (core-field-signature types)))
         (result ,@(mapcar #'core-external-type types))
         ,@(loop for (name type) in roots collect (core-field-read type `(global.get ,name))))
       (func (export "core-set-roots")
         ,@(loop for type in types for index from 0
                 collect `(param ,(core-field-variable index) ,(core-external-type type)))
+        (result i32)
+        ;; A nonzero result identifies the rejected root. All checks precede
+        ;; publication, including when the core entry is called directly.
+        ,@(loop for type in types for index from 0 when (eql #\r (core-field-code type))
+                collect `(if (i32.eqz (ref.test ,type (any.convert_extern
+                                           (local.get ,(core-field-variable index)))))
+                           (then (return (i32.const ,(1+ index))))))
+        ,@(loop for index in bindings
+                collect `(if (i32.eqz (call $core-function-index-valid
+                              ,(core-field-write '(ref $symbol-index)
+                                                 `(local.get ,(core-field-variable index)))))
+                           (then (return (i32.const ,(1+ index))))))
         ,@(loop for (name type) in roots for index from 0
-                collect `(global.set ,name ,(core-field-write type `(local.get ,(core-field-variable index)))))))))
+                collect `(global.set ,name ,(core-field-write type `(local.get ,(core-field-variable index)))))
+        ;; Warm slot plans refer to the previous live protocol bindings.
+        (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq)))
+        (i32.const 0)))))
 
 ;; The image wire stores each SIMD block as two little-endian i64 words.
 ;; v128 never crosses the JavaScript calling convention.
@@ -195,7 +256,7 @@
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
     (runtime-wat-forms
       (append
-        (core-root-functions)
+        (core-root-functions types)
         `((global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
           (export "core-vector-type" (global $core-vector-type))
           (func (export "core-vector-word") (param $data externref) (result i32)

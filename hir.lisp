@@ -2281,6 +2281,10 @@ global definitions. Internal calls refer to this group's lexical definitions."
                (unless (and (hir-instruction-output object)
                             (eq (hir-value-kind (hir-instruction-output object)) :single))
                  (compiler-input-fail "HIR dynamic rest" object "requires a single-value output")))
+             (when (member opcode '(:dynamic-bind :block-environment))
+               (unless (and (hir-instruction-output object)
+                            (eq (hir-value-kind (hir-instruction-output object)) :dynamic))
+                 (compiler-input-fail "HIR environment" opcode "instruction must produce a dynamic environment")))
              (case opcode
                (:call
                 (unless (or (null attributes) (equal attributes '(:speed)))

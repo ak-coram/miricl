@@ -154,3 +154,60 @@
        (edge most-positive-fixnum))
   (assert (equal (multiple-value-list (funcall worker (- edge 1) (+ edge 4)))
                  (list (+ (* 3 edge) 3) (+ edge 3)))))
+
+;; A checked bound applies to the successor and the body observations.
+;; Nonpositive bounds still evaluate the result form with the initial index.
+(dolist (form '((dotimes (index limit (values index :complete))
+                  (declare (type fixnum index))
+                  (funcall visit index))
+                (do ((index 0 (1+ index)))
+                    ((>= index limit) (values index :complete))
+                  (declare (type fixnum index))
+                  (funcall visit index))
+                (let ((index 0))
+                  (declare (type fixnum index))
+                  (loop :while (< index limit)
+                        :do (funcall visit index) (setq index (1+ index)))
+                  (values index :complete))))
+  (let ((worker (compile-native
+                 `(lambda (limit visit)
+                    (declare (type fixnum limit)
+                             (optimize (speed 1) (space 2) (safety 1) (debug 1)))
+                    ,form))))
+    (dolist (limit '(-2 0 5))
+      (let ((seen nil) (trips (max 0 limit)))
+        (assert (equal (multiple-value-list (funcall worker limit (lambda (index) (push index seen))))
+                       (list trips :complete)))
+        (assert (equal (nreverse seen) (loop :for index :below trips :collect index)))))))
+
+;; The early exit observes the current snapshot and its own result group.
+(let ((worker (compile-native
+               '(lambda (limit visit)
+                  (declare (type fixnum limit))
+                  (dotimes (index limit (values index :complete))
+                    (declare (type fixnum index))
+                    (when (funcall visit index)
+                      (return (values index :stopped 3)))))))
+      (seen nil))
+  (assert (equal (multiple-value-list
+                  (funcall worker 10 (lambda (index) (push index seen) (= index 2))))
+                 '(2 :stopped 3)))
+  (assert (equal (nreverse seen) '(0 1 2))))
+
+;; Parallel updates keep the old index available on both sides of the
+;; immediate integer limit and at the maximum target fixnum.
+(dolist (limit (list 1073741826 most-positive-fixnum))
+  (let* ((start (- limit 4))
+         (worker (compile-native
+                  `(lambda (limit visit)
+                     (declare (type fixnum limit))
+                     (do ((index ,start (1+ index)) (previous nil index))
+                         ((>= index limit) (values index previous))
+                       (funcall visit index previous)))))
+         (seen nil))
+    (assert (equal (multiple-value-list
+                    (funcall worker limit (lambda (index previous) (push (list index previous) seen))))
+                   (list limit (1- limit))))
+    (assert (equal (nreverse seen)
+                   (loop :for index :from start :below limit
+                         :collect (list index (unless (= index start) (1- index))))))))

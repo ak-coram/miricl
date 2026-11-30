@@ -12,6 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
+const coreImageVersion = 0;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -23,21 +24,79 @@ const section = (bytes, name, payload) => {
   output.set(bytes); output.set(prefix, bytes.length); output.set(body, bytes.length + prefix.length);
   return output;
 };
+const singleObjectImage = (vm, bytes, type, fields) => {
+  const roots = Object.keys(vm.vm).find(name => name.startsWith('core-roots:')).split(':')[1];
+  return section(bytes, 'miricl.core', Uint8Array.from([
+    ...word(coreImageVersion), ...Array.from(roots, () => 0), 1, 0, 0, 0,
+    ...word(0), ...word(type), ...fields,
+  ]));
+};
 // Exercise the current image graph boundary independently of the outer Wasm
 // validator. A runtime-owned layout supplies an immutable reference field.
 const malformedImmutableImage = (vm, bytes, reference) => {
-  const roots = Object.keys(vm.vm).find(name => name.startsWith('core-roots:')).split(':')[1];
-  const type = Object.keys(vm.vm).map(name => name.split(':')).find(([kind, , signature]) =>
-    kind === 'core-read' && signature?.includes('r') && !signature.includes('e'));
+  const [indexType] = vm.vm['core-function-binding-layout']();
+  const type = Object.keys(vm.vm).map(name => name.split(':')).find(([kind, id, signature]) =>
+    kind === 'core-read' && Number(id) !== indexType && signature?.includes('r') && !signature.includes('e'));
   assert.ok(type, 'The runtime exposes an immutable reference layout.');
   const slot = type[2].indexOf('r');
-  const count = new Uint8Array(4); new DataView(count.buffer).setUint32(0, 1, true);
   // References are relative to object 1: 2 encodes itself; 6 encodes object 2.
-  return section(bytes, 'miricl.core', Uint8Array.from([
-    ...word(3), ...Array.from(roots, () => 0), ...count,
-    ...word(0), ...word(Number(type[1])), ...word(2 ** slot), ...word(reference),
-  ]));
+  return singleObjectImage(vm, bytes, Number(type[1]), [...word(2 ** slot), ...word(reference)]);
 };
+const checkBindings = vm => assert.equal(vm.evaluate('(check-image-function-bindings)', {eof: true}).output, 'T\n');
+
+async function rejectMalformedFunctionIndexes(vm, original) {
+  const core = vm.vm;
+  const [indexType, slotsType, pagesType, ordinary, setter] =
+    core['core-function-binding-layout']();
+  // A non-NIL immediate is not typed index storage or a typed directory page.
+  await assert.rejects(loadMiricl(singleObjectImage(vm, original, indexType, [3, 1, 1])),
+    /Invalid symbol index storage/u);
+  const readRoots = core[Object.keys(core).find(name => name.startsWith('core-roots:'))];
+  const readIndex = core[Object.keys(core).find(name => name.startsWith(`core-read:${indexType}:`))];
+  const arrayLength = (type, object) => core[`core-array:${type}:r`](object);
+  const roots = readRoots();
+  const [dense, pages] = readIndex(roots[setter]);
+  for (const type of new Set([pagesType, core['core-object-type'](pages)])) {
+    await assert.rejects(loadMiricl(singleObjectImage(vm, original, type, [1, 1])),
+      /Invalid symbol index page/u);
+  }
+  const [ordinaryDense, ordinaryPages] = readIndex(roots[ordinary]);
+  const makeIndex = (dense, pages) => {
+    const index = core[`core-new:${indexType}`](dense);
+    core[`core-set:${indexType}`](index, pages);
+    return index;
+  };
+  const readPage = slot => core[`core-read:${pagesType}`](pages, slot);
+  const writePage = (slot, value) => core[`core-set:${pagesType}`](pages, slot, value);
+  const slots = Array.from({length: arrayLength(pagesType, pages)}, (_, slot) => slot);
+  const occupied = slots.find(slot => readPage(slot) !== null), empty = slots.find(slot => readPage(slot) === null);
+  assert.ok(occupied !== undefined && empty !== undefined, 'The SETF fixture occupies a sparse page.');
+  const page = readPage(occupied);
+  const shortDense = core[`core-new:${slotsType}`](arrayLength(slotsType, dense) - 1);
+  const shortPage = core[`core-new:${slotsType}`](arrayLength(slotsType, page) - 1);
+  const privateValue = core[`core-new:${slotsType}`](0);
+  const alternate = makeIndex(ordinaryDense, ordinaryPages);
+  for (const malformed of [null, privateValue, makeIndex(shortDense, pages)]) {
+    const incoming = roots.slice();
+    incoming[ordinary] = alternate;
+    incoming[setter] = malformed;
+    assert.equal(core['core-set-roots'](...incoming), setter + 1);
+    assert.equal(readRoots()[ordinary], roots[ordinary], 'Rejected roots are unpublished.');
+    checkBindings(vm);
+  }
+  const originalValue = core[`core-read:${slotsType}`](dense, 0);
+  const writeDense = value => core[`core-set:${slotsType}`](dense, 0, value);
+  for (const [poison, recover, message] of [
+    [() => writePage(empty, page), () => writePage(empty, null), /Aliased SETF function binding storage/u],
+    [() => writePage(occupied, shortPage), () => writePage(occupied, page), /Invalid SETF function bindings/u],
+    [() => writeDense(privateValue), () => writeDense(originalValue), /Invalid SETF function bindings/u],
+  ]) {
+    let saved;
+    try {poison(); saved = vm.saveImage();} finally {recover();}
+    await assert.rejects(loadMiricl(saved), message);
+    checkBindings(vm);
+  }
+}
 async function rejectAliasedHashImages(vm) {
   vm.evaluate(`(progn
     (defparameter *hash-image-alias-fixture*
@@ -142,6 +201,7 @@ async function rejectAliasedHashImages(vm) {
   }
 }
 const header = Uint8Array.from([0,97,115,109,1,0,0,0]);
+const functionBindings = await fs.readFile(new URL('../fixtures/image-function-bindings.lisp', import.meta.url), 'utf8');
 const fake = gzipSync('export const Miricl = {instantiate() {return {};}}');
 await assert.rejects(getMiriclAdapter(header), /embedded MIRICL JavaScript adapter/u);
 await assert.rejects(getMiriclAdapter(section(section(header, sectionName, fake), sectionName, fake)), /one embedded/u);
@@ -169,6 +229,8 @@ for (const filename of [image, scripting]) {
     assert.equal(typeof vm.adapter.Miricl, 'function');
     assert.throws(() => vm.evaluate('(error "embedded adapter error")'), vm.adapter.MiriclError);
     assert.equal(vm.evaluate('(+ 19 23)').output, '42\n', 'Lisp errors leave the loaded image usable.');
+    await vm.evaluateAsync(functionBindings, {eof: true});
+    checkBindings(vm);
     vm.evaluate(`(progn (defparameter *embedded-image-value* 42)
       (defparameter *embedded-image-key* (list :retained-key))
       (defparameter *embedded-image-graph*
@@ -204,6 +266,7 @@ for (const filename of [image, scripting]) {
       const fixture = await fs.readFile(new URL('../fixtures/fasl-load-context.lisp', import.meta.url), 'utf8');
       assert.equal((await vm.evaluateAsync(fixture, {eof: true})).output, 'T\n',
         'Nested compiled LOAD preserves the outer reconstruction context and shared literal graph.');
+      await rejectMalformedFunctionIndexes(vm, original);
       await rejectAliasedHashImages(vm);
     }
     for (const reference of [2, 6]) {
@@ -216,6 +279,7 @@ for (const filename of [image, scripting]) {
       'Saving retains the matching adapter without duplicating it.');
     vm.close(); vm = null;
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    checkBindings(vm);
     if (filename === image)
       assert.equal(vm.evaluate(`(let ((pair (svref *hash-image-alias-fixture* 4)))
         (and (= (car pair) -1) (eq (cdr pair) *embedded-image-key*)))`).output, 'T\n',
