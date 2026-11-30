@@ -21,6 +21,7 @@ const files = new Map([
 ]);
 const directories = new Set(['', 'host', 'host/nested', 'host/empty']);
 const requests = [], delayed = new Set();
+let onDelayedRequest;
 let aborted = 0, unixTime = 1700000000;
 globalThis.fetch = async (url, {signal}) => {
   const match = new URL(url).pathname.match(/^\/__miricl__\/fs\/(stat|read|list)\/(.*)$/u);
@@ -33,6 +34,7 @@ globalThis.fetch = async (url, {signal}) => {
     signal.addEventListener('abort', () => {
       clearTimeout(timer); aborted++; reject(new Error('Aborted'));
     }, {once: true});
+    onDelayedRequest?.();
   });
   if (!files.has(name) && !directories.has(name)) return new Response(null, {status: 404});
   if (operation === 'read') return new Response(files.get(name));
@@ -123,10 +125,10 @@ try {
   delayed.clear();
   await check(`(= (miricl-threads:join-thread (miricl-threads:make-thread (lambda () 42))) 42)`);
   delayed.add('host/main.lisp');
-  const closing = check('(handler-case (probe-file "host/main.lisp") (file-error () t))');
-  const closeTimer = setTimeout(() => provider.close(), 10);
-  await closing;
-  clearTimeout(closeTimer);
+  // Close while the mock fetch is pending, after the provider's service call returns.
+  onDelayedRequest = () => queueMicrotask(() => provider.close());
+  await check('(handler-case (probe-file "host/main.lisp") (file-error () t))');
+  onDelayedRequest = undefined;
   assert.equal(provider.requests.size, 0);
   assert.equal(vm.vm['filesystem-services'].get(0), null);
   await check('(null (probe-file "host/main.lisp"))');

@@ -1712,6 +1712,15 @@ optional, rest and keyword arguments for the ordinary arity and effective
 method checks. After a potentially polling check, the runtime verifies the
 versions, backing roots and depended-on keys before committing the plan.
 
+The dispatch profile marks argument positions across the generic function's
+methods. A hit checks each marked class position, even when one operand
+determines the most specific primary method. Omitting another position
+would require establishing that it cannot affect keyword acceptance or
+the observable effective method, including auxiliary methods and the
+next-method chain. A negative EQL lookup uses the backing dispatch path,
+which can reuse a cached selection without recomputing the applicable
+methods.
+
 The runtime stores up to eight recent rows in flat Wasm arrays. Fixed
 selector hits leave their order alone. The backing lookup moves a matching
 row to the front or admits a history entry there, and replacing the backing
@@ -1720,6 +1729,29 @@ access or reuse direct entry metadata. A compatible worker can omit argument
 packet and method context construction when it needs neither. Unknown keys,
 classes and changed protocol state reenter live dispatch with the evaluated
 operands.
+
+For a single primary method whose adapter accepts the original arguments,
+a short fixed call can pass the selected method and all its operands to
+the ordinary method invoker. This preserves the dynamic next-method
+context, callbacks, nonlocal cleanup and all returned values. A scalar
+caller that omitted a boxed operand first materializes the argument and
+reenters dispatch. Other interpreted adapters can still match a row's
+key and require the ordinary dispatcher to select that row again.
+Checking entry eligibility earlier could avoid repeated key tests,
+provided the check observes the current method adapter and still admits
+the runtime's native accessor plans.
+
+A positive EQL specializer can identify a method before the first call
+with its literal. Reusing an effective method from the definition alone
+also requires the other specializers, argument precedence, combination
+and prevailing dispatch protocols to determine the same invocation.
+For example, a dense integer position can select a column of methods
+whose second position specializes on classes. The receiver's current
+class precedence list still orders the methods in that column, including
+those available to CALL-NEXT-METHOD. A method edit can replace the
+column's entries, and a class or protocol edit can change how they are
+used. A saved image must reestablish any runtime authority used to skip
+these checks.
 
 On an applicability-cache miss, the default protocol can use a shared
 native selector for a bounded set of methods and required arguments.

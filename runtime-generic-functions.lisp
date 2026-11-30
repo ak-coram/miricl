@@ -1024,8 +1024,19 @@
               (local.set $function (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method)))
                 ,(clos-library-reference :function))))
               (br_if $row-miss (i32.eqz (ref.test (ref $direct-function) (local.get $function))))
-              (br_if $row-miss (i32.ne (struct.get $direct-function $mode
-                (ref.cast (ref $direct-function) (local.get $function))) (i32.const 18)))
+              (if (i32.ne (struct.get $direct-function $mode
+                    (ref.cast (ref $direct-function) (local.get $function))) (i32.const 18))
+                (then
+                  ;; A promoted or original-arguments primary still needs its
+                  ;; dynamic method context. Retain the selected method and
+                  ;; let INVOKE-METHOD enter the actual adapter with all args.
+                  (br_if $row-miss (i32.ne (local.get $target-mode) (i32.const 8)))
+                  (br_if $row-miss (local.get $omitted))
+                  (br_if $row-miss (i32.eqz (i32.or
+                    (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))) (i32.const 10))
+                    (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))) (i32.const 17)))))
+                  (local.set $function (ref.null eq))
+                  (br $target-ready)))
               (local.set $function (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function))))))
           (br_if $row-miss (i32.eqz (ref.test (ref $native-function) (local.get $function))))
           (local.set $body (ref.cast (ref $native-function) (local.get $function)))
@@ -1094,10 +1105,22 @@
      ($c :nullable-object) ($selected (ref $direct-function)) ($function :nullable-object)
      ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)) (:nullable-object)
   (:locals ($body (ref $native-function)) ($context :nullable-object))
-  ;; A NIL body denotes one of the already-proved scalar plan modes4/15/16.
+  ;; A method without a direct native body uses ordinary method invocation.
+  ;; The bounded fixed operands form an owned packet before any callback.
   #@(if (ref.is_null (local.get $function))
-    (then (return (call $generic-recent-scalar-call
-      (local.get $selected) (local.get $a) (local.get $b)))))
+    (then
+      (if (i32.eqz (ref.is_null (local.get $method)))
+        (then (return_call $invoke-method (local.get $gf) (local.get $method) (local.get $rest)
+          (if (result (ref $objects)) (i32.eq (local.get $count) (i32.const 1))
+            (then (array.new_fixed $objects 1 (local.get $a)))
+            (else (if (result (ref $objects)) (i32.eq (local.get $count) (i32.const 2))
+              (then (array.new_fixed $objects 2 (local.get $a) (local.get $b)))
+              (else (if (result (ref $objects)) (local.get $count)
+                (then (array.new_fixed $objects 3 (local.get $a) (local.get $b) (local.get $c)))
+                (else (array.new_fixed $objects 0)))))))
+          (local.get $next) (i32.const 0))))
+      (return (call $generic-recent-scalar-call
+        (local.get $selected) (local.get $a) (local.get $b)))))
   #@(local.set $body (ref.cast (ref $native-function) (local.get $function)))
   #@(local.set $context (call $generic-recent-context (local.get $gf) (local.get $body)
     (local.get $method) (local.get $rest) (local.get $next) (local.get $count)

@@ -2058,21 +2058,21 @@
       (local.get $a) (local.get $b) (local.get $c) (ref.null eq) (i32.const 0))
     (local.set $next) (local.set $rest) (local.set $method)
     (local.set $body-object) (local.set $selected)
-    ;; Native methods enter their direct worker in tail position. Scalar plans
-    ;; share their existing executor; other cases keep ordinary APPLY.
-    ;; Callbacks within scalar operations have no added TCO guarantee.
+    ;; Native methods enter their direct worker in tail position. Other
+    ;; committed plans share the fixed executor and its callback behavior.
     (br_if $ordinary (ref.is_null (local.get $selected)))
     (if (ref.is_null (local.get $body-object))
       (then
-        ;; A committed scalar plan needs neither a second probe nor APPLY.
         ;; Match native tail entry's frame/value contract before callbacks.
         (if (global.get $backtrace-depth)
           (then (array.set $objects (global.get $backtrace-frames)
             (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
             (local.get $gf))))
         (call $clear-values)
-        (return (extern.convert_any (call $generic-recent-scalar-call
-          (ref.cast (ref $direct-function) (local.get $selected)) (local.get $a) (local.get $b))))))
+        (return (extern.convert_any (call $generic-recent-invoke-ready
+          (local.get $gf) (local.get $count) (local.get $a) (local.get $b) (local.get $c)
+          (ref.cast (ref $direct-function) (local.get $selected)) (local.get $body-object)
+          (local.get $method) (local.get $rest) (local.get $next))))))
     (local.set $body (ref.cast (ref $native-function) (local.get $body-object)))
     (local.set $context (call $generic-recent-context (local.get $gf) (ref.as_non_null (local.get $body))
       (local.get $method) (local.get $rest) (local.get $next) (local.get $count)
@@ -2964,6 +2964,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         ;; Mode 8 denotes an effective plan consisting of one primary.
         (br_if $ordinary (i32.ne (struct.get $direct-function $mode
           (ref.cast (ref $direct-function) (local.get $selected))) (i32.const 8)))
+        ;; A boxed original-arguments method has no scalar worker. The
+        ;; ordinary result path can execute this already committed plan.
+        (br_if $ordinary (ref.is_null (local.get $body)))
         (ref.cast (ref $native-function) (local.get $body)))))
     (local.set $worker (br_on_null $ordinary
       (array.get $native-scalar-registry (global.get $native-scalar-workers)
