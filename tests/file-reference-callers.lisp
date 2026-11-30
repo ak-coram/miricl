@@ -19,6 +19,39 @@
 (defun file-reference-shadow (pair)
   (flet ((file-reference-projected (x) (cdr x))) (file-reference-projected pair)))
 
+(defun file-reference-packed-step (words)
+  (declare (type (simple-array (unsigned-byte 32) (4)) words))
+  (setf (aref words 3)
+        (file-reference-word-add
+          (file-reference-word-add (aref words 0) (aref words 1))
+          (aref words 2)))
+  (values))
+
+(defun file-reference-word-values (left right)
+  (declare (notinline file-reference-word-add))
+  (file-reference-word-add left right))
+
+(defun check-file-reference-packed-words ()
+  (let ((words (make-array 4 :element-type '(unsigned-byte 32)
+                            :initial-contents '(#xffffffff 2 #x80000000 0)))
+        (original (fdefinition 'file-reference-word-add))
+        (calls 0))
+    (and (null (multiple-value-list (file-reference-packed-step words)))
+         (= (aref words 3) #x80000001)
+         (unwind-protect
+              (progn
+                (setf (fdefinition 'file-reference-word-add)
+                      (lambda (left right)
+                        (incf calls)
+                        (values (ldb (byte 32 0) (+ left right 4)) :live)))
+                (and (null (multiple-value-list (file-reference-packed-step words)))
+                     (= calls 2)
+                     (= (aref words 3) #x80000009)
+                     (equal (multiple-value-list (file-reference-word-values #xffffffff 2))
+                            '(5 :live))))
+           (setf (fdefinition 'file-reference-word-add) original))
+         (progn (file-reference-packed-step words) (= (aref words 3) #x80000001)))))
+
 (defun check-file-reference-bindings ()
   (let* ((a (list :a)) (b (list :b)) (pair (cons a b))
          (local (fdefinition 'file-reference-local)) (external (fdefinition 'file-reference-external))
@@ -28,6 +61,7 @@
          (equal (multiple-value-list (file-reference-primary pair a)) '(t))
          (equal (multiple-value-list (file-reference-primary pair b)) '(nil))
          (eq (file-reference-shadow pair) b)
+         (check-file-reference-packed-words)
          (unwind-protect
               (progn
                 (setf (fdefinition 'file-reference-local) replacement

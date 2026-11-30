@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node scripts/build-size-html.mjs [build-directory] [output.html] [repl-page] [life-directory] [maxima-directory] [fricas-directory]
+// node scripts/build-size-html.mjs [--published-payloads] [build-directory] [output.html] [repl-page] [life-directory] [maxima-directory] [fricas-directory]
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -84,7 +84,7 @@ const kib = value => `${(value / 1024).toFixed(2)} KiB`;
 const size = value => `<strong>${kib(value)}</strong><small>${number(value)} bytes</small>`;
 const webURL = value => /^https?:\/\//.test(value ?? '');
 
-export function collectImageSizes(directory, {commit = '', runURL = '', generatedAt = new Date().toISOString(), selection,
+export function collectImageSizes(directory, {commit = '', runURL = '', generatedAt = new Date().toISOString(), selection, publishedPayloads = false,
   applicationDirectory = path.join(directory, 'game-of-life'),
   maximaDirectory = path.join(directory, 'build/maxima/site'),
   fricasDirectory = path.join(directory, 'build/fricas/site'),
@@ -109,7 +109,10 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       : name.startsWith('build/mcclim/site/') ? path.join(mcclimDirectory, name.slice('build/mcclim/site/'.length))
       : name.startsWith('build/fricas/site/') ? path.join(fricasDirectory, name.slice('build/fricas/site/'.length))
       : name.startsWith('build/maxima/site/') ? path.join(maximaDirectory, name.slice('build/maxima/site/'.length)) : path.join(directory, name);
-    if (!measurements.has(name)) measurements.set(name, wasm.has(name) ? measureWasm(file) : measureFile(file));
+    if (!measurements.has(name)) {
+      const compression = publishedPayloads && /\.(?:wasm|gz)$/.test(name) ? 'published' : undefined;
+      measurements.set(name, (wasm.has(name) ? measureWasm : measureFile)(file, {compression}));
+    }
     const {sections, ...sizes} = measurements.get(name);
     return {...sizes, ...(kind === 'wasm' ? {sections} : {}), file: name};
   };
@@ -228,7 +231,9 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const args = process.argv.slice(2), lemOnly = args[0] === '--lem';
+  const args = process.argv.slice(2), publishedPayloads = args[0] === '--published-payloads';
+  if (publishedPayloads) args.shift();
+  const lemOnly = args[0] === '--lem';
   if (lemOnly) args.shift();
   const directory = args[0] ?? '.';
   const output = args[1] ?? path.join(directory, 'image-sizes.html');
@@ -236,7 +241,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const json = output.slice(0, -5) + '.json';
   const runURL = process.env.GITHUB_RUN_ID && process.env.GITHUB_REPOSITORY
     ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : '';
-  const report = collectImageSizes(directory, {commit: process.env.GITHUB_SHA, runURL,
+  const report = collectImageSizes(directory, {commit: process.env.GITHUB_SHA, runURL, publishedPayloads,
     ...(lemOnly ? {selection: 'lem', ...(args[3] ? {lemDirectory: args[3]} : {})} : {
       ...(args[3] ? {applicationDirectory: args[3]} : {}),
       ...(args[4] ? {maximaDirectory: args[4]} : {}),

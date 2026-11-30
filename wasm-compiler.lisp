@@ -122,12 +122,26 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-unboxed-values* nil)
 (defvar *wasm-array-scan-regions* nil)
 (defvar *wasm-array-scan-enabled* t)
+(defvar *wasm-array-xor-enabled* t)
+(defvar *wasm-octet-transfers-enabled* t)
+(defvar *wasm-octet-transfer-sites* nil)
+(defvar *wasm-octet-compose-enabled* t)
+(defvar *wasm-octet-compose-sites* nil)
+(defvar *wasm-array-xor-setters* nil)
 (defvar *wasm-array-scan-active* nil)
 (defvar *wasm-vector-snapshot-prefixes* nil)
 (defvar *wasm-vector-snapshot-operations* nil)
 (defvar *wasm-low-field* nil)
 (defvar *wasm-low-field-ash-candidates* nil)
 (defvar *wasm-literal-byte-extract-owners* nil)
+(defvar *wasm-word-field-entries* nil)
+(defvar *wasm-word-slice-enabled* t)
+(defvar *wasm-word-add-chains-enabled* t)
+(defvar *wasm-word-slice-limit* 4)
+(defvar *wasm-word-add-chain-limit* 4)
+(defvar *wasm-boxed-word-inputs* nil)
+(defvar *wasm-word-rotate-enabled* t)
+(defvar *wasm-word-rotate-declines* nil)
 (defvar *wasm-tiered-values* nil)
 (defvar *wasm-tiered-comparisons* nil)
 (defvar *wasm-hoisted-values* nil)
@@ -208,6 +222,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ne-int64" (:i64 :i64) :object)
     ("native-array-octet-equality-region" (:object :i64 :i64 :i32) :i32)
     ("native-array-octet-equality-region-boxed" (:object :object :object :i32) :i32)
+    ("native-array-octet-xor-region" (:object :object :object :object :object :object :object) :i32)
+    ("native-array-octet-xor-region-write-polls" (:object :object :object :object :object :object :object) :i32)
     ("native-vector-ref" (:object :object) :object)
     ("native-vector-ref-constant" (:object :i32) :object)
     ("native-vector-set" (:object :object :object) :object)
@@ -327,6 +343,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-aref-float-snapshot" (:object :object :i64 :i32 :i32) (:i64 :i32 :object))
     ("native-integer-flow-box" (:i64 :i32 :object) :object)
     ("native-set-aref-int64" (:object :i64 :object :object) nil)
+    ("native-try-packed-octet-transfer" (:i32 :object :i32 :i32 :object :object :object) :object)
+    ("native-try-packed-octet-compose" (:i32 :object :object :object :object) :object)
     ("native-search-list" (:object :object :i32) :object)
     ("native-poll" nil nil)
     ("native-apply-checkpoints" nil nil)
@@ -363,6 +381,25 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-poll-token" nil :i64)
     ("native-low-field-add" (:i32 :object :object) :object)
     ("native-low-field-ash" (:i32 :object :object) :object)
+    ("native-low-field-transport" (:i32 :i32 :object :object :i64 :i64 :i32) (:i64 :i32 :object))
+    ("native-try-word-rotate" (:i32 :object :object :i64 :i64 :i32) (:i64 :i32))
+    ("native-try-integer-snapshot" (:object) (:i64 :i32))
+    ("native-word-call2" (:object :object :object :i64 :i64 :i32) (:i64 :i32 :object))
+    ("native-try-packed-indexed-u32" (:i32 :object :i64 :object :object :object) :i32)
+    ("native-try-packed-word-region" (:i32 :object :object :object) :i32)
+    ("native-try-word-region"
+      (:i32 :object :object :object :object :object :object
+       :object :object :object :object :object :object :object
+       :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i32)
+      (:i64 :i64 :i64 :object :i32))
+    ("native-try-lexical-word-region"
+      (:i32 :object :object :object :object :object :object
+       :object :object :object :object :object :object :object
+       :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i32 :object)
+      (:i64 :i64 :i64 :object :i32))
+    ("native-try-word-add-chain" (:object :object :object :object
+                                  :object :object :object :object :object
+                                  :i64 :i64 :i64 :i64 :i64 :i32 :i32) (:i64 :i32))
     ("native-literal-byte-extract" (:i32 :i32 :object) :object)
     ("native-scalar-call-with-operands" (:object :object :object :object :object :i32 :i32 :i64 :i64 :i64 :i32)
      (:i64 :i32 :object))))
@@ -417,7 +454,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (wasm-append bytes)))
 (defun wasm-type (type)
   (ecase type (:object (wasm-byte #x6f)) (:eqref (wasm-byte #x6d)) (:i32 (wasm-byte #x7f))
-    (:i64 (wasm-byte #x7e)) (:i31 (wasm-byte #x6c)) (:function (wasm-byte #x70))))
+    (:i64 (wasm-byte #x7e)) (:v128 (wasm-byte #x7b)) (:i31 (wasm-byte #x6c)) (:function (wasm-byte #x70))))
 (defun wasm-section (kind bytes)
   (wasm-byte kind) (wasm-u32 (length bytes)) (wasm-append bytes))
 (defmacro with-wasm-bytes (&body body)
@@ -463,6 +500,9 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   ;; or a private cell snapshot. Materialization preserves the i64 tier.
   (wasm-call "native-int64"))
 
+(defun native-boxed-word-input-p (record)
+  (eq (first (svref record 7)) :word-input))
+
 (defun wasm-get (value)
   (declare (type simple-vector value *wasm-locals*) (type (or null simple-vector) *wasm-last-local*))
   (let ((captured (and *wasm-captured-result-locals*
@@ -486,6 +526,13 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (and raw (member (svref raw 4) '(:character-result :truth-result)))
       ;; Raw-only observations have no ordinary Lisp value in the local.
       (throw 'native-multiple-result-fallback :retry-sealed-scalar))
+    (when (and raw (eq (svref raw 4) :guarded-result) (not (native-boxed-word-input-p raw)))
+      ;; The ordinary object local holds only the failed arm. SSA aliases
+      ;; copy that local while sharing the exact bits and admission status.
+      (wasm-local (svref raw 0)) (wasm-local (svref raw 8))
+      (let ((*wasm-unboxed-values* nil)) (wasm-get value))
+      (wasm-call "native-integer-flow-box")
+      (return-from wasm-get nil))
     (when (and raw (eq (svref raw 4) :result))
       (when (eq (svref raw 1) *wasm-private-scalar-ingress*)
         (throw 'native-multiple-result-fallback :retry-sealed-argument))
@@ -1088,7 +1135,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
               (setf (native-value-slot live input) t) (push input work))))))
     live))
 
-(defun native-local-layout (function blocks offset)
+(defun native-local-layout (function blocks offset &optional regions)
   (declare (type simple-vector function) (type list blocks) (type (unsigned-byte 32) offset))
   ;; Reuse temporary locals whose entire lifetime is inside one basic block.
   ;; Bindings, dynamic scopes, block arguments and cross-block values keep
@@ -1097,6 +1144,13 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (let ((owners (native-value-table function)) (last-use (native-value-table function))
         (locals (native-value-table function)) (aliases (native-value-table function)) (count 0))
     (declare (type simple-vector owners last-use locals aliases) (type (unsigned-byte 32) count))
+    (when regions
+      (maphash (lambda (instruction plan)
+                 (declare (ignore instruction))
+                 (when (eq (svref plan 0) :xor)
+                   (dolist (value (svref plan 3))
+                     (setf (native-value-slot owners value) :shared))))
+               regions))
     (dolist (block blocks)
       (let ((position 0))
         (declare (type (unsigned-byte 32) position))
@@ -1111,7 +1165,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                              (or (native-value-slot *wasm-reused-values* original) original) original)))
             (when value
               (let ((owner (native-value-slot owners value)))
-                (setf (native-value-slot owners value) (if (or (null owner) (eq owner block)) block :shared))))))
+                  (setf (native-value-slot owners value) (if (or (null owner) (eq owner block)) block :shared))))))
           (dolist (input inputs)
             (let ((value (if *wasm-reused-values* (or (native-value-slot *wasm-reused-values* input) input) input)))
               (setf (native-value-slot last-use value) position))))
@@ -1309,9 +1363,12 @@ Bind to NIL to interpret forms, including forms without native lowering.")
         (and entry (standard-function-property name :truth-result)
              (native-standard-effect-free-p name (third entry))))))
 
-(defun native-predicate-source (value reused)
+(defun native-predicate-source (value reused &optional retain-checks)
   (declare (type simple-vector value) (type (or null simple-vector) reused))
   (loop repeat 32 do
+    (when (and retain-checks *wasm-checked-integer-copies*
+               (gethash value *wasm-checked-integer-copies*))
+      (return))
     (let* ((previous (and reused (native-value-slot reused value)))
            (producer (hir-value-producer value)))
       (cond (previous (setq value previous))
@@ -2431,7 +2488,17 @@ exhausted work budgets keep every incoming value group."
          (producer (hir-value-producer operand))
          (literal (and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :constant)
                        (first (hir-instruction-attributes producer)))))
-    (cond ((and cached (or (eq (svref cached 4) :result) (svref cached 3)))
+    (cond ((native-guarded-result-p cached)
+           ;; The hit already carries this exact input. Keep the ordinary
+           ;; extraction on a miss, and never turn a conditional record
+           ;; into a statically initialized argument cache.
+           (wasm-local (svref cached 8)) (wasm-byte #x04) (wasm-type :i64)
+           (wasm-local (svref cached 0))
+           (wasm-byte #x05)
+           (let ((*wasm-unboxed-values* nil)) (wasm-get operand))
+           (wasm-call "native-unbox-int64")
+           (wasm-byte #x0b))
+          ((and cached (or (eq (svref cached 4) :result) (svref cached 3)))
            (when *native-decision-statistics*
              (native-observe-raw-integer-operand
                (if (eq (svref cached 4) :result) :applied/cached-result :applied/cached-argument)))
@@ -2918,7 +2985,7 @@ exhausted work budgets keep every incoming value group."
                       (native-forward-return-source function)))
              (native-low-field-ash-chain ldb fuel)
              (eql (nth-value 2 (hir-literal-byte-field-chain
-                                ldb function *wasm-optimization-barriers* fuel)) 0))
+                                ldb function *wasm-optimization-barriers* fuel nil 64)) 0))
     (unless *wasm-low-field-ash-candidates*
       (setq *wasm-low-field-ash-candidates* (make-hash-table :test 'eq)))
     (setf (gethash function *wasm-low-field-ash-candidates*) ldb)))
@@ -3203,6 +3270,13 @@ exhausted work budgets keep every incoming value group."
                       (setf (gethash block *wasm-cons-forward-blocks*) t))
                     (compiler-statistic :planning/inline-primitive kind)
                     (setf (gethash instruction *wasm-inline-simple-calls*) kind)
+                    (when (and (eq kind :standard-call) (eq standard-name 'aref)
+                               *wasm-optimization-barriers* (not *compiler-bootstrapping*)
+                               (null *wasm-closed-worker-functions*) (null *wasm-fixed-call-emitter*)
+                               (native-word-load-type instruction function))
+                      (unless *wasm-word-field-entries*
+                        (setq *wasm-word-field-entries* (make-hash-table :test 'eq)))
+                      (setf (gethash (hir-function-entry function) *wasm-word-field-entries*) :load))
                     (when (and *wasm-snapshot-mask-functions* (eq kind :logand-general))
                       ;; Direct entries can copy the function record. The
                       ;; copies still share the same HIR entry block.
@@ -3210,6 +3284,10 @@ exhausted work budgets keep every incoming value group."
                     (when (and (eq kind :standard-call) (eq standard-name 'ldb)
                                (cdddr inputs) (null (cddddr inputs))
                                *wasm-optimization-barriers* (not *wasm-closed-worker-functions*))
+                      (unless *wasm-word-field-entries*
+                        (setq *wasm-word-field-entries* (make-hash-table :test 'eq)))
+                      (unless (gethash (hir-function-entry function) *wasm-word-field-entries*)
+                        (setf (gethash (hir-function-entry function) *wasm-word-field-entries*) t))
                       (when (null (cdr (hir-function-blocks function)))
                         (unless *wasm-literal-byte-extract-owners*
                           (setq *wasm-literal-byte-extract-owners* (make-hash-table :test 'eq)))
@@ -4002,33 +4080,111 @@ exhausted work budgets keep every incoming value group."
                          (eq (gethash name miricl::%global-inline-policy) 'notinline)))
           name)))))
 
-(defun native-raw-array-store (instruction table)
+(defun native-raw-array-store-p (instruction)
   ;; This is a transport change to the existing fixed primary call. Keep
   ;; the captured setter, including when the live binding is a user function.
-  (when (and table (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+  (when (and (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
              (eq (hir-instruction-opcode instruction) :call))
     (let ((inputs (hir-instruction-inputs instruction))
           (output (hir-instruction-output instruction)))
-      (when (and (= (length inputs) 5)
-                 (not (native-value-slot *wasm-live-values* output))
-                 (native-value-slot *wasm-single-calls* output)
-                 (not (member instruction *wasm-tail-calls* :test #'eq))
-                 (not (gethash instruction *wasm-inline-simple-calls*))
-                 (not (gethash instruction *wasm-inline-vector-calls*))
-                 (equal (native-scalar-call-name inputs) '(setf aref)))
-        (let ((record (native-value-slot table (third inputs))))
-          (when (and record (eq (svref record 4) :result) (not (native-canonical-integer-result-p record)))
-            record))))))
+      (and (= (length inputs) 5)
+           (not (native-value-slot *wasm-live-values* output))
+           (native-value-slot *wasm-single-calls* output)
+           (not (member instruction *wasm-tail-calls* :test #'eq))
+           (not (gethash instruction *wasm-inline-simple-calls*))
+           (not (gethash instruction *wasm-inline-vector-calls*))
+           (equal (native-scalar-call-name inputs) '(setf aref))))))
+
+(defun native-raw-array-store (instruction table)
+  (when (and table (native-raw-array-store-p instruction))
+    (let ((record (native-value-slot table (third (hir-instruction-inputs instruction)))))
+      (when (and record (member (svref record 4) '(:result :guarded-result))
+                 (not (native-canonical-integer-result-p record)))
+        record))))
 
 (defun emit-native-snapshot-arithmetic (plan)
   (destructuring-bind (opcode poll shift sources) plan
-    (when poll (wasm-call "native-poll"))
-    (dolist (source sources)
+    (case poll
+      (:apply (wasm-call "native-apply-checkpoints"))
+      ((t) (wasm-call "native-poll")))
+    (loop for source in sources for firstp = t then nil do
       (if (integerp source)
           (progn (wasm-byte #x42) (wasm-s64 source))
-          (wasm-local (svref source 0))))
-    (when shift (wasm-byte #x42) (wasm-s32 shift))
-    (wasm-byte opcode)))
+          (wasm-local (svref source 0)))
+      (unless (or firstp shift) (wasm-byte opcode)))
+    (when shift (wasm-byte #x42) (wasm-s32 shift) (wasm-byte opcode))))
+
+(defun emit-native-snapshot-literal-field (plan)
+  (destructuring-bind (mask source) plan
+    ;; BYTE has already run. The private literal byte-specifier and
+    ;; exact integer snapshot discharge both LDB argument checks.
+    (wasm-call "native-apply-checkpoints")
+    (emit-native-snapshot-arithmetic (list #x83 nil nil (list source mask)))))
+
+(defun native-guarded-result-p (record)
+  (and (vectorp record) (eq (svref record 4) :guarded-result)))
+
+(defun emit-native-snapshot-fallback (instruction inputs)
+  (let ((kind (gethash instruction *wasm-inline-simple-calls*)))
+    (when (and (eq kind :standard-call)
+               (or (emit-native-integer-call inputs (hir-instruction-output instruction)
+                     (hir-instruction-safety-level instruction))
+                   (emit-native-i31-step inputs)))
+      (return-from emit-native-snapshot-fallback nil))
+    (when (eq kind :standard-call)
+      (wasm-integer (native-canonical-builtin-code (native-scalar-call-name inputs))))
+    (dolist (operand (cddr inputs)) (wasm-get operand))
+    (wasm-call (case kind
+                 (:ash-general "native-ash-general-inline")
+                 (:logand-general "native-logand-general-inline")
+                 (:standard-call (nth (- (length inputs) 2)
+                                      '(nil "native-standard-call1" "native-standard-call2"
+                                        "native-standard-call3" "native-standard-call4")))))))
+
+(defun emit-native-guarded-result (instruction inputs output raw)
+  (let ((plan (svref raw 7)) (status (svref raw 8)))
+    (cond
+      ((member (first plan) '(:word-load :word-call))
+       (compiler-statistic :optimization/guarded-word-snapshot (first plan))
+       (cond ((eq (first plan) :word-load) (emit-native-aref-snapshot instruction inputs))
+             ((third plan) (emit-native-word-call2 inputs))
+             (t (emit-native-retained-scalar-call inputs 1)))
+       (wasm-set output)
+       (wasm-byte #x21) (wasm-u32 status)
+       (wasm-byte #x21) (wasm-u32 (svref raw 0))
+       ;; A reusable worker's successful transport proves signed i64. Packed
+       ;; reads can seed narrower intervals only after the actual bounds test.
+       (when (or (eq (first plan) :word-load) (third plan))
+         (let ((low (if (eq (first plan) :word-load) (second plan) 0))
+               (high (if (eq (first plan) :word-load) (third plan) #xffffffff)))
+           (wasm-local status)
+           (wasm-local (svref raw 0))
+           (unless (zerop low) (wasm-byte #x42) (wasm-s64 low) (wasm-byte #x7d))
+           (wasm-byte #x42) (wasm-s64 (- high low)) (wasm-byte #x56) (wasm-byte #x71)
+           (wasm-byte #x04) (wasm-byte #x40)
+           (wasm-local (svref raw 0)) (wasm-call "native-int64") (wasm-set output)
+           (wasm-integer 0) (wasm-byte #x21) (wasm-u32 status)
+           (wasm-byte #x0b))))
+      (t
+       (let* ((field (eq (first plan) :literal-field))
+              (sources (if field (list (third plan)) (fourth plan)))
+              (firstp t))
+         (dolist (source sources)
+           (when (native-guarded-result-p source)
+             (wasm-local (svref source 8))
+             (unless firstp (wasm-byte #x71))
+             (setq firstp nil)))
+         (wasm-byte #x04) (wasm-type :object)
+         (if field (emit-native-snapshot-literal-field (cdr plan))
+             (emit-native-snapshot-arithmetic plan))
+         (wasm-byte #x21) (wasm-u32 (svref raw 0))
+         (wasm-integer 1) (wasm-byte #x21) (wasm-u32 status)
+         (wasm-null)
+         (wasm-byte #x05)
+         (emit-native-snapshot-fallback instruction inputs)
+         (wasm-integer 0) (wasm-byte #x21) (wasm-u32 status)
+         (wasm-byte #x0b)
+         (wasm-set output))))))
 
 (defun emit-native-snapshot-mask (inputs plan)
   (let ((snapshot (first plan)) (mask (second plan)))
@@ -4069,22 +4225,53 @@ exhausted work budgets keep every incoming value group."
 
 (defvar *wasm-float-pairs* nil)
 
+(defun emit-native-word-call2 (inputs)
+  (let ((operands (loop for value in (cddr inputs)
+                        for record = (native-value-slot *wasm-unboxed-values* value)
+                        collect (and (native-guarded-result-p record)
+                                     (not (native-boxed-word-input-p record)) record))))
+    (wasm-get (second inputs))
+    (loop for value in (cddr inputs) for record in operands do
+      (if record
+          ;; The ordinary slot is already NIL when these exact bits are
+          ;; valid. A failed guard carries its original boxed operand.
+          (let ((*wasm-unboxed-values* nil)) (wasm-get value))
+          (wasm-get value)))
+    (dolist (record operands)
+      (if record
+          (progn (wasm-local (svref record 0))
+                 (wasm-local (svref record 8)) (wasm-byte #xad) (wasm-byte #x7e))
+          (progn (wasm-byte #x42) (wasm-s64 0))))
+    (let ((left (first operands)) (right (second operands)))
+      (cond (right
+             (wasm-local (svref right 8)) (wasm-local (svref right 8)) (wasm-byte #x6a)
+             (when left (wasm-local (svref left 8)) (wasm-byte #x6a)))
+            (left (wasm-local (svref left 8)))
+            (t (wasm-integer 0))))
+    (wasm-call "native-word-call2")))
+
 (defun emit-native-retained-scalar-call (inputs kind &optional snapshots)
   (let ((operands
           (when (and *wasm-unboxed-values* (<= (length inputs) 5))
             (loop for value in (cddr inputs) for index from 1
                   for raw = (native-value-slot *wasm-unboxed-values* value)
                   collect (or (cdr (assoc index snapshots))
-                              (when (and raw (eq (svref raw 4) :result) (<= (svref raw 5) 1)
-                                         (not (native-canonical-integer-result-p raw))
-                                         (not (eq (svref raw 1) *wasm-private-scalar-ingress*)))
-                                (list raw (if (native-immediate-integer-result-p raw) 5 1))))))))
+                              (cond ((and (native-guarded-result-p raw) (not (native-boxed-word-input-p raw)))
+                                     (list raw 1 (svref raw 8)))
+                                    ((and raw (eq (svref raw 4) :result) (<= (svref raw 5) 1)
+                                          (not (native-canonical-integer-result-p raw))
+                                          (not (eq (svref raw 1) *wasm-private-scalar-ingress*)))
+                                     (list raw (if (native-immediate-integer-result-p raw) 5 1)))))))))
     (native-decision-statistic :lowering/retained-scalar-result
       (nth (1- kind) '(:i64 :character :f32 :f64)))
     (wasm-get (second inputs))
     (loop for value in (cddr inputs) for index from 0
           for operand = (nth index operands) do
-      (if (and operand (null (third operand))) (wasm-null) (wasm-get value)))
+      (cond ((and operand (null (third operand))) (wasm-null))
+            ((and operand (native-guarded-result-p (first operand)))
+             ;; A guarded hit already has NIL in its ordinary object slot.
+             (let ((*wasm-unboxed-values* nil)) (wasm-get value)))
+            (t (wasm-get value))))
     (if (and (notany #'identity operands) (= kind 1) (= (length inputs) 4))
         (wasm-call "native-scalar-call2")
         (progn
@@ -4093,7 +4280,11 @@ exhausted work budgets keep every incoming value group."
           (if (some #'identity operands)
               (progn
                 (loop for index below 3 for operand = (nth index operands) do
-                  (if operand (wasm-local (svref (first operand) 0))
+                  (if operand
+                      (let ((guarded (and (native-guarded-result-p (first operand)) (third operand))))
+                        (wasm-local (svref (first operand) 0))
+                        (when guarded
+                          (wasm-local guarded) (wasm-byte #xad) (wasm-byte #x7e)))
                       (progn (wasm-byte #x42) (wasm-s64 0))))
                 (wasm-integer 0)
                 (loop for operand in operands for shift from 0 by 3 when operand do
@@ -4212,6 +4403,9 @@ exhausted work budgets keep every incoming value group."
 
 (defun emit-native-scalar-snapshot (instruction inputs output raw)
   (cond
+    ((and (native-guarded-result-p raw) (eq output (svref raw 1)) (not (native-boxed-word-input-p raw)))
+     (emit-native-guarded-result instruction inputs output raw)
+     t)
     ((and raw (member (svref raw 4) '(:array-snapshot :call-snapshot)))
      (if (eq (svref raw 4) :call-snapshot)
          (emit-native-retained-scalar-call inputs 1)
@@ -4220,21 +4414,29 @@ exhausted work budgets keep every incoming value group."
      (wasm-byte #x21) (wasm-u32 (svref raw 6))
      (wasm-byte #x21) (wasm-u32 (svref raw 0))
      t)
-    ((and raw (eq output (svref raw 1)) (> (length raw) 7))
+    ((and raw (eq output (svref raw 1)) (> (length raw) 7) (not (native-boxed-word-input-p raw)))
      (let ((plan (svref raw 7)))
        (case (first plan)
          (:mask (emit-native-snapshot-mask inputs (cdr plan)))
          (:bit-measure (emit-native-snapshot-bit-measure inputs raw (cdr plan)))
+         (:literal-field (emit-native-snapshot-literal-field (cdr plan)))
          (otherwise (emit-native-snapshot-arithmetic plan))))
      (emit-native-raw-result-store raw output)
      t)
     (t
      (let ((value (native-raw-array-store instruction *wasm-unboxed-values*)))
        (when value
+         (when (native-guarded-result-p value)
+           (wasm-local (svref value 8)) (wasm-byte #x04) (wasm-byte #x40))
          (wasm-get (second inputs))
          (wasm-local (svref value 0))
          (wasm-get (fourth inputs)) (wasm-get (fifth inputs))
          (wasm-call "native-set-aref-int64")
+         (when (native-guarded-result-p value)
+           (wasm-byte #x05)
+           (emit-native-fixed-call inputs)
+           (wasm-byte #x1a)
+           (wasm-byte #x0b))
          t)))))
 
 (defun emit-native-character-code-at (inputs unboxed)
@@ -4368,6 +4570,15 @@ exhausted work budgets keep every incoming value group."
         (return-from emit-native-instruction nil)))
     (when (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* output))
       (return-from emit-native-instruction nil))
+    (let ((raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
+      (when (and (native-guarded-result-p raw) (not (eq output (svref raw 1))))
+        ;; Only the checked miss uses the ordinary object local. Forward it
+        ;; without creating a box for the successful scalar snapshot.
+        (let ((*wasm-unboxed-values* nil))
+          (wasm-get (if (eq (hir-instruction-opcode instruction) :call)
+                        (third inputs) (first inputs))))
+        (wasm-set output)
+        (return-from emit-native-instruction nil)))
     (when (and (member (hir-instruction-opcode instruction) '(:block-enter :block-environment))
                (not (hir-target-captured-p (first attributes))))
       ;; Uncaptured blocks introduce no runtime scope or value copy.
@@ -4406,6 +4617,7 @@ exhausted work budgets keep every incoming value group."
       (:check-arguments
        (wasm-local 1) (wasm-integer (first attributes)) (wasm-integer (second attributes))
        (wasm-call "native-check-arguments"))
+      (:poll (wasm-call "native-poll"))
       (:check-apply-arguments
        (wasm-get (first inputs)) (wasm-integer (first attributes))
        (wasm-call "native-check-apply-arguments"))
@@ -4428,8 +4640,12 @@ exhausted work budgets keep every incoming value group."
            ;; Pass the actual executing closure and its literal bank.
            ;; This exact surviving CALL must take its admitted lowering.
            (wasm-local 0)
-           (progn
-             (wasm-literal (first attributes))
+           (let ((name (if (member instruction *wasm-array-xor-setters* :test #'eq)
+                           ;; A public HIR function-name cons can also be
+                           ;; quoted data. Keep the admitted setter private.
+                           (list 'setf 'aref)
+                           (first attributes))))
+             (wasm-literal name)
              ;; Host kernel adapters own early-bootstrap reference resolution.
              (wasm-call (if (and (null *wasm-fixed-call-emitter*)
                                  (native-standard-function-name-p (first attributes)))
@@ -5255,10 +5471,2138 @@ exhausted work budgets keep every incoming value group."
   (when (native-value-slot *wasm-scalar-groups* (third inputs)) (wasm-null) (wasm-call "native-cons"))
   (wasm-call "native-block-return") (wasm-byte #x00))
 
-(defun emit-native-forward (blocks)
+(defun emit-native-boxed-word-input (output record)
+  ;; The original primary result is already available. A failed probe
+  ;; cannot re-evaluate it or change its representation or value group.
+  (compiler-statistic :optimization/guarded-word-snapshot :boxed-input)
+  (wasm-get output) (wasm-call "native-try-integer-snapshot")
+  (wasm-byte #x21) (wasm-u32 (svref record 8))
+  (wasm-byte #x22) (wasm-u32 (svref record 0))
+  (wasm-byte #x42) (wasm-s64 #xffffffff) (wasm-byte #x58)
+  (wasm-local (svref record 8)) (wasm-byte #x71)
+  (wasm-byte #x21) (wasm-u32 (svref record 8)))
+
+(defun emit-native-word-add-chain (chain end)
+  (destructuring-bind (start after functions leaves result) chain
+    (let* ((count (length functions))
+           (operands (loop for value in leaves
+                          for record = (native-value-slot *wasm-unboxed-values* value)
+                          collect (and (native-guarded-result-p record)
+                                       (not (native-boxed-word-input-p record)) record))))
+      ;; Read the original SSA locals before either continuation writes any of
+      ;; them. A guarded computed value has a NIL placeholder on its raw arm.
+      (let ((*wasm-unboxed-values* nil))
+        (dolist (function functions) (wasm-get function))
+        (dotimes (padding (- 4 count)) (wasm-null))
+        (dolist (leaf leaves) (wasm-get leaf))
+        (dotimes (padding (- 4 count)) (wasm-null)))
+      (loop for index below 5 for record = (nth index operands) do
+        (if record
+            (progn (wasm-local (svref record 0))
+                   (wasm-local (svref record 8)) (wasm-byte #xad) (wasm-byte #x7e))
+            (progn (wasm-byte #x42) (wasm-s64 0))))
+      (wasm-integer 0)
+      (loop for record in operands for index from 0 when record do
+        (wasm-local (svref record 8))
+        (unless (zerop index) (wasm-integer (ash 1 index)) (wasm-byte #x6c))
+        (wasm-byte #x6a))
+      (wasm-integer count)
+      (wasm-call "native-try-word-add-chain")
+      (wasm-byte #x21) (wasm-u32 (svref result 8))
+      (wasm-byte #x21) (wasm-u32 (svref result 0))
+      (wasm-local (svref result 8))
+      (wasm-byte #x04) (wasm-byte #x40)
+      (wasm-null) (wasm-set (svref result 1))
+      (wasm-byte #x05)
+      ;; A quiet miss made no call and charged no work. Each original call
+      ;; consumes its own captured function and observes its original poll.
+      (loop for tail on start until (eq tail after) do
+        (emit-native-instruction (car tail) end))
+      (wasm-byte #x0b)
+      (compiler-statistic :optimization/guarded-word-add-chain count))))
+
+(defvar *wasm-word-regions-enabled* t)
+(defvar *wasm-word-region-trace* nil)
+(defvar *wasm-word-region-workers* nil)
+(defvar *wasm-word-region-exports* nil)
+(defvar *wasm-word-region-scratch* nil)
+
+(defun native-word-region-use-bounds (function blocks)
+  ;; Include terminators and already planned value forwarding in the use walk.
+  ;; A partially inspected function cannot prove that a definition stays local.
+  (let ((bounds (native-value-table function))
+        (positions (make-hash-table :test 'eq))
+        (position 0) (fuel 32768))
+    (when (<= (hir-function-value-count function) 8192)
+      (labels ((record-use (value)
+                 (when value
+                   (let ((old (native-value-slot bounds value)))
+                     (if old (setf (cdr old) position)
+                         (setf (native-value-slot bounds value) (cons position position)))))))
+        (dolist (block (hir-function-blocks function))
+          (loop for instruction in (hir-block-instructions block) do
+            (when (minusp (decf fuel)) (return-from native-word-region-use-bounds nil))
+            (setf (gethash instruction positions) (incf position))
+            (dolist (operand (hir-instruction-inputs instruction))
+              (when (minusp (decf fuel)) (return-from native-word-region-use-bounds nil))
+              (record-use operand)
+              (record-use (and *wasm-reused-values* (native-value-slot *wasm-reused-values* operand)))))
+          (incf position)
+          (dolist (operand (hir-instruction-inputs (hir-block-terminator block)))
+            (when (minusp (decf fuel)) (return-from native-word-region-use-bounds nil))
+            (record-use operand)
+            (record-use (and *wasm-reused-values* (native-value-slot *wasm-reused-values* operand)))))
+        (when (every (lambda (block)
+                       (every (lambda (instruction) (gethash instruction positions))
+                              (hir-block-instructions block))) blocks)
+          (values bounds positions))))))
+
+(defun native-word-region-literal (value)
+  (let ((producer (hir-value-producer value)))
+    (when (and (%hir-instruction-p producer)
+               (eq (hir-instruction-opcode producer) :constant))
+      (let ((literal (first (hir-instruction-attributes producer))))
+        (when (typep literal '(unsigned-byte 32)) literal)))))
+
+(defun native-word-region-external-p (value available)
+  (and (native-word-add-chain-input-p value available)
+       (or (eq (hir-value-kind value) :single)
+           (native-value-slot *wasm-scalar-groups* value))))
+
+(defun native-word-region-output-mode (value)
+  (let ((record (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* value))))
+    (when (and (native-value-slot *wasm-locals* value)
+               (not (or (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))
+                        (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value))
+                        (and *wasm-tiered-values* (native-value-slot *wasm-tiered-values* value))
+                        (native-value-slot *wasm-captured-result-locals* value)
+                        (native-value-slot *wasm-multiple-result-locals* value))))
+      (cond ((null record) :boxed)
+            ((native-guarded-result-p record)
+             (if (native-boxed-word-input-p record) :box-and-raw :raw))))))
+
+(defun native-word-region-call-kind (instruction function)
+  (let* ((inputs (hir-instruction-inputs instruction))
+         (output (hir-instruction-output instruction))
+         (name (native-scalar-call-name inputs))
+         (arity (- (length inputs) 2))
+         (kind (gethash instruction *wasm-inline-simple-calls*)))
+    (when (and name output (native-value-slot *wasm-single-calls* output)
+               (not (member instruction *wasm-tail-calls*))
+               (not (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*)))
+               (not (and *wasm-named-call-plan* (gethash instruction *wasm-named-call-plan*))))
+      (cond ((and (eq name 'logxor) (eq kind :standard-call) (<= 2 arity 3)
+                  (eq name (native-standard-operation (second inputs)))
+                  (eql 1 (standard-function-result-count name arity))
+                  (or (= arity 3) (not (every #'native-integer-width (cddr inputs)))))
+             :xor)
+            ((and (eq name 'logand) (eq kind :logand-general) (= arity 2)
+                  (eq name (native-standard-operation (second inputs)))
+                  (eql 1 (standard-function-result-count name arity)))
+             :and)
+            ((and (= arity 2) (native-word-call-p instruction function))
+             (if (typep (native-word-region-literal (fourth inputs)) '(integer 0 31))
+                 :rotate
+                 :add))))))
+
+(defun native-lexical-word-recipe (function arity classify)
+  "Read a u32 recipe from the current, validated executable HIR.
+CLASSIFY certifies the ordinary callee lowering at each primitive call.
+The caller supplies checked u32s and an independently verified entry debit."
+  (unless (and (<= 0 arity 4)
+               (< (hir-function-debug-level function) 2)
+               (null (hir-function-captures function))
+               (<= (hir-function-value-count function) 128)
+               (<= 1 (hir-function-block-count function) 4))
+    (return-from native-lexical-word-recipe nil))
+  (let ((values (make-hash-table :test 'eq))
+        (visited nil) (commands nil) (next arity) (fuel 160)
+        (references (make-hash-table :test 'eq)))
+    (labels ((reject () (return-from native-lexical-word-recipe nil))
+             (spend (n) (when (minusp (decf fuel n)) (reject)))
+             (word (value)
+               (let ((operand (gethash value values)))
+                 (if (member (first operand) '(:word :constant)) operand (reject))))
+             (emit (operation &rest operands)
+               (push (cons operation operands) commands)
+               (prog1 (list :word next) (incf next)))
+             (polls (n) (dotimes (i n) (push '(:poll) commands)))
+             (field (descriptor integer)
+               (destructuring-bind (tag width position) descriptor
+                 (declare (ignore tag))
+                 (cond ((or (zerop width) (>= position 32)) '(:constant 0))
+                       (t
+                        (let ((bits (if (zerop position) integer
+                                      (emit :shr integer (list :constant position)))))
+                          (if (>= width (- 32 position)) bits
+                              (emit :and bits (list :constant (1- (ash 1 width))))))))))
+             (call-node (instruction inputs)
+               (let* ((callee (second inputs))
+                      (reference (gethash callee values))
+                      (name (second reference))
+                      (arguments (cddr inputs))
+                      (count (length arguments))
+                      (mode (and (eq (first reference) :reference)
+                                 (eql 1 (standard-function-result-count name count))
+                                 (funcall classify instruction name))))
+                 (unless (eq (first (gethash (first inputs) values)) :context) (reject))
+                 (case mode
+                   (:and (unless (= count 2) (reject)))
+                   (:xor (unless (<= 2 count 3) (reject)))
+                   ((:byte :ldb) (unless (= count 2) (reject)))
+                   (otherwise (reject)))
+                 (remhash callee references)
+                 (case mode
+                   ((:and :xor) (apply #'emit mode (mapcar #'word arguments)))
+                   (:byte
+                    (destructuring-bind ((kind1 width) (kind2 position)) (mapcar #'word arguments)
+                      (unless (and (eq kind1 :constant) (eq kind2 :constant) (<= width 32))
+                        (reject))
+                      (polls 2)
+                      (list :field width position)))
+                   (:ldb
+                    (let ((descriptor (gethash (first arguments) values))
+                          (integer (word (second arguments))))
+                      (unless (eq (first descriptor) :field) (reject))
+                      (polls 2)
+                      (field descriptor integer)))))))
+      (setf (gethash (hir-function-environment function) values) '(:context))
+      (loop with tested-arity = nil
+            for block = (hir-function-entry function) then successor
+            for successor = nil
+            for params = (and block (hir-block-parameters block))
+            for end = (and block (hir-block-terminator block))
+            do (spend 1)
+               (when (or (null block) (member block visited)) (reject))
+               (push block visited)
+               (when (and (eq block (hir-function-entry function)) params) (reject))
+               (dolist (instruction (hir-block-instructions block))
+                 (let* ((opcode (hir-instruction-opcode instruction))
+                        (inputs (hir-instruction-inputs instruction))
+                        (attributes (hir-instruction-attributes instruction))
+                        (output (hir-instruction-output instruction))
+                        (input (first inputs)))
+                   (spend (+ 1 (length inputs)))
+                   (let ((operand
+                          (case opcode
+                            (:check-arguments
+                             (unless (and (eq block (hir-function-entry function))
+                                          (equal attributes (list arity arity))
+                                          (not tested-arity))
+                               (reject))
+                             (setq tested-arity t) nil)
+                            (:argument
+                             (let ((index (first attributes)))
+                               (unless (and tested-arity (typep index '(integer 0 3)) (< index arity))
+                                 (reject))
+                               (list :word index)))
+                            (:constant
+                             (let ((literal (first attributes)))
+                               (unless (typep literal '(unsigned-byte 32)) (reject))
+                               (list :constant literal)))
+                            ((:copy :primary)
+                             ;; Snapshot aliases preserve both the value and its
+                             ;; role. Checked calls in this grammar return one.
+                             (let ((source (gethash input values)))
+                               (unless (member (first source) '(:word :constant :field))
+                                 (reject))
+                               source))
+                            (:values
+                             (unless (= (length inputs) 1) (reject))
+                             (word input))
+                            (:cell-new
+                             (let ((binding (first attributes)))
+                               (unless (and (eq (hir-binding-owner binding) function)
+                                            (not (or (hir-binding-assigned-p binding)
+                                                     (hir-binding-captured-p binding)
+                                                     (hir-binding-special-p binding))))
+                                 (reject))
+                               (list :cell (word input))))
+                            (:cell-read
+                             (let ((cell (gethash input values)))
+                               (unless (eq (first cell) :cell) (reject))
+                               (second cell)))
+                            (:block-enter
+                             (let ((target (first attributes)))
+                               (unless (and (eq (first (gethash input values)) :context)
+                                            (eq (hir-target-owner target) function)
+                                            (not (hir-target-captured-p target)))
+                                 (reject))
+                               (list :token target)))
+                            (:block-environment
+                             (let ((token (gethash input values)))
+                               (unless (and (eq (first token) :token) (eq (second token) (first attributes)))
+                                 (reject))
+                               (list :context (second token))))
+                            (:function-reference
+                             ;; Only a certified primitive call can consume this
+                             ;; reference. A reference with no call fails below.
+                             (when (or (eq (second attributes) 'notinline)
+                                       (not (member (first attributes) '(logand logxor byte ldb))))
+                               (reject))
+                             (setf (gethash output references) t)
+                             (list :reference (first attributes)))
+                            (:poll (polls 1) nil)
+                            (:call (call-node instruction inputs))
+                            (otherwise (reject)))))
+                     (when output (setf (gethash output values) operand)))))
+               (let* ((inputs (hir-instruction-inputs end))
+                      (attributes (hir-instruction-attributes end))
+                      (opcode (hir-instruction-opcode end)))
+                 (spend (+ 1 (length inputs)))
+                 (case opcode
+                   (:return
+                    (let ((output (word (first inputs))))
+                      (unless (and tested-arity (zerop (hash-table-count references))
+                                   (= (length visited) (hir-function-block-count function)))
+                        (reject))
+                      (return (list arity (nreverse commands) output))))
+                   ((:jump :block-return)
+                    (setq successor (first attributes))
+                    (let* ((target-params (and successor (hir-block-parameters successor)))
+                           (forwarded (if (eq opcode :jump) inputs (cddr inputs))))
+                      (unless (and successor (member successor (hir-function-blocks function))
+                                   (<= (length target-params) 1)
+                                   (= (length forwarded) (length target-params)))
+                        (reject))
+                      (when (eq opcode :block-return)
+                        (let ((token (gethash (second inputs) values))
+                              (environment (gethash (first inputs) values)))
+                          (unless (and (eq (first token) :token)
+                                       (eq (first environment) :context)
+                                       (eq (second environment) (second token))
+                                       (eq (hir-target-block (second token)) successor))
+                            (reject))))
+                      (when target-params
+                        (setf (gethash (first target-params) values) (word (first forwarded))))))
+                   (otherwise (reject))))))))
+
+(defun native-compose-lexical-word-recipe (recipe arguments first-output entry-debit limit)
+  "Instantiate a checked helper recipe after its original arguments were observed.
+FIRST-OUTPUT is the caller's next virtual slot. Return a complete expansion or NIL."
+  (destructuring-bind (arity commands output) recipe
+    (when (and (= arity (length arguments)) (eql entry-debit 1)
+               (<= (length commands) limit)
+               (every (lambda (word) (member (first word) '(:word :constant))) arguments))
+      (flet ((operand (word)
+               (if (eq (first word) :constant) word
+                   (let ((index (second word)))
+                     (if (< index arity) (nth index arguments)
+                         (list :word (+ first-output (- index arity))))))))
+        (let ((nodes (list '(:poll))) (count 0))
+          (dolist (command commands)
+            (if (eq (first command) :poll) (push command nodes)
+                (progn
+                  (when (>= count limit) (return-from native-compose-lexical-word-recipe nil))
+                  (incf count)
+                  (push (cons (first command) (mapcar #'operand (rest command))) nodes))))
+          (values (nreverse nodes) (operand output) count))))))
+
+;; Installers independently establish correspondence with the final caller.
+;; Without that proof the runtime's dedicated import takes the ordinary branch.
+(defvar *wasm-lexical-word-regions-enabled* t)
+(defvar *wasm-lexical-word-receipts* nil)
+
+(defun native-lexical-word-origin (value caller)
+  ;; A general callee identity fact can also follow returns. Here the actual
+  ;; closure must come from an occurrence in this frame, before the region.
+  (loop repeat 12 for current = value then (first (hir-instruction-inputs producer))
+        for producer = (hir-value-producer current)
+        while (and (eq (hir-value-owner current) caller) (%hir-instruction-p producer))
+        do (case (hir-instruction-opcode producer)
+             (:closure (return (and (null (hir-instruction-inputs producer)) producer)))
+             (:copy)
+             (otherwise (return nil)))))
+
+(defun native-lexical-word-site (instruction caller available recipe-cache)
+  (let* ((inputs (hir-instruction-inputs instruction))
+         (output (hir-instruction-output instruction)))
+    (when (and *wasm-lexical-word-receipts*
+               (equal (hir-instruction-attributes instruction) '(:lexical-word))
+               (= (length inputs) 5)
+               (eq (first inputs) (hir-function-environment caller))
+               (native-value-slot *wasm-single-calls* output)
+               (native-value-slot *wasm-scalar-groups* output)
+               (not (member instruction *wasm-tail-calls* :test #'eq))
+               (not (gethash instruction *wasm-inline-simple-calls*))
+               (not (gethash instruction *wasm-inline-vector-calls*))
+               (not (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*)))
+               (not (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
+      (let* ((closure (native-lexical-word-origin (second inputs) caller))
+             (target (and closure (first (hir-instruction-attributes closure)))))
+        (when (and target (eq target (native-known-callee (second inputs)))
+                   (eq (hir-function-parent target) caller)
+                   (native-value-slot available (hir-instruction-output closure))
+                   (native-value-slot *wasm-locals* (hir-instruction-output closure))
+                   (eql (native-fixed-arity target) 3)
+                   (gethash target *wasm-direct-workers*)
+                   (not (gethash target *wasm-boxed-result-workers*))
+                   (not (and *wasm-local-call-functions* (gethash target *wasm-local-call-functions*)))
+                   (not (and *wasm-reusable-scalars* (gethash target *wasm-reusable-scalars*))))
+          ;; Candidate windows can reach the same helper repeatedly. The
+          ;; recipe depends on the target HIR and the emission's operation
+          ;; facts, while closure availability and transport are per site.
+          (let ((recipe
+                  (if (eq (car recipe-cache) target) (cdr recipe-cache)
+                      (setf (car recipe-cache) target
+                            (cdr recipe-cache)
+                            (native-lexical-word-recipe target 3 #'native-lexical-word-call-candidate)))))
+            ;; The seven-input worker verifier already supports this grammar.
+            ;; A nonzero field shift needs an audited worker opcode as well.
+            (when (and recipe (not (find :shr (second recipe) :key #'first)))
+              (list* target (hir-instruction-output closure) recipe))))))))
+
+(defun native-lexical-word-call-candidate (instruction name)
+  ;; This classification is tentative. The actual direct worker must derive
+  ;; the same recipe and checkpoints after every backend rewrite.
+  (let ((inputs (hir-instruction-inputs instruction)))
+    (when (and (eq name (native-scalar-call-name inputs))
+               (eq name (native-standard-operation (second inputs))))
+      (case name (logand :and) (logxor :xor) (byte :byte) (ldb :ldb)))))
+
+(defun native-lexical-word-import (name)
+  (position name *native-imports* :key #'first :test #'equal))
+
+(defun native-lexical-word-final-recipe (body)
+  ;; Symbolically execute the final direct worker on three checked u32s. The
+  ;; closure, inactive padding and uninitialized locals cannot enter a recipe.
+  (unless (and body (<= (length body) 1024))
+    (return-from native-lexical-word-final-recipe nil))
+  (let* ((ops (native-read-ops body))
+         (locals (make-array 64 :initial-element nil))
+         (stack nil) (commands nil) (next 3)
+         (and-import (native-lexical-word-import "native-logand-general-inline"))
+         (binary (native-lexical-word-import "native-standard-call2"))
+         (ternary (native-lexical-word-import "native-standard-call3"))
+         (field-import (native-lexical-word-import "native-literal-byte-extract"))
+         (poll (native-lexical-word-import "native-poll"))
+         (return1 (native-lexical-word-import "native-return1"))
+         (byte-code (native-canonical-builtin-code 'byte))
+         (ldb-code (native-canonical-builtin-code 'ldb))
+         (xor-code (native-canonical-builtin-code 'logxor)))
+    (unless (and (<= 1 (length ops) 192) (every #'plusp (list byte-code ldb-code xor-code)))
+      (return-from native-lexical-word-final-recipe nil))
+    (dotimes (i 3) (setf (svref locals (1+ i)) (list :word i)))
+    (labels ((reject () (return-from native-lexical-word-final-recipe nil))
+             (take ()
+               (or (pop stack) (reject)))
+             (word ()
+               (let ((value (take)))
+                 (unless (member (first value) '(:word :constant)) (reject))
+                 value))
+             (integer-operand (role limit)
+               (let ((value (take)))
+                 (unless (and (eq (first value) role) (<= 0 (second value) limit)) (reject))
+                 (second value)))
+             (emit (operation &rest operands)
+               (push (cons operation operands) commands)
+               (list :word (prog1 next (incf next))))
+             (field (descriptor integer)
+               (destructuring-bind (role width position) descriptor
+                 (unless (and (eq role :field) (zerop position)) (reject))
+                 (cond ((zerop width) '(:constant 0))
+                       ((= width 32) integer)
+                       (t (emit :and integer (list :constant (1- (ash 1 width))))))))
+             (polls (count)
+               (dotimes (i count) (push '(:poll) commands)))
+             (call (index)
+               (cond ((eql index and-import)
+                      (let ((right (word)) (left (word))) (push (emit :and left right) stack)))
+                     ((eql index ternary)
+                      (let ((c (word)) (b (word)) (a (word)))
+                        (unless (= (integer-operand :i32 #x7fffffff) xor-code) (reject))
+                        (push (emit :xor a b c) stack)))
+                     ((eql index binary)
+                      (let ((right (word)) (left (take)) (code (integer-operand :i32 #x7fffffff)))
+                        (polls 2)
+                        (cond ((= code byte-code)
+                               (unless (and (eq (first left) :constant) (<= (second left) 32)
+                                            (eq (first right) :constant))
+                                 (reject))
+                               (push (list :field (second left) (second right)) stack))
+                              ((= code ldb-code) (push (field left right) stack))
+                              (t (reject)))))
+                     ((eql index field-import)
+                      (let ((value (word)) (position (integer-operand :i32 #x3fffffff))
+                            (width (integer-operand :i32 32)))
+                        (polls 4)
+                        (push (field (list :field width position) value) stack)))
+                     ((eql index poll) (polls 1))
+                     (t (reject)))))
+      (loop for i below (length ops) for op = (aref ops i)
+            for opcode = (native-op-code op) for operand = (native-op-argument op) do
+        (case opcode
+          (#x20
+           (unless (and (< operand (length locals)) (svref locals operand)) (reject))
+           (push (svref locals operand) stack))
+          ((#x21 #x22)
+           (unless (< operand (length locals)) (reject))
+           (let ((value (take)))
+             (setf (svref locals operand) value)
+             (when (= opcode #x22) (push value stack))))
+          (#x41
+           (unless (typep operand '(unsigned-byte 31)) (reject))
+           (push (list :i32 operand) stack))
+          (#xfb
+           (case operand
+             (#x1c (push (list :i31 (integer-operand :i32 #x3fffffff)) stack))
+             (#x1b (push (list :constant (integer-operand :i31 #x3fffffff)) stack))
+             (otherwise (reject))))
+          ((#x10 #x12)
+           (cond ((eql operand return1)
+                  (let ((value (word)) (last (1- (length ops))))
+                    (unless (and (null stack)
+                                 (or (= (1+ i) last)
+                                     (and (= opcode #x10) (= (+ i 2) last)
+                                          (= (native-op-code (aref ops (1+ i))) #x0f)))
+                                 (= (native-op-code (aref ops last)) #x0b))
+                      (reject))
+                    (return (list 3 (nreverse commands) value))))
+                 ((= opcode #x10) (call operand))
+                 (t (reject))))
+          (otherwise (reject)))))))
+
+(defun native-lexical-word-attached-local (ops target packet)
+  (let ((fixed (native-lexical-word-import "native-close-fixed"))
+        (cached (native-lexical-word-import "native-close-cached"))
+        (static (native-lexical-word-import "native-close-static"))
+        (attach (native-lexical-word-import "native-attach-direct"))
+        (attach-usage (native-lexical-word-import "native-attach-direct-usage"))
+        (found nil))
+    (labels ((at (i code &optional operand exact)
+               (and (<= 0 i) (< i (length ops))
+                    (let ((op (aref ops i)))
+                      (and (eql (native-op-code op) code)
+                           (or (not exact) (eql (native-op-argument op) operand)))))))
+      (loop for i below (length ops)
+            when (and (at i #xd2 packet t) (at (+ i 1) #x20 0 t)) do
+        (let* ((after
+                 (cond ((and (at (+ i 2) #xd0 #x6f t) (at (+ i 3) #x41 3 t))
+                        (cond ((at (+ i 4) #x10 fixed t) (+ i 5))
+                              ((and (at (+ i 4) #x41) (at (+ i 5) #x10 cached t)) (+ i 6))))
+                       ((and (at (+ i 2) #x41 3 t) (at (+ i 3) #x41)
+                             (at (+ i 4) #x10 static t)) (+ i 5))))
+               (store (and after (at after #xd2 target t)
+                           (cond ((at (1+ after) #x10 attach t) (+ after 2))
+                                 ((and (at (1+ after) #x41) (at (+ after 2) #x10 attach-usage t))
+                                  (+ after 3))))))
+          (when (and store (or (at store #x21) (at store #x22)))
+            (when found (return-from native-lexical-word-attached-local nil))
+            (setq found (cons store (native-op-argument (aref ops store))))))))
+    found))
+
+(defun native-lexical-word-publications-p (ops branch locals publications)
+  ;; Replay the quiet hit with the actual relocated guard result locals.
+  ;; The independent loader proof compares these publications with the final
+  ;; ordinary path, including live raw/status pairs and reference aliases.
+  (let ((stack nil)
+        (canonical (native-lexical-word-import "native-integer-flow-box"))
+        (wide (native-lexical-word-import "native-int64")))
+    (loop for i from (1+ branch) below (min (length ops) (+ branch 577))
+          for op = (aref ops i) for argument = (native-op-argument op) do
+      (case (native-op-code op)
+        (#x05 (return (and (null stack) (null publications))))
+        (#x20 (let ((entry (assoc argument locals)))
+                (unless entry (return nil))
+                (push (cdr entry) stack)))
+        ((#x21 #x22)
+         (unless stack (return nil))
+         (push (cons argument (car stack)) locals)
+         (when (eql (native-op-code op) #x21) (pop stack)))
+        (#x1a (unless stack (return nil)) (pop stack))
+        (#x41 (unless (eql argument 1) (return nil)) (push :canonical stack))
+        (#xd0 (unless (eql argument #x6f) (return nil)) (push :null stack))
+        (#x10
+         (destructuring-bind (&optional mode slot) (pop publications)
+           (unless (and (case mode
+                          (:canonical-boxed (and (eql argument canonical)
+                                                 (eq (pop stack) :null)
+                                                 (eq (pop stack) :canonical)))
+                          (:wide-boxed (eql argument wide)))
+                        (eq (pop stack) (nth slot '(:word0 :word1 :word2))))
+             (return nil)))
+         (push :boxed stack))
+        (otherwise (return nil))))))
+
+(defun native-lexical-word-fallback-p (ops target packet guard &optional attached first-write preflight publications)
+  (let ((attached (or attached (native-lexical-word-attached-local ops target packet)))
+        (call3 (native-lexical-word-import "native-call3")))
+    (when (and attached (< (car attached) guard) call3)
+      ;; The guard returns five values. Track their stores and require the
+      ;; actual status to select the branch replaying the ordinary call.
+      (let* ((locals nil)
+             (branch
+              (loop with stack = (list :status :owner :word2 :word1 :word0)
+                    for i from (1+ guard) below (min (+ guard 12) (length ops))
+                    for op = (aref ops i) for index = (native-op-argument op) do
+                (case (native-op-code op)
+                  (#x04 (return (and (eql index #x40) (equal stack '(:status)) i)))
+                  (#x1a (unless stack (return nil)) (pop stack))
+                  (#x20
+                   (let ((value (cdr (assoc index locals))))
+                     (unless value (return nil))
+                     (push value stack)))
+                  ((#x21 #x22)
+                   (unless stack (return nil))
+                   (push (cons index (car stack)) locals)
+                   (when (eql (native-op-code op) #x21) (pop stack)))
+                  (otherwise (return nil)))))
+            (local (cdr attached)) (depth 0) (miss nil) (calls 0))
+        (when (and branch (native-lexical-word-publications-p ops branch locals publications))
+          (if preflight
+              (when (and first-write (<= first-write branch))
+                (return-from native-lexical-word-fallback-p nil))
+              (loop for i from (1+ (car attached)) to branch for op = (aref ops i)
+                    when (and (member (native-op-code op) '(#x21 #x22)) (eql (native-op-argument op) local))
+                      do (return-from native-lexical-word-fallback-p nil)))
+          (loop for i from (1+ branch) below (length ops) for op = (aref ops i)
+                for code = (native-op-code op) for argument = (native-op-argument op) do
+            (case code
+              ((#x02 #x03 #x04 #x1f) (incf depth))
+              (#x05 (when (zerop depth) (setq miss t)))
+              (#x0b (if (zerop depth) (return (and miss (= calls 1))) (decf depth)))
+              ((#x21 #x22) (when (eql argument local) (return nil)))
+              (#x10
+               (when (and miss (eql argument call3))
+                 (let ((receiver (native-word-region-first-operand ops i 4)))
+                   (when (and receiver (eql (native-op-code receiver) #x20)
+                              (eql (native-op-argument receiver) local))
+                     (incf calls))))))))))))
+
+(defconstant +native-lexical-word-region-site-budget+ 64)
+
+(defun native-word-region-key (region)
+  (destructuring-bind (start after inputs captures live-add live-rotate nodes words outlets lexical) region
+    (declare (ignore start after live-add live-rotate outlets))
+    (list (list (length captures) (length inputs) (length words))
+          (native-word-region-worker nodes words)
+          (not (null lexical)))))
+
+(defun native-lexical-word-receipt-count ()
+  (loop for receipts being the hash-values of *wasm-lexical-word-receipts* sum (length receipts)))
+
+(defun native-plan-lexical-word-regions (function blocks)
+  (when (and *wasm-word-regions-enabled* *wasm-word-region-workers*
+             *wasm-lexical-word-receipts*
+             (not *compiler-bootstrapping*) (not *wasm-fixed-call-emitter*)
+             (not *wasm-closed-worker-functions*) (not *wasm-private-scalar-worker*)
+             (not *wasm-dynamic-bindings*) (not *wasm-debug*)
+             (< (hir-function-debug-level function) 2))
+    (multiple-value-bind (bounds positions) (native-word-region-use-bounds function blocks)
+      (when bounds
+        (let* ((policy (hir-function-optimization-policy function))
+               (hot (> (logand policy 3) (logand 3 (ash policy -2))))
+               (limit (min (if hot +native-lexical-word-region-site-budget+ 1)
+                           (- +native-lexical-word-region-site-budget+ (native-lexical-word-receipt-count))))
+               (available (native-value-table function))
+               (workers (coerce *wasm-word-region-workers* 'list))
+               (callees nil) (regions nil) (source-fuel 8192) (candidate-fuel (list 32768))
+               (recipe-cache (cons nil nil)))
+          (unless (plusp limit) (return-from native-plan-lexical-word-regions nil))
+          (labels ((mark (instruction)
+                     (let ((output (hir-instruction-output instruction)))
+                       (when output (setf (native-value-slot available output) t))))
+                   (candidate (tail end)
+                     (let* ((region (native-word-region-at tail end function bounds positions available
+                                                           candidate-fuel recipe-cache))
+                            (callee (first (tenth region))))
+                       (when (and callee (or (member callee callees) (< (length callees) 8)))
+                         (let* ((key (native-word-region-key region))
+                                (known (member key workers :test #'equalp)))
+                           (when (or known (< (length workers) 8))
+                             (unless known (push key workers))
+                             (pushnew callee callees)
+                             region))))))
+            (block search
+              (dolist (block blocks)
+                (dolist (parameter (hir-block-parameters block))
+                  (setf (native-value-slot available parameter) t))
+                (loop with end = (hir-block-terminator block)
+                      with tail = (hir-block-instructions block)
+                      while tail do
+                  (when (or (minusp (decf source-fuel)) (minusp (car candidate-fuel)))
+                    (return-from search nil))
+                  (let* ((instruction (car tail))
+                         (region
+                          (and (eq (hir-instruction-opcode instruction) :call)
+                               (eq (native-word-region-call-kind instruction function) :add)
+                               (candidate tail end))))
+                    (if region
+                        (progn
+                          (push region regions)
+                          (when (zerop (decf limit)) (return-from search nil))
+                          (loop until (eq tail (second region)) do (mark (pop tail))))
+                        (mark (pop tail)))))))
+            (nreverse regions)))))))
+
+(defun native-word-region-first-operand (ops call parameters)
+  ;; Walk the short final operand expressions backwards. Stop on a control
+  ;; edge or an import outside the ordinary literal and integer boxing ABI.
+  (loop with need = parameters
+        for i downfrom (1- call) to (max 0 (- call 192))
+        for op = (aref ops i) for code = (native-op-code op) for argument = (native-op-argument op)
+        do
+    (multiple-value-bind (pops pushes)
+        (case code
+          ((#x20 #x41 #x42 #xd0) (values 0 1))
+          ((#x22 #xa7 #xac #xad) (values 1 1))
+          ((#x6a #x6c #x71 #x7c #x7e) (values 2 1))
+          (#xfb
+           (when (member argument '(#x1a #x1b #x1c #x1d))
+             (values 1 1)))
+          (#x10
+           (let ((import (nth argument *native-imports*)))
+             (when (and import
+                        (member (first import) '("native-literal" "native-int64" "native-integer-flow-box")
+                                :test #'equal))
+               (values (length (second import)) 1)))))
+      (unless (and pops pushes (<= pushes need)) (return nil))
+      (when (and (= need 1) (zerop pops))
+        (return op))
+      (setq need (+ (- need pushes) pops)))))
+
+(defun native-word-region-guard-ordinal-p (ops guard ordinal parameters)
+  (let ((origin (native-word-region-first-operand ops guard parameters)))
+    (and origin (eql (native-op-code origin) #x41) (eql (native-op-argument origin) ordinal))))
+
+(defun native-lexical-word-local-write (ops attachment)
+  (loop for i from (1+ (car attachment)) below (length ops) for op = (aref ops i)
+        when (and (member (native-op-code op) '(#x21 #x22)) (eql (native-op-argument op) (cdr attachment)))
+          return i))
+
+(defun native-lexical-word-final-p (bodies)
+  (let* ((code (coerce bodies 'vector))
+         (imports (length *native-imports*))
+         (guard (native-lexical-word-import "native-try-lexical-word-region"))
+         (guard-parameters (and guard (length (second (nth guard *native-imports*)))))
+         (recipes (make-hash-table :test 'eq)) (checked (make-hash-table :test 'eql)))
+    (labels ((index (function)
+               (and function (gethash function *native-function-indices*)))
+             (body (position)
+               (and position (< position (length code)) (aref code position)))
+             (callee-receipt (callee)
+               (multiple-value-bind (old found) (gethash callee recipes)
+                 (if found old
+                     (let* ((target (index (gethash callee *wasm-direct-workers*)))
+                            (packet (index callee))
+                            (recipe (and target packet (native-lexical-word-final-recipe (body target)))))
+                       (setf (gethash callee recipes)
+                             (and recipe (list (+ target imports) (+ packet imports) recipe)))))))
+             (caller-valid (caller receipts)
+               (let* ((bytes (body caller))
+                      (ops (and bytes (<= (length bytes) 131072) (native-read-ops bytes)))
+                      (guards (and ops
+                                   (loop for op across ops for i from 0
+                                         when (and (eql (native-op-code op) #x10)
+                                                   (eql (native-op-argument op) guard)) collect i)))
+                      (attachments (make-hash-table :test 'eq)))
+                 (cond ((null bytes) :absent)
+                       ((null ops) nil)
+                       ((some (lambda (op)
+                                (and (member (native-op-code op) '(#x12 #xd2))
+                                     (eql (native-op-argument op) guard))) ops) nil)
+                       ((null guards) :ordinary)
+                       ((and (eql (length guards) (length receipts))
+                             (loop for site in guards for (ordinal callee expected publications) in receipts always
+                               (destructuring-bind (&optional target packet recipe) (callee-receipt callee)
+                                 (let* ((correct-recipe (and recipe (equal recipe expected)))
+                                        (correct-ordinal
+                                          (native-word-region-guard-ordinal-p ops site ordinal guard-parameters))
+                                        (attachment
+                                          (and target packet
+                                               (or (gethash callee attachments)
+                                                   (let ((local (native-lexical-word-attached-local ops target packet)))
+                                                     (when local
+                                                       (setf (gethash callee attachments)
+                                                             (cons local (native-lexical-word-local-write ops local))))))))
+                                        (fallback
+                                          (and attachment (plusp site)
+                                               (let ((receiver (aref ops (1- site))))
+                                                 (and (eql (native-op-code receiver) #x20)
+                                                      (eql (native-op-argument receiver) (cdar attachment))))
+                                               (native-lexical-word-fallback-p ops target packet site
+                                                 (car attachment) (cdr attachment) t publications))))
+                                   (when (and *wasm-word-region-trace*
+                                              (not (and correct-recipe correct-ordinal fallback)))
+                                     (format t "~&LEXICAL WORD FINAL DECLINE caller=~D guard=~D ordinal=~D recipe=~S operand=~S attachment=~S fallback=~S~%"
+                                             caller site ordinal correct-recipe correct-ordinal attachment fallback))
+                                   (and correct-recipe correct-ordinal fallback)))))
+                        (setf (gethash caller checked) :guarded))
+                       (t (when *wasm-word-region-trace*
+                            (format t "~&LEXICAL WORD FINAL GUARDS caller=~D actual=~D planned=~D~%"
+                                    caller (length guards) (length receipts)))
+                          nil)))))
+      (and (eql guard-parameters 23)
+           (loop for caller being the hash-keys of *wasm-lexical-word-receipts*
+                 using (hash-value reversed)
+                 for receipts = (reverse reversed)
+                 for entries = (remove-duplicates (list (index caller) (index (gethash caller *wasm-direct-workers*))
+                                                        (index (gethash caller *wasm-boxed-result-workers*))))
+                 always
+                 (let ((results (mapcar (lambda (entry) (caller-valid entry receipts)) entries)))
+                   (when *wasm-word-region-trace*
+                     (format t "~&LEXICAL WORD ENTRY ROUTES ~S SITES ~D~%" results (length receipts)))
+                   (and (every #'identity results) (member :guarded results))))
+           ;; Check every surviving body, including outlined code and arity
+           ;; copies outside the three expected routes. A complete walk is
+           ;; required before treating an unaccounted guard as unreachable.
+           (loop with fuel = 1048576 for bytes across code for position from 0
+                 always
+                   (or (gethash position checked)
+                       (and (not (minusp (decf fuel (length bytes))))
+                            (loop for op across (native-read-ops bytes t)
+                                  never (eql (native-op-argument op) guard)))))))))
+
+(defun native-word-region-at (start end function bounds positions available &optional fuel recipe-cache)
+  (let ((values (make-hash-table :test 'eq))
+        (roles (make-hash-table :test 'eq))
+        (first-position (gethash (car start) positions))
+        (inputs nil) (captures nil) (live-add nil) (live-rotate nil)
+        (nodes nil) (words 0) (last-call nil) (last-position nil) (after start)
+        (blocked nil) (add-count 0) (rotate-count 0) (poll-count 0) (lexical nil))
+    (labels ((external (value)
+               (let ((literal (native-word-region-literal value)))
+                 (cond (literal (list :constant literal))
+                       ((native-word-region-external-p value available) (list :external value)))))
+             (word (value)
+               (let ((source (or (gethash value values) (external value))))
+                 (case (first source)
+                   ((:constant :word) source)
+                   (:external
+                    (let ((index (position (second source) inputs)))
+                      (unless index
+                        (when (>= (length inputs) 7) (return-from word nil))
+                        (setq index (length inputs)
+                              inputs (append inputs (cdr source))))
+                      (list :word index))))))
+             (boxed-provider (value node)
+               ;; Follow only boxed aliases created in this interval. A
+               ;; lexical identity helper or a raw-to-boxed observation can
+               ;; share a worker word without sharing its original tier.
+               (loop repeat 96
+                     for current = value then (first (hir-instruction-inputs producer))
+                     for producer = (hir-value-producer current)
+                     while (and (eq (gethash current values) node)
+                                (%hir-instruction-p producer)
+                                (not (and *wasm-unboxed-values*
+                                          (native-value-slot *wasm-unboxed-values* current))))
+                     do (case (hir-instruction-opcode producer)
+                          ((:copy :primary))
+                          (:call
+                           (return (case (native-word-region-call-kind producer function)
+                                     (:add :canonical-boxed)
+                                     (:rotate :wide-boxed))))
+                          (otherwise (return nil)))))
+             (callee (value kind)
+               (let* ((local (gethash value values))
+                      (name (and (eq (first local) :reference) (second local))))
+                 (cond (local
+                        (when name
+                          (case kind
+                            (:add
+                             (when (or (null live-add) (eq name live-add))
+                               (setq live-add name)
+                               (setf (gethash value roles) :live-add)))
+                            (:rotate
+                             (when (or (null live-rotate) (eq name live-rotate))
+                               (setq live-rotate name)
+                               (setf (gethash value roles) :live-rotate))))))
+                       ((and (eq kind :add) (native-word-region-external-p value available))
+                        (unless (member value captures)
+                          (when (>= (length captures) 4) (return-from callee nil))
+                          (setq captures (append captures (list value))))
+                        t))))
+             (accept (instruction)
+               (let* ((operands (hir-instruction-inputs instruction))
+                      (attributes (hir-instruction-attributes instruction))
+                      (output (hir-instruction-output instruction))
+                      (opcode (hir-instruction-opcode instruction)))
+                 (when (or (native-active-branch-test end instruction)
+                           (and output *wasm-checked-integer-copies*
+                                (gethash output *wasm-checked-integer-copies*)))
+                   (return-from accept nil))
+                 (when (and output
+                            (member opcode '(:cell-new :cell-read :closure :values :value-ref))
+                            (not (native-value-slot *wasm-live-values* output))
+                            (not (and *wasm-boxed-word-inputs*
+                                      (native-value-slot *wasm-boxed-word-inputs* output)))
+                            (native-removable-p instruction))
+                   (return-from accept t))
+                 (case opcode
+                   (:poll
+                    ;; End a lexical expansion before the next independent
+                    ;; source checkpoint. Keep that continuation shared and
+                    ;; avoid adding unrelated live outputs to the worker.
+                    (when lexical (return-from accept nil))
+                    (incf poll-count)
+                    (push '(:poll) nodes)
+                    t)
+                   (:constant
+                    (let ((literal (first attributes)))
+                      (when (typep literal '(unsigned-byte 32))
+                        (setf (gethash output values) (list :constant literal)))))
+                   (:function-reference
+                    (when (and (native-scalar-call-name (list nil output))
+                               (symbolp (first attributes)))
+                      (setf (gethash output values) (list :reference (first attributes)))))
+                   ((:block-enter :block-environment)
+                    (unless (hir-target-captured-p (first attributes))
+                      (when output (setf (gethash output values) '(:ignored)))
+                      t))
+                   ((:copy :primary)
+                    (let ((source (first operands)))
+                      (when (or (eq opcode :copy)
+                                (native-value-slot *wasm-scalar-groups* source))
+                        (let ((node (or (gethash source values) (external source))))
+                          (or (and (member (first node) '(:external :word :constant))
+                                   (setf (gethash output values) node))
+                              (and fuel (eq opcode :copy)
+                                   (native-lexical-word-origin output function)
+                                   (setf (gethash output values) '(:lexical-closure))))))))
+                   (:call
+                    (let ((site (and recipe-cache (not lexical)
+                                     (native-lexical-word-site instruction function available recipe-cache))))
+                      (when site
+                        (let ((arguments (mapcar #'word (cddr operands))))
+                          (when (every #'identity arguments)
+                            (multiple-value-bind (expansion result new-words)
+                                (native-compose-lexical-word-recipe (cddr site) arguments (+ 7 words) 1 13)
+                              (when (and result (<= (+ words new-words) 32))
+                                (setq lexical site last-call instruction)
+                                (incf words new-words)
+                                (incf poll-count (count :poll expansion :key #'first))
+                                (setf (gethash output values) result)
+                                (dolist (node expansion) (push node nodes))
+                                (return-from accept t)))))))
+                    (let* ((kind (native-word-region-call-kind instruction function))
+                           (arguments (and kind (mapcar #'word (cddr operands)))))
+                      (when (and kind (every #'identity arguments)
+                                 (or (member kind '(:xor :and))
+                                     (callee (second operands) kind)))
+                        (when (eq kind :add) (incf add-count))
+                        (when (eq kind :rotate) (incf rotate-count))
+                        (setf (gethash output values) (list :word (+ 7 words)))
+                        (push (cons kind arguments) nodes)
+                        (incf words)
+                        (setq last-call instruction)
+                        t)))))))
+      ;; Use only a contiguous interval. Potential allocations, unproved
+      ;; observations, unsupported local writes and transfers split it.
+      (loop for tail on start for instruction = (car tail) repeat 96 do
+        (when (and fuel (minusp (decf (car fuel)))) (return-from native-word-region-at nil))
+        (let ((old-inputs inputs))
+          (unless (accept instruction)
+            (setq blocked instruction inputs old-inputs)
+            (return)))
+        (setq last-position (gethash instruction positions) after (cdr tail)))
+      (when *wasm-word-region-trace*
+        (when (>= words 3)
+          (format t "~&WORD REGION CANDIDATE ~S position=~D words=~D inputs=~D captures=~D add=~S rotate=~S next=~S~%"
+                  (hir-function-name function) first-position words (length inputs) (length captures)
+                  live-add live-rotate
+                  (and blocked
+                       (list (hir-instruction-opcode blocked)
+                             (when (eq (hir-instruction-opcode blocked) :call)
+                               (native-scalar-call-name (hir-instruction-inputs blocked))))))))
+      (when (and last-call (<= 8 words 32) (<= poll-count 16)
+                 inputs (plusp add-count) (plusp rotate-count) live-add live-rotate)
+        ;; The arithmetic ended before the next observable call. Keep its
+        ;; primary-result aliases, then resume the ordinary suffix before
+        ;; it starts copying unrelated arguments or resolving new callees.
+        (setq after (cdr (member last-call start :test #'eq))
+              last-position (gethash last-call positions))
+        (loop while (eq (caar nodes) :poll) do (pop nodes))
+        (loop with value = (hir-instruction-output last-call)
+              for instruction = (car after)
+              while (and instruction
+                         (member (hir-instruction-opcode instruction) '(:copy :primary))
+                         (eq (first (hir-instruction-inputs instruction)) value)
+                         (eq (first (gethash (hir-instruction-output instruction) values)) :word))
+              do (setq value (hir-instruction-output instruction)
+                       last-position (gethash instruction positions)
+                       after (cdr after)))
+        (let ((result-words nil) (outlets nil) (boxed-words 0))
+          (loop for tail on start until (eq tail after)
+                for instruction = (car tail)
+                for output = (hir-instruction-output instruction)
+                for use = (and output (native-value-slot bounds output)) do
+            (when (and use (or (< (car use) first-position) (> (cdr use) last-position)))
+              (let* ((node (gethash output values))
+                     (mode (native-word-region-output-mode output)))
+                (cond ((and (eq (first node) :reference) (eq mode :boxed)
+                            (eq (second node) live-add)
+                            (not (and (gethash output roles)
+                                      (not (eq (gethash output roles) :live-add)))))
+                       ;; Its source occurrence may be used only by the ordinary
+                       ;; continuation. The admitted live symbol has that value
+                       ;; throughout the quiet interval.
+                       (push (list output :live-add nil) outlets))
+                      ((and (eq (first node) :word) mode)
+                       (let* ((word (second node))
+                              (slot (position word result-words)))
+                         (when lexical
+                           (cond
+                             ((and (eq mode :boxed) (null slot))
+                              ;; Multiple live outlets could share an object
+                              ;; or box separately. Admit a single publication.
+                              (setq mode (or (boxed-provider output node)
+                                             (return-from native-word-region-at nil))
+                                    boxed-words (logior boxed-words (ash 1 word))))
+                             ((and (eq mode :raw) (not (logbitp word boxed-words))))
+                             (t (return-from native-word-region-at nil))))
+                         (unless slot
+                           (when (>= (length result-words) 3)
+                             (when *wasm-word-region-trace*
+                               (format t "~&WORD REGION OUTLETS overflow ~S ~S~%" result-words node))
+                             (return-from native-word-region-at nil))
+                           (setq slot (length result-words)
+                                 result-words (append result-words (cdr node))))
+                         (push (list output mode slot) outlets)))
+                      (t
+                       (when *wasm-word-region-trace*
+                         (format t "~&WORD REGION OUTLET rejected value=~D op=~S value-kind=~S node=~S mode=~S use=~S local=~S live=~S~%"
+                                 (hir-value-id output) (hir-instruction-opcode instruction)
+                                 (hir-value-kind output) (first node) mode use
+                                 (native-value-slot *wasm-locals* output)
+                                 (native-value-slot *wasm-live-values* output)))
+                       (return-from native-word-region-at nil))))))
+          (when result-words
+            (list start after inputs captures live-add live-rotate
+                  (nreverse nodes) result-words (nreverse outlets) lexical)))))))
+
+(defun native-plan-word-region (function blocks)
+  (when (and *wasm-word-regions-enabled* *wasm-word-region-workers*
+             (< (length *wasm-word-region-workers*) 8)
+             (not *compiler-bootstrapping*) (not *wasm-fixed-call-emitter*)
+             (not *wasm-closed-worker-functions*) (not *wasm-private-scalar-worker*)
+             (not *wasm-dynamic-bindings*) (not *wasm-debug*)
+             (< (hir-function-debug-level function) 2))
+    (multiple-value-bind (bounds positions) (native-word-region-use-bounds function blocks)
+      (when bounds
+        (let ((available (native-value-table function)) (fuel 512))
+          (dolist (block blocks)
+            (dolist (parameter (hir-block-parameters block))
+              (setf (native-value-slot available parameter) t))
+            (loop for tail on (hir-block-instructions block) for instruction = (car tail) do
+              (when (minusp (decf fuel)) (return-from native-plan-word-region nil))
+              (when (and (eq (hir-instruction-opcode instruction) :call)
+                         (eq (native-word-region-call-kind instruction function) :add))
+                (let ((region (native-word-region-at tail (hir-block-terminator block)
+                                                      function bounds positions available)))
+                  (when region (return-from native-plan-word-region region))))
+              (when (hir-instruction-output instruction)
+                (setf (native-value-slot available (hir-instruction-output instruction)) t)))))))))
+
+(defun native-word-region-worker (nodes output-words)
+  (with-wasm-bytes
+    (let ((count (count-if (lambda (node) (not (eq (first node) :poll))) nodes)))
+      (wasm-u32 1) (wasm-u32 count) (wasm-type :i32))
+    (loop with output = 7 for node in nodes
+          for kind = (car node) for operands = (cdr node) do
+      (cond ((eq kind :poll) (wasm-byte #x01))
+            (t
+             (loop for (type value) in operands for i from 0 do
+               (ecase type
+                 (:word (wasm-byte #x20) (wasm-u32 value))
+                 (:constant (wasm-integer (if (logbitp 31 value) (- value (ash 1 32)) value))))
+               (unless (zerop i)
+                 (wasm-byte (ecase kind (:add #x6a) (:rotate #x77) (:xor #x73) (:and #x71)))))
+             (wasm-byte #x21) (wasm-u32 output) (incf output))))
+    (dolist (word output-words) (wasm-byte #x20) (wasm-u32 word))
+    (dotimes (padding (- 3 (length output-words))) (wasm-integer 0))
+    (wasm-byte #x0b)))
+
+(defun native-register-word-region (region)
+  (let ((entry (native-word-region-key region)))
+    (or (position entry *wasm-word-region-workers* :test #'equalp)
+        (vector-push-extend entry *wasm-word-region-workers*))))
+
+(defun native-word-region-section ()
+  (when (plusp (length *wasm-word-region-workers*))
+    (wasm-section 0 (with-wasm-bytes
+      (wasm-name "miricl.word-regions") (wasm-u32 2)
+      (wasm-u32 (length *wasm-word-region-workers*))
+      (loop for (descriptor nil lexical) across *wasm-word-region-workers* do
+        (dolist (field descriptor) (wasm-u32 field))
+        (wasm-u32 (if lexical 1 0)))))))
+
+(defun emit-native-word-region-inputs (ordinal captures live-add live-rotate inputs)
+  (let ((operands (loop for value in inputs
+                        for record = (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* value))
+                        collect (and (native-guarded-result-p record)
+                                     (not (native-boxed-word-input-p record)) record))))
+    (wasm-integer ordinal)
+    (dolist (capture captures) (wasm-get capture))
+    (dotimes (padding (- 4 (length captures))) (wasm-null))
+    (wasm-literal live-add) (wasm-literal live-rotate)
+    (loop for input in inputs for record in operands do
+      (if record
+          (let ((*wasm-unboxed-values* nil)) (wasm-get input))
+          (wasm-get input)))
+    (dotimes (padding (- 7 (length inputs))) (wasm-null))
+    (dolist (record operands)
+      (if record
+          (progn (wasm-local (svref record 0))
+                 (wasm-local (svref record 8)) (wasm-byte #xad) (wasm-byte #x7e))
+          (progn (wasm-byte #x42) (wasm-s64 0))))
+    (dotimes (padding (- 7 (length inputs))) (wasm-byte #x42) (wasm-s64 0))
+    (wasm-integer 0)
+    (loop for record in operands for index from 0 when record do
+      (wasm-local (svref record 8))
+      (unless (zerop index) (wasm-integer (ash 1 index)) (wasm-byte #x6c))
+      (wasm-byte #x6a))))
+
+(defun emit-native-word-region-ordinary (start after end chains)
+  (loop with tail = start until (eq tail after) do
+    (cond ((and chains (eq tail (caar chains)))
+           (let ((chain (pop chains)))
+             (emit-native-word-add-chain chain end)
+             (setq tail (second chain))))
+          (t
+           (let* ((instruction (pop tail))
+                  (output (hir-instruction-output instruction))
+                  (record (and *wasm-boxed-word-inputs*
+                               (native-value-slot *wasm-boxed-word-inputs* output))))
+             (emit-native-instruction instruction end)
+             (when record (emit-native-boxed-word-input output record)))))))
+
+(defun emit-native-word-region (region end chains)
+  (destructuring-bind (start after inputs captures live-add live-rotate nodes outputs outlets lexical) region
+    (declare (ignore nodes outputs))
+    (let* ((ordinal (native-register-word-region region))
+           (base *wasm-word-region-scratch*)
+           (owner (+ base 3)) (status (+ base 4)))
+      (when lexical
+        (push (list ordinal (first lexical) (cddr lexical)
+                     (loop for (nil mode index) in outlets
+                           when (member mode '(:canonical-boxed :wide-boxed)) collect (list mode index)))
+              (gethash *wasm-current-function* *wasm-lexical-word-receipts*)))
+      (emit-native-word-region-inputs ordinal captures live-add live-rotate inputs)
+      (when lexical (wasm-get (second lexical)))
+      (wasm-call (if lexical "native-try-lexical-word-region" "native-try-word-region"))
+      (loop for local downfrom status to base do (wasm-byte #x21) (wasm-u32 local))
+      (wasm-local status) (wasm-byte #x04) (wasm-byte #x40)
+      (dolist (outlet outlets)
+        (destructuring-bind (value mode index) outlet
+          (when (member mode '(:raw :box-and-raw))
+            (let ((record (native-value-slot *wasm-unboxed-values* value)))
+              (wasm-local (+ base index)) (wasm-byte #x21) (wasm-u32 (svref record 0))
+              (wasm-integer 1) (wasm-byte #x21) (wasm-u32 (svref record 8))))
+          (ecase mode
+            (:raw (wasm-null))
+            (:live-add (wasm-local owner))
+            (:canonical-boxed
+             (wasm-local (+ base index)) (wasm-integer 1) (wasm-null)
+             (wasm-call "native-integer-flow-box"))
+            ((:boxed :box-and-raw :wide-boxed)
+             (wasm-local (+ base index)) (wasm-call "native-int64")))
+          (wasm-set value)))
+      (wasm-byte #x05)
+      (emit-native-word-region-ordinary start after end chains)
+      (wasm-byte #x0b)
+      (compiler-statistic :optimization/quiet-word-region (length (seventh region)))
+      (when *wasm-word-region-trace*
+        (format t "~&WORD REGION EMIT entry=~D captures=~D inputs=~D nodes=~S outputs=~S~%"
+                ordinal (length captures) (length inputs) (seventh region) (eighth region))))))
+
+
+(defvar *wasm-packed-word-regions-enabled* t)
+(defvar *wasm-packed-word-regions-simd* t)
+(defvar *wasm-packed-word-region-split-enabled* t)
+(defvar *wasm-packed-word-region-retry-enabled* t)
+(defconstant +native-packed-word-worker-limit+ 18)
+(defvar *wasm-packed-word-regions-trace* nil)
+(defvar *wasm-packed-word-trace-budget* 0)
+(defvar *wasm-packed-word-regions* nil)
+(defvar *wasm-packed-word-region-sites* nil)
+(defvar *wasm-packed-word-region-carrier* nil)
+
+(defun native-packed-word-alias (value)
+  (let ((producer (hir-value-producer value)))
+    (when (and (%hir-instruction-p producer)
+               (member (hir-instruction-opcode producer) '(:copy :primary :values))
+               (let ((operands (hir-instruction-inputs producer)))
+                 (and (first operands) (null (rest operands))
+                      (or (eq (hir-value-kind (first operands)) :single)
+                          (native-value-slot *wasm-scalar-groups* (first operands))
+                          (native-value-slot *wasm-single-calls* (first operands))))))
+      (first (hir-instruction-inputs producer)))))
+
+(defun native-packed-word-region-use-table (function)
+  (let ((uses (make-hash-table :test 'eq)) (fuel 16384))
+    (dolist (block (hir-function-blocks function) uses)
+      (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+        (when (minusp (decf fuel)) (return-from native-packed-word-region-use-table nil))
+        (when (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume))
+          (return-from native-packed-word-region-use-table nil))
+        (dolist (operand (hir-instruction-inputs instruction))
+          (when (minusp (decf fuel)) (return-from native-packed-word-region-use-table nil))
+          (push instruction (gethash operand uses))
+          ;; WASM-GET may consume a forwarded definition after HIR liveness.
+          (let ((forwarded (and *wasm-reused-values* (native-value-slot *wasm-reused-values* operand))))
+            (when (and forwarded (not (eq forwarded operand)))
+              (when (minusp (decf fuel)) (return-from native-packed-word-region-use-table nil))
+              (push instruction (gethash forwarded uses)))))))))
+
+(defun native-packed-word-region-escaping-instruction (start after uses &optional fuel)
+  (let ((inside (make-hash-table :test 'eq)))
+    (loop for tail on start until (eq tail after) do
+      (when (and fuel (minusp (decf (car fuel))))
+        (return-from native-packed-word-region-escaping-instruction (first start)))
+      (setf (gethash (first tail) inside) t))
+    (loop for tail on start until (eq tail after) for instruction = (first tail)
+          for output = (hir-instruction-output instruction) do
+      (when (and fuel (minusp (decf (car fuel)))) (return instruction))
+      (when output
+        (let ((called nil) (reference (eq (hir-instruction-opcode instruction) :function-reference)))
+          (dolist (use (gethash output uses))
+            (when (and fuel (minusp (decf (car fuel))))
+              (return-from native-packed-word-region-escaping-instruction instruction))
+            (cond ((gethash use inside)
+                   (when (and reference (eq (hir-instruction-opcode use) :call)
+                              (eq output (second (hir-instruction-inputs use))))
+                     (setq called t)))
+                  ;; Match the ordinary emitter's removal of dead projections.
+                  ((not (and (member (hir-instruction-opcode use) '(:primary :copy :values))
+                             (not (native-value-slot *wasm-live-values* (hir-instruction-output use)))
+                             (native-removable-p use)))
+                   (return-from native-packed-word-region-escaping-instruction instruction))))
+          ;; A dead lookup can signal. Its actual call must be in this slice.
+          (when (and reference (not called)) (return instruction)))))))
+
+(defun native-packed-word-update-work (update)
+  (ecase (first update) (:add 8) (:xor-rotl 9)))
+
+(defun native-packed-word-region-at (function start uses fuel &optional record-cuts)
+  (let ((seen (make-hash-table :test 'eq)) (terminal nil) (pending nil)
+        (array nil) (identity nil) (add nil) (rotate nil)
+        (updates nil) (cut nil) (cuts nil) (work 0))
+    (labels ((root (value)
+               (loop repeat 12 do
+                 (when (minusp (decf (car fuel))) (return nil))
+                 (let ((source (native-packed-word-alias value)))
+                   (if source (setq value source) (return value)))))
+             (value-local (value)
+               (and value (native-value-slot *wasm-locals* value)
+                    (not (and *wasm-captured-result-locals* (native-value-slot *wasm-captured-result-locals* value)))
+                    (not (and *wasm-multiple-result-locals* (native-value-slot *wasm-multiple-result-locals* value)))
+                    (native-ordinary-snapshot-p value *wasm-unboxed-values* *wasm-tiered-values*)))
+             (receiver (value)
+               ;; The source must have its own ordinary Lisp observation.
+               ;; A deeper identity alias can have a shorter physical lifetime.
+               (loop repeat 12 do
+                 (when (minusp (decf (car fuel))) (return nil))
+                 (let ((producer (hir-value-producer value)))
+                   (unless (gethash producer seen)
+                     (return (and (%hir-instruction-p producer) (value-local value) value))))
+                 (let ((source (native-packed-word-alias value)))
+                   (if source (setq value source) (return nil)))))
+             (slot (value)
+               (let ((value (root value)))
+                 (when value
+                   (let ((index (hir-primary-constant value)))
+                     (and (typep index '(integer 0 15)) index)))))
+             (same-array (value)
+               (let* ((source (receiver value)) (object (and source (root source))))
+                 (and object (or (eq object identity)
+                                 (and (not identity) (setf identity object array source))))))
+             (same-role (name role)
+               (case role
+                 (:add (and (not (eq name rotate)) (or (eq add name) (and (not add) (setq add name)))))
+                 (:rotate (and (not (eq name add)) (or (eq rotate name) (and (not rotate) (setq rotate name)))))))
+             (ordinary-call (instruction)
+               (let* ((operands (hir-instruction-inputs instruction))
+                      (reference (second operands))
+                      (producer (and reference (hir-value-producer reference)))
+                      (name (and producer (native-scalar-call-name operands)))
+                      (result (hir-instruction-output instruction))
+                      (kind (and *wasm-inline-simple-calls* (gethash instruction *wasm-inline-simple-calls*)))
+                      (arguments (cddr operands)))
+                 (when (and name result (gethash producer seen)
+                            (native-value-slot *wasm-single-calls* result)
+                            (not (member instruction *wasm-tail-calls*))
+                            (not (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*)))
+                            (not (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* result)))
+                            (not (and *wasm-vector-snapshot-operations*
+                                      (gethash instruction *wasm-vector-snapshot-operations*)))
+                            (not (and *wasm-float-pairs* (gethash instruction *wasm-float-pairs*)))
+                            (not (and *wasm-tiered-comparisons* (gethash instruction *wasm-tiered-comparisons*)))
+                            (not (and *wasm-inline-vector-calls* (gethash instruction *wasm-inline-vector-calls*)))
+                            (not (native-named-call-p operands function))
+                            (not (native-known-callee reference))
+                            (not (native-call-usage operands))
+                            (not (and *wasm-named-call-plan* (gethash reference *wasm-named-call-plan*))))
+                   (cond ((and (eq name 'aref) (eq kind :standard-call) (= (length arguments) 2)
+                               (eq (native-standard-operation reference) 'aref)
+                               (eql 1 (standard-function-result-count name 2))
+                               (not (native-raw-aref-index instruction operands kind *wasm-unboxed-values* t))
+                               (not (native-vector-call-width operands (hir-instruction-safety-level instruction)))
+                               (same-array (first arguments)) (slot (second arguments)))
+                          (list :read result (slot (second arguments))))
+                         ((and (eq name 'logxor) (eq kind :standard-call) (= (length arguments) 2)
+                               (eq (native-standard-operation reference) 'logxor)
+                               (eql 1 (standard-function-result-count name 2))
+                               (not (every #'native-integer-width arguments)))
+                          (list :xor result (root (first arguments)) (root (second arguments))))
+                         ((and (equal name '(setf aref)) (not kind) (= (length arguments) 3)
+                               (standard-function-property 'aref :setf-place)
+                               (not (native-raw-array-store instruction *wasm-unboxed-values*))
+                               (not (native-value-slot *wasm-live-values* result))
+                               (same-array (second arguments)) (slot (third arguments)))
+                          (list :write result (root (first arguments)) (slot (third arguments))))
+                         ((and (symbolp name) (not (native-standard-function-name-p name))
+                               (not kind) (= (length arguments) 2))
+                          (list :provider result name (root (first arguments)) (root (second arguments))))))))
+             (finish-update (steps)
+               (let* ((left (first steps)) (right (second steps))
+                      (xor (and (= (length steps) 5) (third steps)))
+                      (provider (if xor (fourth steps) (third steps)))
+                      (write (if xor (fifth steps) (fourth steps))))
+                 (when (and (member (length steps) '(4 5))
+                            (eq (first left) :read) (eq (first right) :read)
+                            (eq (first provider) :provider) (eq (first write) :write)
+                            (eq (third write) (second provider)))
+                   (if xor
+                       (let ((shift (and (fifth provider) (hir-primary-constant (fifth provider)))))
+                         (when (and (eq (first xor) :xor)
+                                    (eq (third xor) (second left)) (eq (fourth xor) (second right))
+                                    (eq (fourth provider) (second xor))
+                                    (typep shift '(integer 1 31))
+                                    (same-role (third provider) :rotate))
+                           (list :xor-rotl (fourth write) (third left) (third right) shift)))
+                       (when (and (eq (fourth provider) (second left)) (eq (fifth provider) (second right))
+                                  (same-role (third provider) :add))
+                         (list :add (fourth write) (third left) (third right)))))))
+             (transparent-p (instruction)
+               (let ((operands (hir-instruction-inputs instruction))
+                     (output (hir-instruction-output instruction)))
+                 (case (hir-instruction-opcode instruction)
+                   (:constant (let ((literal (first (hir-instruction-attributes instruction))))
+                                (or (null literal) (typep literal '(integer 0 31)))))
+                   (:function-reference
+                    ;; References may be discarded only when the use audit
+                    ;; establishes their purpose inside the selected interval.
+                    (or (native-scalar-call-name (list nil output))
+                        (and *wasm-inline-references* (not (native-value-slot *wasm-live-values* output))
+                             (gethash output *wasm-inline-references*))))
+                   ((:copy :primary :values)
+                    (and output
+                         (or (and (native-packed-word-alias output)
+                                  (or (eq (hir-value-kind output) :single)
+                                      (native-value-slot *wasm-scalar-groups* output)))
+                             (and (not (native-value-slot *wasm-live-values* output))
+                                  (native-removable-p instruction)))))
+                   (:cell-read (and (native-value-slot *wasm-local-cells* (first operands))
+                                    (or (not *wasm-unboxed-values*)
+                                        (not (native-value-slot *wasm-unboxed-values* (first operands))))))
+                   ((:block-enter :block-environment)
+                    (not (hir-target-captured-p (first (hir-instruction-attributes instruction)))))
+                   (otherwise nil))))
+             (trace-decline (reason instruction)
+               (when (plusp *wasm-packed-word-trace-budget*)
+                 (decf *wasm-packed-word-trace-budget*)
+                 (let ((result (hir-instruction-output instruction))
+                       (inputs (hir-instruction-inputs instruction)))
+                   (format t "~&PACKED WORD DECLINE ~S updates=~D opcode=~S call=~S single=~S live=~S receiver=~S~%"
+                           reason (length updates) (hir-instruction-opcode instruction)
+                           (when (eq (hir-instruction-opcode instruction) :call) (native-scalar-call-name inputs))
+                           (native-value-slot *wasm-single-calls* result)
+                           (native-value-slot *wasm-live-values* result)
+                           (not (null array)))))))
+      (loop for tail on start for instruction = (first tail) do
+        (when (or (minusp (decf (car fuel))) (>= (length updates) 96)) (return))
+        (when (and *wasm-array-scan-regions* (gethash instruction *wasm-array-scan-regions*))
+          (return-from native-packed-word-region-at nil))
+        (setf (gethash instruction seen) t)
+        (cond ((let ((output (hir-instruction-output instruction)))
+                 (or (and *wasm-checked-integer-copies* (gethash output *wasm-checked-integer-copies*))
+                     (and *wasm-boxed-word-inputs* (native-value-slot *wasm-boxed-word-inputs* output))
+                     (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* output))
+                     (and *wasm-reused-values* (eq (hir-instruction-opcode instruction) :call)
+                          (native-value-slot *wasm-reused-values* output))))
+               (return))
+              ((eq (hir-instruction-opcode instruction) :call)
+               (let ((event (ordinary-call instruction)))
+                 (unless event (trace-decline :route instruction) (return))
+                 (push event pending)
+                 (cond ((eq (first event) :write)
+                        (let ((update (finish-update (reverse pending))))
+                          (unless update (trace-decline :update instruction) (return))
+                          (let ((cost (native-packed-word-update-work update)))
+                            (unless (< (+ work cost) 1024) (return))
+                            (incf work cost))
+                          (push update updates)
+                          (setf pending nil terminal instruction cut (rest tail))
+                          (when record-cuts (push (cons work cut) cuts))))
+                       ((>= (length pending) 5) (return)))))
+              ((not (transparent-p instruction)) (trace-decline :instruction instruction) (return))))
+      (when (and terminal add rotate (>= (length updates) 8) (not (minusp (car fuel))))
+        (let ((escaping (native-packed-word-region-escaping-instruction start cut uses)))
+          (when escaping
+            (trace-decline :live-output escaping)
+            (return-from native-packed-word-region-at nil))
+          (when *wasm-packed-word-regions-trace*
+            (format t "~&PACKED WORD REGION ~S ~D updates ~D units~%"
+                    (hir-function-name function) (length updates) work))
+          (values (list start cut array add rotate (nreverse updates))
+                  (nreverse cuts) work))))))
+
+(defun native-plan-packed-word-regions (function structured policy)
+  ;; Only a retry group can exceed the old opening limit of eight workers.
+  ;; Its leaves duplicate at most one region's receipts, so the original
+  ;; claim-section bound still covers all emitted descriptors.
+  (let* ((split (and *wasm-packed-word-region-split-enabled*
+                     (< (length *wasm-packed-word-regions*) 7)
+                     (> (logand policy 3) (logand 3 (ash policy -2)))))
+         (uses (native-packed-word-region-use-table function)) (fuel (list 8192))
+         (*wasm-packed-word-trace-budget* (if *wasm-packed-word-regions-trace* 8 0))
+         (regions (cdr structured)))
+    (when uses
+      (loop for region across regions when region do
+        (dolist (block (svref region 3))
+          (unless (or (eq block (svref region 0)) (svref regions (hir-block-id block)))
+            (loop for tail on (hir-block-instructions block) for instruction = (first tail) do
+              (when (minusp (decf (car fuel))) (return-from native-plan-packed-word-regions nil))
+              (when (and (eq (hir-instruction-opcode instruction) :function-reference)
+                         (let ((name (first (hir-instruction-attributes instruction))))
+                           (and (symbolp name) (not (native-standard-function-name-p name)))))
+                (multiple-value-bind (plan cuts work)
+                    (native-packed-word-region-at function tail uses fuel split)
+                  (when plan
+                    (let ((sites (make-hash-table :test 'eq)))
+                      (setf (gethash :source sites) (third plan))
+                      (let* ((slices (and split (native-packed-word-split plan cuts work uses)))
+                             ;; Reserve room for both parent workers before sharing the
+                             ;; remaining slots. A failed plan consumes no slots.
+                             (retry-count (when (and slices *wasm-packed-word-region-retry-enabled*)
+                                            (floor (- +native-packed-word-worker-limit+
+                                                      (length *wasm-packed-word-regions*) 2) 2))))
+                        (dolist (slice (or slices (list plan)))
+                          (let ((retries (and retry-count
+                                              (native-packed-word-retry-slices
+                                                (first plan) slice cuts uses retry-count))))
+                            (setf (gethash (first slice) sites)
+                                  (if retries (append slice (list retries)) slice)))))
+                      (return-from native-plan-packed-word-regions sites))))))))))))
+
+(defun native-packed-word-shape (updates)
+  (let ((groups nil))
+    (dolist (update updates)
+      (let* ((slots (subseq update 1 4))
+             (neighbors (remove-if-not (lambda (group) (intersection group slots)) groups)))
+        (setq groups (cons (remove-duplicates (append slots (apply #'append neighbors)))
+                          (remove-if (lambda (group) (member group neighbors)) groups)))))
+    (when (= (length groups) 4)
+      (let* ((components
+               (mapcar (lambda (group)
+                         (let* ((operations (remove-if-not (lambda (update) (member (second update) group)) updates))
+                                (slots (remove-duplicates
+                                         (loop for update in operations append (subseq update 1 4))
+                                         :from-end t)))
+                           (and (= (length slots) 4)
+                                (cons slots
+                                      (loop for (op destination left right shift) in operations
+                                            collect (list op (position destination slots) (position left slots)
+                                                             (position right slots) shift))))))
+                       groups)))
+        (when (every #'identity components)
+          (let ((ordered (sort components #'< :key #'caar)))
+            (when (every (lambda (component) (equal (cdr component) (cdar ordered))) (cdr ordered))
+              (list (apply #'mapcar #'list (mapcar #'car ordered)) (cdar ordered)))))))))
+
+(defun native-packed-word-row-layout ()
+  (loop for start below 16 by 4 collect (loop for lane below 4 collect (+ start lane))))
+
+(defun native-packed-word-simd-phases (updates)
+  (let ((layout (native-packed-word-row-layout)) (initial (native-packed-word-row-layout)))
+    (flet ((compatible (new old)
+             (every (lambda (row) (some (lambda (source) (subsetp row source)) old)) new)))
+      (loop with phase = nil for start below (length updates)
+            for prefix = (loop for end from (+ start 4) to (length updates)
+                               for data = (native-packed-word-shape (subseq updates start end))
+                               when (and data (compatible (first data) layout)) do (setq phase (cons end data))
+                               finally (return phase))
+            unless prefix do (return-from native-packed-word-simd-phases nil)
+            collect (cdr prefix)
+            do (setq start (1- (car prefix)) layout (second prefix) phase nil)
+            finally (unless (compatible initial layout)
+                      (return-from native-packed-word-simd-phases nil))))))
+
+(defun native-packed-word-split (plan cuts work uses)
+  ;; Two guard calls and two materializations must buy a meaningful reduction
+  ;; in the credit needed before an ordinary fallback. Start above a quarter
+  ;; of the scheduler's 2048-unit quantum and keep both fragments substantial.
+  (when (>= work 512)
+    (destructuring-bind (start after array add rotate updates) plan
+      (let* ((phases (and *wasm-packed-word-regions-simd* (native-packed-word-simd-phases updates)))
+             ;; A SIMD phase orders independent lanes differently from the
+             ;; scalar source. Only split where all lanes have completed it.
+             (phase-ends (loop with end = 0 for (rows operations) in phases
+                               do (incf end (* (length (first rows)) (length operations)))
+                               collect end))
+             (operation-count (length updates))
+             (candidates (loop for candidate in cuts for index from 1
+                               for spent = (car candidate) for cut = (cdr candidate)
+                               for left = spent for right = (- work spent)
+                               when (and (<= 8 index (- operation-count 8))
+                                         (>= (* 4 (min left right)) work)
+                                         (or (not phases) (member index phase-ends)))
+                                 collect (list (max left right) index cut left right)))
+             (fuel (list 16384)))
+        (loop for (nil index cut left right) in (stable-sort candidates #'< :key #'first)
+              while (not (minusp (car fuel))) do
+          (unless (or (native-packed-word-region-escaping-instruction start cut uses fuel)
+                      (native-packed-word-region-escaping-instruction cut after uses fuel))
+            (let ((prefix (subseq updates 0 index)) (suffix (nthcdr index updates)))
+              (when (or (not phases)
+                        (and (native-packed-word-simd-phases prefix) (native-packed-word-simd-phases suffix)))
+                (when *wasm-packed-word-regions-trace*
+                  (format t "~&PACKED WORD SPLIT ~D/~D updates ~D/~D units~%"
+                          index (- operation-count index) left right))
+                ;; Each slice resumes at the instruction immediately after
+                ;; its last checked store, on both a hit and a miss. The
+                ;; closing use audit lets both arms share the receiver local
+                ;; without carrying any other Lisp observations across.
+                (return (list (list start cut array add rotate prefix)
+                              (list cut after array add rotate suffix)))))))))))
+
+(defun native-packed-word-retry-slices (start-of-trip slice cuts uses count)
+  ;; A miss can service the scheduler at any ordinary checkpoint. A retry
+  ;; therefore gets its own closed interval, beginning after a complete store.
+  (destructuring-bind (start after array add rotate updates) slice
+    (let* ((preceding (and (not (eq start start-of-trip)) (member start cuts :key #'cdr :test #'eq)))
+           (before (if preceding (caar preceding) 0))
+           (boundaries (if preceding (cdr preceding) cuts))
+           (limit (car (find after boundaries :key #'cdr :test #'eq)))
+           (work (- limit before))
+           (minimum-updates 4)
+           (fuel (list 16384)))
+      ;; Keep the prior minimum parent cost. Each added guard rereads live
+      ;; bindings and materializes the packed state, so limit it to a leaf
+      ;; with at least four complete updates and share one audit budget.
+      (when (>= work 256)
+        (labels ((partition (start before updates boundaries size parts)
+                     (if (= parts 1)
+                         (unless (native-packed-word-region-escaping-instruction start after uses fuel)
+                           (list (list start after array add rotate updates)))
+                         (let* ((latest (- size (* minimum-updates (1- parts))))
+                                (candidates
+                                  (loop for tail on boundaries for index from 1 to latest
+                                        for spent = (caar tail)
+                                        when (>= index minimum-updates)
+                                          collect (list (abs (- (* parts (- spent before)) (- limit before)))
+                                                        index tail))))
+                           (loop for (nil index tail) in (stable-sort candidates #'< :key #'first)
+                                 for boundary = (car tail) for spent = (car boundary) for cut = (cdr boundary)
+                                 while (not (minusp (car fuel))) do
+                             (unless (native-packed-word-region-escaping-instruction start cut uses fuel)
+                               ;; Try the closest closed prefix for this count.
+                               ;; A suffix that needs a different split can be
+                               ;; planned with fewer leaves, within the same fuel.
+                               (let ((remainder (partition cut spent (nthcdr index updates) (cdr tail)
+                                                           (- size index) (1- parts))))
+                                 (return (when remainder
+                                           (cons (list start cut array add rotate (subseq updates 0 index))
+                                                 remainder))))))))))
+            (loop with size = (length updates)
+                  for parts downfrom (min count (floor size minimum-updates)) to 2
+                  while (not (minusp (car fuel))) do
+              (let ((retries (partition start before updates boundaries size parts)))
+                (when retries
+                  (when *wasm-packed-word-regions-trace*
+                    (format t "~&PACKED WORD RETRIES ~S units~%"
+                            (loop for retry in retries
+                                  collect (reduce #'+ (sixth retry) :key #'native-packed-word-update-work))))
+                  (return retries)))))))))
+
+(defun native-packed-word-simd-op (opcode)
+  (wasm-byte #xfd) (wasm-u32 opcode))
+
+(defun native-packed-word-set (index)
+  (wasm-byte #x21) (wasm-u32 index))
+
+(defun native-packed-word-scalar-body (updates)
+  (let ((inputs 0) (writes 0))
+    (loop for (nil destination left right) in updates
+          do (setq inputs (logior inputs (logandc2 (logior (ash 1 left) (ash 1 right)) writes))
+                   writes (logior writes (ash 1 destination))))
+    (with-wasm-bytes
+      (wasm-u32 1) (wasm-u32 16) (wasm-type :i32)
+      (dotimes (slot 16)
+        (when (logbitp slot inputs)
+          (wasm-local (ash slot -2)) (native-packed-word-simd-op #x1b) (wasm-byte (logand slot 3))
+          (native-packed-word-set (+ slot 4))))
+      (loop for (operation destination left right shift) in updates do
+        (wasm-local (+ 4 left)) (wasm-local (+ 4 right))
+        (ecase operation
+          (:add (wasm-byte #x6a))
+          (:xor-rotl (wasm-byte #x73) (wasm-integer shift) (wasm-byte #x77)))
+        (native-packed-word-set (+ 4 destination)))
+      (dotimes (vector 4)
+        (wasm-local vector)
+        (dotimes (lane 4)
+          (let ((slot (+ (* vector 4) lane)))
+            ;; The original vector supplies every untouched lane.
+            (when (logbitp slot writes)
+              (wasm-local (+ 4 slot))
+              (native-packed-word-simd-op #x1c) (wasm-byte lane)))))
+      (wasm-byte #x0b))))
+
+(defun native-packed-word-permute (target layout locals)
+  (loop for source in layout for local in locals when (subsetp target source) do
+    (wasm-local local)
+    (unless (equal target source)
+      (wasm-local local)
+      (native-packed-word-simd-op #x0d)
+      (dolist (slot target)
+        (let ((byte (* 4 (position slot source))))
+          (dotimes (i 4) (wasm-byte (+ byte i))))))
+    (return)))
+
+(defun native-packed-word-simd-body (phases)
+  (let* ((locals (* 4 (length phases))) (temporary (+ 4 locals))
+         (layout (native-packed-word-row-layout)) (current '(0 1 2 3)))
+    (with-wasm-bytes
+      (wasm-u32 1) (wasm-u32 (1+ locals)) (wasm-type :v128)
+      (loop for (rows operations) in phases for base from 4 by 4
+            for next = (loop for index from base below (+ base 4) collect index) do
+        (loop for row in rows for local in next do
+          (native-packed-word-permute row layout current) (native-packed-word-set local))
+        (loop for (operation destination left right shift) in operations do
+          (wasm-local (+ base left)) (wasm-local (+ base right))
+          (ecase operation
+            (:add (native-packed-word-simd-op #xae))
+            (:xor-rotl
+             (native-packed-word-simd-op #x51) (native-packed-word-set temporary)
+             (wasm-local temporary) (wasm-integer shift) (native-packed-word-simd-op #xab)
+             (wasm-local temporary) (wasm-integer (- 32 shift)) (native-packed-word-simd-op #xad)
+             (native-packed-word-simd-op #x50)))
+          (native-packed-word-set (+ base destination)))
+        (setq layout rows current next))
+      (dolist (row (native-packed-word-row-layout)) (native-packed-word-permute row layout current))
+      (wasm-byte #x0b))))
+
+(defun native-register-packed-word-region (updates)
+  (let* ((simd (and *wasm-packed-word-regions-simd* (native-packed-word-simd-phases updates)))
+         (worker (if simd (native-packed-word-simd-body simd) (native-packed-word-scalar-body updates)))
+         (entry (list updates worker)))
+    (compiler-statistic :optimization/packed-word-region (if simd :simd :scalar))
+    (or (position entry *wasm-packed-word-regions* :test #'equalp)
+        (vector-push-extend entry *wasm-packed-word-regions*))))
+
+(defun emit-native-packed-word-region (plan end)
+  (destructuring-bind (start after array add rotate updates &optional retries) plan
+    (declare (ignore array))
+    (wasm-integer (native-register-packed-word-region updates))
+    (wasm-local *wasm-packed-word-region-carrier*) (wasm-literal add) (wasm-literal rotate)
+    (wasm-call "native-try-packed-word-region")
+    ;; Only a completed packed write admits the fast arm.
+    (wasm-integer 1) (wasm-byte #x47) (wasm-byte #x04) (wasm-byte #x40)
+    (let ((*wasm-control-depth* (1+ *wasm-control-depth*)))
+      (if retries
+          (dolist (slice retries) (emit-native-packed-word-region slice end))
+          (emit-native-word-region-ordinary start after end nil)))
+    (wasm-byte #x0b)))
+
+(defun emit-native-packed-word-capture (instruction)
+  (when *wasm-packed-word-region-sites*
+    (let ((source (gethash :source *wasm-packed-word-region-sites*)))
+      ;; This new use is outside HIR's local assignment. Snapshot the original
+      ;; value at its definition, while its own reference slot is live. The
+      ;; fresh local's actual Wasm use is visible on every fast and slow loop
+      ;; edge, so it cannot be shared with the ordinary fallback's temporaries.
+      (when (eq instruction (hir-value-producer source))
+        (wasm-get source)
+        (native-packed-word-set *wasm-packed-word-region-carrier*)))))
+
+(defun native-packed-word-region-section ()
+  (when (plusp (length *wasm-packed-word-regions*))
+    (wasm-section 0 (with-wasm-bytes
+      (wasm-name "miricl.packed-word-regions") (wasm-u32 1)
+      (wasm-u32 (length *wasm-packed-word-regions*))
+      (loop for (updates) across *wasm-packed-word-regions* do
+        (wasm-u32 16) (wasm-u32 (length updates))
+        (loop for update in updates for operation = (car update) for words = (cdr update) do
+          (wasm-u32 (ecase operation (:add 0) (:xor-rotl 1)))
+          (dolist (word words) (wasm-u32 word))))))))
+
+(defvar *wasm-indexed-word-regions-enabled* t)
+(defvar *wasm-indexed-word-regions-trace* nil)
+(defvar *wasm-indexed-word-regions* nil)
+(defvar *wasm-indexed-word-region* nil)
+(defvar *wasm-indexed-word-array-carrier* nil)
+(defvar *wasm-indexed-word-root-carrier* nil)
+
+(defun native-indexed-word-plan-slot (table value)
+  (and table value (native-value-slot table value)))
+
+(defun native-indexed-word-alias (value)
+  (unless (or (and *wasm-checked-integer-copies*
+                   (gethash value *wasm-checked-integer-copies*))
+              (native-indexed-word-plan-slot *wasm-tiered-values* value)
+              (and *wasm-optimization-barriers* (gethash value *wasm-optimization-barriers*)))
+    (native-packed-word-alias value)))
+
+(defun native-indexed-word-source (value)
+  (loop repeat 16
+        for source = (native-indexed-word-alias value)
+        unless source return value
+        do (setq value source)))
+
+(defun native-indexed-word-call-p (instruction function seen)
+  (let* ((inputs (hir-instruction-inputs instruction))
+         (reference (second inputs))
+         (output (hir-instruction-output instruction)))
+    (and output reference
+         (gethash (hir-value-producer reference) seen)
+         (native-scalar-call-name inputs)
+         (native-value-slot *wasm-single-calls* output)
+         (not (member instruction *wasm-tail-calls*))
+         (not (member instruction *wasm-private-scalar-sites*))
+         (not (gethash instruction *wasm-inline-vector-calls*))
+         (not (native-named-call-p inputs function))
+         (not (native-known-callee reference))
+         (not (native-call-usage inputs))
+         (not (and *wasm-named-call-plan* (gethash reference *wasm-named-call-plan*)))
+         (not (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*)))
+         (not (and *wasm-float-pairs* (gethash instruction *wasm-float-pairs*)))
+         (not (and *wasm-tiered-comparisons* (gethash instruction *wasm-tiered-comparisons*)))
+         (not (and *wasm-vector-snapshot-operations*
+                   (gethash instruction *wasm-vector-snapshot-operations*)))
+         (not (native-indexed-word-plan-slot *wasm-reused-values* output))
+         (not (native-indexed-word-plan-slot *wasm-hoisted-values* output)))))
+
+(defun native-indexed-word-offset-call (instruction)
+  ;; Only exact i64 addition/subtraction and a bounded literal are
+  ;; transparent. A scheduled checkpoint, where present, needs the explicit
+  ;; command in the region receipt. A guarded or boxed route is unrelated.
+  (let* ((output (hir-instruction-output instruction))
+         (inputs (hir-instruction-inputs instruction))
+         (raw (native-indexed-word-plan-slot *wasm-unboxed-values* output))
+         (kind (gethash instruction *wasm-inline-simple-calls*))
+         (proof (and *wasm-proven-integer-arithmetic*
+                     (gethash instruction *wasm-proven-integer-arithmetic*)))
+         (plan (and raw (> (length raw) 7) (svref raw 7)))
+         (name (native-scalar-call-name inputs))
+         (opcode (case name (+ #x7c) (- #x7d)))
+         (literal (and (fourth inputs) (hir-primary-constant (fourth inputs)))))
+    (when (and raw (eq (svref raw 4) :result) (eq (svref raw 1) output)
+               (= (length inputs) 4)
+               (typep literal '(integer -64 64))
+               opcode (eq name (native-standard-operation (second inputs)))
+               (or (and (eql kind opcode) (null plan)
+                        (or (null proof)
+                            (and (eq (svref proof 2) name) (member (svref proof 3) '(nil t)))))
+                   (and (eq kind :standard-call)
+                        (eql (first plan) opcode)
+                        (member (second plan) '(nil t)))))
+      ;; The affine region separately establishes exactness with the checked
+      ;; i64 root and actual packed bounds, including in declaration-only
+      ;; callers that already use the ordinary direct arithmetic emitter.
+      (values (third inputs) (if (eq name '-) (- literal) literal)
+              (if (eql kind opcode) (and proof (svref proof 3)) (second plan))))))
+
+(defun native-indexed-word-transparent-p (instruction)
+  (let* ((opcode (hir-instruction-opcode instruction))
+         (output (hir-instruction-output instruction))
+         (inputs (hir-instruction-inputs instruction)))
+    (case opcode
+      (:constant (let ((literal (first (hir-instruction-attributes instruction))))
+                   (or (null literal) (typep literal '(integer -64 64)))))
+      (:function-reference
+       (or (native-scalar-call-name (list nil output))
+           (and *wasm-inline-references*
+                (gethash output *wasm-inline-references*)
+                (not (native-value-slot *wasm-live-values* output)))))
+      ((:copy :primary :values)
+       (or (native-indexed-word-alias output)
+           (and (not (native-value-slot *wasm-live-values* output))
+                (native-removable-p instruction))))
+      (:cell-read
+       ;; No captured Lisp cell may be dereferenced or reread speculatively.
+       (native-value-slot *wasm-local-cells* (first inputs)))
+      ((:block-enter :block-environment)
+       (not (hir-target-captured-p (first (hir-instruction-attributes instruction))))))))
+
+(defun native-indexed-word-region-at (function start end positions uses fuel)
+  (let ((seen (make-hash-table :test 'eq))
+        (reference-uses (make-hash-table :test 'eq))
+        (word-ids (make-hash-table :test 'eq))
+        (positions-start (gethash (first start) positions))
+        (root-key nil) (root-record nil) (root-source nil) (array-source nil)
+        (reads 0) (words 0) (commands nil) (roles (make-array 3 :initial-element nil))
+        (after nil))
+    (labels ((report (instruction reason)
+               (when *wasm-indexed-word-regions-trace*
+                 (let* ((output (hir-instruction-output instruction))
+                        (raw (native-indexed-word-plan-slot *wasm-unboxed-values* output)))
+                   (format t "~&INDEXED WORD DECLINE ~S ~S ~S ~S raw=~S commands=~S~%"
+                           reason (hir-function-name function) (hir-instruction-opcode instruction)
+                           (when (eq (hir-instruction-opcode instruction) :call)
+                             (native-scalar-call-name (hir-instruction-inputs instruction)))
+                           (when raw (list (svref raw 4) (and (> (length raw) 7) (first (svref raw 7)))))
+                           (reverse commands)))))
+             (outside-before-p (producer)
+               (and (%hir-instruction-p producer)
+                    (let ((position (gethash producer positions)))
+                      (or (null position) (< position positions-start)))))
+             (receiver (value)
+               (let* ((source (native-indexed-word-source value))
+                      (producer (and source (hir-value-producer source))))
+                 (and (outside-before-p producer)
+                      (native-value-slot *wasm-locals* source)
+                      (native-ordinary-snapshot-p source *wasm-unboxed-values* *wasm-tiered-values*)
+                      (or (eq array-source source)
+                          (and (null array-source) (setq array-source source))))))
+             (charge ()
+               (when (minusp (decf (car fuel)))
+                 (return-from native-indexed-word-region-at nil)))
+             (current-cell-read-p (producer cell)
+               (let ((position (gethash producer positions)))
+                 (and position
+                      (or (>= position positions-start)
+                          (every (lambda (use)
+                                   (charge)
+                                   (let ((location (gethash use positions)))
+                                     (not (and location (< position location positions-start)
+                                               (eq (hir-instruction-opcode use) :cell-write)))))
+                                 (gethash cell uses))))))
+             (root (value)
+               (let* ((producer (hir-value-producer value))
+                      (record (native-indexed-word-plan-slot *wasm-unboxed-values* value))
+                      (read (and (%hir-instruction-p producer)
+                                 (eq (hir-instruction-opcode producer) :cell-read)
+                                 (first (hir-instruction-inputs producer))))
+                      (cell (native-indexed-word-plan-slot *wasm-unboxed-values* read))
+                      (current-cell (and cell (eq (svref cell 4) :cell)
+                                         (outside-before-p (hir-value-producer read))
+                                         (current-cell-read-p producer read))))
+                 (when (and record (eq (svref record 4) :result) (eq (svref record 1) value)
+                            (or current-cell (outside-before-p producer)))
+                   (let ((key (if current-cell read value)))
+                     (or (eq root-key key)
+                         (when (null root-key)
+                           (setq root-key key)
+                           (if (eq key read)
+                               (setq root-record cell)
+                               (setq root-record record root-source value))
+                           t))))))
+             (affine (value)
+               (let* ((value (native-indexed-word-source value))
+                      (producer (and value (hir-value-producer value))))
+                 (when value
+                   (if (and (gethash producer seen)
+                            (eq (hir-instruction-opcode producer) :call))
+                       (multiple-value-bind (base delta) (native-indexed-word-offset-call producer)
+                         (let ((source (and base (native-indexed-word-source base))))
+                           (when (and source (root source)) delta)))
+                       (when (root value) 0)))))
+             (word (value)
+               (gethash (native-indexed-word-source value) word-ids))
+             (new-word (output command)
+               (setf (gethash output word-ids) words)
+               (incf words)
+               (push command commands))
+             (binding (name role)
+               (and (symbolp name) (not (native-standard-function-name-p name))
+                    (or (eq (aref roles role) name)
+                        (and (null (position name roles :test #'eq)) (null (aref roles role))
+                             (setf (aref roles role) name)))))
+             (accept-call (instruction)
+               (let* ((inputs (hir-instruction-inputs instruction))
+                      (reference (second inputs))
+                      (name (native-scalar-call-name inputs))
+                      (kind (gethash instruction *wasm-inline-simple-calls*))
+                      (args (cddr inputs))
+                      (output (hir-instruction-output instruction))
+                      (record (native-indexed-word-plan-slot *wasm-unboxed-values* output))
+                      (plan (and record (> (length record) 7) (svref record 7)))
+                      (guarded (and (native-guarded-result-p record) (eq output (svref record 1)))))
+                 (cond
+                   ((and (eq name 'aref) (eq kind :standard-call) (= (length args) 2)
+                         (eq (native-standard-operation reference) 'aref)
+                         (eql 1 (standard-function-result-count name 2))
+                         guarded (eq (first plan) :word-load) (equal (cdr plan) '(0 #xffffffff))
+                         (native-raw-aref-index instruction inputs kind *wasm-unboxed-values*)
+                         (not (and *wasm-reusable-scalar-arguments*
+                                   (native-scalar-argument-index (second args) 1)))
+                         (< reads 4) (receiver (first args)))
+                    (let ((delta (affine (second args))))
+                      (when delta
+                        (incf reads)
+                        (new-word output (list :read delta)))))
+                   ((and (eq name 'logxor) (eq kind :standard-call) (= (length args) 3)
+                         (eq (native-standard-operation reference) 'logxor)
+                         (eql 1 (standard-function-result-count name 3))
+                         guarded (= (or (and (integerp (first plan)) (first plan)) 0) #x85)
+                         (eq (second plan) t) (null (third plan)))
+                    (let ((sources (mapcar #'word args)))
+                      (when (every #'integerp sources)
+                        (new-word output (cons :xor3 sources)))))
+                   ((and (equal name '(setf aref)) (= (length args) 3)
+                         (= reads 4) (every #'identity roles)
+                         (standard-function-property 'aref :setf-place)
+                         (native-raw-array-store instruction *wasm-unboxed-values*)
+                         (receiver (second args)))
+                    (let ((source (word (first args))) (delta (affine (third args))))
+                      (when (and source delta)
+                        (push (list :store source delta) commands))))
+                   ((and (not kind) (= (length args) 2) guarded
+                         (eq (first plan) :word-call) (null (third plan))
+                         (not (native-standard-operation reference)))
+                    (let ((left (word (first args)))
+                          (right (word (second args)))
+                          (count (hir-primary-constant (second args))))
+                      (when left
+                        (cond ((and right (binding name 0))
+                               (new-word output (list :add left right)))
+                              ((and (typep count '(integer -31 -1)) (binding name 1))
+                               (new-word output (list :shr left (- count))))
+                              ((and (typep count '(integer 1 31)) (binding name 2))
+                               (new-word output (list :rol left count)))))))
+                   (t
+                    (multiple-value-bind (base delta poll) (native-indexed-word-offset-call instruction)
+                      (declare (ignore delta))
+                      (when base
+                        (when poll (push '(:poll) commands))
+                        t))))))
+             (audit (instruction)
+               (let* ((output (hir-instruction-output instruction))
+                      (users (gethash output uses)))
+                 (or (not output)
+                     (if (eq (hir-instruction-opcode instruction) :function-reference)
+                         (and (gethash output reference-uses)
+                              (every (lambda (user)
+                                       (charge)
+                                       (and (gethash user seen)
+                                            (eq (hir-instruction-opcode user) :call)
+                                            (eq output (second (hir-instruction-inputs user)))))
+                                     users))
+                         (every (lambda (user)
+                                  (charge)
+                                  (or (gethash user seen)
+                                      (and (member (hir-instruction-opcode user) '(:primary :copy :values))
+                                           (not (native-value-slot *wasm-live-values* (hir-instruction-output user)))
+                                           (native-removable-p user))))
+                                users))))))
+      (loop for tail on start for instruction = (first tail) do
+        (when (or (minusp (decf (car fuel))) (>= (length commands) 64))
+          (return-from native-indexed-word-region-at nil))
+        (let* ((output (hir-instruction-output instruction))
+               (opcode (hir-instruction-opcode instruction))
+               (accepted
+                 (and (not (native-active-branch-test end instruction))
+                      (not (and output *wasm-checked-integer-copies*
+                                (gethash output *wasm-checked-integer-copies*)))
+                      (case opcode
+                        (:call (when (and (native-indexed-word-call-p instruction function seen)
+                                          (accept-call instruction))
+                                 (setf (gethash (second (hir-instruction-inputs instruction)) reference-uses) t)))
+                        (:poll (push '(:poll) commands))
+                        (otherwise (native-indexed-word-transparent-p instruction))))))
+          (unless accepted
+            (report instruction :route)
+            (return-from native-indexed-word-region-at nil))
+          (setf (gethash instruction seen) t))
+        (when (eq (caar commands) :store)
+          (setq after (rest tail))
+          (unless (loop for suffix on start until (eq suffix after)
+                        always (or (audit (first suffix))
+                                   (progn (report (first suffix) :use) nil)))
+            (return-from native-indexed-word-region-at nil))
+          (when *wasm-indexed-word-regions-trace*
+            (format t "~&INDEXED WORD REGION ~S ~S~%" (hir-function-name function) (reverse commands)))
+          (return-from native-indexed-word-region-at
+            (list start after array-source root-source root-record roles (nreverse commands))))))))
+
+(defun native-indexed-word-uses (function)
+  (let ((uses (native-packed-word-region-use-table function)) (fuel 16384))
+    (when (and uses *wasm-reused-values*)
+      (dolist (value (hir-function-values function))
+        (when (minusp (decf fuel)) (return-from native-indexed-word-uses nil))
+        (let ((source (native-value-slot *wasm-reused-values* value)))
+          (when source
+            (dolist (use (gethash value uses))
+              (when (minusp (decf fuel)) (return-from native-indexed-word-uses nil))
+              (push use (gethash source uses)))))))
+    uses))
+
+(defun native-plan-indexed-word-region (function structured)
+  (let ((uses (native-indexed-word-uses function))
+        (fuel (list 8192)) (regions (cdr structured)))
+    (when uses
+      (loop for region across regions when region do
+        (dolist (block (svref region 3))
+          (unless (or (eq block (svref region 0)) (svref regions (hir-block-id block)))
+            (let ((positions (make-hash-table :test 'eq))
+                  (end (hir-block-terminator block)))
+              (loop for instruction in (hir-block-instructions block)
+                    for position from 0 do
+                      (when (minusp (decf (car fuel)))
+                        (return-from native-plan-indexed-word-region nil))
+                      (setf (gethash instruction positions) position))
+              (loop for tail on (hir-block-instructions block)
+                    for instruction = (first tail) do
+                      (when (minusp (decf (car fuel)))
+                        (return-from native-plan-indexed-word-region nil))
+                      (when (and (eq (hir-instruction-opcode instruction) :function-reference)
+                                 (let ((name (native-scalar-call-name
+                                               (list nil (hir-instruction-output instruction)))))
+                                   (and (symbolp name) name (not (native-standard-function-name-p name)))))
+                        (let ((plan (native-indexed-word-region-at function tail end positions uses fuel)))
+                          (when plan (return-from native-plan-indexed-word-region plan))))))))))))
+
+(defun native-structured-word-region-candidate-p (structured)
+  ;; Both grammars need at least four direct AREF calls and a direct
+  ;; (SETF AREF) call in one candidate block. The full planners validate
+  ;; call routes, order and uses. Exhaustion leaves both planners available.
+  (let ((regions (cdr structured)) (fuel 8192))
+    (declare (type simple-vector regions) (type fixnum fuel))
+    (loop for region across regions do
+      (when (minusp (decf fuel))
+        (return-from native-structured-word-region-candidate-p t))
+      when region do
+        (dolist (block (svref region 3))
+          (when (minusp (decf fuel))
+            (return-from native-structured-word-region-candidate-p t))
+          (unless (or (eq block (svref region 0)) (svref regions (hir-block-id block)))
+            (let ((reads 0) (store nil))
+              (dolist (instruction (hir-block-instructions block))
+                (when (minusp (decf fuel))
+                  (return-from native-structured-word-region-candidate-p t))
+                (when (eq (hir-instruction-opcode instruction) :call)
+                  (let* ((callee (second (hir-instruction-inputs instruction)))
+                         (producer (and callee (hir-value-producer callee))))
+                    (when (and (%hir-instruction-p producer)
+                               (eq (hir-instruction-opcode producer) :function-reference))
+                      (let ((name (first (hir-instruction-attributes producer))))
+                        (cond ((eq name 'aref) (incf reads))
+                              ((equal name '(setf aref)) (setq store t)))))))
+                (when (and store (>= reads 4))
+                  (return-from native-structured-word-region-candidate-p t)))))))
+    nil))
+
+(defun native-plan-structured-word-regions (function structured)
+  (let ((indexed (and *wasm-indexed-word-regions*
+                      (< (length *wasm-indexed-word-regions*) 8)
+                      (not *wasm-array-scan-regions*)))
+        (packed (and *wasm-packed-word-regions* (< (length *wasm-packed-word-regions*) 8))))
+    (when (and (or indexed packed)
+               (not (or *wasm-debug* *compiler-bootstrapping* *wasm-dynamic-bindings*
+                        *wasm-fixed-call-emitter* *wasm-closed-worker-functions* *wasm-private-scalar-worker*))
+               (<= (hir-function-debug-level function) 1)
+               (not (and *wasm-optimization-barriers* (gethash function *wasm-optimization-barriers*))))
+      (let ((policy (hir-function-optimization-policy function)))
+        (when (and (plusp (logand policy 3)) (< (logand 3 (ash policy -2)) 3)
+                   (native-structured-word-region-candidate-p structured))
+          (let ((plan (and indexed (native-plan-indexed-word-region function structured))))
+            (if plan
+                (values plan nil)
+                (values nil (and packed (native-plan-packed-word-regions function structured policy))))))))))
+
+(defun native-indexed-word-worker (commands)
+  (let ((locals (count-if (lambda (command) (member (car command) '(:add :rol :shr :xor3))) commands))
+        (index 0))
+    (with-wasm-bytes
+      (if (plusp locals)
+          (progn (wasm-u32 1) (wasm-u32 locals) (wasm-type :i32))
+          (wasm-u32 0))
+      ;; The receipt numbers every value in graph order. Physical Wasm
+      ;; parameter locations are allocated in read order independently.
+      (let ((locations (make-array 64)) (read 0) (next 4))
+        (flet ((operand (id) (wasm-local (aref locations id))))
+          (dolist (command commands)
+            (destructuring-bind (operation &optional a b c) command
+              (case operation
+                (:read (setf (aref locations index) read) (incf read) (incf index))
+                (:poll (wasm-byte #x01))
+                (:store (operand a))
+                (otherwise
+                 (operand a)
+                 (ecase operation
+                   (:add (operand b) (wasm-byte #x6a))
+                   (:rol (wasm-integer b) (wasm-byte #x77))
+                   (:shr (wasm-integer b) (wasm-byte #x76))
+                   (:xor3 (operand b) (wasm-byte #x73) (operand c) (wasm-byte #x73)))
+                 (native-packed-word-set next)
+                 (setf (aref locations index) next)
+                 (incf index) (incf next)))))))
+      (wasm-byte #x0b))))
+
+(defun native-register-indexed-word-region (commands)
+  (compiler-statistic :optimization/indexed-word-region)
+  (or (position commands *wasm-indexed-word-regions* :test #'equal :key #'first)
+      (vector-push-extend (list commands (native-indexed-word-worker commands)) *wasm-indexed-word-regions*)))
+
+(defun emit-native-indexed-word-region (plan end)
+  (destructuring-bind (start after array root-source root-record roles commands) plan
+    (declare (ignore array))
+    (wasm-integer (native-register-indexed-word-region commands))
+    (wasm-local *wasm-indexed-word-array-carrier*)
+    (wasm-local (if root-source *wasm-indexed-word-root-carrier* (svref root-record 0)))
+    (loop for role across roles do (wasm-literal role))
+    (wasm-call "native-try-packed-indexed-u32")
+    (wasm-integer 1) (wasm-byte #x47) (wasm-byte #x04) (wasm-byte #x40)
+    (let ((*wasm-control-depth* (1+ *wasm-control-depth*)))
+      (emit-native-word-region-ordinary start after end nil))
+    (wasm-byte #x0b)))
+
+(defun emit-native-indexed-word-capture (instruction)
+  (when *wasm-indexed-word-region*
+    (let ((array (third *wasm-indexed-word-region*)) (root (fourth *wasm-indexed-word-region*)))
+      (when (eq instruction (hir-value-producer array))
+        (wasm-get array)
+        (native-packed-word-set *wasm-indexed-word-array-carrier*))
+      (when (and root (eq instruction (hir-value-producer root)))
+        (wasm-local (svref (fifth *wasm-indexed-word-region*) 0))
+        (native-packed-word-set *wasm-indexed-word-root-carrier*)))))
+
+(defun native-indexed-word-region-section ()
+  (when (plusp (length *wasm-indexed-word-regions*))
+    (wasm-section 0 (with-wasm-bytes
+      (wasm-name "miricl.indexed-word-regions")
+      (wasm-u32 1)
+      (wasm-u32 (length *wasm-indexed-word-regions*))
+      (loop for (commands) across *wasm-indexed-word-regions* do
+        (wasm-u32 (length commands))
+        (dolist (command commands)
+          (destructuring-bind (operation &optional a b c) command
+            (wasm-u32 (ecase operation (:read 0) (:add 1) (:rol 2) (:shr 3) (:xor3 4) (:poll 5) (:store 6)))
+            (case operation
+              (:read (wasm-u32 (+ a 64)))
+              (:store (wasm-u32 a) (wasm-u32 (+ b 64)))
+              ((:add :rol :shr :xor3)
+               (wasm-u32 a) (wasm-u32 b)
+               (when c (wasm-u32 c)))))))))))
+
+
+(defun native-word-region-chains (region chains)
+  (let ((ordinary nil) (fallback nil))
+    (destructuring-bind (start after &rest fields) region
+      (declare (ignore fields))
+      (dolist (chain chains)
+        (destructuring-bind (chain-start chain-after &rest fields) chain
+          (declare (ignore fields))
+          (cond ((loop for tail on start until (eq tail after)
+                       thereis (eq tail chain-start))
+                 (when (or (eq chain-after after)
+                           (loop for tail on start until (eq tail after)
+                                 thereis (eq tail chain-after)))
+                   (push chain fallback)))
+                ((not (loop for tail on chain-start until (eq tail chain-after)
+                            thereis (eq tail start)))
+                 (push chain ordinary))))))
+    (values (nreverse ordinary) (nreverse fallback))))
+
+(defun emit-native-forward (blocks &optional word-add-chains word-regions)
   (declare (type list blocks))
-  (let ((position 0) (depth 0))
+  (let ((position 0) (depth 0) (region-chains nil))
     (declare (type (unsigned-byte 32) position depth))
+    (dolist (region word-regions)
+      (multiple-value-bind (ordinary fallback) (native-word-region-chains region word-add-chains)
+        (setq word-add-chains ordinary)
+        (push fallback region-chains)))
+    (setq region-chains (nreverse region-chains))
     ;; The innermost label names the next block, the next label the one after
     ;; it, and so on. Close a label just before emitting its block.
     (dotimes (i (svref *wasm-label-depths* (hir-block-id (car (last blocks)))))
@@ -5268,7 +7612,25 @@ exhausted work budgets keep every incoming value group."
         (unless (= current depth) (wasm-byte #x0b) (setq depth current)))
       (when (and *wasm-dynamic-bindings* (not (zerop position)))
         (emit-native-restore (hir-block-environment block)))
-      (dolist (instruction (hir-block-instructions block)) (emit-native-instruction instruction (hir-block-terminator block)))
+      (let ((end (hir-block-terminator block)) (instructions (hir-block-instructions block)))
+        (if (or word-regions word-add-chains *wasm-boxed-word-inputs*)
+            (loop with tail = instructions while tail do
+              (cond ((and word-regions (eq tail (caar word-regions)))
+                     (let ((region (pop word-regions)))
+                       (emit-native-word-region region end (pop region-chains))
+                       (setq tail (second region))))
+                    ((eq tail (caar word-add-chains))
+                     (let ((chain (pop word-add-chains)))
+                       (emit-native-word-add-chain chain end)
+                       (setq tail (second chain))))
+                    (t
+                     (let* ((instruction (pop tail))
+                            (output (hir-instruction-output instruction))
+                            (record (and *wasm-boxed-word-inputs*
+                                         (native-value-slot *wasm-boxed-word-inputs* output))))
+                       (emit-native-instruction instruction end)
+                       (when record (emit-native-boxed-word-input output record))))))
+            (dolist (instruction instructions) (emit-native-instruction instruction end))))
       (let* ((terminator (hir-block-terminator block)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)) (target (first successors)))
         (ecase (hir-instruction-opcode terminator)
@@ -5384,11 +7746,28 @@ exhausted work budgets keep every incoming value group."
         (progn
           (when *wasm-dynamic-bindings*
             (emit-native-restore (hir-block-environment block)))
-          (dolist (instruction (hir-block-instructions block))
-            (when *wasm-array-scan-regions*
-              (let ((scan (gethash instruction *wasm-array-scan-regions*)))
-                (when scan (emit-native-array-scan scan))))
-            (emit-native-instruction instruction (hir-block-terminator block)))
+          (loop with end = (hir-block-terminator block)
+                with instructions = (hir-block-instructions block)
+                while instructions do
+            (let ((packet (and *wasm-packed-word-region-sites*
+                               (gethash instructions *wasm-packed-word-region-sites*))))
+              (cond ((and *wasm-indexed-word-region* (eq instructions (first *wasm-indexed-word-region*)))
+                     (emit-native-indexed-word-region *wasm-indexed-word-region* end)
+                     (setq instructions (second *wasm-indexed-word-region*)))
+                    (packet
+                     (emit-native-packed-word-region packet end)
+                     (setq instructions (second packet)))
+                    (t
+                     (let ((instruction (pop instructions)))
+                       (when *wasm-array-scan-regions*
+                         (let ((plan (gethash instruction *wasm-array-scan-regions*)))
+                           (when plan
+                             (if (eq (svref plan 0) :xor)
+                                 (emit-native-array-xor plan)
+                                 (emit-native-array-scan plan)))))
+                       (emit-native-instruction instruction end)
+                       (emit-native-packed-word-capture instruction)
+                       (emit-native-indexed-word-capture instruction))))))
           (let* ((end (hir-block-terminator block)) (inputs (hir-instruction-inputs end))
                  (successors (hir-instruction-attributes end)) (target (first successors)))
             (ecase (hir-instruction-opcode end)
@@ -6519,14 +8898,15 @@ initializer and store facts, independently of declarations. Unknown uses keep bo
                        (return))))))))))
       plans)))
 
-(defun native-snapshot-operand (value table)
-  (let* ((source (native-predicate-source value *wasm-reused-values*))
+(defun native-snapshot-operand (value table &optional guarded)
+  (let* ((source (native-predicate-source value *wasm-reused-values* guarded))
          (producer (hir-value-producer source))
          (source (if (eq (gethash producer *wasm-inline-simple-calls*) :left)
-                     (native-predicate-source (third (hir-instruction-inputs producer)) *wasm-reused-values*)
+                     (native-predicate-source (third (hir-instruction-inputs producer)) *wasm-reused-values* guarded)
                      source))
          (record (and table (native-value-slot table source))))
-    (if (and record (eq (svref record 4) :result))
+    (if (and record (or (eq (svref record 4) :result)
+                        (and guarded (native-guarded-result-p record))))
         (values record (if (> (length record) 6) (svref record 6)
                          (list 'signed-byte (svref record 2))))
         (let ((literal (hir-primary-constant value)))
@@ -6555,27 +8935,339 @@ initializer and store facts, independently of declarations. Unknown uses keep bo
                 (values (list :bit-measure name sign source)
                         type (native-type-integer-width type))))))))))
 
-(defun native-snapshot-bit-operation (inputs kind table)
+(defun native-snapshot-integer-operation (instruction inputs kind table)
   (when (and table (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
-             (= (length inputs) 4) (member kind '(:logand-general :ash-general :standard-call)))
-    (let ((name (native-scalar-call-name inputs)))
-      (when (member name '(logand logior logxor ash))
-        (multiple-value-bind (left left-type) (native-snapshot-operand (third inputs) table)
-          (multiple-value-bind (right right-type) (native-snapshot-operand (fourth inputs) table)
-            (when (and left right (or (and (vectorp left) (> (length left) 6))
-                                      (and (vectorp right) (> (length right) 6))))
-              (let* ((type (hir-inline-result-type name (list left-type right-type)))
-                     (width (native-type-integer-width type))
-                     (opcode (case name (logand #x83) (logior #x84) (logxor #x85)
-                               (ash (and (integerp right) (<= right 63)
-                                         (if (minusp right) #x87 #x86))))))
-                (when (and opcode width (<= width 64))
-                  (values (list opcode
-                                (and (eq kind :standard-call)
-                                     (not (every #'native-integer-width (cddr inputs))))
-                                (when (eq name 'ash) (if (minusp right) (min 63 (- right)) right))
-                                (if (eq name 'ash) (list left) (list left right)))
-                          type width))))))))))
+             (<= 3 (length inputs) 6) (member kind '(:logand-general :ash-general :standard-call)))
+    (let* ((name (native-standard-operation (second inputs)))
+           (operands (cddr inputs))
+           (arity (length operands))
+           (opcode (case name
+                     ((logand logior logxor)
+                      (when (<= 2 arity)
+                        (case name (logand #x83) (logior #x84) (logxor #x85))))
+                     ((+ - * ash) (when (= arity 2)
+                                    (case name (+ #x7c) (- #x7d) (* #x7e) (ash #x86))))
+                     (lognot (when (= arity 1) #x85)))))
+      (when (and opcode (eq name (native-scalar-call-name inputs))
+                 (eql (standard-function-result-count name arity) 1))
+        (let ((sources nil) (types nil) (typed-source nil))
+          (dolist (operand operands)
+            (multiple-value-bind (source type) (native-snapshot-operand operand table t)
+              (unless source (return-from native-snapshot-integer-operation nil))
+              (push source sources)
+              (push type types)
+              (when (and (vectorp source) (> (length source) 6)) (setq typed-source t))))
+          (when typed-source
+            (setq sources (nreverse sources) types (nreverse types))
+            (let* ((type (hir-inline-result-type name types))
+                   (width (native-type-integer-width type))
+                   (shift (and (eq name 'ash) (native-exact-shift-count (second types))))
+                   (poll (when (eq kind :standard-call)
+                           (cond ((or (= arity 4) (eq name 'lognot)) :apply)
+                                 ((= arity 3) t)
+                                 ;; The ordinary binary emitter first tries
+                                 ;; the width-proved direct import and then
+                                 ;; the checked one-checkpoint operation.
+                                 (t (not (every #'native-integer-width operands)))))))
+              (when (and width (<= width 64)
+                         (or (not (eq name 'ash))
+                             (and shift (not (native-guarded-result-p (second sources))))))
+                (values (list (if (and shift (minusp shift)) #x87 opcode)
+                              poll (when shift (abs shift))
+                              (cond (shift (list (first sources)))
+                                    ((eq name 'lognot) (list (first sources) -1))
+                                    (t sources)))
+                        type width (some #'native-guarded-result-p sources))))))))))
+
+(defun native-snapshot-literal-field (instruction function table fuel indexes)
+  (let ((inputs (hir-instruction-inputs instruction)))
+    (when (and (null *wasm-fixed-call-emitter*) (null *wasm-closed-worker-functions*)
+               (eq (native-standard-operation (second inputs)) 'ldb)
+               (plusp (car fuel)))
+      (let ((source (native-snapshot-operand (fourth inputs) table t)))
+        (when source
+          (let ((type (hir-literal-byte-field-type instruction function *wasm-optimization-barriers* fuel nil indexes)))
+            (when type
+              (values (list :literal-field (third type) source)
+                      type (native-type-integer-width type) (native-guarded-result-p source)))))))))
+
+(defun native-word-call-p (instruction function)
+  (let ((inputs (hir-instruction-inputs instruction)))
+    (and (eq (hir-instruction-opcode instruction) :call) (fourth inputs) (null (cddddr inputs))
+         (native-scalar-call-name inputs)
+         (eq (native-snapshot-source instruction function t) :call)
+         (not (member instruction *wasm-tail-calls* :test #'eq))
+         (not (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*)))
+         (not (native-named-call-p inputs function)))))
+
+(defun native-word-add-chain-call (instruction)
+  (when (eq (hir-instruction-opcode instruction) :call)
+    (let* ((output (hir-instruction-output instruction))
+           (record (native-value-slot *wasm-unboxed-values* output)))
+      (when (and (native-guarded-result-p record) (eq output (svref record 1))
+                 (eq (first (svref record 7)) :word-call)
+                 (eq (third (svref record 7)) :uint32))
+        (values (native-scalar-call-name (hir-instruction-inputs instruction)) record)))))
+
+(defun native-word-add-chain-input-p (value available)
+  ;; Read only an already materialized reference or its guarded exact raw
+  ;; alternative. A separate raw-only planner may require boxing at its use.
+  (and (native-value-slot available value)
+       (not (or (and *wasm-captured-result-locals*
+                     (native-value-slot *wasm-captured-result-locals* value))
+                (and *wasm-multiple-result-locals*
+                     (native-value-slot *wasm-multiple-result-locals* value))))
+       (or (native-value-slot *wasm-locals* value)
+           (and (native-value-slot *wasm-inline-constants* value)
+                (let ((literal (first (hir-instruction-attributes (hir-value-producer value)))))
+                  (or (null literal) (and (integerp literal) (<= -1073741824 literal 1073741823))))))
+       (let ((record (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* value))))
+         (if (native-guarded-result-p record)
+             (not (or (and *wasm-tiered-values* (native-value-slot *wasm-tiered-values* value))
+                      (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))
+                      (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value))))
+             (native-ordinary-snapshot-p value *wasm-unboxed-values* *wasm-tiered-values*)))))
+
+(defun native-word-add-chain-at (start available uses)
+  (multiple-value-bind (name result) (native-word-add-chain-call (car start))
+    (when name
+      (let* ((inputs (hir-instruction-inputs (car start)))
+             (functions (list (second inputs)))
+             (leaves (list (fourth inputs) (third inputs)))
+             (dependent (svref result 1))
+             (after (cdr start)) (count 1))
+        (unless (and (native-word-add-chain-input-p (second inputs) available)
+                     (every (lambda (leaf) (native-word-add-chain-input-p leaf available)) leaves))
+          (return-from native-word-add-chain-at nil))
+        (loop for tail on after repeat 24
+              for instruction = (car tail)
+              for operands = (hir-instruction-inputs instruction)
+              for output = (hir-instruction-output instruction) do
+          ;; Every skipped result has one reference, including references
+          ;; from other blocks and references introduced by value forwarding.
+          (unless (eq (native-value-slot uses dependent) instruction) (return))
+          (case (hir-instruction-opcode instruction)
+            ((:copy :primary)
+             (unless (and (eq (first operands) dependent)
+                          (eq (native-value-slot *wasm-unboxed-values* output) result)
+                          (not (and *wasm-checked-integer-copies*
+                                    (gethash output *wasm-checked-integer-copies*))))
+               (return))
+             (setq dependent output))
+            (:call
+             (multiple-value-bind (next-name next-result) (native-word-add-chain-call instruction)
+               (let ((leaf (cond ((eq (third operands) dependent) (fourth operands))
+                                 ((eq (fourth operands) dependent) (third operands)))))
+                 (unless (and (equal name next-name) leaf
+                              (native-word-add-chain-input-p (second operands) available)
+                              (native-word-add-chain-input-p leaf available))
+                   (return))
+                 (push (second operands) functions)
+                 (push leaf leaves)
+                 (setq result next-result dependent output after (cdr tail))
+                 (when (= (incf count) 4) (return)))))
+            (otherwise (return))))
+        (when (> count 1)
+          (list start after (nreverse functions) (nreverse leaves) result))))))
+
+(defun native-word-region-limit (function limit)
+  (let ((policy (hir-function-optimization-policy function)))
+    (if (> (logand policy 3) (logand 3 (ash policy -2)))
+        (min 8 (max 1 limit))
+        1)))
+
+(defun native-plan-word-add-chains (function blocks)
+  ;; A failed or incomplete use scan cannot justify eliding a result. Count
+  ;; the original operands as well as later forwarding aliases. Each chain
+  ;; adds its test around the complete ordinary continuation, so speed-first
+  ;; callers pay for more than one only at sites replacing at least three calls.
+  (when (and *wasm-unboxed-values* (<= (hir-function-value-count function) 8192)
+             (some (lambda (record) (and (native-guarded-result-p record)
+                                         (eq (first (svref record 7)) :word-call)
+                                         (eq (third (svref record 7)) :uint32)))
+                   *wasm-unboxed-values*))
+    (let ((uses (native-value-table function)) (available (native-value-table function)) (fuel 32768)
+          (limit (native-word-region-limit function *wasm-word-add-chain-limit*))
+          (chains nil))
+      (flet ((record-use (value instruction)
+               (setf (native-value-slot uses value)
+                     (if (native-value-slot uses value) :shared instruction))))
+        (dolist (block (hir-function-blocks function))
+          (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+            (when (minusp (decf fuel)) (return-from native-plan-word-add-chains nil))
+            (dolist (value (hir-instruction-inputs instruction))
+              (when (minusp (decf fuel)) (return-from native-plan-word-add-chains nil))
+              (record-use value instruction)
+              (let ((reused (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))))
+                (when (and reused (not (eq reused value))) (record-use reused instruction)))))))
+      (dolist (block blocks)
+        (dolist (parameter (hir-block-parameters block)) (setf (native-value-slot available parameter) block))
+        (loop with tail = (hir-block-instructions block) while tail do
+          (let ((chain (native-word-add-chain-at tail available uses)))
+            (cond ((and chain (or (null chains) (cddr (third chain))))
+                   (push chain chains)
+                   (when (zerop (decf limit))
+                     (return-from native-plan-word-add-chains (nreverse chains)))
+                   (setf (native-value-slot available (svref (fifth chain) 1)) block
+                         tail (second chain)))
+                  (t (setf (native-value-slot available (hir-instruction-output (pop tail))) block))))))
+      (nreverse chains))))
+
+(defun native-word-type (type)
+  (multiple-value-bind (low high bounded) (hir-integer-bounds type)
+    (when (and bounded (<= (- (ash 1 31)) low high (1- (ash 1 32))))
+      (list 'integer low high))))
+
+(defun native-word-load-type (instruction function)
+  (when (eq (native-snapshot-source instruction function) :load)
+    (let* ((array (third (hir-instruction-inputs instruction)))
+           (inferred (and *wasm-inferred-types* (native-hoist-type array)))
+           (type (if (or (null inferred) (eq inferred t)) (hir-value-type array) inferred)))
+      (when (and (consp type) (member (car type) '(vector array simple-array)))
+        (native-word-type (second type))))))
+
+(defun native-word-operation-p (name kind)
+  (and (or (integerp kind) (member kind '(:standard-call :logand-general :ash-general :left)))
+       (member name '(+ - * ash logand logior logxor lognot identity))))
+
+(defun native-word-slice (function blocks limit)
+  ;; Raw use can pay for an observation even when the final consumer needs a
+  ;; box. Start with a packed read and a shared dependency in the same block.
+  ;; A later packed read can start a separate window. Each window ends in
+  ;; ordinary boxable results, and owns a separate graph of reachable uses.
+  (let ((uses (native-value-table function)) (search-fuel 2048)
+        (widen (plusp (1- limit))) (windows nil))
+    (dolist (block blocks)
+      (let ((anchor nil) (start nil) (remaining 192) (count 0) (sinks nil) (stamp (list nil)))
+        (flet ((finish (end)
+                 (when (>= count 3)
+                   (push (list anchor sinks start end) windows)
+                   (when (zerop (decf limit))
+                     (return-from native-word-slice (nreverse windows))))
+                 (setq anchor nil start nil remaining 192 count 0 sinks nil stamp (list nil))))
+          (loop for tail on (hir-block-instructions block) for instruction = (car tail) do
+            (when (minusp (decf search-fuel))
+              (return-from native-word-slice (nreverse windows)))
+            (when (and anchor (minusp (decf remaining)))
+              (finish tail)
+              (unless widen (return)))
+            (when (eq (hir-instruction-opcode instruction) :call)
+              (let* ((output (hir-instruction-output instruction))
+                     (inputs (hir-instruction-inputs instruction))
+                     (kind (gethash instruction *wasm-inline-simple-calls*)))
+                (when (and (native-value-slot *wasm-live-values* output)
+                           (native-value-slot *wasm-scalar-groups* output))
+                  (cond ((and (eq kind :standard-call) (fourth inputs) (null (cddddr inputs))
+                              (eq (native-scalar-call-name inputs) 'aref)
+                              (native-word-load-type instruction function))
+                         (when (>= count 3) (finish tail))
+                         (unless start (setq start tail))
+                         (setq anchor instruction)
+                         (setf (native-value-slot uses output) stamp))
+                        ((and anchor (third inputs) (null (nthcdr 6 inputs))
+                              (or (native-word-operation-p (native-scalar-call-name inputs) kind)
+                                  (native-word-call-p instruction function)))
+                         (let ((sources (mapcar (lambda (input) (native-predicate-source input *wasm-reused-values* t))
+                                                (cddr inputs))))
+                           (when (some (lambda (value) (eq stamp (native-value-slot uses value))) sources)
+                             (setf (native-value-slot uses output) stamp)
+                             (dolist (source sources) (setq sinks (remove source sinks :test #'eq)))
+                             (push output sinks)
+                             (incf count)))))))))
+          (finish nil))))
+    (nreverse windows)))
+
+(defun native-word-loads (function blocks fuel indexes &optional sinks scope)
+  ;; Start at consumers with an existing raw ABI. Unknown calls can carry
+  ;; exact results toward these consumers if both operands have raw ingress.
+  (let ((loads (make-hash-table :test 'eq)) (calls nil) (inputs-to-probe nil)
+        (outputs sinks) (seen (native-value-table function)) (pending sinks))
+    (unless sinks
+      (dolist (block blocks)
+        (dolist (instruction (hir-block-instructions block))
+          (when (minusp (decf (car fuel))) (return-from native-word-loads nil))
+          (let ((inputs (hir-instruction-inputs instruction)))
+            (cond ((and (native-value-slot *wasm-live-values* (hir-instruction-output instruction))
+                        (eq (gethash instruction *wasm-inline-simple-calls*) :standard-call)
+                        (eq (native-scalar-call-name inputs) 'ldb)
+                        (hir-literal-byte-field-type instruction function *wasm-optimization-barriers*
+                          fuel nil indexes))
+                   (push (fourth inputs) pending))
+                  ((native-raw-array-store-p instruction)
+                   (push (third inputs) outputs)
+                   (push (third inputs) pending)))))))
+    (loop while pending
+          for value = (native-predicate-source (pop pending) *wasm-reused-values* t)
+          for producer = (hir-value-producer value) do
+      (when (minusp (decf (car fuel))) (return-from native-word-loads nil))
+      (unless (native-value-slot seen value)
+        (setf (native-value-slot seen value) t)
+        (when (and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :call)
+                   (or (null scope) (gethash producer scope)))
+          (let* ((inputs (hir-instruction-inputs producer))
+                 (name (native-scalar-call-name inputs))
+                 (kind (gethash producer *wasm-inline-simple-calls*)))
+            (cond
+              ((eq name 'aref)
+               (let ((type (or (native-word-load-type producer function)
+                               (and sinks (eq (native-snapshot-source producer function) :load)
+                                    '(integer 0 #xffffffff)))))
+                 (when type (setf (gethash producer loads) (cons :word-load (cdr type))))))
+              ((and (native-value-slot *wasm-scalar-groups* value)
+                    (native-word-call-p producer function))
+               (unless calls (setq calls (make-hash-table :test 'eq)))
+               (setf (gethash producer calls) (if sinks :uint32 t))
+               (push (third inputs) pending) (push (fourth inputs) pending))
+              ((native-word-operation-p name kind)
+               (dolist (operand (cddr inputs)) (push operand pending)))
+              ((and sinks (null kind) (third inputs) (null (nthcdr 5 inputs))
+                    (native-value-slot *wasm-scalar-groups* value)
+                    (not (member producer *wasm-tail-calls* :test #'eq))
+                    (not (gethash producer *wasm-inline-vector-calls*)))
+               (unless inputs-to-probe (setq inputs-to-probe (make-hash-table :test 'eq)))
+               (setf (gethash producer inputs-to-probe) t)))))))
+    (when (plusp (hash-table-count loads)) (list loads calls outputs inputs-to-probe))))
+
+(defun native-plan-word-slices (function blocks field-fuel indexes limit)
+  ;; Keep the first trial's existing ingress. Extra windows walk only their
+  ;; own producers, allowing already planned values or ordinary boxes at the
+  ;; boundaries. Scanning and backward traversal have independent total caps.
+  (let ((plan nil) (anchors nil) (budget (min (car field-fuel) (* 320 limit))))
+    (loop for tail on (native-word-slice function blocks limit) while (plusp budget) do
+      (destructuring-bind (anchor sinks start end) (car tail)
+        (let* ((extra (not (null anchors)))
+               (scope (when extra
+                        (let ((scope (make-hash-table :test 'eq)))
+                          (loop for site on start until (eq site end) do
+                            (setf (gethash (car site) scope) t))
+                          scope)))
+               (allowance (min 320 budget)) (fuel (list allowance))
+               (trial (native-word-loads function blocks fuel indexes sinks scope)))
+          (decf budget (- allowance (car fuel)))
+          (unless (or extra trial) (return))
+          (when (and trial
+                     (or (not extra)
+                         (and (gethash anchor (first trial))
+                              (second trial) (>= (hash-table-count (second trial)) 3)
+                              ;; Charge space for ranged reads, guarded word
+                              ;; calls and quiet ingress, before local layout.
+                              (<= (loop for index in '(0 1 3) for weight in '(56 72 28)
+                                        for candidates = (nth index trial)
+                                        when candidates sum (* weight (hash-table-count candidates)))
+                                  1400))))
+            (if plan
+                (progn
+                  (dolist (index '(0 1 3))
+                    (let ((candidates (nth index trial)) (committed (nth index plan)))
+                      (when candidates
+                        (if committed
+                            (maphash (lambda (instruction kind) (setf (gethash instruction committed) kind))
+                                     candidates)
+                            (setf (nth index plan) candidates)))))
+                  (setf (third plan) (append (third plan) (third trial))))
+                (setq plan trial))
+            (push anchor anchors)))))
+    (when plan (cons plan (cdr (nreverse anchors))))))
 
 (defun native-unboxed-join-input-p (record)
   (and record (eq (svref record 4) :result)
@@ -6755,7 +9447,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (return-from native-plan-unboxed-values (values nil 0 0)))
   (multiple-value-bind (table count) (native-plan-unboxed-arguments function blocks offset)
     (declare (type (or null simple-vector) table) (type (unsigned-byte 32) count))
-    (let ((fuel 4096) (statuses 0) (typed-result-p nil) (reachable nil) (float-pairs nil) (float-candidates nil)
+    (let* ((field-entry (and *wasm-word-field-entries*
+                             (null *wasm-fixed-call-emitter*) (null *wasm-closed-worker-functions*)
+                             (gethash (hir-function-entry function) *wasm-word-field-entries*)))
+          (field-fuel (list (if field-entry 65536 16384)))
+          (field-indexes (and field-entry (make-hash-table :test 'eq)))
+          (word-plan (and field-entry (native-word-loads function blocks field-fuel field-indexes)))
+          (slice (when (and (null word-plan) (eq field-entry :load) forward (not *wasm-dynamic-bindings*)
+                            *wasm-word-slice-enabled* (plusp (car field-fuel))
+                            (< (logand 3 (ash (hir-function-optimization-policy function) -2)) 3))
+                   (native-plan-word-slices function blocks field-fuel field-indexes
+                     (if (<= (hir-function-value-count function) 8192)
+                         (native-word-region-limit function *wasm-word-slice-limit*)
+                         1))))
+          (word-plan (or word-plan (car slice)))
+          (word-loads (first word-plan)) (word-calls (second word-plan)) (word-consumers nil)
+          (word-inputs (fourth word-plan)) (boxed-word-inputs nil)
+          (fuel (if word-loads 16384 4096))
+          (statuses 0) (typed-result-p nil) (reachable nil) (float-pairs nil) (float-candidates nil)
           (policy (hir-function-optimization-policy function))
           (retained-consumer nil)
           (float-enabled (and (null *wasm-fixed-call-emitter*) (null *wasm-closed-worker-functions*)
@@ -6764,7 +9473,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (masks (when (and *wasm-snapshot-mask-functions*
                             (gethash (hir-function-entry function) *wasm-snapshot-mask-functions*))
                    (native-snapshot-masks function blocks forward))))
-      (declare (type (integer -1 4096) fuel))
+      (declare (type (integer -5 16384) fuel))
       (dolist (block blocks)
         (when (and forward typed-result-p (cdr (hir-block-predecessors block)))
           (when (null reachable)
@@ -6789,6 +9498,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (kind (and (eq (hir-instruction-opcode instruction) :call)
                             (gethash instruction *wasm-inline-simple-calls*)))
                  (snapshot (and masks (gethash instruction masks)))
+                 (word-load (and (null snapshot) word-loads (gethash instruction word-loads)))
+                 (word-call (and word-calls (null snapshot) (gethash instruction word-calls)))
+                 (word-input (and word-inputs (null snapshot) (gethash instruction word-inputs)))
                  (private (and *wasm-private-scalar-sites*
                                (member instruction *wasm-private-scalar-sites* :test #'eq)))
                  (integer-op (and (integerp kind) (>= kind #x60)))
@@ -6805,7 +9517,15 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (bit-measure (and (member kind '(:integer-length :standard-call))
                                    (third (hir-instruction-inputs instruction))
                                    (null (cdddr (hir-instruction-inputs instruction)))))
-                 (bit-op (and typed-result-p (member kind '(:logand-general :ash-general :standard-call))))
+                 (integer-snapshot (and typed-result-p
+                                        (member kind '(:logand-general :ash-general :standard-call))))
+                 (literal-field
+                   (and (eq kind :standard-call)
+                        (eq (native-scalar-call-name (hir-instruction-inputs instruction)) 'ldb)
+                        ;; Leave the smaller shared return-only fusion eligible.
+                        (or word-loads
+                            (not (or (member output (hir-instruction-inputs (hir-block-terminator block)))
+                                     (eq output (native-forward-return-source function)))))))
                  (ingress (eq output *wasm-private-scalar-ingress*)))
             (when (and float-enabled (eq kind :character-code)) (setq retained-consumer t))
             (when (and float-enabled (eq kind :character-ref))
@@ -6822,12 +9542,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (when (and (consp snapshot) (%hir-block-p (hir-value-producer (car snapshot)))
                        (not (and table (native-value-slot table (car snapshot)))))
               (setq snapshot nil))
-            (when (and output (or snapshot private integer-op character truth-result character-code bit-measure bit-op ingress)
+            (when (and output (or snapshot word-load word-call word-input private integer-op character truth-result character-code
+                                  bit-measure integer-snapshot literal-field ingress)
                        (native-value-slot *wasm-live-values* output)
                        (or ingress (native-value-slot *wasm-scalar-groups* output))
                        (not (and *wasm-reused-values* (native-value-slot *wasm-reused-values* output)))
                        (not (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* output))))
-              (multiple-value-bind (plan type bits)
+              (multiple-value-bind (plan type bits guarded)
                   (cond ((consp snapshot)
                          (let* ((source (native-value-slot table (car snapshot)))
                                 (mask (cdr snapshot))
@@ -6836,10 +9557,38 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                        (list #x83 nil nil (list source mask))
                                        (list :mask source mask))
                                    mask-type (native-type-integer-width mask-type))))
+                        (word-load
+                         (let ((type (cons 'integer (cdr word-load))))
+                           (values word-load type (native-type-integer-width type) t)))
+                        (word-input (values '(:word-input) '(integer 0 #xffffffff) 33 t))
+                        (word-call
+                         (let* ((sources (mapcar (lambda (input) (native-snapshot-operand input table t))
+                                                 (cddr (hir-instruction-inputs instruction))))
+                                (dependencies (remove-if-not #'native-guarded-result-p sources)))
+                           ;; A literal count can stay boxed. At least one
+                           ;; checked producer must avoid a box at this call;
+                           ;; the literal still participates in ordinary
+                           ;; dispatch and the alternate's argument checks.
+                           (if (eq word-call :uint32)
+                               ;; A useful result can also start at an
+                               ;; ordinary boxed argument. Preserve any box
+                               ;; that already exists at this boundary.
+                               (values (list :word-call (remove-if #'native-boxed-word-input-p dependencies) :uint32)
+                                       '(integer 0 #xffffffff) 33 t)
+                               (when (and dependencies
+                                          (every (lambda (source)
+                                                   (or (native-guarded-result-p source) (integerp source)))
+                                                 sources))
+                                 (values (list :word-call dependencies) '(signed-byte 64) 64 t)))))
                         (bit-measure
                          (native-snapshot-bit-measure instruction (hir-instruction-inputs instruction)
                            kind table policy))
-                        (bit-op (native-snapshot-bit-operation (hir-instruction-inputs instruction) kind table)))
+                        (literal-field
+                         (native-snapshot-literal-field instruction function table field-fuel
+                           (or field-indexes (setq field-indexes (make-hash-table :test 'eq)))))
+                        (integer-snapshot
+                         (native-snapshot-integer-operation instruction (hir-instruction-inputs instruction)
+                           kind table)))
                 (let* ((character-type (when character-code
                                          (hir-inline-result-type 'char-code '(character))))
                        (proof (and integer-op *wasm-proven-integer-arithmetic*
@@ -6857,6 +9606,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                (prog1 (vector (+ offset count) output 64 nil
                                               (if (eq snapshot :load) :array-snapshot :call-snapshot)
                                               0 (+ offset statuses) nil)
+                                 (incf statuses)))
+                              (guarded
+                               (prog1 (vector (+ offset count) output bits nil :guarded-result 0 type plan
+                                              (+ offset statuses))
                                  (incf statuses)))
                               (plan (vector (+ offset count) output bits nil :result 0 type plan))
                               ((and width (<= width 64)
@@ -6877,10 +9630,56 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     ;; typed result. Initial argument records cannot seed it.
                     (when (or plan character-type (and private *wasm-private-scalar-type* (not truth-result)))
                       (setq typed-result-p t))
+                    (when (and guarded (not (or word-load word-call word-input)))
+                      (dolist (source (if (eq (first plan) :literal-field)
+                                           (list (third plan)) (fourth plan)))
+                        (when (native-guarded-result-p source) (push source word-consumers))))
                     (unless table (setq table (native-value-table function)))
                     (compiler-statistic :planning/unboxed-result kind)
                     (setf (native-value-slot table output) record)
                     (unless truth-result (incf count)))))))))
+    (when (and table word-loads)
+      ;; Retain only the path from an actual raw consumer. If any link of a
+      ;; speculative chain failed, its unused snapshots and calls disappear.
+      (dolist (value (third word-plan))
+        (let ((record (native-snapshot-operand value table t)))
+          (when (and (native-guarded-result-p record)
+                     (or (null slice)
+                         (and (eq (first (svref record 7)) :word-call) (second (svref record 7)))))
+            (push record word-consumers))))
+      (let ((kept-packing nil))
+        (loop while word-consumers for record = (pop word-consumers)
+              for plan = (svref record 7) for instruction = (hir-value-producer (svref record 1))
+              do (case (first plan)
+                   (:word-load
+                    (when (and (remhash instruction word-loads) slice (native-word-load-type instruction function))
+                      (setq kept-packing t)))
+                   (:word-input
+                    (when (remhash instruction word-inputs)
+                      (unless boxed-word-inputs (setq boxed-word-inputs (native-value-table function)))
+                      (setf (native-value-slot boxed-word-inputs (svref record 1)) record)))
+                   (:word-call
+                    (when (remhash instruction word-calls)
+                      (dolist (source (second plan)) (push source word-consumers))))))
+        (when (and slice (or (not kept-packing)
+                             (some (lambda (anchor) (gethash anchor word-loads)) (cdr slice))))
+          ;; A proposed window's typed anchor must survive through a real
+          ;; raw consumer. Replan without any extra records or dependent
+          ;; lowering if one of the provisional windows failed admission.
+          (let ((*wasm-word-slice-limit* 1) (*wasm-word-slice-enabled* (not (null (cdr slice)))))
+            (return-from native-plan-unboxed-values (native-plan-unboxed-values function blocks offset forward structured))))
+        (when kept-packing
+          (compiler-statistic :optimization/guarded-word-snapshot :dependency-slice (length slice))))
+      (dolist (candidates (list word-loads word-calls word-inputs))
+        (when candidates
+          (maphash (lambda (instruction candidate)
+                     (declare (ignore candidate))
+                     (let* ((output (hir-instruction-output instruction))
+                            (record (native-value-slot table output)))
+                       (when (and (native-guarded-result-p record)
+                                  (member (first (svref record 7)) '(:word-load :word-call :word-input)))
+                         (setf (native-value-slot table output) nil))))
+                   candidates))))
     (dolist (plan (append (when (and (null *wasm-reusable-scalar-identity*)
                                     (member *wasm-reusable-scalar-result* '(3 4)))
                            (list (list (hir-value-producer *wasm-private-scalar-return*)
@@ -6926,15 +9725,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (dolist (instruction (hir-block-instructions block))
           (when (and (eq (hir-instruction-opcode instruction) :call)
                      (eq (gethash instruction *wasm-inline-simple-calls*) :left))
-            (let ((record (native-value-slot table
-                            (native-predicate-source (third (hir-instruction-inputs instruction))
-                              *wasm-reused-values*))))
-              (when (and record (member (svref record 4) '(:result :character-result)))
+            (let* ((input (third (hir-instruction-inputs instruction)))
+                   (source (native-predicate-source input *wasm-reused-values*))
+                   (record (native-value-slot table source)))
+              (when (and record (member (svref record 4) '(:result :character-result :guarded-result))
+                         (or (not (native-guarded-result-p record))
+                             (eq source (native-predicate-source input *wasm-reused-values* t))))
                 (setf (native-value-slot table (hir-instruction-output instruction)) record))))))
       (dolist (value (hir-function-values function))
         (let* ((source (native-predicate-source value *wasm-reused-values*))
                (record (native-value-slot table source)))
-          (when (and record (member (svref record 4) '(:result :character-result :truth-result))
+          (when (and record (member (svref record 4) '(:result :character-result :truth-result :guarded-result))
+                     (or (not (native-guarded-result-p record))
+                         (eq source (native-predicate-source value *wasm-reused-values* t)))
                      (or (not (native-canonical-integer-result-p record))
                          (eq source (native-ordinary-snapshot-source value nil nil))))
             (setf (native-value-slot table value) record))))
@@ -6995,13 +9798,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                            (:mask nil)
                                            (:bit-measure (and (= index 2) (eq output (svref alias 1))
                                                               (eq record (fourth plan))))
+                                           (:literal-field (eq record (third plan)))
                                            (otherwise t)))))
                              (not (and (eq kind :character-code-at) (= index 3)))
                              (not (and (eq opcode :cell-write) (= index 1)
                                (let ((cell (native-value-slot table (first inputs))))
                                  (and cell (eq (svref cell 4) :cell))))))
                     (incf (svref record 5) (if (and (eq opcode :cell-write) (= index 1)) 2 1))))))))))
-    (values table count statuses float-pairs))))
+    (values table count statuses float-pairs boxed-word-inputs))))
 
 (defun native-checked-integer-bound-root (value)
   ;; Only actual checked SSA copies confer authority. Predicate reuse
@@ -7102,11 +9906,11 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (not (gethash instruction *wasm-inline-vector-calls*))
            (eql (standard-function-result-count name arity) 1)))))
 
-(defun native-checked-loop-edges (nodes regions budget)
+(defun native-checked-loop-edges (nodes regions budget &optional (condition (first nodes)))
   ;; The structured order cuts exits, backedges and child loops. Audit the
   ;; original edges before using that order as a proof. Every interior node
   ;; has an earlier predecessor and every nonlatch node has a later successor.
-  (let ((header (first nodes)) (body (second nodes))
+  (let ((header (first nodes)) (body (second (member condition nodes :test #'eq)))
         (order (make-hash-table :test 'eq)) (setup nil) (latch nil))
     (unless body (return-from native-checked-loop-edges))
     (flet ((charge ()
@@ -7127,7 +9931,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (if (gethash previous order)
               (if latch (return-from native-checked-loop-edges) (setq latch previous))
               (if setup (return-from native-checked-loop-edges) (setq setup previous)))))
-      (let* ((end (hir-block-terminator header))
+      (let* ((end (hir-block-terminator condition))
              (targets (hir-instruction-attributes end)))
         (charge) (charge)
         (unless (and setup latch (eq (hir-instruction-opcode end) :branch)
@@ -7140,7 +9944,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (charge)
           (let ((before (gethash previous order)))
             (unless (and before (< before position)
-                         (or (not (eq previous header)) (eq block body)))
+                         (or (not (eq previous header))
+                             (eq block (if (eq header condition) body condition))))
               (return-from native-checked-loop-edges))))
         (unless (eq block latch)
           (let* ((end (hir-block-terminator block))
@@ -7150,7 +9955,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (dolist (target targets)
               (charge)
               (let ((after (gethash target order)))
-                (unless (and after (> after position))
+              (unless (or (and after (> after position))
+                          (and (eq block condition) (not after)))
                   (return-from native-checked-loop-edges)))))))
       (values setup latch body))))
 
@@ -7637,6 +10443,253 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                 (incf count 2)))))))
     (values plans count)))
 
+(defun native-array-xor-region (function nodes condition regions raw budget)
+  (multiple-value-bind (setup latch body) (native-checked-loop-edges nodes regions budget condition)
+    (unless body (return-from native-array-xor-region))
+    (let* ((header (first nodes))
+           (end (hir-block-terminator condition))
+           (test (native-active-branch-test end))
+           (comparison (second test))
+           (members (make-hash-table :test 'eq))
+           (produced (make-hash-table :test 'eq))
+           (effects nil))
+      (labels ((decline () (return-from native-array-xor-region nil))
+               (charge (&optional (amount 1))
+                 (when (minusp (decf (car budget) amount)) (decline)))
+               (source (value)
+                 (charge 16)
+                 (or (native-ordinary-snapshot-source value nil nil) (decline)))
+               (call (instruction name arity)
+                 (unless (and instruction (eq (hir-instruction-opcode instruction) :call))
+                   (decline))
+                 (let* ((inputs (hir-instruction-inputs instruction))
+                        (reference (second inputs))
+                        (actual (native-scalar-call-name inputs)))
+                   (unless (and (= (length inputs) (+ arity 2))
+                                (equal actual name)
+                                (not (member instruction *wasm-tail-calls* :test #'eq))
+                                (not (gethash instruction *wasm-inline-vector-calls*))
+                                (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
+                                (if (consp name)
+                                    ;; MIRICL implements the standardized AREF
+                                    ;; place with its SETF function name. ANSI
+                                    ;; restricts rebinding that name (11.1.2.1.2).
+                                    (and (standard-function-property 'aref :setf-place)
+                                         (not (native-value-slot *wasm-live-values*
+                                                (hir-instruction-output instruction))))
+                                    (and (eq (hir-standard-operation-leaf reference) name)
+                                         (eql 1 (standard-function-result-count name arity)))))
+                     (decline))
+                   (cddr inputs)))
+               (private-cell (value)
+                 (let ((new (and value (hir-value-producer value))))
+                   (unless (and (native-ordinary-snapshot-p value raw nil t)
+                                (%hir-instruction-p new)
+                                (eq (hir-instruction-opcode new) :cell-new)
+                                (eq (hir-value-owner value) function)
+                                (not (gethash value produced)))
+                     (decline)))
+                 value)
+               (cell-of (value)
+                 (let* ((root (source value)) (read (hir-value-producer root)))
+                   (unless (and (gethash root produced) (%hir-instruction-p read)
+                                (eq (hir-instruction-opcode read) :cell-read)
+                                (native-ordinary-snapshot-p root raw nil))
+                     (decline))
+                   (private-cell (first (hir-instruction-inputs read)))))
+               (array-root (value)
+                 (let* ((root (source value)) (producer (hir-value-producer root)))
+                   (or (and (gethash root produced) (cell-of root))
+                       (and (%hir-instruction-p producer)
+                            (eq (hir-instruction-opcode producer) :argument)
+                            (eq (hir-value-owner root) function)
+                            (native-ordinary-snapshot-p root raw nil)
+                            (native-value-slot *wasm-live-values* root)
+                            root)
+                       (decline))))
+               (transparent (instruction)
+                 (let ((output (hir-instruction-output instruction))
+                       (input (first (hir-instruction-inputs instruction))))
+                   (case (hir-instruction-opcode instruction)
+                     (:function-reference
+                      (let ((name (first (hir-instruction-attributes instruction))))
+                        (or (and (member name '(aref logxor + - <) :test #'eq)
+                                 (not (native-value-slot *wasm-live-values* output)))
+                            (equal name '(setf aref)))))
+                     (:cell-read (native-ordinary-snapshot-p input raw nil t))
+                     (:values
+                      (or (not (native-value-slot *wasm-live-values* output))
+                          (and (native-value-slot *wasm-scalar-groups* output)
+                               input (null (rest (hir-instruction-inputs instruction)))
+                               (eq (hir-value-kind input) :single))))
+                     (otherwise
+                      (or (native-array-scan-transparent-p instruction nil nil)
+                          (and (member (hir-instruction-opcode instruction) '(:constant :values))
+                               (not (native-value-slot *wasm-live-values* output)))))))))
+        (unless (and (eq (third test) :less-real) (not (fourth test))
+                     (eq body (second (hir-instruction-attributes end)))
+                     (null (cdr (fifth test))))
+          (decline))
+        (let ((jump (hir-block-terminator setup)))
+          (unless (null (hir-instruction-inputs jump)) (decline)))
+        ;; The only path from the condition back to it is the original
+        ;; forward body. Neither edges nor skipped instructions pass values
+        ;; to the retained exit or require a second latch.
+        (loop with previous = nil for tail on nodes for block = (first tail) for next = (second tail) do
+          (charge)
+          (when (gethash block members) (decline))
+          (setf (gethash block members) t)
+          (dolist (parameter (hir-block-parameters block))
+            (charge)
+            (when (native-value-slot *wasm-live-values* parameter) (decline))
+            (setf (gethash parameter produced) block))
+          (unless (eq block header)
+            (unless (equal (hir-block-predecessors block) (list previous)) (decline)))
+          (unless (eq block condition)
+            (let* ((term (hir-block-terminator block))
+                   (inputs (hir-instruction-inputs term)))
+              (unless (and (eq (hir-instruction-opcode term) :jump)
+                           (eq (first (hir-instruction-attributes term)) (or next header))
+                           (or (null inputs)
+                               (and next (null (cdr inputs))
+                                    (hir-block-parameters next)
+                                    (equal (multiple-value-list (hir-primary-constant (first inputs)))
+                                           '(nil t))))
+                           (or next (eq block latch)))
+                (decline))))
+          (dolist (instruction (hir-block-instructions block))
+            (charge)
+            (let ((output (hir-instruction-output instruction)))
+              (when output (setf (gethash output produced) block)))
+            (cond ((eq instruction comparison))
+                  ((transparent instruction))
+                  ((and (not (member block (list header condition) :test #'eq))
+                        (member (hir-instruction-opcode instruction) '(:call :cell-write :poll)))
+                   (push instruction effects))
+                  (t (decline))))
+          (setq previous block))
+        (setq effects (nreverse effects))
+        (let* ((comparison-args (call comparison '< 2))
+               (remaining (cell-of (first comparison-args)))
+               (first-read (pop effects))
+               (first-args (call first-read 'aref 2))
+               (second-read (pop effects))
+               (second-args (call second-read 'aref 2))
+               (xor (pop effects))
+               (xor-args (call xor 'logxor 2))
+               (setter (pop effects))
+               (setter-args (call setter '(setf aref) 3))
+               (a (array-root (first first-args))) (ac (cell-of (second first-args)))
+               (b (array-root (first second-args))) (bc (cell-of (second second-args)))
+               (d (array-root (second setter-args))) (dc (cell-of (third setter-args)))
+               (carriers (list dc ac bc remaining))
+               (arrays (list a b d)) (writes nil)
+               (poll-count 0))
+          (charge 32)
+          (unless (and (eql (hir-primary-constant (second comparison-args)) 1)
+                       (eq (source (first xor-args)) (hir-instruction-output first-read))
+                       (eq (source (second xor-args)) (hir-instruction-output second-read))
+                       (eq (source (first setter-args)) (hir-instruction-output xor))
+                       (= (length (remove-duplicates carriers :test #'eq)) 4)
+                       (not (intersection arrays carriers :test #'eq)))
+            (decline))
+          (dolist (cell carriers)
+            (let* ((step (pop effects))
+                   (args (call step (if (eq cell remaining) '- '+) 2)))
+              (when (and effects (eq (hir-instruction-opcode (first effects)) :poll))
+                (incf poll-count)
+                (pop effects))
+              (charge 32)
+              (let* ((write (pop effects)) (inputs (and write (hir-instruction-inputs write))))
+                (unless (and write (eq (hir-instruction-opcode write) :cell-write)
+                             (eq (first inputs) cell)
+                             (eq (cell-of (first args)) cell)
+                             (eql (hir-primary-constant (second args)) 1)
+                             (eq (source (second inputs)) (hir-instruction-output step)))
+                  (decline))
+                (push write writes))))
+          (unless (and (null effects) (member poll-count '(0 4))) (decline))
+          ;; A raw success can leave every skipped SSA slot untouched. Audit
+          ;; uses in the full graph, including blocks absent from emitted order.
+          (dolist (block (hir-function-blocks function))
+            (charge)
+            (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+              (charge)
+              (when (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume))
+                (decline))
+              (loop for value in (hir-instruction-inputs instruction) for index from 0 do
+                (charge)
+                (when (or (and (gethash value produced) (not (gethash block members)))
+                          (and (or (member value carriers :test #'eq)
+                                   (and (eq (hir-value-kind value) :cell) (member value arrays :test #'eq)))
+                               (not (and (zerop index)
+                                         (or (eq (hir-instruction-opcode instruction) :cell-read)
+                                             (and (eq (hir-instruction-opcode instruction) :cell-write)
+                                                  (or (not (gethash block members))
+                                                      (member instruction writes :test #'eq))))))))
+                  (decline)))))
+          ;; The body starts after the original ordered comparison. The
+          ;; private cell and entry-argument slots are live at that boundary.
+          (vector :xor header (or (first (hir-block-instructions body)) (decline))
+                  (list a ac b bc d dc remaining) carriers poll-count nil
+                  (hir-value-producer (second (hir-instruction-inputs setter)))))))))
+
+(defun native-plan-array-xor-regions (function structured raw offset)
+  (unless (and *wasm-array-xor-enabled* *wasm-branch-tests* *wasm-optimization-barriers*
+               (not *wasm-debug*) (not *compiler-bootstrapping*) (not *wasm-dynamic-bindings*)
+               (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+               (not *wasm-hoisted-values*) (not *wasm-reused-values*)
+               (not (gethash function *wasm-optimization-barriers*))
+               (<= (hir-function-debug-level function) 1)
+               (<= (length (cdr structured)) 4096)
+               (let* ((policy (hir-function-optimization-policy function))
+                      (speed (logand policy 3)) (space (logand 3 (ash policy -2))))
+                 (and (plusp speed) (< space 3) (< (ash policy -4) 3))))
+    (return-from native-plan-array-xor-regions (values nil 0)))
+  (let* ((regions (cdr structured)) (budget (list (- 4096 (length regions))))
+         (candidates nil) (plans nil) (cells nil))
+    (loop for region across regions when region do
+      (let* ((nodes (svref region 3))
+             (condition (if (eq (hir-instruction-opcode (hir-block-terminator (first nodes))) :branch)
+                            (first nodes) (second nodes)))
+             (end (and condition (hir-block-terminator condition)))
+             (test (native-active-branch-test end)))
+        (when (and (eq (third test) :less-real) (second test))
+          (let ((plan (native-array-xor-region function nodes condition regions raw budget)))
+            (when (minusp (car budget))
+              (return-from native-plan-array-xor-regions (values nil 0)))
+            (when plan (push plan candidates))))))
+    (setq candidates (nreverse candidates))
+    (when candidates (setq plans (make-hash-table :test 'eq)))
+    (loop for plan in candidates for i from offset do
+      (dolist (cell (svref plan 4)) (pushnew cell cells :test #'eq))
+      (setf (svref plan 6) i (gethash (svref plan 2) plans) plan))
+    (values plans (length candidates) cells)))
+
+(defun native-array-xor-import (poll-count)
+  (if (zerop poll-count) "native-array-octet-xor-region"
+      "native-array-octet-xor-region-write-polls"))
+
+(defun emit-native-array-xor (plan)
+  (let ((status (svref plan 6)))
+    (dolist (value (svref plan 3))
+      (wasm-get value))
+    (wasm-call (native-array-xor-import (svref plan 5)))
+    (wasm-byte #x22) (wasm-u32 status)
+    (wasm-byte #x04) (wasm-byte #x40)
+    ;; Positive completion authenticates the actual i31 operands and bounds.
+    ;; All updated starts are at most the validated packed extent.
+    (loop for cells on (svref plan 4) for cell = (first cells) do
+      (wasm-get cell) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+      (wasm-local status)
+      (wasm-byte (if (rest cells) #x6a #x6b))
+      (wasm-gc #x1c) (wasm-gc #x1b) (wasm-set cell))
+    (let ((*wasm-control-depth* (1+ *wasm-control-depth*)))
+      (wasm-byte #x0c) (emit-native-structured-target (svref plan 1)))
+    (wasm-byte #x0b)
+    (native-decision-statistic :optimization/packed-octet-xor
+      (if (zerop (svref plan 5)) :ordinary :write-polls))))
+
 (defun emit-native-array-scan (plan)
   (let* ((header (svref plan 0)) (match (svref plan 2)) (bound (svref plan 3))
          (current (svref plan 4)) (cell (svref plan 5)) (rawp (svref plan 9))
@@ -7693,9 +10746,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                       (producer (and reference (snapshot reference))))
                  (unless (and (eq (gethash call *wasm-inline-simple-calls*) :standard-call)
                               (cdddr inputs) (null (cddddr inputs))
-                              (eq (hir-standard-operation-leaf reference) name)
+                              (eq (native-scalar-call-name inputs) name)
                               (eq (native-standard-operation reference) name)
-                              (not (eq (second (hir-instruction-attributes producer)) 'notinline))
                               (eql (standard-function-result-count name 2) 1)
                               (native-value-slot *wasm-single-calls* (hir-instruction-output call))
                               (snapshot (hir-instruction-output call))
@@ -7790,7 +10842,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 (defun native-plan-low-field-chain (function ldb block raw tiered fuel shift-uses)
   (let ((shift (and shift-uses (hir-value-producer (caar shift-uses)))))
     (multiple-value-bind (byte-uses width position)
-        (hir-literal-byte-field-chain ldb function *wasm-optimization-barriers* fuel (null shift))
+        (hir-literal-byte-field-chain ldb function *wasm-optimization-barriers*
+                                      fuel (null shift) (if shift 64 63))
       (unless (and byte-uses (or (null shift) (eql position 0)))
         (return-from native-plan-low-field-chain nil))
       (let ((byte (hir-value-producer (caar byte-uses)))
@@ -7812,9 +10865,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                           (output (hir-instruction-output call)))
                      (unless (and (eq (gethash call *wasm-inline-simple-calls*) mode)
                                   (cdddr inputs) (null (cddddr inputs))
-                                  (eq (hir-standard-operation-leaf reference) name)
+                                  (eq (native-scalar-call-name inputs) name)
                                   (eq (native-standard-operation reference) name)
-                                  (not (eq (second (hir-instruction-attributes producer)) 'notinline))
                                   (eql (standard-function-result-count name 2) 1)
                                   (snapshot output)
                                   (native-value-slot *wasm-single-calls* output)
@@ -7933,9 +10985,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (direct (or forward structured))
         (*wasm-inline-constants* (native-inline-constants function blocks))
         (*wasm-local-cells* (native-direct-cells function))
-        (*wasm-dynamic-bindings* (or targets (some (lambda (block)
-          (some (lambda (instruction) (eq (hir-instruction-opcode instruction) :dynamic-bind))
-            (hir-block-instructions block))) blocks)))
+        (find-lexical-word-call (and forward *wasm-word-regions-enabled*
+                                     *wasm-lexical-word-regions-enabled* (not *compiler-bootstrapping*)))
+        (lexical-word-call-p nil)
+        ;; A dynamic binding vetoes the lexical word planner, so reuse this
+        ;; reachable instruction walk to detect marked calls.
+        (*wasm-dynamic-bindings*
+          (or targets
+              (some (lambda (block)
+                      (some (lambda (instruction)
+                              (case (hir-instruction-opcode instruction)
+                                (:dynamic-bind t)
+                                (:call
+                                 (when (and find-lexical-word-call
+                                            (eq (first (hir-instruction-attributes instruction)) :lexical-word))
+                                   (setq lexical-word-call-p t find-lexical-word-call nil))
+                                 nil)))
+                            (hir-block-instructions block)))
+                    blocks)))
         (*wasm-entry-environment* (hir-function-environment function))
         ;; Keep early opcode selection and private callee admission conservative.
         ;; This audit changes only the caller's ordinary value transport.
@@ -7953,7 +11020,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (*wasm-live-values* (native-live-values function *wasm-dynamic-bindings* blocks))
         (reused (native-plan-predicate-reuse function blocks))
         (locals nil) (count 0) (literals nil) (prefixes nil) (raw-count 0) (unboxed nil) (wide-count 0)
-        (tiered nil) (tiered-comparisons nil) (float-pairs nil)
+        (tiered nil) (tiered-comparisons nil) (float-pairs nil) (boxed-word-inputs nil)
         (snapshot-prefixes nil) (snapshot-operations nil) (scans nil)
         (literal-locals (make-hash-table :test 'eq))
         (dispatch (unless direct (native-dispatch-targets function targets blocks)))
@@ -7984,7 +11051,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (when (svref record 6)
             (setf (svref record 6) (+ (if direct 2 3) raw-count)) (incf raw-count)))))
     (let ((statuses 0))
-      (multiple-value-setq (unboxed wide-count statuses float-pairs)
+      (multiple-value-setq (unboxed wide-count statuses float-pairs boxed-word-inputs)
         (native-plan-unboxed-values function blocks (+ (if direct 2 3) raw-count) forward structured))
       (when (plusp statuses)
         (let ((shifted (make-hash-table :test 'eq)))
@@ -8001,13 +11068,32 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (native-plan-unboxed-checked-copies function structured unboxed wide-count
         (+ (if direct 2 3) raw-count) tiered-comparisons))
     (when structured
-      (let ((snapshots 0) (scan-locals 0))
+      (let ((snapshots 0) (scan-locals 0) (xor-locals 0) (xor-cells nil))
         (multiple-value-setq (snapshot-prefixes snapshot-operations snapshots)
           (native-plan-vector-snapshots function structured unboxed tiered tiered-comparisons (+ 2 raw-count)))
-        (multiple-value-setq (scans scan-locals)
-          (native-plan-array-scan-regions function structured unboxed tiered tiered-comparisons
-            (+ 2 raw-count snapshots)))
-        (let ((added (+ snapshots scan-locals)))
+        (unless (or snapshot-prefixes snapshot-operations)
+          (multiple-value-setq (scans xor-locals xor-cells)
+            (native-plan-array-xor-regions function structured unboxed (+ 2 raw-count snapshots)))
+          (when (and xor-cells tiered)
+            ;; The shared chunk publishes the boxed recurrence. Prefer it
+            ;; over tiered storage only when all tiered carriers take part.
+            ;; Other guarded arithmetic and packed accesses remain selected.
+            (if (loop with fuel = 4096 for value in (hir-function-values function)
+                      always (and (not (minusp (decf fuel)))
+                                  (or (not (eq (hir-value-kind value) :cell))
+                                      (not (native-value-slot tiered value))
+                                      (member value xor-cells :test #'eq))))
+                (setq tiered nil tiered-comparisons nil)
+                (setq scans nil xor-locals 0))))
+        (multiple-value-bind (equality count)
+            (native-plan-array-scan-regions function structured unboxed tiered tiered-comparisons
+              (+ 2 raw-count snapshots xor-locals))
+          (setq scan-locals count)
+          (when equality
+            (if scans
+                (maphash (lambda (site plan) (setf (gethash site scans) plan)) equality)
+                (setq scans equality))))
+        (let ((added (+ snapshots scan-locals xor-locals)))
           (when (plusp added)
             ;; Raw records can have multiple SSA aliases. Relocate each once.
             (when unboxed
@@ -8050,7 +11136,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; raw predicate from tiered snapshots at EMIT-NATIVE-CONDITION; checked
     ;; comparisons on backward edges retain their original instruction position.
     (multiple-value-setq (locals count)
-      (native-local-layout function blocks (+ (if direct 2 3) raw-count wide-count)))
+      (native-local-layout function blocks (+ (if direct 2 3) raw-count wide-count) scans))
     ;; Reuse the earlier CFG query; captured landing targets can force dispatch
     ;; even when the entry's graph is acyclic. Price caches after local layout
     ;; so their actual index widths enter the static size estimate.
@@ -8067,7 +11153,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             *wasm-scalar-groups* *wasm-single-calls* locals count literal-locals literals
             *wasm-tail-calls* (native-value-table function :unknown)
             dispatch (native-block-label-depths function blocks (cdr dispatch)) blocks next-blocks *wasm-branch-tests* structured reused *wasm-hoisted-values* prefixes raw-count unboxed wide-count tiered tiered-comparisons
-            snapshot-prefixes snapshot-operations *wasm-low-field* *wasm-full-groups* float-pairs scans)))
+            snapshot-prefixes snapshot-operations *wasm-low-field* *wasm-full-groups* float-pairs scans boxed-word-inputs
+            lexical-word-call-p)))
 
 (defun emit-native-function-body (function)
   (let ((*wasm-checked-integer-activity*
@@ -8123,6 +11210,11 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (*wasm-full-groups* (svref plan 32))
         (*wasm-float-pairs* (svref plan 33))
         (*wasm-array-scan-regions* (svref plan 34))
+        (*wasm-array-xor-setters*
+          (when *wasm-array-scan-regions*
+            (loop for plan being the hash-values of *wasm-array-scan-regions*
+                  when (eq (svref plan 0) :xor) collect (svref plan 7))))
+        (*wasm-boxed-word-inputs* (svref plan 35))
         (*wasm-dispatch-indices* (car dispatch))
         (*wasm-inline-constants* (svref plan 2)) (*wasm-local-cells* (svref plan 3))
         (*wasm-dynamic-bindings* (svref plan 4)) (*wasm-entry-environment* (svref plan 5))
@@ -8141,6 +11233,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (*wasm-captured-result-locals* (native-value-table function))
          (captured-groups (native-captured-result-groups function blocks))
          (captured-count 0) (tiered-count 0)
+         (word-regions nil) (*wasm-word-region-scratch* nil)
+         (*wasm-packed-word-region-sites* nil) (*wasm-packed-word-region-carrier* nil)
+         (*wasm-indexed-word-region* nil) (*wasm-indexed-word-array-carrier* nil)
+         (*wasm-indexed-word-root-carrier* nil)
          (scoped-calls
            (or (and *wasm-private-scalar-framed*
                     (some (lambda (site) (eq function (hir-value-owner (hir-instruction-output site))))
@@ -8206,11 +11302,33 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
    (when (and *wasm-array-scan-active* *wasm-array-scan-regions*)
      (setf (gethash function *wasm-array-scan-active*) *wasm-array-scan-regions*))
    (when *native-tail-decisions* (native-observe-tail-candidates function blocks))
+   (when *wasm-lexical-word-receipts* (remhash function *wasm-lexical-word-receipts*))
+   (when forward
+     (setq word-regions
+       (or (and (svref plan 36) (native-plan-lexical-word-regions function blocks))
+           (let ((ordinary (native-plan-word-region function blocks)))
+             (when ordinary (list ordinary)))))
+     (when word-regions
+       (setq *wasm-word-region-scratch*
+         (+ 2 raw-count wide-count count captured-count (* 4 tiered-count) (if scoped-calls 1 0)))))
+   (when structured
+     (multiple-value-setq (*wasm-indexed-word-region* *wasm-packed-word-region-sites*)
+       (native-plan-structured-word-regions function structured))
+     (let ((next (+ 2 raw-count wide-count count captured-count (* 4 tiered-count) (if scoped-calls 1 0))))
+       (cond (*wasm-indexed-word-region*
+              (setq *wasm-indexed-word-array-carrier* next)
+              (when (fourth *wasm-indexed-word-region*)
+                (setq *wasm-indexed-word-root-carrier* (1+ next))))
+             (*wasm-packed-word-region-sites*
+              (setq *wasm-packed-word-region-carrier* next)))))
    (with-wasm-bytes
     (wasm-u32 (+ (if (or (not direct) (plusp raw-count)) 2 1)
                  (if (plusp wide-count) 1 0) (if (plusp captured-count) 1 0)
                  (if scoped-calls 1 0)
-                 (if (plusp tiered-count) 4 0)))
+                 (if (plusp tiered-count) 4 0)
+                 (if word-regions 3 0)
+                 (if (or *wasm-packed-word-region-sites* *wasm-indexed-word-region*) 1 0)
+                 (if *wasm-indexed-word-root-carrier* 1 0)))
     (when (or (not direct) (plusp raw-count))
       (wasm-u32 (+ (if direct 0 1) raw-count)) (wasm-type :i32))
     (when (plusp wide-count) (wasm-u32 wide-count) (wasm-type :i64))
@@ -8220,6 +11338,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (dolist (type '(:i32 :i31 :i64 :object))
         (wasm-u32 tiered-count) (wasm-type type)))
     (when scoped-calls (wasm-u32 1) (wasm-type :i32))
+    (when word-regions
+      (wasm-u32 3) (wasm-type :i64)
+      (wasm-u32 1) (wasm-type :object)
+      (wasm-u32 1) (wasm-type :i32))
+    (when (or *wasm-packed-word-region-sites* *wasm-indexed-word-region*)
+      (wasm-u32 1) (wasm-type :object))
+    (when *wasm-indexed-word-root-carrier*
+      (wasm-u32 1) (wasm-type :i64))
     ;; This entry is callable directly through its module export. Snapshot raw
     ;; foreign slot storage before initializers, literal resolution or callbacks.
     ;; Internal fixed workers remove this prologue when replacing packet reads
@@ -8231,7 +11357,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (when (native-value-slot *wasm-live-values* (hir-function-environment function))
       (wasm-call "native-environment") (wasm-set (hir-function-environment function)))
     (when forward
-      (emit-native-forward blocks)
+      (emit-native-forward blocks (when *wasm-word-add-chains-enabled*
+                                    (native-plan-word-add-chains function blocks))
+                           word-regions)
       (return-from emit-native-function-body-checked *wasm-bytes*))
     (when structured
       (let ((*wasm-structured-labels* (make-array (hir-function-block-count function) :initial-element nil))
@@ -8904,12 +12032,330 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-u32 (+ (length *native-imports*) (gethash (second entry) *native-function-indices*))))
       (wasm-append body cursor))))
 
+(defun native-octet-transfer-recipe (ops arity imports &optional (start 0) (width 8))
+  ;; The complete direct worker must be straight-line. Follow its actual
+  ;; local/stack data flow and derive the exact quiet-arm checkpoint debit.
+  (unless (and (member arity '(2 3)) (<= (- (length ops) start) 64))
+    (return-from native-octet-transfer-recipe nil))
+  (let* ((setter (= arity 3))
+         (composed (= width 16))
+         (stride (ash width -3))
+         (mask (1- (ash 1 width)))
+         (locals (make-array 16 :initial-element nil))
+         (stack nil) (units 0) (reads nil) (stores nil) (captures 0)
+         (literal-reads 0) (resolved-literals 0) (return-value nil)
+         (names (mapcar (lambda (name) (cons (native-canonical-builtin-code name) name))
+                        '(1+ + aref byte ldb dpb))))
+    (setf (aref locals 0) :context)
+    (if setter (setf (aref locals 1) :value (aref locals 2) :array (aref locals 3) :index)
+        (setf (aref locals 1) :array (aref locals 2) :index))
+    (labels ((decline () (return-from native-octet-transfer-recipe nil))
+             (take () (if stack (pop stack) (decline)))
+             (need (actual expected) (unless (equal actual expected) (decline)))
+             (local (index)
+               (unless (< index (length locals)) (decline))
+               (aref locals index))
+             (index (value)
+               (unless (member value '(:index :next)) (decline))
+               (if (eq value :index) 0 1))
+             (capture (slot)
+               (unless (typep slot '(integer 0 65535)) (decline))
+               (incf captures)
+               (push (list :binding slot) stack))
+             (call (op)
+               (let ((name (and (< op (length imports)) (first (elt imports op)))))
+                 (cond
+                   ((equal name "native-standard-call1")
+                    (need (take) :index)
+                    (when composed (decline))
+                    (need (cdr (assoc (take) names)) '1+)
+                    (incf units)
+                    (push :next stack))
+                   ((equal name "native-standard-call2")
+                    (let* ((b (take)) (a (take)) (operation (cdr (assoc (take) names))))
+                      (case operation
+                        (+ (need a :index) (need b (list :boxed stride))
+                           (incf units) (push :next stack))
+                        (aref (when composed (decline)) (need a :array)
+                              (let ((offset (index b)))
+                                (incf units) (push offset reads) (push (list :octet offset) stack)))
+                        (byte (need a (list :boxed width)) (need b (list :boxed width))
+                              (incf units 2) (push :high-field stack))
+                        (ldb (need a :high-field) (need b :value)
+                             (incf units 2) (push :high-octet stack))
+                        (otherwise (decline)))))
+                   ((equal name "native-call2")
+                    (unless (and composed (not setter)) (decline))
+                    (let* ((offset (index (take))) (array (take)) (function (take)))
+                      (need array :array)
+                      (unless (and (consp function) (eq (first function) :binding)) (decline))
+                      (incf units)
+                      (push (list offset (second function)) reads)
+                      (push (list :octet offset) stack)))
+                   ((equal name "native-standard-call3")
+                    (let ((low (take)) (field (take)) (high (take)))
+                      (need (cdr (assoc (take) names)) 'dpb)
+                      (need field :high-field)
+                      (unless (and (consp high) (consp low)
+                                   (eq (first high) :octet) (eq (first low) :octet)
+                                   (/= (second high) (second low)))
+                        (decline))
+                      (incf units 2)
+                      (push (list :word (second low)) stack)))
+                   ((equal name "native-literal-byte-extract")
+                    (need (take) :value) (need (take) width) (need (take) width)
+                    (incf units 4)
+                    (push :high-octet stack))
+                   ((equal name "native-literal-function")
+                    (let ((slot (take)))
+                      (need (take) :context)
+                      (capture slot)))
+                   ((equal name "native-literal")
+                    (let ((slot (take)))
+                      (need (take) :context)
+                      (incf literal-reads)
+                      (push (list :literal slot) stack)))
+                   ((equal name "native-function-reference")
+                    (let ((literal (take)))
+                      (unless (and (consp literal) (eq (first literal) :literal)) (decline))
+                      (incf resolved-literals)
+                      (capture (second literal))))
+                   ((equal name "native-check-int64")
+                    (need (take) :value) (push :checked-value stack))
+                   ((equal name "native-unbox-int64")
+                    (need (take) :checked-value) (push :raw-value stack))
+                   ((equal name "native-int64")
+                    (need (take) :raw-low-octet) (push :low-octet stack))
+                   ((or (equal name "native-set-aref-int64") (equal name "native-call3"))
+                    (let* ((offset (index (take))) (array (take)) (value (take)) (function (take)))
+                      (need array :array)
+                      (unless (and (consp function) (eq (first function) :binding)) (decline))
+                      (incf units)
+                      (cond ((equal name "native-set-aref-int64")
+                             (when composed (decline))
+                             (need value :raw-low-octet) (setq value :low-octet))
+                            (t (push :discarded-store-result stack)))
+                      (push (list value offset (second function)) stores)))
+                   ((equal name "native-return1")
+                    (when return-value (decline))
+                    (setq return-value (take))
+                    (push :returned stack))
+                   (t (decline))))))
+      (loop for position from start below (length ops) for op = (aref ops position)
+            for code = (native-op-code op) for arg = (native-op-argument op) do
+        (when (and return-value (/= code #x0b)) (decline))
+        (case code
+          (#x20 (push (or (local arg) (decline)) stack))
+          ((#x21 #x22)
+           (local arg)
+           (setf (aref locals arg) (take))
+           (when (= code #x22) (push (aref locals arg) stack)))
+          ((#x41 #x42) (push arg stack))
+          (#xfb (case arg
+                  (#x1c (let ((value (take)))
+                          (unless (member value (list stride width)) (decline))
+                          (push (list :i31 value) stack)))
+                  (#x1b (let ((value (take)))
+                          (unless (and (consp value) (eq (first value) :i31)) (decline))
+                          (push (list :boxed (second value)) stack)))
+                  (otherwise (decline))))
+          (#x83 (need (take) mask) (need (take) :raw-value) (push :raw-low-octet stack))
+          (#x1a (need (take) :discarded-store-result))
+          (#x10 (call arg))
+          (#x0b (unless (and (= position (1- (length ops))) (equal stack '(:returned))) (decline)))
+          (otherwise (decline))))
+      (unless (and (= units 7) (= literal-reads resolved-literals) return-value)
+        (decline))
+      (if setter
+          (destructuring-bind (&optional high low &rest extra) stores
+            (when (and (null reads) (= captures 2) (null extra)
+                       (eq return-value :value)
+                       (eq (first low) :low-octet) (eq (first high) :high-octet)
+                       (/= (second low) (second high)))
+              (list (+ 2 (second low)) (third low) (third high))))
+          (when (and (null stores) (consp return-value) (eq (first return-value) :word))
+            (if composed
+                (when (and (= captures 2) (= (length reads) 2)
+                           (/= (caar reads) (caadr reads))
+                           (= (caar reads) (second return-value)))
+                  (list (second return-value) (second (second reads)) (second (first reads))))
+                (when (and (zerop captures) (equal (sort reads #'<) '(0 1)))
+                  (list (second return-value) 0 0))))))))
+
+(defun emit-native-octet-transfer-probe (recipe)
+  (destructuring-bind (mode first-slot second-slot) recipe
+    (wasm-integer mode)
+    (if (>= mode 2) (wasm-local 0) (wasm-null))
+    (wasm-integer first-slot) (wasm-integer second-slot)
+    (if (>= mode 2)
+        (progn (wasm-local 2) (wasm-local 3) (wasm-local 1))
+        (progn (wasm-local 1) (wasm-local 2) (wasm-null)))
+    (wasm-call "native-try-packed-octet-transfer")
+    (emit-native-octet-probe-result)))
+
+(defun emit-native-octet-probe-result ()
+  ;; The fixed workers can overwrite their unused fourth argument.
+  (wasm-byte #x22) (wasm-u32 4)
+  (wasm-byte #xd1)
+  (wasm-byte #x04) (wasm-byte #x40) (wasm-byte #x05)
+  (wasm-local 4) (wasm-byte #x0f) (wasm-byte #x0b))
+
+(defun native-octet-transfer-candidate-p (source body arity policy)
+  (and *wasm-octet-transfer-sites* (member arity '(2 3))
+       (<= 32 (length body) 144)
+       (position (if (= arity 2) #xfb #x83) body)
+       (<= (hir-function-debug-level source) 1)
+       (hash-table-p *wasm-optimization-barriers*)
+       (plusp (logand policy 3)) (< (logand 3 (ash policy -2)) 3)
+       (not (gethash source *wasm-optimization-barriers*))))
+
+(defun native-plan-octet-transfer (worker source body)
+  (let ((arity (native-fixed-arity source))
+        (policy (hir-function-optimization-policy source)))
+    (unless (native-octet-transfer-candidate-p source body arity policy)
+      (return-from native-plan-octet-transfer body))
+    (let* ((ops (native-read-ops body))
+           (recipe (native-octet-transfer-recipe ops arity *native-imports*))
+           (mode (first recipe)))
+      ;; The exact call ABI alone cannot distinguish the generic captured
+      ;; SETF call on a NOTINLINE site. Check the actual source policy after
+      ;; the short final-byte proof, with a separate bound on HIR work.
+      (when (and recipe (not (native-octet-transfer-policy-p source)))
+        (setq recipe nil))
+      (when (and recipe (>= mode 2))
+        (let* ((root (loop for owner = source then (hir-function-parent owner)
+                           while (hir-function-parent owner) finally (return owner)))
+               (group (and *wasm-literal-groups* (gethash root *wasm-literal-groups*)))
+               (bank (if group (first group) *wasm-literals*)))
+          (unless (every (lambda (slot) (and (< slot (length bank))
+                                             (equal (aref bank slot) '(setf aref))))
+                         (rest recipe))
+            (setq recipe nil))))
+      (if recipe
+          (let ((start (native-op-start (aref ops 0))))
+            (setf (gethash worker *wasm-octet-transfer-sites*) (cons arity recipe))
+            (compiler-statistic :optimization/packed-octet-transfer mode)
+            (with-wasm-bytes
+              (wasm-append body 0 start)
+              (emit-native-octet-transfer-probe recipe)
+              (wasm-append body start)))
+          body))))
+
+(defun native-octet-transfer-policy-p (source)
+  (let ((fuel 128))
+    (when (> (hir-function-value-count source) fuel)
+      (return-from native-octet-transfer-policy-p nil))
+    (dolist (block (hir-function-blocks source))
+      (when (minusp (decf fuel)) (return-from native-octet-transfer-policy-p nil))
+      (dolist (instruction (hir-block-instructions block))
+        (when (or (minusp (decf fuel))
+                  (and (eq (hir-instruction-opcode instruction) :function-reference)
+                       (not (native-scalar-call-name (list nil (hir-instruction-output instruction))))))
+          (return-from native-octet-transfer-policy-p nil))))
+    t))
+
+(defun emit-native-octet-compose-probe (ordinal arity)
+  (wasm-integer ordinal)
+  (wasm-local 0)
+  (wasm-local (1- arity))
+  (wasm-local arity)
+  (if (= arity 3) (wasm-local 1) (wasm-null))
+  (wasm-call "native-try-packed-octet-compose")
+  (emit-native-octet-probe-result))
+
+(defun native-compose-octet-candidates (workers candidates)
+  ;; Bound this extra scan separately from ordinary direct-worker optimization.
+  ;; A caller uses the same byte order and access direction as its leaf workers.
+  (when (and candidates (plusp (hash-table-count *wasm-octet-transfer-sites*)))
+    (let ((modes 0) (fuel 4096))
+      (maphash (lambda (worker plan)
+                 (declare (ignore worker))
+                 (setq modes (logior modes (ash 1 (second plan)))))
+               *wasm-octet-transfer-sites*)
+      (loop for (worker source) in (nreverse candidates)
+            for body = (gethash worker workers) for arity = (native-fixed-arity source)
+            while (and (< (length *wasm-octet-compose-sites*) 8)
+                       (not (minusp (decf fuel (length body)))))
+            do (let* ((ops (native-read-ops body))
+                      (recipe (native-octet-transfer-recipe ops arity *native-imports* 0 16))
+                      (mode (first recipe)))
+                 (when (and recipe (logbitp mode modes) (native-octet-transfer-policy-p source))
+                   (let ((start (native-op-start (aref ops 0)))
+                         (ordinal (length *wasm-octet-compose-sites*)))
+                     (vector-push (list worker arity recipe) *wasm-octet-compose-sites*)
+                     (setf (gethash worker workers)
+                           (with-wasm-bytes
+                             (wasm-append body 0 start)
+                             (emit-native-octet-compose-probe ordinal arity)
+                             (wasm-append body start)))
+                     (compiler-statistic :optimization/packed-octet-compose mode))))))))
+
+(defun native-octet-compose-exports (bodies)
+  ;; Export actual executable entry identities from final relocated bodies.
+  ;; The adapter independently checks the complete bytecode before using them.
+  (when (and *wasm-octet-compose-sites* (plusp (length *wasm-octet-compose-sites*)))
+    (let ((bodies (coerce bodies 'vector)) (*wasm-import-counts* nil)
+          (offset (length *native-imports*)) (exports nil) (leaves nil)
+          (leaf-counts (make-array 4 :initial-element 0))
+          (needed 0))
+      (loop for (worker arity recipe) across *wasm-octet-compose-sites*
+            for ordinal from 0 for index = (gethash worker *native-function-indices*)
+            when index do
+              (let* ((body (aref bodies index))
+                     (ops (native-read-ops body))
+                     (start (native-op-start (aref ops 0)))
+                     (prefix (with-wasm-bytes (emit-native-octet-compose-probe ordinal arity)))
+                     (ordinary (position (+ start (length prefix)) ops
+                                         :key (lambda (op) (native-op-start op)))))
+                (unless (and ordinary
+                             (loop for byte across prefix for i from start always (= (aref body i) byte))
+                             (equal recipe (native-octet-transfer-recipe ops arity *native-imports*
+                                                                        ordinary 16)))
+                  (throw 'native-multiple-result-fallback :retry-octet-compose))
+                (setq needed (logior needed (ash 1 (first recipe))))
+                (push (cons (format nil "octet-compose-caller-~D" ordinal) (+ offset index)) exports)))
+      (dolist (worker *native-functions*)
+        (let* ((plan (gethash worker *wasm-octet-transfer-sites*))
+               (mode (second plan))
+               (index (and plan (gethash worker *native-function-indices*))))
+          (when (and index (logbitp mode needed) (< (aref leaf-counts mode) 4)
+                     (not (member index leaves)))
+            (push (cons (format nil "octet-compose-leaf-~D" (length leaves)) (+ offset index)) exports)
+            (incf (aref leaf-counts mode))
+            (push index leaves))))
+      (when (loop for count across leaf-counts for mode from 0
+                  thereis (and (logbitp mode needed) (zerop count)))
+        (throw 'native-multiple-result-fallback :retry-octet-compose))
+      (nreverse exports))))
+
+(defun native-octet-transfer-entries-valid-p (bodies)
+  (let ((bodies (coerce bodies 'vector)) (*wasm-import-counts* nil))
+    (maphash
+      (lambda (worker plan)
+        (let ((index (gethash worker *native-function-indices*)))
+          (when index
+            (let* ((body (aref bodies index))
+                   (ops (native-read-ops body))
+                   (start (native-op-start (aref ops 0)))
+                   (prefix (with-wasm-bytes (emit-native-octet-transfer-probe (rest plan))))
+                   (end (+ start (length prefix)))
+                   (ordinary (position end ops :key (lambda (op) (native-op-start op)))))
+              (unless (and ordinary
+                           (loop for byte across prefix for offset from start
+                                 always (= byte (aref body offset)))
+                           (equal (rest plan)
+                                  (native-octet-transfer-recipe ops (first plan) *native-imports* ordinary)))
+                (return-from native-octet-transfer-entries-valid-p nil))))))
+      *wasm-octet-transfer-sites*)
+    t))
+
 (defun emit-native-bodies (entries)
   (let* ((*wasm-direct-raw-bodies* (make-hash-table :test 'eq))
          ;; A single adapter costs more as an import. Sharing becomes useful
          ;; in groups, while debug entries retain their individual listings.
          (*wasm-shared-entries* (and (not *wasm-debug*) (> (hash-table-count *wasm-direct-workers*) 1)))
          (full (make-hash-table :test 'eq)) (workers (make-hash-table :test 'eq))
+         (compose-candidates nil) (compose-fuel 32)
          ;; Initial indices follow this list, including multiple-result adapters.
          ;; Share their inverse while rewriting bodies, before any renumbering.
          (relocation-functions (and *wasm-worker-origins*
@@ -8944,13 +12390,30 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                           (*wasm-private-scalar-type* (if reusable (third reusable) *wasm-private-scalar-type*))
                           (*wasm-private-scalar-argument* (unless reusable *wasm-private-scalar-argument*))
                           (*wasm-private-scalar-framed* (or reusable *wasm-private-scalar-framed*))
+                          (rotate (and (eighth reusable) (eql (first (eighth reusable)) 2)))
                           (body (cond (reference (native-reference-body reference source function))
-                                      ((and reusable-worker
+                                      ((and rotate (eq function (gethash source *wasm-direct-workers*)))
+                                       ;; Establish the exact old route, including
+                                       ;; the checked low field and scalar right
+                                       ;; shift, before replacing the entry.
+                                       (let ((ordinary (native-direct-worker-body source
+                                                         (gethash source *wasm-direct-raw-bodies*))))
+                                         (unless (and ordinary
+                                                      (let ((*wasm-import-counts* nil))
+                                                        (equalp (native-optimize-typed-body ordinary 5)
+                                                                (emit-native-scalar-rotate (eighth reusable) :original))))
+                                           (compiler-statistic :optimization/checked-word-rotate :original-entry)
+                                           (throw 'native-multiple-result-fallback
+                                             (cons :retry-word-rotate source))))
+                                       (emit-native-scalar-rotate (eighth reusable) :boxed))
+                                      ((and reusable-worker (null (eighth reusable))
                                             (eq function (gethash source *wasm-direct-workers*)))
                                        (native-boxed-scalar-worker reusable-worker (fifth reusable) (fourth reusable)))
                                       (adapter (native-boxed-result-worker source))
                                       ((and (eq function reusable-worker) (seventh reusable))
                                        (emit-native-scalar-float-chain (seventh reusable)))
+                                      ((and (eq function reusable-worker) (eighth reusable))
+                                       (emit-native-scalar-low-field (eighth reusable)))
                                       (private-scalar
                                        (multiple-value-bind (value edge) (native-private-scalar-return-source source)
                                          (let ((*wasm-private-scalar-return* value)
@@ -8980,7 +12443,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                            (gethash source *wasm-direct-raw-bodies*))))))
                      (when (and private-scalar
                                 (or (null body)
-                                    (and (null (seventh reusable)) (> (length body) (if *wasm-private-scalar-type* 200 96)))))
+                                    (and (null (seventh reusable))
+                                         (> (length body) (if (or rotate *wasm-private-scalar-type*) 200 96)))))
                        (throw 'native-multiple-result-fallback
                          (if *wasm-private-scalar-argument* :retry-sealed-argument :retry-sealed-scalar)))
                      (when (and (null body) *wasm-reference-sites* (gethash source *wasm-reference-sites*))
@@ -9009,11 +12473,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (when body
                        (setf (gethash function *wasm-function-relocations*)
                          (native-direct-relocations body relocation-functions))
-                       (unless (or reference adapter (seventh reusable) (and reusable-worker (not private-scalar)))
+                       (unless (or reference adapter rotate
+                                   (and private-scalar (or (seventh reusable) (eighth reusable)))
+                                   (and reusable-worker (null (eighth reusable)) (not private-scalar)))
                          (setq body (native-optimize-typed-body body (if (and reusable private-scalar) 10
                                           (1+ (native-worker-width (native-fixed-arity source))))
                                       (and private-scalar *wasm-private-scalar-argument*)
                                       (and reusable private-scalar)))))
+                     (when (and body (not reusable) (not private-scalar) (not reference) (not adapter)
+                                (eq function (gethash source *wasm-direct-workers*)))
+                       (setq body (native-plan-octet-transfer function source body))
+                       (when (and *wasm-octet-compose-sites* (plusp compose-fuel)
+                                  (not (gethash function *wasm-octet-transfer-sites*))
+                                  (<= 60 (length body) 144)
+                                  (native-octet-transfer-candidate-p
+                                    source body (native-fixed-arity source)
+                                    (hir-function-optimization-policy source)))
+                         (decf compose-fuel)
+                         (push (list function source) compose-candidates)))
                      (setf (gethash function workers) (or body (native-direct-fallback source)))
                      (when (and body (not adapter) (not private-reference) (not private-scalar))
                        (setf (gethash source *wasm-function-relocations*) nil
@@ -9021,6 +12498,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                (or (gethash source *wasm-boxed-result-workers*) function))))
                      (setf (gethash function *wasm-function-relocations*)
                        (native-direct-relocations (gethash function workers) relocation-functions))))))
+             (when compose-candidates (native-compose-octet-candidates workers compose-candidates))
              (mapcar (lambda (function) (or (gethash function workers) (gethash function full))) *native-functions*)))
         (signatures (mapcar (lambda (function)
                               (if (gethash function *wasm-worker-origins*)
@@ -9476,6 +12954,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (decoded (coerce (mapcar (lambda (body) (native-read-ops body t)) bodies) 'vector))
          (live (make-array (length bodies) :initial-element nil))
          (functions (make-array (length bodies))) (function-count 0)
+         (raw-entries (when *wasm-reusable-scalars*
+                        (let ((edges (make-hash-table :test 'eql)))
+                          (maphash (lambda (root contract)
+                                     (when (eighth contract)
+                                       (push (gethash (first contract) *native-function-indices*)
+                                             (gethash (gethash root *native-function-indices*) edges))))
+                                   *wasm-reusable-scalars*)
+                          edges)))
          (work (if prune-functions
                    (append (if entries (mapcar (lambda (entry) (gethash entry *native-function-indices*)) entries) '(0))
                      (loop for entry in (or entries (list (first *native-functions*)))
@@ -9485,11 +12971,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                            when worker collect (gethash worker *native-function-indices*)))
                    (loop for i below (length bodies) collect i)))
          (imports nil) (next 0) (fused-p nil))
-    ;; Only exports and function references in reachable code are roots. The
-    ;; declarative element segment grants REF.FUNC permission, not reachability.
+    ;; The independent raw entries have loader edges from the packets that
+    ;; can own them. Wasm exports and executable references root other code.
     (loop while work for index = (pop work) do
       (unless (aref live index)
         (setf (aref live index) t)
+        (when raw-entries
+          (dolist (target (gethash index raw-entries)) (push target work)))
         (loop for op across (aref decoded index) do
           (when (member (native-op-code op) '(#x10 #x12 #xd2))
             (let ((target (native-op-argument op)))
@@ -9588,6 +13076,10 @@ the named-entry format for hosts that translate individual Wasm workers."
       (compiler-input-fail "native entry point" entry "entry requires a closure environment")))
   (emit-native-module-checked unit entries entry-tables))
 
+(defun emit-native-word-region-exports ()
+  (dolist (export *wasm-word-region-exports*)
+    (wasm-name (car export)) (wasm-byte 0) (wasm-u32 (cdr export))))
+
 (defun native-entry-sections (entries direct-exports argument-usages entry-tables imported-globals)
   ;; Physical entry layout never changes the definitions or their order.
   ;; Named factories and small bundles use the same current entry convention.
@@ -9603,7 +13095,8 @@ the named-entry format for hosts that translate individual Wasm workers."
                  (dolist (usage argument-usages)
                    (wasm-type :i32) (wasm-byte 0) (wasm-integer (second usage)) (wasm-byte #x0b)))))
              (wasm-section 7 (with-wasm-bytes
-               (wasm-u32 (+ (if entries (length entries) 1) (length direct-exports) (length argument-usages)))
+               (wasm-u32 (+ (if entries (length entries) 1) (length direct-exports)
+                            (length argument-usages) (length *wasm-word-region-exports*)))
                (if entries
                    (loop for entry in entries for index from 0 do
                      (wasm-name (format nil "entry~D" index)) (wasm-byte 0)
@@ -9614,7 +13107,8 @@ the named-entry format for hosts that translate individual Wasm workers."
                  (wasm-u32 (+ offset (gethash (second entry) *native-function-indices*))))
                (loop for usage in argument-usages for i from 0 do
                  (wasm-name (first usage)) (wasm-byte 3)
-                 (wasm-u32 (+ imported-globals i)))))
+                 (wasm-u32 (+ imported-globals i)))
+               (emit-native-word-region-exports)))
              (when references
                (wasm-section 9 (with-wasm-bytes
                  (wasm-u32 1) (wasm-u32 3) (wasm-byte 0) (wasm-u32 (length references))
@@ -9628,7 +13122,9 @@ the named-entry format for hosts that translate individual Wasm workers."
            (compact
              (with-wasm-bytes
                (wasm-section 7 (with-wasm-bytes
-                 (wasm-u32 1) (wasm-name "entries") (wasm-byte 1) (wasm-u32 0)))
+                 (wasm-u32 (1+ (length *wasm-word-region-exports*)))
+                 (wasm-name "entries") (wasm-byte 1) (wasm-u32 0)
+                 (emit-native-word-region-exports)))
                (wasm-section 9 (with-wasm-bytes
                  (wasm-u32 (if references 2 1))
                  (wasm-u32 0) (wasm-byte #x41) (wasm-s32 0) (wasm-byte #x0b) (wasm-u32 size)
@@ -9658,14 +13154,27 @@ the named-entry format for hosts that translate individual Wasm workers."
         (*wasm-reference-enabled* *wasm-reference-enabled*)
         (*wasm-native-multiple-results* *wasm-native-multiple-results*)
         (*wasm-private-scalar-enabled* *wasm-private-scalar-enabled*)
+        (*wasm-word-rotate-enabled* *wasm-word-rotate-enabled*)
+        (*wasm-word-rotate-declines* nil)
+        (*wasm-lexical-word-regions-enabled* *wasm-lexical-word-regions-enabled*)
         (*wasm-private-scalar-arguments-enabled* *wasm-private-scalar-arguments-enabled*)
         (*wasm-declared-integer-guards* *wasm-declared-integer-guards*)
-        (*wasm-array-scan-enabled* *wasm-array-scan-enabled*))
+        (*wasm-array-scan-enabled* *wasm-array-scan-enabled*)
+        (*wasm-array-xor-enabled* *wasm-array-xor-enabled*)
+        (*wasm-octet-transfers-enabled* *wasm-octet-transfers-enabled*)
+        (*wasm-octet-compose-enabled* *wasm-octet-compose-enabled*))
     (loop
       (let ((result (catch 'native-multiple-result-fallback
                       (multiple-value-list
                         (emit-native-module-with-results unit entries entry-tables named-recursion sealed epoch-polling)))))
-        (case result
+        (case (if (consp result) (car result) result)
+          (:retry-word-rotate
+           (push (cdr result) *wasm-word-rotate-declines*)
+           ;; Unexpected late rewrites cannot cause an unbounded series of
+           ;; complete module emissions. Ordinarily the source recipe and
+           ;; the existing typed entry agree on the first attempt.
+           (when (>= (length *wasm-word-rotate-declines*) 3)
+             (setq *wasm-word-rotate-enabled* nil)))
           (:retry (setq *wasm-native-multiple-results* nil))
           (:retry-reference (setq *wasm-reference-enabled* nil))
           (:retry-named-recursion
@@ -9676,9 +13185,21 @@ the named-entry format for hosts that translate individual Wasm workers."
           (:retry-declared-integer-guards
            (compiler-statistic :proof/declared-integer-guard :emission-retry)
            (setq *wasm-declared-integer-guards* nil))
+          (:retry-lexical-word-region
+           (compiler-statistic :planning/quiet-word-region :lexical-entry-retry)
+           (setq *wasm-lexical-word-regions-enabled* nil))
           (:retry-array-scan
            (compiler-statistic :planning/array-octet-equality-region :emission-retry)
            (setq *wasm-array-scan-enabled* nil))
+          (:retry-octet-transfer
+           (compiler-statistic :planning/packed-octet-transfer :emission-retry)
+           (setq *wasm-octet-transfers-enabled* nil))
+          (:retry-octet-compose
+           (compiler-statistic :planning/packed-octet-compose :emission-retry)
+           (setq *wasm-octet-compose-enabled* nil))
+          (:retry-array-xor
+           (compiler-statistic :planning/packed-octet-xor :emission-retry)
+           (setq *wasm-array-xor-enabled* nil))
           (otherwise (return (values-list result))))))))
 
 (defun native-outline-bodies (bodies)
@@ -9697,9 +13218,11 @@ the named-entry format for hosts that translate individual Wasm workers."
                 (policy (if (or (>= (hir-function-debug-level function) 2)
                                 (and *wasm-reusable-scalars*
                                      (or (gethash function *wasm-reusable-scalars*)
-                                         (let ((source (gethash function *wasm-worker-origins*)))
-                                           (and (gethash source *wasm-reusable-scalars*)
-                                                (eq function (gethash source *wasm-direct-workers*))))))
+                                         (let* ((source (gethash function *wasm-worker-origins*))
+                                                (contract (gethash source *wasm-reusable-scalars*)))
+                                           (and contract
+                                                (or (eq function (gethash source *wasm-direct-workers*))
+                                                    (and (eighth contract) (eq function (first contract))))))))
                                 (and *wasm-named-recursion* *wasm-scoped-call-functions*
                                      (let ((source (car *wasm-named-recursion*)))
                                        (and (gethash source *wasm-scoped-call-functions*)
@@ -9723,6 +13246,16 @@ the named-entry format for hosts that translate individual Wasm workers."
           (when (and index (or (gethash origin *wasm-reference-workers*)
                                (gethash origin *wasm-reference-sites*)))
             (setf (aref eligible index) 0)))))
+    (when *wasm-octet-compose-sites*
+      (loop for (worker) across *wasm-octet-compose-sites*
+            for index = (gethash worker *native-function-indices*)
+            when index do (setf (aref eligible index) 0)))
+    (when *wasm-octet-transfer-sites*
+      (maphash (lambda (worker plan)
+                 (declare (ignore plan))
+                 (let ((index (gethash worker *native-function-indices*)))
+                   (when index (setf (aref eligible index) 0))))
+               *wasm-octet-transfer-sites*))
     (when (and *wasm-array-scan-active* (plusp (hash-table-count *wasm-array-scan-active*)))
       ;; Sharing can give an ordinary entry the same wrapper index. Any
       ;; transformed origin vetoes outlining at that index for every owner.
@@ -9961,6 +13494,143 @@ the named-entry format for hosts that translate individual Wasm workers."
         (wasm-integer result) (wasm-byte #x6c) (wasm-local 12)
         (wasm-byte #x0b)))))
 
+(defun native-reusable-word-rotate (producer field)
+  (let ((width (fourth field)))
+    (when (and (eq (fifth field) :ash) (<= 1 width 32))
+      (labels ((binary-inputs (value name)
+                 (let ((operation (hir-value-producer (native-predicate-source value *wasm-reused-values* t))))
+                   (when (and (%hir-instruction-p operation) (eq (hir-instruction-opcode operation) :call))
+                     (let ((inputs (hir-instruction-inputs operation)))
+                       (when (and (= (length inputs) 4)
+                                  (eq (native-scalar-call-name inputs) name))
+                         (cddr inputs)))))))
+        (let* ((result (hir-instruction-inputs producer))
+               (left (third result))
+               (right (and (= (length result) 4) (binary-inputs (fourth result) 'ash)))
+               (difference (and right (binary-inputs (second right) '-)))
+               (arguments (mapcar #'native-scalar-argument-index (nthcdr 6 field))))
+          ;; The checked low field must actually be LOGIOR's first operand.
+          ;; Match both original argument positions and the same literal
+          ;; width on the other side before asking for a byte-level audit.
+          (when (and difference
+                     (eq (hir-value-producer (native-predicate-source left *wasm-reused-values* t))
+                         (first field))
+                     (or (equal arguments '(0 1)) (equal arguments '(1 0)))
+                     (eql (native-scalar-argument-index (first right)) (first arguments))
+                     (eql (native-scalar-argument-index (first difference)) (second arguments))
+                     (eql (hir-primary-constant (second difference)) width))
+            (list 2 width arguments)))))))
+
+(defun native-reusable-low-field (function producer plan rotate)
+  (let ((field (svref plan 31))
+        (*wasm-reused-values* (svref plan 21)) (*wasm-scalar-groups* (svref plan 7)))
+    (when (and field (< (fourth field) 64) (eql (native-fixed-arity function) 2)
+               (or rotate (and (eq producer (first field)) (member (fifth field) '(:add :ash)))))
+      (when rotate (return-from native-reusable-low-field (native-reusable-word-rotate producer field)))
+      (let* ((operations (subseq field 0 3))
+             (references (mapcar (lambda (operation) (second (hir-instruction-inputs operation))) operations))
+             (arguments (mapcar #'native-scalar-argument-index (nthcdr 6 field))))
+        ;; The existing fusion audits these three operations and their order.
+        ;; Dropping the surrounding body also requires every other operation
+        ;; to be inert, including before BYTE and after the low-field result.
+        (when (and (or (equal arguments '(0 1)) (equal arguments '(1 0)))
+                   (every (lambda (instruction)
+                            (or (member instruction operations :test #'eq)
+                                (case (hir-instruction-opcode instruction)
+                                  (:function-reference
+                                   (member (hir-instruction-output instruction) references :test #'eq))
+                                  (:cell-new
+                                   (native-value-slot (svref plan 3) (hir-instruction-output instruction)))
+                                  (:block-enter
+                                   (not (hir-target-captured-p (first (hir-instruction-attributes instruction)))))
+                                  (:block-environment
+                                   (not (hir-target-captured-p (first (hir-instruction-attributes instruction)))))
+                                  (:check-arguments
+                                   (equal (hir-instruction-attributes instruction) '(2 2)))
+                                  (:values (and (hir-instruction-inputs instruction)
+                                                (null (cdr (hir-instruction-inputs instruction)))))
+                                  (otherwise (member (hir-instruction-opcode instruction)
+                                     '(:argument :constant :copy :primary))))))
+                          (hir-block-instructions (hir-function-entry function))))
+          (list (if (eq (fifth field) :add) 0 1) (fourth field) arguments))))))
+
+(defun emit-native-scalar-rotate (field mode)
+  (destructuring-bind (operation width (value count)) field
+    (declare (ignore operation))
+    (let* ((raw (eq mode :raw)) (original (eq mode :original))
+           (bits (if raw 10 5)) (status (1+ bits)))
+      (with-wasm-bytes
+        (flet ((set-local (index) (wasm-byte #x21) (wasm-u32 index))
+               (omitted (index)
+                 ;; Transport's validity mask includes boxed inputs. Only
+                 ;; a null placeholder with a valid raw slot is omitted.
+                 (wasm-local 9) (wasm-integer (ash 1 index)) (wasm-byte #x71)
+                 (wasm-byte #x45) (wasm-byte #x45)
+                 (wasm-local (1+ index)) (wasm-byte #xd1) (wasm-byte #x71))
+               (raw-zero () (wasm-byte #x42) (wasm-s64 0)))
+          (wasm-u32 (if original 0 2))
+          (unless original
+            (wasm-u32 1) (wasm-type :i64) (wasm-u32 1) (wasm-type :i32)
+            (wasm-integer width)
+            (wasm-local (1+ value)) (wasm-local (1+ count))
+            (if raw
+                (progn
+                  (wasm-local (+ 5 value)) (wasm-local (+ 5 count))
+                  (omitted value) (omitted count)
+                  (wasm-byte #x22) (wasm-u32 status) (wasm-local status)
+                  (wasm-byte #x6a) (wasm-byte #x6a))
+                (progn (raw-zero) (raw-zero) (wasm-integer 0)))
+            (wasm-call "native-try-word-rotate")
+            (set-local status) (set-local bits)
+            (wasm-local status) (wasm-byte #x04) (wasm-byte #x40)
+            (wasm-local bits)
+            (if raw (progn (wasm-integer 1) (wasm-null))
+                (progn (wasm-call "native-int64") (wasm-call "native-return1")))
+            (wasm-byte #x0f) (wasm-byte #x0b)
+            (when raw
+              (dotimes (index 2)
+                (omitted index) (wasm-byte #x04) (wasm-byte #x40)
+                (wasm-local (+ 5 index)) (wasm-call "native-int64") (set-local (1+ index))
+                (wasm-byte #x0b))
+              (raw-zero) (wasm-integer 0)))
+          ;; Keep the ordinary left field, count subtraction and right
+          ;; shift in order. Unbox the saved field only after both shifts.
+          (wasm-integer width) (wasm-local (1+ value)) (wasm-local (1+ count))
+          (wasm-call "native-low-field-ash")
+          (wasm-local (1+ count)) (wasm-integer width)
+          (wasm-gc #x1c) (wasm-gc #x1b)
+          (wasm-call "native-sub-integer") (set-local 0)
+          (wasm-local (1+ value)) (wasm-local 0) (wasm-call "native-ash-general-inline") (set-local 0)
+          (wasm-call "native-unbox-int64")
+          (wasm-local 0) (wasm-call "native-unbox-int64")
+          (wasm-call "native-logior-int64") (wasm-call "native-return1")
+          (wasm-byte #x0b))))))
+
+(defun emit-native-scalar-low-field (field &optional boxed copied-left)
+  (destructuring-bind (operation width (left right)) field
+    (when (= operation 2)
+      (return-from emit-native-scalar-low-field (emit-native-scalar-rotate field (if boxed :boxed :raw))))
+    (with-wasm-bytes
+      (wasm-u32 0)
+      ;; The ordinary ASH body can retain its first operand in the now-dead
+      ;; closure parameter. This copy has no effect on the observation.
+      (when copied-left (wasm-local (1+ left)) (wasm-byte #x21) (wasm-u32 0))
+      (unless boxed (wasm-integer operation))
+      (wasm-integer width)
+      (wasm-local (if copied-left 0 (1+ left))) (wasm-local (1+ right))
+      (if boxed
+          (progn (wasm-call (if (zerop operation) "native-low-field-add" "native-low-field-ash"))
+                 (wasm-call "native-return1"))
+          (progn
+            (wasm-local (+ 5 left)) (wasm-local (+ 5 right))
+            (flet ((status (index)
+                     (wasm-local 9) (wasm-integer (ash 1 index)) (wasm-byte #x71)
+                     (wasm-integer 0) (wasm-byte #x47)))
+              (status left) (status right))
+            (wasm-integer 2) (wasm-byte #x6c) (wasm-byte #x6a)
+            (wasm-call "native-low-field-transport")))
+      (wasm-byte #x0b))))
+
 (defun native-plan-reusable-scalar (function)
   (let ((veto (cond ((not (<= (or (native-fixed-arity function) 17) 4)) :fixed-arity)
                     ((>= (hir-function-value-count function) 48) :function-size)
@@ -9988,26 +13658,37 @@ the named-entry format for hosts that translate individual Wasm workers."
                            (let ((kind (max (or (native-float-precision (third inputs)) 0)
                                             (or (native-float-precision (fourth inputs)) 0))))
                              (unless (zerop kind) kind)))))
-           (plan (when (or (native-float-call-op producer) identity-kind (member kind '(:character-ref :logand-general))
+           (rotate (and *wasm-word-rotate-enabled* *wasm-low-field-ash-candidates*
+                        (not (member function *wasm-word-rotate-declines* :test #'eq))
+                        (gethash function *wasm-low-field-ash-candidates*)
+                        (eql (native-fixed-arity function) 2)
+                        (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :call)
+                        (eq (native-scalar-call-name (hir-instruction-inputs producer)) 'logior)))
+           (plan (when (or rotate (native-float-call-op producer) identity-kind (member kind '(:character-ref :logand-general))
+                           (and (eq kind :standard-call)
+                                (eq (native-scalar-call-name (hir-instruction-inputs producer)) 'ldb))
                            (gethash producer *wasm-proven-integer-arithmetic*))
                    (or (gethash function *wasm-function-plans*)
                        (setf (gethash function *wasm-function-plans*) (native-function-plan function)))))
+           (field (and plan (svref plan 1) (not (svref plan 4))
+                       (native-reusable-low-field function producer plan rotate)))
            (chain (and plan (svref plan 1) (not (svref plan 4)) (native-scalar-float-chain producer plan)))
            (contract (and plan (svref plan 1) (not (svref plan 4))
                           (native-private-scalar-contract function plan (or chain float-kind)
                             identity-kind (first chain)))))
-      (unless contract
+      (unless (or contract field)
         (native-decision-statistic :decision/reusable-scalar-worker
           (cond ((null plan) :unsupported-return)
                 ((not (svref plan 1)) :control-flow)
                 ((svref plan 4) :dynamic-environment)
                 (t :scalar-contract))))
-      (when contract
+      (when (or contract field)
         (let ((worker (copy-seq function)) (arguments 0)
               (identity (and identity-kind identity))
               (*wasm-reused-values* (svref plan 21)) (*wasm-scalar-groups* (svref plan 7)))
           (when identity
             (setf arguments (ash identity-kind (* 3 identity))))
+          (when field (setq arguments 9))
           (when (third contract)
             (setf (ldb (byte 3 (* 3 (third contract))) arguments) 1))
           (when chain
@@ -10023,10 +13704,10 @@ the named-entry format for hosts that translate individual Wasm workers."
           (unless *wasm-reusable-scalars*
             (setq *wasm-reusable-scalars* (make-hash-table :test 'eq)))
           (setf (gethash function *wasm-reusable-scalars*)
-                (list worker (first contract) (second contract)
+                (list worker (if field 64 (first contract)) (second contract)
                       (or (fifth chain) float-kind (and identity (if (> identity-kind 4) 1 identity-kind))
                           (if (eq (second contract) 'character) 2 1))
-                      arguments identity chain))
+                      arguments identity chain field))
           (setf (gethash worker *wasm-worker-origins*) function
                 (gethash worker *native-function-indices*) (length *native-functions*))
           (setq *native-functions* (append *native-functions* (list worker))
@@ -10043,22 +13724,46 @@ the named-entry format for hosts that translate individual Wasm workers."
     (maphash
       (lambda (root contract)
         (let* ((worker (gethash root *wasm-direct-workers*))
-               (raw-worker (first contract))
+               (raw-worker (first contract)) (field (eighth contract))
+               (rotate (and field (= (first field) 2)))
                (packet (gethash root *native-function-indices*))
                (boxed (gethash worker *native-function-indices*))
                (raw (gethash raw-worker *native-function-indices*)))
-          (if (and packet boxed raw
-                     (equalp (svref bodies boxed)
-                             (native-boxed-scalar-worker raw-worker (fifth contract) (fourth contract)))
-                     (equalp (svref bodies packet) (native-direct-wrapper root worker)))
-            (progn
-              (native-decision-statistic :decision/reusable-scalar-worker
-                (case (fourth contract)
-                  (1 :applied/i64) (2 :applied/character) (3 :applied/f32) (4 :applied/f64)))
-              (pushnew (list (+ offset packet) (+ offset boxed) (+ offset raw)
-                             (native-fixed-arity root) (fifth contract) (fourth contract))
-                       claims :test #'equal))
-            (native-decision-statistic :decision/reusable-scalar-worker :final-wrapper-shape))))
+          (when packet
+            (if (and boxed raw
+                       (equalp (svref bodies packet) (native-direct-wrapper root worker))
+                       (cond
+                         (rotate
+                          (and (every (lambda (name) (assoc name *native-imports* :test #'equal))
+                                 '("native-try-word-rotate" "native-int64" "native-low-field-ash"
+                                   "native-sub-integer" "native-ash-general-inline"
+                                   "native-unbox-int64" "native-logior-int64" "native-return1"))
+                               (equalp (svref bodies boxed) (emit-native-scalar-rotate field :boxed))
+                               (equalp (svref bodies raw) (emit-native-scalar-rotate field :raw))))
+                         (field
+                          ;; Check both direct bodies, including the operation,
+                          ;; field width and argument order.
+                          (and (find (if (zerop (first field)) "native-low-field-add" "native-low-field-ash")
+                                     *native-imports* :key #'first :test #'equal)
+                               (find "native-return1" *native-imports* :key #'first :test #'equal)
+                               (or (equalp (svref bodies boxed) (emit-native-scalar-low-field field t))
+                                   (equalp (svref bodies boxed) (emit-native-scalar-low-field field t t)))
+                               (equalp (svref bodies raw) (emit-native-scalar-low-field field))))
+                         (t (equalp (svref bodies boxed)
+                                    (native-boxed-scalar-worker raw-worker (fifth contract) (fourth contract))))))
+                (progn
+                  (when rotate (compiler-statistic :optimization/checked-word-rotate (second field)))
+                  (native-decision-statistic :decision/reusable-scalar-worker
+                    (case (fourth contract)
+                      (1 :applied/i64) (2 :applied/character) (3 :applied/f32) (4 :applied/f64)))
+                  (pushnew (list (+ offset packet) (+ offset boxed) (+ offset raw)
+                                 (native-fixed-arity root) (fifth contract) (fourth contract))
+                           claims :test #'equal))
+              (progn
+                (native-decision-statistic :decision/reusable-scalar-worker :final-wrapper-shape)
+                (when field
+                  (throw 'native-multiple-result-fallback
+                    (if rotate (cons :retry-word-rotate root) :retry-sealed-scalar))))))))
       *wasm-reusable-scalars*)
     (when claims
       (wasm-section 0 (with-wasm-bytes
@@ -10392,6 +14097,225 @@ the named-entry format for hosts that translate individual Wasm workers."
             (return-from native-named-worker-edges-valid-p nil))))
       (native-named-worker-protocol-p (nth index bodies) (+ imports index) sites))))
 
+(defun native-array-xor-suffix-valid-p (ops start latch poll-count bank operands count-snapshot)
+  ;; Follow all final scalar arms. Track only the constants and literal
+  ;; identities needed to authenticate the observed calls. Branches have a
+  ;; shared fuel limit, including their duplicated prefixes and joins.
+  (let* ((imports (coerce *native-imports* 'vector))
+         (fuel 4096)
+         (*native-call-stack-effects* nil) (*native-module-stack-effects* nil)
+         (arithmetic (list (cons (native-canonical-builtin-code 'aref) :read)
+                           (cons (native-canonical-builtin-code 'logxor) :xor)
+                           (cons (native-canonical-builtin-code '+) :add)
+                           (cons (native-canonical-builtin-code '-) :subtract)))
+         (steps (if (zerop poll-count) '(:add :add :add :subtract :poll)
+                    '(:add :poll :add :poll :add :poll :subtract :poll :poll)))
+         (cursor-slots (mapcar (lambda (index) (nth index operands)) '(5 1 3 6)))
+         (initial-locals (mapcar (lambda (slot) (cons slot (cons :operand slot))) operands)))
+    (push (cons count-snapshot (cons :operand (fourth cursor-slots))) initial-locals)
+    (push (cons 0 :context) initial-locals)
+    (labels ((decline () (return-from native-array-xor-suffix-valid-p nil))
+             (observe (value operand)
+               (unless (equal value (cons :operand operand)) (decline)))
+             (read-operands (array index events)
+               (let ((position (* 2 (count :read events))))
+                 (unless (< position 4) (decline))
+                 (observe array (nth position operands))
+                 (observe index (nth (1+ position) operands))))
+             (setter (context index)
+               (and (eq context :context) (integerp index) (<= 0 index) (< index (length bank))
+                    (equal (aref bank index) '(setf aref))))
+             (walk (position stack locals events depth)
+               (when (> depth 8) (decline))
+               (loop
+                 (when (or (minusp (decf fuel)) (< position start) (> position latch))
+                   (decline))
+                 (when (= position latch)
+                   (return (and (null stack)
+                                (every (lambda (slot)
+                                         (equal (cdr (assoc slot locals))
+                                                (list* :advanced :operand slot)))
+                                       cursor-slots)
+                                (equal (reverse events)
+                                       (append '(:read :read :xor :store) steps)))))
+                 (let* ((op (aref ops position)) (code (native-op-code op))
+                        (arg (native-op-argument op)) (next (native-op-successors op)))
+                   (case code
+                     (#x04
+                      (unless (and stack (= (length next) 2)
+                                   (every (lambda (target) (> target position)) next))
+                        (decline))
+                      (return (every (lambda (target)
+                                       (walk target (rest stack) locals events (1+ depth)))
+                                     next)))
+                     ((#x02 #x05 #x0b))
+                     ((#x21 #x22)
+                      (unless stack (decline))
+                      (push (cons arg (first stack)) locals)
+                      (when (= code #x21) (pop stack)))
+                     (#x20 (push (cdr (assoc arg locals)) stack))
+                     (#x41 (push arg stack))
+                     ((#x42 #xd0) (push nil stack))
+                     (#x1a (unless stack (decline)) (pop stack))
+                     (#xfb
+                      (unless (and stack (member arg '(#x14 #x16 #x1a #x1b #x1c #x1d)))
+                        (decline))
+                      (unless (member arg '(#x1b #x1c)) (pop stack) (push nil stack)))
+                     ((#x45 #x46 #x56 #x71 #x85 #xd1)
+                      (let ((inputs (native-op-stack op)))
+                        (unless (nthcdr (1- inputs) stack) (decline))
+                        (setq stack (nthcdr inputs stack)))
+                      (when (= code #x85)
+                        (unless (eq (first events) :poll) (decline))
+                        (setq events (cons :xor (rest events))))
+                      (push nil stack))
+                     (#x10
+                      (unless (< arg (length imports)) (decline))
+                      (multiple-value-bind (inputs outputs) (native-op-stack op)
+                        (unless (or (zerop inputs) (nthcdr (1- inputs) stack)) (decline))
+                        (let* ((name (first (aref imports arg)))
+                               (first (when (plusp inputs) (nth (1- inputs) stack)))
+                               (second (when (> inputs 1) (nth (- inputs 2) stack)))
+                               (value nil))
+                          (cond
+                            ((equal name "native-standard-call2")
+                             (let ((event (cdr (assoc first arithmetic))))
+                               (case event
+                                 (:read (read-operands second (first stack) events))
+                                 (:xor)
+                                 ((:add :subtract)
+                                  (let ((position (if (eq event :subtract) 3 (count :add events))))
+                                    (unless (and (<= position 3) (eql (first stack) 1)) (decline))
+                                    (observe second (nth position cursor-slots))
+                                    (setq value (cons :advanced second))))
+                                 (otherwise (decline)))
+                               (push event events)))
+                            ((equal name "native-aref-snapshot")
+                             (read-operands first second events)
+                             (push :read events))
+                            ((equal name "native-poll") (push :poll events))
+                            ((member name '("native-set-aref-int64" "native-call3") :test #'equal)
+                             (unless (eq first :setter) (decline))
+                             (observe (second stack) (fifth operands))
+                             (observe (first stack) (sixth operands))
+                             (push :store events))
+                            ((equal name "native-literal-function")
+                             (unless (setter first second) (decline))
+                             (setq value :setter))
+                            ((equal name "native-literal")
+                             (unless (setter first second) (decline))
+                             (setq value :setter-name))
+                            ((equal name "native-function-reference")
+                             (unless (eq first :setter-name) (decline))
+                             (setq value :setter))
+                            ((member name '("native-int64" "native-integer-flow-box") :test #'equal))
+                            (t (decline)))
+                          (setq stack (nthcdr inputs stack))
+                          (dotimes (i outputs) (push value stack)))))
+                     (otherwise (decline)))
+                   (unless (and (null (cdr next)) (first next) (> (first next) position))
+                     (decline))
+                   (setq position (first next))))))
+      (walk start nil initial-locals nil 0))))
+
+(defun native-array-xor-header (ops start end loop-end count compare)
+  ;; Match the ordered comparison's checked ABI or the inlined i31 guard.
+  ;; Track its snapshot local, since the ordinary subtraction may read it.
+  (let ((snapshot count))
+    (labels ((next (code &optional argument)
+               (when (< start end)
+                 (let ((op (aref ops start)))
+                   (when (and (= code (native-op-code op))
+                              (or (null argument) (eql argument (native-op-argument op))))
+                     (incf start)
+                     op))))
+             (checked ()
+               (and (next #x41 1) (next #xfb #x1c) (next #xfb #x1b)
+                    (next #x41 0) (next #x10 compare) (next #xd1) (next #x45))))
+      (loop while (next #x02 #x40))
+      (unless (next #x20 count) (return-from native-array-xor-header nil))
+      (let ((tee (next #x22)))
+        (when tee (setq snapshot (native-op-argument tee))))
+      (unless (and compare
+                   (if (next #xfb #x1a)
+                       (and (next #xfb #x14) (next #x41 1) (next #x71)
+                            (next #x04 #x7f)
+                            (next #x20 snapshot) (next #xfb #x1a) (next #xfb #x16)
+                            (next #xfb #x1d) (next #x41 1) (next #x48)
+                            (next #x05) (next #x20 snapshot) (checked) (next #x0b))
+                       (checked)))
+        (return-from native-array-xor-header nil))
+      (let ((branch (next #x0d)))
+        (when (and branch
+                   (some (lambda (successor) (> successor loop-end)) (native-op-successors branch)))
+          (loop while (next #x0b))
+          (when (= start end) snapshot))))))
+
+(defun native-array-xor-body-valid-p (body raw write-polls expected bank)
+  (unless (<= (length body) 4096) (return-from native-array-xor-body-valid-p nil))
+  (let ((ops (native-read-ops body))
+        (compare (position "native-ordered-compare-inline" *native-imports* :key #'first :test #'equal))
+        (fuel 8192) (seen (list 0 0)))
+    (native-op-flow ops)
+    (let ((ends (native-control-matches ops)))
+      (labels ((decline () (return-from native-array-xor-body-valid-p nil))
+               (op (position code &optional argument)
+                 (when (<= 0 position (1- (length ops)))
+                   (let ((record (aref ops position)))
+                     (and (= code (native-op-code record))
+                          (or (null argument) (eql argument (native-op-argument record)))
+                          (or (not (and (= code #xfb) (eql argument #x16)))
+                              (and (= (- (native-op-end record) (native-op-start record)) 3)
+                                   (= (aref body (1- (native-op-end record))) #x6c)))
+                          record)))))
+        (loop for call across ops for index from 0 for target = (native-op-argument call)
+              when (and (member (native-op-code call) '(#x10 #x12 #xd2))
+                        (or (eql target raw) (eql target write-polls))) do
+          (let* ((header (loop for i downfrom (1- index) to 0
+                               do (when (minusp (decf fuel)) (decline))
+                               when (and (op i #x03) (aref ends i) (< index (aref ends i)))
+                               return (1+ i)))
+                 (loop-end (and header (aref ends (1- header))))
+                 (locals (loop for i from (- index 7) below index
+                               for operand = (op i #x20)
+                               unless operand do (decline)
+                               collect (native-op-argument operand)))
+                 (status (op (1+ index) #x22))
+                 (guard (+ index 2))
+                 (cursor (+ index 3))
+                 (write-count (if (eql target write-polls) 4 0))
+                 (count-snapshot (and header (native-array-xor-header ops header (- index 7)
+                                                                     loop-end (seventh locals) compare)))
+                 (latch (and header
+                             (loop for i from cursor below loop-end
+                                   do (when (minusp (decf fuel)) (decline))
+                                   when (and (op i #x0c) (eql (first (native-op-successors (aref ops i))) header))
+                                   maximize i))))
+            (unless (and (op index #x10) count-snapshot status (op guard #x04 #x40)
+                         latch (> latch cursor))
+              (decline))
+            (setq status (native-op-argument status))
+            ;; The success arm must publish exactly the observed cursor
+            ;; locals and take the original backedge without entering the
+            ;; scalar latch. Zero takes the original scalar continuation.
+            (dolist (component '(5 1 3 6))
+              (let ((local (nth component locals)))
+                (dolist (pattern (list (cons #x20 local) '(#xfb . #x1a) '(#xfb . #x16)
+                                       '(#xfb . #x1d) (cons #x20 status)
+                                       (list (if (= component 6) #x6b #x6a))
+                                       '(#xfb . #x1c) '(#xfb . #x1b) (cons #x21 local)))
+                  (unless (op cursor (car pattern) (cdr pattern)) (decline))
+                  (incf cursor))))
+            (unless (and (op cursor #x0c)
+                         (equal (native-op-successors (aref ops cursor)) (list header))
+                         (op (1+ cursor) #x0b)
+                         (eql (aref ends guard) (1+ cursor))
+                         (native-array-xor-suffix-valid-p ops (+ cursor 2) latch write-count bank
+                                                         locals count-snapshot))
+              (decline))
+            (incf (nth (if (zerop write-count) 0 1) seen))))
+        (equal seen expected)))))
+
 (defun native-array-scan-edges-valid-p (original bodies policies direct-exports entries)
   ;; Body numbering and imports are final. The admitted region must still
   ;; reside in the actual packet body or its direct worker. Neither outlining
@@ -10400,6 +14324,10 @@ the named-entry format for hosts that translate individual Wasm workers."
          (imports (length *native-imports*))
          (raw (position "native-array-octet-equality-region" *native-imports* :key #'first :test #'equal))
          (boxed (position "native-array-octet-equality-region-boxed" *native-imports* :key #'first :test #'equal))
+         (xor (position "native-array-octet-xor-region" *native-imports* :key #'first :test #'equal))
+         (write-polls (position "native-array-octet-xor-region-write-polls" *native-imports* :key #'first :test #'equal))
+         (region-imports (list raw boxed xor write-polls))
+         (xor-bodies (when (or xor write-polls) (make-hash-table :test 'eql)))
          (blocked (loop for name in '("native-poll-token" "native-work-limit" "native-work-complete")
                         for index = (position name *native-imports* :key #'first :test #'equal)
                         when index collect index))
@@ -10416,19 +14344,30 @@ the named-entry format for hosts that translate individual Wasm workers."
                  (when (minusp (decf fuel (length body))) (decline))
                  body))
              (counts (body)
-               (let ((raw-count 0) (boxed-count 0))
+               (let ((counts (list 0 0 0 0)))
                  (loop for op across (native-read-ops body t)
-                       for index = (native-op-argument op) do
+                       for index = (native-op-argument op)
+                       for region = (position index region-imports) do
                    (when (member index blocked) (decline))
-                   (cond ((eql index raw)
-                          (unless (= (native-op-code op) #x10) (decline))
-                          (incf raw-count))
-                         ((eql index boxed)
-                          (unless (= (native-op-code op) #x10) (decline))
-                          (incf boxed-count))))
-                 (cons raw-count boxed-count))))
+                   (when region
+                     (unless (= (native-op-code op) #x10) (decline))
+                     (incf (nth region counts))))
+                 counts))
+             (check-xor (function index code expected)
+               (when (some #'plusp expected)
+                 (let* ((root (loop for owner = function then (hir-function-parent owner)
+                                    while (hir-function-parent owner) finally (return owner)))
+                        (group (and *wasm-literal-groups* (gethash root *wasm-literal-groups*)))
+                        (bank (if group (first group) *wasm-literals*)))
+                   (unless (native-array-xor-body-valid-p code xor write-polls expected bank)
+                     (decline))
+                   (setf (gethash index xor-bodies) t)))))
       (unless (and (or (null raw) (equal (cdr (nth raw *native-imports*)) '((:object :i64 :i64 :i32) :i32)))
-                   (or (null boxed) (equal (cdr (nth boxed *native-imports*)) '((:object :object :object :i32) :i32))))
+                   (or (null boxed) (equal (cdr (nth boxed *native-imports*)) '((:object :object :object :i32) :i32)))
+                   (every (lambda (index)
+                            (or (null index) (equal (cdr (nth index *native-imports*))
+                                                    '((:object :object :object :object :object :object :object) :i32))))
+                          (list xor write-polls)))
         (decline))
       (maphash
         (lambda (function plans)
@@ -10449,9 +14388,11 @@ the named-entry format for hosts that translate individual Wasm workers."
                                         (eql (fourth descriptor) (native-argument-usage function)))
                                    (null descriptor))))
                 (decline))
-              (let ((expected (cons 0 0)) (packet (body packet-index)))
+              (let ((expected (list 0 0 0 0)) (packet (body packet-index)))
                 (maphash (lambda (read plan) (declare (ignore read))
-                           (if (svref plan 9) (incf (car expected)) (incf (cdr expected))))
+                           (case (svref plan 0)
+                             (:xor (incf (nth (if (zerop (svref plan 5)) 2 3) expected)))
+                             (otherwise (incf (nth (if (svref plan 9) 0 1) expected)))))
                          plans)
                 (when worker-index
                   (unless (and (eql (gethash worker *wasm-worker-origins*) function)
@@ -10461,20 +14402,31 @@ the named-entry format for hosts that translate individual Wasm workers."
                                                        :initial-element :object) :object)))
                     (decline)))
                 (if (equal (counts packet) expected)
-                    (when worker-index
-                      (unless (and (or (zerop arity) (assoc "native-cons" *native-imports* :test #'equal))
-                                   (equalp (body worker-index) (native-direct-fallback function)))
-                        (decline)))
-                    (unless (and worker-index
-                                 (equal (counts (body worker-index)) expected)
-                                 (if *wasm-shared-entries*
-                                     (assoc "native-shared-entry" *native-imports* :test #'equal)
-                                     (and (assoc "native-check-arguments" *native-imports* :test #'equal)
-                                          (or (zerop arity)
-                                              (assoc "native-argument" *native-imports* :test #'equal))))
-                                 (equalp packet (native-direct-wrapper function worker)))
-                      (decline)))))))
+                    (progn
+                      (check-xor function packet-index packet (cddr expected))
+                      (when worker-index
+                        (unless (and (or (zerop arity) (assoc "native-cons" *native-imports* :test #'equal))
+                                     (equalp (body worker-index) (native-direct-fallback function)))
+                          (decline))))
+                    (progn
+                      (unless (and worker-index
+                                   (equal (counts (body worker-index)) expected)
+                                   (if *wasm-shared-entries*
+                                       (assoc "native-shared-entry" *native-imports* :test #'equal)
+                                       (and (assoc "native-check-arguments" *native-imports* :test #'equal)
+                                            (or (zerop arity)
+                                                (assoc "native-argument" *native-imports* :test #'equal))))
+                                   (equalp packet (native-direct-wrapper function worker)))
+                        (decline))
+                      (check-xor function worker-index (aref bodies worker-index) (cddr expected))))))))
         *wasm-array-scan-active*)
+      (when xor-bodies
+        (loop with remaining = 2097152 for body across bodies for index from 0
+              unless (gethash index xor-bodies) do
+          (when (minusp (decf remaining (length body))) (decline))
+          (loop for op across (native-read-ops body t)
+                for target = (native-op-argument op)
+                when (or (eql target xor) (eql target write-polls)) do (decline))))
       t)))
 
 (defun emit-native-module-with-results (unit entries entry-tables named-recursion sealed-unit epoch-polling)
@@ -10545,6 +14497,13 @@ the named-entry format for hosts that translate individual Wasm workers."
                          (if source (+ 3 (* 2 (native-worker-width (native-fixed-arity source)))) 5)))
                      *native-functions*)))
          (*wasm-array-scan-active* (make-hash-table :test 'eq))
+         (*wasm-octet-transfer-sites*
+           (when (and *wasm-octet-transfers-enabled* (not *wasm-debug*)
+                      (not *compiler-bootstrapping*) (not *wasm-fixed-call-emitter*)
+                      (not *wasm-closed-worker-functions*))
+             (make-hash-table :test 'eq)))
+         (*wasm-octet-compose-sites* (when (and *wasm-octet-transfer-sites* *wasm-octet-compose-enabled*)
+                                      (make-array 8 :fill-pointer 0)))
          (*wasm-function-relocations* (make-hash-table :test 'eq))
          (*wasm-import-counts* (make-hash-table :test 'equal))
          (*native-import-indices* nil)
@@ -10555,6 +14514,7 @@ the named-entry format for hosts that translate individual Wasm workers."
     (let ((*wasm-inline-vector-calls* (make-hash-table :test 'eq))
           (*wasm-low-field-ash-candidates* nil)
           (*wasm-literal-byte-extract-owners* nil)
+          (*wasm-word-field-entries* nil)
           (*wasm-checked-integer-copies* nil)
           (*wasm-checked-integer-consumers* nil)
           (*wasm-inline-simple-calls* (make-hash-table :test 'eq))
@@ -10665,6 +14625,16 @@ the named-entry format for hosts that translate individual Wasm workers."
     ;; emitted bodies. Discovering imports no longer requires a throwaway
     ;; emission of every instruction and literal in the application.
     (let* ((*native-imports* *native-imports*)
+         (*wasm-word-region-workers*
+           (when *wasm-word-regions-enabled* (make-array 0 :adjustable t :fill-pointer 0)))
+         (*wasm-lexical-word-receipts*
+           (when (and *wasm-word-region-workers* *wasm-lexical-word-regions-enabled*
+                      (not *compiler-bootstrapping*))
+             (make-hash-table :test 'eq)))
+         (*wasm-packed-word-regions*
+           (when *wasm-packed-word-regions-enabled* (make-array 0 :adjustable t :fill-pointer 0)))
+         (*wasm-indexed-word-regions*
+           (when *wasm-indexed-word-regions-enabled* (make-array 0 :adjustable t :fill-pointer 0)))
          ;; Record only actually emitted primary calls. Keep speculative
          ;; planning bounded and independent of incompatible worker protocols.
          (*wasm-reference-candidates*
@@ -10691,6 +14661,35 @@ the named-entry format for hosts that translate individual Wasm workers."
          (outline-signatures (second outlining))
          (outline-policies (third outlining))
          (bodies (native-guard-cursor-bodies (first outlining) outline-policies))
+         (word-region-signature '((:i32 :i32 :i32 :i32 :i32 :i32 :i32) (:i32 :i32 :i32)))
+         (packed-region-signature '((:v128 :v128 :v128 :v128) (:v128 :v128 :v128 :v128)))
+         (indexed-region-signature '((:i32 :i32 :i32 :i32) :i32))
+         (ordinary-body-count (length bodies))
+         (packed-start (+ ordinary-body-count (length *wasm-word-region-workers*)))
+         (indexed-start (+ packed-start (length *wasm-packed-word-regions*)))
+         (*wasm-word-region-exports*
+           (append
+             (loop for ordinal below (length *wasm-word-region-workers*)
+                   for index from (+ (length *native-imports*) ordinary-body-count)
+                   collect (cons (format nil "word-region-worker-~D" ordinal) index))
+             (loop for ordinal below (length *wasm-packed-word-regions*)
+                   for index from (+ (length *native-imports*) packed-start)
+                   collect (cons (format nil "packed-word-region-worker-~D" ordinal) index))
+             (loop for ordinal below (length *wasm-indexed-word-regions*)
+                   for index from (+ (length *native-imports*) indexed-start)
+                   collect (cons (format nil "indexed-word-region-worker-~D" ordinal) index))))
+         (bodies (if *wasm-word-region-exports*
+                     (append bodies (map 'list #'second *wasm-word-region-workers*)
+                                    (map 'list #'second *wasm-packed-word-regions*)
+                                    (map 'list #'second *wasm-indexed-word-regions*))
+                     bodies))
+         (outline-policies
+           (if *wasm-word-region-exports*
+               (concatenate 'vector outline-policies
+                 (make-array (length *wasm-word-region-exports*) :initial-element 0))
+               outline-policies))
+         (*wasm-word-region-exports*
+           (append *wasm-word-region-exports* (native-octet-compose-exports bodies)))
          (direct-exports
            (loop for entry in (or entries (list (first *native-functions*))) for i from 0
                  for worker = (or (gethash entry *wasm-boxed-result-workers*) (gethash entry *wasm-direct-workers*))
@@ -10704,6 +14703,10 @@ the named-entry format for hosts that translate individual Wasm workers."
                                        (if entries (format nil "entry~D" (fifth entry)) "entry")) (fourth entry))))
          (entry-sections
            (progn
+             (when (and *wasm-lexical-word-receipts* (plusp (hash-table-count *wasm-lexical-word-receipts*)))
+               (unless (native-lexical-word-final-p bodies)
+                 (throw 'native-multiple-result-fallback :retry-lexical-word-region))
+               (compiler-statistic :optimization/quiet-lexical-word-region nil (native-lexical-word-receipt-count)))
              (when (and named-recursion *wasm-scoped-call-functions*
                         (gethash (car named-recursion) *wasm-scoped-call-functions*)
                         (not (native-named-worker-edges-valid-p bodies (car named-recursion) direct-exports entries)))
@@ -10715,10 +14718,17 @@ the named-entry format for hosts that translate individual Wasm workers."
                         (not (native-private-scalar-edges-valid-p bodies direct-exports entries)))
                (throw 'native-multiple-result-fallback
                  (if *wasm-private-scalar-argument* :retry-sealed-argument :retry-sealed-scalar)))
+             (when (and *wasm-octet-transfer-sites* (plusp (hash-table-count *wasm-octet-transfer-sites*))
+                        (not (native-octet-transfer-entries-valid-p bodies)))
+               (throw 'native-multiple-result-fallback :retry-octet-transfer))
              (when (and before-outlining
                         (not (native-array-scan-edges-valid-p before-outlining bodies outline-policies
                                direct-exports entries)))
-               (throw 'native-multiple-result-fallback :retry-array-scan))
+               (throw 'native-multiple-result-fallback
+                 (if (and *wasm-array-xor-enabled*
+                          (or (assoc "native-array-octet-xor-region" *native-imports* :test #'equal)
+                              (assoc "native-array-octet-xor-region-write-polls" *native-imports* :test #'equal)))
+                     :retry-array-xor :retry-array-scan)))
              (multiple-value-list
                (native-entry-sections entries direct-exports argument-usages entry-tables imported-globals))))
          (body-types (make-array (length bodies) :initial-element nil))
@@ -10726,11 +14736,20 @@ the named-entry format for hosts that translate individual Wasm workers."
          (signatures (remove-duplicates
                        (append (mapcar #'cdr *native-imports*) (list '((:object :object) :object))
                          (mapcar #'native-result-signature *native-functions*) outline-signatures
+                         (when (plusp (length *wasm-word-region-workers*)) (list word-region-signature))
+                         (when (plusp (length *wasm-packed-word-regions*)) (list packed-region-signature))
+                         (when (plusp (length *wasm-indexed-word-regions*)) (list indexed-region-signature))
                          (when *wasm-exceptions* (list '(nil nil)))) :test #'equal))
          (bytes (progn
            (loop for signature in outline-signatures
-                 for i from (- (length bodies) (length outline-signatures))
+                 for i from (- ordinary-body-count (length outline-signatures))
                  do (setf (aref body-types i) signature))
+           (loop for i from ordinary-body-count below packed-start do
+             (setf (aref body-types i) word-region-signature))
+           (loop for i from packed-start below indexed-start do
+             (setf (aref body-types i) packed-region-signature))
+           (loop for i from indexed-start below (length bodies) do
+             (setf (aref body-types i) indexed-region-signature))
            (maphash (lambda (worker source) (declare (ignore source))
              (let ((index (gethash worker *native-function-indices*)))
                (when index (setf (aref body-types index) (native-result-signature worker))))) *wasm-worker-origins*)
@@ -10774,6 +14793,9 @@ the named-entry format for hosts that translate individual Wasm workers."
            (when (first entry-sections) (wasm-append (first entry-sections)))
            (wasm-append (second entry-sections))
            (when *wasm-reusable-scalars* (native-reusable-scalar-section bodies))
+           (native-word-region-section)
+           (native-packed-word-region-section)
+           (native-indexed-word-region-section)
            ;; Current-version compilation policy survives FASLs, native bundle
            ;; linking and the final runtime-image pass without public exports.
            (wasm-section 0 (with-wasm-bytes
@@ -10900,14 +14922,19 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
     emit-native-integer-flow-get emit-native-integer-flow-store emit-native-integer-flow-operand
     native-ordinary-snapshot-p native-ordinary-snapshot-source native-plan-low-field-add
     native-plan-low-field-ash-candidate native-plan-low-field-ash native-low-field-ash-chain
+    native-word-slice native-plan-word-slices native-word-region-limit native-word-add-chain-call native-word-add-chain-input-p
+    native-word-add-chain-at native-plan-word-add-chains
+    emit-native-boxed-word-input emit-native-word-call2 emit-native-word-add-chain
     native-forward-return-source
     native-plan-low-field-chain native-plan-literal-byte-extract
     native-checked-loop-call-p native-checked-loop-edges native-checked-loop-induction native-plan-checked-loop-cells
     native-vector-snapshot-region
     native-array-scan-transparent-p native-array-scan-region emit-native-array-scan
-    native-array-scan-edges-valid-p
+    native-array-scan-edges-valid-p native-array-xor-region emit-native-array-xor
+    native-array-xor-suffix-valid-p native-array-xor-header native-array-xor-body-valid-p
     native-private-scalar-return-source native-private-scalar-contract native-plan-private-scalar-site native-private-scalar-edges-valid-p
     native-plan-reusable-scalar native-scalar-float-chain emit-native-scalar-float-chain
+    native-reusable-low-field native-reusable-word-rotate emit-native-scalar-rotate emit-native-scalar-low-field
     native-reusable-scalar-section native-boxed-scalar-worker
     native-loop-call-free-path-p native-scalar-work-loop native-batch-scalar-work native-epoch-poll-body
     native-cursor-guard-body native-guard-cursor-bodies
@@ -10947,6 +14974,11 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
                    native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands
                    native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
+                   native-octet-transfer-recipe emit-native-octet-transfer-probe
+                   native-plan-octet-transfer native-octet-transfer-entries-valid-p
+                   native-octet-transfer-candidate-p native-octet-transfer-policy-p
+                   emit-native-octet-probe-result emit-native-octet-compose-probe
+                   native-compose-octet-candidates native-octet-compose-exports
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
                    native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call
                    native-named-call-p native-named-call-mode native-named-single-call-p native-plan-named-call-sites native-named-single-result-p native-named-worker-protocol-p native-named-worker-edges-valid-p native-scoped-call-functions native-scoped-call-target native-scoped-call-sites-p emit-native-call-frame-enter emit-native-call-frame-leave emit-native-scoped-call
@@ -10959,19 +14991,21 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
                    native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
                    native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call
-                   native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store
-                   emit-native-snapshot-arithmetic emit-native-snapshot-mask emit-native-snapshot-bit-measure emit-native-scalar-snapshot
+                   native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store-p native-raw-array-store
+                   emit-native-snapshot-arithmetic emit-native-snapshot-literal-field native-guarded-result-p emit-native-snapshot-fallback emit-native-guarded-result
+                   emit-native-snapshot-mask emit-native-snapshot-bit-measure emit-native-scalar-snapshot
                    native-float-call-op native-float-precision native-scalar-pair-plans emit-native-scalar-pair
                    emit-native-character-code-at emit-native-canonical-integer-box emit-native-raw-result-box emit-native-raw-result-store emit-native-unused-context emit-native-restore native-record-checked-integer-use emit-native-instruction emit-native-jump-value native-dispatch-targets native-block-label-depths emit-native-dispatch-target emit-native-jump emit-native-condition emit-native-branch emit-native-return emit-native-throw emit-native-block-return emit-native-forward
+                   native-structured-word-region-candidate-p native-plan-structured-word-regions
                    emit-native-structured-target emit-native-structured-jump emit-native-structured-region
                    hir-capture hir-cell-for-binding
                    hir-value-type-at hir-type-equal-p hir-integer-interval hir-integer-bounds hir-nominal-type-mask hir-disjoint-type-mask hir-type-proves-p hir-type-join hir-widen-integer-interval hir-type-restrict hir-constant-type hir-type-cell
                    hir-type-without-null hir-copy-source hir-type-truth-premise hir-type-branch-guards
-                   hir-standard-property-negative-p hir-inline-primitive hir-primary-result-sources hir-primary-result-facts hir-standard-operation-leaf hir-standard-operations hir-primary-constant hir-literal-list-cells hir-literal-counter-cells hir-bounded-integer-cells hir-literal-clock-cells hir-symbolic-target-type-p hir-typep-result-type hir-literal-byte-field-chain hir-literal-byte-field-type hir-integer-identity hir-integer-branch-type hir-integer-comparison-branch-type hir-integer-predicate-type hir-integer-comparison-type hir-integer-bit-measure-type hir-inline-result-type infer-hir-types infer-hir-types-checked hir-primary-flow hir-local-callee-flow hir-result-callee hir-result-callees hir-result-arities-checked
+                   hir-standard-property-negative-p hir-inline-primitive hir-primary-result-sources hir-primary-result-facts hir-standard-operation-leaf hir-standard-operations hir-primary-constant hir-literal-list-cells hir-literal-counter-cells hir-bounded-integer-cells hir-literal-clock-cells hir-symbolic-target-type-p hir-typep-result-type hir-literal-byte-field-chain hir-literal-byte-field-use-index hir-literal-byte-field-type hir-integer-identity hir-integer-branch-type hir-integer-comparison-branch-type hir-integer-predicate-type hir-integer-comparison-type hir-integer-bit-measure-type hir-inline-result-type infer-hir-types infer-hir-types-checked hir-primary-flow hir-local-callee-flow hir-result-callee hir-result-callees hir-result-arities-checked
                    hir-dispatch-candidate
                    hir-forward-blocks hir-optimization-barriers hir-private-cells hir-copy-instruction hir-forward-private-cells
                    hir-constant-fact hir-constant-join hir-update-constant hir-constant-edge hir-propagate-constants hir-simplify-cfg hir-tail-pair-p hir-share-branch-tails hir-refresh-predecessors optimize-hir-checked optimize-hir
-                   hir-lexical-function-entry hir-inline-environment hir-function-result-type hir-inline-size hir-inline-cost hir-inline-candidate hir-inline-body hir-shadow-specials
+                   hir-lexical-function-entry hir-inline-environment hir-function-result-type hir-inline-size hir-inline-cost hir-inline-candidate hir-inline-prepared-body-p hir-inline-body hir-shadow-specials
                    compiler-source-policy native-entry-sections
                    hir-bind-value hir-read-variable hir-write-variable hir-function-reference hir-direct-function-reference
                    hir-small-membership hir-membership-branches hir-stable-list-loop hir-owned-list-call hir-call-arguments hir-literal-apply-form hir-case-form hir-macro-environment hir-assert-form
@@ -10982,9 +15016,11 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    emit-native-tiered-materialize emit-native-tiered-classify emit-native-tiered-update
                    emit-native-tiered-instruction emit-native-tiered-comparison
                    native-plan-vector-snapshots native-plan-array-scan-regions
+                   native-plan-array-xor-regions native-array-xor-import
                    emit-native-vector-snapshot-prefix emit-native-vector-snapshot-mode
                    emit-native-vector-snapshot-comparison emit-native-vector-snapshot-operation
-                   native-snapshot-masks native-snapshot-operand native-snapshot-bit-measure native-snapshot-bit-operation
+                   native-snapshot-masks native-snapshot-operand native-snapshot-bit-measure native-snapshot-integer-operation native-snapshot-literal-field
+                   native-word-type native-word-call-p native-word-load-type native-word-loads
                    native-plan-unboxed-arguments native-plan-unboxed-cell-values native-snapshot-source native-unboxed-join-input-p native-plan-unboxed-join native-plan-unboxed-single-edges native-plan-unboxed-values native-checked-integer-bound-root native-plan-unboxed-checked-copies native-function-plan emit-native-function-body emit-native-function-body-checked emit-native-function native-literal-groups native-function-indices native-coalesce-bodies native-relocate-body native-order-bodies emit-native-bodies native-type-roots emit-native-module-with-results emit-native-module-checked emit-native-module
                    hir-body hir-close hir-local-macros-form hir-lambda
                    hir-tagbody-form hir-setq-form hir-local-functions-form

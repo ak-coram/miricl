@@ -64,6 +64,71 @@
   #@(i64.const 0)
   #@(i32.const 1))
 
+(define-runtime-function $try-low64-integer-field
+    (($x :nullable-object) ($size :nullable-object) ($position :nullable-object)) (i64 i32)
+  (:locals ($bits i64) ($scalar-miss i32) ($object (ref $obj))
+           ($digits (ref $digits)) ($length i32) ($sign i32) ($limb i32) ($index i32)
+           ($kind i32))
+  ;; Kind zero leaves the original operands and error order to the caller.
+  ;; Kind one carries 64 unsigned result bits. Kind two also proves that X
+  ;; is already the exact result, so extraction need not allocate a box.
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.eq (local.get $size) (ref.i31 (i32.const 64)))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $position) (ref.i31 (i32.const 0)))))
+    (call $decode-scalar-integer (local.get $x))
+    (local.set $scalar-miss)
+    (local.set $bits)
+    (if (i32.eqz (local.get $scalar-miss))
+      (then
+        (if (ref.test (ref $fixnum) (local.get $x))
+          (then
+            (local.set $object (ref.cast (ref $fixnum) (local.get $x)))
+            (br_if $miss (i32.ne (struct.get $obj $n (local.get $object))
+              (i32.sub (i64.gt_s (local.get $bits) (i64.const 0))
+                       (i64.lt_s (local.get $bits) (i64.const 0)))))
+            (br_if $miss (i32.eqz (ref.is_null (struct.get $obj $digits (local.get $object)))))))
+        (return (local.get $bits)
+          (select (i32.const 1) (i32.const 2) (i64.lt_s (local.get $bits) (i64.const 0))))))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $x))))
+    (local.set $object (ref.cast (ref $obj) (local.get $x)))
+    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $object)) (i32.const 63)) (i32.const 1)))
+    (local.set $sign (struct.get $obj $n (local.get $object)))
+    (br_if $miss (i32.and (i32.ne (local.get $sign) (i32.const 1))
+                         (i32.ne (local.get $sign) (i32.const -1))))
+    (local.set $digits (br_on_null $miss (struct.get $obj $digits (local.get $object))))
+    (local.set $length (array.len (local.get $digits)))
+    (br_if $miss (i32.lt_u (local.get $length) (i32.const 5)))
+    (br_if $miss (i32.gt_u (local.get $length) (i32.const ,(floor #xffffffff 15))))
+    (local.set $limb (array.get $digits (local.get $digits) (i32.sub (local.get $length) (i32.const 1))))
+    (br_if $miss (i32.ge_u (i32.sub (local.get $limb) (i32.const 1)) (i32.const 32767)))
+    (br_if $miss (i32.and (i32.eq (local.get $length) (i32.const 5))
+                          (i32.lt_u (local.get $limb) (i32.const 8))))
+    (local.set $kind (i32.add (i32.const 1)
+      (i32.and (i32.eq (local.get $sign) (i32.const 1))
+        (i32.and (i32.eq (local.get $length) (i32.const 5)) (i32.lt_u (local.get $limb) (i32.const 16))))))
+    ;; Only five radix-2^15 limbs contribute. The i64 fold truncates bits
+    ;; above bit 63, and modular negation supplies a negative value's low bits.
+    (local.set $bits (i64.const 0))
+    (local.set $index (i32.const 5))
+    (loop $low-limbs
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $limb (array.get $digits (local.get $digits) (local.get $index)))
+      (br_if $miss (i32.ge_u (local.get $limb) (i32.const 32768)))
+      (local.set $bits (i64.or (i64.shl (local.get $bits) (i64.const 15))
+                             (i64.extend_i32_u (local.get $limb))))
+      (br_if $low-limbs (local.get $index)))
+    (return (select (i64.sub (i64.const 0) (local.get $bits)) (local.get $bits)
+      (i32.lt_s (local.get $sign) (i32.const 0))) (local.get $kind)))
+  #@(i64.const 0)
+  #@(i32.const 0))
+
+(define-runtime-function $low64-integer-field-value
+    (($x :nullable-object) ($bits i64) ($kind i32) ($predicate i32)) (:nullable-object)
+  #@(if (local.get $predicate)
+    (then (return (call $bool (i64.ne (local.get $bits) (i64.const 0))))))
+  #@(if (i32.eq (local.get $kind) (i32.const 2)) (then (return (local.get $x))))
+  #@(return_call $uint64 (local.get $bits)))
+
 (define-runtime-function $ldb-native
     (($x :nullable-object) ($size :nullable-object) ($position :nullable-object) ($predicate i32)) (:nullable-object)
   (:locals ($field i64))
@@ -149,4 +214,5 @@
 
 (define-runtime-section byte-fields-runtime-wat ()
   ($check-byte-count-layout) ($byte-spec-component) ($byte-component) ($extract-integer-field-cl)
-  ($try-scalar-integer-field) ($ldb-native) ($deposit-native-cl) ($try-deposit-scalar) ($deposit-native))
+  ($try-scalar-integer-field) ($try-low64-integer-field) ($low64-integer-field-value)
+  ($ldb-native) ($deposit-native-cl) ($try-deposit-scalar) ($deposit-native))

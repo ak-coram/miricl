@@ -4,29 +4,65 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
-import {gzipSync, gunzipSync, brotliCompressSync, constants} from 'node:zlib';
+import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
 
 const sectionNames = ['custom', 'type', 'import', 'function', 'table', 'memory',
   'global', 'export', 'start', 'element', 'code', 'data', 'data-count', 'tag'];
 const componentSectionNames = ['custom', 'core-module', 'core-instance', 'core-type',
   'component', 'component-instance', 'alias', 'type', 'canonical', 'start', 'import', 'export'];
 
-function measureBytes(file, bytes, download = bytes) {
-  return {file, rawBytes: bytes.length, downloadBytes: download.length,
-    gzipBytes: file.endsWith('.gz') ? download.length : gzipSync(bytes, {level: 9}).length,
-    brotliBytes: brotliCompressSync(bytes,
-      {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length};
+function readPayload(file) {
+  const download = fs.readFileSync(file);
+  return {download, bytes: file.endsWith('.gz') ? gunzipSync(download) : download};
+}
+
+function publishedSize(file, decompress, bytes) {
+  const compressed = fs.readFileSync(file);
+  let decoded;
+  try {
+    decoded = decompress(compressed, {maxOutputLength: Math.max(1, bytes.length)});
+  } catch (cause) {
+    throw new Error(`${file}: could not decode the published payload`, {cause});
+  }
+  assert.ok(decoded.equals(bytes), `${file}: published payload differs from the measured input`);
+  return compressed.length;
+}
+
+function measureBytes(file, {bytes, download}, compression) {
+  const gzipInput = file.endsWith('.gz');
+  const base = gzipInput ? file.slice(0, -3) : file;
+  const sizes = {file, rawBytes: bytes.length, downloadBytes: download.length};
+  if (compression === 'published') {
+    return {...sizes, gzipBytes: gzipInput ? download.length : publishedSize(base + '.gz', gunzipSync, bytes),
+      brotliBytes: publishedSize(base + '.br', brotliDecompressSync, bytes)};
+  }
+  const gzip = gzipInput ? download : gzipSync(bytes, {level: 9});
+  const brotli = brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}});
+  if (compression === 'write') {
+    if (!gzipInput) fs.writeFileSync(base + '.gz', gzip);
+    fs.writeFileSync(base + '.br', brotli);
+  }
+  return {...sizes, gzipBytes: gzip.length, brotliBytes: brotli.length};
+}
+
+// An existing gzip download stays byte-for-byte intact.
+export function writeCompressedVariants(file) {
+  return measureBytes(file, readPayload(file), 'write');
+}
+
+export function copyCompressedVariants(source, destination) {
+  for (const extension of ['.gz', '.br'])
+    fs.copyFileSync(source + extension, destination + extension);
 }
 
 // HTML pages are measured as complete files, including embedded Wasm and JS.
-export function measureFile(file) {
-  const download = fs.readFileSync(file);
-  return measureBytes(file, file.endsWith('.gz') ? gunzipSync(download) : download, download);
+export function measureFile(file, {compression} = {}) {
+  return measureBytes(file, readPayload(file), compression);
 }
 
-export function measureWasm(file) {
-  const download = fs.readFileSync(file);
-  const bytes = file.endsWith('.gz') ? gunzipSync(download) : download;
+export function measureWasm(file, {compression} = {}) {
+  const payload = readPayload(file);
+  const {bytes} = payload;
   const component = bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
   assert.ok(component || bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0])),
     `${file}: expected a WASM module or component`);
@@ -61,7 +97,7 @@ export function measureWasm(file) {
     sections.set(name, section);
     position = end;
   }
-  return {...measureBytes(file, bytes, download), sections: [...sections.values()]};
+  return {...measureBytes(file, payload, compression), sections: [...sections.values()]};
 }
 
 // Preserve distribution measurements with results, independently of the images.
@@ -76,7 +112,17 @@ export function measureWasmImages(binary) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  for (const file of process.argv.length > 2 ? process.argv.slice(2) : ['miricl.wasm']) {
-    console.log(JSON.stringify(measureWasm(file), null, 2));
+  const files = process.argv.slice(2);
+  if (files[0] === '--write-compressed') {
+    files.shift();
+    if (!files.length) throw new Error('Usage: node wasm-size.mjs --write-compressed FILE ...');
+    for (const file of files) {
+      const {rawBytes, gzipBytes, brotliBytes} = writeCompressedVariants(file);
+      console.log(`${file}: ${rawBytes} raw, ${gzipBytes} gzip, ${brotliBytes} Brotli bytes`);
+    }
+  } else {
+    for (const file of files.length ? files : ['miricl.wasm']) {
+      console.log(JSON.stringify(measureWasm(file), null, 2));
+    }
   }
 }

@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {maximaProbeRevision} from './probe-maxima.mjs';
 import {versionAssets} from './version-assets.mjs';
+import {copyCompressedVariants} from './wasm-size.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const imagePath = path.resolve(process.argv[2] ?? 'miricl.wasm');
@@ -18,9 +19,16 @@ const report = {revision: maximaProbeRevision(),
 await fs.mkdir(output, {recursive: true});
 // Remove the former separate adapter when repackaging an existing site.
 await Promise.all(['miricl.js', 'miricl.mjs'].map(name => fs.rm(path.join(output, name), {force: true})));
+const publishCompressed = process.env.MIRICL_PUBLISH_COMPRESSED === 'true';
+if (publishCompressed) {
+  copyCompressedVariants(imagePath, path.join(output, 'miricl.wasm'));
+  copyCompressedVariants(corePath, path.join(output, 'maxima.core'));
+}
 await Promise.all([
-  fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
-  fs.writeFile(path.join(output, 'maxima.core.gz'), gzipSync(core, {level: 9})),
+  ...(publishCompressed ? [] : [
+    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
+    fs.writeFile(path.join(output, 'maxima.core.gz'), gzipSync(core, {level: 9})),
+  ]),
   ...['miricl-loader.mjs', 'maxima.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name =>
     fs.copyFile(path.join(root, 'maxima', name), path.join(output, name))),

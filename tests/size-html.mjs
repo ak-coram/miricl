@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
-import {gzipSync, gunzipSync, brotliCompressSync, constants} from 'node:zlib';
+import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
 import {collectImageSizes, renderImageSizes} from '../scripts/build-size-html.mjs';
+import {writeCompressedVariants} from '../scripts/wasm-size.mjs';
 
 function checkMeasurements(report, directory) {
   for (const artifact of report.artifacts) {
@@ -81,7 +82,8 @@ try {
   const header = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
   fs.writeFileSync(path.join(directory, 'miricl-cold.wasm'), header);
   fs.writeFileSync(path.join(directory, 'miricl-interpreter.wasm'), header);
-  const repeatedSections = Buffer.concat([header, Buffer.from([0, 2, 1, 120, 0, 2, 1, 120])]);
+  const repeatedSections = Buffer.concat([header, Buffer.from([0, 2, 1, 120, 0, 2, 1, 120, 0, 34, 1, 121]),
+    Buffer.alloc(32, 97)]);
   fs.writeFileSync(path.join(directory, 'miricl-repl.wasm'), repeatedSections);
   fs.writeFileSync(path.join(directory, 'miricl.wasm'), repeatedSections);
   fs.writeFileSync(path.join(directory, 'miricl-asdf.wasm'), repeatedSections);
@@ -170,7 +172,6 @@ try {
   assert.equal(restoredReport.artifacts.find(artifact => artifact.file.endsWith('/acl2-image.wasm.gz')).uncompressedBytes,
     repeatedSections.length);
   assert.match(renderImageSizes(restoredReport), /<a href="acl2\/">ACL2<\/a>/);
-  fs.rmSync(checkpoint);
   const coaltonCheckpoint = path.join(directory, 'build/coalton/site/coalton-image.wasm.gz');
   fs.writeFileSync(coaltonCheckpoint, gzipSync(repeatedSections));
   fs.writeFileSync(path.join(directory, 'build/coalton/site/build.json'), JSON.stringify({snapshotBytes: repeatedSections.length}));
@@ -179,6 +180,39 @@ try {
   assert.equal(restoredCoalton.artifacts.find(artifact => artifact.file.endsWith('/coalton-image.wasm.gz')).uncompressedBytes,
     repeatedSections.length);
   assert.doesNotThrow(() => renderImageSizes(restoredCoalton));
+  const payloads = new Set(restoredCoalton.artifacts.flatMap(artifact =>
+    (artifact.files ?? [artifact]).map(file => file.file).filter(name => /\.(?:wasm|gz)$/.test(name))));
+  for (const name of payloads) {
+    const file = path.join(directory, name);
+    const input = fs.readFileSync(file);
+    const gzipInput = name.endsWith('.gz');
+    const base = gzipInput ? file.slice(0, -3) : file;
+    writeCompressedVariants(file);
+    assert.deepEqual(fs.readFileSync(file), input);
+    const bytes = gzipInput ? gunzipSync(input) : input;
+    assert.deepEqual(gunzipSync(fs.readFileSync(base + '.gz')), bytes);
+    assert.deepEqual(brotliDecompressSync(fs.readFileSync(base + '.br')), bytes);
+  }
+  const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
+  assert.deepEqual(collectImageSizes(directory, publishedOptions), restoredCoalton);
+  const publishedRuntime = path.join(directory, 'miricl.wasm');
+  const gzipVariant = publishedRuntime + '.gz', brotliVariant = publishedRuntime + '.br';
+  const alternateGzip = gzipSync(repeatedSections, {level: 0});
+  const alternateBrotli = brotliCompressSync(repeatedSections, {params: {[constants.BROTLI_PARAM_QUALITY]: 0}});
+  assert.notEqual(alternateGzip.length, fs.statSync(gzipVariant).size);
+  assert.notEqual(alternateBrotli.length, fs.statSync(brotliVariant).size);
+  fs.writeFileSync(gzipVariant, alternateGzip);
+  fs.writeFileSync(brotliVariant, alternateBrotli);
+  const publishedRow = collectImageSizes(directory, publishedOptions).artifacts.find(artifact => artifact.file === 'miricl.wasm');
+  assert.equal(publishedRow.gzipBytes, alternateGzip.length);
+  assert.equal(publishedRow.brotliBytes, alternateBrotli.length);
+  assert.equal(publishedRow.downloadBytes, repeatedSections.length);
+  assert.deepEqual(collectImageSizes(directory, {generatedAt: restoredCoalton.generatedAt}), restoredCoalton);
+  fs.writeFileSync(brotliVariant, brotliCompressSync(Buffer.alloc(repeatedSections.length)));
+  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.br.*differs/);
+  fs.rmSync(brotliVariant);
+  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.br/);
+  fs.rmSync(checkpoint);
   fs.rmSync(coaltonCheckpoint);
   const withoutAcl2 = {...report, artifacts: report.artifacts.filter(a => a.file !== 'acl2/' && !a.file.startsWith('build/acl2/'))};
   assert.doesNotThrow(() => renderImageSizes(withoutAcl2), 'Existing CI builds can omit the development ACL2 artifacts');

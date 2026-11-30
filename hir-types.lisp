@@ -1345,7 +1345,7 @@ name proves semantics, never identity of its runtime function object."
              (return (and (standard-function-name-p name) name))))
           (otherwise (return nil)))))))
 
-(defun hir-literal-byte-field-chain (ldb function barriers fuel &optional direct-counts-p)
+(defun hir-literal-byte-field-chain (ldb function barriers fuel &optional direct-counts-p (max-width 63))
   "Find a candidate literal BYTE chain and its counts before auditing uses."
   (labels ((charge ()
              (when (minusp (decf (car fuel)))
@@ -1384,47 +1384,57 @@ name proves semantics, never identity of its runtime function object."
                (let ((inputs (hir-instruction-inputs producer)))
                  (setq width (count-value (third inputs))
                        position (count-value (fourth inputs)))
-                 (when (and (typep width '(integer 0 63))
+                 (when (and (typep width 'integer) (<= 0 width max-width)
                             (typep position '(integer 0 #x3fffffff)))
                    (return))))
              (return-from hir-literal-byte-field-chain nil))
             (otherwise (return-from hir-literal-byte-field-chain nil)))))
       (when width (values uses width position)))))
 
-(defun hir-literal-byte-field-type (ldb function barriers fuel &optional details)
+(defun hir-literal-byte-field-use-index (function fuel)
+  ;; Share the complete owner audit among the function's literal BYTEs.
+  ;; An unknown or exhausted audit never supplies an apparently private use.
+  (let ((uses (make-hash-table :test 'eq)) (owners (make-hash-table :test 'eq)))
+    (dolist (block (hir-function-blocks function))
+      (when (minusp (decf (car fuel)))
+        (return-from hir-literal-byte-field-use-index nil))
+      (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+        (when (or (minusp (decf (car fuel)))
+                  (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume)))
+          (return-from hir-literal-byte-field-use-index nil))
+        (setf (gethash instruction owners) block)
+        (loop for input in (hir-instruction-inputs instruction) for position from 0 do
+          (when (minusp (decf (car fuel)))
+            (return-from hir-literal-byte-field-use-index nil))
+          (setf (gethash input uses)
+                (if (gethash input uses) :shared (cons instruction position))))))
+    (cons uses owners)))
+
+(defun hir-literal-byte-field-type (ldb function barriers fuel &optional details indexes)
   "Prove a successful LDB result from an unexposed literal BYTE in its block.
 With DETAILS, return the private use chain and width instead of the type."
   (multiple-value-bind (uses width position)
       (hir-literal-byte-field-chain ldb function barriers fuel)
     (when (and uses (eql position 0))
-      ;; Validated SSA orders each definition before its use. Audit the whole
-      ;; owner for additional uses, including terminators and closure operands.
-      (let ((remaining uses) (complete nil))
-        (flet ((charge ()
-                 (when (minusp (decf (car fuel)))
-                   (return-from hir-literal-byte-field-type nil))))
-          (dolist (block (hir-function-blocks function))
-            (charge)
-            (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-              (charge)
-              (when (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume))
-                (return-from hir-literal-byte-field-type nil))
-              (when (and remaining (eq (hir-instruction-output instruction) (caar remaining)))
-                (pop remaining))
-              (loop for input in (hir-instruction-inputs instruction) for position from 0 do
-                (charge)
-                (let ((use (assoc input uses :test #'eq)))
-                  (when (and use (not (and (eq instruction (cdr use))
-                                           (= position (if (eq instruction ldb) 2 0)))))
-                    (return-from hir-literal-byte-field-type nil))))
-              (when (eq instruction ldb)
-                (when remaining (return-from hir-literal-byte-field-type nil))
-                (setq complete t)))
-            (when (and (not complete) (not (eq remaining uses)))
-              (return-from hir-literal-byte-field-type nil)))
-          (when complete
-            (if details (values uses width)
-                (list 'integer 0 (1- (ash 1 width))))))))))
+      (let* ((index (if indexes
+                        (multiple-value-bind (cached present) (gethash function indexes)
+                          (if present cached
+                              (setf (gethash function indexes)
+                                    (hir-literal-byte-field-use-index function fuel))))
+                        (hir-literal-byte-field-use-index function fuel)))
+             (block (and index (gethash ldb (cdr index)))))
+        ;; Validated SSA orders each definition before its use. The index
+        ;; includes terminators and closure operands as potential observers.
+        (when (and block
+                   (loop for edge in uses
+                         for value = (car edge)
+                         for consumer = (cdr edge)
+                         for use = (gethash value (car index))
+                         always (and (eq block (gethash (hir-value-producer value) (cdr index)))
+                                     (consp use) (eq consumer (car use))
+                                     (= (cdr use) (if (eq consumer ldb) 2 0)))))
+          (if details (values uses width)
+              (list 'integer 0 (1- (ash 1 width)))))))))
 
 (defun hir-integer-identity (name left right)
   "Return :LEFT or :RIGHT when integer types prove a binary result is that operand."
@@ -1614,6 +1624,11 @@ numbers, including bignums, and is never proved true by this rule."
         (if (and known (<= -9223372036854775808 low high 9223372036854775807))
             (progn (compiler-statistic :proof/integer-complement-range)
                    (list 'integer (lognot high) (lognot low))) fallback))))
+  (when (and (member name '(logand logior logxor)) (<= 3 (length types) 4))
+    ;; The fixed-call emitter can reduce these operands without a Lisp
+    ;; argument packet. Reuse the binary result rules at every step.
+    (return-from hir-inline-result-type
+      (reduce (lambda (left right) (hir-inline-result-type name (list left right))) types)))
   (when (and (eq name 'length) (= (length types) 1))
     (let ((type (first types)))
       (when (or (eq type 'simple-vector) (and (consp type) (eq (first type) 'simple-vector)))
@@ -1942,6 +1957,7 @@ be discarded after mutation. The public inference boundary accepts no maps."
         (opaque (make-hash-table :test 'eq)) (queued (make-hash-table :test 'eq))
         (required (make-hash-table :test 'eq)) (growth (make-hash-table :test 'eq)) (work nil)
         (intrinsics (make-hash-table :test 'eq)) (byte-field-fuel (list 65536))
+        (byte-field-indexes nil)
         (barriers (or barrier-facts (hir-optimization-barriers unit)))
         (*hir-standard-operations* (or operation-facts (hir-standard-operations unit barriers)))
         ;; Internal callers may reuse structural premises while retaining
@@ -2065,7 +2081,9 @@ be discarded after mutation. The public inference boundary accepts no maps."
                            (when primitive
                              (setf (gethash value intrinsics)
                                (or (and (eq primitive 'ldb) (plusp (car byte-field-fuel))
-                                        (hir-literal-byte-field-type producer function barriers byte-field-fuel))
+                                        (hir-literal-byte-field-type producer function barriers byte-field-fuel nil
+                                          (or byte-field-indexes
+                                              (setq byte-field-indexes (make-hash-table :test 'eq)))))
                                    primitive))
                              (dolist (input (cddr inputs)) (edge input value))))))))))))
         (dolist (block (hir-function-blocks function))

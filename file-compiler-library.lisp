@@ -139,8 +139,8 @@
                 marker)))))
     (declare (special miricl-compiler::*hir-file-operator-references*))
     (let* ((unit (if source-p
-                     (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment)
-                     (miricl-compiler:compile-to-hir (list 'lambda nil form))))
+                     (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment nil t)
+                     (miricl-compiler::compile-source-hir (list 'lambda nil form) nil nil nil t)))
            (wire (miricl-compiler::emit-hir-code-checked unit nil (and (cdr references) references))))
       ;; The name-returning root following the DEFUN setter has no child.
       ;; Bundle preparation independently checks the executable setter.

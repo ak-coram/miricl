@@ -77,7 +77,7 @@
   (when (>= position (length bytes))
     (compiler-input-fail "native locals" bytes "missing local type"))
   (case (aref bytes position)
-    ((#x7f #x7e #x6c #x6d #x6f) (1+ position))
+    ((#x7f #x7e #x7b #x6c #x6d #x6f) (1+ position))
     ((#x63 #x64) (nth-value 1 (native-read-heap-type bytes (1+ position))))
     (otherwise (compiler-input-fail "native locals" bytes "unsupported local type"))))
 
@@ -105,7 +105,7 @@
             (compiler-input-fail "native locals" bytes "too many locals"))
           (setq position (native-local-type-end bytes next))
           (case (aref bytes next)
-            ((#x63 #x64 #x6d) (setq preserve t) (incf offset count))
+            ((#x63 #x64 #x6d #x7b) (setq preserve t) (incf offset count))
             ((#x7f #x7e #x6c) (incf offset count))
             (#x6f (incf locals count))))))
     (loop while (< position (length bytes)) do
@@ -174,9 +174,24 @@
               (setq position (nth-value 1 (native-read-heap-type bytes position))))
              ((#x1a #x1b #x1c #x1d))
              (otherwise (compiler-input-fail "native GC instruction" bytes "unsupported subopcode"))))
+          ((= code #xfd)
+           (multiple-value-setq (argument position) (native-read-uleb bytes position))
+           (let ((lanes (case argument
+                          (#x0d 16)
+                          ((#x1b #x1c) 1)
+                          ((#x50 #x51 #xab #xad #xae) 0)
+                          (otherwise
+                           (compiler-input-fail "native SIMD instruction" bytes "unsupported subopcode")))))
+             (unless (<= (+ position lanes) (length bytes))
+               (compiler-input-fail "native SIMD instruction" bytes "missing lane immediate"))
+             (dotimes (lane lanes)
+               (unless (< (aref bytes (+ position lane)) (if (= lanes 1) 4 32))
+                 (compiler-input-fail "native SIMD instruction" bytes "lane index out of range")))
+             (incf position lanes)
+             (setq preserve t)))
           ;; These additional scalar opcodes are also outside the optimizer's
           ;; native stack model. Decode their extent and keep the raw body.
-          ((member code '(#x6c #x6e)) (setq preserve t))
+          ((member code '(#x01 #x6c #x6e #x73 #x76 #x77)) (setq preserve t))
           ((not (member code '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa7 #xac #xad #xd1 #xd3)))
            (error "Unexpected native instruction ~D." code)))
         (when (or (not references-only) (member code '(#x10 #x12 #xd2)))

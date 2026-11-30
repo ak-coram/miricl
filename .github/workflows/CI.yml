@@ -129,6 +129,9 @@ jobs:
           node tests/browser-todo.mjs todo.html
           node tests/session-sharing.mjs
           node tests/browser-session-sharing.mjs miricl.html
+      - name: Compress runtime images for distribution
+        run: |
+          node scripts/wasm-size.mjs --write-compressed miricl.wasm miricl-interpreter.wasm miricl-cold.wasm miricl-repl.wasm miricl-asdf.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: miricl-runtime
@@ -140,6 +143,8 @@ jobs:
             miricl-cold.wasm
             miricl-repl.wasm
             miricl-asdf.wasm
+            miricl*.wasm.gz
+            miricl*.wasm.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -192,6 +197,8 @@ jobs:
           node scripts/build-clysm.mjs miricl.wasm build/clysm/site
           node tests/clysm-packaging.mjs
           node tests/browser-clysm.mjs build/clysm/site/index.html
+      - name: Compress the Clysm source archive
+        run: node scripts/wasm-size.mjs --write-compressed build/clysm/site/filesystem.bin.gz
       - uses: actions/upload-artifact@v4
         with:
           name: application-clysm
@@ -334,10 +341,13 @@ jobs:
         env:
           NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit }}
           MIRICL_MAXIMA_CORE: build/maxima/maxima-optimized.wasm
+          MIRICL_PUBLISH_COMPRESSED: 'true'
         run: |
           if [ "$NATIVE_CACHE_HIT" != 'true' ]; then
             node scripts/probe-maxima.mjs miricl.wasm build/maxima/compile.json compile
             node scripts/optimize-maxima.mjs miricl.wasm build/maxima/maxima.wasm build/maxima/maxima-optimized.wasm
+          else
+            node scripts/wasm-size.mjs --write-compressed build/maxima/maxima-optimized.wasm
           fi
           node scripts/build-maxima.mjs miricl.wasm build/maxima/maxima-optimized.wasm build/maxima/site
           node tests/maxima.mjs miricl.wasm build/maxima/maxima-optimized.wasm
@@ -348,15 +358,39 @@ jobs:
         timeout-minutes: 360
         env:
           NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit }}
+          MIRICL_PUBLISH_COMPRESSED: 'true'
         run: |
           node scripts/prepare-fricas.mjs build/fricas/native
           if [ "$NATIVE_CACHE_HIT" != 'true' ]; then
             node scripts/probe-fricas.mjs miricl.wasm build/fricas/native build/fricas/compile.json --build-only
             node scripts/optimize-fricas.mjs miricl.wasm build/fricas/fricas.wasm build/fricas/fricas-optimized.wasm
+          else
+            node scripts/wasm-size.mjs --write-compressed build/fricas/fricas-optimized.wasm
           fi
           node scripts/build-fricas.mjs miricl.wasm build/fricas/fricas-optimized.wasm build/fricas/native build/fricas/site
           node tests/fricas.mjs miricl.wasm
           node tests/browser-fricas-app.mjs build/fricas/site
+      - name: Compress application payloads for distribution
+        if: matrix.app != 'maxima'
+        env:
+          APPLICATION: ${{ matrix.app }}
+        run: |
+          case "$APPLICATION" in
+            game-of-life)
+              cp miricl.wasm.br game-of-life/build/
+              node scripts/wasm-size.mjs --write-compressed game-of-life/build/game-of-life.wasm.gz
+              ;;
+            ironclad)
+              cp miricl.wasm.br build/ironclad/site/
+              node scripts/wasm-size.mjs --write-compressed build/ironclad/site/ironclad.wasm.gz
+              ;;
+            fricas)
+              node scripts/wasm-size.mjs --write-compressed build/fricas/site/filesystem.bin.gz
+              ;;
+            mcclim|lem)
+              node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
+              ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: matrix.app == 'game-of-life'
         with:
@@ -366,8 +400,10 @@ jobs:
             game-of-life/build/miricl-loader.mjs
             game-of-life/build/miricl.wasm
             game-of-life/build/miricl.wasm.gz
+            game-of-life/build/miricl.wasm.br
             game-of-life/build/game-of-life.wasm
             game-of-life/build/game-of-life.wasm.gz
+            game-of-life/build/game-of-life.wasm.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: matrix.app != 'game-of-life'
@@ -467,6 +503,10 @@ jobs:
           MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/preview
       - name: Verify the restored native prover in Chromium
         run: MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/site --initialized
+      - name: Compress the ACL2 image and on-demand math books
+        run: |
+          node scripts/wasm-size.mjs --write-compressed build/acl2/site/acl2-image.wasm.gz build/acl2/books/filesystem.bin.gz
+          cp build/acl2/books/filesystem.bin.br build/acl2/site/books/
       - uses: actions/upload-artifact@v4
         with:
           name: application-acl2
@@ -478,6 +518,7 @@ jobs:
           path: |
             build/acl2/books/manifest.json
             build/acl2/books/filesystem.bin.gz
+            build/acl2/books/filesystem.bin.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -570,6 +611,8 @@ jobs:
           node tests/coalton-session.mjs build/coalton/coalton-image.wasm --snapshot
           node tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
           node tests/browser-coalton.mjs build/coalton/site
+      - name: Compress the initialized Coalton image
+        run: node scripts/wasm-size.mjs --write-compressed build/coalton/site/coalton-image.wasm.gz
       - uses: actions/upload-artifact@v4
         with:
           name: application-coalton
@@ -761,7 +804,7 @@ jobs:
         with:
           name: acl2-math-books
           path: build/acl2/books
-      - name: Assemble static site and measure the actual payloads
+      - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public
           cp miricl.html public/index.html
@@ -775,7 +818,7 @@ jobs:
           cp -R build/mcclim/site public/mcclim
           cp -R build/lem/site public/lem
           cp -R build/ironclad/site public/ironclad
-          node scripts/build-size-html.mjs . public/image-sizes.html index.html
+          node scripts/build-size-html.mjs --published-payloads . public/image-sizes.html index.html
       - uses: actions/upload-artifact@v4
         with:
           name: miricl-browser-examples

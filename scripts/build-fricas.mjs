@@ -7,6 +7,7 @@ import {fricasFiles, fricasRevision} from './fricas-files.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {prepareFriCASLibraries} from './prepare-fricas-libraries.mjs';
 import {versionAssets} from './version-assets.mjs';
+import {copyCompressedVariants} from './wasm-size.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/fricas/fricas-optimized.wasm',
   native = 'build/fricas/native', output = 'build/fricas/site'] = process.argv.slice(2);
@@ -19,8 +20,16 @@ const shipped = [...files.filter(([name]) => (name.startsWith('/fricas/algebra/'
 await fs.mkdir(output, {recursive: true});
 // Remove the former separate adapter when repackaging an existing site.
 await Promise.all(['miricl.js', 'miricl.mjs'].map(name => fs.rm(path.join(output, name), {force: true})));
+const publishCompressed = process.env.MIRICL_PUBLISH_COMPRESSED === 'true';
+if (publishCompressed) {
+  copyCompressedVariants(imagePath, path.join(output, 'miricl.wasm'));
+  copyCompressedVariants(corePath, path.join(output, 'fricas.wasm'));
+}
 await Promise.all([
-  fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})), fs.writeFile(path.join(output, 'fricas.wasm.gz'), gzipSync(core, {level: 9})),
+  ...(publishCompressed ? [] : [
+    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
+    fs.writeFile(path.join(output, 'fricas.wasm.gz'), gzipSync(core, {level: 9})),
+  ]),
   fs.writeFile(path.join(output, 'filesystem.bin.gz'), gzipSync(encodeFilesystem(shipped), {level: 9})),
   ...['miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name => fs.copyFile(path.join(root, 'fricas', name), path.join(output, name))),

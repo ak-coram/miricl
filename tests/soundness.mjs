@@ -1038,6 +1038,12 @@ try {
     }, error => error.code > 0 && error.message.length > 0);
     recover();
   };
+  const nativeMod = vm.vm['native-mod-general-inline'];
+  for (const malformed of [packets.empty(), {}]) {
+    rejectPacketOperation(() => nativeMod(malformed, 5));
+    rejectPacketOperation(() => nativeMod(-14, malformed));
+  }
+  assert.equal(nativeMod(-14, 5), 1);
   // Build public arrays independently of the runtime, including physical
   // shapes that a Lisp constructor cannot produce.
   const publicVectors = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
@@ -2441,6 +2447,47 @@ try {
   rejectPacketOperation(() => lowFieldAdd(3, malformedInteger, freshOne));
   rejectPacketOperation(() => lowFieldAdd(3, freshOne, malformedInteger));
   assert.equal(vm.javascript.integer(lowFieldAdd(3, freshOne, byteInput)), 7n);
+  const malformedSign = boxedInteger((1n << 63n) - 1n);
+  const malformedSignFields = vm.vm[integerReader](malformedSign);
+  malformedSignFields[mutableIntegerFields[integerSignArgument]] = 0;
+  vm.vm[`core-set:${integerType}`](malformedSign,
+    ...mutableIntegerFields.map(index => malformedSignFields[index]));
+  const lowFieldAsh = vm.vm['native-low-field-ash'];
+  const lowFieldTransport = vm.vm['native-low-field-transport'];
+  for (const operands of [[malformedSign, freshOne], [freshOne, malformedSign]]) {
+    rejectPacketOperation(() => lowFieldAdd(3, ...operands));
+    rejectPacketOperation(() => lowFieldAsh(3, ...operands));
+    rejectPacketOperation(() => lowFieldTransport(0, 3, ...operands, 0n, 0n, 0));
+    rejectPacketOperation(() => lowFieldTransport(1, 3, ...operands, 0n, 0n, 0));
+  }
+  const unsignedWord = 0x8000000000000001n, wideWord = freshInteger(unsignedWord);
+  for (const count of [-65n, -1n, 1n, 63n, 64n]) {
+    const shifted = count < 0n ? unsignedWord >> -count : unsignedWord << count;
+    assert.equal(vm.javascript.integer(lowFieldAsh(64, wideWord, freshInteger(count))),
+      BigInt.asUintN(64, shifted));
+  }
+  assert.deepEqual(lowFieldTransport(0, 3, null, null, 1n, 6n, 3), [7n, 1, null]);
+  const snapshotInteger = vm.vm['native-try-integer-snapshot'];
+  for (const input of [freshOne, boxedOne]) assert.deepEqual(snapshotInteger(input), [1n, 1]);
+  for (const input of [foreign, packets.empty(), null, malformedSign, freshInteger(1n << 80n)])
+    assert.deepEqual(snapshotInteger(input), [0n, 0]);
+  const wordCall = vm.vm['native-word-call2'];
+  const ordinaryWord = packetFunction(`(compile-native '(lambda (left right)
+    (declare (ignore left)) (values right :secondary)))`);
+  assert.deepEqual(wordCall(ordinaryWord, null, boxedOne, 0xffffffffn, 0n, 1), [0n, 0, boxedOne]);
+  rejectPacketOperation(() => wordCall(ordinaryWord, freshOne, boxedOne, 0n, 0n, 1));
+  const wordFields = coreFields(ordinaryWord);
+  const wordMutable = Array.from(wordFields.signature, (kind, index) => index)
+    .filter(index => wordFields.signature[index] !== wordFields.signature[index].toLowerCase());
+  const builtinSlot = wordMutable.find(index => wordFields.signature[index] === 'I');
+  assert.equal(wordFields.values[builtinSlot], 0);
+  const setWordFields = vm.vm[`core-set:${wordFields.type}`];
+  const writeWordHeader = n => setWordFields(ordinaryWord,
+    ...wordMutable.map(index => index === builtinSlot ? n : wordFields.values[index]));
+  writeWordHeader(canonicalCode('+'));
+  try { rejectPacketOperation(() => wordCall(ordinaryWord, freshOne, freshOne, 0n, 0n, 0)); }
+  finally { writeWordHeader(0); }
+  assert.deepEqual(wordCall(ordinaryWord, freshOne, boxedOne, 0n, 0n, 0), [0n, 0, boxedOne]);
   for (const [name, expected] of [['add', 2n], ['sub', 0n], ['mul', 1n]]) {
     const operation = vm.vm[`native-${name}-integer`];
     assert.equal(operation(freshOne, freshOne), freshInteger(expected),
@@ -2475,6 +2522,34 @@ try {
     rejectPacketOperation(() => vm.vm['native-standard-call2'](canonicalCode('*'), freshZero, invalid));
     rejectPacketOperation(() => vm.vm['native-standard-call2'](canonicalCode('*'), invalid, freshZero));
   }
+  // Exercise exact arithmetic and rejection at the native numeric boundary.
+  // Change only an interior limb, leaving both the sign and top limb valid.
+  const multiplyInteger = (a, b) => vm.vm['native-standard-call2'](canonicalCode('*'), a, b);
+  const aNumber = (1n << 225n) - 1n, bNumber = (1n << 256n) - 19n;
+  const aValue = vm.javascript.makeInteger(-aNumber), bValue = vm.javascript.makeInteger(bNumber);
+  const bigintDigits = coreFields(aValue).values.find(field => field !== null && typeof field === 'object');
+  const digitsType = vm.vm['core-object-type'](bigintDigits);
+  const readDigit = vm.vm[`core-read:${digitsType}`], setDigit = vm.vm[`core-set:${digitsType}`];
+  for (const [index, invalid] of [[0, 32768], [3, -1]]) {
+    const original = readDigit(bigintDigits, index);
+    setDigit(bigintDigits, index, invalid);
+    try {
+      rejectPacketOperation(() => multiplyInteger(aValue, bValue));
+      rejectPacketOperation(() => multiplyInteger(bValue, aValue));
+      rejectPacketOperation(() => nativeMod(bValue, aValue));
+      rejectPacketOperation(() => lowFieldAsh(64, aValue, freshOne));
+      rejectPacketOperation(() => lowFieldAsh(64, wideWord, aValue));
+    } finally {
+      setDigit(bigintDigits, index, original);
+    }
+    assert.equal(vm.javascript.integer(multiplyInteger(aValue, bValue)), -aNumber * bNumber);
+    assert.equal(vm.javascript.integer(lowFieldAsh(64, wideWord, freshOne)), 2n);
+    const remainder = bNumber % aNumber;
+    assert.equal(vm.javascript.integer(nativeMod(bValue, aValue)), remainder - aNumber);
+  }
+  assert.equal(vm.javascript.integer(multiplyInteger(aValue, aValue)), aNumber * aNumber);
+  assert.equal(vm.javascript.integer(aValue), -aNumber);
+  assert.equal(vm.javascript.integer(bValue), bNumber);
   for (const [name, expected] of [['1+', 1n], ['1-', -1n], ['-', 0n]])
     wideInteger(vm.vm['native-standard-call1'](canonicalCode(name), boxedInteger(0n)), expected);
   // Native unary ingress accepts restored scalar boxes as well as fresh
@@ -2586,6 +2661,9 @@ try {
        (compile-native (list 'lambda nil (list 'multiple-value-bind variables nil nil))))`, /circular list/],
     ["(compile-native '(lambda () (declare (optimize (safety 4))) nil))", /level from 0 through 3/],
     ["(compile-native '(lambda (x) (declare (type (array t (-1)) x)) x))", /array dimension/],
+    ["(compile-native '(lambda (x) (declare (type (satisfies) x)) x))", /symbol naming a predicate/],
+    ["(compile-native '(lambda (x) (declare (type (satisfies 17) x)) x))", /symbol naming a predicate/],
+    ["(compile-native '(lambda (x) (declare (type (and integer satisfies) x)) x))", /predicate name/],
     ["(compile-native '(lambda (x) (declare ((12) x)) x))", /symbol naming the compound type/],
     ["(compile-native '(lambda (x) (declare ((integer 0 2) 12)) x))", /variable name/],
     ["(compile-native '(lambda (x) (declare ((integer . 2) x)) x))", /dotted tail/],
@@ -2597,6 +2675,8 @@ try {
        (compile-to-hir (list 'lambda '(x) (list 'declare (list 'type type 'x)) 'x)))`, /circular type/],
     [`(let ((type (list 'and nil))) (setf (second type) type)
        (compile-to-hir (list 'lambda '(x) (list 'declare (list type 'x)) 'x)))`, /circular type/],
+    [`(let ((part (list 'and nil))) (setf (second part) part)
+       (compile-to-hir (list 'lambda '(x) (list 'declare (list 'type (list 'complex part) 'x)) 'x)))`, /circular type/],
     ['(compile-native-module 4)', /module definitions/],
     ['(emit-native-module #())', /HIR unit/],
     ['(infer-hir-types nil)', /HIR unit/],
@@ -4352,6 +4432,12 @@ try {
   }
   const predicateCheckpoints = await fs.readFile(new URL('./soundness-predicate-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(predicateCheckpoints, {eof: true})).output, 'T\n', 'predicate checkpoints');
+  const inlinePoll = await fs.readFile(new URL('./soundness-lexical-inline-poll.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(inlinePoll, {eof: true})).output, 'T\n', 'lexical inline entry checkpoint');
+  const packedIntegerFlow = await fs.readFile(new URL('./soundness-packed-integer-flow.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(packedIntegerFlow, {eof: true})).output, 'T\n', 'packed integer flow');
+  const packedWordIterations = await fs.readFile(new URL('./soundness-packed-word-iterations.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(packedWordIterations, {eof: true})).output, 'T\n', 'packed word iterations');
   const traversal = await fs.readFile(new URL('./soundness-list-traversal.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(traversal, {eof: true})).output, 'T\n', 'owned list traversal');
   // A private literal bytespec bounds a successful field result. An escaped
@@ -4373,6 +4459,17 @@ try {
          (equal (multiple-value-list (funcall dynamic 100 (ash 1 99))) '(nil))
          (handler-case (progn (funcall compare :invalid) nil) (type-error () t))
          (equal (multiple-value-list (funcall compare -1)) '(nil))))`);
+  check(`(let ((bounded (compile-native '(lambda (word count)
+                    (declare (optimize (safety 1)))
+                    (ldb (byte 64 0) (ash word count)))))
+               (visible (compile-native '(lambda (word count)
+                    (declare (optimize (safety 1)))
+                    (let ((shifted (ash word count)))
+                      (values (ldb (byte 64 0) shifted) shifted))))))
+    (and (= (funcall bounded #x8000000000000001 -1) #x4000000000000000)
+         (= (funcall bounded -1 -65) #xffffffffffffffff)
+         (equal (multiple-value-list (funcall visible #x8000000000000001 1))
+                '(2 #x10000000000000002))))`);
   // Canonical numeric predicates refine unbounded and bignum integer ranges;
   // their truth facts must not depend on a scalar Wasm representation.
   for (const type of ['integer', '(integer -1267650600228229401496703205376 1267650600228229401496703205376)']) {

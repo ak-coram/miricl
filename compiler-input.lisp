@@ -79,10 +79,14 @@
 Objects inside MEMBER and EQL remain literal data, including cyclic objects."
   (declare (optimize (safety 3)))
   ;; Atomic types are opaque leaves; only compound structure needs a worklist.
+  (when (eq type 'satisfies)
+    (compiler-input-fail "SATISFIES type" type "expected a predicate name"))
   (unless (consp type) (return-from compiler-type-specifier type))
   (let ((seen (or checked (make-hash-table :test 'eq))) (work (list (cons type nil))))
     (loop while work do
       (let* ((job (pop work)) (item (car job)))
+        (when (eq item 'satisfies)
+          (compiler-input-fail "SATISFIES type" item "expected a predicate name"))
         (when (consp item)
           (cond
             ((cdr job) (setf (gethash item seen) :done))
@@ -100,6 +104,10 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                   (unless (if (eq (car item) 'not) (= size 2) (<= 1 size 3))
                     (compiler-input-fail "type specifier" item "invalid type argument count"))
                   (dolist (part (cdr item)) (push (cons part nil) work)))
+                 (complex
+                  (unless (<= size 2)
+                    (compiler-input-fail "COMPLEX type" item "expected at most one part type"))
+                  (when (= size 2) (push (cons (second item) nil) work)))
                  (function
                   (unless (<= 1 size 3)
                     (compiler-input-fail "function type" item "invalid type argument count"))
@@ -121,6 +129,9 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                  (mod
                   (unless (and (= size 2) (integerp (second item)) (plusp (second item)))
                     (compiler-input-fail "MOD type" item "expected a positive integer modulus")))
+                 (satisfies
+                  (unless (and (= size 2) (symbolp (second item)))
+                    (compiler-input-fail "SATISFIES type" item "expected a single symbol naming a predicate")))
                  ((array simple-array vector)
                   (unless (<= 1 size 3)
                     (compiler-input-fail "array type" item "expected element type and optional shape"))

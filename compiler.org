@@ -262,6 +262,15 @@ establish FIXNUM and avoid the declaration check. Each check admits both
 immediate and boxed FIXNUMs. Proofs of narrower ranges and physical
 representations have independent requirements.
 
+File source lowering can omit compiler-inserted declaration checks on
+assignments to private lexical cells at DEBUG 0 and SAFETY 0. It checks
+function ownership, capture and debugger visibility after lowering the
+full source unit. The emitted poll stays after evaluation of the right
+hand side and before the assignment. Checked writes, explicit operations
+and debugger evaluation keep their normal checks. Lambda-list initializers
+keep their ordinary declaration checking. Portable and native file
+execution share the same lowered assignment.
+
 A bounded audit of private integer cells joins the successful result ranges
 of the initializer and every store. A literal-initialized counter that
 advances by one toward a literal limit also bounds the number of updates to
@@ -335,8 +344,13 @@ let a local speed-oriented region veto Wasm outlining.
 Prepared file calls use their resolved lexical bindings for inlining and
 retain their definition-time macro decisions. File block compilation enables
 automatic small-function inlining for the definitions collected in its outer
-LABELS group. The estimator counts the fallthrough forms of a named block
-with no explicit transfers. Lowering preserves the callee's block scope.
+LABELS group. Ordinary compilation also considers bounded lexical expansion
+when SPEED exceeds SPACE. Its entry checkpoint follows operand evaluation
+and precedes callee bindings. For a resolved fallthrough expression with
+no reference to the implicit block, this expansion lets callers use the
+expression's original SSA result. Other expansions keep the callee's block
+scope. The estimator counts fallthrough forms where it can determine their
+growth.
 
 Source lowering can inline an immediately applied literal lambda with up
 to four required parameters or a sole rest parameter. This covers APPLY
@@ -570,6 +584,62 @@ Discarded canonical CHAR stores can consume a private worker's raw character
 code directly. The checked store validates the character code and current
 string storage, and materializes a character for its general continuation.
 
+A checked forward octet XOR loop can process a bounded prefix in the
+runtime. The compiler proves the private cursor recurrence, ordered array
+accesses, bit operation and exact setter. It checks the emitted fast path,
+scalar continuation and scheduling cost at the actual native entry. The
+runtime validates the complete ranges and processes equal-phase direct
+packed arrays with SIMD loads and stores. Masked stores preserve neighboring
+octets, and forward order preserves sharing between the arrays. A successful
+prefix updates the four cursor locals before returning to the loop header.
+A declined prefix leaves the ordinary trip in place, including any pending
+scheduler observation.
+
+A bounded direct worker can combine two adjacent octet accesses into a
+packed read or write. The compiler follows the final local and stack values
+through the offset step, byte operations and single result. It derives byte
+order from the positions of the low and high octets and verifies the chosen
+guard and complete ordinary continuation after rewriting. The runtime checks
+the actual integer representations, full packed span, callable observations
+and work credit before using the combined access. A write returns its
+original argument and preserves neighboring bytes. The ordinary path retains
+the order in which errors, partial stores and checkpoints become observable.
+
+Two checked adjacent two-octet calls can share one four-octet access when
+their final direct workers and enclosing byte operations establish the same
+byte order. The loader verifies the final caller and leaf bodies and checks
+each live binding against the actual direct executable entry. The runtime
+validates the full four-octet span and both setter literal pools in the same
+quiet interval before it charges work. A declined transfer resumes the
+original calls, allowing a checkpoint to observe earlier writes and change
+the next binding or operand. Restoring a module reestablishes its executable
+proofs from its retained bytes.
+
+A private literal BYTE feeding LDB can also start a bounded search for
+packed integer reads in an arithmetic expression. Array types supply the
+candidate element interval. Each read keeps its original checkpoint and
+establishes the interval from the signed scalar transport and a range check.
+Exact bounded arithmetic, shifts and Boolean reductions carry successful
+results in i64 locals with separate status and boxed miss values. Each
+consumer uses the raw path when its operand checks succeeded. On a miss it
+uses the values already read by the original operations. Literal field
+extraction participates in the same flow, so the value can continue into
+another operation or a checked store. An ordinary value observation
+materializes the exact integer. Lexical binding and call permissions
+determine which operations the compiler can expand.
+
+A bounded dependency search in a forward body can also connect a packed
+read to a same-block arithmetic result consumed through the ordinary
+boxed convention. The search retains snapshots only when a raw consumer
+still uses their dependency chain. A snapshot of an existing Lisp object
+keeps that object alongside the checked payload. It leaves the object's
+evaluation, effects and value group at their original positions. Fixed
+binary calls can carry these words across module boundaries using an
+authorized scalar entry. The ordinary binary dispatcher receives the
+same evaluated callable and operands on a miss.
+Speed-first policy can cover additional bounded windows in the same
+function when their packed inputs and raw consumers independently admit.
+
 Binary addition, subtraction and multiplication can carry a float result
 to a single same-block consumer of its primary value. A precision hint
 selects a checked plan. Both operations inspect the actual boxed inputs
@@ -594,7 +664,7 @@ operation, including for bignums and mixed numeric inputs. Raw results use
 the requested scalar representation or carry the original boxed result.
 The boxed adapter publishes exactly one Lisp value.
 
-The compiler checks the final packet and boxed adapters after relocation and
+The compiler checks the final packet and boxed entries after relocation and
 outlining. A custom section identifies the candidate entries and transport
 descriptors. The loader checks the adapter instructions, imported operation
 identities and Wasm signatures before binding the executable references.
@@ -603,6 +673,111 @@ actual function object and its direct entry, literal pool and capture
 environment. The process-local registry can discard grants. Saved images
 preserve the executable code and reconstruct authority from the same checks
 after restoring the objects.
+
+Reusable integer workers share checked low-field addition, shift and rotate
+operations. A rotate candidate matches the complete ordinary body for the
+OR of a low left-shift field and its complementary right shift. The new
+boxed and raw entries test the actual width, word and count. The admitted
+rotate uses a machine rotate or bounded shifts and charges the original
+field checkpoints before returning. The loader matches both executable
+bodies, including their operation, field width and operands, before
+authorizing raw inputs in either argument slot. On a miss the bodies apply
+the original operations in order, using the original boxed operands and
+materializing any omitted integers exactly.
+
+Adjacent low-field additions can share one runtime call when all operands
+and function references are already available and each intermediate has
+one use. The runtime checks that the captured callables share the same
+live, authorized ADD entry and validates the unsigned inputs. The recorded
+field width comes from the complete boxed and raw worker audit. A bounded
+work debit requires enough credit for all replaced checkpoints and no
+pending delivery. The successful path carries the exact low field to the
+original result consumers. The ordinary continuation replays the calls in
+source order with their captured callables when any check fails.
+
+An audited private 64-bit field at position zero can consume an ASH result
+without materializing the full shift. The runtime checks the unsigned input
+and the signed shift count, computes the low word directly and constructs the
+exact Lisp integer. The full use audit preserves any independently observed
+shift result. The planner also honors NOTINLINE from portable source and the
+current declaration environment. Other operands and counts use the original
+arithmetic and field extraction in order.
+
+Bounded word regions combine checked 32-bit addition, rotation and Boolean
+operations into one numeric worker. The compiler identifies the available
+operands, callable observations, complete uses and ordinary continuation.
+The loader checks the final worker's signature and arithmetic before it
+binds the module's private import to that executable. The runtime rechecks
+the live low-field recipes and exact input words. A success consumes the
+required work credit and returns the raw words to the continuation. A miss
+keeps the original instructions and their evaluation order.
+
+A word region can include a non-inlined three-argument call through a lexical
+binding. The compact HIR records eligible call sites in both primary and
+grouped positions and honors the binding's scoped NOTINLINE declaration.
+The planner replays a bounded recipe for the direct callee with the observed
+arguments and captured word providers. A quiet hit carries raw bits and
+status through the continuation. Boxed outlets use the same integer
+constructor as the ordinary producer. An ambiguous outlet keeps the original
+instructions. Compact policy limits the number of sites per caller, while
+speed-first policy can share a worker across multiple sites.
+
+The compiler rechecks the actual closure receiver, result publications and
+caller routes after final rewriting. The JavaScript loader independently
+compares the emitted arithmetic, ordinary continuation and work charge. It
+admits one verified lexical descriptor and one packet/direct entry pair per
+module. When the loader exposes temporary entries, it checks the new exports
+before binding the grant to the validated instance. The Wasm forwarder keeps
+the operands and results on the Wasm side and sends the live closure's two
+entry references to the adapter for identity comparison. The runtime checks
+provider identities, operands and work credit before committing. The loader
+can use the same checks through the JavaScript bridge. A declined proof or
+failed runtime check takes the original branch. A restored instance derives
+its authority again from the module bytes and installed entries.
+
+A structured loop can use the same operation proofs for a sequence of
+constant-index updates to one packed unsigned 32-bit vector. It snapshots
+the actual reference in a dedicated local at the proved definition. Both
+loop paths retain that reference through the next probe. The runtime checks
+the current storage and callable bindings, reads four WasmGC blocks and
+commits all output blocks within a callback-free interval. The ordinary
+loop test, increment and backedge remain in the caller. The success and
+miss paths therefore reach scheduling and publication in source order.
+
+The packed planner tracks each slot value through the updates. It emits
+scalar words or groups four independent, isomorphic computations into SIMD
+lanes. Constant shuffles connect compatible layouts between groups. The
+loader verifies the final scalar or SIMD instructions against the slot
+recurrence and derives the work charge from the checked operations. Saved
+images reestablish the module-local authority from the executable bytes.
+Speed-first policy can split one region at an independently closed update
+boundary. Both regions reuse the original receiver observation and make
+their own admission checks. Each region keeps the corresponding original
+instructions for its ordinary continuation. When a larger interval misses,
+the caller can try up to eight smaller intervals that end at complete
+stores. The planner balances their work within the available worker slots
+and checks each interval for escaping uses. Every retry checks live
+bindings and storage and keeps its own executable proof and ordinary
+continuation. The loader shares a fixed verification budget across all
+packed workers and declines further proofs when it runs out.
+Scalar workers extract words read before their first write and replace
+only the output lanes that change. Untouched lanes come from the original
+vectors.
+
+An indexed word region can carry four ordered packed reads through shifts,
+rotates, additions and Boolean operations to one write. The compiler proves
+one receiver, one exact integer subscript observation and constant offsets
+for all five accesses. It retains the receiver and subscript at their
+proved definitions and keeps the ordinary loop latch. The runtime checks
+the complete index interval in widened arithmetic before narrowing any
+index, then checks storage, callable recipes and scheduler credit. The
+loader binds the executable word graph and its verified recipe to the
+module's private import. The successful write preserves neighboring lanes.
+
+The structured word planners share an eligibility scan before building their
+use tables. A candidate block needs direct array reads and a direct setter.
+The scan can rule out complete blocks with too few accesses. When its budget
+runs out, the full planners can still inspect the function.
 
 Reusable scalar worker diagnostics count each function offered to the
 bounded planner. They record its first admission failure or the result
@@ -619,6 +794,15 @@ or incompatible registrations use the ordinary entry and the same
 evaluated operands. Calls with full value demand use the ordinary result
 convention. DEBUG levels 0 and 1 and SPACE levels 0 through 2 admit the
 transport independently of SPEED.
+
+A named call in a bounded packed word computation can carry raw operands and
+receive an exact signed integer from a reusable worker on the selected
+function. The planner follows demand from a field extraction or a checked
+store and keeps a call plan when guarded raw producers or integer literals
+supply both operands. At least one operand must benefit from transport. The
+ordinary entry receives the same evaluated operands when the live function
+has no matching worker. Full Lisp value demand retains ordinary dispatch
+and result handling.
 
 Fixed-arity generic calls can use this result convention after the runtime
 selects a cached effective plan consisting of a single primary method. The
@@ -1363,6 +1547,43 @@ operators check for real operands and numeric equality accepts complex
 operands. The comparison workers retain exact integer and rational
 comparisons and the target's float handling.
 
+*** Exact integer multiplication
+
+The shared integer product worker first handles scalar operands that
+fit its existing scalar arithmetic paths. For two sufficiently large,
+balanced bignums it checks their signed magnitude layout and copies
+pairs of validated base-2^15 limbs into private base-2^30 scratch
+arrays. Schoolbook multiplication accumulates each digit product and
+carry in a Wasm i64. A square can reuse one input snapshot. The result
+uses the signed base-2^15 representation shared by literals and saved
+images. The admitted operand sizes
+bound the work between caller checkpoints. Mixed sizes and scalar
+products outside this path use the ordinary digit worker.
+
+*** Exact integer division
+
+The integer magnitude division worker shares scalar, single-limb and
+normalized long-division paths. It allocates and normalizes a quotient
+only when requested. Long division still estimates and corrects trial
+digits to compute the remainder. GCD requests only the remainder for
+each Euclidean step.
+
+When only the remainder is needed and both bignums meet the width
+bounds, the worker uses the same checked base-2^30 packing as integer
+multiplication. It applies normalized long division with i64 trial
+digits, then converts the magnitude back to base 2^15. The wider path
+requires the dividend to have more public limbs than the divisor and
+at most twice as many. Full quotient operations and other widths use
+the ordinary division paths. The signed remainder wrappers retain the
+sign, result count and error handling for their respective operations.
+
+Ordinary MOD and REM and the native MOD entry share a checked remainder
+worker. It uses the signed immediate path when possible and uses
+magnitude remainder for other integer pairs. A nonzero MOD remainder
+has the divisor's sign, and a nonzero REM remainder has the dividend's
+sign. Other reals use the ordinary rounding and contagion paths. The
+zero-divisor condition retains the original operands.
+
 *** Simple vectors
 
 A simple vector with element type T is a single mutable WasmGC reference
@@ -1415,8 +1636,12 @@ Byte-field extraction checks the integer representations and count bounds
 before extracting fields of up to 63 bits from a scalar integer. The
 bounded path preserves sign extension and serves LDB and LDB-TEST under
 the ordinary call checkpoint. MASK-FIELD shifts the extracted bits back
-to their original position. The general byte-field worker sends
-arbitrary-precision operands and wider fields to the exact Common Lisp kernel.
+to their original position. A 64-bit field at position zero can also use
+checked limb storage. The worker reads up to five radix-2^15 limbs and
+applies the integer sign to the low word before producing an exact unsigned
+Lisp integer. The general worker sends other fields to the exact Common Lisp
+kernel as needed. The checked bit-operation boundary validates the sign, top
+limb and all lower digit ranges before general arithmetic reads the magnitude.
 
 DPB and DEPOSIT-FIELD share a checked runtime worker. It reads the live
 bytespec and both scalar integers, then updates the selected bits while
@@ -1438,11 +1663,10 @@ and application checkpoints and authenticate the captured builtin after
 both. BYTE with immediate nonnegative counts returns a fresh bytespec
 without an application frame. LDB and LDB-TEST share the bounded scalar
 worker and omit the frame when the live bytespec and integer pass its
-checks. Fixed LDB also returns a checked nonnegative scalar integer
-directly when the live bytespec requests its low 64 bits at position zero.
-The scalar paths each return one value.
-Input misses and MASK-FIELD use the framed worker with dynamic cleanup.
-MASK-FIELD rereads the bytespec position after extraction. Debugger
+checks. LDB, LDB-TEST and position-zero MASK-FIELD also use the bounded
+limb path for a 64-bit field and return one value. Other inputs use the
+framed worker with dynamic cleanup. General MASK-FIELD rereads the
+bytespec position when extraction can call back into Lisp. Debugger
 evaluation and dispatch misses follow general application.
 
 Fixed native calls with two or three operands to LOGAND, LOGIOR, LOGXOR

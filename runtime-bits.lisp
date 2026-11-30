@@ -104,7 +104,14 @@
               ,(wat-fail-when #@(i32.ge_u
                 (i32.sub (array.get $digits (local.get $digits)
                   (i32.sub (local.get $length) (i32.const 1))) (i32.const 1))
-                (i32.const 32767)) :malformed-form))))))))
+                (i32.const 32767)) :malformed-form)
+              (block $valid
+                (loop $lower-limb
+                  (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+                  (br_if $valid (i32.eqz (local.get $length)))
+                  ,(wat-fail-when #@(i32.gt_u (array.get $digits (local.get $digits)
+                    (i32.sub (local.get $length) (i32.const 1))) (i32.const 32767)) :malformed-form)
+                  (br $lower-limb))))))))))
 
 (define-runtime-function $require-ash-integer (($operand (ref null any))) (:object)
   #@(call $validate-bit-integer-layout (local.get $operand))
@@ -320,15 +327,26 @@
 
 (define-runtime-function $binary-byte-operation
     (($id i32) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
-  (:locals ($result :nullable-object) ($position :nullable-object))
+  (:locals ($result :nullable-object) ($size :nullable-object) ($position :nullable-object)
+           ($field i64) ($field-kind i32) ($predicate i32))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'byte)))
     (then
       (drop (call $natural-count (local.get $a)))
       (drop (call $natural-count (local.get $b)))
       (return (call $cons (local.get $a) (local.get $b)))))
-  #@(local.set $result (call $ldb-native (local.get $b)
-    (call $car (local.get $a)) (call $cdr (local.get $a))
-    (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test)))))
+  #@(local.set $size (call $car (local.get $a)))
+  #@(local.set $position (call $cdr (local.get $a)))
+  #@(local.set $predicate (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test))))
+  ;; At position zero all three operations use the same low word. No
+  ;; position reload is needed when the bounded extraction cannot run Lisp.
+  #@(call $try-low64-integer-field (local.get $b) (local.get $size) (local.get $position))
+  #@(local.set $field-kind)
+  #@(local.set $field)
+  #@(if (local.get $field-kind)
+    (then (return_call $low64-integer-field-value (local.get $b) (local.get $field)
+      (local.get $field-kind) (local.get $predicate))))
+  #@(local.set $result (call $ldb-native (local.get $b) (local.get $size)
+    (local.get $position) (local.get $predicate)))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mask-field)))
     (then
       ;; Extraction can enter Lisp. Read the live position again before shifting.

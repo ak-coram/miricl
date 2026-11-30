@@ -30,7 +30,8 @@
     (:call 2 nil 0 t nil :speed) (:call-primary 2 nil 0 t nil :speed)
     (:argument-present 0 0 1 t) (:keyword-present 0 0 2 t)
     (:keyword-argument 0 0 2 t) (:check-keywords 0 0 2 nil)
-    (:dynamic-rest-argument 0 0 1 t)) 'simple-vector))
+    (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)
+    (:call 5 5 0 t nil :lexical-word) (:call-primary 5 5 0 t nil :lexical-word)) 'simple-vector))
 
 (defun hir-code-error (object reason)
   (error 'hir-code-input-error :datum object :reason reason))
@@ -146,7 +147,7 @@
   ;; remain literal data. Their object identities are part of type semantics.
   ;; Atomic specifiers are already accepted unchanged by the structural
   ;; validator; most debug bindings carry T and need no graph worklist.
-  (unless (consp type) (return-from copy-hir-debug-type type))
+  (unless (or (consp type) (eq type 'satisfies)) (return-from copy-hir-debug-type type))
   (compiler-type-specifier type)
   (copy-hir-debug-type-checked type))
 
@@ -164,7 +165,7 @@
               (let ((copy (copy-list source)))
                 (setf (car place) copy (gethash source copies) copy)
                 (case (car source)
-              ((and or values not cons)
+              ((and or values not cons complex)
                (loop for tail on (cdr copy) do (push tail work)))
               (function (when (cddr copy) (push (cddr copy) work)))
               ((array simple-array vector)

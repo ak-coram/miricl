@@ -76,7 +76,7 @@
 (defvar miricl::%global-inline-policy nil)
 (defvar *hir-function-index* nil)
 (defvar *hir-inlining* nil)
-(defvar *hir-inline-small-functions* nil)
+(defvar *hir-inline-small-functions* :automatic)
 (defvar *hir-inline-file-block* nil)
 (defvar *hir-inline-file-bindings* nil)
 ;; The bootstrap selects its own definitions list without affecting reentrant calls.
@@ -92,6 +92,7 @@
 (defvar *hir-debug-sites* nil)
 (defvar *hir-macro-context* nil)
 (defvar *hir-debug-write-types* nil)
+(defvar *hir-file-write-checks* nil)
 ;; Keep marker generation disabled until both executable HIR and native
 ;; lowering support the debugger operations. Compact HIR execution enables
 ;; these markers; native lowering keeps its own DEBUG policy.
@@ -478,6 +479,9 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (space (logand 3 (ash policy -2))) (speed (logand policy 3)))
     (case kind
       (:work (ash 1024 (* 2 (- 3 (ash *hir-size-policy* -4)))))
+      (:priority (- speed space))
+      (:speed-site (+ 48 (* 40 (max 0 (- speed space)))))
+      (:speed-growth (ash 384 (* 2 (max 0 (- speed space)))))
       (:growth (cond ((> space speed) 128) ((= space speed) 192) (t 384)))
       (otherwise
        (cond ((> space speed) (if kind (- 224 (* 32 space)) (- 28 (* 4 space))))
@@ -488,15 +492,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (declare (type list arguments functions))
   ;; Return a binding to expand, or an observed decline reason for a call
   ;; that reaches the argument continuation.
-  ;; Global INLINE names are symbols or SETF names; local declarations use
-  ;; binding records. With automatic inlining disabled, avoid a linear scan
-  ;; of the entire lexical function group unless a local INLINE is in scope
-  ;; or the collector needs to observe policy decisions for resolved calls.
-  (when (and (or (>= *hir-debug-level* 2)
-                (not (or *hir-inline-small-functions* *hir-inline-file-bindings*
-                         (loop for entry in *hir-inline-policy* thereis
-                           (and (eq (cdr entry) 'inline) (simple-vector-p (car entry)))))))
-             (not *compilation-statistics*))
+  ;; Local declarations use binding records even when names are shadowed.
+  (when (and (>= *hir-debug-level* 2) (not *compilation-statistics*))
     (return-from hir-inline-candidate nil))
   (let* ((binding (cdr (hir-lexical-function-entry name functions)))
          (info (and binding (hir-binding-local binding)))
@@ -504,13 +501,17 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     (when definition
       (let* ((parameters (second definition))
              (policy (cdr (assoc binding *hir-inline-policy*)))
+             (automatic (or (eq *hir-inline-small-functions* t)
+                            (member binding *hir-inline-file-bindings*)))
+             (speed-inline (and (null policy) (not automatic)
+                                (eq *hir-inline-small-functions* :automatic)
+                                (plusp (hir-inline-limit :priority))))
              (reason
                (block decline
                  (when (or (>= *hir-debug-level* 2) (>= (hir-local-debug-level info) 2))
                    (return-from decline :debug-policy))
                  (when (eq policy 'notinline) (return-from decline :notinline))
-                 (unless (or (eq policy 'inline) *hir-inline-small-functions*
-                             (member binding *hir-inline-file-bindings*))
+                 (unless (or (eq policy 'inline) automatic speed-inline)
                    (return-from decline :disabled-policy))
                  (when (or (nthcdr 24 *hir-inlining*) (nthcdr 24 *hir-source-path*))
                    (return-from decline :expansion-depth))
@@ -558,13 +559,37 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                          ;; credit. The callee, helpers and adapters may remain.
                          (let ((growth (max 0 (- (+ cost 8 dynamic-cost (* 2 (length parameters)))
                                                 (+ 12 (* 2 (length arguments)))))))
-                           (when (> growth (hir-inline-limit (eq policy 'inline)))
+                           (when (> growth (hir-inline-limit
+                                             (if speed-inline :speed-site (eq policy 'inline))))
                              (return-from decline :site-growth-budget))
-                           (when (> (+ growth *hir-inline-budget*) (hir-inline-limit :growth))
+                           (when (> (+ growth *hir-inline-budget*)
+                                    (hir-inline-limit (if speed-inline :speed-growth :growth)))
                              (return-from decline :function-growth-budget))
                            (incf *hir-inline-budget* growth)
                            (return-from hir-inline-candidate binding)))))))))
         (when *compilation-statistics* reason)))))
+
+(defun hir-inline-prepared-body-p (forms variables)
+  ;; A fully resolved expression cannot acquire a nonlocal transfer during
+  ;; lowering. Inspect executable syntax only, and exclude free symbol
+  ;; references which could still expand as symbol macros.
+  (let ((work forms) (fuel 512))
+    (loop while work for form = (pop work) do
+      (when (minusp (decf fuel)) (return-from hir-inline-prepared-body-p nil))
+      (cond ((consp form)
+             (let ((arguments
+                     (cond ((eql (compiler-primitive 8 form) 1) (cdr form))
+                           ((eq (car form) 'quote) nil)
+                           ((eq (car form) 'the) (list (third form)))
+                           ((member (car form) '(if progn values)) (cdr form))
+                           (t (return-from hir-inline-prepared-body-p nil)))))
+               (dolist (argument arguments)
+                 (when (minusp (decf fuel)) (return-from hir-inline-prepared-body-p nil))
+                 (push argument work))))
+            ((and (symbolp form) form (not (eq form t)) (not (keywordp form))
+                  (not (assoc form variables)))
+             (return-from hir-inline-prepared-body-p nil))))
+    t))
 
 (defun hir-inline-body (binding arguments)
   (declare (type simple-vector binding) (type list arguments)
@@ -572,7 +597,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   ;; Arguments have already been evaluated in the caller. Lower the body in
   ;; its definition's lexical environment so caller shadowing cannot capture
   ;; free variables, functions, blocks, or declaration facts.
-  (let* ((info (hir-binding-local binding)) (definition (hir-local-definition info))
+  (let* ((automatic (and (eq *hir-inline-small-functions* :automatic)
+                         (not (member binding *hir-inline-file-bindings*))
+                         (not (eq (cdr (assoc binding *hir-inline-policy*)) 'inline))))
+         (info (hir-binding-local binding)) (definition (hir-local-definition info))
          (*hir-inline-growth-policy* (or *hir-inline-growth-policy* *hir-size-policy*))
          (variables (hir-local-variables info)) (functions (hir-local-functions info))
          (targets (hir-local-targets info)) (*hir-types* (hir-local-types info))
@@ -583,6 +611,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (*hir-size-policy* (native-size-policy (cddr definition) (hir-local-size-policy info)))
          (*hir-inlining* (cons binding *hir-inlining*))
          (*hir-dynamic* *hir-dynamic*) (entry *hir-dynamic*))
+    ;; Dispatch polled after evaluating the arguments, before establishing
+    ;; the callee's dynamic bindings. Preserve that observation in the
+    ;; ordinary automatic expansion.
+    (when automatic (hir-emit :poll nil nil nil :control))
     (multiple-value-bind (body specials types policy) (hir-declarations (cddr definition) t)
       (loop for name in (second definition) for value in arguments do
         (setq variables (hir-bind-value name value variables specials)))
@@ -591,8 +623,15 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       (let* ((*hir-types* (hir-type-environment variables types))
              (*hir-inline-policy* (hir-inline-environment functions policy))
              (name (first definition))
-             (value (hir-block-form (list* 'block (if (consp name) (second name) name) body)
-                      variables functions targets)))
+             (fallthrough (if (and (null (cdr body)) (consp (car body)) (eq (caar body) 'block))
+                              (cddar body) body))
+             (value (if (and automatic (not *hir-macro-context*)
+                             (hir-inline-prepared-body-p fallthrough variables))
+                        ;; Preserve the primary or multiple result in its
+                        ;; original SSA value for the caller's numeric uses.
+                        (hir-body fallthrough variables functions targets)
+                        (hir-block-form (list* 'block (if (consp name) (second name) name) body)
+                          variables functions targets))))
         (when (and (not (eq entry *hir-dynamic*)) (not (hir-block-terminator *hir-block*)))
           (hir-emit :environment-restore (list entry) nil nil :control))
         value))))
@@ -648,7 +687,14 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     (when (and type (not (eq (cdr type) t)))
       (setq value (hir-single
                     (hir-emit :call (list *hir-dynamic* (hir-function-reference 'hir-debug-check-write nil)
-                                         value (hir-constant (cdr type))) :multiple nil :call))))
+                                         value (hir-constant (cdr type))) :multiple nil :call)))
+      (when (and (eq (car *hir-file-write-checks*) *hir-unit*)
+                 (zerop *hir-safety-level*) (zerop *hir-debug-level*) (null *hir-inlining*)
+                 binding (eq (hir-binding-owner binding) *hir-function*)
+                 (not (hir-binding-special-p binding)))
+        (let ((checks (or (cdr *hir-file-write-checks*)
+                          (setf (cdr *hir-file-write-checks*) (make-hash-table :test 'eq)))))
+          (push (cons binding value) (gethash *hir-function* checks)))))
     (when (or (member name '(nil t)) (keywordp name)) (error "Assignment to constant ~S." name))
     (if (and binding (not (hir-binding-special-p binding)))
         (progn (setf (hir-binding-assigned-p binding) t)
@@ -694,7 +740,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       (setf (hir-local-used-p (hir-binding-local binding)) t))
     (let ((value (if binding (hir-emit :cell-read (list (hir-cell-for-binding binding)) :single nil :read)
                      (hir-emit :function-reference nil :single
-                       (let ((policy (cdr (assoc name *hir-inline-policy* :test #'equal))))
+                       (let ((policy (or (cdr (assoc name *hir-inline-policy* :test #'equal))
+                                         (when (and (boundp 'miricl::%global-inline-policy)
+                                                    miricl::%global-inline-policy
+                                                    (eq (gethash name miricl::%global-inline-policy) 'notinline))
+                                           'notinline))))
+                         ;; Retain the applicable source prohibition in portable code.
                          (if (member policy '(inline notinline)) (list name policy) (list name))) :read)))
           (type (and *hir-inline-policy* (assoc (list :ftype (or binding name)) *hir-inline-policy* :test #'equal))))
       (when type (setf (hir-value-type value) (cdr type)))
@@ -1477,7 +1528,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                  (when (cdr forms)
                    (defer (lambda () (body (cdr forms) variables functions targets))))
                  (lower (car forms) variables functions targets (cdr forms)))))
-         (arguments (forms values function variables functions targets &optional valuesp inline-decision)
+         (arguments (forms values function variables functions targets &optional valuesp inline-decision call-policy)
            (if (null forms)
                (setq result
                  (cond ((and inline-decision (null function))
@@ -1488,11 +1539,11 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         ;; Argument evaluation can terminate this path before
                         ;; either an inlined body or an out-of-line call exists.
                         (when inline-decision (compiler-statistic :decision/lexical-inline inline-decision))
-                        (hir-emit :call (list* *hir-dynamic* function (nreverse values)) :multiple nil :call))))
+                        (hir-emit :call (list* *hir-dynamic* function (nreverse values)) :multiple call-policy :call))))
                (progn
                  (defer (lambda ()
                           (arguments (cdr forms) (cons (hir-single result) values)
-                            function variables functions targets valuesp inline-decision)))
+                            function variables functions targets valuesp inline-decision call-policy)))
                  (lower (car forms) variables functions targets))))
          (direct-call (form variables functions targets prepared discard)
            (let* ((name (car form))
@@ -1500,8 +1551,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                     (and (member name '(some every notany notevery mapcar mapc mapcan map))
                          (hir-owned-list-call form variables functions discard)))
                   (decision (and (not traversal)
-                                 (or *hir-inline-small-functions* *hir-inline-file-bindings* *hir-inline-policy*
-                                     (and functions *compilation-statistics*))
+                                 functions
+                                 (or (eq *hir-inline-small-functions* t) *hir-inline-file-bindings*
+                                     *hir-inline-policy* *compilation-statistics*
+                                     (and (eq *hir-inline-small-functions* :automatic)
+                                          (< *hir-debug-level* 2)
+                                          (plusp (hir-inline-limit :priority))))
                                  (hir-inline-candidate name (cdr form) functions))))
              (if traversal (lower traversal variables functions targets)
                (arguments (cdr form) nil
@@ -1518,7 +1573,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                               (gethash name miricl::%global-inline-policy))))))
                      (funcall *hir-file-operator-references* value name))
                    value))
-               variables functions targets nil decision))))
+               variables functions targets nil decision
+               (when (and functions (or (null decision) (keywordp decision))
+                          (consp (cdddr form)) (null (cddddr form)))
+                 (let ((binding (cdr (hir-lexical-function-entry name functions))))
+                   (when (and binding (hir-binding-local binding)
+                              (not (eq (cdr (assoc binding *hir-inline-policy*)) 'notinline)))
+                     '(:lexical-word))))))))
          (function-call (form variables functions targets)
            (if (hir-lexical-function-entry 'funcall functions)
                (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
@@ -1932,7 +1993,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                    (error "Duplicate parameter ~S." parameter))
                  (case mode
                    (:required (setq value (hir-emit :argument nil :single (list index))))
-                   (:aux (setq value (hir-single (hir-form (second spec) local functions targets))))
+                   ;; Function-body optimization declarations do not license
+                   ;; eliding assignment checks in lambda-list initializers.
+                   (:aux (let ((*hir-file-write-checks* nil))
+                           (setq value (hir-single (hir-form (second spec) local functions targets)))))
                    ((:optional :key)
                     (if (and (eq mode :key) (null supplied) (null (second spec)))
                         ;; Missing and supplied NIL have the same value when
@@ -1954,7 +2018,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                     (hir-emit :keyword-argument nil :single (list key-start key) :read)
                                     (hir-emit :argument nil :single (list index))))) (list join))
                             (setq *hir-block* no)
-                            (let ((default (catch 'hir-path-ended (hir-single (hir-form (second spec) local functions targets)))))
+                            (let* ((*hir-file-write-checks* nil)
+                                   (default (catch 'hir-path-ended (hir-single (hir-form (second spec) local functions targets)))))
                               (unless (hir-block-terminator *hir-block*)
                                 (hir-terminate :jump (list (hir-multiple default)) (list join))))
                             (setq *hir-block* join value (hir-single (first (hir-block-parameters join)))))))))
@@ -2015,7 +2080,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
 Unsupported special operators and parameter syntax signal an error."
   (compile-source-hir lambda-expression name global-specials nil))
 
-(defun compile-source-hir (lambda-expression name global-specials named-definition)
+(defun compile-source-hir (lambda-expression name global-specials named-definition &optional file-source-p)
   (declare (optimize (safety 3)))
   (let ((*compiling-evaluation* t))
     (compiler-source-form lambda-expression)
@@ -2024,10 +2089,10 @@ Unsupported special operators and parameter syntax signal an error."
     (dolist (variable global-specials) (compiler-variable-name variable "global special variable"))
     (if (fboundp 'ensure-compiler)
         (progn (ensure-compiler)
-          (let* ((unit (lower-source-to-hir lambda-expression name global-specials nil named-definition))
+          (let* ((unit (lower-source-to-hir lambda-expression name global-specials nil named-definition file-source-p))
                  (*hir-named-definition* named-definition))
             (optimize-hir-checked unit)))
-        (lower-source-to-hir lambda-expression name global-specials nil named-definition))))
+        (lower-source-to-hir lambda-expression name global-specials nil named-definition file-source-p))))
 
 (defun hir-refresh-predecessors (function)
   ;; Construct analysis metadata for compiler-owned or validated blocks.
@@ -2042,7 +2107,49 @@ Unsupported special operators and parameter syntax signal an error."
           (push block (hir-block-predecessors successor)) (setq previous successor)))))
   function)
 
-(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition)
+(defun hir-prune-file-write-checks (checks)
+  ;; All descendants have been lowered, including deferred local functions.
+  ;; A fresh source variable cell has only reads and writes unless lowering
+  ;; captures it. A same-function debug site can also expose a private cell.
+  (maphash
+    (lambda (function candidates)
+      (when (and (zerop (hir-function-debug-level function))
+                 (notany (lambda (block)
+                           (some (lambda (instruction)
+                                   (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume)))
+                                 (hir-block-instructions block)))
+                         (hir-function-blocks function)))
+        (let ((removed (make-hash-table :test 'eq)))
+          (dolist (candidate candidates)
+            (let* ((binding (car candidate)) (cell (hir-binding-cell binding))
+                   (producer (and cell (hir-value-producer cell))))
+              (when (and (not (hir-binding-captured-p binding))
+                         (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :cell-new)
+                         (eq (first (hir-instruction-attributes producer)) binding))
+                (let* ((primary (hir-value-producer (cdr candidate)))
+                       (group (first (hir-instruction-inputs primary)))
+                       (call (hir-value-producer group)))
+                  (destructuring-bind (environment reference value type) (hir-instruction-inputs call)
+                    (declare (ignore environment))
+                    (dolist (unused (list reference type))
+                      (setf (gethash unused removed) t (gethash (hir-value-producer unused) removed) t))
+                    (setf (gethash group removed) t
+                          ;; Keep the old call-entry observation after the RHS
+                          ;; and before the cell changes. The check took one primary.
+                          (hir-instruction-opcode call) :poll (hir-instruction-inputs call) nil
+                          (hir-instruction-output call) nil (hir-instruction-effect call) :control
+                          (hir-instruction-opcode primary) :copy (hir-instruction-inputs primary) (list value)))))))
+          (when (plusp (hash-table-count removed))
+            (flet ((removed-p (item) (gethash item removed)))
+              (dolist (block (hir-function-blocks function))
+                (setf (hir-block-instructions block) (delete-if #'removed-p (hir-block-instructions block))))
+              (setf (hir-function-values function) (delete-if #'removed-p (hir-function-values function))))
+            (loop for value in (hir-function-values function) for id from 0
+                  do (setf (hir-value-id value) id)
+                  finally (setf (hir-function-value-count function) id))))))
+    checks))
+
+(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition file-source-p)
   ;; Internal lowering stage for validated source. The full compiler follows
   ;; it with optimization; the small image emits executable HIR directly.
   (let* ((*hir-unit* (make-hir-unit-record)) (*hir-specials* global-specials)
@@ -2054,11 +2161,13 @@ Unsupported special operators and parameter syntax signal an error."
         ;; compilation establishes its own contour before emitting HIR.
         (*hir-named-definition* named-definition)
         (*hir-named-unit* (and named-definition *hir-unit*))
+        (*hir-file-write-checks* (when file-source-p (list *hir-unit*)))
         (*hir-source-path* (and (consp lambda-expression) (list lambda-expression)))
         (*hir-debug-sites* nil)
         (*hir-macro-context* (hir-import-macro-context environment nil nil)))
     (hir-lambda lambda-expression nil nil nil nil name)
     (setf (hir-unit-functions *hir-unit*) (nreverse (hir-unit-functions *hir-unit*)))
+    (when (cdr *hir-file-write-checks*) (hir-prune-file-write-checks (cdr *hir-file-write-checks*)))
     (hir-clear-source *hir-unit*)
     (dolist (function (hir-unit-functions *hir-unit*))
       (hir-refresh-predecessors function))
@@ -2072,7 +2181,7 @@ global definitions. Internal calls refer to this group's lexical definitions."
   (declare (optimize (safety 3)))
   (compiler-list-length definitions "module definitions")
   (when entriesp (compiler-list-length entry-points "module entry points"))
-  (let ((names nil) (local nil) (*hir-inline-small-functions* inline))
+  (let ((names nil) (local nil) (*hir-inline-small-functions* (when inline t)))
     (dolist (definition definitions)
       (unless (>= (compiler-list-length definition "module definition") 3)
         (compiler-input-fail "module definition" definition "expected (DEFUN name lambda-list body...)"))
@@ -2118,7 +2227,7 @@ global definitions. Internal calls refer to this group's lexical definitions."
                       (:truth 1 1 0 0) (:function-reference 0 0 1 2)
                       (:block-enter 1 1 1 1) (:block-environment 1 1 1 1)
                       (:global-read 1 1 1 1) (:global-write 2 2 1 1) (:dynamic-bind 2 2 1 1)
-                      (:environment-restore 1 1 0 0) (:values 0 nil 0 0) (:values-list 1 1 0 0)
+                      (:environment-restore 1 1 0 0) (:poll 0 0 0 0) (:values 0 nil 0 0) (:values-list 1 1 0 0)
                       (:list 0 nil 0 0) (:value-ref 1 1 1 1) (:cell-new 1 1 1 1)
                       (:cell-read 1 1 0 0) (:cell-write 2 2 0 0) (:primary 1 1 0 0) (:copy 1 1 0 0)
                       (:call 2 nil 0 1) (:control-call 4 nil 1 1) (:restart-signal 2 nil 1 1)
@@ -2272,6 +2381,9 @@ global definitions. Internal calls refer to this group's lexical definitions."
              (when (eq opcode :return)
                (unless (eq (hir-value-kind (first inputs)) :multiple)
                  (compiler-input-fail "HIR value group" opcode "return requires a multiple-value group")))
+             (when (eq opcode :poll)
+               (unless (and (null (hir-instruction-output object)) (eq (hir-instruction-effect object) :control))
+                 (compiler-input-fail "HIR poll" object "poll requires a control effect and no output")))
              (when (eq opcode :copy)
                (unless (and (hir-instruction-output object)
                             (eq (hir-value-kind (first inputs)) :single)
@@ -2287,8 +2399,9 @@ global definitions. Internal calls refer to this group's lexical definitions."
                  (compiler-input-fail "HIR environment" opcode "instruction must produce a dynamic environment")))
              (case opcode
                (:call
-                (unless (or (null attributes) (equal attributes '(:speed)))
-                  (compiler-input-fail "HIR call policy" attributes "expected NIL or (:SPEED)")))
+                (unless (or (null attributes) (equal attributes '(:speed))
+                            (and (equal attributes '(:lexical-word)) (= (length inputs) 5)))
+                  (compiler-input-fail "HIR call policy" attributes "invalid policy for these call operands")))
                ((:argument :rest-argument :dynamic-rest-argument :argument-present :check-apply-arguments :checked-argument :value-ref :capture)
                 (unless (typep (first attributes) '(unsigned-byte 32))
                   (compiler-input-fail "HIR index" attributes "expected a nonnegative 32-bit index")))

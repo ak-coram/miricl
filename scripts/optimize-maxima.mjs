@@ -8,6 +8,7 @@ import {collectCompilationStatistics, writeCompilationStatistics} from './compil
 
 const [image = 'miricl.wasm', input = 'build/maxima/maxima.wasm',
   output = 'build/maxima/maxima-optimized.wasm'] = process.argv.slice(2);
+const publishCompressed = process.env.MIRICL_PUBLISH_COMPRESSED === 'true';
 const original = await fs.readFile(input);
 const compilerImage = await fs.readFile(image);
 const stages = [];
@@ -51,7 +52,8 @@ try {
     inputSha256: createHash('sha256').update(original).digest('hex'),
     imageSha256: createHash('sha256').update(compilerImage).digest('hex'),
     outputSha256: createHash('sha256').update(bytes).digest('hex'),
-    image: measureWasm(image), output: measureWasm(output), node: process.version,
+    image: measureWasm(image, {compression: publishCompressed ? 'published' : undefined}),
+    output: measureWasm(output, {compression: publishCompressed ? 'write' : undefined}), node: process.version,
     retainedInterface: 'complete dynamic Maxima environment',
     optimizer: 'miricl-compiler:shake-file + compile-native-bundle', backend: 'native-wasm', strip: false,
   }, null, 2) + '\n');

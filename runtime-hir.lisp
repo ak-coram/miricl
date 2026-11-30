@@ -404,6 +404,7 @@
            (then (array.get $vector (call $vector-data ,(hir-field '(array.get $vector (local.get $descriptor) (i32.const 6)) 2))
              (i32.sub (local.get $a) (i32.const 1)))) (else (ref.null eq)))
          (local.get $registers) (local.get $captures) (i32.const ,(if (eq opcode :debug-step) 1 0))) effects))
+      (:poll (push #@(call $native-poll) effects))
       (:constant (setf result (hir-literal)))
       ((:argument :argument-present :rest-argument :dynamic-rest-argument)
        (setf result (native-object `(call ,(case opcode
@@ -497,7 +498,7 @@
                                :keyword-present :keyword-argument :check-keywords :truth
                                :values :values-list :list :value-ref :checked-argument
                                :cell-new :cell-read :cell-write :primary :copy :capture :closure
-                               :check-apply-list :check-apply-arguments :branch :jump :checked-jump))
+                               :check-apply-list :check-apply-arguments :branch :jump :checked-jump :poll))
         #@(call $clear-values))
       #@(br $next))))
 

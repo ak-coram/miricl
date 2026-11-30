@@ -55,7 +55,8 @@
 
 (define-runtime-function $fixed-byte-apply
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)) (externref)
-  (:locals ($spec (ref $cons)) ($field i64) ($result :nullable-object))
+  (:locals ($spec (ref $cons)) ($size :nullable-object) ($position :nullable-object)
+           ($field i64) ($field-kind i32) ($predicate i32) ($result :nullable-object))
   ;; CALL2 has checked the operands, run its checkpoint and selected the
   ;; ordinary APPLY entry. Retain APPLY0's checkpoint before the frame and
   ;; any reads of the bytespec. The admitted ID bounds the canonical lookup.
@@ -79,33 +80,31 @@
             (i31.get_s (ref.cast (ref i31) (local.get $b)))) (i32.const 0)))
           (call $clear-values)
           (return (extern.convert_any (call $cons (local.get $a) (local.get $b))))))
-      ,(wat-symbol-branch '(local.get $id) '(ldb ldb-test)
+      ,(wat-symbol-branch '(local.get $id) '(ldb ldb-test mask-field)
         (runtime-wat-sequence
-          ;; Read both live slots only after the second checkpoint. A miss
-          ;; leaves the original arguments for the signaling worker.
+          ;; Observe the live slots after the second checkpoint. A miss
+          ;; leaves the original arguments for the ordinary checked worker.
           #@(br_if $framed (i32.eqz (ref.test (ref $cons) (local.get $a))))
           #@(local.set $spec (ref.cast (ref $cons) (local.get $a)))
+          #@(local.set $size (struct.get $cons $car (local.get $spec)))
+          #@(local.set $position (struct.get $cons $cdr (local.get $spec)))
+          #@(local.set $predicate (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test))))
           #@(block $narrow-miss
-            (call $try-scalar-integer-field (local.get $b)
-              (struct.get $cons $car (local.get $spec)) (struct.get $cons $cdr (local.get $spec)))
+            (br_if $narrow-miss (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mask-field))))
+            (call $try-scalar-integer-field (local.get $b) (local.get $size) (local.get $position))
             (br_if $narrow-miss)
             (local.set $field)
             (call $clear-values)
-            (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test)))
+            (if (local.get $predicate)
               (then (return (extern.convert_any (call $bool (i64.ne (local.get $field) (i64.const 0)))))))
             (return (extern.convert_any (call $int64 (local.get $field)))))
-          ;; A narrow success never executes the width-64 checks. Admit only
-          ;; the live canonical LDB bytespec with immediate width and position.
-          #@(br_if $framed (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'ldb))))
-          #@(br_if $framed (i32.eqz (ref.eq
-            (struct.get $cons $car (local.get $spec)) (ref.i31 (i32.const 64)))))
-          #@(br_if $framed (i32.eqz (ref.eq
-            (struct.get $cons $cdr (local.get $spec)) (ref.i31 (i32.const 0)))))
-          (wat-decode-deposit-scalar '$b '$field '$framed)
-          #@(br_if $framed (i64.lt_s (local.get $field) (i64.const 0)))
-          ;; All source bits already lie within the requested low 64 bits.
+          #@(call $try-low64-integer-field (local.get $b) (local.get $size) (local.get $position))
+          #@(local.set $field-kind)
+          #@(local.set $field)
+          #@(br_if $framed (i32.eqz (local.get $field-kind)))
           #@(call $clear-values)
-          #@(return (extern.convert_any (local.get $b))))))
+          #@(return (extern.convert_any (call $low64-integer-field-value
+            (local.get $b) (local.get $field) (local.get $field-kind) (local.get $predicate)))))))
     (return_call $fixed-byte-apply-framed (local.get $name) (local.get $id) (local.get $a) (local.get $b)))
   ;; Resume the original ordinary entry after its checkpoint.
   #@(local.set $result (call $apply0-ready (local.get $name)

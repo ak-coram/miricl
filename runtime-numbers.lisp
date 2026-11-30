@@ -296,6 +296,117 @@
   ;; arithmetic, including numeric contagion and useful type conditions.
   #@(call $op (i32.const 0) (local.get $x) (ref.i31 (local.get $step))))
 
+(define-runtime-function $radix30-bignum-length (($value :object)) (i32)
+  ;; Callers exclude scalars first. Validate the object, sign and canonical
+  ;; top limb before using the backing length to size a scratch allocation.
+  #@(call $validate-bit-integer-layout (local.get $value))
+  (wat-fail-when #@(i32.ne (call $tag (local.get $value)) (i32.const 1)) :malformed-form)
+  #@(array.len (struct.get $obj $digits (ref.cast (ref $obj) (local.get $value)))))
+
+(define-runtime-function $radix30-pack
+    (($source :object) ($length i32) ($extra i32)) (:digits)
+  (:locals ($input :digits) ($scratch :digits) ($i i32) ($j i32) ($lo i32) ($hi i32))
+  ;; LENGTH comes from the checked backing above. EXTRA reserves space for
+  ;; an optional carry. Pairing also validates each limb before arithmetic.
+  ;; The scratch array is local to the arithmetic worker.
+  #@(local.set $input
+    (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $source)))))
+  #@(local.set $scratch (array.new_default $digits
+    (i32.add (i32.shr_u (i32.add (local.get $length) (i32.const 1)) (i32.const 1))
+      (local.get $extra))))
+  #@(loop $pair
+    (local.set $lo (array.get $digits (local.get $input) (local.get $i)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (local.set $hi (i32.const 0))
+    (if (i32.lt_u (local.get $i) (local.get $length))
+      (then
+        (local.set $hi (array.get $digits (local.get $input) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+    (if (i32.gt_u (i32.or (local.get $lo) (local.get $hi)) (i32.const 32767))
+      (then
+        ;; Report the actual bad limb without exposing its malformed bigint to
+        ;; Lisp condition printers. Negative i32 digits also fail the check.
+        (call $type-fail
+          (call $int (select (local.get $lo) (local.get $hi)
+            (i32.gt_u (local.get $lo) (i32.const 32767))))
+          (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
+            (call $cons (ref.i31 (i32.const 0)) (call $cons (ref.i31 (i32.const 32767)) (ref.null eq))))
+          (i32.const ,(runtime-error-code :expected-designator)))
+        (unreachable)))
+    (array.set $digits (local.get $scratch) (local.get $j)
+      (i32.or (local.get $lo) (i32.shl (local.get $hi) (i32.const 15))))
+    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+    (br_if $pair (i32.lt_u (local.get $i) (local.get $length))))
+  #@(local.get $scratch))
+
+(define-runtime-function $radix30-box
+    (($scratch :digits) ($length i32) ($sign i32) ($wide i32)) (:object)
+  (:locals ($result :digits) ($last i32) ($head i32) ($length15 i32)
+           ($i i32) ($j i32) ($digit i32))
+  ;; Allocate the exact number of base-2^15 limbs for the ordinary boxer.
+  ;; LENGTH excludes any private high carry slot.
+  #@(block $trimmed
+    (loop $trim
+      (local.set $last (i32.sub (local.get $length) (i32.const 1)))
+      (local.set $head (array.get $digits (local.get $scratch) (local.get $last)))
+      (br_if $trimmed (i32.or (local.get $head) (i32.eqz (local.get $last))))
+      (local.set $length (local.get $last))
+      (br $trim)))
+  #@(local.set $length15 (i32.sub (i32.shl (local.get $length) (i32.const 1))
+    (i32.lt_u (local.get $head) (i32.const 32768))))
+  #@(local.set $result (array.new_default $digits (local.get $length15)))
+  #@(loop $pair
+    (local.set $digit (array.get $digits (local.get $scratch) (local.get $i)))
+    (array.set $digits (local.get $result) (local.get $j)
+      (i32.and (local.get $digit) (i32.const 32767)))
+    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+    (if (i32.lt_u (local.get $j) (local.get $length15))
+      (then
+        (array.set $digits (local.get $result) (local.get $j)
+          (i32.shr_u (local.get $digit) (i32.const 15)))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $pair (i32.lt_u (local.get $i) (local.get $length))))
+  #@(return_call $integer-normalized (local.get $sign) (local.get $result) (local.get $wide)))
+
+(define-runtime-function $radix30-multiply
+    (($a :object) ($b :object) ($na i32) ($nb i32)) (:object)
+  (:locals ($left :digits) ($right :digits) ($product :digits)
+           ($i i32) ($j i32) ($k i32) ($size i32)
+           ($factor i64) ($mid i64) ($carry i64))
+  ;; An aliased square can reuse the checked operand snapshot. The product
+  ;; always has its own backing.
+  #@(local.set $left (call $radix30-pack (local.get $a) (local.get $na) (i32.const 0)))
+  #@(local.set $right (if (result (ref $digits)) (ref.eq (local.get $a) (local.get $b))
+    (then (local.get $left))
+    (else (call $radix30-pack (local.get $b) (local.get $nb) (i32.const 0)))))
+  #@(local.set $na (array.len (local.get $left)))
+  #@(local.set $nb (array.len (local.get $right)))
+  #@(local.set $size (i32.add (local.get $na) (local.get $nb)))
+  #@(local.set $product (array.new_default $digits (local.get $size)))
+  #@(loop $row
+    (local.set $factor (i64.extend_i32_u (array.get $digits (local.get $left) (local.get $i))))
+    (local.set $j (i32.const 0))
+    (local.set $carry (i64.const 0))
+    (loop $column
+      (local.set $k (i32.add (local.get $i) (local.get $j)))
+      ;; (B-1)^2 + 2*(B-1) = B^2-1, where B = 2^30.
+      (local.set $mid (i64.add (i64.add (local.get $carry)
+        (i64.extend_i32_u (array.get $digits (local.get $product) (local.get $k))))
+        (i64.mul (local.get $factor)
+          (i64.extend_i32_u (array.get $digits (local.get $right) (local.get $j))))))
+      (array.set $digits (local.get $product) (local.get $k)
+        (i32.and (i32.wrap_i64 (local.get $mid)) (i32.const 1073741823)))
+      (local.set $carry (i64.shr_u (local.get $mid) (i64.const 30)))
+      (local.set $j (i32.add (local.get $j) (i32.const 1)))
+      (br_if $column (i32.lt_u (local.get $j) (local.get $nb))))
+    (array.set $digits (local.get $product) (i32.add (local.get $i) (local.get $nb))
+      (i32.wrap_i64 (local.get $carry)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $row (i32.lt_u (local.get $i) (local.get $na))))
+  #@(return_call $radix30-box (local.get $product) (local.get $size)
+    (i32.mul (call $value-n (local.get $a)) (call $value-n (local.get $b))) (i32.const 1)))
+
 (define-runtime-function $imul
     (($a :object) ($b :object))
     (:object)
@@ -325,6 +436,21 @@
         (then (local.set $product64 (i64.mul (local.get $av) (local.get $bv)))
           (return (call $box-int64 (select (i64.sub (i64.const 0) (local.get $product64))
             (local.get $product64) (local.get $negative))))))))
+  #@(block $narrow-multiply
+    (br_if $narrow-multiply (i32.or (call $scalar-integer-p (local.get $a))
+                                  (call $scalar-integer-p (local.get $b))))
+    (local.set $na (call $radix30-bignum-length (local.get $a)))
+    (local.set $nb (call $radix30-bignum-length (local.get $b)))
+    ;; Converting each operand pays off for sufficiently large, balanced
+    ;; products. 15..256 narrow limbs bound the inner work to 128 by 128
+    ;; wide limbs between existing caller checkpoints.
+    (br_if $narrow-multiply
+      (i32.or (i32.gt_u (i32.sub (local.get $na) (i32.const 15)) (i32.const 241))
+              (i32.gt_u (i32.sub (local.get $nb) (i32.const 15)) (i32.const 241))))
+    (br_if $narrow-multiply
+      (i32.or (i32.gt_u (local.get $na) (i32.shl (local.get $nb) (i32.const 1)))
+              (i32.gt_u (local.get $nb) (i32.shl (local.get $na) (i32.const 1)))))
+    (return_call $radix30-multiply (local.get $a) (local.get $b) (local.get $na) (local.get $nb)))
   #@(local.set $na (call $integer-length (ref.as_non_null (local.get $a))))
   #@(local.set $nb (call $integer-length (ref.as_non_null (local.get $b))))
   ;; Hoist representation checks and scalar magnitudes out of the limb loop.
@@ -361,21 +487,139 @@
   #@(call $wide-integer (i32.mul (call $value-n (local.get $a)) (call $value-n (local.get $b)))
         (local.get $digits)))
 
-(define-runtime-function $idiv
-    (($a :object) ($b :object))
+(define-runtime-function $radix30-normalize
+    (($scratch :digits) ($length i32) ($shift i32)) (i32)
+  (:locals ($i i32) ($carry i32) ($digit i32) ($unshift i32))
+  #@(local.set $unshift (i32.sub (i32.const 30) (local.get $shift)))
+  #@(loop $digit
+    (local.set $digit (array.get $digits (local.get $scratch) (local.get $i)))
+    (array.set $digits (local.get $scratch) (local.get $i)
+      (i32.or (i32.and (i32.shl (local.get $digit) (local.get $shift)) (i32.const 1073741823))
+        (local.get $carry)))
+    (local.set $carry (i32.shr_u (local.get $digit) (local.get $unshift)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $digit (i32.lt_u (local.get $i) (local.get $length))))
+  #@(local.get $carry))
+
+(define-runtime-function $radix30-remainder
+    (($a :object) ($b :object) ($na i32) ($nb i32)) (:object :object)
+  (:locals ($u :digits) ($v :digits) ($i i32) ($j i32) ($k i32) ($high i32)
+           ($shift i32) ($unshift i32) ($carry i32) ($borrow i32)
+           ($digit i32) ($difference i32) ($top i64) ($next i64) ($trial i64) ($rest i64) ($mid i64))
+  ;; The dividend is larger, both magnitudes are canonical and the divisor
+  ;; has at least eight wide digits. The dividend has an extra carry slot.
+  #@(local.set $u (call $radix30-pack (local.get $a) (local.get $na) (i32.const 1)))
+  #@(local.set $v (call $radix30-pack (local.get $b) (local.get $nb) (i32.const 0)))
+  #@(local.set $na (i32.sub (array.len (local.get $u)) (i32.const 1)))
+  #@(local.set $nb (array.len (local.get $v)))
+  #@(local.set $shift (i32.sub
+    (i32.clz (array.get $digits (local.get $v) (i32.sub (local.get $nb) (i32.const 1)))) (i32.const 2)))
+  #@(local.set $unshift (i32.sub (i32.const 30) (local.get $shift)))
+  #@(array.set $digits (local.get $u) (local.get $na)
+    (call $radix30-normalize (local.get $u) (local.get $na) (local.get $shift)))
+  #@(drop (call $radix30-normalize (local.get $v) (local.get $nb) (local.get $shift)))
+  #@(local.set $top (i64.extend_i32_u
+    (array.get $digits (local.get $v) (i32.sub (local.get $nb) (i32.const 1)))))
+  #@(local.set $next (i64.extend_i32_u
+    (array.get $digits (local.get $v) (i32.sub (local.get $nb) (i32.const 2)))))
+  #@(local.set $j (i32.sub (local.get $na) (local.get $nb)))
+  #@(loop $quotient-limb
+    (local.set $high (i32.add (local.get $j) (local.get $nb)))
+    (local.set $mid (i64.or
+      (i64.shl (i64.extend_i32_u (array.get $digits (local.get $u) (local.get $high))) (i64.const 30))
+      (i64.extend_i32_u (array.get $digits (local.get $u) (i32.sub (local.get $high) (i32.const 1))))))
+    (local.set $trial (i64.div_u (local.get $mid) (local.get $top)))
+    (if (i64.ge_u (local.get $trial) (i64.const 1073741824))
+      (then (local.set $trial (i64.const 1073741823))))
+    (local.set $rest (i64.sub (local.get $mid) (i64.mul (local.get $trial) (local.get $top))))
+    (block $estimated (loop $estimate
+      (br_if $estimated (i64.ge_u (local.get $rest) (i64.const 1073741824)))
+      (br_if $estimated (i64.le_u (i64.mul (local.get $trial) (local.get $next))
+        (i64.or (i64.shl (local.get $rest) (i64.const 30))
+          (i64.extend_i32_u (array.get $digits (local.get $u) (i32.sub (local.get $high) (i32.const 2)))))))
+      (local.set $trial (i64.sub (local.get $trial) (i64.const 1)))
+      (local.set $rest (i64.add (local.get $rest) (local.get $top)))
+      (br $estimate)))
+    (local.set $i (i32.const 0))
+    (local.set $carry (i32.const 0))
+    (local.set $borrow (i32.const 0))
+    (loop $subtract
+      (local.set $k (i32.add (local.get $j) (local.get $i)))
+      (local.set $mid (i64.add (i64.mul (local.get $trial)
+        (i64.extend_i32_u (array.get $digits (local.get $v) (local.get $i))))
+        (i64.extend_i32_u (local.get $carry))))
+      (local.set $difference (i32.sub (i32.sub (array.get $digits (local.get $u) (local.get $k))
+        (i32.and (i32.wrap_i64 (local.get $mid)) (i32.const 1073741823))) (local.get $borrow)))
+      (array.set $digits (local.get $u) (local.get $k)
+        (i32.and (local.get $difference) (i32.const 1073741823)))
+      (local.set $carry (i32.wrap_i64 (i64.shr_u (local.get $mid) (i64.const 30))))
+      (local.set $borrow (i32.lt_s (local.get $difference) (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $subtract (i32.lt_u (local.get $i) (local.get $nb))))
+    (local.set $difference (i32.sub (i32.sub (array.get $digits (local.get $u) (local.get $high))
+      (local.get $carry)) (local.get $borrow)))
+    (array.set $digits (local.get $u) (local.get $high)
+      (i32.and (local.get $difference) (i32.const 1073741823)))
+    (if (i32.lt_s (local.get $difference) (i32.const 0))
+      (then
+        (local.set $i (i32.const 0))
+        (local.set $carry (i32.const 0))
+        (loop $add-back
+          (local.set $k (i32.add (local.get $j) (local.get $i)))
+          (local.set $digit (i32.add (i32.add (array.get $digits (local.get $u) (local.get $k))
+            (array.get $digits (local.get $v) (local.get $i))) (local.get $carry)))
+          (array.set $digits (local.get $u) (local.get $k) (i32.and (local.get $digit) (i32.const 1073741823)))
+          (local.set $carry (i32.shr_u (local.get $digit) (i32.const 30)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $add-back (i32.lt_u (local.get $i) (local.get $nb))))
+        (array.set $digits (local.get $u) (local.get $high)
+          (i32.and (i32.add (array.get $digits (local.get $u) (local.get $high))
+            (local.get $carry)) (i32.const 1073741823)))))
+    (local.set $j (i32.sub (local.get $j) (i32.const 1)))
+    (br_if $quotient-limb (i32.ge_s (local.get $j) (i32.const 0))))
+  #@(local.set $i (i32.const 0))
+  #@(loop $unnormalize
+    (array.set $digits (local.get $u) (local.get $i)
+      (i32.and (i32.or (i32.shr_u (array.get $digits (local.get $u) (local.get $i)) (local.get $shift))
+        (i32.shl (array.get $digits (local.get $u) (i32.add (local.get $i) (i32.const 1)))
+          (local.get $unshift))) (i32.const 1073741823)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $unnormalize (i32.lt_u (local.get $i) (local.get $nb))))
+  #@(ref.i31 (i32.const 0))
+  #@(call $radix30-box (local.get $u) (local.get $nb) (i32.const 1) (i32.const 0)))
+
+(define-runtime-function $idiv-magnitudes
+    (($a :object) ($b :object) ($quotient i32))
     (:object :object)
-  (:locals ($q :digits) ($av i64) ($bv i64)
+  (:locals ($q (ref null $digits)) ($av i64) ($bv i64)
            ($u :digits) ($v :digits) ($remainder :digits)
            ($i i32) ($j i32) ($n i32) ($shift i32) ($carry i32) ($borrow i32)
            ($top i32) ($next i32) ($trial i32) ($rest i32) ($product i32) ($difference i32)
            ($lo i32) ($hi i32) ($mid i32))
-  (wat-fail-when #@(i32.eqz (call $value-n (local.get $b))) :division-by-zero)
+  ;; The divisor is nonzero. Callers discarding the quotient receive an
+  ;; immediate zero in its place, without constructing its magnitude.
   #@(if (i32.and (call $scalar-integer-p (local.get $a)) (call $scalar-integer-p (local.get $b)))
     (then
       (local.set $av (call $magnitude64 (local.get $a)))
       (local.set $bv (call $magnitude64 (local.get $b)))
-      (return (call $uint64 (i64.div_u (local.get $av) (local.get $bv)))
+      (return (if (result (ref eq)) (local.get $quotient)
+                (then (call $uint64 (i64.div_u (local.get $av) (local.get $bv))))
+                (else (ref.i31 (i32.const 0))))
               (call $uint64 (i64.rem_u (local.get $av) (local.get $bv))))))
+  #@(block $narrow-remainder
+    (br_if $narrow-remainder (local.get $quotient))
+    (br_if $narrow-remainder (i32.or (call $scalar-integer-p (local.get $a))
+                                   (call $scalar-integer-p (local.get $b))))
+    (local.set $i (call $radix30-bignum-length (local.get $a)))
+    (local.set $n (call $radix30-bignum-length (local.get $b)))
+    ;; A greater canonical limb count proves a greater magnitude. The
+    ;; divisor limit and 2:1 ratio bound scratch and long-division work.
+    (br_if $narrow-remainder
+      (i32.gt_u (i32.sub (local.get $n) (i32.const 15)) (i32.const 241)))
+    (br_if $narrow-remainder
+      (i32.or (i32.le_u (local.get $i) (local.get $n))
+              (i32.gt_u (local.get $i) (i32.shl (local.get $n) (i32.const 1)))))
+    (return_call $radix30-remainder (local.get $a) (local.get $b) (local.get $i) (local.get $n)))
   #@(local.set $i (call $integer-length (ref.as_non_null (local.get $a))))
   ;; Most quotients and GCD steps fit two base-2^15 limbs. Avoid allocating
   ;; trial products for their quotient digits.
@@ -386,23 +630,30 @@
         (i32.shl (call $digit (local.get $a) (i32.const 1)) (i32.const 15))))
       (local.set $hi (i32.or (call $digit (local.get $b) (i32.const 0))
         (i32.shl (call $digit (local.get $b) (i32.const 1)) (i32.const 15))))
-      (return (call $int (i32.div_u (local.get $lo) (local.get $hi)))
+      (return (if (result (ref eq)) (local.get $quotient)
+                (then (call $int (i32.div_u (local.get $lo) (local.get $hi))))
+                (else (ref.i31 (i32.const 0))))
         (call $int (i32.rem_u (local.get $lo) (local.get $hi))))))
   #@(local.set $mid (call $cmpabs (local.get $a) (local.get $b)))
   #@(if (i32.le_s (local.get $mid) (i32.const 0))
     (then
-      (if (i32.eqz (local.get $mid)) (then (return (call $int (i32.const 1)) (call $int (i32.const 0)))))
-      (return (call $int (i32.const 0)) (call $iabs (local.get $a)))))
-  #@(local.set $q (array.new_default $digits (local.get $i)))
+      (if (i32.eqz (local.get $mid)) (then (return (ref.i31 (local.get $quotient)) (ref.i31 (i32.const 0)))))
+      (return (ref.i31 (i32.const 0)) (call $iabs (local.get $a)))))
+  #@(if (local.get $quotient)
+    (then (local.set $q (array.new_default $digits (local.get $i)))))
   #@(if (i32.eq (call $integer-length (ref.as_non_null (local.get $b))) (i32.const 1))
     (then
       (local.set $lo (call $digit (local.get $b) (i32.const 0)))
       (block $done (loop $limb (br_if $done (i32.eqz (local.get $i)))
         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
         (local.set $mid (i32.or (i32.shl (local.get $hi) (i32.const 15)) (call $digit (local.get $a) (local.get $i))))
-        (array.set $digits (local.get $q) (local.get $i) (i32.div_u (local.get $mid) (local.get $lo)))
+        (if (local.get $quotient)
+          (then (array.set $digits (local.get $q) (local.get $i) (i32.div_u (local.get $mid) (local.get $lo)))))
         (local.set $hi (i32.rem_u (local.get $mid) (local.get $lo))) (br $limb)))
-      (return (call $integer (i32.const 1) (local.get $q)) (call $int (local.get $hi)))))
+      (return (if (result (ref eq)) (local.get $quotient)
+                (then (call $integer (i32.const 1) (ref.as_non_null (local.get $q))))
+                (else (ref.i31 (i32.const 0))))
+        (call $int (local.get $hi)))))
   ;; Knuth's normalized long division in base 2^15. All products fit u32;
   ;; quotient estimation and correction mutate only these fresh scratch arrays.
   #@(local.set $n (call $integer-length (ref.as_non_null (local.get $b))))
@@ -464,7 +715,8 @@
       (i32.and (local.get $difference) (i32.const 32767)))
     (if (i32.lt_s (local.get $difference) (i32.const 0))
       (then
-        (local.set $trial (i32.sub (local.get $trial) (i32.const 1)))
+        (if (local.get $quotient)
+          (then (local.set $trial (i32.sub (local.get $trial) (i32.const 1)))))
         (local.set $i (i32.const 0)) (local.set $carry (i32.const 0))
         (loop $add-back
           (local.set $mid (i32.add (i32.add (array.get $digits (local.get $u)
@@ -478,7 +730,8 @@
         (array.set $digits (local.get $u) (i32.add (local.get $j) (local.get $n))
           (i32.and (i32.add (array.get $digits (local.get $u) (i32.add (local.get $j) (local.get $n)))
             (local.get $carry)) (i32.const 32767)))))
-    (array.set $digits (local.get $q) (local.get $j) (local.get $trial))
+    (if (local.get $quotient)
+      (then (array.set $digits (local.get $q) (local.get $j) (local.get $trial))))
     (local.set $j (i32.sub (local.get $j) (i32.const 1)))
     (br_if $quotient-limb (i32.ge_s (local.get $j) (i32.const 0))))
   #@(local.set $remainder (array.new_default $digits (local.get $n)))
@@ -490,8 +743,20 @@
           (i32.sub (i32.const 15) (local.get $shift)))) (i32.const 32767)))
     (local.set $i (i32.add (local.get $i) (i32.const 1)))
     (br_if $unnormalize (i32.lt_u (local.get $i) (local.get $n))))
-  #@(call $integer (i32.const 1) (local.get $q))
+  #@(if (result (ref eq)) (local.get $quotient)
+    (then (call $integer (i32.const 1) (ref.as_non_null (local.get $q))))
+    (else (ref.i31 (i32.const 0))))
   #@(call $integer (i32.const 1) (local.get $remainder)))
+
+(define-runtime-function $idiv (($a :object) ($b :object)) (:object :object)
+  (wat-fail-when #@(i32.eqz (call $value-n (local.get $b))) :division-by-zero)
+  #@(return_call $idiv-magnitudes (local.get $a) (local.get $b) (i32.const 1)))
+
+(define-runtime-function $irem-magnitude (($a :object) ($b :object)) (:object)
+  (:locals ($remainder :object))
+  #@(call $idiv-magnitudes (local.get $a) (local.get $b) (i32.const 0))
+  #@(local.set $remainder) #@(drop)
+  #@(local.get $remainder))
 
 (define-runtime-function $quotient
     (($a :object) ($b :object))
@@ -507,7 +772,7 @@
   #@(local.set $b (call $iabs (local.get $b)))
   #@(block $done (loop $next
     (br_if $done (i32.eqz (call $value-n (local.get $b))))
-    (call $idiv (local.get $a) (local.get $b)) (local.set $r) (drop)
+    (local.set $r (call $irem-magnitude (local.get $a) (local.get $b)))
     (local.set $a (local.get $b)) (local.set $b (local.get $r)) (br $next)))
   #@(local.get $a))
 
@@ -523,8 +788,10 @@
   ($cmpabs)
   ($addabs)
   ($iadd) ($isub) ($bignum-step) ($number-step)
+  ($radix30-bignum-length) ($radix30-pack) ($radix30-box) ($radix30-multiply)
+  ($radix30-normalize) ($radix30-remainder)
   ($imul)
-  ($idiv)
+  ($idiv-magnitudes) ($idiv) ($irem-magnitude)
   ($quotient)
   ($gcd))
 
