@@ -212,11 +212,14 @@
 
 (defun core-struct-functions (name id fields)
   (let* ((types (mapcar (lambda (field) (car (last field))) fields))
-         ;; Executable proof hints are process-local. Immutable fields are
-         ;; constructor arguments, so merely omitting CORE-SET is insufficient.
+         ;; Executable proof hints and generated selectors are process-local.
+         ;; Immutable fields are constructor arguments, so merely omitting
+         ;; CORE-SET is insufficient.
          (transient (loop for field in fields collect
-                      (and (string-equal name '$native-direct-code)
-                           (string-equal (second field) '$call-proof))))
+                      (or (and (string-equal name '$native-direct-code)
+                               (string-equal (second field) '$call-proof))
+                          (and (string-equal name '$generic-discriminator)
+                               (string-equal (second field) '$selector)))))
          (value `(ref.cast (ref ,name) (any.convert_extern (local.get $object))))
          (signature (map 'string (lambda (type)
                       (let ((code (core-field-code (core-unmut type))))
@@ -224,8 +227,9 @@
     `((func (export ,(format nil "core-read:~D:~A" id signature))
         (param $object externref) (result ,@(mapcar (lambda (type) (core-external-type (core-unmut type))) types))
         ,@(loop for field in types for hidden in transient for index from 0
-                collect (if hidden (core-field-default (core-unmut field))
-                            (core-field-read (core-unmut field) `(struct.get ,name ,index ,value)))))
+                collect (core-field-read (core-unmut field)
+                          (if hidden (core-field-default (core-unmut field))
+                              `(struct.get ,name ,index ,value)))))
       (func (export ,(format nil "core-new:~D" id))
         ,@(loop for field in types for index from 0 unless (core-mut-p field)
                 collect `(param ,(core-field-variable index) ,(core-external-type field)))

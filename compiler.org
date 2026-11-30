@@ -1721,14 +1721,17 @@ packet and method context construction when it needs neither. Unknown keys,
 classes and changed protocol state reenter live dispatch with the evaluated
 operands.
 
-When a generic has several warmed resident rows and the native compiler is
-ready, general application can generate a discriminator over the known
-classes and positive identity EQL operands. The generated Common Lisp
-function returns the backing entry as a hint. The runtime invokes it through
-ordinary application and checks the live cache state and nominated key
-before entering the effective method with the original arguments. A bounded
-process-local registry holds these selectors for their owning history and
-protocol epoch. The fixed ready shortcut can still commit directly.
+The default applicability method can generate a native dispatcher from a
+bounded generic function definition. It computes class ranks from the live
+class precedence lists and checks EQL specializers against the actual
+operands. It uses the generic function's argument precedence order to sort
+applicable methods, including on argument classes it has never seen. The
+runtime checks operand representations before entering the dispatcher and
+revalidates the discriminator, epochs and operand observations after it
+returns. Applicability and effective-method caches memoize selection
+independently. Each default discriminator owns one process-local generation
+record for its current definitions and protocol. Image saving omits that
+record.
 
 Owned metadata can cache normalized method keyword lists and validated
 generic property-spine shape. Queries preserve live METHOD-LAMBDA-LIST

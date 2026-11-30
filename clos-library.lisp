@@ -16,6 +16,7 @@
 (defparameter %cache-permitted t)
 (defparameter %standard-dispatch-protocols nil)
 (defparameter %compiling-effective-function nil)
+(defvar %generated-dispatch-observation nil)
 
 (defun %remove (item items)
   ;; A generic function can have thousands of methods. Keep removal on the
@@ -959,12 +960,28 @@
 (defun %insert-method (gf method sorted args)
   (if (or (not sorted) (%more-specific gf method (car sorted) args))
       (cons method sorted) (cons (car sorted) (%insert-method gf method (cdr sorted) args))))
+(defun %generated-dispatch-key-ready-p (observation key mode)
+  (or (null observation)
+      (and (not (eq observation t))
+           (%%generic-dispatch-metadata 12 observation (cons key mode)))))
+(defun %generated-dispatch-current-p (observation gf args discriminator version token protocol)
+  (if (and observation (not (eq observation t)))
+      (%%generic-dispatch-metadata 13 observation
+        (vector gf args discriminator version token protocol))
+      (eq discriminator (%get gf :discriminating-function))))
 (defun %compute-applicable (gf args)
   (%%check-generic-arity (%get gf :lambda-list) args)
   (let* ((version %dispatch-version) (token (%get gf :cache-token))
-         (key (unless %booting (nth-value 0 (%dispatch-key gf args))))
+         (key nil) (mode 0)
          (cache (unless %booting (%get gf :applicable-cache)))
-         (methods (%get gf :methods)) (result nil))
+         (handoff (and %generated-dispatch-observation
+                       (eq gf (car %generated-dispatch-observation))
+                       (eq args (cadr %generated-dispatch-observation))
+                       %generated-dispatch-observation))
+         (generated nil) (observation nil) (methods nil) (result nil))
+    (unless %booting
+      (multiple-value-bind (computed flags) (%dispatch-key gf args)
+        (setq key computed mode flags)))
     ;; This caches only the intrinsic selection, inside the default protocol
     ;; method. User COMPUTE-APPLICABLE-METHODS methods still run on every call.
     ;; The existing dispatch key includes classes and relevant EQL identities.
@@ -975,10 +992,28 @@
               (let ((entry (pop entries)))
                 (when (and (eq token (cadr entry)) (%key-equal key (caddr entry)))
                   (return-from %compute-applicable (copy-list (%nth 3 entry)))))))))
-    (%%while methods
-      (let ((method (pop methods)))
-        (when (%applicable method args) (setq result (%insert-method gf method result args)))))
-    (when (and (not %booting) (= version %dispatch-version)
+    (let ((discriminator (%get gf :discriminating-function))
+          (protocol (%%invalidate-slot-access)))
+      (setq generated (unless %booting (%%generic-dispatch-metadata 11 gf args))
+            observation (if (consp generated) (car generated) generated))
+      (when observation
+        (%%check-generic-arity (%get gf :lambda-list) args))
+      (if (and (consp generated)
+               (%generated-dispatch-current-p observation gf args discriminator version token protocol))
+          (setq result (cdr generated))
+          (progn
+            (when observation (setq observation t))
+            (setq methods (%get gf :methods))
+            (%%while methods
+              (let ((method (pop methods)))
+                (when (%applicable method args)
+                  (setq result (%insert-method gf method result args))))))))
+    ;; Only the matching invocation owns this observation. Public callers
+    ;; continue to receive just a fresh method list.
+    (when (and handoff observation) (rplacd (cdr handoff) observation))
+    (when (and (not %booting)
+               (%generated-dispatch-key-ready-p observation key mode)
+               (= version %dispatch-version)
                (eq token (%get gf :cache-token)))
       ;; Bound polymorphic histories, and keep caller-owned result lists apart
       ;; from the cache so destructive inspection cannot corrupt future calls.
@@ -1239,40 +1274,69 @@
       (let ((%compiling-effective-function t))
         (miricl-compiler:compile-native form))
       (%interpret-generated-function form)))
-(defun %compile-recent-discriminator (entries mode)
-  ;; The runtime supplies a bounded snapshot of the actual resident history
-  ;; entries. The generated function only compares the projected tuple and
-  ;; returns an entry identity. Application proves the selected row afresh.
+(defun %dispatch-match-before-p (left right)
+  (let ((left (cdr left)) (right (cdr right)))
+    (%%while left
+      (unless (= (car left) (car right))
+        (return-from %dispatch-match-before-p (< (car left) (car right))))
+      (setq left (cdr left) right (cdr right))))
+  nil)
+(defun %insert-dispatch-match (match sorted)
+  (if (or (not sorted) (%dispatch-match-before-p match (car sorted)))
+      (cons match sorted)
+      (cons (car sorted) (%insert-dispatch-match match (cdr sorted)))))
+
+(defun %compile-method-discriminator (gf)
+  ;; Limit generated work by the definition's shape. No previous dispatch
+  ;; result is required. Each rank is relative to the actual argument's CPL.
   (unless (and (not %booting) (not %compiling-effective-function)
                (boundp 'miricl-compiler::*compiler-state*)
                (eq miricl-compiler::*compiler-state* :ready)
                (miricl-compiler::compiler-primitive 21 nil))
-    (return-from %compile-recent-discriminator nil))
-  (let ((cases nil) (count (logand mode 7)))
-    (when (> count 4) (return-from %compile-recent-discriminator nil))
-    (unless (<= 2 (%proper-list-length entries "resident generic dispatch entries") 8)
-      (return-from %compile-recent-discriminator nil))
-    (dolist (entry entries)
-      (when (and (= 6 (%proper-list-length entry "generic dispatch entry"))
-                 (= mode (fourth entry)))
-        (let ((key (second entry)) (tests nil) (positive t))
-          (when (<= (%proper-list-length key "generic dispatch key") 8)
-            (dotimes (offset count)
-              (let ((position (- count offset 1)))
-                (when (logbitp (+ 4 position) mode)
-                  (when (logbitp (+ 8 position) mode)
-                    (let ((specializer (pop key)))
-                      (if specializer
-                          (push (list 'eq (list 'svref '%tuple (+ 4 position))
-                                      (%quote (%get specializer :object))) tests)
-                          (setq positive nil))))
-                  (push (list 'eq (list 'svref '%tuple position) (%quote (pop key))) tests))))
-            (when (and positive (null key))
-              (push (list (cons 'and tests) (%quote entry)) cases))))))
-    (when (cdr cases)
-      (%compile-generated-function
-        (list 'lambda '(%tuple) '(declare (type simple-vector %tuple) (optimize (debug 0)))
-              (cons 'cond (nreverse cases)))))))
+    (return-from %compile-method-discriminator nil))
+  (let* ((%compiling-effective-function t)
+         (methods (%get gf :methods)) (required (%required (%get gf :lambda-list)))
+         (count (length required)) (precedence (%get gf :argument-precedence-order))
+         (ranks nil) (bindings nil) (cases nil))
+    (unless (and (<= 1 count 4)
+                 (<= 2 (%proper-list-length methods "generic function methods") 12)
+                 (= (%proper-list-length precedence "argument precedence order") count))
+      (return-from %compile-method-discriminator nil))
+    (setq precedence (%map (lambda (parameter) (%position parameter required)) precedence))
+    (when (some (lambda (index) (>= index count)) precedence)
+      (return-from %compile-method-discriminator nil))
+    (dolist (method methods)
+      (let ((specializers (%get method :specializers)) (keys nil))
+        (unless (= (%proper-list-length specializers "method specializers") count)
+          (return-from %compile-method-discriminator nil))
+        (dolist (index precedence)
+          (let* ((specializer (%nth index specializers))
+                 (key (list index specializer))
+                 (name (cdr (assoc key ranks :test #'equal))))
+            (unless name
+              (setq name (gensym))
+              (push (cons key name) ranks)
+              (push (list name
+                      (cond ((%classp specializer)
+                             (list 'position (%quote specializer) (list 'svref '%tuple (+ index count))))
+                            ((%instancep specializer (find-class 'eql-specializer))
+                             (list 'if (list 'eql (list 'svref '%tuple index)
+                                              (%quote (%get specializer :object))) -1))
+                            (t (return-from %compile-method-discriminator nil))))
+                    bindings))
+            (push name keys)))
+        (setq keys (reverse keys))
+        (push (list 'when (cons 'and keys)
+                (list 'setq '%methods
+                  (list '%insert-dispatch-match (list* 'list (%quote method) keys) '%methods)))
+              cases)))
+    (let ((function (miricl-compiler:compile-native
+                      (list 'lambda '(%tuple)
+                            '(declare (type simple-vector %tuple)
+                                      (optimize (debug 0) (speed 3) (safety 0) (space 0)))
+                            (list* 'let (cons '(%methods nil) (nreverse bindings))
+                              (append (nreverse cases) '((cons t (%map 'car %methods)))))))))
+      (cons count function))))
 
 (defun %compile-effective-function (gf form)
   (if (%dispatch-cache-permitted-p gf) (%compile-generated-function form) (%interpret-generated-function form)))
@@ -1295,7 +1359,8 @@
   (if (%member (%get gf :name) '(compute-applicable-methods compute-effective-method compute-discriminating-function))
       (let ((methods (%compute-applicable gf args)))
         (%around gf (%qualified methods :around) methods (or context args)))
-      (let ((key nil) (mode 0) (cache nil) (function nil) (version %dispatch-version)
+      (let ((key nil) (mode 0) (cache nil) (function nil) (version %dispatch-version) (observation nil)
+            (discriminator (%get gf :discriminating-function))
             (slot-token (%%invalidate-slot-access))
             (token (%get gf :cache-token)) (cache-permitted (%dispatch-cache-permitted-p gf)))
         (when (and (%get gf :slot-cache-dependent)
@@ -1310,7 +1375,12 @@
               (when (and (= (car entry) %dispatch-version) (%key-equal key (cadr entry)))
                 (setq function (caddr entry))))))
         (unless function
-          (let ((methods (compute-applicable-methods gf args)))
+          (let* ((handoff (list gf args))
+                 (methods (let ((%generated-dispatch-observation handoff))
+                            (compute-applicable-methods gf args))))
+            (setq observation (cddr handoff))
+            (unless (%generated-dispatch-current-p observation gf args discriminator version token slot-token)
+              (return-from %invoke-effective (%dispatch-generic gf args)))
             (unless methods (return-from %invoke-effective (apply 'no-applicable-method gf (%context-rest args 0))))
             ;; Distinct class keys can select the same ordered method list.
             ;; Reuse its executable plan instead of expanding it again.
@@ -1323,7 +1393,11 @@
                       (setq function (caddr entry)))))))
             (unless function
               (setq function (%make-effective-function gf methods args)))
-            (when (and cache-permitted (= version %dispatch-version)
+            (unless (%generated-dispatch-current-p observation gf args discriminator version token slot-token)
+              (return-from %invoke-effective (%dispatch-generic gf args)))
+            (when (and cache-permitted
+                       (%generated-dispatch-key-ready-p observation key mode)
+                       (= version %dispatch-version)
                        (eq slot-token (%%invalidate-slot-access))
                        (eq token (%get gf :cache-token)))
               (when (%get (car methods) :accessor-slot)
@@ -1332,6 +1406,8 @@
               (let ((old (%get gf :cache)))
                 (when (and old (not (= (car (car old)) %dispatch-version))) (setq old nil))
                 (setf (%get gf :cache) (cons (list version key function mode methods slot-token) old))))))
+        (unless (%generated-dispatch-current-p observation gf args discriminator version token slot-token)
+          (return-from %invoke-effective (%dispatch-generic gf args)))
         (if context (%apply-effective function context) (funcall function args)))))
 (defun %expand-effective-form (gf form)
   (cond ((not (= (%%tag form) 7)) form)
