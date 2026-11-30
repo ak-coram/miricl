@@ -93,6 +93,15 @@
 (defun (setf compiler-value) (value name)
   (setf (symbol-value (compiler-symbol name)) value))
 
+(defun prepare-compiler-host ()
+  ;; Clysm's non-SBCL host code uses SYSTEM to look for existing infinity
+  ;; constants and SYS to read the host environment. The browser worker has
+  ;; no process environment. Clysm defines the target constants separately.
+  (unless (find-package "SYSTEM")
+    (let ((system (make-package "SYSTEM" :nicknames '("SYS") :use nil)))
+      (setf (symbol-function (intern "%GETENV" system))
+            (lambda (name) (declare (ignore name)) nil)))))
+
 (defun start (&key (root #p"/clysm/") (output #p"/clysm.wasm"))
   "Schedule the source-only bootstrap. Use a fresh MIRICL instance to restart."
   (when *started*
@@ -102,6 +111,7 @@
          (runtime (read-source-list (merge-pathnames "tools/runtime-files.lisp" *root*))))
     (unless (and (null (pathname-name *root*)) (null (pathname-type *root*)))
       (error "Clysm source root must name a directory: ~S." root))
+    (prepare-compiler-host)
     (setf *tasks*
           (append (mapcar (lambda (file) (list :load file)) compiler)
                   (list (list :reset))

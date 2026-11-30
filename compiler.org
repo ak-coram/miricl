@@ -1721,17 +1721,19 @@ packet and method context construction when it needs neither. Unknown keys,
 classes and changed protocol state reenter live dispatch with the evaluated
 operands.
 
-The default applicability method can generate a native dispatcher from a
-bounded generic function definition. It computes class ranks from the live
-class precedence lists and checks EQL specializers against the actual
-operands. It uses the generic function's argument precedence order to sort
-applicable methods, including on argument classes it has never seen. The
-runtime checks operand representations before entering the dispatcher and
-revalidates the discriminator, epochs and operand observations after it
-returns. Applicability and effective-method caches memoize selection
-independently. Each default discriminator owns one process-local generation
-record for its current definitions and protocol. Image saving omits that
-record.
+On an applicability-cache miss, the default protocol can use a shared
+native selector for a bounded set of methods and required arguments.
+The selector ranks methods by the live class precedence lists and EQL
+specializers in the generic function's argument precedence order. It
+reads the live definitions on each miss, including for classes that
+have never been seen at that generic function. The selector checks
+representations and finalized class state before ranking. Calls that
+need class finalization or exceed its work bounds use the ordinary
+applicability method. The runtime rechecks the discriminator, epochs
+and operand observations before publishing or invoking an effective
+plan. Applicability and effective-method caches memoize selection
+independently. The shared selector ships as runtime code and receives
+its input from the current definitions after image restore.
 
 Owned metadata can cache normalized method keyword lists and validated
 generic property-spine shape. Queries preserve live METHOD-LAMBDA-LIST

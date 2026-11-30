@@ -1,5 +1,5 @@
 // Diagnostic workload, not a demo conformance test. No Lisp evaluation probes.
-// node mcclim/profile.mjs [packaged-site] [output-prefix] [cpu-phase=input]
+// node mcclim/profile.mjs [packaged-site] [output-prefix] [cpu-phase=input] [input-rounds=1]
 // Sample one phase, requesting a stop after one second. Long deep-stack profiles
 // can retain huge call trees and disturb the application being measured.
 import fs from 'node:fs/promises';
@@ -11,10 +11,16 @@ import {spawn} from 'node:child_process';
 const site = path.resolve(process.argv[2] ?? 'build/mcclim/site');
 const output = process.argv[3] ?? 'mcclim/build/performance';
 const cpuPhase = process.argv[4] ?? 'input';
+const rounds = Number(process.argv[5] ?? 1);
+const memoryLimitMiB = Number(process.env.MIRICL_MCCLIM_PROFILE_RSS_MIB ?? 512);
 if (!['input', 'startup', 'open', 'none'].includes(cpuPhase))
   throw new Error('CPU phase must be input, startup, open or none.');
+if (!Number.isSafeInteger(rounds) || rounds < 1)
+  throw new Error('Input rounds must be a positive integer.');
+if (!Number.isSafeInteger(memoryLimitMiB) || memoryLimitMiB < 1)
+  throw new Error('The profiler RSS budget must be a positive integer in MiB.');
 const samplingIntervalUs = 10000, profileWindowMs = 1000;
-const memoryLimitBytes = 512 * 1024 * 1024;
+const memoryLimitBytes = memoryLimitMiB * 1024 * 1024;
 await fs.mkdir(path.dirname(output), {recursive: true});
 const server = http.createServer(async (request, response) => {
   try {
@@ -74,7 +80,7 @@ const memoryWatch = process.platform === 'linux' ? setInterval(async () => {
     }
     report.peakRssBytes = Math.max(report.peakRssBytes ?? 0, rss);
     if (rss > memoryLimitBytes) {
-      fail(new Error('Profiler exceeded its 512 MiB process-tree RSS budget.'));
+      fail(new Error(`Profiler exceeded its ${memoryLimitMiB} MiB process-tree RSS budget.`));
       for (const pid of owned) {
         try {process.kill(pid, 'SIGTERM');} catch (error) {if (error.code !== 'ESRCH') throw error;}
       }
@@ -127,7 +133,7 @@ function instrument() {
       stats.count++;
       if (name === 'fillText') {
         p.firstPaint ??= start; p.lastPaint = start;
-        p.labels.push({text: String(args[0]), canvas: this.canvas,
+        p.labels.push({time: start, text: String(args[0]), canvas: this.canvas,
           x: args[1], y: args[2], width: Reflect.apply(measure, this, [String(args[0])]).width,
           height: Number(this.font.match(/([0-9.]+)px/)?.[1] ?? 12),
           align: this.textAlign, matrix: this.getTransform()});
@@ -197,6 +203,7 @@ try {
   const delta = (after, before = {}) => Object.fromEntries(Object.entries(after).map(([key, value]) =>
     [key, typeof value === 'number' ? value - (before[key] ?? 0) : delta(value, before[key])]));
   async function profile(name, work) {
+    const startedPhase = performance.now();
     if (name === cpuPhase) {
       await command('Profiler.start');
       const started = performance.now();
@@ -217,7 +224,7 @@ try {
       }
     } else await work();
     const current = await snapshot();
-    report.phases[name] = {...current,
+    report.phases[name] = {...current, wallMs: performance.now() - startedPhase,
       bridge: delta(current.bridge, previous?.bridge),
       canvas: delta(current.canvas, previous?.canvas),
       modules: delta(current.modules, previous?.modules),
@@ -254,13 +261,21 @@ try {
       && performance.now()-mcclimProfile.lastPaint>1000`, 'Calculator painting');
   });
   await profile('input', async () => {
-    for (const label of ['7', '+', '8', '=']) {
-      const started = await click(label);
-      await new Promise(resolve => setTimeout(resolve, 650));
-      const result = await js(`(()=>{
-        const paints=mcclimProfile.presents.filter(e=>e.time>${started});
-        return {firstPresentMs:paints[0]?.time-${started},lastPresentMs:paints.at(-1)?.time-${started}};})()`);
-      report.input.push({label, ...result}); console.log('input', label, result);
+    for (let round = 1; round <= rounds; round++) {
+      if (round > 1) {
+        await click('AC');
+        await new Promise(resolve => setTimeout(resolve, 650));
+      }
+      for (const label of ['7', '+', '8', '=']) {
+        const started = await click(label);
+        await new Promise(resolve => setTimeout(resolve, 650));
+        const result = await js(`(()=>{
+          const paints=mcclimProfile.presents.filter(e=>e.time>${started});
+          const display=mcclimProfile.labels.find(e=>e.time>${started} && e.text==='15');
+          return {firstPresentMs:paints[0]?.time-${started},lastPresentMs:paints.at(-1)?.time-${started},
+            displayedResultMs:display ? display.time-${started} : null};})()`);
+        report.input.push({round, label, ...result}); console.log('input', round, label, result);
+      }
     }
   });
   report.exceptions = exceptions;

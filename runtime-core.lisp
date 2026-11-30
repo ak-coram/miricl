@@ -212,14 +212,11 @@
 
 (defun core-struct-functions (name id fields)
   (let* ((types (mapcar (lambda (field) (car (last field))) fields))
-         ;; Executable proof hints and generated selectors are process-local.
-         ;; Immutable fields are constructor arguments, so merely omitting
-         ;; CORE-SET is insufficient.
+         ;; Executable proof hints are process-local. Immutable fields are
+         ;; constructor arguments, so merely omitting CORE-SET is insufficient.
          (transient (loop for field in fields collect
-                      (or (and (string-equal name '$native-direct-code)
-                               (string-equal (second field) '$call-proof))
-                          (and (string-equal name '$generic-discriminator)
-                               (string-equal (second field) '$selector)))))
+                      (and (string-equal name '$native-direct-code)
+                           (string-equal (second field) '$call-proof))))
          (value `(ref.cast (ref ,name) (any.convert_extern (local.get $object))))
          (signature (map 'string (lambda (type)
                       (let ((code (core-field-code (core-unmut type))))

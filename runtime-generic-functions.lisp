@@ -6,7 +6,7 @@
   (wat-fail-when #@(i32.ne (call $tag (local.get $function)) (i32.const 8)) :malformed-form)
   #@(struct.new $generic-discriminator (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (struct.get $obj $f (ref.cast (ref $obj) (local.get $function))) (ref.null $digits)
-    (local.get $function) (ref.null eq) (ref.null eq) (local.get $gf) (ref.null $objects)))
+    (local.get $function) (ref.null eq) (ref.null eq) (local.get $gf)))
 
 (defparameter *generic-property-cache-keys*
   '(:discriminating-function :cache :lambda-list :methods :cache-protocol :name :eql-dispatch-profile :cache-token
@@ -677,11 +677,11 @@
            ($properties :nullable-object) ($length :nullable-object))
   #@(local.set $selector (call $natural-count (local.get $selector-value)))
   #@(if (i32.eq (local.get $selector) (i32.const 11))
-    (then (return_call $generic-generated-methods (local.get $object) (local.get $extra))))
+    (then (return_call $generic-native-methods (local.get $object) (local.get $extra))))
   #@(if (i32.eq (local.get $selector) (i32.const 12))
-    (then (return (call $bool (call $generic-generated-key-ready-p (local.get $object) (local.get $extra))))))
+    (then (return (call $bool (call $generic-selection-key-ready-p (local.get $object) (local.get $extra))))))
   #@(if (i32.eq (local.get $selector) (i32.const 13))
-    (then (return (call $bool (call $generic-generated-selection-current-p (local.get $object) (local.get $extra))))))
+    (then (return (call $bool (call $generic-selection-current-p (local.get $object) (local.get $extra))))))
   #@(if (i32.eqz (local.get $selector))
     (then
       ;; The proper-list check already computes the count. Retain it instead
@@ -1140,22 +1140,22 @@
 
 ;; A projection is private to the applicability operation. Metadata bridge
 ;; callers still supply checked objects and must never reach unchecked reads.
-(define-runtime-function $generic-generated-projection-count (($tuple (ref $vector))) (i32)
+(define-runtime-function $generic-selection-projection-count (($tuple (ref $vector))) (i32)
   (:locals ($size i32))
   #@(local.set $size (call $vector-shape-length (local.get $tuple)))
-  #@(if (i32.or (i32.gt_u (local.get $size) (i32.const 8))
-        (i32.and (local.get $size) (i32.const 1)))
+  #@(if (i32.or (i32.gt_u (local.get $size) (i32.const 12))
+        (i32.rem_u (local.get $size) (i32.const 3)))
     (then (return (i32.const -1))))
-  #@(i32.shr_u (local.get $size) (i32.const 1)))
+  #@(i32.div_u (local.get $size) (i32.const 3)))
 
-(define-runtime-function $generic-generated-operands-current-p
+(define-runtime-function $generic-selection-operands-current-p
     (($observation :nullable-object) ($args :nullable-object)) (i32)
   (:locals ($tuple (ref $vector)) ($count i32) ($index i32) ($object :nullable-object)
            ($cpl :nullable-object))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $observation))))
     (local.set $tuple (ref.cast (ref $vector) (local.get $observation)))
-    (local.set $count (call $generic-generated-projection-count (local.get $tuple)))
+    (local.set $count (call $generic-selection-projection-count (local.get $tuple)))
     (br_if $miss (i32.lt_s (local.get $count) (i32.const 0)))
     (loop $compare
       (if (i32.eq (local.get $index) (local.get $count)) (then (return (i32.const 1))))
@@ -1170,7 +1170,7 @@
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $compare)))
   #@(i32.const 0))
 
-(define-runtime-function $generic-generated-selection-current-p
+(define-runtime-function $generic-selection-current-p
     (($observation :nullable-object) ($state :nullable-object)) (i32)
   (:locals ($expected (ref $vector)) ($gf :nullable-object) ($info :nullable-object)
            ($root :nullable-object) ($field :nullable-object))
@@ -1203,17 +1203,17 @@
     (br_if $miss (ref.is_null (local.get $field)))
     (br_if $miss (i32.eqz (ref.eq (call $car (local.get $field))
       (array.get $vector (local.get $expected) (i32.const 4)))))
-    (return (call $generic-generated-operands-current-p (local.get $observation)
+    (return (call $generic-selection-operands-current-p (local.get $observation)
       (array.get $vector (local.get $expected) (i32.const 1)))))
   #@(i32.const 0))
 
 ;; Compare a proposed cache key with the selector's original operand
 ;; projection. Reading current classes here would permit an ABA mutation to
 ;; associate a selection made for a different class with the old key.
-(define-runtime-function $generic-generated-key-ready-p
+(define-runtime-function $generic-selection-key-ready-p
     (($observation :nullable-object) ($key-mode :nullable-object)) (i32)
   (:locals ($tuple (ref $vector)) ($count i32) ($position i32) ($mode i32)
-           ($key :nullable-object) ($item :nullable-object) ($proof :nullable-object))
+           ($key :nullable-object) ($item :nullable-object))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $observation))))
     (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key-mode))))
@@ -1222,7 +1222,7 @@
     (local.set $mode (i31.get_s (ref.cast (ref i31) (local.get $item))))
     (br_if $miss (i32.gt_u (local.get $mode) (i32.const 4095)))
     (local.set $tuple (ref.cast (ref $vector) (local.get $observation)))
-    (local.set $count (call $generic-generated-projection-count (local.get $tuple)))
+    (local.set $count (call $generic-selection-projection-count (local.get $tuple)))
     (local.set $position (i32.and (local.get $mode) (i32.const 7)))
     (br_if $miss (i32.ne (local.get $count) (local.get $position)))
     (local.set $key (call $car (local.get $key-mode)))
@@ -1234,17 +1234,9 @@
           (if (i32.and (local.get $mode) (i32.shl (i32.const 256) (local.get $position)))
             (then
               (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
-              (local.set $item (call $car (local.get $key)))
-              (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $item))))
-              (br_if $miss (i32.eqz (call $lisp-value-p (local.get $item))))
-              (br_if $miss (i32.ne (call $tag (local.get $item)) (i32.const 23)))
-              (local.set $proof (call $call-next-property-cell
-                (struct.get $obj $b (ref.cast (ref $obj) (local.get $item))) ,(clos-library-reference :object)))
-              (br_if $miss (ref.is_null (local.get $proof)))
-              ;; Negative or numerically equal distinct EQL keys cannot use
-              ;; this bounded check and simply leave the caches alone.
-              (br_if $miss (i32.eqz (ref.eq (call $car (local.get $proof))
-                (array.get $vector (local.get $tuple) (local.get $position)))))
+              (br_if $miss (i32.eqz (ref.eq (call $car (local.get $key))
+                (array.get $vector (local.get $tuple)
+                  (i32.add (i32.shl (local.get $count) (i32.const 1)) (local.get $position))))))
               (local.set $key (call $cdr (local.get $key)))))
           (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
           (local.set $item (array.get $vector (local.get $tuple) (i32.add (local.get $count) (local.get $position))))
@@ -1254,113 +1246,174 @@
       (br $keys)))
   #@(i32.const 0))
 
-;; Generation depends on the default discriminator, method definitions and
-;; protocol epoch. The record stores a checked required count and native
-;; worker, or NIL while a generation attempt is in flight or unsuccessful.
-(define-runtime-function $generic-generated-methods
+;; CPL scans are bounded by $dispatch-ready-cpl. Return -1 for a mismatch
+;; and -2 for a specializer that requires the ordinary applicability path.
+(define-runtime-function $generic-specializer-rank
+    (($specializer :nullable-object) ($argument :nullable-object) ($cpl :nullable-object)) (i32)
+  (:locals ($properties :nullable-object) ($cell :nullable-object) ($rank i32) ($tag i32))
+  #@(if (i32.eqz (ref.test (ref $obj) (local.get $specializer))) (then (return (i32.const -2))))
+  #@(if (i32.ne (call $tag (local.get $specializer)) (i32.const 23)) (then (return (i32.const -2))))
+  #@(local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $specializer))))
+  #@(if (ref.is_null (call $call-next-property (local.get $properties) ,(clos-library-reference :class-metaobject)))
+    (then
+      (local.set $cell (call $named-class ,(clos-library-reference 'eql-specializer)))
+      (if (ref.is_null (local.get $cell)) (then (return (i32.const -2))))
+      (if (i32.eqz (ref.eq (call $dispatch-class-known (local.get $specializer)) (local.get $cell)))
+        (then (return (i32.const -2))))
+      (local.set $cell (call $call-next-property-cell (local.get $properties) ,(clos-library-reference :object)))
+      (if (ref.is_null (local.get $cell)) (then (return (i32.const -2))))
+      (local.set $cell (call $car (local.get $cell)))
+      (if (i32.eqz (call $lisp-value-p (local.get $cell))) (then (return (i32.const -2))))
+      (if (ref.eq (local.get $argument) (local.get $cell)) (then (return (i32.const 0))))
+      (local.set $tag (call $tag (local.get $argument)))
+      (if (i32.ne (local.get $tag) (call $tag (local.get $cell))) (then (return (i32.const -1))))
+      ;; Ratio and complex comparisons can traverse arbitrary-precision limbs.
+      (if (i32.or (i32.eq (local.get $tag) (i32.const 2)) (i32.eq (local.get $tag) (i32.const 5)))
+        (then (return (i32.const -2))))
+      (return (select (i32.const 0) (i32.const -1) (call $eql (local.get $argument) (local.get $cell))))))
+  #@(local.set $rank (i32.const 1))
+  #@(loop $classes
+    (if (ref.is_null (local.get $cpl)) (then (return (i32.const -1))))
+    (if (ref.eq (local.get $specializer) (call $car (local.get $cpl))) (then (return (local.get $rank))))
+    (local.set $cpl (call $cdr (local.get $cpl)))
+    (local.set $rank (i32.add (local.get $rank) (i32.const 1))) (br $classes))
+  #@(i32.const -2))
+
+;; A single native worker reads live method definitions and ranks the
+;; applicable methods. No compilation, generated code, or retained selector
+;; is required for an unobserved argument class.
+(define-runtime-function $generic-native-methods
     (($gf :nullable-object) ($args :nullable-object)) (:nullable-object)
-  (:locals ($info (ref $obj)) ($discriminator (ref $generic-discriminator))
-           ($owner :nullable-object) ($root :nullable-object) ($owned :nullable-object)
-           ($token :nullable-object) ($version :nullable-object) ($protocol :nullable-object)
-           ($record (ref null $objects)) ($current (ref null $objects)) ($count i32)
-           ($code :nullable-object) ($builder :nullable-object) ($result :nullable-object)
-           ($scan :nullable-object) ($object :nullable-object) ($cpl :nullable-object)
-           ($index i32) ($attempted i32) ($tuple (ref $vector)))
+  (:locals ($info :nullable-object) ($root :nullable-object) ($discriminator :nullable-object)
+           ($methods :nullable-object) ($method :nullable-object) ($specs :nullable-object)
+           ($order :nullable-object) ($required :nullable-object) ($scan :nullable-object)
+           ($name :nullable-object) ($seen i32) ($shifts i32) ($count i32) ($size i32)
+           ($tuple (ref $vector)) ($ranks (ref $objects)) ($hits i32)
+           ($index i32) ($position i32) ($offset i32) ($rank i32) ($score i32)
+           ($argument :nullable-object) ($cpl :nullable-object) ($result :nullable-object)
+           ($specializer :nullable-object) ($eql-key :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
-    (br_if $miss (ref.is_null (table.get $native-services (i32.const 0))))
-    (br_if $miss (i32.eqz (ref.is_null (call $symbol-value ,(clos-library-reference '%compiling-effective-function)))))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $gf))))
     (br_if $miss (i32.ne (call $tag (local.get $gf)) (i32.const 8)))
     (br_if $miss (i32.ne (call $value-n (local.get $gf)) (i32.const 2147483645)))
-    (local.set $owner (struct.get $obj $a (ref.cast (ref $obj) (local.get $gf))))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $owner))))
-    (br_if $miss (i32.ne (call $tag (local.get $owner)) (i32.const 23)))
-    (local.set $info (ref.cast (ref $obj) (local.get $owner)))
-    (local.set $owned (struct.get $obj $c (local.get $info)))
-    (br_if $miss (ref.is_null (local.get $owned)))
-    (local.set $root (struct.get $obj $b (local.get $info)))
-    (local.set $owner (call $call-next-property (local.get $root) ,(clos-library-reference :discriminating-function)))
-    (br_if $miss (i32.eqz (ref.test (ref $generic-discriminator) (local.get $owner))))
-    (local.set $discriminator (ref.cast (ref $generic-discriminator) (local.get $owner)))
-    (br_if $miss (i32.eqz (ref.eq (struct.get $generic-discriminator $owner (local.get $discriminator))
-      (local.get $gf))))
-    (local.set $token (call $call-next-property (local.get $root) ,(clos-library-reference :cache-token)))
-    (br_if $miss (ref.is_null (local.get $token)))
-    (local.set $version (call $symbol-value ,(clos-library-reference '%dispatch-version)))
-    (local.set $protocol (global.get $slot-access-token))
-    (block $ready
-      (local.set $record (struct.get $generic-discriminator $selector (local.get $discriminator)))
-      (if (i32.eqz (ref.is_null (local.get $record)))
-        (then
-          (local.set $current (ref.as_non_null (local.get $record)))
-          (br_if $ready (i32.and
-            (ref.eq (local.get $token) (array.get $objects (local.get $current) (i32.const 0)))
-            (i32.and
-              (ref.eq (local.get $version) (array.get $objects (local.get $current) (i32.const 1)))
-              (ref.eq (local.get $protocol) (array.get $objects (local.get $current) (i32.const 2))))))
-          (struct.set $generic-discriminator $selector (local.get $discriminator) (ref.null $objects))))
-      (br_if $miss (i32.eqz (call $boundp ,(clos-library-reference 'miricl-compiler::*compiler-state*))))
-      (br_if $miss (i32.eqz (ref.eq (call $symbol-value ,(clos-library-reference 'miricl-compiler::*compiler-state*))
-        ,(clos-library-reference :ready))))
-      (local.set $builder (call $function-binding ,(clos-library-reference '%compile-method-discriminator)))
-      (br_if $miss (ref.is_null (local.get $builder)))
-      (local.set $current (array.new_fixed $objects 5 (local.get $token) (local.get $version)
-        (local.get $protocol) (ref.null eq) (ref.null eq)))
-      (struct.set $generic-discriminator $selector (local.get $discriminator) (local.get $current))
-      (local.set $attempted (i32.const 1))
-      (local.set $result (call $apply (local.get $builder) (array.new_fixed $objects 1 (local.get $gf))))
-      (br_if $miss (i32.eqz (ref.eq (local.get $current)
-        (struct.get $generic-discriminator $selector (local.get $discriminator)))))
-      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $result))))
-      (local.set $object (call $car (local.get $result)))
-      (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $object))))
-      (local.set $count (i31.get_s (ref.cast (ref i31) (local.get $object))))
-      (br_if $miss (i32.gt_u (local.get $count) (i32.const 4)))
-      (local.set $code (call $cdr (local.get $result)))
-      (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $code))))
-      (array.set $objects (local.get $current) (i32.const 3) (local.get $object))
-      (array.set $objects (local.get $current) (i32.const 4) (local.get $code)))
-    (local.set $code (array.get $objects (local.get $current) (i32.const 4)))
-    (br_if $miss (ref.is_null (local.get $code)))
-    (local.set $count (i31.get_s (ref.cast (ref i31)
-      (array.get $objects (local.get $current) (i32.const 3)))))
-    ;; Supply actual arguments and their finalized CPLs. Bounded checked
-    ;; reads precede the unchecked compiled worker.
-    (local.set $tuple (call $vector-allocate (i32.mul (local.get $count) (i32.const 2))))
-    (local.set $scan (local.get $args))
+    (local.set $info (struct.get $obj $a (ref.cast (ref $obj) (local.get $gf))))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $info))))
+    (br_if $miss (i32.ne (call $tag (local.get $info)) (i32.const 23)))
+    (br_if $miss (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $info)))))
+    (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))))
+    (local.set $discriminator (call $call-next-property (local.get $root) ,(clos-library-reference :discriminating-function)))
+    (br_if $miss (i32.eqz (ref.test (ref $generic-discriminator) (local.get $discriminator))))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $generic-discriminator $owner
+      (ref.cast (ref $generic-discriminator) (local.get $discriminator))) (local.get $gf))))
+    (local.set $methods (call $call-next-property (local.get $root) ,(clos-library-reference :methods)))
+    (local.set $scan (local.get $methods))
+    (block $counted (loop $count-methods
+      (br_if $counted (ref.is_null (local.get $scan)))
+      (br_if $miss (i32.eq (local.get $size) (i32.const 12)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $size (i32.add (local.get $size) (i32.const 1)))
+      (local.set $scan (call $cdr (local.get $scan))) (br $count-methods)))
+    (br_if $miss (i32.lt_u (local.get $size) (i32.const 2)))
+    (local.set $order (call $call-next-property (local.get $root) ,(clos-library-reference :argument-precedence-order)))
+    (local.set $count (call $call-next-small-list-count (local.get $order)))
+    (br_if $miss (i32.gt_u (i32.sub (local.get $count) (i32.const 1)) (i32.const 3)))
+    (local.set $required (call $call-next-property (local.get $root) ,(clos-library-reference :lambda-list)))
+    ;; Map each required parameter to its lexicographic digit. Four
+    ;; seven-bit ranks, including the leading EQL rank, fit in an i31.
+    (local.set $index (local.get $count))
+    (block $ordered (loop $precedence
+      (br_if $ordered (i32.eqz (local.get $index)))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $name (call $car (local.get $order)))
+      (local.set $order (call $cdr (local.get $order)))
+      (local.set $scan (local.get $required))
+      (local.set $position (i32.const 0))
+      (block $found (loop $find
+        (br_if $miss (i32.eq (local.get $position) (local.get $count)))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+        (br_if $found (ref.eq (local.get $name) (call $car (local.get $scan))))
+        (local.set $scan (call $cdr (local.get $scan)))
+        (local.set $position (i32.add (local.get $position) (i32.const 1))) (br $find)))
+      (local.set $offset (i32.shl (i32.const 1) (local.get $position)))
+      (br_if $miss (i32.and (local.get $seen) (local.get $offset)))
+      (local.set $seen (i32.or (local.get $seen) (local.get $offset)))
+      (local.set $shifts (i32.or (local.get $shifts)
+        (i32.shl (i32.mul (local.get $index) (i32.const 7)) (i32.mul (local.get $position) (i32.const 5)))))
+      (br $precedence)))
+    (local.set $tuple (call $vector-allocate (i32.mul (local.get $count) (i32.const 3))))
     (block $projected (loop $project
       (br_if $projected (i32.eq (local.get $index) (local.get $count)))
-      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
-      (local.set $object (call $car (local.get $scan)))
-      (local.set $cpl (call $dispatch-ready-cpl (local.get $object)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $args))))
+      (local.set $argument (call $car (local.get $args)))
+      (local.set $cpl (call $dispatch-ready-cpl (local.get $argument)))
       (br_if $miss (ref.is_null (local.get $cpl)))
-      (array.set $vector (local.get $tuple) (local.get $index) (local.get $object))
+      (array.set $vector (local.get $tuple) (local.get $index) (local.get $argument))
       (array.set $vector (local.get $tuple) (i32.add (local.get $index) (local.get $count)) (local.get $cpl))
-      (local.set $scan (call $cdr (local.get $scan)))
+      (local.set $args (call $cdr (local.get $args)))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $project)))
-    (local.set $attempted (i32.const 1))
-    (local.set $result (call $apply (local.get $code) (array.new_fixed $objects 1 (local.get $tuple))))
-    ;; Both generation and application may poll. A method list is usable only
-    ;; while the discriminator, definition epoch, and operand facts agree.
-    (br_if $miss (i32.eqz (ref.eq (local.get $protocol) (global.get $slot-access-token))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $version)
-      (call $symbol-value ,(clos-library-reference '%dispatch-version)))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $info)
-      (struct.get $obj $a (ref.cast (ref $obj) (local.get $gf))))))
-    (br_if $miss (ref.is_null (struct.get $obj $c (local.get $info))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $root) (struct.get $obj $b (local.get $info)))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $discriminator)
-      (call $call-next-property (local.get $root) ,(clos-library-reference :discriminating-function)))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $token)
-      (call $call-next-property (local.get $root) ,(clos-library-reference :cache-token)))))
-    (br_if $miss (i32.eqz (call $generic-generated-operands-current-p (local.get $tuple) (local.get $args))))
-    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $result))))
-    (br_if $miss (i32.eqz (ref.eq (call $car (local.get $result)) (call $symbol (i32.const 1)))))
-    (return (call $cons (local.get $tuple) (call $cdr (local.get $result)))))
-  ;; NIL means no yielding action occurred. T marks a yielding action whose
-  ;; projection cannot authenticate either selection cache's earlier key.
-  #@(call $bool (local.get $attempted)))
+    (local.set $ranks (array.new_default $objects (i32.mul (local.get $size) (i32.const 2))))
+    (block $ranked (loop $each
+      (br_if $ranked (ref.is_null (local.get $methods)))
+      (local.set $method (call $car (local.get $methods)))
+      (local.set $methods (call $cdr (local.get $methods)))
+      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $method))))
+      (br_if $miss (i32.ne (call $tag (local.get $method)) (i32.const 23)))
+      (local.set $specs (call $call-next-property
+        (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))) ,(clos-library-reference :specializers)))
+      (br_if $miss (i32.ne (call $call-next-small-list-count (local.get $specs)) (local.get $count)))
+      (local.set $index (i32.const 0))
+      (local.set $score (i32.const 0))
+      (block $scored (loop $specializers
+        (br_if $scored (i32.eq (local.get $index) (local.get $count)))
+        (local.set $specializer (call $car (local.get $specs)))
+        (local.set $rank (call $generic-specializer-rank (local.get $specializer)
+          (array.get $vector (local.get $tuple) (local.get $index))
+          (array.get $vector (local.get $tuple) (i32.add (local.get $index) (local.get $count)))))
+        (br_if $miss (i32.eq (local.get $rank) (i32.const -2)))
+        ;; Include matches from otherwise inapplicable methods. The key
+        ;; describes the argument's EQL profile, even for a negative match.
+        (if (i32.eqz (local.get $rank))
+          (then
+            (local.set $offset (i32.add (i32.shl (local.get $count) (i32.const 1)) (local.get $index)))
+            (local.set $eql-key (array.get $vector (local.get $tuple) (local.get $offset)))
+            (br_if $miss (i32.and (i32.eqz (ref.is_null (local.get $eql-key)))
+              (i32.eqz (ref.eq (local.get $eql-key) (local.get $specializer)))))
+            (array.set $vector (local.get $tuple) (local.get $offset) (local.get $specializer))))
+        ;; Continue validating later specializers even after a mismatch.
+        (if (i32.lt_s (local.get $rank) (i32.const 0))
+          (then (local.set $score (i32.const -1)))
+          (else (local.set $score (i32.or (local.get $score)
+            (i32.shl (local.get $rank) (i32.and (i32.const 31)
+              (i32.shr_u (local.get $shifts) (i32.mul (local.get $index) (i32.const 5)))))))))
+        (local.set $specs (call $cdr (local.get $specs)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $specializers)))
+      (if (i32.ge_s (local.get $score) (i32.const 0))
+        (then
+          ;; Store least-specific first. Inserting before equal scores here
+          ;; preserves the definition list's order in the final result.
+          (local.set $index (local.get $hits))
+          (block $placed (loop $insert
+            (br_if $placed (i32.eqz (local.get $index)))
+            (local.set $position (i32.sub (local.get $index) (i32.const 2)))
+            (local.set $rank (i31.get_s (ref.cast (ref i31) (array.get $objects (local.get $ranks) (local.get $position)))))
+            (br_if $placed (i32.gt_s (local.get $rank) (local.get $score)))
+            (array.set $objects (local.get $ranks) (local.get $index) (ref.i31 (local.get $rank)))
+            (array.set $objects (local.get $ranks) (i32.add (local.get $index) (i32.const 1))
+              (array.get $objects (local.get $ranks) (i32.add (local.get $position) (i32.const 1))))
+            (local.set $index (local.get $position)) (br $insert)))
+          (array.set $objects (local.get $ranks) (local.get $index) (ref.i31 (local.get $score)))
+          (array.set $objects (local.get $ranks) (i32.add (local.get $index) (i32.const 1)) (local.get $method))
+          (local.set $hits (i32.add (local.get $hits) (i32.const 2)))))
+      (br $each)))
+    (local.set $offset (i32.const 0))
+    (block $assembled (loop $result-list
+      (br_if $assembled (i32.eq (local.get $offset) (local.get $hits)))
+      (local.set $result (call $cons (array.get $objects (local.get $ranks) (i32.add (local.get $offset) (i32.const 1)))
+        (local.get $result)))
+      (local.set $offset (i32.add (local.get $offset) (i32.const 2))) (br $result-list)))
+    (return (call $cons (local.get $tuple) (local.get $result))))
+  #@(ref.null eq))
 
 (define-runtime-function $generic-apply (($gf :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($function :nullable-object) ($cache :nullable-object) ($entry :nullable-object)
@@ -1809,8 +1862,8 @@
   #@(global $generic-metadata-proof (mut (ref null eq)) (ref.null eq))
   ($generic-metadata-properties)
   ($generic-recent-invoke-ready)
-  ($generic-generated-projection-count) ($generic-generated-operands-current-p) ($generic-generated-selection-current-p)
-  ($generic-generated-key-ready-p) ($generic-generated-methods)
+  ($generic-selection-projection-count) ($generic-selection-operands-current-p) ($generic-selection-current-p)
+  ($generic-selection-key-ready-p) ($generic-specializer-rank) ($generic-native-methods)
   ($generic-dispatch-metadata-function) ($generic-dispatch-metadata-call) ($generic-dispatch-metadata-value) ($generic-dispatch-invalid)
   ($dispatch-eql-key-cl) ($generic-fixed-arity-cl) ($generic-cache-permitted-cl) ($generic-key-match-cl)
   #@(type $method-context (sub final $obj (struct

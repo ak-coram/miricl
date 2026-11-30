@@ -1,4 +1,4 @@
-;;;; Live discriminator selection across a lazy condition-class callback.
+;;;; Live discriminator selection across class and effective-method callbacks.
 (in-package :miricl-compiler)
 
 (setq *compile-evaluations* nil)
@@ -55,4 +55,29 @@
                    (equal (funcall driver ordinary) '(:new nil :discriminator))))))
      (setq *soundness-discriminator-current-armed* nil)
      (when hook (remove-method #'miricl-mop:finalize-inheritance hook)))))
+
+(defgeneric soundness-discriminator-effective (object))
+(defmethod soundness-discriminator-effective ((object integer))
+  (declare (ignore object))
+  (values :old :integer))
+(defmethod soundness-discriminator-effective ((object symbol))
+  (declare (ignore object))
+  (values :old :symbol))
+(defvar *soundness-discriminator-effective-calls* 0)
+
+(let ((hook nil) (*soundness-discriminator-effective-calls* 0))
+  (unwind-protect
+       (progn
+         (setq hook
+               (eval '(defmethod miricl-mop:compute-effective-method :around
+                          ((generic (eql #'soundness-discriminator-effective)) combination methods)
+                        (declare (ignore combination methods))
+                        (incf *soundness-discriminator-effective-calls*)
+                        (miricl-mop:set-funcallable-instance-function
+                         generic (lambda (object) (values :new object)))
+                        (call-next-method))))
+         (assert (equal (multiple-value-list (soundness-discriminator-effective 42)) '(:new 42)))
+         (assert (= *soundness-discriminator-effective-calls* 1))
+         (assert (equal (multiple-value-list (soundness-discriminator-effective :later)) '(:new :later))))
+    (when hook (remove-method #'miricl-mop:compute-effective-method hook))))
 (values)

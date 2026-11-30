@@ -402,13 +402,21 @@ if (process.argv[3]) {
   });
   try {
     await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('WASI background output timed out.')), 10000);
+      // Wasmtime may compile the component before it reaches the REPL.
+      // Time idle delivery only once the REPL is waiting for this input.
+      let submitted = false;
+      timer = setTimeout(() => reject(new Error('WASI REPL startup timed out.')), 30000);
       child.stdout.on('data', data => {
         output += data;
+        if (!submitted && output.includes('miricl> ')) {
+          submitted = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => reject(new Error('WASI background output timed out.')), 10000);
+          child.stdin.write('(progn (miricl-threads:make-thread (lambda () (sleep 0.01) (format t "IDLE-WORKER-PASSED~%"))) (values))\n');
+        }
         if (output.includes('IDLE-WORKER-PASSED')) resolve();
       });
       child.stderr.on('data', data => {diagnostics += data;});
-      child.stdin.write('(progn (miricl-threads:make-thread (lambda () (sleep 0.01) (format t "IDLE-WORKER-PASSED~%"))) (values))\n');
     });
     clearTimeout(timer);
     // Quitting also stops a worker that would otherwise run forever.

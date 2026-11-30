@@ -185,13 +185,19 @@ function exerciseMultiTransport(runtime, records) {
   const triple = '(soundness-transport-triple-caller 3.0f0 4.0d0 #(7))';
   const expectRaw = (form, expected, kinds, payloads, result) => {
     const resultBits = typeof result === 'bigint' ? result : floatBits(result);
-    assert.equal(evaluate(form), expected); // Populate or refresh the live row.
-    assert.equal(evaluate(form), expected);
+    const hit = call => call.kinds === kinds &&
+      payloads.every((bits, i) => call.payloads[i] === bits) &&
+      call.result[0] === resultBits && call.result[1] === 1;
+    // Give cold dispatch a bounded warmup and witness admission before
+    // checking the next call. Cache population can span several fallback calls.
+    for (let attempts = 0; attempts < 8; ++attempts) {
+      records.length = 0;
+      assert.equal(evaluate(form), expected);
+      if (records.some(hit)) break;
+    }
     records.length = 0;
     assert.equal(evaluate(form), expected);
-    assert.ok(records.some(call => call.kinds === kinds &&
-      payloads.every((bits, i) => call.payloads[i] === bits) &&
-      call.result[0] === resultBits && call.result[1] === 1),
+    assert.ok(records.some(hit),
     JSON.stringify(records, (_, value) => typeof value === 'bigint' ? String(value) : value));
   };
   expectRaw(pair, '48.0\n', 3 | (3 << 3), [floatBits(4), floatBits(6)], 24);
@@ -252,19 +258,16 @@ function exerciseMultiTransport(runtime, records) {
   expectRaw(triple, '62.0d0\n', kinds, payloads, 31);
 
   const forward = lispValue(runtime, "#'soundness-transport-triple-forward");
-  evaluate("(soundness-transport-triple-forward -20 1 #\\Q)");
-  evaluate("(soundness-transport-triple-forward -20 1 #\\Q)");
-  assert.deepEqual(callWithOperands(runtime, forward, 3, 2, [[5, -20n], [6, 1n], [2, 81n]]),
-    [81n, 1, null]);
   expectRaw('(soundness-transport-triple-forward-caller #*1 "AQ")', '81\n',
     5 | (6 << 3) | (2 << 6), [65n, 1n, 81n], 81n);
+  assert.deepEqual(callWithOperands(runtime, forward, 3, 2, [[5, -20n], [6, 1n], [2, 81n]]),
+    [81n, 1, null]);
   const small = lispValue(runtime, "#'soundness-transport-triple-small");
-  for (let i = 0; i < 2; ++i)
-    assert.equal(evaluate('(soundness-transport-triple-small 4.0f0 1 -20)'), '-15.0\n');
-  assert.deepEqual(callWithOperands(runtime, small, 3, 3, [[3, floatBits(4)], [6, 1n], [5, -20n]]),
-    [floatBits(-15), 1, null]);
+  assert.equal(evaluate('(soundness-transport-triple-small 4.0f0 1 -20)'), '-15.0\n');
   expectRaw('(soundness-transport-triple-small-caller 3.0f0 #*1 "A")', '140.0\n',
     3 | (6 << 3) | (5 << 6), [floatBits(4), 1n, 65n], 70);
+  assert.deepEqual(callWithOperands(runtime, small, 3, 3, [[3, floatBits(4)], [6, 1n], [5, -20n]]),
+    [floatBits(-15), 1, null]);
 }
 
 export async function checkScalarTransport(image, {sourceCompiler = false} = {}) {

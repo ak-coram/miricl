@@ -29,7 +29,7 @@ try {
         {eof: true}).output, 'T\n');
     } finally {dispatch.close();}
   }
-  console.log('Soundness: an in-flight lazy-class callback selects the live discriminator and retains all values.');
+  console.log('Soundness: lazy-class and effective-method callbacks select the live discriminator and retain all values.');
   // Shared generated functions retain checked descriptor boundaries and
   // captured state across an actual image restore.
   {
