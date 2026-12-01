@@ -916,6 +916,17 @@ the original array. A displaced header holds its immediate target and offset
 in logical elements. Scalar access checks the live extent at each link,
 including after an intermediate target changes backing or displacement.
 
+When a primary-value call to AREF or its setter has a single boxed subscript,
+native code can check for an immediate integer at the operation itself.
+Flat general vectors validate the physical extent and the observed or stored
+Lisp value. Flat packed vectors validate the element kind, block extent and
+logical index before passing the slot to the shared element converter.
+For array headers the check uses the rank-one dimension, including elements
+past a fill pointer, and resolves the current backing on every access. The
+setter checks the evaluated callable against the canonical setter. Other
+callables, active thread or debugger checkpoints, and rank or subscript
+misses use ordinary calls with the original operands.
+
 Fixed integer AREF and its setter share the live rank-one probe with the
 checked snapshot reader. The snapshot reader also admits each packed float
 kind and can pass octets to the integer backedge worker. After the entry
@@ -929,15 +940,43 @@ preserve the specialized kind and backing.
 Sequence construction passes the upgraded element type to the same array
 allocator for vector results, including conversions and concatenation.
 
-Packed sequence fill and copy use a checked region probe. It bounds the
-original sequence by its active length and later displacement links by
+General and packed vector operations share a checked region probe. It bounds
+the original sequence by its active length and later displacement links by
 their current row-major extents. Internal storage callers use row-major
 extent from the start. The probe checks header shape, element kind,
-displacement arithmetic and physical block capacity. Deeper views follow
-the scalar resolver. Sequence paths that bypass scalar checkpoints
-require inert scheduling and inactive debugger evaluation.
+displacement arithmetic and backing capacity. For general vectors, the
+physical extent excludes the trailing identity-hash slot. Deeper views follow
+the scalar resolver, which checks each live target and detects cycles. Both
+resolvers require storage for the full extent of an owned array. For displaced
+arrays, they check the portion accessed against the current target extent.
+Sequence paths that bypass scalar checkpoints require inert scheduling and
+inactive debugger evaluation.
 
-FILL packs the item once for a nonempty region. It shares full-block
+General-vector FILL checks the stored reference once, then fills the selected
+region with that object. COPY-SEQ, SUBSEQ and its setter, REPLACE,
+CONCATENATE segments and array adjustment rows validate the selected source
+references before issuing a WasmGC array copy. This preserves reference
+identity, handles physical overlap and leaves every destination slot intact
+if a source slot fails validation. Fresh slices allocate a simple vector
+with independent storage. List operands and mixed storage kinds use the
+ordinary element-by-element conversions.
+
+SORT and STABLE-SORT use bottom-up stable merges. The work buffers hold
+vector elements or, for lists, the conses to relink after sorting. When
+adjacent sorted runs are already in order, the merge copies them together.
+It can also copy the right run first when its last key strictly precedes
+the first key on the left. This strict comparison preserves the order of
+equal keys. Overlapping ranges use an element-by-element merge.
+
+Buffered MERGE can write directly into a fresh general vector result.
+When the last left key strictly precedes the first right key, it copies
+the entire left input followed by the right. This preserves the order of
+each input and puts every left element before any equal right element,
+even for unsorted inputs. Other nonempty inputs use the ordinary merge.
+The run-copy paths check scheduling and debugger state after key and
+predicate calls. Disjoint list inputs can be spliced for a LIST result.
+
+Packed FILL packs the item once for a nonempty region. It shares full-block
 initialization with packed vector adjustment. With matching element kinds,
 REPLACE, SUBSEQ, its setter, COPY-SEQ and eligible CONCATENATE segments
 use the same packed move. Equal phases move complete blocks with WasmGC
@@ -949,6 +988,16 @@ and finite exponents with SIMD masks before committing stores. Fresh
 copies retain the upgraded element kind and own independent storage.
 Internal simple string slices use the checked move when at least a
 block of lanes fits. Mixed kinds and failed probes use scalar workers.
+
+REVERSE allocates fresh packed storage of the original kind and active
+length. NREVERSE exchanges opposite portions of the active region in place.
+Both reverse element order within each block while preserving the bits of
+each element, including sub-byte lanes. When the ends start on opposite
+block boundaries, the traversal advances whole blocks directly until
+only a partial block or the middle remains. Partial blocks use shifted,
+masked writes to preserve adjacent elements and inactive slots. Character
+and float lanes pass the same payload checks as packed copies before the
+block traversal can begin.
 
 Bit-array Boolean operations check rank, dimensions and row-major backing
 before mutation or result allocation. A shared loop applies the Boolean
@@ -969,6 +1018,16 @@ float elements numerically. FIND boxes the matching element.
 MISMATCH searches the common prefix or suffix and returns the original
 sequence bounding index.
 
+SUBSTITUTE and NSUBSTITUTE use the packed item scan with EQL, or with
+CHAR= on character storage, when called without a key. The scan locates
+the first match in traversal order before converting the replacement.
+It can return the original sequence when no element matches. For a
+changed result, SUBSTITUTE validates and copies the full active vector
+with its original element kind. NSUBSTITUTE updates the original backing.
+Both operations mask stores to matching lanes within the bounds and
+honor TEST-NOT, COUNT and FROM-END. If bulk validation fails, checked
+traversal observes elements in the order required by the call.
+
 The pair worker also serves packed EQUAL and EQUALP and the exact and
 ASCII-folded string relations. It validates observed character and
 float lanes before selecting a hit and replays checked traversal when
@@ -977,6 +1036,15 @@ lanes use the Unicode folding path when case is ignored. Flat string
 equality can use the WAT worker during bootstrap. Mixed kinds, callbacks
 and active scheduling or debugger evaluation in checkpointed paths
 use checked scalar traversal.
+
+STRING-UPCASE, STRING-DOWNCASE and their destructive variants map packed
+ASCII characters four at a time when scheduling and debugger state permit
+bulk traversal. Boundary masks restrict inspection and writes to the
+requested interval. The nondestructive operations copy the active string
+on the first change. At the first block containing a selected non-ASCII
+character, the checked character worker resumes at the start of that
+block's selected region. Capitalization uses the character worker
+throughout to track word boundaries.
 
 A rank-one AREF followed by a single use through a bounded LOGAND mask
 can retain the low word of the checked read or its original Lisp result.
@@ -1071,8 +1139,18 @@ loop passes successive elements or tails, collects primary values in fresh
 conses when required, and reads the live CDR after the call and collection.
 The general sequence mapper keeps a single cursor in a local or uses a
 private vector for multiple inputs. It checks each vector's active length
-before invoking the callback, passes fresh argument lists for multiple
-inputs, and advances list cursors after any aliased output store.
+before invoking the callback and advances list cursors after any aliased
+output store. With one or two inputs it passes the current elements or
+list tails directly to the callback. Other arities use =APPLY=.
+
+With two packed vectors of the same element representation, =EVERY= and
+=SOME= can scan the common active prefix with the canonical =EQL= function.
+Packed strings also admit =CHAR== and =CHAR-EQUAL=. The first decisive
+pair ends the scan. A chunk requiring scalar validation or Unicode case
+conversion returns control to the ordinary mapper, which observes only
+the elements reached before termination. The ordinary mapper also runs
+when scheduling checkpoints or debug evaluation are active. =NOTEVERY=
+and =NOTANY= use the same paths through =EVERY= and =SOME=.
 
 *** Scheduler work in native code
 

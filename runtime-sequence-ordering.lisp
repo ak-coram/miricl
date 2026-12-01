@@ -7,27 +7,75 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$ordering-predicate 'miricl-runtime:ordering-predicate :result :truth))))
 
 (define-runtime-function $ordering-less
-    (($a :nullable-object) ($b :nullable-object) ($key :nullable-object)
-     ($function :nullable-object) ($id i32)) (i32)
+    (($input (ref $vector)) ($right i32) ($left i32) ($cells i32)
+     ($key :nullable-object) ($function :nullable-object)) (i32)
+  (:locals ($a :nullable-object) ($b :nullable-object))
+  #@(local.set $a (array.get $vector (local.get $input) (local.get $right)))
+  #@(local.set $b (array.get $vector (local.get $input) (local.get $left)))
+  #@(if (local.get $cells)
+    (then (local.set $a (call $car (local.get $a))) (local.set $b (call $car (local.get $b)))))
   #@(call $ordering-predicate (local.get $a) (local.get $b) (local.get $key) (local.get $function)))
 
-;; Take the right element only when it is strictly before the left. Equal
-;; elements consequently retain input order, including across MERGE inputs.
 (defun $ordering-merge-runs-cl ()
   (runtime-function-definition '$ordering-merge-runs-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$ordering-merge-runs-cl 'miricl-runtime:merge-ordering-buffers))))
 
-(define-runtime-function $ordering-merge-runs (($input (ref $vector)) ($output (ref $vector)) ($first i32) ($middle i32) ($stop i32) ($cells i32) ($key :nullable-object) ($function :nullable-object) ($id i32)) ()
-  #@(drop (call $ordering-merge-runs-cl (local.get $input) (local.get $output)
-    (call $cons (call $int (local.get $first)) (call $cons (call $int (local.get $middle))
-      (call $cons (call $int (local.get $stop)) (call $cons (call $bool (local.get $cells))
-        (call $cons (local.get $key) (call $cons (local.get $function) (ref.null eq))))))))))
+(define-runtime-function $ordering-merge-runs
+    (($input (ref $vector)) ($output (ref $vector)) ($first i32) ($middle i32)
+     ($stop i32) ($cells i32) ($key :nullable-object) ($function :nullable-object)
+     ($options (ref $cons)) ($sorted-runs i32)) ()
+  (:locals ($bounds (ref $cons)))
+  ;; Compare the facing boundaries before the ordinary interleaved merge.
+  ;; The reverse shortcut needs a strict comparison to keep equal keys stable.
+  #@(block $ordinary
+    (br_if $ordinary (i32.eqz (call $packed-bulk-inert-p)))
+    (if (i32.or (i32.eq (local.get $first) (local.get $middle))
+                  (i32.eq (local.get $middle) (local.get $stop)))
+      (then (br_if $ordinary (i32.eqz (call $packed-bulk-inert-p)))
+        (array.copy $vector $vector (local.get $output) (local.get $first)
+        (local.get $input) (local.get $first) (i32.sub (local.get $stop) (local.get $first))) (return)))
+    ;; The public MERGE probe calls PREDICATE on a left key then a right
+    ;; key. A strict forward result admits left-then-right concatenation.
+    (if (if (result i32) (local.get $sorted-runs)
+          (then (i32.eqz (call $ordering-less (local.get $input) (local.get $middle)
+            (i32.sub (local.get $middle) (i32.const 1)) (local.get $cells) (local.get $key) (local.get $function))))
+          (else (call $ordering-less (local.get $input) (i32.sub (local.get $middle) (i32.const 1))
+            (local.get $middle) (local.get $cells) (local.get $key) (local.get $function))))
+      (then (br_if $ordinary (i32.eqz (call $packed-bulk-inert-p)))
+        (array.copy $vector $vector (local.get $output) (local.get $first)
+        (local.get $input) (local.get $first) (i32.sub (local.get $stop) (local.get $first))) (return)))
+    ;; Only internal SORT runs have established order within each half.
+    ;; Unsorted public MERGE inputs can hide a tie between these boundaries.
+    (br_if $ordinary (i32.eqz (local.get $sorted-runs)))
+    (if (if (result i32) (i32.eq (i32.sub (local.get $stop) (local.get $first)) (i32.const 2))
+           (then (i32.const 1))
+           (else (call $ordering-less (local.get $input) (i32.sub (local.get $stop) (i32.const 1))
+             (local.get $first) (local.get $cells) (local.get $key) (local.get $function))))
+      (then
+        (br_if $ordinary (i32.eqz (call $packed-bulk-inert-p)))
+        (array.copy $vector $vector (local.get $output) (local.get $first)
+          (local.get $input) (local.get $middle) (i32.sub (local.get $stop) (local.get $middle)))
+        (array.copy $vector $vector (local.get $output)
+          (i32.add (local.get $first) (i32.sub (local.get $stop) (local.get $middle)))
+          (local.get $input) (local.get $first) (i32.sub (local.get $middle) (local.get $first)))
+        (return))))
+  ;; This private list belongs to one ordering invocation, including during
+  ;; recursive calls from KEY and PREDICATE. Its final three slots are fixed.
+  #@(struct.set $cons $car (local.get $options) (call $int (local.get $first)))
+  #@(local.set $bounds (ref.cast (ref $cons) (struct.get $cons $cdr (local.get $options))))
+  #@(struct.set $cons $car (local.get $bounds) (call $int (local.get $middle)))
+  #@(local.set $bounds (ref.cast (ref $cons) (struct.get $cons $cdr (local.get $bounds))))
+  #@(struct.set $cons $car (local.get $bounds) (call $int (local.get $stop)))
+  #@(drop (call $ordering-merge-runs-cl (local.get $input) (local.get $output) (local.get $options))))
 
 (defun $ordering-read-cl ()
   (runtime-function-definition '$ordering-read-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$ordering-read-cl 'miricl-runtime:read-ordering-buffer))))
 
 (define-runtime-function $ordering-read (($sequence :nullable-object) ($buffer (ref $vector)) ($offset i32) ($count i32) ($cells i32)) ()
+  #@(if (i32.eqz (local.get $cells))
+    (then (if (call $try-array-copy-region (local.get $buffer) (local.get $sequence)
+      (local.get $offset) (i32.const 0) (local.get $count) (i32.const 1)) (then (return)))))
   #@(drop (call $ordering-read-cl (local.get $sequence) (local.get $buffer)
     (call $cons (call $int (local.get $offset)) (call $cons (call $int (local.get $count)) (call $cons (call $bool (local.get $cells)) (ref.null eq)))))))
 
@@ -45,7 +93,7 @@
 (define-runtime-function $ordering-native
     (($sequence :nullable-object) ($other :nullable-object) ($type :nullable-object)
      ($key :nullable-object) ($function :nullable-object) ($merge i32)) (:nullable-object)
-  (:locals ($length i32) ($count1 i32) ($count2 i32) ($cells i32) ($list i32) ($id i32)
+  (:locals ($length i32) ($count1 i32) ($count2 i32) ($cells i32) ($list i32) ($options (ref $cons))
            ($width i32) ($first i32) ($middle i32) ($stop i32) ($i i32) ($new-list i32)
            ($input (ref $vector)) ($output (ref $vector)) ($swap (ref $vector))
            ($result :nullable-object) ($scan :nullable-object) ($cell :nullable-object))
@@ -81,15 +129,25 @@
       (if (i32.lt_u (local.get $length) (i32.const 2))
         (then (call $clear-values) (return (local.get $sequence))))
       (local.set $cells (local.get $list)) (local.set $result (local.get $sequence))))
-  #@(local.set $id (i32.sub (call $value-n (local.get $function)) (i32.const 1)))
+  #@(local.set $options (ref.cast (ref $cons)
+    (call $cons (ref.null eq) (call $cons (ref.null eq) (call $cons (ref.null eq)
+      (call $cons (call $bool (local.get $cells)) (call $cons (local.get $key)
+        (call $cons (local.get $function) (ref.null eq)))))))))
   #@(local.set $input (call $vector-allocate (local.get $length)))
-  #@(local.set $output (call $vector-allocate (local.get $length)))
+  ;; A fresh general MERGE result is itself a private work buffer.
+  #@(local.set $output (if (result (ref $vector)) (i32.and (local.get $merge)
+      (ref.test (ref $vector) (local.get $result)))
+    (then
+      ,(wat-fail-when #@(i32.ne (call $vector-shape-length (ref.cast (ref $vector) (local.get $result)))
+        (local.get $length)) :malformed-form)
+      (ref.cast (ref $vector) (local.get $result)))
+    (else (call $vector-allocate (local.get $length)))))
   #@(call $ordering-read (local.get $sequence) (local.get $input) (i32.const 0) (local.get $count1) (local.get $cells))
   #@(if (local.get $merge)
     (then
       (call $ordering-read (local.get $other) (local.get $input) (local.get $count1) (local.get $count2) (i32.const 0))
       (call $ordering-merge-runs (local.get $input) (local.get $output) (i32.const 0) (local.get $count1)
-        (local.get $length) (i32.const 0) (local.get $key) (local.get $function) (local.get $id))
+        (local.get $length) (i32.const 0) (local.get $key) (local.get $function) (local.get $options) (i32.const 0))
       (local.set $input (local.get $output)))
     (else
       (local.set $width (i32.const 1))
@@ -101,10 +159,16 @@
           (local.set $stop (i32.add (local.get $middle) (local.get $width)))
           (local.set $stop (select (local.get $stop) (local.get $length) (i32.lt_u (local.get $stop) (local.get $length))))
           (call $ordering-merge-runs (local.get $input) (local.get $output) (local.get $first) (local.get $middle)
-            (local.get $stop) (local.get $cells) (local.get $key) (local.get $function) (local.get $id))
+            (local.get $stop) (local.get $cells) (local.get $key) (local.get $function) (local.get $options) (i32.const 1))
           (local.set $first (local.get $stop)) (br $runs)))
         (local.set $swap (local.get $input)) (local.set $input (local.get $output)) (local.set $output (local.get $swap))
         (local.set $width (i32.shl (local.get $width) (i32.const 1))) (br $pass)))))
+  #@(if (ref.eq (local.get $result) (local.get $input))
+    (then (call $clear-values) (return (local.get $result))))
+  #@(if (i32.eqz (local.get $list))
+    (then (if (call $try-array-copy-region (local.get $result) (local.get $input)
+      (i32.const 0) (i32.const 0) (local.get $length) (i32.const 1))
+      (then (call $clear-values) (return (local.get $result))))))
   #@(local.set $scan (local.get $result))
   #@(block $done (loop $write (br_if $done (i32.eq (local.get $i) (local.get $length)))
     (local.set $cell (array.get $vector (local.get $input) (local.get $i)))

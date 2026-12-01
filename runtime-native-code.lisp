@@ -1478,6 +1478,79 @@
     (then (call $validate-bit-integer-layout (local.get $index))))
   #@(i32.const -1))
 
+;; The outer dispatchers own ingress and the observable call checkpoint on misses.
+;; On a hit both the extent and the selected element belong to this access only.
+(define-runtime-function $native-direct-aref
+    (($function externref) ($value externref) ($array externref) ($subscript externref) ($write i32))
+    (externref)
+  (:locals ($data (ref null any)) ($packed (ref $packed-vector)) ($vector (ref $vector))
+           ($element :nullable-object) ($index i32) ($length i32) ($header (ref $array)) ($result :nullable-object))
+  #@(block $miss
+    (br_if $miss (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $subscript)))))
+    (local.set $index (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $subscript)))))
+    (if (local.get $write)
+      (then
+        (br_if $miss (i32.eqz (call $native-canonical-aref-p
+          (call $native-checked-value (local.get $function)) (i32.const 1))))
+        (local.set $element (call $native-checked-value (local.get $value)))))
+    (local.set $data (any.convert_extern (local.get $array)))
+    (block $accessed
+      ;; On an adjustable or displaced vector, resolve the live extent and
+      ;; backing in this call. The ordinary call owns rank and subscript errors.
+      (if (ref.test (ref $array) (local.get $data))
+        (then
+          (local.set $header (ref.cast (ref $array) (local.get $data)))
+          (if (call $array-numeric-request-p
+                (call $array-flags-kind (struct.get $obj $n (local.get $header))) (i32.const 4))
+            (then
+              (local.set $result (call $array-rank1-integer-element64 (local.get $header)
+                (i64.extend_i32_s (local.get $index)) (local.get $element) (local.get $write)))
+              (if (i32.eqz (ref.is_null (local.get $result)))
+                (then (local.set $element (local.get $result)) (br $accessed)))))
+          (local.set $length (call $array-rank1-header-dimension (local.get $header)))
+          (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+            (i32.ge_u (local.get $index) (local.get $length))))
+          (local.set $element (call $array-raw-element (local.get $header) (local.get $index)
+            (local.get $element) (local.get $write)))
+          (br $accessed)))
+      (if (ref.test (ref $packed-vector) (local.get $data))
+        (then
+          (local.set $packed (ref.cast (ref $packed-vector) (local.get $data)))
+          (br_if $miss (i32.eqz (call $packed-valid-p (local.get $packed))))
+          (br_if $miss (i32.ge_u (local.get $index) (call $packed-length (local.get $packed))))
+          (local.set $element (call $array-packed-element
+            (call $packed-kind (local.get $packed)) (local.get $packed) (local.get $index)
+            (local.get $element) (local.get $write))))
+        (else
+          (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $data))))
+          (local.set $vector (ref.cast (ref $vector) (local.get $data)))
+          (local.set $length (call $vector-shape-length (local.get $vector)))
+          (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+            (i32.ge_u (local.get $index) (local.get $length))))
+          (if (local.get $write)
+            (then (array.set $vector (local.get $vector) (local.get $index) (local.get $element)))
+            (else (local.set $element (call $checked-vector-value
+              (array.get $vector (local.get $vector) (local.get $index)))))))))
+    (call $clear-values)
+    (return (extern.convert_any (local.get $element))))
+  #@(if (local.get $write)
+    (then (return_call $native-call3
+      (local.get $function) (local.get $value) (local.get $array) (local.get $subscript))))
+  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'aref)))
+    (local.get $array) (local.get $subscript)))
+
+(define-runtime-function $native-aref-checked (($array externref) ($index externref)) (externref)
+  (:export-raw "native-aref-checked")
+  #@(return_call $native-direct-aref (ref.null extern) (ref.null extern)
+    (local.get $array) (local.get $index) (i32.const 0)))
+
+(define-runtime-function $native-set-aref-checked
+    (($function externref) ($value externref) ($array externref) ($index externref)) (externref)
+  (:export-raw "native-set-aref-checked")
+  #@(return_call $native-direct-aref (local.get $function) (local.get $value)
+    (local.get $array) (local.get $index) (i32.const 1)))
+
 (define-runtime-function $native-svref (($vector externref) ($index externref)) (externref)
   (:export-raw "native-svref")
   (:locals ($data :nullable-object) ($subscript :nullable-object) ($slot i32))
@@ -3275,7 +3348,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (native-small-number-call-wat)
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   #@(return_call $native-call2-ready
-    (local.get $function-object) (local.get $a) (local.get $b) (local.get $id) (i32.const 0)))
+    (local.get $function-object) (local.get $a) (local.get $b) (local.get $id)))
 
 (define-runtime-function $fixed-cons-mutation
     (($function :nullable-object) ($id i32) ($cell (ref $cons)) ($value :nullable-object))
@@ -3303,7 +3376,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(extern.convert_any (local.get $result)))
 
 (define-runtime-function $native-call2-ready
-    (($function-object :nullable-object) ($a :nullable-object) ($b :nullable-object) ($id i32) ($check-array i32))
+    (($function-object :nullable-object) ($a :nullable-object) ($b :nullable-object) ($id i32))
     (externref)
   (:locals ($direct-result :nullable-object) ($hit i32) ($at i32) ($bt i32) ($index i32) ($cmp i32)
            ($vector (ref $array)))
@@ -3443,8 +3516,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (local.set $index (call $array-rank1-index (local.get $a) (local.get $b)))
       (if (i32.ge_s (local.get $index) (i32.const 0))
         (then
-          (local.set $direct-result (call $array-resolve-element (local.get $a)
-            (local.get $index) (ref.null eq) (i32.const 0) (local.get $check-array)))
+          (local.set $direct-result (call $array-raw-element (local.get $a)
+            (local.get $index) (ref.null eq) (i32.const 0)))
           (call $clear-values)
           (return (extern.convert_any (local.get $direct-result)))))))
   (native-fixed-primitive-call-wat 2 '((local.get $a) (local.get $b)))
@@ -3484,11 +3557,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(drop (call $native-checked-value (local.get $b)))
   #@(drop (call $native-checked-value (local.get $c)))
   #@(return_call $native-call3-ready (local.get $function-object)
-    (local.get $function) (local.get $a) (local.get $b) (local.get $c) (i32.const 0)))
+    (local.get $function) (local.get $a) (local.get $b) (local.get $c)))
 
 (define-runtime-function $native-call3-ready
-    (($function-object :nullable-object) ($function externref) ($a externref) ($b externref) ($c externref)
-     ($check-array i32))
+    (($function-object :nullable-object) ($function externref) ($a externref) ($b externref) ($c externref))
     (externref)
   (:locals ($direct-result :nullable-object) ($hit i32) ($id i32) ($index i32)
            ($array :nullable-object) ($subscript :nullable-object))
@@ -3556,8 +3628,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (local.set $index (call $array-rank1-index (local.get $array) (local.get $subscript)))
       (if (i32.ge_s (local.get $index) (i32.const 0))
         (then
-          (drop (call $array-resolve-element (local.get $array) (local.get $index)
-            ,(native-object '(local.get $a)) (i32.const 1) (local.get $check-array)))
+          (drop (call $array-raw-element (local.get $array) (local.get $index)
+            ,(native-object '(local.get $a)) (i32.const 1)))
           (call $clear-values)
           (return (local.get $a))))))
   (native-fixed-primitive-call-wat 3)
@@ -3845,7 +3917,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (then (local.set $b (call $float (local.get $kind) (f64.reinterpret_i64 (local.get $right-bits))))))
   #@(i64.const 0)
   #@(i32.const 0)
-  #@(call $native-call2-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id) (i32.const 0)))
+  #@(call $native-call2-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))
 
 (defun native-canonical-binding-wat (name)
   (let ((id (runtime-symbol-id name)))
@@ -4101,7 +4173,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (call $native-check-aref-miss (local.get $a) (local.get $b))
       (local.set $boxed (if (result externref) (local.get $canonical)
         (then (call $native-call2-ready
-          (local.get $function) (local.get $a) (local.get $b) (local.get $id) (i32.const 1)))
+          (local.get $function) (local.get $a) (local.get $b) (local.get $id)))
         (else (call $native-primary-apply-ready (local.get $function)
           (call $cons2 (local.get $a) (local.get $b) (ref.null eq)))))))
     (else
@@ -4118,7 +4190,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (($function externref) ($value i64) ($array externref) ($subscript externref)) ()
   (:export-raw "native-set-aref-int64")
   (:locals ($function-object :nullable-object) ($a :nullable-object) ($b :nullable-object)
-           ($data :nullable-object) ($kind i32) ($wide i64) ($boxed :nullable-object) ($checked i32)
+           ($data :nullable-object) ($kind i32) ($wide i64) ($boxed :nullable-object)
            ($index i32) ($width i32) ($scale i32))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   #@(local.set $function-object (call $native-checked-value (local.get $function)))
@@ -4157,10 +4229,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (then
           (drop (call $native-primary-apply-ready (local.get $function-object)
             (call $cons (local.get $boxed) (call $cons2 (local.get $a) (local.get $b) (ref.null eq)))))
-          (return)))
-      (local.set $checked (i32.const 1))))
+          (return)))))
   #@(drop (call $native-call3-ready (local.get $function-object) (local.get $function)
-    (extern.convert_any (local.get $boxed)) (local.get $array) (local.get $subscript) (local.get $checked))))
+    (extern.convert_any (local.get $boxed)) (local.get $array) (local.get $subscript))))
 
 (define-runtime-function $native-aref-scalar-index (($subscript i64) ($normalize i32)) (:object)
   ;; The raw i64 result tier keeps its box on a miss. The separate i32
@@ -4221,8 +4292,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (call $array-rank1-dimension (local.get $a)) (local.get $subscript)))
   #@(if (i32.ge_s (local.get $index) (i32.const 0))
     (then
-      (local.set $result (call $array-resolve-element (local.get $a) (local.get $index)
-        (ref.null eq) (i32.const 0) (i32.const 1))))
+      (local.set $result (call $array-raw-element (local.get $a) (local.get $index)
+        (ref.null eq) (i32.const 0))))
     (else
       ;; Ordinary application owns the rank/index errors and the frame.
       ;; Only here does the original scalar snapshot need its Lisp box.
@@ -4337,6 +4408,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-integer-flow) ($native-integer-flow-box) ($native-integer-flow-object)
   ($native-lt-int64) ($native-gt-int64) ($native-le-int64) ($native-ge-int64) ($native-eq-int64) ($native-ne-int64)
   ($native-vector-ref) ($native-vector-ref-constant) ($native-vector-set) ($native-vector-set-constant)
+  ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked)
   ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
   ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline) ($native-vector-length-inline)
   ($native-gethash-inline) ($checked-gethash-primary) ($native-gethash-primary-inline) ($native-puthash-inline)

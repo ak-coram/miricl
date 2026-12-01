@@ -55,7 +55,7 @@
                        :expected-type (cons 'satisfies (cons 'list-length nil)))))))
 
 (defun map-list-values (function inputs mode output)
-  "Map separately owned cursors, passing fresh argument lists to callbacks."
+  "Map separately owned cursors with the live callback arguments at each index."
   (declare (type (integer 0 #x7fffffff) mode)
            (optimize (safety 0) (debug 0))
            (inline checked-path-car checked-path-cdr consp car cdr cons rplaca rplacd
@@ -65,7 +65,7 @@
            (n (let ((count (list-length inputs)))
                 (if count count (error 'type-error :datum inputs
                                        :expected-type (cons 'satisfies (cons 'list-length nil))))))
-           (unary (= n 1)) (cursors (if unary nil (make-array n)))
+           (unary (= n 1)) (binary (= n 2)) (cursors (if unary nil (make-array n)))
            (first (checked-path-car inputs)) (cursor first)
            (vector-input (if unary (if (>= mode 4) (vectorp first) nil) nil))
            (pass-tail (if (>= mode 2) (<= mode 3) nil))
@@ -124,26 +124,34 @@
         (go check)
        invoke
         (let ((value
-                (if unary
+                (cond
+                  (unary
                     (funcall function
                              (if vector-input (elt cursor index)
                                  (if pass-tail cursor
-                                     (car (the cons cursor)))))
+                                     (car (the cons cursor))))))
+                  (binary
+                    ;; Preserve the variadic path's right-to-left reads before
+                    ;; passing the two arguments in sequence order.
+                    (let ((right (mapping-argument-value
+                                   (svref (the simple-vector cursors) 1) index mode)))
+                      (funcall function
+                               (mapping-argument-value
+                                 (svref (the simple-vector cursors) 0) index mode)
+                               right)))
+                  (t
                     (let ((arguments nil))
                       (setq i n)
                       (tagbody arguments
                         (if (= i 0) (go ready))
                         (setq i (the (integer 0 #x7fffffff) (1- i)))
                         (setq arguments
-                          (cons (let ((sequence (svref (the simple-vector cursors) i)))
-                                  (if (>= mode 2)
-                                      (if (<= mode 3) sequence
-                                          (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
-                                      (checked-path-car sequence)))
+                          (cons (mapping-argument-value
+                                  (svref (the simple-vector cursors) i) index mode)
                                 arguments))
                         (go arguments)
                        ready)
-                      (apply function arguments)))))
+                      (apply function arguments))))))
           (tagbody
           (if (= mode 4) (if value nil (return-from done nil)))
           (if (= mode 5) (if value (return-from done value)))

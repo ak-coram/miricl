@@ -47,7 +47,38 @@
   (runtime-function-definition '$vector-slice-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$vector-slice-cl 'miricl-runtime:slice-simple-vector))))
 
+;; FIRST, FROM and COUNT already fit the checked backing vectors. Validate
+;; every selected source slot before any reference becomes visible in TARGET.
+(define-runtime-function $copy-reference-region
+    (($target (ref $vector)) ($source (ref $vector)) ($first i32) ($from i32) ($count i32)) ()
+  (:locals ($index i32) ($stop i32))
+  #@(local.set $index (local.get $from))
+  #@(local.set $stop (i32.add (local.get $from) (local.get $count)))
+  #@(block $valid (loop $next
+    (br_if $valid (i32.eq (local.get $index) (local.get $stop)))
+    (drop (call $checked-vector-value (array.get $vector (local.get $source) (local.get $index))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (br $next)))
+  #@(array.copy $vector $vector (local.get $target) (local.get $first)
+    (local.get $source) (local.get $from) (local.get $count)))
+
+(define-runtime-function $reference-slice (($source (ref $vector)) ($first i32) ($count i32)) (:object)
+  (:locals ($result (ref $vector)))
+  #@(local.set $result (call $vector-allocate (local.get $count)))
+  #@(call $copy-reference-region (local.get $result) (local.get $source) (i32.const 0)
+    (local.get $first) (local.get $count))
+  #@(call $clear-values)
+  #@(local.get $result))
+
 (define-runtime-function $vector-slice (($vector :nullable-object) ($first i32) ($count i32)) (:object)
+  (:locals ($data (ref $vector)) ($length i32))
+  #@(if (call $packed-bulk-inert-p)
+    (then
+      (local.set $data (call $vector-data (local.get $vector)))
+      (local.set $length (call $vector-length (local.get $data)))
+      (if (i32.and (i32.le_u (local.get $first) (local.get $length))
+        (i32.le_u (local.get $count) (i32.sub (local.get $length) (local.get $first))))
+        (then (return_call $reference-slice (local.get $data) (local.get $first) (local.get $count))))))
   #@(ref.as_non_null (call $vector-slice-cl (local.get $vector) (call $int (local.get $first)) (call $int (local.get $count)))))
 
 (define-runtime-function $vector-reverse (($vector :nullable-object) ($write i32)) (:nullable-object)
@@ -209,7 +240,7 @@
   #@(call $emit-char (i32.const 41)))
 
 (define-runtime-section vector-runtime-wat ()
-  ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
+  ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($copy-reference-region) ($reference-slice) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
   ($vector-checked-data-length) ($vector-index-error) ($vector-index-in-range) ($vector-checked-index) ($vector-constant-data)
   ($checked-vector-value) ($vector-slot) ($vector-ref) ($vector-ref-constant) ($vector-set) ($vector-set-constant)
   ($vector-equalp-cl) ($vector-equalp)

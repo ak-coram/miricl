@@ -205,6 +205,8 @@ const rank1ArefCode = Number(vm.evaluate(
 assert.ok(Number.isInteger(rank1ArefCode) && rank1ArefCode > 0, 'AREF has a canonical standard identity.');
 const rank1Index = applyObject('3'), rank1Value = applyObject('-9');
 for (const [access, expected] of [
+  [array => vm.vm['native-aref-checked'](array, rank1Index), 94n],
+  [array => vm.vm['native-set-aref-checked'](rank1Setter, rank1Value, array, rank1Index), -9n],
   [array => vm.vm['native-call2'](rank1Aref, array, rank1Index), 94n],
   [array => vm.vm['native-standard-call2'](rank1ArefCode, array, rank1Index), 94n],
   [array => vm.vm['native-aref-i31-index'](array, 3), 94n],
