@@ -80,4 +80,26 @@
          (assert (= *soundness-discriminator-effective-calls* 1))
          (assert (equal (multiple-value-list (soundness-discriminator-effective :later)) '(:new :later))))
     (when hook (remove-method #'miricl-mop:compute-effective-method hook))))
+
+(let* ((keyword (list :named 'argument))
+       (form (list 'quote (list :shared)))
+       (lambda-list (list '&key (list keyword form)))
+       (generic (ensure-generic-function 'soundness-dispatch-snapshot :lambda-list lambda-list))
+       (read (miricl-mop:generic-function-lambda-list generic)))
+  (assert (equal read lambda-list))
+  (assert (eq (second (second read)) form))
+  (setf (car keyword) :outside
+        (car (first (second read))) :reader)
+  (assert (eq (first (first (second (miricl-mop:generic-function-lambda-list generic)))) :named))
+  (let ((cyclic (list :named 'argument)))
+    (setf (cddr cyclic) cyclic)
+    (assert (handler-case
+                (progn
+                  (ensure-generic-function 'soundness-dispatch-snapshot
+                    :lambda-list (list '&key (list cyclic)))
+                  nil)
+              (simple-type-error (error)
+                (and (eq (type-error-datum error) cyclic)
+                     (eq (type-error-expected-type error) 'list)))))
+    (assert (eq (first (first (second (miricl-mop:generic-function-lambda-list generic)))) :named))))
 (values)

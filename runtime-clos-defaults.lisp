@@ -65,12 +65,22 @@
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $key))))
 
+(define-runtime-function $instance-slot-storage (($object :nullable-object)) (:nullable-object)
+  (:locals ($storage :nullable-object))
+  #@(local.set $storage (local.get $object))
+  #@(if (i32.eq (call $tag (local.get $object)) (i32.const 8))
+    (then
+      (if (i32.eq (call $value-n (local.get $object)) (i32.const 2147483645))
+        (then
+          (local.set $storage (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))
+          ,(wat-fail-when #@(i32.ne (call $tag (local.get $storage)) (i32.const 23)) :malformed-form)))))
+  (wat-fail-when #@(ref.test (ref $generic-state) (local.get $storage)) :malformed-form)
+  #@(local.get $storage))
+
 (define-runtime-function $standard-slot-cell
     (($object :nullable-object) ($slot :nullable-object)) (:nullable-object)
   (:locals ($allocation :nullable-object) ($owner :nullable-object) ($name :nullable-object))
-  #@(if (i32.eq (call $tag (local.get $object)) (i32.const 8))
-    (then (if (i32.eq (call $value-n (local.get $object)) (i32.const 2147483645))
-      (then (local.set $object (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))))
+  #@(local.set $object (call $instance-slot-storage (local.get $object)))
   #@(drop (call $clos-meta-value (local.get $object) ,(clos-library-reference '%layout)))
   #@(drop (call $ensure-instance-layout (local.get $object)))
   #@(local.set $allocation ,(clos-default-call 'slot-definition-allocation (list #@(local.get $slot))))
@@ -116,7 +126,7 @@
     (if (ref.is_null (local.get $cell))
       (then
         (local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
-        (drop ,(clos-default-call '%%put (list #@(local.get $object) #@(local.get $name) #@(local.get $value)))))
+        (drop ,(clos-default-call '%%put (list #@(call $instance-slot-storage (local.get $object)) #@(local.get $name) #@(local.get $value)))))
       (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))))
     (local.set $result (local.get $value)))
   #@(call $clear-values)
@@ -348,8 +358,8 @@
     (br_if $miss (ref.test (ref $native-function) (local.get $gf)))
     (br_if $miss (i32.ne (call $tag (local.get $gf)) (i32.const 8)))
     (br_if $miss (i32.ne (call $value-n (local.get $gf)) (i32.const 2147483645)))
-    (local.set $info (struct.get $obj $a (ref.cast (ref $obj) (local.get $gf))))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $info))))
+    (local.set $info (call $funcallable-state (local.get $gf)))
+    (br_if $miss (ref.is_null (call $generic-checked-metadata-cache (local.get $info))))
     (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))))
     (local.set $combination (call $constructor-property (local.get $info) ,(clos-library-reference :method-combination-name)))
     (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $combination))))
@@ -402,7 +412,7 @@
         (local.set $scan (call $cdr (local.get $scan)))
         (local.set $count (i32.add (local.get $count) (i32.const 1))) (br $key-cells)))
       (if (i32.and (ref.eq (call $car (local.get $entry))
-                    (call $symbol-value ,(clos-library-reference '%dispatch-version)))
+                    (global.get $generic-dispatch-version))
             (call $clos-applicable-class-key-p (call $car (call $cdr (local.get $entry)))
               (local.get $profile) (local.get $args)))
         (then
@@ -448,7 +458,7 @@
     (ref.eq (call $fdefinition (array.get $objects (local.get $binding) (i32.const 0)))
       (array.get $objects (local.get $binding) (i32.const 1)))
     (i32.and
-      (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (array.get $objects (local.get $binding) (i32.const 1))))
+      (ref.eq (call $funcallable-state (array.get $objects (local.get $binding) (i32.const 1)))
         (array.get $objects (local.get $binding) (i32.const 2)))
       (i32.and
         (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (array.get $objects (local.get $binding) (i32.const 2))))
@@ -523,7 +533,7 @@
     (array.set $objects (ref.as_non_null (global.get $constructor-plans)) (global.get $constructor-plan-next)
       (struct.new $constructor-plan (local.get $class) (local.get $key) (local.get $layout)
         (local.get $names) (local.get $count) (local.get $mask)
-        (call $symbol-value ,(clos-library-reference '%dispatch-version))
+        (global.get $generic-dispatch-version)
         (ref.cast (ref $objects) (local.get $init)) (ref.cast (ref $objects) (local.get $shared))))
     (global.set $constructor-plan-next (i32.and (i32.add (global.get $constructor-plan-next) (i32.const 1)) (i32.const 3)))))
 
@@ -549,7 +559,7 @@
                 (ref.eq (struct.get $constructor-plan $key (local.get $plan)) (local.get $key)))
             (then
               (br_if $miss (i32.eqz (ref.eq (struct.get $constructor-plan $version (local.get $plan))
-                (call $symbol-value ,(clos-library-reference '%dispatch-version)))))
+                (global.get $generic-dispatch-version))))
               (br_if $miss (i32.eqz (call $constructor-binding-current (struct.get $constructor-plan $init (local.get $plan)))))
               (br_if $miss (i32.eqz (call $constructor-binding-current (struct.get $constructor-plan $shared (local.get $plan)))))
               (local.set $locations (array.new_default $objects (i32.add (struct.get $constructor-plan $count (local.get $plan)) (i32.const 1))))
@@ -636,18 +646,11 @@
   #@(call $constructor-plan-build (local.get $class) (local.get $initargs) (local.get $object))
   #@(local.get $object))
 
-(define-runtime-function $invalidate-slot-access (($name :nullable-object)) (:nullable-object)
-  (:locals ($symbol :nullable-object) ($id i32))
+(define-runtime-function $invalidate-slot-access (($name :nullable-object)) ()
   #@(if (ref.eq (local.get $name) (call $symbol (i32.const 1)))
-    (then (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq))) (return (local.get $name))))
-  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
-  #@(local.set $id (call $id (local.get $symbol)))
-  (wat-symbol-case #@(local.get $id)
-    ((class-slots class-finalized-p slot-definition-name slot-definition-allocation
-      slot-definition-type slot-value-using-class compute-applicable-methods
-      compute-effective-method compute-discriminating-function method-lambda-list)
-      #@(global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq)))))
-  #@(local.get $symbol))
+    (then (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq))) (return)))
+  #@(call $clos-protocol-binding-changed (call $id (call $function-name-symbol (local.get $name)))
+    (call $checked-consp (local.get $name))))
 
 (define-runtime-function $slot-protocols-standard-p
     (($class :nullable-object) ($object :nullable-object) ($slot :nullable-object)) (i32)
@@ -786,8 +789,9 @@
             (local.set $cell (call $standard-slot-cell (local.get $object) (local.get $slot)))
             (if (ref.is_null (local.get $cell))
               (then
-                (drop ,(clos-default-call '%%put (list #@(local.get $object)
-                  (clos-default-call 'slot-definition-name (list #@(local.get $slot))) #@(local.get $value))))
+                (local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
+                (drop ,(clos-default-call '%%put (list #@(call $instance-slot-storage (local.get $object))
+                  #@(local.get $name) #@(local.get $value))))
                 (call $clear-values) (return (local.get $value))))))
         (drop (call $car (local.get $cell)))
         (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))
@@ -811,10 +815,7 @@
     (then (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))))
   #@(local.set $object (call $car (local.get $args)))
   #@(local.set $location (call $car (call $cdr (local.get $args))))
-  #@(local.set $storage (local.get $object))
-  #@(if (if (result i32) (i32.eq (call $tag (local.get $storage)) (i32.const 8))
-          (then (i32.eq (call $value-n (local.get $storage)) (i32.const 2147483645))) (else (i32.const 0)))
-    (then (local.set $storage (struct.get $obj $a (ref.cast (ref $obj) (local.get $storage))))))
+  #@(local.set $storage (call $instance-slot-storage (local.get $object)))
   #@(block $ordinary
     (br_if $ordinary (i32.eqz (call $boundp ,(clos-library-reference '%standard-slot-location-protocol))))
     (local.set $protocol (call $symbol-value ,(clos-library-reference '%standard-slot-location-protocol)))
@@ -1021,14 +1022,14 @@
     (br_if $miss (ref.is_null (local.get $cache)))
     (local.set $token (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))
     (local.set $profile (call $generic-property (local.get $gf) ,(clos-library-reference :dispatch-profile)))
-    (local.set $version (call $symbol-value ,(clos-library-reference '%dispatch-version)))
-    (local.set $info (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $gf)))))
+    (local.set $version (global.get $generic-dispatch-version))
+    (local.set $info (ref.cast (ref $obj) (call $funcallable-state (local.get $gf))))
     (local.set $owned (struct.get $obj $c (local.get $info)))
     (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $owned))))
     (local.set $metadata (ref.cast (ref $objects) (local.get $owned)))
     (br_if $miss (i32.ne (array.len (local.get $metadata)) (i32.const ,*generic-property-cache-size*)))
     (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $metadata) (i32.const 0)) (call $symbol (i32.const 1)))))
-    (br_if $miss (i32.eqz (call $eql (call $car (call $car (local.get $cache))) (local.get $version))))
+    (br_if $miss (i32.eqz (ref.eq (call $car (call $car (local.get $cache))) (local.get $version))))
     (local.set $scan (local.get $cache)) (local.set $remaining (i32.const 16))
     (loop $next
       (br_if $miss (ref.is_null (local.get $scan)))
@@ -1046,8 +1047,8 @@
           ;; Revalidate after the final checked worker, then classify again:
           ;; CHANGE-CLASS and list edits need not change the dispatch epoch.
           (br_if $miss (i32.eqz (ref.eq (struct.get $obj $c (local.get $info)) (local.get $owned))))
-          (br_if $miss (i32.eqz (call $eql (local.get $version)
-            (call $symbol-value ,(clos-library-reference '%dispatch-version)))))
+          (br_if $miss (i32.eqz (ref.eq (local.get $version)
+            (global.get $generic-dispatch-version))))
           (br_if $miss (i32.eqz (ref.eq (local.get $token)
             (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))))
           (br_if $miss (i32.eqz (ref.eq (local.get $cache)
@@ -1275,8 +1276,7 @@
       (if (i32.ne (call $tag (local.get $object)) (i32.const 23))
         (then (call $type-fail (local.get $object) ,(clos-library-reference 'standard-object)
           (i32.const ,(runtime-error-code :expected-designator)))))
-      (return (call $node (i32.const 8) (i32.const 2147483645)
-        (local.get $object) (ref.null eq) (ref.null eq)))))
+      (return (call $make-funcallable (ref.cast (ref $obj) (local.get $object))))))
   #@(if (i32.eq (local.get $selector) (i32.const 27))
     (then (return (call $bool (i32.and (call $symbolp (local.get $object))
       (i32.and (i32.and (i32.eqz (ref.is_null (local.get $object)))
@@ -1348,6 +1348,6 @@
   ($slot-read-probe-permitted) ($instance-slot-operation)
   ($invalidate-slot-access) ($slot-protocols-standard-p) ($specialize-accessor) ($specialized-slot-call) ($specialized-slot-operation)
   ($raw-instance-access)
-  ($clos-meta-value) ($standard-slot-cell) ($standard-slot-call)
+  ($clos-meta-value) ($instance-slot-storage) ($standard-slot-cell) ($standard-slot-call)
   ($standard-allocate-instance) ($standard-shared-initialize) ($standard-default-initargs)
   ($standard-check-initargs) ($standard-clos-call))

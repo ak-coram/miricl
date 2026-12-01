@@ -40,6 +40,26 @@
       (assert (handler-case (progn (apply worker (cdr arguments)) nil)
                 (program-error () t)))
       (assert (equal expected (funcall caller worker)))))
+  (let ((collect (compile-native
+                   '(lambda (worker)
+                      (multiple-value-list (funcall worker :first nil :third :key :last)))))
+        (project (compile-native
+                   '(lambda (worker)
+                      (multiple-value-bind (a b c d e)
+                          (funcall worker :first nil :third :key :last)
+                        (list a b c d e)))))
+        (five (compile-native
+                '(lambda (a b c d e) (declare (optimize (debug 0))) (values a b c d e))))
+        (none (compile-native
+                '(lambda (a b c d e) (declare (ignore a b c d e) (optimize (debug 0))) (values))))
+        (one (compile-native
+               '(lambda (a b c d e) (declare (ignore a b c d e) (optimize (debug 0))) nil))))
+    (assert (handler-case (progn (funcall collect (compile-native '(lambda (a) a))) nil)
+              (program-error () t)))
+    (assert (equal (funcall project five) '(:first nil :third :key :last)))
+    (assert (null (funcall collect none)))
+    (assert (equal (funcall collect one) '(nil)))
+    (assert (equal (funcall collect five) '(:first nil :third :key :last))))
   ;; An escaping closure and its lexical recursive worker share the wide ABI.
   (let ((worker (funcall
                   (compile-native

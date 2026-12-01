@@ -1243,15 +1243,26 @@ Return replacement bodies and (body parameters results) helper records."
                           (unless (and (plusp work) (plusp function-work) (or (/= code #x10) (= (aref body (native-op-start op)) #x10))
                                        (member code '(#x10 #x1a #x20 #x21 #x22 #x41 #x42 #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa7 #xac #xad #xd0 #xd1 #xd3 #xfb)))
                             (return))
-                          (multiple-value-bind (pops pushes)
-                              (if (= code #x10)
-                                  (let ((signature (aref signatures (native-op-argument op))))
-                                    (values (length (first signature)) (length (second signature))))
-                                  (native-op-stack op))
-                            (unless (and (<= pops depth) (<= pushes 1)) (return))
-                            (dotimes (i pops) (pop stack)) (decf depth pops)
-                            (when (plusp pushes)
-                              (push (native-outline-result op body types signatures) stack) (incf depth)))
+                          (let ((signature (when (= code #x10)
+                                             (aref signatures (native-op-argument op)))))
+                            (multiple-value-bind (pops pushes)
+                                (if signature
+                                    (values (length (first signature)) (length (second signature)))
+                                    (native-op-stack op))
+                              (unless (and (<= pops depth) (or signature (<= pushes 1))) (return))
+                              ;; Charge the extra symbolic stack work to both search budgets.
+                              (when (> pushes 1)
+                                (decf work (1- pushes)) (decf function-work (1- pushes))
+                                (unless (and (plusp work) (plusp function-work)) (return)))
+                              (dotimes (i pops) (pop stack)) (decf depth pops)
+                              (when (plusp pushes)
+                                ;; Wasm places the last result on top. The existing
+                                ;; region boundary still allows at most one result
+                                ;; on the operand stack when it leaves the helper.
+                                (if signature
+                                    (dolist (type (second signature)) (push type stack))
+                                    (push (native-outline-result op body types signatures) stack))
+                                (incf depth pushes))))
                           (when (member code '(#x20 #x21 #x22))
                             (let ((index (native-op-argument op)))
                               (pushnew index (first discovery))

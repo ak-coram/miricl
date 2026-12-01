@@ -1,7 +1,7 @@
 ;;;; Generic dispatch decisions over checked target metadata and representations.
 (in-package #:miricl-runtime)
 (export '(dispatch-eql-key-value generic-key-match-value
-          generic-cache-permitted-value generic-fixed-arity-value))
+          generic-cache-permitted-value))
 
 (defun dispatch-eql-key-value (object specializers metadata)
   "Return the first interned specializer whose object is EQL to OBJECT."
@@ -17,30 +17,6 @@
         (setq specializers (cdr specializers)) (go next)
        done)
      nil)))
-
-(defun generic-fixed-arity-value (parameters count)
-  "Recognize a fixed generic lambda-list after the checked count boundary."
-  (declare (optimize (safety 0) (debug 0))
-           (inline car cdr consp symbolp eq eql +))
-  (values
-   (block fixed
-     (let ((index 0) (name nil))
-       (declare (type (integer 0 4) index count))
-       (tagbody next
-          (if (eql index count) (go done))
-          ;; Bounded traversal also rejects circular lists without chasing them.
-          (if (consp parameters) nil (return-from fixed nil))
-          (setq name (car parameters))
-          (if (symbolp name) nil (return-from fixed nil))
-          (case name
-            ((&optional &rest &body &key &allow-other-keys &aux &whole &environment)
-             (return-from fixed nil)))
-          ;; INDEX is below COUNT here; retain that bounded result so the
-          ;; compiled worker keeps its loop counter in an unboxed local.
-          (setq parameters (cdr parameters)
-                index (the (integer 0 4) (+ index 1))) (go next)
-         done)
-       (eq parameters nil)))))
 
 (defun generic-cache-permitted-value (generic metadata)
   "Use a current cache proof, otherwise retain the extensible protocol call."

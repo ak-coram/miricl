@@ -55,6 +55,43 @@ export async function checkCountedResults(image) {
   };
 
   try {
+    const fixedCapture = vm.vm['native-fixed-call-captured'];
+    const emptyResult = object('(lambda () (values))');
+    const nilResult = object('(lambda () (values nil))');
+    const fixedWorker = object('(lambda (left right) (values left nil right))');
+    const fixedOperands = [fixedWorker, token, 3, null, null];
+    assert.deepEqual(fixedCapture(emptyResult, null, null, null, null, 0), [null, null, null, null, 0]);
+    assert.deepEqual(fixedCapture(nilResult, null, null, null, null, 0), [null, null, null, null, 1]);
+    for (const invalid of [{}, foreign.private()]) {
+      for (let index = 0; index < fixedOperands.length; ++index) {
+        const operands = fixedOperands.slice();
+        operands[index] = invalid;
+        reject(() => fixedCapture(...operands, 2));
+      }
+    }
+    for (const arity of [-1, 5, 8]) reject(() => fixedCapture(...fixedOperands, arity));
+    assert.deepEqual(fixedCapture(...fixedOperands, 2), [token, null, 3, null, 3]);
+    assert.equal(evaluate(`(progn
+      (defgeneric counted-results-fixture (left right))
+      (defmethod counted-results-fixture ((left integer) right) (values right nil left))
+      (let ((project (miricl-compiler:compile-native
+                       '(lambda (target left right)
+                          (multiple-value-bind (a b c d) (funcall target left right)
+                            (list a b c d))))))
+        (funcall project #'counted-results-fixture 9 :primary)))`),
+      '(:PRIMARY NIL 9 NIL)\n');
+    assert.equal(evaluate(`(progn
+      (defgeneric counted-results-eql (object))
+      (defmethod counted-results-eql ((object (eql :point))) (values :point nil :third))
+      (defmethod counted-results-eql (object) (values :ordinary object))
+      (let ((project (miricl-compiler:compile-native
+                       '(lambda (target key)
+                          (multiple-value-bind (a b c) (funcall target key) (list a b c))))))
+        (dotimes (index 12)
+          (assert (equal (funcall project #'counted-results-eql :point) '(:point nil :third)))
+          (assert (equal (funcall project #'counted-results-eql index) (list :ordinary index nil))))
+        t))`), 'T\n');
+
     const legacy = list([null, null, token, null, null, null, token, null, null]);
     const cycle = object('(let ((x (list nil nil nil))) (setf (cdddr x) x) x)');
     const dotted = cons(null, cons(null, token));

@@ -123,7 +123,7 @@
 
 (setf *clos-primitives* (append *clos-primitives*
   '(%%hash-register-test %%hash-table-descriptor %%hash-table-load-shell %%hash-table-load-descriptor
-    %%fasl-builtin-function-code %%fasl-builtin-function)))
+    %%fasl-builtin-function-code %%fasl-builtin-function %%clos-list-snapshot)))
 
 (assert (<= (length *clos-primitives*) (- 2147483640 +clos-primitive-base+)))
 
@@ -417,7 +417,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (call $arity (local.get $args) (i32.const 1) (i32.const 1))
       (local.set $object (call $car (local.get $args)))
       (if (i32.eq (call $tag (local.get $object)) (i32.const 8))
-        (then (local.set $object (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))
+        (then (return (call $generic-property (local.get $object)
+          (struct.get $direct-function $slot (local.get $function))))))
       ,(wat-fail-when #@(i32.ne (call $tag (local.get $object)) (i32.const 23)) :expected-designator)
       (return (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
         (struct.get $direct-function $slot (local.get $function)))))))
@@ -761,9 +762,64 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (local.get $kind) (then (return (local.get $sequence))))
   #@(call $node (i32.const 23) (i32.const 0) (local.get $class) (local.get $storage) (ref.null eq)))
 
+;; Canonical properties have a fixed key inventory. The private store is
+;; never passed to CLOS slot operations or instance-layout helpers.
+(define-runtime-function $store-funcallable-property
+    (($state (ref $generic-state)) ($key :nullable-object) ($value :nullable-object)) ()
+  (:locals ($root :nullable-object) ($cell :nullable-object) ($cursor :nullable-object)
+           ($pair :nullable-object) ($remaining i32))
+  (wat-fail-when #@(i32.or (ref.is_null (local.get $key))
+    (i32.eqz (call $symbolp (local.get $key)))) :malformed-form)
+  #@(local.set $root (struct.get $obj $b (local.get $state)))
+  #@(local.set $cursor (local.get $root))
+  #@(local.set $remaining (i32.const 32))
+  #@(block $done (loop $next
+    (br_if $done (ref.is_null (local.get $cursor)))
+    (if (i32.or (i32.eqz (local.get $remaining))
+          (i32.eqz (ref.test (ref $cons) (local.get $cursor))))
+      (then ,(wat-fail :malformed-form)))
+    (local.set $pair (call $cdr (local.get $cursor)))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $pair)))
+      (then ,(wat-fail :malformed-form)))
+    (if (ref.eq (local.get $key) (call $car (local.get $cursor)))
+      (then (local.set $cell (local.get $pair))))
+    (local.set $cursor (call $cdr (local.get $pair)))
+    (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+    (br $next)))
+  #@(if (ref.is_null (local.get $cell))
+    (then
+      (if (i32.eqz (local.get $remaining)) (then ,(wat-fail :malformed-form)))
+      (struct.set $obj $b (local.get $state)
+        (call $cons (local.get $key) (call $cons (local.get $value) (local.get $root)))))
+    (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value)))))
+
+(define-runtime-function $clear-funcallable-history (($state (ref $generic-state))) ()
+  (runtime-wat-forms
+    (loop for key in '(:cache :applicable-cache :dispatch-profile :eql-dispatch-profile)
+          collect `(call $store-funcallable-property (local.get $state)
+            ,(clos-library-reference key) (ref.null eq))))
+  #@(call $store-funcallable-property (local.get $state) ,(clos-library-reference :cache-token)
+    (call $cons (ref.null eq) (ref.null eq))))
+
+(define-runtime-function $put-funcallable-property
+    (($state (ref $generic-state)) ($owner :nullable-object) ($key :nullable-object) ($value :nullable-object))
+    (:nullable-object)
+  #@(block $ordinary
+    ,@(loop for key in '(:methods :lambda-list :argument-precedence-order :method-combination-name
+                        :method-combination :method-class :discriminating-function)
+            collect `(br_if $ordinary (ref.eq (local.get $key) ,(clos-library-reference key))))
+    (call $store-funcallable-property (local.get $state) (local.get $key) (local.get $value))
+    (return (local.get $value)))
+  ;; Clear the dependent history at the actual semantic write. This path
+  ;; has no checkpoint, even when inserting the first cell for a property.
+  #@(call $clear-funcallable-history (local.get $state))
+  #@(call $store-funcallable-property (local.get $state) (local.get $key) (local.get $value))
+  #@(call $clos-protocol-owner-changed (ref.cast (ref $obj) (local.get $owner)))
+  #@(local.get $value))
+
 (define-runtime-function $clos-primitive (($op i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($cell :nullable-object) ($value :nullable-object)
-           ($start i32) ($column i32))
+           ($start i32) ($column i32) ($owner :nullable-object))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%output-string-expander)))
     (then ,(wat-arity 2)
       (return_call $output-string-expansion (call $car (local.get $args)))))
@@ -805,7 +861,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%invalidate-slot-access)))
     (then ,(wat-arity 0 1)
       (if (ref.is_null (local.get $args)) (then (return (global.get $slot-access-token))))
-      (drop (call $invalidate-slot-access (call $car (local.get $args))))
+      (call $invalidate-slot-access (call $car (local.get $args)))
       (call $clear-values) (return (ref.null eq))))
   #@(if (i32.le_u (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%js-available)))
         (i32.const ,(- (clos-primitive-op (second (car (last *native-javascript-functions*))))
@@ -917,16 +973,23 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then
       (if (i32.eq (call $tag (local.get $a)) (i32.const 8))
         (then
-          (if (i32.and (i32.eq (call $value-n (local.get $a)) (i32.const 2147483645))
-                       (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%get))))
-            (then ,(wat-arity 2) (return (call $generic-property (local.get $a) (local.get $b)))))
-          (local.set $a (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))
+          (if (i32.eq (call $value-n (local.get $a)) (i32.const 2147483645))
+            (then
+              (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%get)))
+                (then ,(wat-arity 2) (return (call $generic-property (local.get $a) (local.get $b)))))
+              (local.set $owner (local.get $a))
+              (local.set $a (call $funcallable-state (local.get $a))))
+            (else (local.set $a (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))))
       ,(wat-fail-when #@(i32.ne (call $tag (local.get $a)) (i32.const 23)) :expected-designator)
-      (local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b)))
       (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%get)))
-        (then ,(wat-arity 2) (return (call $car (local.get $cell)))))
+        (then ,(wat-arity 2) (return (call $car (call $property-cell
+          (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b))))))
       ,(wat-arity 3)
       (local.set $value (call $car (call $cdr (call $cdr (local.get $args)))))
+      (if (i32.eqz (ref.is_null (local.get $owner)))
+        (then (return_call $put-funcallable-property (ref.cast (ref $generic-state) (local.get $a))
+          (local.get $owner) (local.get $b) (local.get $value))))
+      (local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b)))
       (if (ref.eq (local.get $b) ,(clos-library-reference :lambda-list))
         (then
           (if (ref.test (ref $method-initarg-profile) (struct.get $obj $c (ref.cast (ref $obj) (local.get $a))))
@@ -959,13 +1022,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%make-generic)))
     (then ,(wat-arity 1)
       ,(wat-fail-when #@(i32.ne (call $tag (local.get $a)) (i32.const 23)) :expected-designator)
-      (return (call $node (i32.const 8) (i32.const 2147483645) (local.get $a) (ref.null eq) (ref.null eq)))))
+      (return (call $make-funcallable (ref.cast (ref $obj) (local.get $a))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%generic-info)))
     (then ,(wat-arity 1)
-      (if (i32.eq (call $tag (local.get $a)) (i32.const 8))
-        (then (if (i32.eq (call $value-n (local.get $a)) (i32.const 2147483645))
-          (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))))
-      (return (local.get $a))))
+      (return_call $instance-slot-storage (local.get $a))))
   (wat-fail-when #@(i32.and (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 28))
                                     (i32.ne (call $tag (local.get $a)) (i32.const 29)))
     (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 23))
@@ -1329,5 +1389,6 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($direct-function) ($direct-function-call) ($boa-plan-data) ($boa-constructor-call)
   ($structure-sequence-element) ($typed-structure-p)
   ($structure-access) ($print-structure-default) ($structure-copy) ($structure-make)
+  ($put-funcallable-property) ($store-funcallable-property) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

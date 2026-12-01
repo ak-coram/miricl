@@ -278,6 +278,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-capture" (:object :i32) :object)
     ("native-multiple-value-call" (:object :object :object) :object)
     ("native-fixed-call" (:object :object :object :object :object :i32) :object)
+    ("native-fixed-call-captured" (:object :object :object :object :object :i32)
+     (:object :object :object :object :i32))
     ("native-call0" (:object) :object)
     ("native-call1" (:object :object) :object)
     ("native-call-values1" (:object :object) (:object :object :object :object :i32))
@@ -342,6 +344,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
     ("native-literal-byte-extract" (:i32 :i32 :object) :object)
     ("native-call-captured" (:object :object :object) (:object :object :object :object :i32))
+    ("native-wide-ordinary-call"
+     (:object :object :object :object :object :object :object :object :object
+      :object :object :object :object :object :object :object :object :object :i32)
+     (:object :object :object :object :i32))
+    ("native-argument-fill4" (:object :i32 :object :object :object :object) :object)
     ))
 
 (defun wasm-byte (byte)
@@ -695,16 +702,27 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (oddp count) (wasm-call "native-cons"))))
 
 (defun wasm-arguments (values &optional usage)
-  ;; All operand effects have already run in HIR order. Build one owned raw
-  ;; array, filling its slots before publishing it to any application adapter.
-  ;; Setters return the packet, so construction needs no extra local or GC
-  ;; opcode/type declaration in the emitted module.
+  ;; Operand effects already ran left to right. Batch only the private packet
+  ;; construction. Public application adapters still snapshot before any poll.
   (declare (type list values))
-  (wasm-integer (length values)) (wasm-call "native-arguments")
-  (loop for value in values for index from 0 do
-    (wasm-integer index)
-    (if (or (null usage) (logbitp index usage)) (wasm-get value) (wasm-null))
-    (wasm-call "native-argument-set")))
+  (let* ((count (length values))
+         (limit (if (or (< count 5) *wasm-closed-worker-functions* *wasm-fixed-call-emitter*)
+                    0 (- count (rem count 4))))
+         (cursor values))
+    (wasm-integer count)
+    (wasm-call "native-arguments")
+    (loop for index from 0 below limit by 4 do
+      (wasm-integer index)
+      (dotimes (offset 4)
+        (let ((value (pop cursor)))
+          (if (or (null usage) (logbitp (+ index offset) usage))
+              (wasm-get value)
+              (wasm-null))))
+      (wasm-call "native-argument-fill4"))
+    (loop for value in cursor for index from limit do
+      (wasm-integer index)
+      (if (or (null usage) (logbitp index usage)) (wasm-get value) (wasm-null))
+      (wasm-call "native-argument-set"))))
 
 (defun native-call-usage (inputs)
   ;; Cached before final liveness; never recursively plan a callee here.
@@ -722,6 +740,19 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (let ((usage (native-call-usage inputs)))
     (loop for input in (cddr inputs) for index from 0 do
       (if (or (null usage) (logbitp index usage)) (wasm-get input) (wasm-null)))))
+
+(defun emit-native-wide-ordinary-operands (inputs mode &optional single-call)
+  (let ((arity (length (cddr inputs))))
+    (when (and (<= 5 arity 16) (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
+      (if single-call (wasm-null) (wasm-get (first inputs)))
+      (emit-native-call-operands inputs)
+      (dotimes (index (- 16 arity)) (wasm-null))
+      (wasm-integer (+ (- arity 5) (* mode 16)))
+      (wasm-call "native-wide-ordinary-call")
+      (unless (= mode 2)
+        ;; Drop count, overflow, third and second, leaving the primary or list.
+        (dotimes (index 4) (wasm-byte #x1a)))
+      t)))
 
 (defun native-removable-p (instruction)
   (declare (type simple-vector instruction))
@@ -2020,7 +2051,19 @@ exhausted work budgets keep every incoming value group."
                        ((and *wasm-counted-result-consumer* (= input-count 4)
                              (native-no-prefix-apply-p inputs *wasm-current-function*))
                         :apply)
-                       ((and *wasm-counted-result-consumer* (>= input-count 7)) :packet))))
+                       ((and *wasm-counted-result-consumer* (>= input-count 7)) :packet)
+                       ((and *wasm-counted-result-consumer*
+                             (< (hir-function-debug-level *wasm-current-function*) 2)
+                             (member input-count '(2 4 5 6))
+                             (not (and *wasm-float-pairs* (gethash instruction *wasm-float-pairs*)))
+                             (not (and *wasm-tiered-comparisons*
+                                       (gethash instruction *wasm-tiered-comparisons*)))
+                             (not (and *wasm-tiered-values*
+                                       (native-value-slot *wasm-tiered-values* output)))
+                             (not (and *wasm-unboxed-values*
+                                       (or (native-value-slot *wasm-unboxed-values* output)
+                                           (native-raw-array-store instruction *wasm-unboxed-values*)))))
+                        :fixed))))
       (when (and kind
                  (not (native-value-slot *wasm-scalar-groups* output))
                  (not (native-value-slot *wasm-single-calls* output))
@@ -2032,6 +2075,21 @@ exhausted work budgets keep every incoming value group."
                            (eq instruction (car (gethash (second inputs) *wasm-named-call-plan*))))))
         kind))))
 
+(defun native-fixed-capture-projections (function fixed)
+  ;; Check every operand, including join and return terminators. Only the
+  ;; fixed extension requires projection-only use. A partial audit proves
+  ;; nothing about materialization.
+  (let ((fuel 4096))
+    (dolist (block (hir-function-blocks function))
+      (when (minusp (decf fuel)) (return-from native-fixed-capture-projections nil))
+      (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+        (when (minusp (decf fuel)) (return-from native-fixed-capture-projections nil))
+        (unless (member (hir-instruction-opcode instruction) '(:primary :value-ref))
+          (dolist (input (hir-instruction-inputs instruction))
+            (when (minusp (decf fuel)) (return-from native-fixed-capture-projections nil))
+            (remhash input fixed)))))
+    t))
+
 (defun native-captured-result-groups (function blocks)
   ;; Direct MVB/SETQ projections need no new value-count or effect inference.
   ;; Current valid HIR COPY operands are single values. Local joins, landing
@@ -2039,7 +2097,7 @@ exhausted work budgets keep every incoming value group."
   (when (or (null *wasm-result-arities*) *wasm-fixed-call-emitter*
             *wasm-closed-worker-functions*)
     (return-from native-captured-result-groups nil))
-  (let ((groups (native-value-table function)) (fuel 4096) (found nil))
+  (let ((groups (native-value-table function)) (fuel 4096) (found nil) (fixed nil))
     (dolist (block blocks)
       (dolist (instruction (hir-block-instructions block))
         (when (minusp (decf fuel)) (return-from native-captured-result-groups nil))
@@ -2047,8 +2105,18 @@ exhausted work budgets keep every incoming value group."
                    (native-value-slot *wasm-live-values* (hir-instruction-output instruction)))
           (let* ((value (first (hir-instruction-inputs instruction)))
                  (origin (hir-value-producer value)))
-            (when (and (%hir-instruction-p origin) (native-captured-call-kind origin))
-              (setf (native-value-slot groups value) t found t))))))
+            (when (%hir-instruction-p origin)
+              (case (native-captured-call-kind origin)
+                (:fixed
+                 (unless fixed (setq fixed (make-hash-table :test 'eq)))
+                 (setf (gethash value fixed) t))
+                ((:unary :apply :packet)
+                 (setf (native-value-slot groups value) t found t))))))))
+    (when (and fixed (native-fixed-capture-projections function fixed))
+      (maphash (lambda (value unused)
+                 (declare (ignore unused))
+                 (setf (native-value-slot groups value) t found t))
+               fixed))
     (and found groups)))
 
 (defun emit-native-captured-test (locals index)
@@ -2356,6 +2424,7 @@ exhausted work budgets keep every incoming value group."
     (cond ((<= arity 4)
            (emit-native-call-operands inputs)
            (wasm-call (nth arity '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4"))))
+          ((emit-native-wide-ordinary-operands inputs 0 t))
           (t (wasm-null) (wasm-get (second inputs))
              (wasm-arguments (cddr inputs) (native-call-usage inputs))
              (wasm-call "native-primary-call")))))
@@ -4651,9 +4720,16 @@ exhausted work budgets keep every incoming value group."
            (:apply
             (wasm-get (third inputs)) (wasm-get (fourth inputs))
             (wasm-call "native-apply-captured-list"))
+           (:fixed
+            (let ((arity (length (cddr inputs))))
+              (emit-native-call-operands inputs)
+              (dotimes (index (- 4 arity)) (wasm-null))
+              (wasm-integer arity)
+              (wasm-call "native-fixed-call-captured")))
            (:packet
-            (emit-native-packet-operands inputs)
-            (wasm-call "native-call-captured")))
+            (unless (emit-native-wide-ordinary-operands inputs 2)
+              (emit-native-packet-operands inputs)
+              (wasm-call "native-call-captured"))))
          (wasm-set output)
          (return-from emit-native-instruction nil))
        (when (member instruction *wasm-tail-calls* :test #'eq)
@@ -4684,8 +4760,9 @@ exhausted work budgets keep every incoming value group."
                               (not (native-value-slot *wasm-live-values* output)))))
              ;; Primary-only and discarded results need no value list,
              ;; even when the resolved callee's value count is unknown.
-             (emit-native-packet-operands inputs)
-             (wasm-call (if primary "native-primary-call" "native-call")))))
+             (unless (emit-native-wide-ordinary-operands inputs (if primary 0 1))
+               (emit-native-packet-operands inputs)
+               (wasm-call (if primary "native-primary-call" "native-call"))))))
       (:control-call
        (wasm-get (first inputs)) (wasm-integer (first attributes)) (wasm-get (second inputs))
        (if (member (first attributes) '(1 2 4 5 6 7)) (wasm-list (nthcdr 4 inputs) nil) (wasm-get (fourth inputs)))
@@ -9338,12 +9415,12 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
                    native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
-                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands
+                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands emit-native-wide-ordinary-operands
                    native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
                    native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call
                    native-named-call-p native-named-call-mode native-named-single-call-p native-plan-named-call-sites native-named-single-result-p native-named-worker-protocol-p native-named-worker-edges-valid-p native-scoped-call-functions native-scoped-call-target native-scoped-call-sites-p emit-native-call-frame-enter emit-native-call-frame-leave emit-native-scoped-call
-                   native-no-prefix-apply-p native-captured-call-kind native-captured-result-groups emit-native-captured-test emit-native-captured-list
+                   native-no-prefix-apply-p native-captured-call-kind native-fixed-capture-projections native-captured-result-groups emit-native-captured-test emit-native-captured-list
                    native-counted-result-return-p
                    native-result-signature emit-native-result emit-native-results native-local-result-groups native-call-frame-elidable-p native-multiple-call-count emit-native-multiple-call
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box

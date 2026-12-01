@@ -9,11 +9,9 @@
 (defparameter %booting t)
 (defparameter %classes nil)
 (defparameter %eql-specializers nil)
-(defparameter %dispatch-version 0)
+(defun %dispatch-version () (%%generic-dispatch-metadata 5 nil nil))
 (defun %invalidate-all-dispatch ()
-  (%%invalidate-slot-access t)
-  (incf %dispatch-version))
-(defparameter %cache-permitted t)
+  (%%generic-dispatch-metadata 14 t nil))
 (defparameter %standard-dispatch-protocols nil)
 (defparameter %compiling-effective-function nil)
 (defvar %native-selection-observation nil)
@@ -30,6 +28,20 @@
       (error 'simple-type-error :datum object :expected-type 'list
         :format-control "Expected a finite proper ~A." :format-arguments (list context)))
     length))
+(defun %clos-list-snapshot (object context lambda-list-p)
+  (multiple-value-bind (copy datum status) (%%clos-list-snapshot object lambda-list-p)
+    (when status
+      (error 'simple-type-error :datum datum :expected-type 'list
+        :format-control "Expected a finite proper ~A (~A)."
+        :format-arguments
+        (list (case (ash status -2)
+                (1 "generic function parameter")
+                (2 "generic function keyword parameter")
+                (otherwise context))
+              (if (logbitp 1 status) "cyclic spine" "improper spine or invalid element"))))
+    copy))
+(defun %copy-checked-spine (object context)
+  (%clos-list-snapshot object context nil))
 (defun %map (fn items)
   (if items (cons (funcall fn (car items)) (%map fn (cdr items))) nil))
 (defun %flatmap (fn items)
@@ -39,6 +51,8 @@
 (defun %unique (items)
   (if items (cons (car items) (%unique (%remove (car items) (cdr items)))) nil))
 (defun %keyword (name) (intern (symbol-name name) "KEYWORD"))
+(defun %generic-lambda-syntax (parameters)
+  (%clos-list-snapshot parameters "generic function lambda list" t))
 (defun %required (params)
   (if (or (not params) (%member (car params) '(&optional &rest &key &allow-other-keys &aux)))
       nil (cons (car params) (%required (cdr params)))))
@@ -545,7 +559,8 @@
   (unless (typep value (slot-definition-type slot))
     (error 'type-error :datum value :expected-type (slot-definition-type slot)))
   (let ((cell (%slot-cell class object slot)))
-    (if cell (rplaca cell value) (setf (%get object (slot-definition-name slot)) value))) value)
+    (if cell (rplaca cell value)
+        (setf (%get (%%generic-info object) (slot-definition-name slot)) value))) value)
 (defun slot-boundp-using-class (class object slot)
   (let ((cell (%slot-cell class object slot))) (and cell (not (eq (car cell) %unbound)))))
 (defun slot-makunbound-using-class (class object slot)
@@ -579,7 +594,8 @@
   ;; Raw storage bypasses both customized slot access and declared slot types.
   ;; Metaclasses may store a box here and expose its contents through the MOP.
   (let* ((slot (%slot-at object location)) (cell (%slot-cell (class-of object) object slot)))
-    (if cell (rplaca cell value) (setf (%get object (slot-definition-name slot)) value))) value)
+    (if cell (rplaca cell value)
+        (setf (%get (%%generic-info object) (slot-definition-name slot)) value))) value)
 (defun (setf standard-instance-access) (value object location)
   (%set-raw-instance-access-general value object location))
 (defun funcallable-standard-instance-access (object location) (standard-instance-access object location))
@@ -664,23 +680,18 @@
   (when (symbolp new-class) (setq new-class (find-class new-class)))
   (%ensure-layout (%%generic-info object))
   (let* ((storage (%%generic-info object))
-         (previous-storage (%%allocate (class-of object) (%%raw-slots storage)))
-         (previous (if (eq storage object) previous-storage (%%make-generic previous-storage)))
+         (previous (%%generic-dispatch-metadata 17 object nil))
          (fresh (allocate-instance new-class)) (slots (class-slots new-class)))
     (%%while slots
       (let* ((slot (pop slots)) (name (slot-definition-name slot)))
         (when (and (eq (slot-definition-allocation slot) :instance)
                    (slot-exists-p previous name) (slot-boundp previous name))
-          (setf (%get fresh name) (slot-value previous name)))))
-    ;; Function objects keep their callable identity and dispatch metadata;
-    ;; user slots still follow CHANGE-CLASS's ordinary copying rules.
-    (unless (eq storage object)
-      (let ((scan (%%raw-slots storage)))
-        (%%while scan
-          (let ((name (pop scan)) (value (pop scan)))
-            (unless (or (eq name '%layout) (slot-exists-p previous name))
-              (setf (%get fresh name) value))))))
-    (%%set-raw-class storage new-class) (%%set-raw-slots storage (%%raw-slots (%%generic-info fresh)))
+          (setf (%get (%%generic-info fresh) name) (slot-value previous name)))))
+    (let ((fresh-storage (%%generic-info fresh)))
+      (if (eq storage object)
+          (progn (%%set-raw-class storage new-class)
+                 (%%set-raw-slots storage (%%raw-slots fresh-storage)))
+          (%%generic-dispatch-metadata 16 object fresh-storage)))
     (apply 'update-instance-for-different-class previous object initargs)) object)
 
 (defun ensure-class (name &rest initargs)
@@ -795,9 +806,10 @@
                   :direct-slots (cons 'list (%map '%expand-slot slots))) result)))
 
 (defun generic-function-name (gf) (%get gf :name))
-(defun generic-function-lambda-list (gf) (%get gf :lambda-list))
-(defun generic-function-methods (gf) (%get gf :methods))
-(defun generic-function-argument-precedence-order (gf) (%get gf :argument-precedence-order))
+(defun generic-function-lambda-list (gf) (%generic-lambda-syntax (%get gf :lambda-list)))
+(defun generic-function-methods (gf) (%copy-checked-spine (%get gf :methods) "generic function method list"))
+(defun generic-function-argument-precedence-order (gf)
+  (%copy-checked-spine (%get gf :argument-precedence-order) "generic function argument precedence order"))
 (defun generic-function-method-class (gf) (%get gf :method-class))
 (defun generic-function-method-combination (gf) (%get gf :method-combination))
 (defun method-function (method) (%get method :function))
@@ -809,7 +821,7 @@
   (let* ((ll (method-lambda-list method))
          (info (or (%%clos-initarg-metadata 28 method ll)
                    (%%clos-initarg-metadata 30 ll nil))))
-    (values (nreverse (car info)) (not (null (cdr info))))))
+    (values (%%reverse-onto (car info) nil t) (not (null (cdr info))))))
 (defun eql-specializer-object (specializer) (%get specializer :object))
 (defun intern-eql-specializer (object)
   (let ((scan %eql-specializers) (found nil))
@@ -828,7 +840,6 @@
 (defun remove-direct-method (specializer method)
   (setf (%get specializer :direct-methods) (%remove method (%get specializer :direct-methods))) nil)
 (defun %set-generic-discriminator (gf function)
-  (%%invalidate-slot-access (%get gf :name))
   ;; Method changes rebuild the discriminator without dropping an active trace.
   ;; Ordinary generic calls have no trace test or additional dispatch overhead.
   (setf (%get gf :discriminating-function)
@@ -841,7 +852,8 @@
 (defun ensure-generic-function-using-class (gf name &rest initargs)
   (when gf (%invalidate-dispatch gf))
   (let* ((llcell (%cell initargs :lambda-list))
-         (ll (if llcell (car llcell) (and gf (generic-function-lambda-list gf))))
+         (ll (%generic-lambda-syntax
+              (if llcell (car llcell) (and gf (generic-function-lambda-list gf)))))
          (required (%required ll))
          (meta (or (car (%cell initargs :generic-function-class)) (and gf (class-of gf))
                    (find-class 'standard-generic-function)))
@@ -849,7 +861,9 @@
                            (find-class 'standard-method)))
          (order (or (car (%cell initargs :argument-precedence-order))
                     (and (not llcell) gf (%get gf :argument-precedence-order)) required))
-         (combination (or (car (%cell initargs :method-combination)) (and gf (%get gf :method-combination-name)) '(standard))))
+         (order (%copy-checked-spine order "generic function argument precedence order"))
+         (combination (or (car (%cell initargs :method-combination)) (and gf (%get gf :method-combination-name)) '(standard)))
+         (combination (%copy-checked-spine combination "method combination options")))
     (when (symbolp meta) (setq meta (find-class meta)))
     (unless (%subclassp meta (find-class 'generic-function)) (error 'error))
     (when (symbolp method-class) (setq method-class (find-class method-class)))
@@ -867,7 +881,7 @@
           (%get gf :method-combination) (%%allocate (find-class 'method-combination) (list :name combination)))
     (when (%cell initargs :documentation)
       (setf (%get gf :documentation) (car (%cell initargs :documentation))))
-    (unless %booting (shared-initialize (%%generic-info gf) t))
+    (unless %booting (apply 'shared-initialize gf t initargs))
     ;; Initialization hooks may have invoked the generic while updating it.
     (%invalidate-dispatch gf)
     (setf (fdefinition name) gf)
@@ -971,7 +985,7 @@
       (eq discriminator (%get gf :discriminating-function))))
 (defun %compute-applicable (gf args)
   (%%check-generic-arity (%get gf :lambda-list) args)
-  (let* ((version %dispatch-version) (token (%get gf :cache-token))
+  (let* ((version (%dispatch-version)) (token (%get gf :cache-token))
          (key nil) (mode 0)
          (cache (unless %booting (%get gf :applicable-cache)))
          (handoff (and %native-selection-observation
@@ -986,12 +1000,12 @@
     ;; method. User COMPUTE-APPLICABLE-METHODS methods still run on every call.
     ;; The existing dispatch key includes classes and relevant EQL identities.
     (when cache
-      (if (not (= (caar cache) version)) (setq cache nil)
+      (if (not (eq (caar cache) version)) (setq cache nil)
           (let ((entries cache))
             (%%while entries
               (let ((entry (pop entries)))
                 (when (and (eq token (cadr entry)) (%key-equal key (caddr entry)))
-                  (return-from %compute-applicable (copy-list (%nth 3 entry)))))))))
+                  (return-from %compute-applicable (%%copy-list (%nth 3 entry)))))))))
     (let ((discriminator (%get gf :discriminating-function))
           (protocol (%%invalidate-slot-access)))
       (setq selection (unless %booting (%%generic-dispatch-metadata 11 gf args))
@@ -1013,12 +1027,12 @@
     (when (and handoff observation) (rplacd (cdr handoff) observation))
     (when (and (not %booting)
                (%native-selection-key-ready-p observation key mode)
-               (= version %dispatch-version)
+               (eq version (%dispatch-version))
                (eq token (%get gf :cache-token)))
       ;; Bound polymorphic histories, and keep caller-owned result lists apart
       ;; from the cache so destructive inspection cannot corrupt future calls.
       (setf (%get gf :applicable-cache)
-        (cons (list version token key (copy-list result))
+        (cons (list version token key (%%copy-list result))
           (subseq cache 0 (min 15 (length cache))))))
     result))
 (defun compute-applicable-methods (gf args) (%compute-applicable gf args))
@@ -1158,16 +1172,7 @@
         (lambda (newargs) (%around-plan gf (cdr methods) primary newargs)))
       (funcall primary args)))
 (defun %invalidate-dispatch (gf)
-  (%%invalidate-slot-access (%get gf :name))
-  ;; Method edits invalidate this generic's call history. Class changes and
-  ;; dispatch-protocol changes still invalidate all histories through the epoch.
-  ;; The token prevents an in-flight miss from publishing an obsolete plan.
-  (setf (%get gf :cache) nil (%get gf :applicable-cache) nil (%get gf :cache-token) (list nil)
-        (%get gf :dispatch-profile) nil (%get gf :eql-dispatch-profile) nil)
-  (when (and (not %booting) (%member (%get gf :name)
-          '(compute-applicable-methods compute-effective-method compute-discriminating-function)))
-    (%invalidate-all-dispatch)
-    (setq %cache-permitted nil)) nil)
+  (%%generic-dispatch-metadata 18 gf nil))
 (defun %compute-dispatch-profile (gf)
   ;; Like SICL's specializer profile, omit arguments specialized only on T.
   ;; Bit 0 requires a class; bit 1 also requires an EQL object in the key.
@@ -1190,15 +1195,16 @@
   ;; caching for unrelated generic functions. Prove that every applicable
   ;; protocol method is still the original method. Only inspect the first
   ;; specializer; any uncertainty keeps the uncached protocol path.
-  (if %cache-permitted t
+  (if (%%generic-dispatch-metadata 3 nil nil) t
       (let ((proof (%get gf :cache-protocol)))
-        (if (and proof (= (car proof) %dispatch-version)) (cdr proof)
-            (let ((safe t) (protocols %standard-dispatch-protocols) (version %dispatch-version))
+        (if (and proof (eq (car proof) (%dispatch-version))) (cdr proof)
+            (let ((safe t) (protocols %standard-dispatch-protocols) (version (%dispatch-version)))
               (unless protocols (setq safe nil))
               (%%while (and safe protocols)
                 (let* ((entry (pop protocols)) (protocol (cadr entry))
                        (standard (caddr entry)) (methods (%get protocol :methods)))
-                  (unless (and (eq (fdefinition (car entry)) protocol)
+                  (unless (and (fboundp (car entry)) (eq (fdefinition (car entry)) protocol)
+                               (%%generic-dispatch-metadata 15 protocol nil)
                                (%member standard methods))
                     (setq safe nil))
                   (%%while (and safe methods)
@@ -1221,7 +1227,7 @@
               ;; A protocol edit or class change can run at a cooperative
               ;; checkpoint during this scan. Never publish its partial proof
               ;; under the new epoch.
-              (when (= version %dispatch-version)
+              (when (eq version (%dispatch-version))
                 (setf (%get gf :cache-protocol) (cons version safe))
                 safe))))))
 (defun %dispatch-key (gf args)
@@ -1291,11 +1297,23 @@
           ;; runtime's private entry supplies an opaque owned-packet context.
           (%%structure-function entry gf entry 19)))))
 
+(defun %dispatch-protocol-generic-p (gf)
+  ;; A live hook cannot invoke itself through the MOP. A held original
+  ;; remains a protocol function even after its public binding is replaced.
+  (or (%%generic-dispatch-metadata 19 gf nil)
+      (let ((entries %standard-dispatch-protocols))
+        (%%while entries
+          (when (eq gf (cadr (pop entries)))
+            (return-from %dispatch-protocol-generic-p t))))
+      (and %booting
+           (%member (%get gf :name)
+                    '(compute-applicable-methods compute-effective-method compute-discriminating-function)))))
+
 (defun %invoke-effective (gf args &optional context)
-  (if (%member (%get gf :name) '(compute-applicable-methods compute-effective-method compute-discriminating-function))
+  (if (%dispatch-protocol-generic-p gf)
       (let ((methods (%compute-applicable gf args)))
         (%around gf (%qualified methods :around) methods (or context args)))
-      (let ((key nil) (mode 0) (cache nil) (function nil) (version %dispatch-version) (observation nil)
+      (let ((key nil) (mode 0) (cache nil) (function nil) (version (%dispatch-version)) (observation nil)
             (discriminator (%get gf :discriminating-function))
             (slot-token (%%invalidate-slot-access))
             (token (%get gf :cache-token)) (cache-permitted (%dispatch-cache-permitted-p gf)))
@@ -1308,12 +1326,13 @@
           (setq cache (%get gf :cache))
           (%%while (and cache (not function))
             (let ((entry (pop cache)))
-              (when (and (= (car entry) %dispatch-version) (%key-equal key (cadr entry)))
+              (when (and (eq (car entry) (%dispatch-version)) (%key-equal key (cadr entry)))
                 (setq function (caddr entry))))))
         (unless function
           (let* ((handoff (list gf args))
                  (methods (let ((%native-selection-observation handoff))
-                            (compute-applicable-methods gf args))))
+                            (compute-applicable-methods gf args)))
+                 (plan-methods (%copy-checked-spine methods "applicable method list")))
             (setq observation (cddr handoff))
             (unless (%native-selection-current-p observation gf args discriminator version token slot-token)
               (return-from %invoke-effective (%dispatch-generic gf args)))
@@ -1325,7 +1344,7 @@
                 (%%while (and entries (not function))
                   (let ((entry (pop entries)))
                     (when (and (not (%get (car methods) :accessor-slot))
-                               (= (car entry) version) (%list-eq methods (%nth 4 entry)))
+                               (eq (car entry) version) (%list-eq plan-methods (%nth 4 entry)))
                       (setq function (caddr entry)))))))
             (unless function
               (setq function (%make-effective-function gf methods args)))
@@ -1333,15 +1352,15 @@
               (return-from %invoke-effective (%dispatch-generic gf args)))
             (when (and cache-permitted
                        (%native-selection-key-ready-p observation key mode)
-                       (= version %dispatch-version)
+                       (eq version (%dispatch-version))
                        (eq slot-token (%%invalidate-slot-access))
                        (eq token (%get gf :cache-token)))
               (when (%get (car methods) :accessor-slot)
                 (setq mode (logior mode 4096))
                 (setf (%get gf :slot-cache-dependent) t (%get gf :slot-cache-token) slot-token))
               (let ((old (%get gf :cache)))
-                (when (and old (not (= (car (car old)) %dispatch-version))) (setq old nil))
-                (setf (%get gf :cache) (cons (list version key function mode methods slot-token) old))))))
+                (when (and old (not (eq (car (car old)) (%dispatch-version)))) (setq old nil))
+                (setf (%get gf :cache) (cons (list version key function mode plan-methods slot-token) old))))))
         (unless (%native-selection-current-p observation gf args discriminator version token slot-token)
           (return-from %invoke-effective (%dispatch-generic gf args)))
         (if context (%apply-effective function context) (funcall function args)))))
@@ -1362,7 +1381,7 @@
              (function (%compile-effective-function gf (list 'lambda (list '%effective-context context)
                (%rewrite-next (%expand-effective-form gf (cadr method)) context)))))
         (%%allocate (find-class 'standard-method)
-          (list :qualifiers nil :lambda-list (%get gf :lambda-list) :specializers nil :generic-function gf
+          (list :qualifiers nil :lambda-list (%generic-lambda-syntax (%get gf :lambda-list)) :specializers nil :generic-function gf
             :function (lambda (args next) (funcall function (%make-argument-context args) %next-context)))))
       method))
 (defun %effective-call (gf method next args)
@@ -2062,9 +2081,9 @@
     (slot-definition-writers (slot) (slot-definition) :writers)
     (slot-definition-location (slot) (slot-definition) :location)
     (generic-function-name (gf) (generic-function) :name)
-    (generic-function-lambda-list (gf) (generic-function) :lambda-list)
-    (generic-function-methods (gf) (generic-function) :methods)
-    (generic-function-argument-precedence-order (gf) (generic-function) :argument-precedence-order)
+    (generic-function-lambda-list (gf) (generic-function))
+    (generic-function-methods (gf) (generic-function))
+    (generic-function-argument-precedence-order (gf) (generic-function))
     (generic-function-method-class (gf) (generic-function) :method-class)
     (generic-function-method-combination (gf) (generic-function) :method-combination)
     (method-function (method) (method) :function)
@@ -2084,10 +2103,10 @@
   (%%while protocols
     (let ((entry (pop protocols))) (%promote (car entry) (cadr entry) (caddr entry) (cadddr entry)))))
 
-(defparameter %standard-class-slots-method (car (generic-function-methods #'class-slots)))
+(defparameter %standard-class-slots-method (car (%get #'class-slots :methods)))
 (defparameter %standard-slot-location-protocol
   (let ((function #'slot-definition-location)) (cons function (car (%get function :methods)))))
-(defparameter %standard-slot-definition-name-method (car (generic-function-methods #'slot-definition-name)))
+(defparameter %standard-slot-definition-name-method (car (%get #'slot-definition-name :methods)))
 (setq %standard-dispatch-protocols
   (%map (lambda (name)
           (let ((gf (fdefinition name))) (list name gf (car (%get gf :methods)))))
@@ -2112,7 +2131,7 @@
     (%%while names
       (let* ((name (pop names)) (gf (fdefinition name)) (writer (consp name))
              (methods (%get gf :methods))
-             (function (%get (car methods) :function)) (ll (%get gf :lambda-list)))
+             (function (%get (car methods) :function)) (ll (%get (car methods) :lambda-list)))
         (setf (%get gf :argument-precedence-order) (if writer '(type object value) '(type object)))
         (let ((scan signatures))
           (%%while scan
@@ -2144,7 +2163,14 @@
 (defun %initialize-generic-meta (object &rest args)
   (let ((keys '(:name :lambda-list :argument-precedence-order :method-class)))
     (%%while keys
-      (let ((key (pop keys))) (when (%cell args key) (setf (%get object key) (car (%cell args key)))))))
+      (let* ((key (pop keys)) (cell (%cell args key)))
+        (when cell
+          (let ((value (car cell)))
+            (setf (%get object key)
+              (cond ((eq key :lambda-list) (%generic-lambda-syntax value))
+                    ((eq key :argument-precedence-order)
+                     (%copy-checked-spine value "generic function argument precedence order"))
+                    (t value))))))))
   (unless (%get object :method-class) (setf (%get object :method-class) (find-class 'standard-method)))
   (when (symbolp (%get object :method-class)) (setf (%get object :method-class) (find-class (%get object :method-class))))
   (unless (%get object :argument-precedence-order)

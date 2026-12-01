@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {Miricl, MiriclError} from '../../scripts/miricl.mjs';
+import {genericMetadataFixture} from '../generic-metadata-fixture.mjs';
 
 const image = process.argv[2] ?? 'miricl.wasm';
 const bytes = await fs.readFile(image);
@@ -99,22 +100,18 @@ try {
   try {
     assert.equal(restored.evaluate(checkConsGraph, {eof: true}).output, 'T\n',
       'Image restoration preserves dotted tails, shared conses and cycles.');
-    assert.equal(restored.evaluate(`(let* ((generic #'transport-saved-metadata)
-        (metadata (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA")))
-        (info (funcall (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-INFO")) generic)))
-      (dotimes (i 8) (funcall metadata 4 generic nil))
-      (let* ((slots (funcall (symbol-function
-            (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")) info))
-          (tail (last slots)))
-        (and
-          (unwind-protect
-              (progn (rplacd tail slots)
-                (handler-case (progn (funcall metadata 4 generic nil) nil)
-                  (error (condition) (plusp (length (princ-to-string condition))))))
-            (rplacd tail nil))
-          (progn (funcall metadata 4 generic nil)
-            (eq (transport-saved-metadata :recovered) :recovered)))))`, {eof: true}).output,
-      'T\n', 'Restored generic metadata validates borrowing and recovers after a cyclic spine.');
+    const metadata = '(funcall (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA")) 4 #\'transport-saved-metadata nil)';
+    restored.evaluate(`(progn (dotimes (i 8) ${metadata}) (values))`, {eof: true});
+    const restoredMetadata = genericMetadataFixture(restored, "#'transport-saved-metadata");
+    const cyclicRoot = restoredMetadata.object('(let ((root (list :cycle nil))) (setf (cddr root) root) root)');
+    try {
+      restoredMetadata.setRoot(cyclicRoot);
+      assert.throws(() => restored.evaluate(metadata, {eof: true}),
+        error => error instanceof MiriclError && error.message.length > 0);
+    } finally { restoredMetadata.restore(); }
+    assert.equal(restored.evaluate(`(progn ${metadata}
+      (eq (transport-saved-metadata :recovered) :recovered))`, {eof: true}).output, 'T\n',
+      'Restored generic metadata rejects a cyclic replacement root and recovers.');
     assert.equal(restored.evaluate(`(let ((keys (function-keywords *transport-method*)))
       (and (equal keys (list *transport-method-key*))
         (not (eq *transport-method-key* *transport-new-method-key*))

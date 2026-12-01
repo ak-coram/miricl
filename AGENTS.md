@@ -273,6 +273,10 @@ interpreted inside it, then compile that compiler to native Wasm. This remains
 a required benchmark of interpreter performance and correctness; do not replace
 it with host compilation of the full compiler to bypass the interpreted stage.
 Host cross-compilation remains useful for runtime kernels and fast iteration.
+Use a matching host-cross-compiled image for local tests and debugging when
+it shortens the feedback loop. Record the image's build mode in the results
+and use the full interpreted-then-native Wasm bootstrap for release and
+bootstrap validation.
 Measure interpreted bootstrap separately from native compiler throughput.
 Keep a persistent SBCL REPL for the host cross-compiler too. After loading
 MIRICL, use MIRICL-CROSS:COMPILE-LAMBDA or COMPILE-MODULE to emit target code

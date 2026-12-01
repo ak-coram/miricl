@@ -298,6 +298,13 @@
     (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
     (field $owner (ref null eq)))))
+  ;; The wrapper's A is ordinary instance storage. Its B holds this
+  ;; separate semantic store, with derived metadata in C.
+  #@(type $generic-state (sub final $obj (struct
+    (field $tag i32) (field $n (mut i32)) (field $f f64)
+    (field $digits (ref null $digits))
+    (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
+    (field $owner (ref $obj)))))
   #@(memory (export "memory") 2)
   #@(global $object-serial (mut i32) (i32.const 0))
   #@(global $character-pages (ref $object-pages)

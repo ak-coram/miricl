@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {Miricl} from '../scripts/miricl.mjs';
+import {genericMetadataFixture} from './generic-metadata-fixture.mjs';
 
 const [image = 'miricl.wasm', ...extra] = process.argv.slice(2);
 if (extra.length) throw new Error('Expected [native IMAGE.wasm]; WASI optimization tests are excluded.');
@@ -288,56 +289,24 @@ try {
   check('replacement path recovers after protocol removal', `(equal
     (multiple-value-list (optimization-cnm-driver *optimization-cnm-object* 20))
     (list 21 *optimization-cnm-object* :cnm))`);
-  // Saved-image constructors expose canonical layouts. Distinct cached cells
-  // with copied values still cannot authorize skipping the live-property proof.
-  // Keep values equivalent here so the ordinary fallback remains meaningful.
-  const capturedCallback = vm.javascript.callback;
-  let cnmGeneric;
-  vm.javascript.callback = function (value) {
-    cnmGeneric = value;
-    return capturedCallback.call(this, value);
-  };
-  try {evaluate("(js:callback #'optimization-cnm-args) (values)");}
-  finally {vm.javascript.callback = capturedCallback;}
-  const cnmFields = object => {
-    const type = vm.vm['core-object-type'](object);
-    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
-    assert.ok(reader, 'Canonical CLOS metadata has a saved-image reader.');
-    return {type, signature: reader.split(':')[2], values: vm.vm[reader](object)};
-  };
-  const cnmSetFields = (object, fields, values) => vm.vm[`core-set:${fields.type}`](object,
-    ...values.filter((_, index) => fields.signature[index] !== fields.signature[index].toLowerCase()));
-  const cnmInfo = cnmFields(cnmGeneric).values[4], cnmInfoFields = cnmFields(cnmInfo);
-  const cnmCache = cnmInfoFields.values[6];
-  assert.ok(cnmCache, 'The preceding native calls warmed generic metadata.');
-  const cnmCacheType = vm.vm['core-object-type'](cnmCache);
-  const cnmCacheLengthExport = Object.keys(vm.vm).find(name => name.startsWith(`core-array:${cnmCacheType}:`));
-  const cnmCacheLength = vm.vm[cnmCacheLengthExport](cnmCache);
-  const cnmCopiedCache = vm.vm[`core-new:${cnmCacheType}`](cnmCacheLength);
-  for (let index = 0; index < cnmCacheLength; index++) {
-    let value = vm.vm[`core-read:${cnmCacheType}`](cnmCache, index);
-    // Cache entries 1..8 are value cells; the remaining entries are derived
-    // dispatch rows and validation state and retain their original identities.
-    if (index > 0 && index <= 8 && value !== null) {
-      const fields = cnmFields(value);
-      const copy = vm.vm[`core-new:${fields.type}`](...fields.values.filter((_, position) =>
-        fields.signature[position] === fields.signature[position].toLowerCase()));
-      cnmSetFields(copy, fields, fields.values);
-      value = copy;
-    }
-    vm.vm[`core-set:${cnmCacheType}`](cnmCopiedCache, index, value);
-  }
+  // The graph codec may replace the property cells. An input cache cannot
+  // carry the runtime's authority onto equivalent cells in the new root.
+  const cnmMetadata = genericMetadataFixture(vm, "#'optimization-cnm-args");
+  const properties = [];
+  for (let cursor = cnmMetadata.root; cursor !== null; cursor = vm.javascript.link(1, cursor))
+    properties.push(vm.javascript.link(0, cursor));
+  const copiedRoot = properties.reduceRight((tail, value) => vm.vm['native-cons'](value, tail), null);
+  const suppliedCache = vm.vm['native-arguments'](properties.length);
   try {
-    for (const cache of [cnmCopiedCache, null]) {
-      cnmSetFields(cnmInfo, cnmInfoFields,
-        cnmInfoFields.values.map((value, index) => index === 6 ? cache : value));
-      check('replacement calls recover with copied or borrowed cache cells', `(and
+    for (const cache of [suppliedCache, null]) {
+      cnmMetadata.setRoot(copiedRoot, cache);
+      check('replacement calls revalidate copied property cells after codec writes', `(and
         (equal (multiple-value-list (optimization-cnm-driver *optimization-cnm-object* 22))
           (list 23 *optimization-cnm-object* :cnm))
         (handler-case (progn (optimization-cnm-driver *optimization-cnm-object* :arity) nil)
           (error () t)))`);
     }
-  } finally {cnmSetFields(cnmInfo, cnmInfoFields, cnmInfoFields.values);}
+  } finally {cnmMetadata.restore();}
   check('replacement calls recover after restoring warmed metadata', `(equal
     (multiple-value-list (optimization-cnm-driver *optimization-cnm-object* 24))
     (list 25 *optimization-cnm-object* :cnm))`);

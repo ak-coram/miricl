@@ -570,7 +570,7 @@
 
 (define-runtime-function $store-function (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($symbol :nullable-object) ($setf i32) ($id i32))
-  #@(local.set $symbol (call $invalidate-slot-access (local.get $name)))
+  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
   #@(local.set $setf (i32.eqz (ref.eq (local.get $name) (local.get $symbol))))
   #@(local.set $id (call $id (local.get $symbol)))
   ;; Initializer closures acquire their global name when installed. Preserve
@@ -587,6 +587,7 @@
   ;; Track actual installation, including source-to-native replacement and
   ;; ordinary-to-generic promotion. Never freeze a public binding on lookup.
   #@(call $register-standard-function (local.get $id) (local.get $setf) (local.get $value))
+  #@(call $clos-protocol-binding-changed (local.get $id) (local.get $setf))
   #@(local.get $value))
 
 (define-runtime-function $set-fdefinition (($name :nullable-object) ($value :nullable-object)) (:nullable-object)

@@ -157,6 +157,80 @@
   (runtime-function-definition '$copy-tree-value-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-tree-value-cl 'miricl-runtime:copy-tree-value))))
 
+(define-runtime-function $clos-copy-spine
+    (($source :nullable-object)) (:nullable-object i32)
+  (:locals ($head :nullable-object) ($tail (ref null $cons)) ($cell (ref $cons))
+           ($count i64))
+  ;; No checkpoints between checked traversal and the raw reads.
+  #@(local.set $count (call $scalar-integer-value (call $checked-list-length (local.get $source) (i32.const 1))))
+  #@(if (i64.lt_s (local.get $count) (i64.const 0))
+    (then (return (ref.null eq) (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $count))))))
+  #@(block $done (loop $next
+    (br_if $done (ref.is_null (local.get $source)))
+    (local.set $cell (ref.cast (ref $cons) (local.get $source)))
+    (local.set $source (struct.get $cons $cdr (local.get $cell)))
+    (local.set $cell (ref.cast (ref $cons)
+      (call $cons (struct.get $cons $car (local.get $cell)) (ref.null eq))))
+    (if (ref.is_null (local.get $tail))
+      (then (local.set $head (local.get $cell)))
+      (else (struct.set $cons $cdr (local.get $tail) (local.get $cell))))
+    (local.set $tail (local.get $cell))
+    (br $next)))
+  #@(local.get $head) #@(i32.const 0))
+
+(define-runtime-function $clos-list-snapshot
+    (($source :nullable-object) ($lambda-list i32)) (:nullable-object)
+  (:locals ($head :nullable-object) ($outer :nullable-object)
+           ($cell (ref $cons)) ($parameter :nullable-object) ($copy :nullable-object)
+           ($first :nullable-object) ($keys i32) ($status i32) ($context i32))
+  ;; A failed traversal returns the offending spine and a private status.
+  ;; Lisp constructs the condition after this callback-free observation.
+  #@(call $clear-values)
+  #@(if (i32.eqz (call $lisp-value-p (local.get $source)))
+    (then ,(wat-fail :malformed-form) (return (ref.null eq))))
+  #@(block $invalid
+    (call $clos-copy-spine (local.get $source))
+    (local.set $status)
+    (local.set $head)
+    (br_if $invalid (local.get $status))
+    (if (local.get $lambda-list)
+      (then
+        (local.set $outer (local.get $head))
+        (block $done (loop $next
+          (br_if $done (ref.is_null (local.get $outer)))
+          (local.set $cell (ref.cast (ref $cons) (local.get $outer)))
+          (local.set $parameter (struct.get $cons $car (local.get $cell)))
+          (block $advance
+            (if (ref.eq (local.get $parameter) (call $symbol (i32.const ,(runtime-symbol-id '&key))))
+              (then (local.set $keys (i32.const 1)) (br $advance)))
+            ,@(loop for marker in '(&optional &rest &allow-other-keys &aux &body &whole &environment)
+                    collect `(if (ref.eq (local.get $parameter)
+                                   (call $symbol (i32.const ,(runtime-symbol-id marker))))
+                               (then (local.set $keys (i32.const 0)) (br $advance))))
+            (br_if $advance (i32.eqz (ref.test (ref $cons) (local.get $parameter))))
+            (local.set $source (local.get $parameter))
+            (local.set $context (i32.const 4))
+            (call $clos-copy-spine (local.get $source))
+            (local.set $status)
+            (local.set $copy)
+            (br_if $invalid (local.get $status))
+            (struct.set $cons $car (local.get $cell) (local.get $copy))
+            (local.set $cell (ref.cast (ref $cons) (local.get $copy)))
+            (local.set $first (struct.get $cons $car (local.get $cell)))
+            (br_if $advance (i32.eqz (i32.and (local.get $keys) (ref.test (ref $cons) (local.get $first)))))
+            (local.set $source (local.get $first))
+            (local.set $context (i32.const 8))
+            (call $clos-copy-spine (local.get $source))
+            (local.set $status)
+            (local.set $copy)
+            (br_if $invalid (local.get $status))
+            (struct.set $cons $car (local.get $cell) (local.get $copy)))
+          (local.set $outer (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $outer))))
+          (br $next)))))
+    (return (local.get $head)))
+  #@(call $small-values (ref.null eq) (local.get $source)
+    (call $int (i32.or (local.get $context) (local.get $status))) (i32.const 3)))
+
 (define-runtime-function $copy-spine (($x :nullable-object) ($mode i32)) (:nullable-object)
   ;; Modes COPY-LIST=0, COPY-ALIST=1, COPY-TREE=2 share sealed CL workers.
   #@(if (i32.eq (local.get $mode) (i32.const 2))
@@ -807,6 +881,7 @@
         (%%slot-value 2 $instance-slot-operation ((:constant 0) 0 1 (:null)))
         (%%optimize-debug-level 2 $optimize-debug-level (0 1))
         (%%compiler-list-length 2 $checked-compiler-list-length (0 1))
+        (%%clos-list-snapshot 2 $clos-list-snapshot (0 (:truth 1)))
         (%%nth 2 $public-nth-cl (0 1))))
 
 (defun list-primitive-operand-wat (operand argument)
@@ -901,6 +976,7 @@
   ($check-generic-arguments) ($check-generic-arity)
   ($check-keyword-pairs) ($keyword-single-pair-valid-p) ($check-keywords-native)
   ($list-type-error) ($require-list-cl) ($require-list) ($natural-count-cl) ($natural-count) ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)
+  ($clos-copy-spine) ($clos-list-snapshot)
   ($reverse-copy-onto) ($reverse-mutate-onto) ($reverse-onto) ($reverse-sequence)
   ($make-list-bounded) ($make-list-native) ($nthcdr-bounded) ($nthcdr-general) ($nthcdr-native) ($public-nth-cl) ($last-bounded) ($last-native)
   ($copy-butlast-bounded) ($truncate-butlast-bounded) ($butlast-native)

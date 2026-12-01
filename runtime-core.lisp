@@ -155,8 +155,11 @@
                            (then (return (i32.const ,(1+ index))))))
         ,@(loop for (name type) in roots for index from 0
                 collect `(global.set ,name ,(core-field-write type `(local.get ,(core-field-variable index)))))
-        ;; Warm slot plans refer to the previous live protocol bindings.
-        (global.set $slot-access-token (call $cons (ref.null eq) (ref.null eq)))
+        ;; Restored protocol bindings must earn eligibility under the new epoch.
+        (global.set $generic-protocol-dirty (i32.const 1))
+        (global.set $generic-metadata-proof (ref.null eq))
+        (global.set $generic-dispatch-version (call $cons (ref.null eq) (ref.null eq)))
+        (global.set $slot-access-token (global.get $generic-dispatch-version))
         (i32.const 0)))))
 
 ;; The image wire stores each SIMD block as two little-endian i64 words.
@@ -215,8 +218,10 @@
          ;; Executable proof hints are process-local. Immutable fields are
          ;; constructor arguments, so merely omitting CORE-SET is insufficient.
          (transient (loop for field in fields collect
-                      (and (string-equal name '$native-direct-code)
-                           (string-equal (second field) '$call-proof))))
+                      (or (and (string-equal name '$native-direct-code)
+                               (string-equal (second field) '$call-proof))
+                          (and (string-equal name '$generic-state)
+                               (string-equal (second field) '$c)))))
          (value `(ref.cast (ref ,name) (any.convert_extern (local.get $object))))
          (signature (map 'string (lambda (type)
                       (let ((code (core-field-code (core-unmut type))))
@@ -251,7 +256,8 @@
   (let ((types (remove-if (lambda (type)
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
-                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $hir-decoded-instruction $secondary-values)
+                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names
+                                      $hir-decoded-instruction $secondary-values $generic-fixed-plan)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
     (runtime-wat-forms

@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {Script, createContext} from 'node:vm';
-import {Miricl} from '../scripts/miricl.mjs';
+import {Miricl, MiriclError} from '../scripts/miricl.mjs';
 import {checkCountedResults} from './soundness-counted-results.mjs';
 import {checkPollImports} from './soundness-poll-imports.mjs';
 import {checkScalarTransport} from './soundness-scalar-transport.mjs';
+import {genericMetadataFixture} from './generic-metadata-fixture.mjs';
 
 const image = await fs.readFile(process.argv[2] ?? 'miricl.wasm');
 const vm = await Miricl.instantiate(image);
@@ -874,7 +875,7 @@ try {
             (incf *soundness-standard-constructor-calls* 10))
           (and (eq (funcall driver) :done)
             (= *soundness-standard-constructor-calls* 11))))))`);
-  // A warmed generic must observe new applicability hooks and borrowed metadata.
+  // A warmed generic must observe new applicability hooks and discriminators.
   evaluate(`(defgeneric soundness-dispatch-protocol (x))
     (defvar *soundness-dispatch-protocol-calls* 0)
     (funcall (compile-native '(lambda ()
@@ -888,7 +889,7 @@ try {
       (values (soundness-dispatch-protocol x) :extra)`,
   ]) check(`(let ((driver (compile-native '(lambda (x) ${body})))
     (replacement (compile-native '(lambda (arguments)
-      (declare (ignore arguments)) :borrowed))))
+      (declare (ignore arguments)) :replacement))))
     (dotimes (i 8) (funcall driver i))
     (and
       (let ((method (eval '(defmethod compute-applicable-methods :around
@@ -903,17 +904,15 @@ try {
           (remove-method #'compute-applicable-methods method)))
       (progn
         (dotimes (i 8) (funcall driver i))
-        (let* ((info (symbol-function (compiler-primitive 10 1 "%%GENERIC-INFO")))
-          (raw (symbol-function (compiler-primitive 10 1 "%%RAW-SLOTS")))
-          (slots (funcall raw (funcall info #'soundness-dispatch-protocol)))
-          (old (getf slots :discriminating-function)))
-          (and (member :discriminating-function slots)
-            (unwind-protect
-              (progn (setf (getf slots :discriminating-function) replacement)
-                (eq (funcall driver 31) :borrowed))
-              (setf (getf slots :discriminating-function) old))
+        (let* ((generic #'soundness-dispatch-protocol)
+          (put (symbol-function (compiler-primitive 10 1 "%%PUT")))
+          (old (miricl-mop:compute-discriminating-function generic)))
+          (and (unwind-protect
+              (progn (miricl-mop:set-funcallable-instance-function generic replacement)
+                (eq (funcall driver 31) :replacement))
+              (funcall put generic :discriminating-function old))
             (= (funcall driver 32) 32))))))`);
-  console.log('Soundness: warmed generic dispatch observes applicability hooks and borrowed canonical metadata.');
+  console.log('Soundness: warmed generic dispatch observes applicability hooks and replacement discriminators.');
   // Typed fixed calls select primary/discard transport independently of full
   // value demand. Warming must not freeze methods or an ordinary user binding.
   evaluate(`(defgeneric soundness-typed-transport (x))
@@ -959,48 +958,33 @@ try {
         (setf (symbol-function 'soundness-typed-transport) generic))
       (equal (funcall primary 5) '(:new :done))))`);
   console.log('Soundness: typed generic transports preserve value demand, recovery and live method/function replacement.');
-  // Reusing a checked owned spine must not bless borrowed or replaced metadata.
+  // Replacing a canonical property root through the image codec drops its
+  // derived proof. Live property updates retain their meaning after warmup.
   evaluate(`(defgeneric soundness-metadata-shape (x))
     (defmethod soundness-metadata-shape ((x t)) x) (values)`);
-  check(`(let* ((generic #'soundness-metadata-shape)
-      (metadata (symbol-function (compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA")))
-      (put (symbol-function (compiler-primitive 10 1 "%%PUT")))
-      (raw (symbol-function (compiler-primitive 10 1 "%%RAW-SLOTS")))
-      (replace (symbol-function (compiler-primitive 10 1 "%%SET-RAW-SLOTS")))
-      (info (funcall (symbol-function (compiler-primitive 10 1 "%%GENERIC-INFO")) generic))
-      (profile (list nil)))
-    (labels ((query () (funcall metadata 2 generic nil))
-             (reject ()
-               (handler-case (progn (query) nil)
-                 (error (condition) (plusp (length (princ-to-string condition)))))))
-      (funcall put generic :eql-dispatch-profile profile)
-      (dotimes (i 8) (query))
-      (and (eq (query) profile)
-        (progn (funcall put generic :soundness-extra-property :extra)
-          (funcall put generic :eql-dispatch-profile (setq profile (list :updated)))
-          (eq (query) profile))
-        (let* ((slots (funcall raw info)) (tail (last slots)))
-          (and
-            (unwind-protect
-                (progn (rplacd tail :dotted) (reject))
-              (rplacd tail nil))
-            (eq (query) profile)
-            (unwind-protect
-                (progn (rplacd tail slots) (reject))
-              (rplacd tail nil))
-            (eq (query) profile)
-            (unwind-protect
-                (progn (rplacd tail (list :unpaired)) (reject))
-              (rplacd tail nil))
-            (eq (query) profile)
-            (progn (setf (getf slots :eql-dispatch-profile) (setq profile (list :borrowed)))
-              (eq (query) profile))
-            (unwind-protect
-                (progn (funcall replace info '(:unpaired)) (reject))
-              (funcall replace info slots))
-            (eq (query) profile))))))`);
+  evaluate(`(defun soundness-metadata-query ()
+    (funcall (symbol-function (compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA"))
+      2 #'soundness-metadata-shape nil))
+    (let ((put (symbol-function (compiler-primitive 10 1 "%%PUT"))))
+      (funcall put #'soundness-metadata-shape :eql-dispatch-profile (list nil))
+      (dotimes (i 8) (soundness-metadata-query))
+      (funcall put #'soundness-metadata-shape :soundness-extra-property :extra)
+      (funcall put #'soundness-metadata-shape :eql-dispatch-profile (list :updated)))
+    (values)`);
+  const metadataFixture = genericMetadataFixture(vm, "#'soundness-metadata-shape");
+  check("(equal (soundness-metadata-query) '(:updated))");
+  for (const malformed of ["'(:dotted . :tail)", "'(:unpaired)",
+    "(let ((root (list :cycle nil))) (setf (cddr root) root) root)"]) {
+    const root = metadataFixture.object(malformed);
+    try {
+      metadataFixture.setRoot(root);
+      assert.throws(() => evaluate('(soundness-metadata-query)'),
+        error => error instanceof MiriclError && error.message.length > 0);
+    } finally { metadataFixture.restore(); }
+    check("(equal (soundness-metadata-query) '(:updated))");
+  }
   recover();
-  console.log('Soundness: owned metadata validation observes value updates, borrowing, malformed spines and replacement recovery.');
+  console.log('Soundness: owned metadata observes value updates and rejects malformed replacement spines with recovery.');
   // The private native ABI accepts raw mutable eqref arrays. These standalone
   // stable WasmGC types canonicalize to that packet type across modules; the
   // fixture constructs and mutates packets without runtime layout indices.
@@ -1164,6 +1148,24 @@ try {
     assert.equal(vm.vm['native-argument'](owned, 0), elements[0]);
     vm.vm['native-check-arguments'](owned, elements.length, elements.length);
   }
+  const fillArguments = vm.vm['native-argument-fill4'];
+  const group = [elements[0], null, elements[0], null];
+  const batch = vm.vm['native-arguments'](1 + group.length);
+  vm.vm['native-argument-set'](batch, 0, null);
+  rejectPacketOperation(() => fillArguments(batch, 2, ...group));
+  assert.equal(fillArguments(batch, 1, ...group), batch);
+  group.forEach((value, index) => assert.equal(vm.vm['native-argument'](batch, 1 + index), value));
+
+  // An occupied final slot rejects the whole group, including earlier empty slots.
+  const partial = vm.vm['native-arguments'](group.length);
+  const last = group.length - 1;
+  vm.vm['native-argument-set'](partial, last, elements[0]);
+  rejectPacketOperation(() => fillArguments(partial, 0, ...group));
+  group.slice(0, last).forEach((value, index) => {
+    vm.vm['native-argument-set'](partial, index, value);
+    assert.equal(vm.vm['native-argument'](partial, index), value);
+  });
+  assert.equal(vm.vm['native-argument'](partial, last), elements[0]);
   console.log('Soundness: raw native packets preserve elements and reject invalid reads with recovery.');
   await checkCountedResults(process.argv[2] ?? 'miricl.wasm');
 
@@ -1872,8 +1874,10 @@ try {
   // Serialized metadata remains boundary data even when its function carries
   // a generic dispatch code. Restore the same object after each rejection.
   const genericFields = coreFields(knownGeneric);
-  const genericMetadata = genericFields.signature.indexOf('R');
-  assert.ok(genericMetadata >= 0);
+  // The wrapper's A field backs ordinary slots. Its B field carries the
+  // private state that the checked dispatcher must validate.
+  const genericMetadata = 5;
+  assert.equal(genericFields.signature[genericMetadata], 'R');
   const setGenericMetadata = metadata => vm.vm[`core-set:${genericFields.type}`](knownGeneric,
     ...genericFields.values.map((value, index) => index === genericMetadata ? metadata : value)
       .filter((_, index) => genericFields.signature[index] !== genericFields.signature[index].toLowerCase()));

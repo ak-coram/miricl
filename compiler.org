@@ -489,12 +489,14 @@ scoped assertions, restoration and other observable work on ordinary edges.
 Native result analysis can keep supported four- through eight-value
 returns in component locals. These returns publish an exact count,
 fixed secondary slots and a private immutable array of secondary values.
-One-argument calls, eligible no-prefix APPLY calls and ordinary calls with
-five or more actual arguments can capture projected results into caller
-locals. The packet adapter takes the primary, secondary slots, overflow
-and count after normal application returns and before clearing the current
-result group. The adapters retain argument validation, entry checkpoints
-and frame cleanup. Missing projections yield NIL. Raw projection and
+Ordinary calls and eligible no-prefix APPLY calls can capture projected
+results into caller locals. Fixed calls with zero, two, three or four
+arguments use counted capture when a bounded audit finds only component
+projections. Primary, tail and specialized call lowerings retain priority.
+The adapters take the primary, secondary slots, overflow and count after
+normal application returns and before clearing the current result group.
+They retain argument validation, entry checkpoints and frame cleanup.
+Missing projections yield NIL. Raw projection and
 materialization check the transport shape, value count and read operands.
 Compact overflow projects directly from its private array. Legacy overflow
 retains its result spine. Full-group consumers use an ordinary Lisp spine.
@@ -571,11 +573,31 @@ dispatch. Boxed float objects are used at the boundaries of the same-block
 transport.
 
 Ordinary non-tail dispatch passes up to four operands directly to a shared
-adapter. Calls with more operands pass a checked argument packet to keep
-dispatch frames compact during recursion. The shared packet entry unpacks
-arguments for a matching fixed worker. Eligible lexical calls and tail
-dispatch can pass up to sixteen operands directly without retaining a wide
-dispatch frame. Native, HIR
+adapter. Eligible application calls with five to sixteen operands pass
+the held callable and boxed arguments directly to a wider adapter.
+Function lookup and operand producers keep their positions in HIR. The
+adapter checks incoming references and selects the current fixed worker
+attachment after the application checkpoint. It checks the supplied
+operands again inside the ordinary invocation frame when the checkpoint
+can run callbacks. Calls that miss direct dispatch construct one owned
+packet and continue with the ordinary binder or debugger. The shared
+adapter supports primary and discard demand, full result lists, and
+counted value capture. Counted capture preserves the exact result group,
+including overflow values.
+
+The application compiler fills remaining packets of at least five
+operands in groups of four, with single-slot writes for the remainder. It builds the packet after evaluating the
+operands in HIR order. Each group checks the array type, the span, the
+empty slots and all four values before writing any slot. The shared
+packet entry unpacks arguments for a matching fixed worker. For a wide
+fixed worker, the entry
+validates exact arity, every slot and the worker attached to the function.
+It then tail-transfers an owned Wasm array packet to a private extractor
+that reads the slots used by the worker and supplies NIL for unused
+positions. The transfer and extraction run without an intervening
+checkpoint or callback. Narrow entries and list packets use positional
+accessors. Eligible lexical calls and tail dispatch can pass up to
+sixteen operands directly without retaining a wide dispatch frame. Native, HIR
 and generic entries can receive owned slots, while list consumers receive
 a fresh argument spine directly. The ordinary invocation owns frames and
 values after this selection. General application retains the
@@ -592,15 +614,6 @@ positional reads from list and vector transports also validate the
 physical representation of the selected value. Ordinary REST
 bindings materialize a fresh list where required. Proven private
 observations may use the packet.
-
-An ordinary non-tail named call with five operands can pass its saved
-callable and arguments as boxed references to the primary-result adapter.
-The call must have primary or discard demand and no full-group consumer.
-The emitter checks that each forwarded read and the unused environment
-read are boxed locals. Function lookup and operand producers remain at
-their original positions. The adapter checks the incoming references and
-constructs one owned packet for ordinary application, preserving the entry
-checkpoint, debugger dispatch and primary-value cleanup.
 
 Raw and standard two-argument native calls share an internal dispatch
 entry for references whose Lisp-value shape has been checked. The raw
@@ -1111,8 +1124,11 @@ matching their normalized instructions, local aliases and signatures.
 Live-ins become arguments and written locals are returned, including
 writes observed through backedges. Regions cannot cross transfers or
 consume an inherited operand stack. Bounded discovery considers multiple
-region lengths and chooses nonoverlapping sites only when helper, call,
-argument/result and section costs fit size policy. Exact comparison
+region lengths, tracking all direct-call results in signature order and
+charging extra results to its work budgets. At most one operand stack
+value may leave the region, in addition to the written locals returned
+by the helper. Discovery chooses nonoverlapping sites only when helper,
+call, argument/result and section costs fit size policy. Exact comparison
 establishes matches. Unknown types, unsupported control and exhausted
 work leave ordinary code.
 
@@ -1363,12 +1379,39 @@ context. Method specializers supply no unchecked method-body type
 declaration. The narrow fixed selector leaves one worker slot for
 hidden context. Wider calls retain packet dispatch.
 
-Small fixed calls and calls using owned argument packets share the same
-recent-row key check. It uses already known dispatch classes and positive
-identity EQL keys over the required argument prefix. Packet calls retain
-optional, rest and keyword arguments for the ordinary arity and effective
-method checks. After a potentially polling check, the runtime verifies the
-versions, backing roots and depended-on keys before committing the plan.
+Dispatch cache entries and protocol proofs carry a runtime-owned epoch.
+Selection and commit compare that epoch by reference identity. Class and
+protocol changes can renew both the dispatch and slot-access epochs in one
+nonpolling operation. Long method-combination changes renew only the dispatch
+epoch. Installing saved roots renews both epochs so restored entries must
+establish a current selection before reuse.
+
+Small fixed calls and calls using owned argument packets check known
+dispatch classes and positive identity EQL keys over the required argument
+prefix. The fixed selector observes an argument's class when its first
+candidate reaches that key position and reuses the observation on later rows
+within the same nonpolling scan. Each candidate still checks its live key
+cells. Operations that may run Lisp end the interval for reusing class
+observations. The fixed arity check reads the live lambda list within the
+supported count bound, using canonical symbol identity to recognize its
+markers. Packet calls retain optional, rest and keyword arguments for the
+ordinary arity and effective method checks. After potentially polling arity
+validation, the runtime checks the versions, backing roots and argument
+keys again before committing the packet plan.
+
+When a fixed native call adapter has identified the generic function, it
+passes the held function directly to the checked fixed dispatcher. The
+recent-row selector first checks the current owned metadata and its
+runtime validation stamp. A warm stamp supplies the finite, even
+property-spine proof. The runtime binds this storage to the actual
+funcallable owner independently of its ordinary instance slots. It validates
+and shallow-copies CLOS metadata spines in a single callback-free observation.
+For generic lambda lists it also copies parameter and explicit keyword
+designator spines, preserving shared initforms. Selection still checks the current discriminator,
+versions, argument keys and executable entry. If the stamp is missing,
+the selector runs the checked metadata query once and rereads the held
+function's storage before attempting selection. If selection fails,
+ordinary application uses the held function and the evaluated operands.
 
 The dispatch profile marks argument positions across the generic function's
 methods. A hit checks each marked class position, even when one operand
@@ -1379,14 +1422,18 @@ next-method chain. A negative EQL lookup uses the backing dispatch path,
 which can reuse a cached selection without recomputing the applicable
 methods.
 
-The runtime stores up to eight recent rows in flat Wasm arrays. Fixed
-selector hits leave their order alone. The backing lookup moves a matching
-row to the front or admits a history entry there, and replacing the backing
-history clears the rows. The fixed selector can use checked standard slot
-access or reuse direct entry metadata. A compatible worker can omit argument
-packet and method context construction when it needs neither. Unknown keys,
-classes and changed protocol state reenter live dispatch with the evaluated
-operands.
+The runtime stores up to eight recent rows in flat Wasm arrays. The backing
+lookup publishes typed companions for eligible zero- through three-argument
+calls after checking the owner, current roots, versions and arguments. These
+companions carry the flattened class and positive EQL keys, fixed arity and
+admitted target. A hit checks live argument classes, positive EQL identity,
+the applicable epochs and the method's current property root, adapter cell
+and direct entry. Typed plans remain in runtime-owned derived storage and
+are rebuilt after image restoration. Fixed hits leave row order alone.
+Backing lookup moves or clears rows and companions together. A compatible
+worker can omit argument packet and method context construction when it
+needs neither. Unknown keys, classes and changed protocol state reenter live
+dispatch with the evaluated operands.
 
 For a single primary method whose adapter accepts the original arguments,
 a short fixed call can pass the selected method and all its operands to

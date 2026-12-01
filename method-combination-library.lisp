@@ -12,7 +12,7 @@
 (defun %define-long-combination (name function documentation)
   (unless (symbolp name) (error 'program-error))
   (setf (get name '%combination) (list nil nil documentation function))
-  (incf %dispatch-version) name)
+  (%%generic-dispatch-metadata 14 nil nil) name)
 
 (defun %qualifier-pattern-p (pattern qualifiers)
   (cond ((eq pattern '*) t)

@@ -184,6 +184,13 @@ for (const route of ['full', 'primary', 'scalar']) {
 }
 vm.evaluate("(fmakunbound 'thread-fixed-designator) (values)");
 console.log('PASS fixed and scalar symbol calls select live bindings after queued work and preserve values');
+
+vm.mountFile('/wide-call-checkpoint.lisp', await fs.readFile(new URL('./wide-call-checkpoint.lisp', import.meta.url)));
+assert.equal((await vm.evaluateAsync(
+  '(progn (load "/wide-call-checkpoint.lisp") (check-thread-wide-call-checkpoint))', {eof: true})).output, 'T\n',
+  'An ordinary wide call delivers queued work, retains the held callable or resolves the live symbol, and returns all values.');
+console.log('PASS ordinary wide call checkpoint, dynamic owner, rebinding and values');
+
 // Fixed array access observes adjustment before reading dimensions or backing.
 vm.evaluate(`(defvar *thread-rank1-fired* nil)
   (defvar *thread-rank1-base* nil)
