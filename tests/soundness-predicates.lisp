@@ -36,6 +36,29 @@
     (assert (eq (funcall read-replacement cell replacement) (cdr replacement))))
   (values))
 
+;; A false ENDP proves the tested cons's shape. Its tail remains mutable,
+;; and each subsequent iteration checks the new cursor.
+(let ((walk (compile-native
+              '(lambda (cursor update)
+                 (declare (optimize (safety 1) (debug 0)))
+                 (do ((count 0 (1+ count)))
+                     ((endp cursor) count)
+                   (funcall update cursor)
+                   (setq cursor (cdr cursor)))))))
+  (let ((calls 0) (tail (list :tail)))
+    (assert
+      (handler-case
+        (progn
+          (funcall walk (cons :head tail)
+            (lambda (cursor)
+              (incf calls)
+              (when (eq cursor tail) (rplacd tail :dot))))
+          nil)
+        (type-error (condition) (eq (type-error-datum condition) :dot))))
+    (assert (= calls 2))
+    (assert (= (funcall walk (list :a :b) #'identity) 2)))
+  (values))
+
 ;; Executed checks can prove a current SSA observation at any safety level.
 ;; Exercise the immediate, boxed scalar and fallback representations.
 (loop for safety from 1 to 3 always

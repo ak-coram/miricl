@@ -767,7 +767,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (return-from native-removable-p nil))
   (when (and *wasm-inline-simple-calls*
              (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
-               (or (member plan '(:endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
+               (or (member plan '(:checked-endp :endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
     (return-from native-removable-p nil))
   ;; The compound LDB performs the covered BYTE and arithmetic effects. The other
   ;; cases below can disappear when unused without transferring effects.
@@ -3011,6 +3011,7 @@ exhausted work budgets keep every incoming value group."
                            (or (and (zerop (hir-instruction-safety-level instruction))
                                     (native-inline-nonnegative-division-opcode name inputs))
                                :truncate-primary)))
+                     (endp (and (null *wasm-fixed-call-emitter*) (= (length inputs) 3) :checked-endp))
                      ((car first cdr rest)
                       (and (= (length inputs) 3)
                            (if (and (zerop (hir-instruction-safety-level instruction))
@@ -3177,14 +3178,11 @@ exhausted work budgets keep every incoming value group."
                       (push (cons instruction name) arithmetic))
                     (when (and arithmeticp (not (minusp fuel)) *wasm-inferred-types*
                                (case kind
-                                 ((:checked-car :checked-cdr)
+                                 ((:checked-car :checked-cdr :checked-endp)
                                   (hir-type-proves-p (gethash (third inputs) *wasm-inferred-types* t) 'list))
                                  (:standard-call
                                   (and (null *wasm-closed-worker-functions*)
                                        (case name
-                                         (endp (and (= (length inputs) 3)
-                                                    (hir-type-proves-p
-                                                      (gethash (third inputs) *wasm-inferred-types* t) 'list)))
                                          ((rplaca rplacd)
                                           (and (= (length inputs) 4)
                                                (hir-type-proves-p
@@ -4530,13 +4528,18 @@ exhausted work budgets keep every incoming value group."
              ((eq kind :false) (wasm-null))
              ((eq kind :left) (wasm-get (third inputs)))
              ((eq kind :right) (wasm-get (fourth inputs)))
-             ((eq kind :endp-list)
-              ;; Keep standard CALL1 and APPLY entry effects after operand
-              ;; evaluation, even if the result is dead.
+             ((member kind '(:checked-endp :endp-list))
+              ;; Fixed CALL1 validates physical ingress before its checkpoints.
+              ;; Cons identity survives those polls even if its fields change.
+              (when (eq kind :checked-endp)
+                (wasm-get (third inputs)) (wasm-call "native-consp-test"))
               (wasm-call "native-apply-checkpoints")
-              ;; Admission proved the operation body separately. All operand
-              ;; producers stay live at their original positions. A dead result
-              ;; needs no boolean or value packet, while the poll stays here.
+              (when (eq kind :checked-endp)
+                ;; Checked CAR accepts NIL and signals LIST type errors for
+                ;; other atoms, in the same position as the ordinary builtin.
+                (wasm-byte #x45) (wasm-byte #x04) (wasm-byte #x40)
+                (wasm-get (third inputs)) (wasm-call "native-primary")
+                (wasm-byte #x1a) (wasm-byte #x0b))
               (unless (native-value-slot *wasm-live-values* output)
                 (return-from emit-native-instruction nil))
               (wasm-get (third inputs)) (wasm-byte #xd1) (wasm-call "native-boolean"))

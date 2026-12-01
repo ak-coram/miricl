@@ -858,7 +858,11 @@ preserving the supplied LIST* tail.
 Simple list operations specialize CAR, FIRST, CDR, REST and ENDP with
 applicable list facts. A cons proof can specialize RPLACA and RPLACD.
 At positive SAFETY, executable facts admit these specializations.
-Specialized ENDP and cons mutations preserve their entry checkpoints.
+Checked ENDP validates the operand and preserves the call and apply entry
+checkpoints. A physical cons passes directly. Other values receive the
+ordinary list-domain check, including when the result is unused. An
+independent executable list proof removes the domain check. Specialized
+cons mutations also preserve their entry checkpoints.
 Literal lambda APPLY checks the argument spine for properness even at
 SAFETY 0. Known fields of a fresh cons can feed subsequent accesses directly
 until mutation or unknown effects. Exact operation
