@@ -632,6 +632,14 @@ Ordinary binders retain final acceptance after parameter initializers.
 Generic effective adapters validate the applicable-method keyword contract
 before method invocation.
 
+Fixed unary primary-value calls check the argument and callable, then poll
+before selecting an entry. A native closure uses its current attachment and
+captured environment. For a builtin, the runtime reads the operation code
+from the held function object. A small shared dispatcher handles common
+scalar operations and list accessors. Other builtin operations and ordinary
+application retain their checked paths. Each invocation observes the current
+callable, including when successive calls use different functions.
+
 Raw and standard two-argument native calls share an internal dispatch
 entry for references whose Lisp-value shape has been checked. The raw
 entry checks the callable before the operands. The standard fallback

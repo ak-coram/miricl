@@ -2035,12 +2035,17 @@
   (native-primary-apply-wat '$native-apply-snapshot))
 
 (define-runtime-function $native-builtin-id (($function :nullable-object)) (i32)
-  ;; Test the actual resolved function, so redefining a global function in a
-  ;; development image still takes effect. Native and interpreted closures use
-  ;; N=0 and cannot accidentally enter a builtin fast path.
-  #@(if (i32.eq (call $tag (local.get $function)) (i32.const 8))
-    (then (return (i32.sub
-      (struct.get $obj $n (ref.cast (ref $obj) (local.get $function))) (i32.const 1)))))
+  (:locals ($header (ref $obj)))
+  ;; Header tag 8 passes HEADER-TAG-VALID-P for every $obj subtype.
+  #@(block $other (result (ref null eq))
+    (local.set $header (br_on_cast_fail $other (ref null eq) (ref $obj) (local.get $function)))
+    (if (i32.eq (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63)) (i32.const 8))
+      (then (return (i32.sub (struct.get $obj $n (local.get $header)) (i32.const 1)))))
+    (local.get $header))
+  #@(drop)
+  ;; Some callers pass nested packet or vector elements. Preserve all tag
+  ;; validation and Lisp conditions on the non-function path.
+  #@(drop (call $tag (local.get $function)))
   #@(i32.const -1))
 
 (define-runtime-function $native-poll () ()
@@ -3083,8 +3088,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-call1 (($function externref) ($value externref)) (externref)
   (:export-raw "native-call1")
-  (:locals ($direct-result :nullable-object) ($hit i32) ($id i32) ($tag i32) ($accessor i32)
-           ($a :nullable-object) ($function-object :nullable-object) ($native-function (ref $native-function)))
+  (:locals ($a :nullable-object) ($function-object :nullable-object)
+           ($native-function (ref $native-function)) ($id i32))
   #@(local.set $a (call $native-checked-value (local.get $value)))
   #@(local.set $function-object (call $native-checked-value (local.get $function)))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
@@ -3093,11 +3098,40 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (local.tee $native-function (ref.cast (ref $native-function) (local.get $function-object)))) (f64.const 3))
       (then ,(native-unary-apply-ready-wat)))))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
+  #@(if (i32.ne (local.get $id) (i32.const -1))
+    (then (return_call $native-call1-leaf (local.get $function-object) (local.get $a) (local.get $id))))
+  ;; The builtin leaves also observe the argument's current shape after the
+  ;; checkpoint. Preserve this check for other function designators.
+  #@(drop (call $tag (local.get $a)))
+  #@(return_call $native-call1-fallback (local.get $function-object) (local.get $a) (local.get $id)))
+
+(define-runtime-function $native-call1-leaf
+    (($function-object :nullable-object) ($a :nullable-object) ($id i32)) (externref)
+  (:locals ($tag i32))
   #@(local.set $tag (call $tag (local.get $a)))
-  (native-fixed-vector-call-wat 1)
   (wat-symbol-case #@(local.get $id)
     ((not null) #@(return (extern.convert_any (call $bool (ref.is_null (local.get $a))))))
-    (identity #@(return (local.get $value)))
+    (identity #@(return (extern.convert_any (local.get $a))))
+    ((car first)
+      #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
+        (then (return (extern.convert_any (call $car (local.get $a)))))))
+    ((cdr rest)
+      #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
+        (then (return (extern.convert_any (call $cdr (local.get $a)))))))
+    (consp #@(return (extern.convert_any (call $bool (i32.eq (local.get $tag) (i32.const 7))))))
+    (atom #@(return (extern.convert_any (call $bool (i32.ne (local.get $tag) (i32.const 7))))))
+    ((1+ 1-)
+      #@(if (i32.le_u (i32.sub (local.get $tag) (i32.const 1)) (i32.const 4))
+        (then (return (extern.convert_any (call $number-step (local.get $a)
+          (select (i32.const 1) (i32.const -1)
+            (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '1+)))))))))))
+  #@(return_call $native-call1-other (local.get $function-object) (local.get $a) (local.get $id) (local.get $tag)))
+
+(define-runtime-function $native-call1-other
+    (($function-object :nullable-object) ($a :nullable-object) ($id i32) ($tag i32)) (externref)
+  (:locals ($direct-result :nullable-object) ($accessor i32))
+  (native-fixed-vector-call-wat 1)
+  (wat-symbol-case #@(local.get $id)
     ;; Dispatch on the actual saved builtin, retaining replacement closures.
     ;; STRING preserves string identity, including displaced/fill-pointer views.
     (string #@(return (extern.convert_any (call $string-designator (local.get $a)))))
@@ -3113,14 +3147,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (call $character-case-native (local.get $a) (i32.const 3)))))
     (alphanumericp #@(return (extern.convert_any
       (call $character-property-apply (local.get $id) (local.get $a)))))
-    ((car first)
-      #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
-        (then (return (extern.convert_any (call $car (local.get $a)))))))
-    ((cdr rest)
-      #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
-        (then (return (extern.convert_any (call $cdr (local.get $a)))))))
-    (consp #@(return (extern.convert_any (call $bool (i32.eq (local.get $tag) (i32.const 7))))))
-    (atom #@(return (extern.convert_any (call $bool (i32.ne (local.get $tag) (i32.const 7))))))
     (symbolp #@(return (extern.convert_any (call $bool (call $symbolp (local.get $a))))))
     ((listp stringp)
       #@(return (extern.convert_any (call $bool (call $simple-predicate-value (local.get $id) (local.get $a))))))
@@ -3156,18 +3182,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ((floor ceiling truncate round)
       #@(if (i32.le_u (i32.sub (local.get $tag) (i32.const 1)) (i32.const 3))
         (then
-          (call $native-rounding-primary-inline (local.get $value)
+          (call $native-rounding-primary-inline (extern.convert_any (local.get $a))
             (extern.convert_any (call $int (i32.const 1)))
             (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'floor))))
           (call $clear-values)
           (return))))
     (floatp #@(return (extern.convert_any (call $bool
       (i32.le_u (i32.sub (local.get $tag) (i32.const 3)) (i32.const 1))))))
-    ((1+ 1-)
-      #@(if (i32.le_u (i32.sub (local.get $tag) (i32.const 1)) (i32.const 4))
-        (then (return (extern.convert_any (call $number-step (local.get $a)
-          (select (i32.const 1) (i32.const -1)
-            (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '1+))))))))))
     (length
       #@(if (call $vectorp-native (local.get $a))
         (then (return (extern.convert_any (call $int (call $array-sequence-length (local.get $a)))))))))
@@ -3175,23 +3196,30 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (local.get $accessor)
     (then (return (extern.convert_any (call $list-accessor
       (local.get $a) (local.get $accessor) (i32.const 0) (ref.null eq))))))
+  #@(return_call $native-call1-fallback (local.get $function-object) (local.get $a) (local.get $id)))
+
+(define-runtime-function $native-call1-fallback
+    (($function-object :nullable-object) ($a :nullable-object) ($id i32)) (externref)
+  (:locals ($direct-result :nullable-object))
   ;; DEFSTRUCT readers already carry their class and slot descriptor. Use
   ;; the same checked access without constructing an APPLY argument list.
-  #@(if (ref.test (ref $direct-function) ,(native-object '(local.get $function)))
+  #@(if (ref.test (ref $direct-function) (local.get $function-object))
     (then (if (i32.eq (struct.get $direct-function $mode
-        (ref.cast (ref $direct-function) ,(native-object '(local.get $function)))) (i32.const 0))
+        (ref.cast (ref $direct-function) (local.get $function-object))) (i32.const 0))
       (then (local.set $a (call $structure-access (local.get $a)
-        (struct.get $direct-function $owner (ref.cast (ref $direct-function) ,(native-object '(local.get $function))))
-        (struct.get $direct-function $slot (ref.cast (ref $direct-function) ,(native-object '(local.get $function))))
+        (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function-object)))
+        (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function-object)))
         (ref.null eq) (i32.const 0)))
         (call $clear-values)
         (return (extern.convert_any (local.get $a)))))))
   ;; Uncommon functions and exceptional arguments share the complete call
   ;; path, including its backtrace, arity checks and dynamic cleanup.
-  (native-fixed-primitive-call-wat 1)
-  (native-generic-fast-call-wat 1 t)
-  (native-symbol-fixed-call-wat 1)
-  #@(extern.convert_any (call $native-primary-apply ,(native-object '(local.get $function))
+  (native-fixed-primitive-call-wat 1 '((local.get $a)))
+  (native-generic-fast-call-wat 1 t
+    '(call $native-checked-value (extern.convert_any (local.get $function-object)))
+    '((call $native-checked-value (extern.convert_any (local.get $a)))))
+  (native-symbol-fixed-call-wat 1 '(local.get $function-object))
+  #@(extern.convert_any (call $native-primary-apply (local.get $function-object)
     ,(native-fixed-fallback-arguments-wat 1))))
 
 ;; A canonical builtin and two actual i31 values prove these operations exact.
@@ -4339,6 +4367,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
+  ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
   ($native-call0) ($native-call1) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4)
