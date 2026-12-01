@@ -24,11 +24,13 @@
            (n (let ((count (list-length inputs)))
                 (if count count (error 'type-error :datum inputs
                                        :expected-type (cons 'satisfies (cons 'list-length nil))))))
-           (cursors (make-array n)) (first (checked-path-car inputs))
+           (unary (= n 1)) (cursors (if unary nil (make-array n)))
+           (first (checked-path-car inputs)) (cursor first)
+           (vector-input (if unary (if (>= mode 4) (vectorp first) nil) nil))
+           (pass-tail (if (>= mode 2) (<= mode 3) nil))
            (result output) (tail output) (index 0) (limit #x1ffffffe)
            (i 0) (scan inputs))
-      (declare (type simple-vector cursors)
-               (type (integer 0 #x7fffffff) n index limit i))
+      (declare (type (integer 0 #x7fffffff) n index limit i))
       (if (functionp function) nil (error 'type-error :datum function :expected-type 'function))
       (if (= n 0) (if (= mode 8) nil (error 'program-error)))
       (if (= mode 8)
@@ -50,16 +52,24 @@
           ;; spine. Such structural changes have undefined traversal results;
           ;; the boundary must nevertheless not permit an unbounded cycle.
           (if (< count limit) (setq limit count))
-          (setf (svref cursors i) sequence))
+          (if unary nil (setf (svref (the simple-vector cursors) i) sequence)))
         (setq scan (checked-path-cdr scan) i (the (integer 0 #x7fffffff) (1+ i)))
         (go initialize)
        initialized
        next
         (if (>= index limit) (go finish))
+        (if unary
+            (progn
+              (if vector-input
+                  (if (>= index (length cursor)) (go finish))
+                  (if (consp cursor) nil
+                      (if cursor (error 'type-error :datum cursor :expected-type 'list)
+                          (go finish))))
+              (go invoke)))
         (setq i 0)
        check
         (if (= i n) (go invoke))
-        (let ((sequence (svref cursors i)))
+        (let ((sequence (svref (the simple-vector cursors) i)))
           (if (>= mode 4)
               (if (vectorp sequence)
                   (if (>= index (length sequence)) (go finish))
@@ -73,20 +83,18 @@
         (go check)
        invoke
         (let ((value
-                (if (= n 1)
+                (if unary
                     (funcall function
-                      (let ((sequence (svref cursors 0)))
-                        (if (>= mode 2)
-                            (if (<= mode 3) sequence
-                                (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
-                            (checked-path-car sequence))))
+                             (if vector-input (elt cursor index)
+                                 (if pass-tail cursor
+                                     (car (the cons cursor)))))
                     (let ((arguments nil))
                       (setq i n)
                       (tagbody arguments
                         (if (= i 0) (go ready))
                         (setq i (the (integer 0 #x7fffffff) (1- i)))
                         (setq arguments
-                          (cons (let ((sequence (svref cursors i)))
+                          (cons (let ((sequence (svref (the simple-vector cursors) i)))
                                   (if (>= mode 2)
                                       (if (<= mode 3) sequence
                                           (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
@@ -116,11 +124,16 @@
                 (rplaca (the cons tail) value)
                 (setq tail (cdr (the cons tail)))))))
        advance
+        ;; Read the live link after the callback and any aliased output store.
+        (if unary
+            (progn
+              (if vector-input nil (setq cursor (cdr (the cons cursor))))
+              (go advanced)))
         (setq i 0)
        cursor
         (if (= i n) (go advanced))
-        (let ((sequence (svref cursors i)))
-          (if (consp sequence) (setf (svref cursors i) (cdr (the cons sequence)))))
+        (let ((sequence (svref (the simple-vector cursors) i)))
+          (if (consp sequence) (setf (svref (the simple-vector cursors) i) (cdr (the cons sequence)))))
         (setq i (the (integer 0 #x7fffffff) (1+ i)))
         (go cursor)
        advanced

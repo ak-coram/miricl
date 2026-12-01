@@ -1096,7 +1096,7 @@ quoted literals need not already have passed declaration-type validation."
 (defun hir-type-truth-premise (test &optional cells reverse-comparison)
   "Recover a truth or canonical type predicate through immutable temporaries.
 The third value is a type established by a positive predicate, an integer
-predicate name, a tagged integer comparison, or NIL for ordinary truth.
+predicate name, ENDP, a tagged integer comparison, or NIL for ordinary truth.
 CELLS records actual private uses, not client binding flags."
   (declare (type simple-vector test))
   (let ((current test) (inverse nil) (predicate nil))
@@ -1133,9 +1133,14 @@ CELLS records actual private uses, not client binding flags."
              (unless (= (length inputs) 3) (return))
              (let ((type (and name (standard-function-predicate-type name))))
              (cond
-               ((member name '(null not endp))
+               ((member name '(null not))
                 (setq predicate t inverse (not inverse)
                       current (third (hir-instruction-inputs producer))))
+               ((eq name 'endp)
+                ;; Normal return establishes list membership of this exact
+                ;; operand, even when it was produced by another predicate.
+                (return-from hir-type-truth-premise
+                  (values (third inputs) inverse name)))
                ((member name '(zerop minusp plusp))
                 ;; The executed test refines only an operand whose integer
                 ;; membership is established independently.
@@ -1297,7 +1302,8 @@ A budget limits cost; stopping early only loses optimization opportunities."
                               (compiler-statistic :proof/branch-premise
                                 (if (consp restriction) (car restriction) (or restriction positive)))
                               (push (cons observed
-                                     (cond ((member restriction '(zerop minusp plusp))
+                                     (cond ((eq restriction 'endp) (unless positive 'cons))
+                                           ((member restriction '(zerop minusp plusp))
                                             (cons restriction positive))
                                            ((and (consp restriction)
                                                  (eq (car restriction) :integer-comparison))

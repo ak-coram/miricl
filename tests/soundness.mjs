@@ -1059,6 +1059,10 @@ try {
       rejectPacketOperation(() => eql(emptyVector, invalid));
       rejectPacketOperation(() => eql(invalid, invalid));
     }
+    for (const invalid of [packets.empty(), {}]) {
+      rejectPacketOperation(() => eql(1, invalid));
+      rejectPacketOperation(() => eql(invalid, 1));
+    }
     assert.equal(eql(emptyVector, emptyVector), yes);
     assert.equal(eql(emptyVector, null), no);
   }
@@ -1252,6 +1256,30 @@ try {
     assert.ok(function_, 'The Lisp callback bridge supplied its function.');
     return function_;
   };
+  // Checked writers reject private values in either operand before they
+  // can corrupt a caller-owned cons reached through an alias.
+  for (const [name, field, other] of [['rplaca', 2, 3], ['rplacd', 3, 2]]) {
+    const code = canonicalCode(name);
+    const callable = packetFunction(`#'${name}`);
+    const read = vm.vm['native-list-path'];
+    const cell = vm.vm['native-cons'](elements[0], integerOne);
+    const old = read(cell, field), unchanged = read(cell, other);
+    for (const call of [
+      (target, value) => callStandard2(code, target, value),
+      (target, value) => vm.vm['native-call2'](callable, target, value),
+    ]) {
+      for (const invalid of [privateArray, foreign]) {
+        rejectPacketOperation(() => call(invalid, cell));
+        rejectPacketOperation(() => call(cell, invalid));
+        assert.equal(read(cell, field), old);
+        assert.equal(read(cell, other), unchanged);
+      }
+      assert.equal(call(cell, cell), cell);
+      assert.equal(read(cell, field), cell);
+      assert.equal(read(cell, other), unchanged);
+      assert.equal(call(cell, old), cell);
+    }
+  }
   await vm.mountFile('/soundness-reference-calls.lisp',
     await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
   check('(load "/soundness-reference-calls.lisp")');
@@ -2547,6 +2575,44 @@ try {
     (declare (type (signed-byte 31) value) (optimize (debug 1) (space 2) (speed 1)))
     value))`);
   const boxedOne = boxedInteger(1n);
+  const eqlCode = canonicalCode('eql');
+  const rawEql = vm.vm['native-eql-test'];
+  const call2 = vm.vm['native-call2'];
+  const equal = packetFunction("#'equal");
+  const equalp = packetFunction("#'equalp");
+  const freshNegative = vm.vm['native-int64'](-(1n << 30n));
+  const boxedNegative = boxedInteger(-(1n << 30n));
+  // A small value restored into a scalar box still compares numerically.
+  for (const [left, right, expected] of [
+    [freshZero, freshNegative, false],
+    [freshNegative, freshNegative, true],
+    [freshOne, boxedOne, true],
+    [boxedNegative, freshNegative, true],
+    [boxedOne, boxedInteger(1n), true],
+    [boxedNegative, freshOne, false],
+  ]) {
+    assert.equal(rawEql(left, right) !== 0, expected);
+    assert.equal(callStandard2(eqlCode, left, right) !== null, expected);
+    assert.equal(call2(equal, left, right) !== null, expected);
+    assert.equal(call2(equalp, left, right) !== null, expected);
+  }
+  const floatOne = rank1Value('1.0d0');
+  assert.equal(rawEql(freshOne, floatOne), 0);
+  assert.notEqual(call2(equalp, freshOne, floatOne), null);
+  for (const name of ['member', 'assoc']) {
+    const direct = packetFunction(`(compile-native '(lambda (item items) (${name} item items)))`);
+    const ordinary = packetFunction(`#'${name}`);
+    const cons = vm.vm['native-cons'];
+    for (const [needle, key] of [[freshOne, boxedOne], [boxedOne, freshOne]]) {
+      const entry = name === 'assoc' ? cons(key, freshZero) : key;
+      const tail = cons(entry, null);
+      const first = name === 'assoc' ? cons(freshZero, freshOne) : freshZero;
+      const items = cons(first, tail);
+      const expected = name === 'assoc' ? entry : tail;
+      assert.equal(call2(direct, needle, items), expected);
+      assert.equal(call2(ordinary, needle, items), expected);
+    }
+  }
   for (const value of [freshOne, boxedOne])
     rank1Equal(vm.vm['native-call1'](immediateIdentity, value), freshOne);
   for (const value of [freshZero, freshOne, boxedInteger(1n), boxedInteger(-(1n << 63n)),
@@ -4501,6 +4567,8 @@ try {
   }
   const predicateCheckpoints = await fs.readFile(new URL('./soundness-predicate-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(predicateCheckpoints, {eof: true})).output, 'T\n', 'predicate checkpoints');
+  const consMutationCheckpoints = await fs.readFile(new URL('./soundness-cons-mutation-checkpoints.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(consMutationCheckpoints, {eof: true})).output, 'T\n', 'cons mutation checkpoints');
   const inlinePoll = await fs.readFile(new URL('./soundness-lexical-inline-poll.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(inlinePoll, {eof: true})).output, 'T\n', 'lexical inline entry checkpoint');
   const packedIntegerFlow = await fs.readFile(new URL('./soundness-packed-integer-flow.lisp', import.meta.url), 'utf8');
@@ -5656,6 +5724,11 @@ try {
   assert.equal((await vm.evaluateAsync(`(let ((answer (soundness-recur ${depth})))
     (and (= answer ${depth}) (= *soundness-effects* ${depth * names.length * repetitions})))`,
     {eof: true})).output, 'T\n');
+  await vm.mountFile('/soundness-wide-native-recursion.lisp',
+    await fs.readFile(new URL('./soundness-wide-native-recursion.lisp', import.meta.url), 'utf8'));
+  evaluate('(load "/soundness-wide-native-recursion.lisp") (values)');
+  assert.equal((await vm.evaluateAsync('(cl-user::check-wide-native-recursion)',
+    {eof: true})).output, 'T\n', 'Wide mutual recursion preserves values across retained frames.');
   // Signaling can also reenter a function while its failing frame is retained.
   evaluate(`(defparameter *soundness-reentry* (compile-native
     '(lambda (fail) (declare (special *soundness-unbound*))

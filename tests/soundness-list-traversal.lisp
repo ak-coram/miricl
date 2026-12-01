@@ -42,6 +42,19 @@
        (null (funcall pairing nil xs))
        (handler-case (progn (funcall mapping #'identity bad) nil) (type-error () t))
        (handler-case (progn (funcall pairing nil '(a . b)) nil) (type-error () t))
+       ;; Traversal results after a callback rewires a cdr are unspecified.
+       ;; The runtime still bounds traversal or rejects the malformed spine.
+       (let ((input (list 1 2)) (calls 0))
+         (catch 'overrun
+           (handler-case
+               (funcall mapping (lambda (x)
+                                  (incf calls)
+                                  (when (> calls 2) (throw 'overrun nil))
+                                  (rplacd input input)
+                                  x)
+                        input)
+             (type-error () nil))
+           (plusp calls)))
        (let ((copy (funcall mapping #'identity xs)))
          (setf (car copy) 99)
          (and (equal xs '(1 2)) (equal copy '(99 2))))))

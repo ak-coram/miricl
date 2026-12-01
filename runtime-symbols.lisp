@@ -95,6 +95,12 @@
   ($register-symbol)
   ($new-symbol))
 
+(defun wat-i31-pair-p (left right)
+  ;; Each signed i31 integer has a single payload. The same Lisp integer
+  ;; value can also have a boxed representation, so both tests are needed.
+  (wat-fragment #@(i32.and (ref.test (ref i31) (local.get ,left))
+                          (ref.test (ref i31) (local.get ,right)))))
+
 (define-runtime-function $eql-same-tag
     (($a :nullable-object) ($b :nullable-object) ($kind i32))
     (i32)
@@ -120,6 +126,7 @@
     (i32)
   (:locals ($kind i32))
   #@(if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+  #@(if ,(wat-i31-pair-p '$a '$b) (then (return (i32.const 0))))
   #@(if (i32.ne (local.tee $kind (call $tag (local.get $a))) (call $tag (local.get $b)))
     (then (return (i32.const 0))))
   #@(return_call $eql-same-tag (local.get $a) (local.get $b) (local.get $kind)))
@@ -134,6 +141,7 @@
   (:locals ($tag-a i32) ($tag-b i32))
   #@(loop $tail
     (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+    (if ,(wat-i31-pair-p '$a '$b) (then (return (i32.const 0))))
     (local.set $tag-a (call $tag (local.get $a)))
     (local.set $tag-b (call $tag (local.get $b)))
     ;; The array path also compares strings and bit vectors of different layouts.
@@ -212,6 +220,7 @@
   (:locals ($tag-a i32) ($tag-b i32))
   #@(loop $tail
     (if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+    (if ,(wat-i31-pair-p '$a '$b) (then (return (i32.const 0))))
     (local.set $tag-a (call $tag (local.get $a)))
     (local.set $tag-b (call $tag (local.get $b)))
     (if (i32.or (i32.le_u (i32.sub (local.get $tag-a) (i32.const 35)) (i32.const 1))

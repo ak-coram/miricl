@@ -344,10 +344,6 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
     ("native-literal-byte-extract" (:i32 :i32 :object) :object)
     ("native-call-captured" (:object :object :object) (:object :object :object :object :i32))
-    ("native-wide-ordinary-call"
-     (:object :object :object :object :object :object :object :object :object
-      :object :object :object :object :object :object :object :object :object :i32)
-     (:object :object :object :object :i32))
     ("native-argument-fill4" (:object :i32 :object :object :object :object) :object)
     ))
 
@@ -740,19 +736,6 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (let ((usage (native-call-usage inputs)))
     (loop for input in (cddr inputs) for index from 0 do
       (if (or (null usage) (logbitp index usage)) (wasm-get input) (wasm-null)))))
-
-(defun emit-native-wide-ordinary-operands (inputs mode &optional single-call)
-  (let ((arity (length (cddr inputs))))
-    (when (and (<= 5 arity 16) (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
-      (if single-call (wasm-null) (wasm-get (first inputs)))
-      (emit-native-call-operands inputs)
-      (dotimes (index (- 16 arity)) (wasm-null))
-      (wasm-integer (+ (- arity 5) (* mode 16)))
-      (wasm-call "native-wide-ordinary-call")
-      (unless (= mode 2)
-        ;; Drop count, overflow, third and second, leaving the primary or list.
-        (dotimes (index 4) (wasm-byte #x1a)))
-      t)))
 
 (defun native-removable-p (instruction)
   (declare (type simple-vector instruction))
@@ -2424,7 +2407,6 @@ exhausted work budgets keep every incoming value group."
     (cond ((<= arity 4)
            (emit-native-call-operands inputs)
            (wasm-call (nth arity '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4"))))
-          ((emit-native-wide-ordinary-operands inputs 0 t))
           (t (wasm-null) (wasm-get (second inputs))
              (wasm-arguments (cddr inputs) (native-call-usage inputs))
              (wasm-call "native-primary-call")))))
@@ -4730,9 +4712,8 @@ exhausted work budgets keep every incoming value group."
               (wasm-integer arity)
               (wasm-call "native-fixed-call-captured")))
            (:packet
-            (unless (emit-native-wide-ordinary-operands inputs 2)
-              (emit-native-packet-operands inputs)
-              (wasm-call "native-call-captured"))))
+            (emit-native-packet-operands inputs)
+            (wasm-call "native-call-captured")))
          (wasm-set output)
          (return-from emit-native-instruction nil))
        (when (member instruction *wasm-tail-calls* :test #'eq)
@@ -4763,9 +4744,8 @@ exhausted work budgets keep every incoming value group."
                               (not (native-value-slot *wasm-live-values* output)))))
              ;; Primary-only and discarded results need no value list,
              ;; even when the resolved callee's value count is unknown.
-             (unless (emit-native-wide-ordinary-operands inputs (if primary 0 1))
-               (emit-native-packet-operands inputs)
-               (wasm-call (if primary "native-primary-call" "native-call"))))))
+             (emit-native-packet-operands inputs)
+             (wasm-call (if primary "native-primary-call" "native-call")))))
       (:control-call
        (wasm-get (first inputs)) (wasm-integer (first attributes)) (wasm-get (second inputs))
        (if (member (first attributes) '(1 2 4 5 6 7)) (wasm-list (nthcdr 4 inputs) nil) (wasm-get (fourth inputs)))
@@ -9418,7 +9398,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
                    native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
-                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands emit-native-wide-ordinary-operands
+                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands
                    native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
                    native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call

@@ -59,6 +59,28 @@
     (assert (= (funcall walk (list :a :b) #'identity) 2)))
   (values))
 
+;; ENDP checks the primary value of its argument. Its result may be negated
+;; or saved, but it describes only the object actually observed.
+(let ((nested (compile-native
+                '(lambda (object)
+                   (if (endp (not object)) (consp object) :other))))
+      (guarded (compile-native
+                 '(lambda (object)
+                    (if (null (endp object)) (car object) (null object)))))
+      (saved (compile-native
+               '(lambda (object replacement)
+                  (let ((empty (endp object)))
+                    (setq object replacement)
+                    (if empty :empty (cdr object)))))))
+  (assert (null (funcall nested :atom)))
+  (assert (funcall nested (list :head)))
+  (assert (eq (funcall guarded (cons :head :dot)) :head))
+  (assert (funcall guarded nil))
+  (assert (handler-case (progn (funcall saved (list :head) :bad) nil)
+            (type-error (condition) (eq (type-error-datum condition) :bad))))
+  (assert (eq (funcall saved (list :head) (cons :new :tail)) :tail))
+  (values))
+
 ;; Executed checks can prove a current SSA observation at any safety level.
 ;; Exercise the immediate, boxed scalar and fallback representations.
 (loop for safety from 1 to 3 always

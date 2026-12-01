@@ -573,19 +573,14 @@ dispatch. Boxed float objects are used at the boundaries of the same-block
 transport.
 
 Ordinary non-tail dispatch passes up to four operands directly to a shared
-adapter. Eligible application calls with five to sixteen operands pass
-the held callable and boxed arguments directly to a wider adapter.
-Function lookup and operand producers keep their positions in HIR. The
-adapter checks incoming references and selects the current fixed worker
-attachment after the application checkpoint. It checks the supplied
-operands again inside the ordinary invocation frame when the checkpoint
-can run callbacks. Calls that miss direct dispatch construct one owned
-packet and continue with the ordinary binder or debugger. The shared
-adapter supports primary and discard demand, full result lists, and
+adapter and passes wider calls in an owned packet. This keeps the shared
+invocation frame compact when recursive calls have live continuations.
+Function lookup and operand producers keep their positions in HIR.
+The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
 including overflow values.
 
-The application compiler fills remaining packets of at least five
+The application compiler fills packets of at least five
 operands in groups of four, with single-slot writes for the remainder. It builds the packet after evaluating the
 operands in HIR order. Each group checks the array type, the span, the
 empty slots and all four values before writing any slot. The shared
@@ -861,7 +856,11 @@ At positive SAFETY, executable facts admit these specializations.
 Checked ENDP validates the operand and preserves the call and apply entry
 checkpoints. A physical cons passes directly. Other values receive the
 ordinary list-domain check, including when the result is unused. An
-independent executable list proof removes the domain check. Specialized
+independent executable list proof removes the domain check. On normal
+return, the true branch establishes NULL and the false branch establishes
+CONS for the observed operand. These facts follow copies and reads of a
+private binding until reassignment. Reading the next CDR produces a new
+value whose list membership requires its own proof. Specialized
 cons mutations also preserve their entry checkpoints.
 Literal lambda APPLY checks the argument spine for properness even at
 SAFETY 0. Known fields of a fresh cons can feed subsequent accesses directly
@@ -1034,6 +1033,14 @@ Tail-passing callbacks, general input spines, multiple inputs, and =NOTINLINE=
 operations use ordinary dispatch. The native emitter uses the same prefix
 loop for scoped call-site searches on privately constructed or reconstructed
 HIR. Emission from caller-supplied HIR retains the checked mapper.
+
+The runtime mapper validates every sequence before invoking the callback and
+bounds traversal by the shortest initial length. For one input it keeps the
+list cursor or vector in a local variable. It reads the live list link after
+the callback and any output store, and checks a vector’s active length before
+each call. Multiple inputs use a private cursor vector and a fresh argument
+list for each call. Both paths share the result collection, short-circuit and
+destination handling.
 
 *** Scheduler work in native code
 
@@ -1246,10 +1253,12 @@ identity, traversal and mutation semantics.
 *** Equality and numeric comparison
 
 The native EQL entries check the representation of each incoming operand
-before identity can decide the result. The checked tags also select the
-comparison for distinct values. EQL and EQUAL share the handler for values
-of the same kind. EQUAL also compares compatible strings and bit vectors
-across storage layouts.
+before identity can decide the result. EQL, EQUAL and EQUALP compare a pair
+of physical i31 integers by reference equality. Other distinct pairs use
+checked tags to select the comparison, including numeric comparison when
+an immediate integer has the same value as a boxed integer. EQL and EQUAL
+share the handler for values of the same kind. EQUAL also compares
+compatible strings and bit vectors across storage layouts.
 
 Numeric comparison workers carry checked kinds through fixed binary calls,
 variadic comparison and compatible EQUALP comparisons. The ordered
@@ -1367,6 +1376,14 @@ Fixed native calls keep both the call and application checkpoints. After
 both checkpoints, a canonical builtin with admitted scalar operands
 returns one value without allocating an argument list or entering an
 application frame. Other cases use ordinary framed application.
+
+Fixed native calls to RPLACA and RPLACD share a checked cons mutation
+worker. The runtime validates both operands and identifies the captured
+canonical builtin. It keeps both entry checkpoints before the store and
+rechecks the builtin identity before changing the selected field. A
+successful store returns the original cons as one value without an
+argument list or application frame. Non-cons operands, debugger
+evaluation and identity misses use ordinary framed application.
 
 Fixed native calls to BYTE, LDB, LDB-TEST and MASK-FIELD keep the call
 and application checkpoints and authenticate the captured builtin after
