@@ -613,7 +613,11 @@ successful return. Each clear can skip its stores when the count is one and
 all payload slots are already empty.
 
 Native, HIR and source references share a checked resolver for live
-function bindings, including bounded SETF names. Each mode retains its
+function bindings. For a SETF name the resolver reads the two physical cons
+cells, checks the SETF operator, member symbol and list terminator, and
+uses the member’s symbol ID in the live SETF binding index. NIL has
+symbol ID zero in either namespace. An undefined-function condition
+retains the original name. Each mode retains its
 original lookup point and saved function objects retain identity after
 rebinding. Each live function index stores the current callable directly.
 Restoring an image validates the index storage and slots before publishing

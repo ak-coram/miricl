@@ -368,21 +368,29 @@
   #@(call $three-values (local.get $source) (local.get $closure) (local.get $name)))
 
 (define-runtime-function $function-name-symbol (($name :nullable-object)) (:nullable-object)
-  (:locals ($rest :nullable-object) ($head :nullable-object) ($symbol :nullable-object))
-  ;; A foreign canonical cons may contain private GC arrays. Admit the bounded
-  ;; function-name grammar before helpers that assume ordinary Lisp values.
+  (:locals ($pair (ref $cons)) ($rest :nullable-object) ($head :nullable-object) ($symbol :nullable-object))
+  ;; Read only the two cells of (SETF symbol). A raw pool can contain private
+  ;; GC objects at any position. An object header alone does not establish a
+  ;; symbol, and NIL is a symbol without a header.
   #@(block $invalid
-    (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $name))))
-    (if (call $symbolp (local.get $name)) (then (return (local.get $name))))
-    (br_if $invalid (i32.ne (call $tag (local.get $name)) (i32.const 7)))
-    (local.set $head (call $car (local.get $name)))
-    (br_if $invalid (i32.eqz (ref.test (ref null $obj) (local.get $head))))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $name)))
+      (then
+        (if (ref.is_null (local.get $name)) (then (return (local.get $name))))
+        (br_if $invalid (i32.eqz (ref.test (ref $obj) (local.get $name))))
+        (if (i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $name)))
+                       (i32.const 63)) (i32.const 6))
+          (then (return (local.get $name))))
+        (br $invalid)))
+    (local.set $pair (ref.cast (ref $cons) (local.get $name)))
+    (local.set $head (struct.get $cons $car (local.get $pair)))
+    (br_if $invalid (i32.eqz (ref.test (ref $obj) (local.get $head))))
     (br_if $invalid (i32.ne (call $id (local.get $head)) (i32.const ,(runtime-symbol-id 'setf))))
-    (local.set $rest (call $cdr (local.get $name)))
+    (local.set $rest (struct.get $cons $cdr (local.get $pair)))
     (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $rest))))
-    (local.set $symbol (call $car (local.get $rest)))
+    (local.set $pair (ref.cast (ref $cons) (local.get $rest)))
+    (local.set $symbol (struct.get $cons $car (local.get $pair)))
     (br_if $invalid (i32.eqz (ref.test (ref null $obj) (local.get $symbol))))
-    (if (i32.and (ref.is_null (call $cdr (local.get $rest))) (call $symbolp (local.get $symbol)))
+    (if (i32.and (ref.is_null (struct.get $cons $cdr (local.get $pair))) (call $symbolp (local.get $symbol)))
       (then (return (local.get $symbol)))))
   #@(call $type-fail (local.get $name) (call $symbol-value ,(clos-library-reference '%function-name-type))
     (i32.const ,(runtime-error-code :expected-designator)))
@@ -406,7 +414,9 @@
   (:locals ($setf i32) ($table (ref $symbol-index)) ($id i32))
   #@(if (i32.eqz (call $symbolp (local.get $name)))
       (then (local.set $name (call $function-name-symbol (local.get $name))) (local.set $setf (i32.const 1))))
-  #@(local.set $id (call $id (local.get $name)))
+  ;; SYMBOLP or FUNCTION-NAME-SYMBOL has already admitted this symbol.
+  #@(local.set $id (if (result i32) (ref.is_null (local.get $name))
+    (then (i32.const 0)) (else (struct.get $obj $n (ref.cast (ref $obj) (local.get $name))))))
   #@(local.set $table (if (result (ref $symbol-index)) (local.get $setf)
     (then (global.get $setf-bindings)) (else (global.get $function-bindings))))
   #@(call $symbol-index-get (local.get $table) (local.get $id)))
