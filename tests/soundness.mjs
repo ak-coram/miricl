@@ -1071,9 +1071,11 @@ try {
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
   // Exercise the native access boundary directly. A foreign array of the
   // canonical public type can still contain an invalid trailer or element.
-  for (const suffix of ['', '-constant']) {
-    const read = vm.vm['native-vector-ref' + suffix];
-    const write = vm.vm['native-vector-set' + suffix];
+  for (const [read, write, dynamicIndex] of [
+    [vm.vm['native-vector-ref'], vm.vm['native-vector-set'], true],
+    [vm.vm['native-vector-ref-constant'], vm.vm['native-vector-set-constant'], false],
+    [vm.vm['native-svref'], (v, i, x) => vm.vm['native-set-svref'](x, v, i), true],
+  ]) {
     const vector = publicVectors.make(2, null);
     const privateArray = packets.empty();
     for (const invalid of invalidVectors) {
@@ -1084,11 +1086,15 @@ try {
       rejectPacketOperation(() => read(vector, outside));
       rejectPacketOperation(() => write(vector, outside, elements[0]));
     }
-    if (!suffix)
+    if (dynamicIndex) {
+      const boxedZero = vm.vm['native-int64'](0n);
+      assert.equal(read(vector, boxedZero), null);
+      assert.equal(write(vector, boxedZero, null), null);
       for (const invalid of [privateArray, {}, vm.javascript.makeInteger(1n << 64n)]) {
         rejectPacketOperation(() => read(vector, invalid));
         rejectPacketOperation(() => write(vector, invalid, elements[0]));
       }
+    }
     rejectPacketOperation(() => write(vector, 0, privateArray));
     assert.equal(read(vector, 0), null);
     publicVectors.set(vector, privateArray);
@@ -1308,6 +1314,12 @@ try {
   }
   // The fixed bitwise paths must reject malformed values in every raw slot.
   const logeqv = packetFunction("#'logeqv"), logeqvCode = canonicalCode('logeqv');
+  const checkedAnd = vm.vm['native-logand-general-inline'];
+  for (const invalid of [foreign, privateArray]) {
+    rejectPacketOperation(() => checkedAnd(invalid, integerOne));
+    rejectPacketOperation(() => checkedAnd(integerOne, invalid));
+    assert.equal(vm.javascript.integer(checkedAnd(integerOne, vm.javascript.makeInteger(-3n))), 1n);
+  }
   const scalarBitInputs = [vm.vm['native-int64'](-(1n << 63n)),
     vm.vm['native-int64']((1n << 63n) - 1n), integerOne];
   for (const [arity, expected] of [[2, 0n], [3, -2n]]) {
@@ -1486,12 +1498,19 @@ try {
   const cursorWalk = packetFunction(`(compile-native '(lambda (cursor)
     (declare (optimize (space 2) (speed 1) (safety 1) (debug 1)))
     (do () ((atom cursor) cursor) (setq cursor (cdr cursor)))))`);
+  const endpWalk = packetFunction(`(compile-native '(lambda (cursor)
+    (do () ((endp cursor) t) (setq cursor (cdr cursor)))))`);
+  const search = vm.vm['native-search-list'];
   const cursorTerminal = vm.javascript.makeText('cursor terminal');
   const healthyCursor = vm.vm['native-cons'](elements[0], cursorTerminal);
   for (const tail of [privateArray, rank1Private]) {
     const malformedCursor = vm.vm['native-cons'](elements[0], tail);
     rejectPacketOperation(() => vm.vm['native-call1'](cursorWalk, malformedCursor));
     assert.equal(vm.vm['native-call1'](cursorWalk, healthyCursor), cursorTerminal);
+    rejectPacketOperation(() => vm.vm['native-call1'](endpWalk, malformedCursor));
+    assert.notEqual(vm.vm['native-call1'](endpWalk, null), null);
+    rejectPacketOperation(() => search(cursorTerminal, malformedCursor, 0));
+    assert.equal(search(elements[0], malformedCursor, 0), malformedCursor);
   }
   for (const [kind, precision, marker] of [['double-float', 4, 'd'], ['single-float', 3, 'f']]) {
     const readFloat = (array, index) => vm.vm['native-aref-float-snapshot'](array, null, index, 1, precision);
@@ -2633,6 +2652,20 @@ try {
     ...mutableIntegerFields.map(index => malformedIntegerFields[index]));
   rejectPacketOperation(() => vm.vm['native-check-int64'](malformedInteger));
   assert.equal(vm.vm['native-check-int64'](boxedOne), boxedOne);
+  const wrongSign = rank1Clone(boxedOne, fields => {fields[mutableIntegerFields[integerSignArgument]] = -1;});
+  const rejectBitOperands = value => {
+    for (const apply of [checkedAnd, (x, y) => callStandard2(logeqvCode, x, y)]) {
+      rejectPacketOperation(() => apply(value, integerOne));
+      rejectPacketOperation(() => apply(integerOne, value));
+    }
+    assert.equal(vm.javascript.integer(checkedAnd(boxedOne, integerOne)), 1n);
+  };
+  rejectBitOperands(wrongSign);
+  rejectBitOperands(malformedInteger);
+  const indexed = publicVectors.make(2, null);
+  rejectPacketOperation(() => vm.vm['native-svref'](indexed, malformedInteger));
+  rejectPacketOperation(() => vm.vm['native-set-svref'](boxedOne, indexed, malformedInteger));
+  assert.equal(vm.vm['native-svref'](indexed, 0), null);
   for (const [name, expected] of [['add', 2n], ['sub', 0n], ['mul', 1n]]) {
     const operation = vm.vm[`native-${name}-integer`];
     assert.equal(operation(freshOne, freshOne), freshInteger(expected),
@@ -2675,10 +2708,33 @@ try {
   const bigintDigits = coreFields(aValue).values.find(field => field !== null && typeof field === 'object');
   const digitsType = vm.vm['core-object-type'](bigintDigits);
   const readDigit = vm.vm[`core-read:${digitsType}`], setDigit = vm.vm[`core-set:${digitsType}`];
+  // A Lisp integer header alone does not establish a scalar payload or a
+  // valid magnitude. Exercise both the compiled and ordinary fixed entries.
+  const bigintFields = coreFields(bValue);
+  const magnitude = bigintFields.values.findIndex(field => field !== null && typeof field === 'object');
+  const shortDigits = vm.vm[`core-new:${digitsType}`](1);
+  setDigit(shortDigits, 0, 1);
+  const readSvref = packetFunction("#'svref");
+  const writeSvref = packetFunction("#'(setf svref)");
+  for (const replacement of [null, shortDigits]) {
+    const fields = bigintFields.values.slice();
+    fields[magnitude] = replacement;
+    const forged = vm.vm[`core-new:${bigintFields.type}`](...fields.filter((_, i) =>
+      bigintFields.signature[i] === bigintFields.signature[i].toLowerCase()));
+    vm.vm[`core-set:${bigintFields.type}`](forged, ...fields.filter((_, i) =>
+      bigintFields.signature[i] !== bigintFields.signature[i].toLowerCase()));
+    if (replacement === null) rejectBitOperands(forged);
+    for (const read of [vm.vm['native-svref'], (v, i) => call2(readSvref, v, i)])
+      rejectPacketOperation(() => read(indexed, forged));
+    for (const write of [vm.vm['native-set-svref'], (x, v, i) => vm.vm['native-call3'](writeSvref, x, v, i)])
+      rejectPacketOperation(() => write(boxedOne, indexed, forged));
+    assert.equal(vm.vm['native-svref'](indexed, 0), null);
+  }
   for (const [index, invalid] of [[0, 32768], [3, -1]]) {
     const original = readDigit(bigintDigits, index);
     setDigit(bigintDigits, index, invalid);
     try {
+      rejectBitOperands(aValue);
       rejectPacketOperation(() => multiplyInteger(aValue, bValue));
       rejectPacketOperation(() => multiplyInteger(bValue, aValue));
       rejectPacketOperation(() => nativeMod(bValue, aValue));
@@ -4567,8 +4623,12 @@ try {
   }
   const predicateCheckpoints = await fs.readFile(new URL('./soundness-predicate-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(predicateCheckpoints, {eof: true})).output, 'T\n', 'predicate checkpoints');
+  const bitwiseCheckpoints = await fs.readFile(new URL('./soundness-bitwise-checkpoints.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(bitwiseCheckpoints, {eof: true})).output, 'T\n', 'typed bitwise checkpoints');
   const consMutationCheckpoints = await fs.readFile(new URL('./soundness-cons-mutation-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(consMutationCheckpoints, {eof: true})).output, 'T\n', 'cons mutation checkpoints');
+  const vectorCheckpoints = await fs.readFile(new URL('./soundness-svref-checkpoints.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(vectorCheckpoints, {eof: true})).output, 'T\n', 'SVREF read and write checkpoints');
   const inlinePoll = await fs.readFile(new URL('./soundness-lexical-inline-poll.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(inlinePoll, {eof: true})).output, 'T\n', 'lexical inline entry checkpoint');
   const packedIntegerFlow = await fs.readFile(new URL('./soundness-packed-integer-flow.lisp', import.meta.url), 'utf8');

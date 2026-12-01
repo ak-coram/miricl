@@ -32,7 +32,7 @@
     (else (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $x))))))
 
 (define-runtime-function $decode-scalar-integer (($x :nullable-object)) (i64 i32)
-  (:locals ($boxed (ref $fixnum)))
+  (:locals ($boxed (ref $fixnum)) ($value i64))
   ;; Each cast also establishes the corresponding representation. A foreign
   ;; canonical boxed scalar still needs the Lisp integer tag before extraction.
   #@(block $miss (result (ref null eq))
@@ -42,8 +42,13 @@
           (return (i64.extend_i32_s (i31.get_s
             (br_on_cast_fail $try-boxed (ref null eq) (ref i31) (local.get $x))))
             (i32.const 0)))))
-    (if (i32.eq (i32.and (struct.get $obj $tag (local.get $boxed)) (i32.const 63)) (i32.const 1))
-      (then (return (struct.get $fixnum $value (local.get $boxed)) (i32.const 0))))
+    (local.set $value (struct.get $fixnum $value (local.get $boxed)))
+    (if (i32.and
+          (i32.eq (i32.and (struct.get $obj $tag (local.get $boxed)) (i32.const 63)) (i32.const 1))
+          (i32.eq (struct.get $obj $n (local.get $boxed))
+            (i32.sub (i64.gt_s (local.get $value) (i64.const 0))
+                     (i64.lt_s (local.get $value) (i64.const 0)))))
+      (then (return (local.get $value) (i32.const 0))))
     (ref.null eq))
   #@(drop)
   #@(i64.const 0)

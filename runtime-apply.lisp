@@ -407,13 +407,8 @@
         (br_if $bit-packet-miss (i32.eqz (ref.eq (local.get $name)
           (array.get $objects (global.get $canonical-builtin-functions)
             (i32.shl (i32.sub (local.get $code) (i32.const 1)) (i32.const 1))))))
-        (local.set $bit-operation (i32.and (i32.const 15)
-          (i32.shr_u (i32.const ,(loop with first = (runtime-symbol-id 'logand)
-                                      for (name op) in *variadic-integer-bit-operations*
-                                      for i from 0
-                                      do (assert (= (runtime-symbol-id name) (+ first i)))
-                                      sum (ash op (* i 4))))
-            (i32.shl (local.get $bit-operation) (i32.const 2)))))
+        (local.set $bit-operation ,(wat-integer-bit-operation
+          '(local.get $bit-operation) *variadic-integer-bit-operations*))
         ;; Check every slot in order, even after an absorbing value. A decoding
         ;; miss leaves the original arguments and values for normal dispatch.
         (local.set $bit-value (array.get $objects (local.get $bit-packet) (i32.const 0)))

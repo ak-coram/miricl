@@ -203,8 +203,8 @@
   #@(local.set $result (call $try-deposit-scalar
     (local.get $new) (local.get $spec) (local.get $x) (local.get $aligned)))
   #@(if (i32.eqz (ref.is_null (local.get $result))) (then (return (local.get $result))))
-  #@(local.set $x (call $require-ash-integer (local.get $x)))
-  #@(local.set $new (call $require-ash-integer (local.get $new)))
+  #@(local.set $x (call $require-bit-integer (local.get $x)))
+  #@(local.set $new (call $require-bit-integer (local.get $new)))
   #@(drop (call $byte-component (local.get $spec) (i32.const 1)))
   ;; The first validator can poll after capturing both slots. Check what the
   ;; CL kernel will actually read next. Its slot reads precede any Lisp call.

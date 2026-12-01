@@ -5,6 +5,23 @@
 (defparameter *variadic-integer-bit-operations*
   '((logand 8) (logior 14) (logxor 6) (logeqv 9)))
 
+(defparameter *binary-integer-bit-operations*
+  (append *variadic-integer-bit-operations*
+          '((lognand 7) (lognor 1) (logandc1 2) (logandc2 4) (logorc1 11) (logorc2 13))))
+
+(defun wat-integer-bit-operation (index operations)
+  ;; Callers bound INDEX to this contiguous builtin family. Four bits encode
+  ;; each BOOLE truth table. The variadic family fits in one i32 immediate.
+  (let* ((packed (loop with first = (runtime-symbol-id 'logand)
+                       for (name op) in operations for i from 0
+                       do (assert (= (runtime-symbol-id name) (+ first i)))
+                       sum (ash op (* i 4))))
+         (shift `(i32.shl ,index (i32.const 2))))
+    `(i32.and (i32.const 15)
+       ,(if (typep packed '(unsigned-byte 32))
+            `(i32.shr_u (i32.const ,packed) ,shift)
+            `(i32.wrap_i64 (i64.shr_u (i64.const ,packed) (i64.extend_i32_u ,shift)))))))
+
 (defun $require-integer-cl ()
   (runtime-function-definition '$require-integer-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$require-integer-cl 'miricl-runtime:checked-integer-value))))
@@ -113,7 +130,7 @@
                     (i32.sub (local.get $length) (i32.const 1))) (i32.const 32767)) :malformed-form)
                   (br $lower-limb))))))))))
 
-(define-runtime-function $require-ash-integer (($operand (ref null any))) (:object)
+(define-runtime-function $require-bit-integer (($operand (ref null any))) (:object)
   #@(call $validate-bit-integer-layout (local.get $operand))
   #@(return_call $require-integer (ref.cast (ref null eq) (local.get $operand))))
 
@@ -155,7 +172,7 @@
     (drop))
   ;; Validate the physical shape and Lisp type of X before COUNT.
   #@(return_call $ash-integer-digits
-    (call $require-ash-integer (local.get $x)) (call $require-ash-integer (local.get $count))))
+    (call $require-bit-integer (local.get $x)) (call $require-bit-integer (local.get $count))))
 
 (define-runtime-function $integer-bit-measure (($x :nullable-object) ($lengthp i32)) (:nullable-object)
   (:locals ($value :object) ($i i32) ($v i32) ($digit i32) ($borrow i32) ($result i32) ($scalar i64))
@@ -216,6 +233,10 @@
             do (setf forms `((block ,label ,@forms) (return ,operation))))
       forms)))
 
+(define-runtime-function $boole-i31 (($op i32) ($left (ref i31)) ($right (ref i31))) ((ref i31))
+  #@(ref.i31 (call $boole-word (local.get $op)
+    (i31.get_s (local.get $left)) (i31.get_s (local.get $right)))))
+
 (define-runtime-function $boole64-word (($op i32) ($a i64) ($b i64)) (i64)
   ;; Dispatch once to the native operation instead of expanding the truth table
   ;; into four masked terms for every integer limb or packed bit-array word.
@@ -238,8 +259,8 @@
   (:locals ($a :object) ($b :object) ($digits (ref null $digits))
            ($na i32) ($nb i32) ($negative-a i32) ($negative-b i32) ($carry-a i32) ($carry-b i32)
            ($n i32) ($i i32) ($av i32) ($bv i32) ($v i32) ($negative i32) ($carry i32) ($scalar i64))
-  #@(local.set $a (call $require-integer (local.get $x)))
-  #@(local.set $b (call $require-integer (local.get $y)))
+  #@(local.set $a (call $require-bit-integer (local.get $x)))
+  #@(local.set $b (call $require-bit-integer (local.get $y)))
   #@(if (i32.and (call $scalar-integer-p (local.get $a)) (call $scalar-integer-p (local.get $b)))
     (then
       (local.set $scalar (call $boole64-word (local.get $op)
@@ -305,17 +326,17 @@
       (array.get $objects (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
     (br_if $miss (i32.ne (struct.get $obj $n (ref.cast (ref $obj) (local.get $function)))
       (i32.add (local.get $id) (i32.const 1))))
+    (local.set $op ,(wat-integer-bit-operation
+      `(i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand))) *variadic-integer-bit-operations*))
+    (if (i32.and (i32.eqz (local.get $ternary)) ,(wat-i31-pair-p '$x '$y))
+      (then
+        (call $clear-values)
+        (return_call $boole-i31 (local.get $op)
+          (ref.cast (ref i31) (local.get $x)) (ref.cast (ref i31) (local.get $y)))))
     ,(wat-decode-scalar-integer '$x '$left '$miss)
     ,(wat-decode-scalar-integer '$y '$right '$miss)
     (if (local.get $ternary)
       (then ,(wat-decode-scalar-integer '$z '$third '$miss)))
-    (local.set $op (i32.and (i32.const 15)
-      (i32.shr_u (i32.const ,(loop with first = (runtime-symbol-id 'logand)
-                                  for (name op) in *variadic-integer-bit-operations*
-                                  for i from 0
-                                  do (assert (= (runtime-symbol-id name) (+ first i)))
-                                  sum (ash op (* i 4))))
-        (i32.shl (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand))) (i32.const 2)))))
     (local.set $word (call $boole64-word (local.get $op) (local.get $left) (local.get $right)))
     ;; Sign extension is preserved by each bitwise operation. Keep the
     ;; intermediate result unboxed and apply LOGEQV's complement per pair.
@@ -383,16 +404,14 @@
     (ash (wat-arity 2) #@(return (call $ash-native (local.get $a) (local.get $b))))
     (logbitp (wat-arity 2) #@(return (call $logbitp-native (local.get $a) (local.get $b))))
     (logtest (wat-arity 2) #@(return (call $boole-native (i32.const 8) (local.get $a) (local.get $b) (i32.const 1)))))
-  (runtime-wat-forms
-    (loop for (name op) in (append *variadic-integer-bit-operations*
-                            '((lognand 7) (lognor 1) (logandc1 2) (logandc2 4) (logorc1 11) (logorc2 13))) collect
-      `(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id name))) (then (local.set $op (i32.const ,op))))))
+  #@(local.set $op ,(wat-integer-bit-operation
+    `(i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand))) *binary-integer-bit-operations*))
   #@(if (i32.gt_u (local.get $id) (i32.const ,(runtime-symbol-id 'logeqv)))
     (then ,(wat-arity 2) (return (call $boole-native (local.get $op) (local.get $a) (local.get $b) (i32.const 0)))))
   #@(if (ref.is_null (local.get $args))
     (then (return (call $int (select (i32.const -1) (i32.const 0)
       (i32.or (i32.eq (local.get $op) (i32.const 8)) (i32.eq (local.get $op) (i32.const 9))))))))
-  #@(local.set $result (call $require-integer (local.get $a)))
+  #@(local.set $result (call $require-bit-integer (local.get $a)))
   #@(local.set $args (call $cdr (local.get $args)))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
     (local.set $result (call $boole-native (local.get $op) (local.get $result) (call $car (local.get $args)) (i32.const 0)))
@@ -401,6 +420,6 @@
 
 (define-runtime-section integer-bits-runtime-wat ()
   ($require-integer-cl) ($require-integer) ($ash-integer-digits)
-  ($validate-bit-integer-layout) ($require-ash-integer) ($ash-native)
+  ($validate-bit-integer-layout) ($require-bit-integer) ($ash-native)
   ($integer-bit-measure) ($logbitp-native-cl) ($logbitp-native)
-  ($boole-word) ($boole64-word) ($boole-native) ($binary-byte-operation) ($integer-bits-apply) ($fixed-scalar-integer-bits))
+  ($boole-word) ($boole-i31) ($boole64-word) ($boole-native) ($binary-byte-operation) ($integer-bits-apply) ($fixed-scalar-integer-bits))

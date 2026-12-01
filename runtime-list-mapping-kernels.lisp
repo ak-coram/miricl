@@ -1,7 +1,7 @@
 ;;;; Portable mapping loops. Representation access and callback invocation remain
 ;;;; supplied by the runtime substrate; list cursors avoid indexed list walks.
 (in-package #:miricl-runtime)
-(export '(mapping-argument-value map-list-values map-sequence-result-value))
+(export '(mapping-argument-value map-unary-list-entry map-list-values map-sequence-result-value))
 
 (declaim (inline mapping-argument-value))
 (defun mapping-argument-value (sequence index mode)
@@ -12,6 +12,47 @@
               (if (<= mode 3) sequence
                   (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
               (checked-path-car sequence))))
+
+(defun map-unary-list (function first limit mode)
+  ;; Modes 0..3 select element/tail arguments and fresh-list/effect results.
+  ;; The caller resolves the callback and validates the whole spine first.
+  (declare (type (integer 0 #x1ffffffe) limit)
+           (type (integer 0 3) mode)
+           (optimize (safety 0) (debug 0))
+           (inline = >= consp car cdr cons rplacd 1-))
+  (values
+   (let ((cursor first) (remaining limit) (result nil) (last nil)
+         (tail-argument (>= mode 2))
+         (collect (if (= mode 0) t (= mode 2))))
+     (declare (type (integer 0 #x1ffffffe) remaining))
+     (tagbody next
+       (if (= remaining 0) (go finish))
+       (if (consp cursor) nil
+           (if cursor (error 'type-error :datum cursor :expected-type 'list)
+               (go finish)))
+       (let ((value (funcall function (if tail-argument cursor (car (the cons cursor))))))
+         (if collect
+             (let ((cell (cons value nil)))
+               (if last (rplacd (the cons last) cell) (setq result cell))
+               (setq last cell))))
+       ;; A callback may change the next link; observe it after its primary
+       ;; result has been stored, and stop at the validated traversal bound.
+       (setq cursor (cdr (the cons cursor))
+             remaining (the (integer 0 #x1ffffffe) (1- remaining)))
+       (go next)
+      finish)
+     (if collect result first))))
+
+(defun map-unary-list-entry (function first mode)
+  (declare (type (integer 0 3) mode)
+           (optimize (safety 0) (debug 0))
+           (inline <)
+           (notinline map-unary-list))
+  (values (let ((count (list-length first)))
+            (if count
+                (map-unary-list function first (if (< count #x1ffffffe) count #x1ffffffe) mode)
+                (error 'type-error :datum first
+                       :expected-type (cons 'satisfies (cons 'list-length nil)))))))
 
 (defun map-list-values (function inputs mode output)
   "Map separately owned cursors, passing fresh argument lists to callbacks."

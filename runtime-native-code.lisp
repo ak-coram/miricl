@@ -1358,6 +1358,7 @@
   `(define-runtime-function ,name (($left i64) ($right i64)) (externref)
      (:export-raw ,export)
      ,@(when checked '((:locals ($computed i64))))
+     ,@(when (member function '(logand logior logxor)) (list '#@(call $native-bit-checkpoints)))
      (native-integer-entry-wat ',function ',opcode ',result ,checked)))
 
 (define-native-integer-entry $native-add-int64 "native-add-int64" + i64.add $box-int64)
@@ -1463,6 +1464,50 @@
 (define-native-integer-entry $native-ge-int64 "native-ge-int64" >= i64.ge_s $bool)
 (define-native-integer-entry $native-eq-int64 "native-eq-int64" = i64.eq $bool)
 (define-native-integer-entry $native-ne-int64 "native-ne-int64" /= i64.ne $bool)
+
+(define-runtime-function $simple-vector-slot-index
+    (($vector :nullable-object) ($index :nullable-object)) (i32)
+  ;; The callers have admitted their operands. Recheck the live trailer
+  ;; after any checkpoint before interpreting the vector's physical extent.
+  #@(if (ref.test (ref $vector) (local.get $vector))
+    (then (return_call $vector-index-in-range (local.get $index)
+      (call $vector-length (call $vector-data (local.get $vector))))))
+  ;; AREF can continue into a general array worker that extracts a boxed
+  ;; subscript. Its logical integer tag alone does not validate its storage.
+  #@(if (i32.eqz (ref.test (ref i31) (local.get $index)))
+    (then (call $validate-bit-integer-layout (local.get $index))))
+  #@(i32.const -1))
+
+(define-runtime-function $native-svref (($vector externref) ($index externref)) (externref)
+  (:export-raw "native-svref")
+  (:locals ($data :nullable-object) ($subscript :nullable-object) ($slot i32))
+  #@(local.set $data (call $native-checked-value (local.get $vector)))
+  #@(local.set $subscript (call $native-checked-value (local.get $index)))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(local.set $slot (call $simple-vector-slot-index (local.get $data) (local.get $subscript)))
+  #@(if (i32.ge_s (local.get $slot) (i32.const 0))
+    (then (return (extern.convert_any (call $checked-vector-value
+      (array.get $vector (ref.cast (ref $vector) (local.get $data)) (local.get $slot)))))))
+  #@(extern.convert_any (call $native-primary-apply
+    (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'svref)) (i32.const 0))
+    (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq)))))
+
+(define-runtime-function $native-set-svref
+    (($value externref) ($vector externref) ($index externref)) (externref)
+  (:export-raw "native-set-svref")
+  (:locals ($element :nullable-object) ($data :nullable-object) ($subscript :nullable-object) ($slot i32))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(local.set $element (call $native-checked-value (local.get $value)))
+  #@(local.set $data (call $native-checked-value (local.get $vector)))
+  #@(local.set $subscript (call $native-checked-value (local.get $index)))
+  #@(local.set $slot (call $simple-vector-slot-index (local.get $data) (local.get $subscript)))
+  #@(if (i32.ge_s (local.get $slot) (i32.const 0))
+    (then
+      (array.set $vector (ref.cast (ref $vector) (local.get $data)) (local.get $slot) (local.get $element))
+      (return (local.get $value))))
+  #@(extern.convert_any (call $native-primary-apply
+    (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'svref)) (i32.const 1))
+    (call $cons (local.get $element) (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq))))))
 
 (define-runtime-function $native-vector-ref (($vector externref) ($index externref)) (externref)
   (:export-raw "native-vector-ref")
@@ -1860,8 +1905,8 @@
 
 (define-runtime-function $native-logand-general-inline (($left externref) ($right externref)) (externref)
   (:export-raw "native-logand-general-inline")
-  #@(extern.convert_any (call $boole-native (i32.const 8)
-    ,(native-object '(local.get $left)) ,(native-object '(local.get $right)) (i32.const 0))))
+  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'logand)))
+    (local.get $left) (local.get $right)))
 
 (define-runtime-function $native-zero-inline (($value externref)) (externref)
   (:export-raw "native-zero-inline")
@@ -2004,8 +2049,15 @@
 
 (define-runtime-function $native-apply-checkpoints () ()
   (:export-raw "native-apply-checkpoints")
+  #@(return_call $fixed-call-checkpoints (i32.const 1)))
+
+(define-runtime-function $native-bit-checkpoints () ()
+  (:export-raw "native-bit-checkpoints")
+  #@(return_call $fixed-call-checkpoints (i32.const 0)))
+
+(define-runtime-function $fixed-call-checkpoints (($apply i32)) ()
   (:locals ($result :nullable-object) ($thrown i32))
-  ;; A proven scalar body can replace fixed CALL1 followed by APPLY. The
+  ;; Scalar bitwise dispatch enters APPLY only under debugger evaluation. The
   ;; second checkpoint runs under DEBUG-APPLY's flag, even if it transfers.
   #@(if (global.get $thread-active)
     (then
@@ -2016,7 +2068,7 @@
           (drop ,(debug-protected-call
                    (runtime-wat-sequence #@(call $thread-checkpoint) #@(ref.null eq))
                    #@(global.set $debug-evaluating (i32.const 1)))))
-        (else (call $thread-checkpoint)))))
+        (else (if (local.get $apply) (then (call $thread-checkpoint)))))))
   #@(call $clear-values))
 
 (define-runtime-function $native-frame-enter (($function externref)) (i32 externref)
@@ -3341,14 +3393,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
                   (then (i32.le_s (local.get $cmp) (i32.const 0)))
                   (else (i32.ge_s (local.get $cmp) (i32.const 0))))))))))))))
     ((aref svref)
-      #@(if (i32.and (i32.eq (local.get $at) (i32.const 34)) (i32.eq (local.get $bt) (i32.const 1)))
-        (then
-          (if (i32.le_u (call $integer-length (ref.as_non_null (local.get $b))) (i32.const 2))
-            (then
-              (local.set $index (call $small-integer-value (ref.as_non_null (local.get $b))))
-              (if (i32.lt_u (local.get $index) (call $vector-length (call $vector-data (local.get $a))))
-                (then (return (extern.convert_any (call $vector-slot
-                  (call $vector-data (local.get $a)) (local.get $index))))))))))))
+      #@(local.set $index (call $simple-vector-slot-index (local.get $a) (local.get $b)))
+      #@(if (i32.ge_s (local.get $index) (i32.const 0))
+        (then (return (extern.convert_any (call $checked-vector-value
+          (array.get $vector (ref.cast (ref $vector) (local.get $a)) (local.get $index)))))))))
   #@(if (ref.test (ref $direct-function) (local.get $function-object))
     (then (if (i32.eq (struct.get $direct-function $mode
         (ref.cast (ref $direct-function) (local.get $function-object))) (i32.const 1))
@@ -3466,16 +3514,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
                 (then (return (extern.convert_any (call $array-raw-element
                   (local.get $array) (local.get $index) ,(native-object '(local.get $a)) (i32.const 1)))))))))))
     ((aref svref row-major-aref)
-      #@(if (i32.and (i32.eq (call $tag (local.get $array)) (i32.const 34))
-                     (i32.eq (call $tag (local.get $subscript)) (i32.const 1)))
-        (then
-          (if (i32.le_u (call $integer-length (ref.as_non_null (local.get $subscript))) (i32.const 2))
-            (then
-              (local.set $index (call $small-integer-value (ref.as_non_null (local.get $subscript))))
-              (if (i32.lt_u (local.get $index) (call $vector-length (call $vector-data (local.get $array))))
-                (then (array.set $vector (call $vector-data (local.get $array)) (local.get $index)
-                  ,(native-object '(local.get $a)))
-                  (return (local.get $a))))))))))
+      #@(local.set $index (call $simple-vector-slot-index (local.get $array) (local.get $subscript)))
+      #@(if (i32.ge_s (local.get $index) (i32.const 0))
+        (then (array.set $vector (ref.cast (ref $vector) (local.get $array)) (local.get $index)
+                ,(native-object '(local.get $a)))
+              (return (local.get $a))))))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'aref)))
     (then
       (local.set $direct-result (call $array-rank1-integer-element
@@ -3593,8 +3636,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ;; Keep the ordinary checkpoint before arithmetic and preserve promotion.
   #@(if (i32.and
       (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '+))))
-      (i32.and (ref.test (ref i31) (any.convert_extern (local.get $left)))
-               (ref.test (ref i31) (any.convert_extern (local.get $right)))))
+      ,(wat-i31-pair-p '$left '$right t))
     (then
       (if (global.get $thread-active) (then (call $thread-checkpoint)))
       (return (extern.convert_any (call $int64
@@ -3607,8 +3649,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ;; separate so addition retains its existing immediate path.
   #@(if (i32.and
       (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '-))))
-      (i32.and (ref.test (ref i31) (any.convert_extern (local.get $left)))
-               (ref.test (ref i31) (any.convert_extern (local.get $right)))))
+      ,(wat-i31-pair-p '$left '$right t))
     (then
       (if (global.get $thread-active) (then (call $thread-checkpoint)))
       (return (extern.convert_any (call $int64
@@ -3617,11 +3658,25 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (any.convert_extern (local.get $left)))))
           (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
             (any.convert_extern (local.get $right)))))))))))
+  ;; Every binary truth table preserves sign extension. Both input shapes
+  ;; prove Lisp ingress and the i31 result range. With active checkpoints
+  ;; or debugging, enter the ordinary dispatcher and its application frame.
+  #@(if (i32.le_u (i32.sub (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'logand))))
+                  (i32.const ,(1- (length *binary-integer-bit-operations*))))
+    (then (if (i32.and (i32.eqz (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+                       ,(wat-i31-pair-p '$left '$right t))
+      (then
+        (call $clear-values)
+        (return (extern.convert_any (call $boole-i31
+          ,(wat-integer-bit-operation
+            `(i32.sub (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'logand))))
+            *binary-integer-bit-operations*)
+          (ref.cast (ref i31) (any.convert_extern (local.get $left)))
+          (ref.cast (ref i31) (any.convert_extern (local.get $right))))))))))
   ;; The product of two signed i31 values fits in signed i64 as well.
   #@(if (i32.and
       (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '*))))
-      (i32.and (ref.test (ref i31) (any.convert_extern (local.get $left)))
-               (ref.test (ref i31) (any.convert_extern (local.get $right)))))
+      ,(wat-i31-pair-p '$left '$right t))
     (then
       (if (global.get $thread-active) (then (call $thread-checkpoint)))
       (return (extern.convert_any (call $int64
@@ -4254,7 +4309,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-integer-flow) ($native-integer-flow-box) ($native-integer-flow-object)
   ($native-lt-int64) ($native-gt-int64) ($native-le-int64) ($native-ge-int64) ($native-eq-int64) ($native-ne-int64)
   ($native-vector-ref) ($native-vector-ref-constant) ($native-vector-set) ($native-vector-set-constant)
-  ($native-vector-value) ($native-boolean)
+  ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
   ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline) ($native-vector-length-inline)
   ($native-gethash-inline) ($checked-gethash-primary) ($native-gethash-primary-inline) ($native-puthash-inline)
   ($native-consp-inline) ($native-consp-test) ($native-simple-vector-p-inline) ($native-vector-p-inline)
@@ -4278,7 +4333,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-character-code-at64-inline)
   ($native-character-code-at-unboxed-inline)
   ($native-character-code-at64-unboxed-inline)
-  ($native-primary-apply) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-frame-enter) ($native-frame-enter-ready) ($native-frame-leave)
+  ($native-primary-apply) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-bit-checkpoints) ($fixed-call-checkpoints) ($native-frame-enter) ($native-frame-enter-ready) ($native-frame-leave)
   ($native-file-entry) ($native-file-call-miss) ($native-same-entry)
   ($native-tail-enter) ($native-tail-direct) ($native-tail-call) ($native-generic-tail-call)
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)

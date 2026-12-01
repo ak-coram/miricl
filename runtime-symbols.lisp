@@ -95,11 +95,13 @@
   ($register-symbol)
   ($new-symbol))
 
-(defun wat-i31-pair-p (left right)
+(defun wat-i31-pair-p (left right &optional external)
   ;; Each signed i31 integer has a single payload. The same Lisp integer
   ;; value can also have a boxed representation, so both tests are needed.
-  (wat-fragment #@(i32.and (ref.test (ref i31) (local.get ,left))
-                          (ref.test (ref i31) (local.get ,right)))))
+  (flet ((operand (name)
+           (if external `(any.convert_extern (local.get ,name)) `(local.get ,name))))
+    (wat-fragment #@(i32.and (ref.test (ref i31) ,(operand left))
+                            (ref.test (ref i31) ,(operand right))))))
 
 (define-runtime-function $eql-same-tag
     (($a :nullable-object) ($b :nullable-object) ($kind i32))

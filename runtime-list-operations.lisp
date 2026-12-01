@@ -383,9 +383,25 @@
   (runtime-function-definition '$map-lists-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$map-lists-cl 'miricl-runtime:map-list-values))))
 
+(defun $map-unary-list-cl ()
+  (runtime-function-definition '$map-unary-list-cl
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$map-unary-list-cl 'miricl-runtime:map-unary-list-entry))))
+
 (define-runtime-function $map-lists-native
     (($function :nullable-object) ($inputs :nullable-object) ($mode i32) ($output :nullable-object)) (:nullable-object)
-  #@(call $map-lists-cl (local.get $function) (local.get $inputs) (call $int (local.get $mode)) (local.get $output)))
+  (:locals ($single (ref $cons)))
+  #@(block $general
+    (br_if $general (i32.ge_u (local.get $mode) (i32.const 4)))
+    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $inputs))))
+    (local.set $single (ref.cast (ref $cons) (local.get $inputs)))
+    (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $single)))))
+    ;; Resolving a symbol designator may run Lisp. Recheck the argument
+    ;; spine and take the sole list from its live slot after that observation.
+    (local.set $function (call $callable (local.get $function)))
+    (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $single)))))
+    (return_call $map-unary-list-cl (local.get $function)
+      (struct.get $cons $car (local.get $single)) (call $int (local.get $mode))))
+  #@(return_call $map-lists-cl (local.get $function) (local.get $inputs) (call $int (local.get $mode)) (local.get $output)))
 
 (defun $map-sequence-result-cl ()
   (runtime-function-definition '$map-sequence-result-cl
@@ -425,7 +441,7 @@
   ;; This entry has no key or application callbacks.
   (:locals ($needle :nullable-object) ($original :nullable-object) ($cursor :nullable-object)
            ($anchor :nullable-object) ($entry :nullable-object) ($value :nullable-object)
-           ($result :nullable-object) ($match i32) ($span i64) ($power i64))
+           ($result :nullable-object) ($cell (ref $cons)) ($match i32) ($span i64) ($power i64))
   #@(local.set $needle (call $native-checked-value (local.get $item)))
   #@(local.set $original (call $native-checked-value (local.get $list)))
   #@(if (i32.gt_u (local.get $code) (i32.const 7))
@@ -438,9 +454,10 @@
   #@(local.set $anchor (local.get $cursor))
   #@(local.set $power (i64.const 1))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  #@(block $done (loop $next
+  #@(block $done (block $invalid (result (ref null eq)) (loop $next
     (br_if $done (ref.is_null (local.get $cursor)))
-    (local.set $entry (call $car (local.get $cursor)))
+    (local.set $cell (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $cursor)))
+    (local.set $entry (struct.get $cons $car (local.get $cell)))
     (local.set $value (local.get $entry))
     (block $skip
       (if (i32.and (local.get $code) (i32.const 2))
@@ -457,7 +474,7 @@
           (br $done))))
     ;; Brent's check observes visited cursors only. Early matches share their
     ;; original tail; a miss cannot follow a stationary cycle indefinitely.
-    (local.set $cursor (call $cdr (local.get $cursor)))
+    (local.set $cursor (struct.get $cons $cdr (local.get $cell)))
     (local.set $span (i64.add (local.get $span) (i64.const 1)))
     (if (i32.eqz (ref.is_null (local.get $cursor)))
       (then
@@ -470,7 +487,10 @@
           (then (local.set $anchor (local.get $cursor)) (local.set $span (i64.const 0))
             (local.set $power (i64.shl (local.get $power) (i64.const 1)))))))
     (if (global.get $thread-active) (then (call $thread-checkpoint)))
-    (br $next)))
+    (br $next))
+    (unreachable))
+    ;; A non-NIL cursor that failed the cast takes the checked list error.
+    (drop (call $car)) (unreachable))
   #@(call $clear-values)
   #@(extern.convert_any (local.get $result)))
 
@@ -981,6 +1001,6 @@
   ($make-list-bounded) ($make-list-native) ($nthcdr-bounded) ($nthcdr-general) ($nthcdr-native) ($public-nth-cl) ($last-bounded) ($last-native)
   ($copy-butlast-bounded) ($truncate-butlast-bounded) ($butlast-native)
   ($copy-before-tail) ($tail-member-p) ($tail-difference)
-  ($list-length-native) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($map-lists-cl) ($map-lists-native) ($map-sequence-result-cl) ($map-sequences-native) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
+  ($list-length-native) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($map-sequences-native) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
   ($sequence-character-kind) ($sequence-character-needle) ($simple-predicate-value) ($sequence-key-value) ($sequence-item-match)
   ($search-list-cl) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-set-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))

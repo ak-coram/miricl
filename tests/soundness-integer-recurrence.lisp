@@ -55,6 +55,31 @@
           '(((:a . #\a) (:changed . #\b) (:c . #\c)) :done)))
   (assert (and (equal visited '(2 1 0)) (= (fill-pointer left) 1))))
 
+;; DO evaluates its parallel updates from left to right with the old
+;; bindings. AREF still sees the old index after computing its successor.
+(let ((worker (compile-native
+               '(lambda (data)
+                  (declare (optimize (safety 1) (space 2) (speed 1)))
+                  (let ((limit (length data)))
+                    (do ((i 0 (1+ i)) (items nil (cons (aref data i) items)))
+                        ((>= i limit) (nreverse items))))))))
+  (assert (equal (funcall worker (vector :first :second :last)) '(:first :second :last))))
+
+;; The inner counter restarts for each entry, including an empty middle
+;; sequence. A mutation during a visit affects only subsequent length reads.
+(let ((worker (compile-native
+               '(lambda (inputs visit)
+                  (declare (optimize (safety 1) (space 2) (speed 1)))
+                  (dotimes (j (length inputs))
+                    (let ((s (svref inputs j)))
+                      (dotimes (i (length s)) (funcall visit s i)))))))
+      (a (make-array 4 :fill-pointer 3)) (b (vector :b)) (seen nil))
+  (funcall worker (vector a (vector) b a)
+           (lambda (s i)
+             (push (list s i) seen)
+             (when (eq s a) (setf (fill-pointer a) 1))))
+  (assert (equal (reverse seen) (list (list a 0) (list a 1) (list a 2) (list b 0) (list a 0)))))
+
 ;; Exercise both loop exits and the continuation at the default optimization
 ;; levels. The inputs run for several grants when batching is available.
 ;; The checksum and last body value are computed independently of LOOP.

@@ -81,24 +81,31 @@
         (call $cons (call $cons (call $int (local.get $length)) (ref.null eq)) (ref.null eq))))
     (i32.const ,(runtime-error-code :expected-designator))))
 
-(define-runtime-function $vector-checked-index
-    (($vector (ref null any)) ($index (ref null any))) ((ref $vector) i32)
-  (:locals ($length i32) ($slot i32) ($wide i64) ($miss i32) ($data (ref $vector)))
-  #@(call $vector-checked-data-length (local.get $vector))
-  #@(local.set $length) #@(local.set $data)
-  ;; A physical i31 needs no boxed integer layout check. Keep the full
-  ;; validation path for canonical heap objects and foreign references.
+(define-runtime-function $vector-index-in-range (($index (ref null any)) ($length i32)) (i32)
+  (:locals ($slot i32) ($wide i64) ($miss i32))
+  ;; -1 is outside every logical vector. A miss can still enter the ordinary
+  ;; framed operation. Malformed heap integers never reach unchecked readers.
   #@(if (ref.test (ref i31) (local.get $index))
     (then
       (local.set $slot (i31.get_s (ref.cast (ref i31) (local.get $index))))
       (if (i32.lt_u (local.get $slot) (local.get $length))
-        (then (return (local.get $data) (local.get $slot)))))
+        (then (return (local.get $slot)))))
     (else
       (call $validate-bit-integer-layout (local.get $index))
       (call $decode-scalar-integer (ref.cast (ref null eq) (local.get $index)))
       (local.set $miss) (local.set $wide)
       (if (i32.and (i32.eqz (local.get $miss)) (i64.lt_u (local.get $wide) (i64.extend_i32_u (local.get $length))))
-        (then (return (local.get $data) (i32.wrap_i64 (local.get $wide)))))))
+        (then (return (i32.wrap_i64 (local.get $wide)))))))
+  #@(i32.const -1))
+
+(define-runtime-function $vector-checked-index
+    (($vector (ref null any)) ($index (ref null any))) ((ref $vector) i32)
+  (:locals ($length i32) ($slot i32) ($data (ref $vector)))
+  #@(call $vector-checked-data-length (local.get $vector))
+  #@(local.set $length) #@(local.set $data)
+  #@(local.set $slot (call $vector-index-in-range (local.get $index) (local.get $length)))
+  #@(if (i32.ge_s (local.get $slot) (i32.const 0))
+    (then (return (local.get $data) (local.get $slot))))
   #@(call $vector-index-error (ref.cast (ref null eq) (local.get $index)) (local.get $length))
   #@(unreachable))
 
@@ -203,7 +210,7 @@
 
 (define-runtime-section vector-runtime-wat ()
   ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
-  ($vector-checked-data-length) ($vector-index-error) ($vector-checked-index) ($vector-constant-data)
+  ($vector-checked-data-length) ($vector-index-error) ($vector-index-in-range) ($vector-checked-index) ($vector-constant-data)
   ($checked-vector-value) ($vector-slot) ($vector-ref) ($vector-ref-constant) ($vector-set) ($vector-set-constant)
   ($vector-equalp-cl) ($vector-equalp)
   ($source-vector) ($read-vector) ($write-vector) ($print-vector))

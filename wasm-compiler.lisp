@@ -188,6 +188,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ge-int64" (:i64 :i64) :object)
     ("native-eq-int64" (:i64 :i64) :object)
     ("native-ne-int64" (:i64 :i64) :object)
+    ("native-svref" (:object :object) :object)
+    ("native-set-svref" (:object :object :object) :object)
     ("native-vector-ref" (:object :object) :object)
     ("native-vector-ref-constant" (:object :i32) :object)
     ("native-vector-set" (:object :object :object) :object)
@@ -312,6 +314,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-search-list" (:object :object :i32) :object)
     ("native-poll" nil nil)
     ("native-apply-checkpoints" nil nil)
+    ("native-bit-checkpoints" nil nil)
     ("native-frame-enter" (:object) (:i32 :object))
     ("native-frame-enter-ready" (:object) (:i32 :object))
     ("native-file-entry" (:object :i32) :function)
@@ -737,6 +740,15 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (loop for input in (cddr inputs) for index from 0 do
       (if (or (null usage) (logbitp index usage)) (wasm-get input) (wasm-null)))))
 
+(defun native-inline-binary-bit-p (instruction kind)
+  ;; A declaration-only opcode or identity still owns the original call's
+  ;; effects when its result is dead or the calculation is loop-invariant.
+  (and (not *wasm-fixed-call-emitter*)
+       (case kind
+         ((#x83 #x84) t)
+         (#x85 (= (length (hir-instruction-inputs instruction)) 4))
+         ((:left :right) (member (hir-inline-primitive instruction) '(logand logior logxor))))))
+
 (defun native-removable-p (instruction)
   (declare (type simple-vector instruction))
   (when (and *wasm-checked-integer-copies*
@@ -748,9 +760,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
              (let ((proof (gethash instruction *wasm-proven-integer-arithmetic*)))
                (and proof (svref proof 3))))
     (return-from native-removable-p nil))
-  (when (and *wasm-inline-simple-calls*
+  (when (and (eq (hir-instruction-opcode instruction) :call) *wasm-inline-simple-calls*
              (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
-               (or (member plan '(:checked-endp :endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
+               (or (native-inline-binary-bit-p instruction plan)
+                   (member plan '(:checked-endp :endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
     (return-from native-removable-p nil))
   ;; The compound LDB performs the covered BYTE and arithmetic effects. The other
   ;; cases below can disappear when unused without transferring effects.
@@ -1264,7 +1277,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                   ((and (eq opcode :call)
                         (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
                           (when (or (and (integerp plan) (< plan #x60))
-                                    (member plan '(:true :false :evenp :oddp :eq :eql :consp :symbolp))
+                                    (member plan '(:true :false :evenp :oddp :eq :eql :consp :symbolp
+                                                   :checked-endp :endp-list))
                                     ;; A backward branch can poll before the
                                     ;; terminator tests the result. Keep a
                                     ;; checked test on its original side.
@@ -1639,7 +1653,7 @@ exhausted work budgets keep every incoming value group."
                                                 :checked-car :checked-cdr :rplaca-cons :rplacd-cons :length :list-length :vector-length
                                                 :evenp :oddp :puthash :character-ref :character-set :simple-character-set :code-character :make-character-vector :make-string :make-simple-vector :character-code :character-code-at
                                                 :integer-length :ash-general :logand-general :mod-general :truncate-primary
-                                                :sbit-ref :row-major-ref :row-major-set
+                                                :sbit-ref :row-major-ref :row-major-set :svref :set-svref
                                                 :less-real :greater-real :not-greater-real :not-less-real :zero-number
                                                 :proven-less-int64 :proven-greater-int64
                                                 :proven-not-greater-int64 :proven-not-less-int64)))))))
@@ -3122,6 +3136,15 @@ exhausted work budgets keep every incoming value group."
                          (native-standard-function-name-p standard-name)
                          (eql (standard-function-result-count standard-name (- (length inputs) 2)) 1))
                 (setq kind :standard-call))
+              ;; SVREF and its installed setter require a simple vector. The
+              ;; ordinary checked imports own their poll and framed miss.
+              ;; Sealed substrate calls retain their own checkpoint convention.
+              (when (and (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+                         (not (gethash instruction *wasm-inline-vector-calls*))
+                         (or (and (eq name 'svref) (= (length inputs) 4))
+                             (and (equal name '(setf svref)) (= (length inputs) 5)))
+                         (native-scalar-call-name inputs))
+                (setq kind (if (eq name 'svref) :svref :set-svref)))
               (when (and (equal name '(setf char)) (= (length inputs) 5))
                 (setq kind
                   (if (and (zerop (hir-instruction-safety-level instruction))
@@ -3560,6 +3583,20 @@ exhausted work budgets keep every incoming value group."
                  ((/= opcode #x50) (wasm-byte #x42) (wasm-s32 0)))
            (wasm-byte opcode))))))
 
+(defun emit-native-endp-effects (kind value)
+  ;; NIL or an actual cons establishes valid ingress and the LIST domain.
+  ;; The slow entry admits the raw reference before polling and signals the
+  ;; ordinary list condition for other Lisp values after the checkpoints.
+  (when (eq kind :checked-endp)
+    (emit-native-tag-test value 7 nil t)
+    (wasm-byte #x04) (wasm-byte #x40))
+  (wasm-call "native-apply-checkpoints")
+  (when (eq kind :checked-endp)
+    (wasm-byte #x05)
+    (wasm-integer (native-canonical-builtin-code 'endp))
+    (wasm-get value) (wasm-call "native-standard-call1") (wasm-byte #x1a)
+    (wasm-byte #x0b)))
+
 (defun emit-native-proven-predicate-effects (kind)
   ;; Keep these effects at the original HIR observation even when the
   ;; bounded branch suffix consumes the result without a Lisp boolean.
@@ -3597,7 +3634,7 @@ exhausted work budgets keep every incoming value group."
                                       (ash (if (minusp shift) #x87 #x86))))
                   (narrow (and (member name '(+ - 1+ 1-)) (<= width 32)
                                (every (lambda (size) (<= size 32)) widths)))
-                  ;; The direct ASH scalar route and bitwise entries do not poll.
+                  ;; Binary bitwise effects stay at the original call, including dead results.
                   ;; Keep the existing SAFETY 1 add/subtract observation.
                   (poll (case name
                           ((ash logand logior logxor) nil)
@@ -4024,6 +4061,7 @@ exhausted work budgets keep every incoming value group."
 (defun emit-native-snapshot-arithmetic (plan)
   (destructuring-bind (opcode poll shift sources) plan
     (case poll
+      (:bit (wasm-call "native-bit-checkpoints"))
       (:apply (wasm-call "native-apply-checkpoints"))
       ((t) (wasm-call "native-poll")))
     (loop for source in sources for firstp = t then nil do
@@ -4045,6 +4083,7 @@ exhausted work budgets keep every incoming value group."
     (when snapshot
       (wasm-local (svref snapshot 6))
       (wasm-byte #x04) (wasm-type :i64)
+      (wasm-call "native-bit-checkpoints")
       (wasm-local (svref snapshot 0))
       (wasm-byte #x42) (wasm-s64 mask) (wasm-byte #x83)
       (wasm-byte #x05))
@@ -4201,12 +4240,18 @@ exhausted work budgets keep every incoming value group."
       (wasm-get value) (wasm-byte #x1a))))
 
 (defun emit-native-vector-snapshot-operation (record instruction inputs)
-  (emit-native-vector-snapshot-mode record :object)
+  (unless (svref record 7) (emit-native-vector-snapshot-mode record :object))
   (cond ((eq instruction (svref record 3))
          (compiler-statistic :optimization/vector-snapshot :step)
          (wasm-call "native-poll")
          (wasm-local (svref record 6)) (wasm-integer 1) (wasm-byte #x6a)
-         (wasm-gc #x1c) (wasm-gc #x1b))
+         (if (svref record 7)
+             (progn
+               ;; The strict continuing edge keeps the updated mirror in
+               ;; signed i32. Other consumers get the ordinary Lisp object.
+               (wasm-byte #x22) (wasm-u32 (svref record 6))
+               (wasm-byte #xac) (emit-native-canonical-integer-box 32))
+             (progn (wasm-gc #x1c) (wasm-gc #x1b))))
         (t
          (compiler-statistic :optimization/vector-snapshot :aref)
          ;; Array and original index have executed. Only the proven
@@ -4214,7 +4259,8 @@ exhausted work budgets keep every incoming value group."
          ;; checks the array at the existing operation entry.
          (wasm-get (third inputs)) (wasm-local (svref record 6))
          (wasm-call "native-aref-i31-index")))
-  (wasm-byte #x05))
+  (unless (svref record 7) (wasm-byte #x05))
+  (svref record 7))
 
 (defun native-record-checked-integer-use (instruction)
   (when *wasm-checked-integer-consumers*
@@ -4226,10 +4272,16 @@ exhausted work budgets keep every incoming value group."
   (declare (type simple-vector instruction) (type (or null simple-vector) end))
   ;; Suppress only exact calls consumed by the active branch plan. In
   ;; particular, checked comparisons remain globally nonremovable.
+  (when (and (eq (hir-instruction-opcode instruction) :call) *wasm-inline-simple-calls*
+             (native-inline-binary-bit-p instruction (gethash instruction *wasm-inline-simple-calls*)))
+    (wasm-call "native-bit-checkpoints"))
   (let ((test (native-active-branch-test end instruction)))
     (when test
-      (when (and (eq instruction (second test)) (consp (third test)))
-        (emit-native-proven-predicate-effects (third test)))
+      (when (eq instruction (second test))
+        (let ((kind (third test)))
+          (cond ((consp kind) (emit-native-proven-predicate-effects kind))
+                ((member kind '(:checked-endp :endp-list))
+                 (emit-native-endp-effects kind (third (hir-instruction-inputs instruction)))))))
       (return-from emit-native-instruction nil)))
   (let ((inputs (hir-instruction-inputs instruction)) (attributes (hir-instruction-attributes instruction))
         (output (hir-instruction-output instruction)))
@@ -4511,17 +4563,7 @@ exhausted work budgets keep every incoming value group."
              ((eq kind :left) (wasm-get (third inputs)))
              ((eq kind :right) (wasm-get (fourth inputs)))
              ((member kind '(:checked-endp :endp-list))
-              ;; Fixed CALL1 validates physical ingress before its checkpoints.
-              ;; Cons identity survives those polls even if its fields change.
-              (when (eq kind :checked-endp)
-                (wasm-get (third inputs)) (wasm-call "native-consp-test"))
-              (wasm-call "native-apply-checkpoints")
-              (when (eq kind :checked-endp)
-                ;; Checked CAR accepts NIL and signals LIST type errors for
-                ;; other atoms, in the same position as the ordinary builtin.
-                (wasm-byte #x45) (wasm-byte #x04) (wasm-byte #x40)
-                (wasm-get (third inputs)) (wasm-call "native-primary")
-                (wasm-byte #x1a) (wasm-byte #x0b))
+              (emit-native-endp-effects kind (third inputs))
               (unless (native-value-slot *wasm-live-values* output)
                 (return-from emit-native-instruction nil))
               (wasm-get (third inputs)) (wasm-byte #xd1) (wasm-call "native-boolean"))
@@ -4561,26 +4603,26 @@ exhausted work budgets keep every incoming value group."
              ((eq kind :standard-call)
               (let ((snapshot (and *wasm-vector-snapshot-operations*
                                    (gethash instruction *wasm-vector-snapshot-operations*))))
-                (when snapshot (emit-native-vector-snapshot-operation snapshot instruction inputs))
-                ;; Retain proven typed workers before the general checked
-                ;; linkage. Their ABI no longer transports a function object.
-                (let ((raw (native-raw-aref-index instruction inputs kind *wasm-unboxed-values* t)))
-                  (cond (raw
-                         (wasm-get (third inputs)) (wasm-local (svref raw 0))
-                         (compiler-statistic :optimization/raw-aref-index)
-                         (if (native-immediate-integer-result-p raw)
-                             (progn (wasm-byte #xa7) (wasm-call "native-aref-i31-index"))
-                             (wasm-call "native-aref-int64")))
-                        ((or (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
-                             (emit-native-i31-step inputs)))
-                        (t
-                         (let ((name (native-standard-operation (second inputs))))
-                           (wasm-integer (native-canonical-builtin-code name))
-                           (dolist (input (cddr inputs)) (wasm-get input))
-                           (wasm-call (nth (- (length inputs) 2)
-                             '("native-standard-call0" "native-standard-call1" "native-standard-call2"
-                               "native-standard-call3" "native-standard-call4")))))))
-                (when snapshot (wasm-byte #x0b))))
+                (unless (and snapshot (emit-native-vector-snapshot-operation snapshot instruction inputs))
+                  ;; Retain proven typed workers before the general checked
+                  ;; linkage. Their ABI no longer transports a function object.
+                  (let ((raw (native-raw-aref-index instruction inputs kind *wasm-unboxed-values* t)))
+                    (cond (raw
+                           (wasm-get (third inputs)) (wasm-local (svref raw 0))
+                           (compiler-statistic :optimization/raw-aref-index)
+                           (if (native-immediate-integer-result-p raw)
+                               (progn (wasm-byte #xa7) (wasm-call "native-aref-i31-index"))
+                               (wasm-call "native-aref-int64")))
+                          ((or (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
+                               (emit-native-i31-step inputs)))
+                          (t
+                           (let ((name (native-standard-operation (second inputs))))
+                             (wasm-integer (native-canonical-builtin-code name))
+                             (dolist (input (cddr inputs)) (wasm-get input))
+                             (wasm-call (nth (- (length inputs) 2)
+                               '("native-standard-call0" "native-standard-call1" "native-standard-call2"
+                                 "native-standard-call3" "native-standard-call4")))))))
+                  (when snapshot (wasm-byte #x0b)))))
              ((eq kind :search-list)
               (wasm-get (third inputs)) (wasm-get (fourth inputs))
               (wasm-integer (native-search-list-code
@@ -4656,6 +4698,9 @@ exhausted work budgets keep every incoming value group."
                  (wasm-call "native-simple-character-set-inline"))
                 (:sbit-ref
                  (wasm-get (fourth inputs)) (wasm-call "native-sbit-ref-inline"))
+                (:svref (wasm-get (fourth inputs)) (wasm-call "native-svref"))
+                (:set-svref
+                 (wasm-get (fourth inputs)) (wasm-get (fifth inputs)) (wasm-call "native-set-svref"))
                 (:row-major-ref
                  (wasm-get (fourth inputs)) (wasm-call "native-row-major-ref-inline"))
                 (:row-major-set
@@ -4953,7 +4998,8 @@ exhausted work budgets keep every incoming value group."
                             :proven-not-greater-int64 :proven-not-less-int64))
              (emit-native-proven-integer-comparison inputs kind t))
             ((member kind '(:true :false)) (wasm-integer (if (eq kind :true) 1 0)))
-            ((eq kind :null) (wasm-get (third inputs)) (wasm-byte #xd1))
+            ((member kind '(:null :checked-endp :endp-list))
+             (wasm-get (third inputs)) (wasm-byte #xd1))
             ((eq kind :eq)
              (if (and (null (hir-instruction-attributes call))
                       (not (and (native-reference-value-p (third inputs))
@@ -6374,13 +6420,11 @@ initializer and store facts, independently of declarations. Unknown uses keep bo
             (let* ((type (hir-inline-result-type name types))
                    (width (native-type-integer-width type))
                    (shift (and (eq name 'ash) (native-exact-shift-count (second types))))
-                   (poll (when (eq kind :standard-call)
-                           (cond ((or (= arity 4) (eq name 'lognot)) :apply)
-                                 ((= arity 3) t)
-                                 ;; The ordinary binary emitter first tries
-                                 ;; the width-proved direct import and then
-                                 ;; the checked one-checkpoint operation.
-                                 (t (not (every #'native-integer-width operands)))))))
+                   (poll (cond ((and (member name '(logand logior logxor)) (<= 2 arity 3)) :bit)
+                               ((eq kind :standard-call)
+                                (cond ((or (= arity 4) (eq name 'lognot)) :apply)
+                                      ((= arity 3) t)
+                                      (t (not (every #'native-integer-width operands))))))))
               (when (and width (<= width 64)
                          (or (not (eq name 'ash))
                              shift))
@@ -7090,10 +7134,20 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (unless (hir-block-parameters body)
         (native-checked-loop-induction function (list header body) test raw tiered budget))
     (when bound
-      (let ((accesses nil))
+      ;; An active result worker returning INT of an i32 proves both the
+      ;; scalar representation and signed width of this actual snapshot.
+      (when (minusp (decf (car budget) 16)) (return-from native-vector-snapshot-region))
+      (let* ((origin (native-ordinary-snapshot-source bound raw tiered))
+             (producer (and origin (hir-value-producer origin)))
+             (bounded (member (gethash producer *wasm-inline-simple-calls*)
+                              '(:length :vector-length :character-code :integer-length)))
+             (accesses nil))
         (dolist (instruction (hir-block-instructions body))
           (when (minusp (decf (car budget)))
             (return-from native-vector-snapshot-region))
+          ;; The bounded step advances the mirror. A later AREF can still
+          ;; consume the old SSA snapshot, as in parallel DO updates.
+          (when (and bounded (eq instruction step)) (return))
           (when (native-checked-loop-call-p instruction 'aref 2 :standard-call)
             (when (minusp (decf (car budget) 16))
               (return-from native-vector-snapshot-region))
@@ -7103,8 +7157,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                          (native-ordinary-snapshot-p output raw tiered)
                          (native-value-slot *wasm-scalar-groups* output))
                 (push instruction accesses)))))
-        (when accesses
-          (vector header bound (second test) step accesses nil nil))))))
+        (when (or bounded accesses)
+          (vector header bound (second test) step accesses nil nil (not (null bounded))))))))
 
 (defun native-plan-vector-snapshots (function structured raw tiered tiered-comparisons offset)
   (declare (type simple-vector function) (type (unsigned-byte 32) offset))
@@ -7142,17 +7196,23 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (dolist (access (svref record 4))
             (setf (gethash access operations) record))
           (incf count 2)
-          (compiler-statistic :planning/vector-snapshot :raw-aref))
+          (compiler-statistic :planning/vector-snapshot (if (svref record 7) :bounded-counter :raw-aref)))
         (return-from native-plan-vector-snapshots (values prefixes operations count))))
     (values nil nil 0)))
 
 (defun emit-native-vector-snapshot-prefix (record)
   (let ((bound (svref record 1)))
-    (emit-native-i31-operand bound t)
-    (wasm-byte #x04) (wasm-type :i32)
-    (emit-native-i31-operand bound)
-    (wasm-byte #x05) (wasm-integer -2147483648)
-    (wasm-byte #x0b)
+    (if (svref record 7)
+        (progn
+          ;; This prefix also runs on each fresh entry into a nested loop.
+          (wasm-integer 0) (wasm-byte #x21) (wasm-u32 (svref record 6))
+          (wasm-get bound) (wasm-call "native-unbox-int64") (wasm-byte #xa7))
+        (progn
+          (emit-native-i31-operand bound t)
+          (wasm-byte #x04) (wasm-type :i32)
+          (emit-native-i31-operand bound)
+          (wasm-byte #x05) (wasm-integer -2147483648)
+          (wasm-byte #x0b)))
     (wasm-byte #x21) (wasm-u32 (svref record 5))))
 
 (defun emit-native-vector-snapshot-mode (record type)
@@ -7163,13 +7223,16 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (let ((record (and *wasm-vector-snapshot-operations* (gethash call *wasm-vector-snapshot-operations*))))
     (when record
       (compiler-statistic :optimization/vector-snapshot :comparison)
-      (emit-native-vector-snapshot-mode record :i32)
-      (emit-native-i31-operand (third inputs))
-      (wasm-byte #x22) (wasm-u32 (svref record 6))
+      (if (svref record 7) (wasm-local (svref record 6))
+          (progn
+            (emit-native-vector-snapshot-mode record :i32)
+            (emit-native-i31-operand (third inputs))
+            (wasm-byte #x22) (wasm-u32 (svref record 6))))
       (wasm-local (svref record 5)) (wasm-byte (if (eq kind :less-real) #x48 #x4e))
-      (wasm-byte #x05)
-      (emit-native-i31-comparison inputs kind t)
-      (wasm-byte #x0b)
+      (unless (svref record 7)
+        (wasm-byte #x05)
+        (emit-native-i31-comparison inputs kind t)
+        (wasm-byte #x0b))
       t)))
 
 (defun native-plan-low-field-chain (function ldb block raw tiered fuel)
@@ -9397,7 +9460,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    hir-special-p hir-declarations hir-intersect-types hir-type-environment hir-bound-type-environment hir-declared-argument-types
                    native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
                    native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
-                   native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
+                   native-active-branch-test native-inline-binary-bit-p native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
                    native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands
                    native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
@@ -9409,7 +9472,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box
                    emit-native-unboxed-integer native-integer-result-fits-p native-inline-shift-opcode native-inline-nonnegative-division-opcode native-inline-integer-opcode emit-native-integer-chain emit-native-inline-integer emit-native-i31-operand emit-native-i31-step emit-native-i31-comparison emit-native-integer-call
                    native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-access emit-native-vector-call emit-native-list-call emit-native-character-call
-                   native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
+                   native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
                    native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
                    native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call
                    native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store-p native-raw-array-store

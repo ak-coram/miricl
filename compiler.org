@@ -845,7 +845,10 @@ operand proofs must hold at that prefix, including when the loop body
 never executes. Proven list
 and vector operations share checked helpers or use an admitted unchecked
 lowering. Shared list paths cover composite accessors and eligible MEMBER
-and ASSOC searches with known comparison controls. These plans preserve
+and ASSOC searches with known comparison controls. The callback-free search
+checks each visited cursor once and uses that cons for both field reads.
+An early match returns the original tail or association. Cycle detection
+tracks the visited path and a new cursor receives its own check. These plans preserve
 intermediate list checks, array backing bounds, displaced storage,
 mutation, sharing and freshness. Canonical LIST and LIST* calls build their
 result spine directly, using paired cons construction where possible and
@@ -854,12 +857,14 @@ Simple list operations specialize CAR, FIRST, CDR, REST and ENDP with
 applicable list facts. A cons proof can specialize RPLACA and RPLACD.
 At positive SAFETY, executable facts admit these specializations.
 Checked ENDP validates the operand and preserves the call and apply entry
-checkpoints. A physical cons passes directly. Other values receive the
+checkpoints. A physical cons or NIL passes directly. Other values receive the
 ordinary list-domain check, including when the result is unused. An
 independent executable list proof removes the domain check. On normal
 return, the true branch establishes NULL and the false branch establishes
-CONS for the observed operand. These facts follow copies and reads of a
-private binding until reassignment. Reading the next CDR produces a new
+CONS for the observed operand. When a branch is the sole consumer, the
+emitter performs the checks at the call and tests the saved cursor for NIL
+at the branch without materializing a Lisp boolean. These facts follow
+copies and reads of a private binding until reassignment. Reading the next CDR produces a new
 value whose list membership requires its own proof. Specialized
 cons mutations also preserve their entry checkpoints.
 Literal lambda APPLY checks the argument spine for properness even at
@@ -1009,7 +1014,17 @@ to the same latch. A private counter starts at zero and advances by one
 at its only write. The query relates the comparison and successor to the
 same SSA read and identifies the already evaluated invariant bound, which
 can be a saved result such as LENGTH. The query and its consumers share
-a bounded work budget. Vector snapshot lowering tests the bound's physical i31
+a bounded work budget. In a two-block loop, an emitted LENGTH,
+simple-vector length, CHAR-CODE or INTEGER-LENGTH worker can establish
+that the saved bound fits a signed 32-bit word. The emitter initializes
+a raw counter on each entry, compares and increments it directly, and
+materializes the current Lisp integer where the program observes it.
+An array access can reuse this raw counter only while it still holds
+the observed index. Uses of an earlier index after the increment keep
+their saved value, including parallel DO updates.
+The strict continuation bounds the successor even when the last
+increment crosses the immediate-integer limit. With an unknown bound
+and eligible array reads, vector snapshot lowering tests the bound's physical i31
 representation at loop entry. Each continued iteration takes a scalar
 snapshot at the comparison and reuses it for the successor and eligible
 AREF calls whose subscript comes from that read. These operations
@@ -1034,13 +1049,18 @@ operations use ordinary dispatch. The native emitter uses the same prefix
 loop for scoped call-site searches on privately constructed or reconstructed
 HIR. Emission from caller-supplied HIR retains the checked mapper.
 
-The runtime mapper validates every sequence before invoking the callback and
-bounds traversal by the shortest initial length. For one input it keeps the
-list cursor or vector in a local variable. It reads the live list link after
-the callback and any output store, and checks a vector’s active length before
-each call. Multiple inputs use a private cursor vector and a fresh argument
-list for each call. Both paths share the result collection, short-circuit and
-destination handling.
+The runtime mapper validates each input before invoking the callback and
+bounds traversal by the shortest initial length. For the unary list mappers
+(=MAPCAR=, =MAPC=, =MAPLIST=, =MAPL= and the mapping phases of =MAPCAN= and
+=MAPCON=), a singleton argument spine selects a dedicated loop. The adapter
+resolves the function designator and rechecks the spine before reading the
+input list. A proper-list length check supplies the loop's countdown. The
+loop passes successive elements or tails, collects primary values in fresh
+conses when required, and reads the live CDR after the call and collection.
+The general sequence mapper keeps a single cursor in a local or uses a
+private vector for multiple inputs. It checks each vector's active length
+before invoking the callback, passes fresh argument lists for multiple
+inputs, and advances list cursors after any aliased output store.
 
 *** Scheduler work in native code
 
@@ -1319,6 +1339,12 @@ and validates the element it reads or stores. Constant record slots pass
 an immediate subscript. Dynamic indices use the i31 representation when
 available and the checked integer decoder for other Lisp values. The
 cross-compiler calls the same workers from linked runtime kernels.
+Checked direct calls to SVREF and its setter can omit the function lookup.
+They retain the operation-entry checkpoint and check each accessed vector's
+own extent before reading or storing a slot. Fixed calls share the same
+physical slot check. An ordinary subscript or vector-domain miss continues
+through framed application with the evaluated operands. NOTINLINE retains
+the out-of-line call.
 Sequence operations, structural hashing, and Lisp object codecs traverse
 the logical elements. The saved-image codec records the identity word as
 scalar metadata and restores it before hash tables are validated.
@@ -1402,6 +1428,13 @@ checks the captured builtin against its canonical identity and accepts
 immediate signed i31 and boxed signed i64 operands. The fold uses signed
 64-bit words and normalizes one result. General application handles
 debugger evaluation, arbitrary-precision operands and type errors.
+
+For exact binary integer bitwise operations, two physical i31 operands
+also establish that the result fits i31. An idle direct standard call
+can apply the operation's truth table immediately. Active calls retain
+their checkpoint, and the fixed binary fold can use the same word
+operation after checking the builtin identity. Boxed integers and
+arbitrary-precision operands retain their ordinary numeric paths.
 
 General application also folds four through eight operands for those
 same builtins when they arrive in a checked, owned argument packet. The
