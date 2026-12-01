@@ -869,10 +869,14 @@ checkpoints. A physical cons or NIL passes directly. Other values receive the
 ordinary list-domain check, including when the result is unused. An
 independent executable list proof removes the domain check. On normal
 return, the true branch establishes NULL and the false branch establishes
-CONS for the observed operand. When a branch is the sole consumer, the
-emitter performs the checks at the call and tests the saved cursor for NIL
-at the branch without materializing a Lisp boolean. These facts follow
-copies and reads of a private binding until reassignment. Reading the next CDR produces a new
+CONS for the observed operand. A single-use checked ENDP that feeds a
+forward branch can jump directly on the physical cons test, including when
+NOT or NULL inverts the condition. Both the cons and NIL paths run the
+entry checkpoints. Other inputs go through the ordinary checked call.
+When a backward branch can poll, the checks stay at the original call and
+the branch tests the saved cursor for NIL. Both forms avoid materializing a
+Lisp boolean. These facts follow copies and reads of a private binding
+until reassignment. Reading the next CDR produces a new
 value whose list membership requires its own proof. Specialized
 cons mutations also preserve their entry checkpoints.
 Literal lambda APPLY checks the argument spine for properness even at

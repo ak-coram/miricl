@@ -1296,6 +1296,12 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                    (return))
                   (t (return)))))
             (when (or call (not (eq value original)))
+              ;; A backward edge may poll before evaluating its branch. Keep
+              ;; the checked operation at its original call on those edges.
+              (when (and (eq kind :checked-endp)
+                         (every (lambda (target) (> (hir-block-id target) (hir-block-id block)))
+                                (hir-instruction-attributes end)))
+                (setq kind :checked-endp-edge))
               (setf (gethash end tests) (list value call kind inverted consumed)))))))
     tests))
 
@@ -3583,6 +3589,10 @@ exhausted work budgets keep every incoming value group."
                  ((/= opcode #x50) (wasm-byte #x42) (wasm-s32 0)))
            (wasm-byte opcode))))))
 
+(defun emit-native-endp-miss (value)
+  (wasm-integer (native-canonical-builtin-code 'endp))
+  (wasm-get value) (wasm-call "native-standard-call1") (wasm-byte #x1a))
+
 (defun emit-native-endp-effects (kind value)
   ;; NIL or an actual cons establishes valid ingress and the LIST domain.
   ;; The slow entry admits the raw reference before polling and signals the
@@ -3593,8 +3603,7 @@ exhausted work budgets keep every incoming value group."
   (wasm-call "native-apply-checkpoints")
   (when (eq kind :checked-endp)
     (wasm-byte #x05)
-    (wasm-integer (native-canonical-builtin-code 'endp))
-    (wasm-get value) (wasm-call "native-standard-call1") (wasm-byte #x1a)
+    (emit-native-endp-miss value)
     (wasm-byte #x0b)))
 
 (defun emit-native-proven-predicate-effects (kind)
@@ -4962,7 +4971,33 @@ exhausted work budgets keep every incoming value group."
     (wasm-call "native-poll"))
   (emit-native-dispatch-target block from))
 
-(defun emit-native-condition (end truep)
+(defun emit-native-endp-edge (value nil-target-p depth)
+  ;; Only erased, single-use predicate projections separate this checked
+  ;; call from the branch. Both edges are forward, so no poll intervenes.
+  ;; Test the physical cons first to expose its type on the continuing
+  ;; edge. Each field access still reads the object at its own observation.
+  (when nil-target-p (wasm-byte #x02) (wasm-byte #x40))
+  (emit-native-tag-test value 7)
+  (if nil-target-p
+      (progn (wasm-byte #x0d) (wasm-u32 0))
+      (progn
+        (wasm-byte #x04) (wasm-byte #x40)
+        (wasm-call "native-apply-checkpoints")
+        (wasm-byte #x0c) (wasm-u32 (1+ depth))
+        (wasm-byte #x0b)))
+  (wasm-get value) (wasm-byte #xd1) (wasm-byte #x45)
+  (wasm-byte #x04) (wasm-byte #x40)
+  ;; Raw ingress errors precede polling. Other atoms signal in ENDP.
+  ;; Handlers can transfer but cannot resume this failed call.
+  (emit-native-endp-miss value)
+  (wasm-byte #x00) (wasm-byte #x0b)
+  (wasm-call "native-apply-checkpoints")
+  (when nil-target-p
+    (wasm-byte #x0c) (wasm-u32 (1+ depth))
+    (wasm-byte #x0b)
+    (wasm-call "native-apply-checkpoints")))
+
+(defun emit-native-condition (end truep &optional depth)
   (declare (type simple-vector end))
   (multiple-value-bind (truth known producer)
       (native-proven-truth (first (hir-instruction-inputs end)) (hir-instruction-safety-level end))
@@ -4970,6 +5005,7 @@ exhausted work budgets keep every incoming value group."
       (native-record-checked-integer-use producer)
       (compiler-statistic :optimization/proven-condition (hir-instruction-safety-level end))
       (wasm-integer (if (eq truth truep) 1 0))
+      (when depth (wasm-byte #x0d) (wasm-u32 depth))
       (return-from emit-native-condition nil)))
   (let* ((test (native-active-branch-test end))
          (call (second test)) (kind (third test))
@@ -4977,6 +5013,11 @@ exhausted work budgets keep every incoming value group."
          (raw (and (null call) *wasm-unboxed-values*
                    (native-value-slot *wasm-unboxed-values* value))))
     (when (fourth test) (setq truep (not truep)))
+    (when (eq kind :checked-endp-edge)
+      (native-record-checked-integer-use call)
+      (compiler-statistic :optimization/raw-predicate-branch :checked-endp)
+      (emit-native-endp-edge (third (hir-instruction-inputs call)) truep depth)
+      (return-from emit-native-condition nil))
 
     (if call
         (let ((record (and *wasm-hoisted-values*
@@ -5022,7 +5063,8 @@ exhausted work budgets keep every incoming value group."
         (progn
           (wasm-get value)
           (wasm-byte #xd1)
-          (when truep (wasm-byte #x45))))))
+          (when truep (wasm-byte #x45)))))
+  (when depth (wasm-byte #x0d) (wasm-u32 depth)))
 
 (defun emit-native-branch (end block next)
   (declare (type simple-vector end block) (type (or null simple-vector) next))
@@ -5037,12 +5079,11 @@ exhausted work budgets keep every incoming value group."
     (cond
       ((or (eq yes next) (eq no next))
        (let ((target (if (eq yes next) no yes)))
-         (emit-native-condition end (eq target yes))
          (if (> (hir-block-id target) (hir-block-id block))
+             (emit-native-condition end (eq target yes)
+               (- (svref *wasm-label-depths* (hir-block-id target)) depth 1))
              (progn
-               (wasm-byte #x0d)
-               (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1)))
-             (progn
+               (emit-native-condition end (eq target yes))
                ;; A backward target needs the dispatcher, while NEXT falls
                ;; through. Account for this IF's extra control scope.
                (wasm-byte #x04) (wasm-byte #x40)
@@ -5054,9 +5095,8 @@ exhausted work budgets keep every incoming value group."
                            ((> (hir-block-id yes) (hir-block-id block)) yes))))
          (if target
              (progn
-               (emit-native-condition end (eq target yes))
-               (wasm-byte #x0d)
-               (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1))
+               (emit-native-condition end (eq target yes)
+                 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1))
                (emit-native-dispatch-target (if (eq target yes) no yes) block))
              (progn
                (emit-native-condition end nil)
@@ -5145,21 +5185,20 @@ exhausted work budgets keep every incoming value group."
                    (wasm-byte #x0c)
                    (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1)))
                  (progn
-                   (emit-native-condition terminator (eq no next))
-                   (wasm-byte #x0d)
-                   (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id (if (eq no next) target no))) depth 1))
+                   (emit-native-condition terminator (eq no next)
+                     (- (svref *wasm-label-depths* (hir-block-id (if (eq no next) target no))) depth 1))
                    (unless (or (eq target next) (eq no next))
                      (wasm-byte #x0c)
                      (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1)))))))))
       (incf position))
     (wasm-byte #x0b)))
 
-(defun emit-native-structured-target (target)
+(defun native-structured-target-depth (target)
   (declare (type simple-vector target *wasm-structured-labels*)
            (type (unsigned-byte 32) *wasm-control-depth*))
-  (wasm-u32 (- *wasm-control-depth*
-               (the (unsigned-byte 32) (svref *wasm-structured-labels*
-                                         (the (unsigned-byte 32) (hir-block-id target)))) 1)))
+  (- *wasm-control-depth*
+     (the (unsigned-byte 32) (svref *wasm-structured-labels*
+                                (the (unsigned-byte 32) (hir-block-id target)))) 1))
 
 (defun native-single-return-target-p (block)
   ;; Bypass joins which only project and rewrap the one returned value.
@@ -5202,7 +5241,7 @@ exhausted work budgets keep every incoming value group."
     (when *wasm-dynamic-bindings*
       (emit-native-restore (hir-block-environment target)))
     (wasm-call "native-poll"))
-  (unless (eq target next) (wasm-byte #x0c) (emit-native-structured-target target)))
+  (unless (eq target next) (wasm-byte #x0c) (wasm-u32 (native-structured-target-depth target))))
 
 (defun emit-native-structured-region (blocks header)
   (declare (type list blocks) (type (or null simple-vector) header)
@@ -5258,10 +5297,10 @@ exhausted work budgets keep every incoming value group."
                                  (and (<= (hir-block-id no) (hir-block-id block))
                                       (svref *wasm-loop-regions* (hir-block-id no))))
                          (wasm-call "native-poll"))
-                       (emit-native-condition end (not (eq target next)))
-                       (wasm-byte #x0d) (emit-native-structured-target (if (eq target next) no target))
+                       (emit-native-condition end (not (eq target next))
+                         (native-structured-target-depth (if (eq target next) no target)))
                        (unless (or (eq target next) (eq no next))
-                         (wasm-byte #x0c) (emit-native-structured-target no)))))))))))))
+                         (wasm-byte #x0c) (wasm-u32 (native-structured-target-depth no))))))))))))))
 
 (defun emit-native-function (function)
   (let ((*wasm-current-function* function) (*wasm-captured-result-p* nil)
@@ -9472,16 +9511,16 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box
                    emit-native-unboxed-integer native-integer-result-fits-p native-inline-shift-opcode native-inline-nonnegative-division-opcode native-inline-integer-opcode emit-native-integer-chain emit-native-inline-integer emit-native-i31-operand emit-native-i31-step emit-native-i31-comparison emit-native-integer-call
                    native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-access emit-native-vector-call emit-native-list-call emit-native-character-call
-                   native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
+                   native-plan-inline-simple native-plan-dynamic-rests native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-endp-miss emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
                    native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
                    native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call
                    native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store-p native-raw-array-store
                    emit-native-snapshot-arithmetic emit-native-snapshot-literal-field
                    emit-native-snapshot-mask emit-native-snapshot-bit-measure emit-native-scalar-snapshot
                    native-float-call-op native-float-precision native-scalar-pair-plans emit-native-scalar-pair
-                   emit-native-character-code-at emit-native-canonical-integer-box emit-native-raw-result-box emit-native-raw-result-store emit-native-unused-context emit-native-restore native-record-checked-integer-use emit-native-instruction emit-native-jump-value native-dispatch-targets native-block-label-depths emit-native-dispatch-target emit-native-jump emit-native-condition emit-native-branch emit-native-return emit-native-throw emit-native-block-return emit-native-forward
+                   emit-native-character-code-at emit-native-canonical-integer-box emit-native-raw-result-box emit-native-raw-result-store emit-native-unused-context emit-native-restore native-record-checked-integer-use emit-native-instruction emit-native-jump-value native-dispatch-targets native-block-label-depths emit-native-dispatch-target emit-native-jump emit-native-endp-edge emit-native-condition emit-native-branch emit-native-return emit-native-throw emit-native-block-return emit-native-forward
 
-                   emit-native-structured-target emit-native-structured-jump emit-native-structured-region
+                   native-structured-target-depth emit-native-structured-jump emit-native-structured-region
                    hir-capture hir-cell-for-binding
                    hir-value-type-at hir-type-equal-p hir-integer-interval hir-integer-bounds hir-nominal-type-mask hir-disjoint-type-mask hir-type-proves-p hir-type-join hir-widen-integer-interval hir-type-restrict hir-constant-type hir-type-cell
                    hir-type-without-null hir-copy-source hir-type-truth-premise hir-type-branch-guards
