@@ -2079,7 +2079,7 @@
 ;; Checked packet ingress shares the guarded selector and worker entry below.
 (define-runtime-function $native-generic-tail-call
     (($function externref) ($arguments externref)) (externref)
-  (:locals ($gf :nullable-object) ($args :nullable-object) ($scan :nullable-object)
+  (:locals ($gf :nullable-object) ($args :nullable-object) ($scan :nullable-object) ($item :nullable-object)
            ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($count i32))
   #@(local.set $gf ,(native-object '(local.get $function)))
   #@(local.set $args ,(native-object '(local.get $arguments)))
@@ -2091,12 +2091,14 @@
     (block $arguments (loop $argument
       (br_if $arguments (ref.is_null (local.get $scan)))
       (br_if $ordinary (i32.ge_u (local.get $count) (i32.const 3)))
-      (br_if $ordinary (i32.ne (call $tag (local.get $scan)) (i32.const 7)))
+      (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $item (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
+      (br_if $ordinary (i32.eqz (call $lisp-value-p (local.get $item))))
       (if (i32.eqz (local.get $count))
-        (then (local.set $a (call $car (local.get $scan))))
+        (then (local.set $a (local.get $item)))
         (else (if (i32.eq (local.get $count) (i32.const 1))
-          (then (local.set $b (call $car (local.get $scan))))
-          (else (local.set $c (call $car (local.get $scan)))))))
+          (then (local.set $b (local.get $item)))
+          (else (local.set $c (local.get $item))))))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
       (local.set $scan (call $cdr (local.get $scan))) (br $argument)))
     (return_call $native-generic-fixed-tail-call
@@ -2111,7 +2113,7 @@
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
     (call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (i32.const 0))
+      (local.get $a) (local.get $b) (local.get $c) (i32.const 0) (i32.const 0))
     (local.set $next) (local.set $rest) (local.set $method)
     (local.set $body-object) (local.set $selected)
     ;; Native methods enter their direct worker in tail position. Other

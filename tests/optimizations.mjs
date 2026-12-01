@@ -338,6 +338,76 @@ try {
     (multiple-value-list (optimization-generic-one-step ${depth})) '(:replacement nil :current))`);
   console.log('Optimizations: generic tail APPLY, overflow values and live method replacement pass.');
 
+  // Keep the native callers across method edits so the same dispatch site
+  // sees both versions of the applicable keyword contract.
+  evaluate(`(defgeneric optimization-generic-key (object &optional option &key marker))
+    (defvar *optimization-key-events* nil)
+    (funcall (miricl-compiler:compile-native '(lambda ()
+      (defmethod optimization-generic-key ((object integer)
+          &optional (option :default-option option-p) &key (marker :default-marker marker-p))
+        ${policy}
+        (if (eq marker :empty) (values) (values object option option-p marker marker-p)))
+      (defmethod optimization-generic-key ((object string) &optional option &key marker)
+        ${policy} (declare (ignore option marker)) :string))))
+    (values)`);
+  define('optimization-key-tail', `(lambda (object key value) ${policy}
+    (optimization-generic-key object nil key value))`);
+  define('optimization-key-counted', `(lambda (object marker) ${policy}
+    (multiple-value-list (optimization-generic-key object nil :marker marker)))`);
+  define('optimization-key-primary', `(lambda (object) ${policy} (declare (type fixnum object))
+    (list (optimization-generic-key object) :primary))`);
+  define('optimization-key-omitted', `(lambda (object) ${policy}
+    (optimization-generic-key object))`);
+  check('warmed variable-arity generic calls preserve omission and complete result groups', `(progn
+    (dotimes (i 8)
+      (optimization-key-tail i :marker nil)
+      (optimization-key-counted i :value)
+      (optimization-key-primary i)
+      (optimization-key-omitted i))
+    (and (equal (multiple-value-list (optimization-key-tail 42 :marker nil))
+                 '(42 nil t nil t))
+         (equal (optimization-key-counted 42 :value) '(42 nil t :value t))
+         (null (optimization-key-counted 42 :empty))
+         (equal (optimization-key-primary 42) '(42 :primary))
+         (equal (multiple-value-list (optimization-key-omitted 42))
+                 '(42 :default-option nil :default-marker nil))
+         (handler-case (progn (optimization-key-tail 42 :extra :rejected) nil)
+           (program-error () t))))`);
+  check('warmed native generic calls accept new keywords only for applicable methods', `(let
+      ((method (funcall (miricl-compiler:compile-native '(lambda ()
+         (defmethod optimization-generic-key :after ((object integer) &optional option &key marker extra)
+           ${policy}
+           (declare (ignore object option marker)) (push extra *optimization-key-events*)))))))
+    (unwind-protect
+      (progn
+        (let ((*optimization-key-events* nil))
+          (dotimes (i 8)
+            (optimization-key-tail i :extra :warm)
+            (optimization-key-tail "other" :marker nil)))
+        (let ((*optimization-key-events* nil))
+          (and (equal (multiple-value-list (optimization-key-tail 42 :extra :accepted))
+                       '(42 nil t :default-marker nil))
+               (handler-case (progn (optimization-key-tail "other" :extra :rejected) nil)
+                 (program-error () t))
+               (equal *optimization-key-events* '(:accepted)))))
+      (remove-method #'optimization-generic-key method)))`);
+  check('warmed native generic calls reject removed keywords and recover', `(and
+    (handler-case (progn (optimization-key-tail 42 :extra :rejected) nil)
+      (program-error () t))
+    (equal (multiple-value-list (optimization-key-tail 42 :marker :current))
+           '(42 nil t :current t)))`);
+  const keyMetadata = genericMetadataFixture(vm, "#'optimization-generic-key");
+  const invalidKeyRoot = keyMetadata.object("'(:lambda-list . :invalid)");
+  try {
+    keyMetadata.setRoot(invalidKeyRoot);
+    check('warmed variable-arity dispatch rejects a malformed metadata root', `(handler-case
+      (progn (optimization-key-tail 42 :marker :value) nil)
+      (error () t))`);
+  } finally {keyMetadata.restore();}
+  check('variable-arity generic calls recover after restoring metadata', `(equal
+    (multiple-value-list (optimization-key-tail 42 :marker :restored)) '(42 nil t :restored t))`);
+  console.log('Optimizations: warmed variable-arity generic calls preserve values and observe keyword and metadata edits.');
+
   define('optimization-tail-apply', `(lambda (n &rest results) ${policy}
     (if (zerop n) (values-list results) (apply #'optimization-tail-apply (1- n) results)))`);
   check('tail APPLY preserves value groups', `(equal

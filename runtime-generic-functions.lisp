@@ -1095,6 +1095,44 @@
     (drop (call $checked-consp)))
   #@(i32.const 0))
 
+;; Count arity as CHECK-GENERIC-ARGUMENTS does, and validate the complete
+;; live spine even beyond a marker that ends arity counting. This speculative
+;; check neither signals nor polls. A miss uses the ordinary checked path.
+(define-runtime-function $generic-variable-arity-ready-p
+    (($params :nullable-object) ($required i32) ($count i32)) (i32)
+  (:locals ($cell (ref $cons)) ($name :nullable-object) ($budget i32)
+           ($minimum i32) ($maximum i32) ($optional i32) ($tail i32))
+  #@(if (i32.lt_u (local.get $count) (local.get $required)) (then (return (i32.const 0))))
+  #@(local.set $budget (i32.const 16))
+  #@(block $miss
+    (block $done (loop $next
+      (br_if $done (ref.is_null (local.get $params)))
+      (br_if $miss (i32.eqz (local.get $budget)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $params))))
+      (local.set $cell (ref.cast (ref $cons) (local.get $params)))
+      (local.set $name (struct.get $cons $car (local.get $cell)))
+      (br_if $miss (i32.eqz (call $lisp-value-p (local.get $name))))
+      (block $counted
+        (br_if $counted (local.get $tail))
+        (if (ref.eq (local.get $name) (call $symbol (i32.const ,(runtime-symbol-id '&optional))))
+          (then (local.set $optional (i32.const 1)) (br $counted)))
+        (if (i32.or
+              (ref.eq (local.get $name) (call $symbol (i32.const ,(runtime-symbol-id '&rest))))
+              (ref.eq (local.get $name) (call $symbol (i32.const ,(runtime-symbol-id '&key)))))
+          (then (local.set $tail (i32.const 2)) (br $counted)))
+        (if (ref.eq (local.get $name) (call $symbol (i32.const ,(runtime-symbol-id '&aux))))
+          (then (local.set $tail (i32.const 1)) (br $counted)))
+        (local.set $maximum (i32.add (local.get $maximum) (i32.const 1)))
+        (local.set $minimum (i32.add (local.get $minimum) (i32.eqz (local.get $optional)))))
+      (local.set $params (struct.get $cons $cdr (local.get $cell)))
+      (local.set $budget (i32.sub (local.get $budget) (i32.const 1)))
+      (br $next)))
+    (br_if $miss (i32.ne (local.get $required) (local.get $minimum)))
+    (br_if $miss (i32.eqz (i32.or (local.get $optional) (local.get $tail))))
+    (return (i32.or (i32.eq (local.get $tail) (i32.const 2))
+                    (i32.le_u (local.get $count) (local.get $maximum)))))
+  #@(i32.const 0))
+
 ;; Fixed-argument callers can enter a recent executable plan without first
 ;; allocating an argument container or invoking the universal dispatcher.
 (define-runtime-function $generic-recent-call
@@ -1163,7 +1201,8 @@
 ;; retain their live meanings. A cached body depends on both.
 (define-runtime-function $generic-fixed-plan
     (($gf :nullable-object) ($epoch :nullable-object) ($key :nullable-object)
-     ($selected-object :nullable-object) ($mode i32) ($count i32) ($slot-token :nullable-object))
+     ($selected-object :nullable-object) ($mode i32) ($count i32) ($slot-token :nullable-object)
+     ($row :nullable-object) ($params :nullable-object) ($variable i32))
     ((ref null $generic-fixed-plan))
   (:locals ($selected (ref $direct-function)) ($target-mode i32)
            ($class-a :nullable-object) ($class-b :nullable-object) ($class-c :nullable-object)
@@ -1188,14 +1227,17 @@
           (then (struct.get $direct-function $slot (local.get $selected)))
           (else (local.get $gf))))))))
     (block $supported-target
-      (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 4)) (i32.eq (local.get $count) (i32.const 1))))
-      (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 15)) (i32.eq (local.get $count) (i32.const 1))))
-      (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 16)) (i32.eq (local.get $count) (i32.const 2))))
+      (if (local.get $variable)
+        (then (br_if $supported-target (i32.eq (local.get $target-mode) (i32.const 21))))
+        (else
+          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 4)) (i32.eq (local.get $count) (i32.const 1))))
+          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 15)) (i32.eq (local.get $count) (i32.const 1))))
+          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 16)) (i32.eq (local.get $count) (i32.const 2))))))
       (br_if $miss (i32.and (i32.ne (local.get $target-mode) (i32.const 8))
         (i32.and (i32.ne (local.get $target-mode) (i32.const 9))
                  (i32.ne (local.get $target-mode) (i32.const 19))))))
     ;; The ordinary selector proved this key against the post-callback
-    ;; packet. Flatten only its defined fixed prefix in the same order.
+    ;; packet. Flatten only its required prefix in the same order.
     ,@(loop for (position class eql) in '((2 $class-c $eql-c) (1 $class-b $eql-b) (0 $class-a $eql-a))
             collect
             `(if (i32.and (i32.gt_u (local.get $count) (i32.const ,position))
@@ -1217,6 +1259,9 @@
                  (local.set $key (struct.get $cons $cdr (local.get $key-cell))))))
     (br_if $miss (i32.eqz (ref.is_null (local.get $key))))
     (block $target-ready
+      ;; A variable plan commits only selection. Its ordinary effective
+      ;; adapter still interprets and validates the live descriptor.
+      (br_if $target-ready (local.get $variable))
       (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 4)))
       (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 15)))
       (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 16)))
@@ -1269,7 +1314,8 @@
       (local.get $class-a) (local.get $class-b) (local.get $class-c)
       (local.get $eql-a) (local.get $eql-b) (local.get $eql-c)
       (local.get $body) (local.get $method) (local.get $method-root)
-      (local.get $method-cell) (local.get $adapter) (local.get $rest) (local.get $next))))
+      (local.get $method-cell) (local.get $adapter) (local.get $rest) (local.get $next)
+      (local.get $variable) (local.get $row) (local.get $params))))
   #@(ref.null $generic-fixed-plan))
 
 (define-runtime-function $generic-fixed-positive-eql-p
@@ -1297,10 +1343,11 @@
     (then (br_if ,miss (ref.is_null (struct.get $native-function $direct (ref.as_non_null (local.get $body))))))))
 
 ;; Callers poll before capturing operands. Class and positive identity-EQL
-;; selection through the fixed-arity proof is nonpolling; execution can yield.
+;; selection is nonpolling; execution can yield. A packet caller makes its
+;; first three operands available and needs a variable continuation.
 (define-runtime-function $generic-recent-plan-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($validate i32))
+     ($c :nullable-object) ($validate i32) ($packet i32))
     (:nullable-object :nullable-object :nullable-object :nullable-object :nullable-object)
   (:locals ($recent (ref $objects)) ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
            ($selected (ref $direct-function)) ($phase i32)
@@ -1309,7 +1356,7 @@
            ($method (ref null $obj)) ($body (ref null $native-function))
            ($expected :nullable-object) ($specializer (ref null $obj))
            ($class-a :nullable-object) ($class-b :nullable-object) ($class-c :nullable-object)
-           ($class-observed i32))
+           ($class-observed i32) ($required i32) ($variable i32) ($params :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $recent (block $prepared (result (ref $objects))
@@ -1327,7 +1374,8 @@
         (local.set $validate (i32.const -1))
         (br $observe))
       (unreachable)))
-    (br_if $miss (i32.gt_u (local.get $count) (i32.const 3)))
+    (br_if $miss (i32.and (i32.eqz (local.get $packet))
+      (i32.gt_u (local.get $count) (i32.const 3))))
     (local.set $history (call $car (array.get $objects (local.get $recent)
       (i32.const ,(1+ (position :cache *generic-property-cache-keys*))))))
     (br_if $miss (ref.is_null (local.get $history)))
@@ -1358,8 +1406,13 @@
         (local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $plan-object)))
         (br_if $row-miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $epoch (local.get $plan))
           (local.get $version))))
-        (br_if $row-miss (i32.ne (struct.get $generic-fixed-plan $count (local.get $plan))
-          (local.get $count)))
+        (local.set $required (struct.get $generic-fixed-plan $count (local.get $plan)))
+        (local.set $variable (struct.get $generic-fixed-plan $variable (local.get $plan)))
+        (if (local.get $variable)
+          (then (br_if $row-miss (i32.lt_u (local.get $count) (local.get $required))))
+          (else
+            (br_if $row-miss (local.get $packet))
+            (br_if $row-miss (i32.ne (local.get $required) (local.get $count)))))
         (if (struct.get $generic-fixed-plan $slot-sensitive (local.get $plan))
           (then (br_if $row-miss (i32.eqz (ref.eq (global.get $slot-access-token)
             (struct.get $generic-fixed-plan $slot-token (local.get $plan)))))))
@@ -1381,6 +1434,17 @@
                        (local.set ,class (call $dispatch-class-known (local.get ,operand)))
                        (local.set $class-observed (i32.or (local.get $class-observed) (i32.const ,seen)))))
                    (br_if $row-miss (i32.eqz (ref.eq (local.get $expected) (local.get ,class))))))
+        (if (local.get $variable)
+          (then
+            (br_if $row-miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $row (local.get $plan))
+              (array.get $objects (local.get $recent)
+                (i32.add (i32.const ,*generic-recent-index*) (local.get $phase))))))
+            (local.set $params (call $car (array.get $objects (local.get $recent)
+              (i32.const ,(1+ (position :lambda-list *generic-property-cache-keys*))))))
+            (br_if $row-miss (i32.eqz (ref.eq (local.get $params)
+              (struct.get $generic-fixed-plan $params (local.get $plan)))))
+            (br_if $row-miss (i32.eqz (call $generic-variable-arity-ready-p
+              (local.get $params) (local.get $required) (local.get $count))))))
         ,(generic-fixed-target-current-wat '$row-miss)
         (local.set $selected (struct.get $generic-fixed-plan $selected (local.get $plan)))
         (if (i32.eq (struct.get $direct-function $mode (local.get $selected)) (i32.const 4))
@@ -1426,7 +1490,7 @@
   (:locals ($selected :nullable-object) ($function :nullable-object)
            ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
   #@(call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-    (local.get $a) (local.get $b) (local.get $c) (local.get $validate))
+    (local.get $a) (local.get $b) (local.get $c) (local.get $validate) (i32.const 0))
   #@(local.set $next) #@(local.set $rest) #@(local.set $method)
   #@(local.set $function) #@(local.set $selected)
   #@(if (ref.is_null (local.get $selected)) (then (return (ref.null eq) (i32.const 0))))
@@ -1436,26 +1500,37 @@
     (local.get $function) (local.get $method) (local.get $rest) (local.get $next))
   #@(i32.const 1))
 
+(define-runtime-function $generic-recent-small-packet
+    (($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) ((ref $objects))
+  #@(if (i32.eq (local.get $count) (i32.const 1))
+    (then (return (array.new_fixed $objects 1 (local.get $a)))))
+  #@(if (i32.eq (local.get $count) (i32.const 2))
+    (then (return (array.new_fixed $objects 2 (local.get $a) (local.get $b)))))
+  #@(if (local.get $count)
+    (then (return (array.new_fixed $objects 3 (local.get $a) (local.get $b) (local.get $c)))))
+  #@(array.new_fixed $objects 0))
+
 ;; Execute a committed plan without repeating the lookup or polling.
 (define-runtime-function $generic-recent-invoke-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($selected (ref $direct-function)) ($function :nullable-object)
      ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)) (:nullable-object)
-  (:locals ($body (ref $native-function)) ($context :nullable-object))
+  (:locals ($body (ref $native-function)) ($context :nullable-object) ($mode i32))
   ;; A method without a direct native body uses ordinary method invocation.
   ;; The bounded fixed operands form an owned packet before any callback.
   #@(if (ref.is_null (local.get $function))
     (then
       (if (i32.eqz (ref.is_null (local.get $method)))
         (then (return_call $invoke-method (local.get $gf) (local.get $method) (local.get $rest)
-          (if (result (ref $objects)) (i32.eq (local.get $count) (i32.const 1))
-            (then (array.new_fixed $objects 1 (local.get $a)))
-            (else (if (result (ref $objects)) (i32.eq (local.get $count) (i32.const 2))
-              (then (array.new_fixed $objects 2 (local.get $a) (local.get $b)))
-              (else (if (result (ref $objects)) (local.get $count)
-                (then (array.new_fixed $objects 3 (local.get $a) (local.get $b) (local.get $c)))
-                (else (array.new_fixed $objects 0)))))))
+          (call $generic-recent-small-packet (local.get $count) (local.get $a) (local.get $b) (local.get $c))
           (local.get $next) (i32.const 0))))
+      (local.set $mode (struct.get $direct-function $mode (local.get $selected)))
+      ;; The remaining non-scalar modes are variable continuations. Keep
+      ;; their effective adapter and pass every supplied operand unchanged.
+      (if (i32.or (i32.le_u (i32.sub (local.get $mode) (i32.const 8)) (i32.const 1))
+            (i32.or (i32.eq (local.get $mode) (i32.const 19)) (i32.eq (local.get $mode) (i32.const 21))))
+        (then (return_call $effective-apply (local.get $selected)
+          (call $generic-recent-small-packet (local.get $count) (local.get $a) (local.get $b) (local.get $c)))))
       (return (call $generic-recent-scalar-call
         (local.get $selected) (local.get $a) (local.get $b)))))
   #@(local.set $body (ref.cast (ref $native-function) (local.get $function)))
@@ -1788,7 +1863,23 @@
            ($owned :nullable-object) ($params :nullable-object)
            ($root :nullable-object) ($protocol-token :nullable-object)
            ($plan-object :nullable-object) ($plan (ref $generic-fixed-plan))
+           ($packet (ref $objects)) ($required i32) ($variable i32)
            ($method (ref null $obj)) ($body (ref null $native-function)))
+  ;; APPLY's internal packet callers already validated an owned snapshot and
+  ;; ran the entry checkpoint. Only the required prefix participates in
+  ;; selection, and the effective adapter receives the original packet.
+  #@(block $packet-miss
+    (br_if $packet-miss (global.get $debug-evaluating))
+    (br_if $packet-miss (i32.eqz (ref.test (ref $objects) (local.get $args))))
+    (local.set $packet (ref.cast (ref $objects) (local.get $args)))
+    (call $generic-recent-plan-ready (local.get $gf) (array.len (local.get $packet))
+      (call $native-packed-argument (local.get $packet) (i32.const 0))
+      (call $native-packed-argument (local.get $packet) (i32.const 1))
+      (call $native-packed-argument (local.get $packet) (i32.const 2))
+      (i32.const 0) (i32.const 1))
+    (drop) (drop) (drop) (drop) (local.set $selected)
+    (br_if $packet-miss (ref.is_null (local.get $selected)))
+    (return_call $effective-apply (local.get $selected) (local.get $packet)))
   ;; Validate the metadata before any unchecked representation reads.
   #@(drop (call $generic-dispatch-metadata-value (call $int (i32.const 2))
     (local.get $gf) (ref.null eq)))
@@ -1802,12 +1893,14 @@
     (block $arguments (loop $argument
       (br_if $arguments (ref.is_null (local.get $scan)))
       (br_if $ordinary (i32.ge_u (local.get $count) (i32.const 3)))
-      (br_if $ordinary (i32.ne (call $tag (local.get $scan)) (i32.const 7)))
+      (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $metadata (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
+      (br_if $ordinary (i32.eqz (call $lisp-value-p (local.get $metadata))))
       (if (i32.eqz (local.get $count))
-        (then (local.set $a (call $car (local.get $scan))))
+        (then (local.set $a (local.get $metadata)))
         (else (if (i32.eq (local.get $count) (i32.const 1))
-          (then (local.set $b (call $car (local.get $scan))))
-          (else (local.set $c (call $car (local.get $scan)))))))
+          (then (local.set $b (local.get $metadata)))
+          (else (local.set $c (local.get $metadata))))))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
       (local.set $scan (call $cdr (local.get $scan))) (br $argument)))
     (call $generic-recent-call-ready (local.get $gf) (local.get $count)
@@ -1996,19 +2089,46 @@
                         (if (ref.is_null (local.get $row))
                           (then (local.set $row (call $generic-cache-row (local.get $entry)))))
                         (local.set $plan-object (block $fixed (result (ref null eq))
-                          (if (i32.eqz (local.get $arity-ready)) (then (br $fixed (ref.null eq))))
+                          (if (i32.eqz (ref.test (ref $objects) (local.get $args)))
+                            (then (br $fixed (ref.null eq))))
+                          (local.set $count (array.len (ref.cast (ref $objects) (local.get $args))))
+                          (local.set $required (i32.and (local.get $mode) (i32.const 7)))
+                          (local.set $variable (i32.eqz (local.get $arity-ready)))
+                          (if (i32.gt_u (local.get $required) (i32.const 3))
+                            (then (br $fixed (ref.null eq))))
+                          (if (local.get $variable)
+                            (then
+                              (if (i32.eqz (call $generic-variable-arity-ready-p
+                                  (local.get $params) (local.get $required) (local.get $count)))
+                                (then (br $fixed (ref.null eq)))))
+                            (else
+                              (if (i32.ne (local.get $required) (local.get $count))
+                                (then (br $fixed (ref.null eq))))))
                           (block $new-plan
                             (br_if $new-plan (i32.ge_u (local.get $phase) (i32.const ,*generic-recent-count*)))
                             (local.set $plan-object (array.get $objects (local.get $recent)
                               (i32.add (i32.const ,*generic-fixed-recent-index*) (local.get $phase))))
                             (br_if $new-plan (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object))))
                             (local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $plan-object)))
+                            (br_if $new-plan (i32.eqz (ref.eq (local.get $version)
+                              (struct.get $generic-fixed-plan $epoch (local.get $plan)))))
+                            (br_if $new-plan (i32.ne (local.get $variable)
+                              (struct.get $generic-fixed-plan $variable (local.get $plan))))
+                            (br_if $new-plan (i32.eqz (ref.eq (local.get $selected)
+                              (struct.get $generic-fixed-plan $selected (local.get $plan)))))
+                            (br_if $new-plan (i32.ne (local.get $required)
+                              (struct.get $generic-fixed-plan $count (local.get $plan))))
+                            (if (local.get $variable)
+                              (then
+                                (br_if $new-plan (i32.eqz (ref.eq (local.get $row)
+                                  (struct.get $generic-fixed-plan $row (local.get $plan)))))
+                                (br_if $new-plan (i32.eqz (ref.eq (local.get $params)
+                                  (struct.get $generic-fixed-plan $params (local.get $plan)))))))
                             ,(generic-fixed-target-current-wat '$new-plan)
                             (br $fixed (local.get $plan)))
                           (call $generic-fixed-plan (local.get $gf) (local.get $version)
-                            (local.get $key) (local.get $selected) (local.get $mode)
-                            (array.len (ref.cast (ref $objects) (local.get $args)))
-                            (local.get $slot-token))))
+                            (local.get $key) (local.get $selected) (local.get $mode) (local.get $required)
+                            (local.get $slot-token) (local.get $row) (local.get $params) (local.get $variable))))
                         (if (i32.eq (local.get $phase) (i32.const ,*generic-recent-count*))
                           (then (local.set $phase (i32.const ,(1- *generic-recent-count*)))))
                         (if (local.get $phase)
@@ -2248,7 +2368,8 @@
     (field $eql-a (ref null $obj)) (field $eql-b (ref null $obj)) (field $eql-c (ref null $obj))
     (field $body (ref null $native-function)) (field $method (ref null $obj))
     (field $method-root (ref null eq)) (field $method-cell (ref null $cons))
-    (field $adapter (ref null eq)) (field $rest (ref null eq)) (field $next (ref null eq)))))
+    (field $adapter (ref null eq)) (field $rest (ref null eq)) (field $next (ref null eq))
+    (field $variable i32) (field $row (ref null eq)) (field $params (ref null eq)))))
 
 (define-runtime-section generic-functions-runtime-wat ()
   #@(global $generic-dispatch-metadata-function (mut (ref null eq)) (ref.null eq))
@@ -2258,8 +2379,8 @@
   #@(global $generic-protocol-dirty (mut i32) (i32.const 0))
   #@(global $generic-dispatch-version (mut (ref null eq)) (ref.null eq))
   ($generic-property-topology-p) ($generic-checked-metadata-cache) ($generic-metadata-properties)
-  ($generic-fixed-plan) ($generic-fixed-positive-eql-p)
-  ($generic-recent-invoke-ready)
+  ($generic-fixed-plan) ($generic-fixed-positive-eql-p) ($generic-variable-arity-ready-p)
+  ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($generic-selection-projection-count) ($generic-selection-operands-current-p) ($generic-selection-current-p)
   ($generic-selection-key-ready-p) ($generic-specializer-rank) ($generic-native-methods)
   ($generic-dispatch-metadata-function) ($generic-dispatch-metadata-call) ($generic-dispatch-metadata-value) ($generic-dispatch-invalid)
