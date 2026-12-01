@@ -489,11 +489,15 @@ scoped assertions, restoration and other observable work on ordinary edges.
 Native result analysis can keep supported four- through eight-value
 returns in component locals. These returns publish an exact count,
 fixed secondary slots and a private immutable array of secondary values.
-One-argument calls and eligible no-prefix APPLY calls can capture and
-project present components without allocating a Lisp spine. The adapters
-retain argument validation, entry checkpoints and frame cleanup. Raw
-projection and materialization check the transport shape, value count and
-read operands. General groups and list consumers use Lisp spines.
+One-argument calls, eligible no-prefix APPLY calls and ordinary calls with
+five or more actual arguments can capture projected results into caller
+locals. The packet adapter takes the primary, secondary slots, overflow
+and count after normal application returns and before clearing the current
+result group. The adapters retain argument validation, entry checkpoints
+and frame cleanup. Missing projections yield NIL. Raw projection and
+materialization check the transport shape, value count and read operands.
+Compact overflow projects directly from its private array. Legacy overflow
+retains its result spine. Full-group consumers use an ordinary Lisp spine.
 Scheduling preserves the ambient result group across callbacks. Lisp list
 consumers materialize the group before it can enter a saved image.
 Bootstrap emission and host-linked runtime workers use the ordinary
@@ -579,7 +583,11 @@ binder for optional, rest and keyword arguments, debugger entry and arity
 errors. Keyword binding can share lookup and default handling when the
 missing-argument result supplies the default and no supplied-p value is
 needed. Native packet ingress checks representation, bounds and elements,
-and snapshots mutable storage before defaults or callbacks. Individual
+and snapshots mutable storage before defaults or callbacks. Ordinary
+native packet adapters reuse that private checked snapshot at the
+application entry. The debugger selects its path before the entry
+checkpoint, and the ordinary frame dispatches after it. Public binder
+entries perform their own validation. Individual
 positional reads from list and vector transports also validate the
 physical representation of the selected value. Ordinary REST
 bindings materialize a fresh list where required. Proven private

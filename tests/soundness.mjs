@@ -2198,9 +2198,13 @@ try {
     vm.vm['native-call'](null, packetFunction("(lambda () :marker)"), packets.empty()));
   const originalOperands = [originalFirst, null, vm.javascript.fromJS(3),
     vm.javascript.fromJS(4), vm.javascript.fromJS(5), marker, null];
-  for (const call of [
+  const nativePacketCalls = [
     (function_, args) => vm.vm['native-primary-call'](null, function_, args),
     (function_, args) => vm.javascript.link(0, vm.vm['native-call'](null, function_, args)),
+    (function_, args) => vm.vm['native-call-captured'](null, function_, args)[0],
+  ];
+  for (const call of [
+    ...nativePacketCalls,
     (function_, args) => vm.vm['native-tail-call'](function_, args),
     (function_, args) => vm.javascript.link(9, function_, args),
   ]) {
@@ -2244,6 +2248,43 @@ try {
   assert.equal(sharedValues[1], sharedOperand, 'Snapshotting slots preserves referenced Lisp object identity.');
   assert.equal(vm.vm['native-primary'](sharedValues[1]), changedFirst,
     'Changes to an argument object remain visible through the original argument.');
+  const changedClass = vm.javascript.makeText('new argument class');
+  let interruptedPacket, interruptCount = 0;
+  vm.javascript.imports['soundness-next-packet'] = {mutate() {
+    interruptCount++;
+    packets.set(interruptedPacket, 0, changedClass);
+    packets.set(interruptedPacket, 1, changedFirst);
+  }};
+  evaluate(`(js:define-import soundness-next-packet-mutate ("soundness-next-packet" "mutate") () :void)
+    (values)`);
+  const threads = vm.vm;
+  for (const call of nativePacketCalls) {
+    interruptedPacket = packets.wide(...originalOperands);
+    const before = interruptCount;
+    evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
+                     (thread (funcall primitive 0 nil nil)))
+      (funcall primitive 16 nil nil)
+      (funcall primitive 12 thread #'soundness-next-packet-mutate)
+      (funcall primitive 13 0 nil)
+      (values))`);
+    assert.equal(interruptCount, before);
+    threads['thread-enter'](0);
+    threads['thread-main-state'](0);
+    threads['thread-active'].value = 1;
+    let escaped;
+    try { escaped = call(nextGeneric, interruptedPacket); }
+    finally {
+      threads['thread-active'].value = 0;
+      threads['thread-save']();
+      threads['thread-main-state'](1);
+    }
+    assert.equal(interruptCount, before + 1, 'Packet application services the pending interrupt.');
+    assert.equal(vm.vm['native-argument'](interruptedPacket, 0), changedClass);
+    const values = vm.vm['native-call'](null, escaped, packets.empty());
+    assert.deepEqual(vm.javascript.list(values, value => value),
+      [originalFirst, null, ...originalOperands.slice(2, 5), null],
+      'Live dispatch and escaped CALL-NEXT-METHOD read the admitted snapshot across the entry interrupt.');
+  }
   console.log('Soundness: native ingress snapshots foreign raw slots before retaining escaped next-method calls.');
 
   let initializerPacket;

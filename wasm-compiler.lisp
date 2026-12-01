@@ -341,6 +341,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-poll-token" nil :i64)
 
     ("native-literal-byte-extract" (:i32 :i32 :object) :object)
+    ("native-call-captured" (:object :object :object) (:object :object :object :object :i32))
     ))
 
 (defun wasm-byte (byte)
@@ -711,6 +712,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (and target (gethash target *wasm-direct-workers*)
                (eql (length (cddr inputs)) (native-fixed-arity target)))
       (gethash target *wasm-argument-usages*))))
+
+(defun emit-native-packet-operands (inputs)
+  (wasm-get (first inputs)) (wasm-get (second inputs))
+  (wasm-arguments (cddr inputs) (native-call-usage inputs)))
 
 (defun emit-native-call-operands (inputs)
   (wasm-get (second inputs))
@@ -2003,23 +2008,29 @@ exhausted work budgets keep every incoming value group."
               (eq (first (hir-instruction-attributes producer)) 'apply)
               (not (eq (second (hir-instruction-attributes producer)) 'notinline))))))
 
-(defun native-captured-call-p (instruction)
+(defun native-captured-call-kind (instruction)
   ;; Match every earlier :CALL lowering before allocating heterogeneous locals.
   ;; The existing result-analysis switch excludes bootstrap, host closed-worker
   ;; linkage and high DEBUG policies; no frame-omission certificate is needed.
-  (let ((output (hir-instruction-output instruction)))
-    (and *wasm-result-arities* (not *wasm-fixed-call-emitter*)
-         (not *wasm-closed-worker-functions*)
-         (eq (hir-instruction-opcode instruction) :call)
-         (or (= (length (hir-instruction-inputs instruction)) 3)
-             (and *wasm-counted-result-consumer*
-                  (native-no-prefix-apply-p (hir-instruction-inputs instruction) *wasm-current-function*)))
-         (not (native-value-slot *wasm-scalar-groups* output))
-         (not (native-value-slot *wasm-single-calls* output))
-         (not (gethash instruction *wasm-inline-simple-calls*))
-         (not (gethash instruction *wasm-inline-vector-calls*))
-         (not (native-multiple-call-count (hir-instruction-inputs instruction) instruction))
-         (not (member instruction *wasm-tail-calls* :test #'eq)))))
+  (when (eq (hir-instruction-opcode instruction) :call)
+    (let* ((output (hir-instruction-output instruction))
+           (inputs (hir-instruction-inputs instruction))
+           (input-count (length inputs))
+           (kind (cond ((= input-count 3) :unary)
+                       ((and *wasm-counted-result-consumer* (= input-count 4)
+                             (native-no-prefix-apply-p inputs *wasm-current-function*))
+                        :apply)
+                       ((and *wasm-counted-result-consumer* (>= input-count 7)) :packet))))
+      (when (and kind
+                 (not (native-value-slot *wasm-scalar-groups* output))
+                 (not (native-value-slot *wasm-single-calls* output))
+                 (not (gethash instruction *wasm-inline-simple-calls*))
+                 (not (gethash instruction *wasm-inline-vector-calls*))
+                 (not (native-multiple-call-count inputs instruction))
+                 (not (member instruction *wasm-tail-calls* :test #'eq))
+                 (not (and *wasm-named-call-plan*
+                           (eq instruction (car (gethash (second inputs) *wasm-named-call-plan*))))))
+        kind))))
 
 (defun native-captured-result-groups (function blocks)
   ;; Direct MVB/SETQ projections need no new value-count or effect inference.
@@ -2036,7 +2047,7 @@ exhausted work budgets keep every incoming value group."
                    (native-value-slot *wasm-live-values* (hir-instruction-output instruction)))
           (let* ((value (first (hir-instruction-inputs instruction)))
                  (origin (hir-value-producer value)))
-            (when (and (%hir-instruction-p origin) (native-captured-call-p origin))
+            (when (and (%hir-instruction-p origin) (native-captured-call-kind origin))
               (setf (native-value-slot groups value) t found t))))))
     (and found groups)))
 
@@ -4632,16 +4643,17 @@ exhausted work budgets keep every incoming value group."
          (wasm-set output)
          (return-from emit-native-instruction nil))
        (when (and *wasm-captured-result-locals*
-                  (native-value-slot *wasm-captured-result-locals* output)
-                  (native-captured-call-p instruction))
-         (if (= (length inputs) 3)
-             (progn
-               (wasm-get (second inputs)) (wasm-get (third inputs))
-               (wasm-call (if *wasm-counted-result-consumer* "native-call-captured1" "native-call-values1")))
-             (progn
-               ;; Full capture retains the existing generic snapshot route.
-               (wasm-get (third inputs)) (wasm-get (fourth inputs))
-               (wasm-call "native-apply-captured-list")))
+                  (native-value-slot *wasm-captured-result-locals* output))
+         (ecase (native-captured-call-kind instruction)
+           (:unary
+            (wasm-get (second inputs)) (wasm-get (third inputs))
+            (wasm-call (if *wasm-counted-result-consumer* "native-call-captured1" "native-call-values1")))
+           (:apply
+            (wasm-get (third inputs)) (wasm-get (fourth inputs))
+            (wasm-call "native-apply-captured-list"))
+           (:packet
+            (emit-native-packet-operands inputs)
+            (wasm-call "native-call-captured")))
          (wasm-set output)
          (return-from emit-native-instruction nil))
        (when (member instruction *wasm-tail-calls* :test #'eq)
@@ -4668,13 +4680,11 @@ exhausted work budgets keep every incoming value group."
                        (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
                        (emit-native-list-call inputs (hir-instruction-safety-level instruction)))
              (emit-native-fixed-call inputs instruction))
-           (let ((usage (native-call-usage inputs))
-                 (primary (or (native-value-slot *wasm-scalar-groups* output)
+           (let ((primary (or (native-value-slot *wasm-scalar-groups* output)
                               (not (native-value-slot *wasm-live-values* output)))))
              ;; Primary-only and discarded results need no value list,
              ;; even when the resolved callee's value count is unknown.
-             (wasm-get (first inputs)) (wasm-get (second inputs))
-             (wasm-arguments (cddr inputs) usage)
+             (emit-native-packet-operands inputs)
              (wasm-call (if primary "native-primary-call" "native-call")))))
       (:control-call
        (wasm-get (first inputs)) (wasm-integer (first attributes)) (wasm-get (second inputs))
@@ -9328,12 +9338,12 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
                    native-canonical-builtin-code native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
                    native-active-branch-test native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
-                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands
+                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands
                    native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
                    native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
                    native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call
                    native-named-call-p native-named-call-mode native-named-single-call-p native-plan-named-call-sites native-named-single-result-p native-named-worker-protocol-p native-named-worker-edges-valid-p native-scoped-call-functions native-scoped-call-target native-scoped-call-sites-p emit-native-call-frame-enter emit-native-call-frame-leave emit-native-scoped-call
-                   native-no-prefix-apply-p native-captured-call-p native-captured-result-groups emit-native-captured-test emit-native-captured-list
+                   native-no-prefix-apply-p native-captured-call-kind native-captured-result-groups emit-native-captured-test emit-native-captured-list
                    native-counted-result-return-p
                    native-result-signature emit-native-result emit-native-results native-local-result-groups native-call-frame-elidable-p native-multiple-call-count emit-native-multiple-call
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box

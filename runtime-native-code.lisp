@@ -1017,13 +1017,25 @@
     (local.set $scan (call $cdr (local.get $scan))) (br $next)))
   (wat-fail :control-error))
 
+(define-runtime-function $native-apply-snapshot
+    (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
+  ;; Only the native adapters below use this continuation. They finish a
+  ;; checked copy of any raw packet before it can reach an application poll.
+  #@(if (global.get $debug-evaluating)
+    (then (return_call $debug-apply (local.get $function) (local.get $args) (i32.const 0))))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(return_call $apply0-ready (local.get $function) (local.get $args)))
+
+(defun native-packet-apply-wat (&optional (apply '$native-apply-snapshot))
+  `(call ,apply
+     (call $native-checked-value (local.get $function))
+     ,(native-object '(call $native-ingress-arguments (local.get $args)))))
+
 (define-runtime-function $native-call
     (($environment externref) ($function externref) ($args externref)) (externref)
   (:export-raw "native-call")
   (:locals ($values :nullable-object))
-  #@(local.set $values (call $value-list (call $apply
-    (call $native-checked-value (local.get $function))
-    ,(native-object '(call $native-ingress-arguments (local.get $args))))))
+  #@(local.set $values (call $value-list ,(native-packet-apply-wat)))
   #@(call $clear-values)
   #@(extern.convert_any (local.get $values)))
 
@@ -1032,9 +1044,7 @@
   (:export-raw "native-primary-call")
   ;; Keep ordinary application checks and frames, but discard secondary values
   ;; without constructing a result list for a primary-only consumer.
-  #@(extern.convert_any (call $native-primary-apply
-    (call $native-checked-value (local.get $function))
-    ,(native-object '(call $native-ingress-arguments (local.get $args))))))
+  #@(extern.convert_any ,(native-packet-apply-wat '$native-primary-apply-snapshot)))
 
 (define-runtime-function $native-return (($values externref)) (externref)
   (:export-raw "native-return")
@@ -1829,12 +1839,21 @@
   #@(extern.convert_any (call $bool (i32.eq
     (call $tag ,(native-object '(local.get $value))) (i32.const 1)))))
 
+(defun native-primary-apply-wat (apply)
+  (runtime-wat-sequence
+    #@(local.set $value (call ,apply (local.get $function) (local.get $args)))
+    #@(call $clear-values)
+    #@(local.get $value)))
+
 (define-runtime-function $native-primary-apply
     (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($value :nullable-object))
-  #@(local.set $value (call $apply (local.get $function) (local.get $args)))
-  #@(call $clear-values)
-  #@(local.get $value))
+  (native-primary-apply-wat '$apply))
+
+(define-runtime-function $native-primary-apply-snapshot
+    (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
+  (:locals ($value :nullable-object))
+  (native-primary-apply-wat '$native-apply-snapshot))
 
 (define-runtime-function $native-builtin-id (($function :nullable-object)) (i32)
   ;; Test the actual resolved function, so redefining a global function in a
@@ -2765,17 +2784,39 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ,(native-fixed-fallback-arguments-wat 1))))
   #@(local.get $result))
 
+(defun native-capture-result-wat (capture &optional check-components)
+  (runtime-wat-sequence
+    capture
+    #@(local.set $count) #@(local.set $extra) #@(local.set $c) #@(local.set $b)
+    #@(call $clear-values)
+    ;; Packet APPLY admits the primary value. Admit secondary slots before
+    ;; caller-local projections can use them without the ordinary list read.
+    (if check-components
+        (wat-fail-when #@(i32.eqz (i32.and
+          (call $lisp-value-p (local.get $b)) (call $lisp-value-p (local.get $c))))
+          :malformed-form)
+        "")
+    #@(extern.convert_any (local.get $result))
+    #@(extern.convert_any (local.get $b)) #@(extern.convert_any (local.get $c))
+    #@(extern.convert_any (local.get $extra)) #@(local.get $count)))
+
 (define-runtime-function $native-capture-result
     (($result :nullable-object) ($compact i32)) (externref externref externref externref i32)
   (:locals ($b :nullable-object) ($c :nullable-object) ($extra :nullable-object) ($count i32))
-  #@(if (result (ref null eq) (ref null eq) (ref null eq) i32) (local.get $compact)
-    (then (call $capture-values))
-    (else (call $capture-values-list)))
-  #@(local.set $count) #@(local.set $extra) #@(local.set $c) #@(local.set $b)
-  #@(call $clear-values)
-  #@(extern.convert_any (local.get $result))
-  #@(extern.convert_any (local.get $b)) #@(extern.convert_any (local.get $c))
-  #@(extern.convert_any (local.get $extra)) #@(local.get $count))
+  (native-capture-result-wat
+    #@(if (result (ref null eq) (ref null eq) (ref null eq) i32) (local.get $compact)
+      (then (call $capture-values))
+      (else (call $capture-values-list)))))
+
+(define-runtime-function $native-call-captured
+    (($environment externref) ($function externref) ($args externref)) (externref externref externref externref i32)
+  (:export-raw "native-call-captured")
+  (:locals ($result :nullable-object) ($b :nullable-object) ($c :nullable-object)
+           ($extra :nullable-object) ($count i32))
+  ;; APPLY owns the frame and scratch state until its normal return. Snapshot
+  ;; the result here, before any other call can publish a new group.
+  #@(local.set $result ,(native-packet-apply-wat))
+  (native-capture-result-wat #@(call $capture-values) t))
 
 (define-runtime-function $native-call-values1
     (($function externref) ($value externref)) (externref externref externref externref i32)
@@ -3999,7 +4040,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-entry-valid) ($native-module-error)
   ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-cell-read) ($native-primary) ($native-cell-write)
-  ($native-call) ($native-primary-call)
+  ($native-apply-snapshot) ($native-call) ($native-primary-call) ($native-primary-apply-snapshot)
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)
   ($native-return) ($native-return1) ($native-return2) ($native-return3)
   ($native-return-counted8) ($native-check-result-spine) ($native-captured-result-ref) ($native-captured-extra-list)
@@ -4039,6 +4080,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-tail-enter) ($native-tail-direct) ($native-tail-call) ($native-generic-tail-call)
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
+  ($native-call-captured)
   ($native-call0) ($native-call1) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4)
