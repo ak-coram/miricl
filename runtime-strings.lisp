@@ -413,10 +413,38 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$string-trim-native-cl 'miricl-runtime:trim-text-value))))
 
 (define-runtime-function $string-trim-native (($bag :nullable-object) ($string :nullable-object) ($mode i32)) (:nullable-object)
-  (:locals ($result :nullable-object))
+  (:locals ($result :nullable-object) ($item :nullable-object) ($bag-length i32)
+           ($length i32) ($first i32) ($stop i32) ($hit i32))
   #@(local.set $string (call $string-designator (local.get $string)))
-  #@(drop (call $proper-sequence-length (local.get $bag)))
-  #@(local.set $result (call $string-trim-native-cl (local.get $bag) (local.get $string) (call $int (local.get $mode))))
+  #@(local.set $bag-length (call $proper-sequence-length (local.get $bag)))
+  #@(block $done (block $scalar
+    (br_if $scalar (i32.ne (local.get $bag-length) (i32.const 1)))
+    (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
+    (local.set $item (call $elt-element (local.get $bag) (call $int (i32.const 0)) (ref.null eq) (i32.const 0)))
+    (local.set $length (call $array-sequence-length (local.get $string)))
+    (local.set $stop (local.get $length))
+    ;; Even an empty input must validate the singleton bag. The first
+    ;; character-only probe checks the needle before scanning any lanes.
+    (if (i32.ne (local.get $mode) (i32.const 2))
+      (then
+        (local.set $hit (call $try-packed-item-scan (local.get $item) (local.get $string)
+          (i32.const 0) (local.get $stop) (i32.const ,+packed-scan-invert+) (i32.const 1)))
+        (br_if $scalar (i32.eq (local.get $hit) (i32.const -2)))
+        (local.set $first (select (local.get $stop) (local.get $hit) (i32.lt_s (local.get $hit) (i32.const 0))))))
+    (if (i32.or (i32.eq (local.get $mode) (i32.const 2))
+          (i32.and (i32.eqz (local.get $mode)) (i32.lt_u (local.get $first) (local.get $stop))))
+      (then
+        (local.set $hit (call $try-packed-item-scan (local.get $item) (local.get $string)
+          (local.get $first) (local.get $stop) (i32.const ,(logior +packed-scan-invert+ +packed-scan-reverse+)) (i32.const 1)))
+        (br_if $scalar (i32.eq (local.get $hit) (i32.const -2)))
+        (local.set $stop (i32.add (local.get $hit) (i32.const 1)))))
+    (local.set $result (local.get $string))
+    (if (i32.or (local.get $first) (i32.ne (local.get $stop) (local.get $length)))
+      (then (local.set $result (call $subsequence-native (local.get $string) (call $int (local.get $first))
+        (call $int (local.get $stop)) (ref.null eq) (i32.const 0)))))
+    (call $clear-values)
+    (br $done))
+    (local.set $result (call $string-trim-native-cl (local.get $bag) (local.get $string) (call $int (local.get $mode)))))
   ;; The target accepts empty NIL-element vectors as string designators.
   ;; TRIM may return a fresh string: supply an ordinary character-string view
   ;; rather than leaking the impossible element type through an unchanged tail.

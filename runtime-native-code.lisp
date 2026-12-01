@@ -3933,12 +3933,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     #@(local.set $operand (any.convert_extern (local.get ,raw)))
     #@(br_if $miss (i32.eqz (ref.test (ref null eq) (local.get $operand))))
     #@(local.set $object (ref.cast (ref null eq) (local.get $operand)))
-    (wat-decode-scalar-integer '$object result '$miss)
-    ;; Defer malformed signs to the ordinary error position after BYTE.
-    #@(if (ref.test (ref $fixnum) (local.get $object))
-        (then (br_if $miss (i32.ne (struct.get $obj $n (ref.cast (ref $obj) (local.get $object)))
-          (i32.sub (i64.gt_s (local.get ,result) (i64.const 0))
-            (i64.lt_s (local.get ,result) (i64.const 0)))))))))
+    (wat-decode-scalar-integer '$object result '$miss)))
 
 (defun native-low-field-guards-wat ()
   (runtime-wat-sequence
@@ -4305,6 +4300,107 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(call $clear-values)
   #@(extern.convert_any (local.get $result)))
 
+(define-runtime-function $native-packed-map4
+    (($type externref) ($callback externref) ($a externref) ($b externref)) (externref)
+  (:export-raw "native-packed-map4")
+  (:locals ($left :nullable-object) ($right :nullable-object) ($function :nullable-object)
+           ($result :nullable-object) ($kind i32) ($count i32) ($id i32)
+           ($spec :nullable-object) ($element :nullable-object) ($size :nullable-object) ($head :nullable-object)
+           ($opcode i32) ($scale i32) ($bits i32) ($width i32) ($requested i32) ($units i32) ($numeric i64))
+  #@(block $miss
+    (local.set $spec (call $native-checked-value (local.get $type)))
+    (local.set $function (call $native-checked-value (local.get $callback)))
+    (local.set $left (call $native-checked-value (local.get $a)))
+    (local.set $right (call $native-checked-value (local.get $b)))
+    (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (local.get $left))))
+    (local.set $kind (call $packed-kind (local.get $left)))
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (local.get $right))))
+    (br_if $miss (i32.ne (local.get $kind) (call $packed-kind (local.get $right))))
+    (br_if $miss (i32.eqz (call $array-numeric-request-p (local.get $kind) (i32.const 4))))
+    ;; Both packed headers, dimensions and backing stores were checked at ingress.
+    (local.set $count ,(wat-unsigned-min '(call $packed-length (local.get $left)) '(call $packed-length (local.get $right))))
+    (local.set $width (array.get $digits (global.get $array-widths) (local.get $kind)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $spec))))
+    (local.set $head (call $car (local.get $spec)))
+    (local.set $spec (call $cdr (local.get $spec)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $spec))))
+    (local.set $element (call $car (local.get $spec)))
+    (local.set $spec (call $cdr (local.get $spec)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $element))))
+    (br_if $miss (i32.eqz (ref.eq (call $car (local.get $element))
+      (call $symbol (select (i32.const ,(runtime-symbol-id 'signed-byte))
+        (i32.const ,(runtime-symbol-id 'unsigned-byte)) (i32.lt_s (local.get $width) (i32.const 0)))))))
+    (local.set $element (call $cdr (local.get $element)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $element))))
+    (br_if $miss (i32.eqz (ref.is_null (call $cdr (local.get $element)))))
+    (local.set $element (call $car (local.get $element)))
+    ,(wat-decode-scalar-integer '$element '$numeric '$miss)
+    (br_if $miss (i64.ge_u (i64.sub (local.get $numeric) (i64.const 1)) (i64.const 128)))
+    (local.set $requested (i32.wrap_i64 (local.get $numeric)))
+    ;; A width between two target specializations upgrades to the larger one.
+    ;; Read lower endpoints generated from the same target rules as MAKE-ARRAY.
+    (br_if $miss (i32.gt_u (local.get $requested)
+      (select (i32.sub (i32.const 0) (local.get $width)) (local.get $width) (i32.lt_s (local.get $width) (i32.const 0)))))
+    (br_if $miss (i32.lt_u (local.get $requested)
+      (array.get $digits (global.get $packed-map-min-widths) (local.get $kind))))
+    (if (ref.is_null (local.get $spec))
+      (then (br_if $miss (i32.eqz (ref.eq (local.get $head) (call $symbol (i32.const ,(runtime-symbol-id 'vector)))))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $spec))))
+        (br_if $miss (i32.eqz (ref.is_null (call $cdr (local.get $spec)))))
+        (local.set $size (call $car (local.get $spec)))
+        (if (i32.eqz (ref.eq (local.get $head) (call $symbol (i32.const ,(runtime-symbol-id 'vector)))))
+          (then
+            (br_if $miss (i32.eqz (i32.or
+              (ref.eq (local.get $head) (call $symbol (i32.const ,(runtime-symbol-id 'array))))
+              (ref.eq (local.get $head) (call $symbol (i32.const ,(runtime-symbol-id 'simple-array)))))))
+            (if (ref.test (ref $cons) (local.get $size))
+              (then
+                (br_if $miss (i32.eqz (ref.is_null (call $cdr (local.get $size)))))
+                (local.set $size (call $car (local.get $size))))
+              (else
+                ,(wat-decode-scalar-integer '$size '$numeric '$miss)
+                (br_if $miss (i64.ne (local.get $numeric) (i64.const 1)))
+                (local.set $size (call $symbol (i32.const ,(runtime-symbol-id '*))))))))
+        (if (i32.eqz (ref.eq (local.get $size) (call $symbol (i32.const ,(runtime-symbol-id '*)))))
+          (then
+            ,(wat-decode-scalar-integer '$size '$numeric '$miss)
+            (br_if $miss (i64.ne (local.get $numeric) (i64.extend_i32_u (local.get $count))))))))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $function))))
+    (local.set $id (i32.sub (struct.get $obj $n (ref.cast (ref $obj) (local.get $function))) (i32.const 1)))
+    (br_if $miss (i32.ge_u (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand)))
+      (i32.const ,(length *binary-integer-bit-operations*))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $function)
+      (array.get $objects (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+    (local.set $opcode ,(wat-integer-bit-operation
+      `(i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand))) *binary-integer-bit-operations*))
+    (br_if $miss (i32.and (i32.and (local.get $opcode) (i32.const 1)) (i32.ge_s (local.get $width) (i32.const 0))))
+    (local.set $scale (call $array-kind-scale (local.get $kind)))
+    (br_if $miss (i32.gt_u (local.get $count) (i32.shr_u (i32.const -1) (local.get $scale))))
+    (local.set $bits (i32.shl (local.get $count) (local.get $scale)))
+    ;; One entry observation and one unit per result block for each of its
+    ;; initialization and transform. An insufficient budget or a pending
+    ;; interrupt enters ordinary MAP with the original budget and values.
+    ;; No service, guest call or host callback separates a debit and return.
+    (local.set $units (i32.add (i32.const 1) (i32.shl
+      (call $array-block-count (local.get $count) (local.get $scale)) (i32.const 1))))
+    ,(native-bounded-work-debit-wat '(local.get $units))
+    (if (i32.eq (local.get $bits) (i32.const 128))
+      (then (local.set $result (struct.new $packed-vector (i32.const 0) (local.get $count) (local.get $kind)
+        (array.new_fixed $array-blocks 1 (call $boole-block (local.get $opcode)
+          (array.get $array-blocks (call $packed-blocks (local.get $left)) (i32.const 0))
+          (array.get $array-blocks (call $packed-blocks (local.get $right)) (i32.const 0)))))))
+      (else
+        (local.set $result (call $packed-new (local.get $kind) (local.get $count) (i64x2.splat (i64.const 0))))
+        (call $bit-array-aligned (local.get $opcode)
+          (call $packed-blocks (local.get $left)) (call $packed-blocks (local.get $right))
+          (call $packed-blocks (local.get $result)) (i32.const 0) (i32.const 0) (i32.const 0) (local.get $bits))))
+    (call $clear-values)
+    (return (extern.convert_any (local.get $result))))
+  #@(return_call $native-call4 (extern.convert_any (call $standard-function-code (i32.const ,(1+ (runtime-symbol-id 'map)))) )
+    (local.get $type) (local.get $callback) (local.get $a) (local.get $b)))
+
 (define-runtime-function $native-standard-call4
     (($code i32) ($a externref) ($b externref) ($c externref) ($d externref)) (externref)
   (:export-raw "native-standard-call4")
@@ -4442,7 +4538,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
   ($native-call0) ($native-call1) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4)
-  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4)
+  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4) ($native-packed-map4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
   ($native-scalar-box)
   ($native-literal-byte-extract)

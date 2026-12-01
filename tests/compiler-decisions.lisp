@@ -69,6 +69,23 @@
                    (if (if choice nil nil) 0 42)))))
   (assert (= (funcall branch t) (funcall branch nil) 42)))
 
+;; Keep distinct values live across a backward edge, including locals beyond
+;; the first bitmap word. Only three of the bindings change on each trip.
+(let* ((names (loop repeat 131 collect (gensym)))
+       (input (loop for i below (length names) collect i))
+       (middle (floor (length names) 2))
+       (worker (miricl-compiler:compile-native
+                `(lambda (input trips)
+                   (let ,(loop for name in names collect `(,name (pop input)))
+                     (dotimes (trip trips)
+                       (rotatef ,(first names) ,(nth middle names) ,(car (last names))))
+                     (list ,@names))))))
+  (dotimes (trips 4)
+    (let ((expected (copy-list input)))
+      (dotimes (i trips)
+        (rotatef (first expected) (nth middle expected) (car (last expected))))
+      (assert (equal expected (funcall worker input trips))))))
+
 ;; The executable bounds on the loop state justify keeping a signed right
 ;; shift raw through the bitwise operations and the next iteration.
 (progn

@@ -42,87 +42,80 @@
   (runtime-function-definition '$extract-integer-field-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$extract-integer-field-cl 'miricl-runtime:extract-integer-field))))
 
-(define-runtime-function $try-scalar-integer-field
-    (($x :nullable-object) ($size :nullable-object) ($position :nullable-object)) (i64 i32)
-  (:locals ($value i64) ($width i64) ($shift i64))
+(define-runtime-function $try-word-integer-field
+    (($x :nullable-object) ($size :nullable-object) ($position :nullable-object)
+     ($aligned i32) ($framed i32)) (i64 i32)
+  (:locals ($bits i64) ($width i64) ($shift i64) ($object (ref $obj))
+           ($digits (ref $digits)) ($length i32) ($sign i32) ($limb i32) ($index i32)
+           ($signed i32) ($exact i32))
+  ;; Return kind zero on a miss, one for an unsigned result, or two when
+  ;; X already represents the result. Inspect the complete count before
+  ;; converting it to a shift. Wasm reduces shift counts modulo 64.
   #@(block $miss
-    ;; Reject wide fields before decoding the other operands. The checked
-    ;; caller still diagnoses errors in its ordinary order after any miss.
     ,(wat-decode-scalar-integer '$size '$width '$miss)
-    (br_if $miss (i64.gt_u (local.get $width) (i64.const 63)))
-    ,(wat-decode-scalar-integer '$x '$value '$miss)
+    (br_if $miss (i64.gt_u (local.get $width) (i64.const 64)))
     ,(wat-decode-scalar-integer '$position '$shift '$miss)
     (br_if $miss (i64.lt_s (local.get $shift) (i64.const 0)))
-    ;; Wasm wraps shift counts. Shifting by 63 already gives the sign bits
-    ;; for any higher position. Width 63 keeps the masked result in signed i64.
-    (local.set $shift (select (local.get $shift) (i64.const 63)
-      (i64.lt_s (local.get $shift) (i64.const 63))))
-    (return (i64.and
-      (i64.shr_s (local.get $value) (local.get $shift))
-      (i64.sub (i64.shl (i64.const 1) (local.get $width)) (i64.const 1)))
-      (i32.const 0)))
-  #@(i64.const 0)
-  #@(i32.const 1))
-
-(define-runtime-function $try-low64-integer-field
-    (($x :nullable-object) ($size :nullable-object) ($position :nullable-object)) (i64 i32)
-  (:locals ($bits i64) ($scalar-miss i32) ($object (ref $obj))
-           ($digits (ref $digits)) ($length i32) ($sign i32) ($limb i32) ($index i32)
-           ($kind i32))
-  ;; Kind zero leaves the original operands and error order to the caller.
-  ;; Kind one carries 64 unsigned result bits. Kind two also proves that X
-  ;; is already the exact result, so extraction need not allocate a box.
-  #@(block $miss
-    (br_if $miss (i32.eqz (ref.eq (local.get $size) (ref.i31 (i32.const 64)))))
-    (br_if $miss (i32.eqz (ref.eq (local.get $position) (ref.i31 (i32.const 0)))))
-    (call $decode-scalar-integer (local.get $x))
-    (local.set $scalar-miss)
-    (local.set $bits)
-    (if (i32.eqz (local.get $scalar-miss))
+    (block $decoded
+      (block $magnitude
+        ,(wat-decode-scalar-integer '$x '$bits '$magnitude)
+        (local.set $signed (i32.const 1))
+        (local.set $exact (i64.ge_s (local.get $bits) (i64.const 0)))
+        (br $decoded))
+      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $x))))
+      (local.set $object (ref.cast (ref $obj) (local.get $x)))
+      (br_if $miss (ref.test (ref $fixnum) (local.get $object)))
+      (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $object)) (i32.const 63)) (i32.const 1)))
+      (local.set $sign (struct.get $obj $n (local.get $object)))
+      (br_if $miss (i32.and (i32.ne (local.get $sign) (i32.const 1))
+                           (i32.ne (local.get $sign) (i32.const -1))))
+      (local.set $digits (br_on_null $miss (struct.get $obj $digits (local.get $object))))
+      (local.set $length (array.len (local.get $digits)))
+      (br_if $miss (i32.lt_u (local.get $length) (i32.const 5)))
+      (if (i32.gt_u (local.get $length) (i32.const 6))
+        (then
+          ;; Preserve bounded work before creating the application frame.
+          ;; The shared validator checks the interior limbs above the word.
+          (br_if $miss (i32.eqz (local.get $framed)))
+          (call $validate-bit-integer-layout (local.get $x))))
+      (local.set $limb (array.get $digits (local.get $digits) (i32.sub (local.get $length) (i32.const 1))))
+      (br_if $miss (i32.ge_u (i32.sub (local.get $limb) (i32.const 1)) (i32.const 32767)))
+      (local.set $exact (i32.and (i32.eq (local.get $sign) (i32.const 1))
+        (i32.and (i32.eq (local.get $length) (i32.const 5)) (i32.lt_u (local.get $limb) (i32.const 16)))))
+      ;; Other magnitudes only supply their low word. Use it when the whole
+      ;; field fits. Negation below is modulo 2^64, including a zero low word.
+      (br_if $miss (i32.and (i32.eqz (local.get $exact))
+        (i64.gt_u (local.get $shift) (i64.sub (i64.const 64) (local.get $width)))))
+      (local.set $index (i32.const 5))
+      (local.set $bits (i64.const 0))
+      (loop $low-limbs
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (local.set $limb (array.get $digits (local.get $digits) (local.get $index)))
+        (br_if $miss (i32.ge_u (local.get $limb) (i32.const 32768)))
+        (local.set $bits (i64.or (i64.shl (local.get $bits) (i64.const 15)) (i64.extend_i32_u (local.get $limb))))
+        (br_if $low-limbs (local.get $index)))
+      (if (i32.lt_s (local.get $sign) (i32.const 0))
+        (then (local.set $bits (i64.sub (i64.const 0) (local.get $bits))))))
+    (if (i32.and (i64.eq (local.get $width) (i64.const 64)) (i64.eqz (local.get $shift)))
+      (then (return (local.get $bits) (i32.add (i32.const 1) (local.get $exact)))))
+    (local.set $bits
+      (if (result i64) (i64.ge_u (local.get $shift) (i64.const 64))
+        (then (select (i64.shr_s (local.get $bits) (i64.const 63)) (i64.const 0) (local.get $signed)))
+        (else (if (result i64) (local.get $signed)
+          (then (i64.shr_s (local.get $bits) (local.get $shift)))
+          (else (i64.shr_u (local.get $bits) (local.get $shift)))))))
+    (if (i64.lt_u (local.get $width) (i64.const 64))
+      (then (local.set $bits (i64.and (local.get $bits)
+        (i64.sub (i64.shl (i64.const 1) (local.get $width)) (i64.const 1))))))
+    (if (i32.and (local.get $aligned) (i64.ne (local.get $bits) (i64.const 0)))
       (then
-        (if (ref.test (ref $fixnum) (local.get $x))
-          (then
-            (local.set $object (ref.cast (ref $fixnum) (local.get $x)))
-            (br_if $miss (i32.ne (struct.get $obj $n (local.get $object))
-              (i32.sub (i64.gt_s (local.get $bits) (i64.const 0))
-                       (i64.lt_s (local.get $bits) (i64.const 0)))))
-            (br_if $miss (i32.eqz (ref.is_null (struct.get $obj $digits (local.get $object)))))))
-        (return (local.get $bits)
-          (select (i32.const 1) (i32.const 2) (i64.lt_s (local.get $bits) (i64.const 0))))))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $x))))
-    (local.set $object (ref.cast (ref $obj) (local.get $x)))
-    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $object)) (i32.const 63)) (i32.const 1)))
-    (local.set $sign (struct.get $obj $n (local.get $object)))
-    (br_if $miss (i32.and (i32.ne (local.get $sign) (i32.const 1))
-                         (i32.ne (local.get $sign) (i32.const -1))))
-    (local.set $digits (br_on_null $miss (struct.get $obj $digits (local.get $object))))
-    (local.set $length (array.len (local.get $digits)))
-    (br_if $miss (i32.lt_u (local.get $length) (i32.const 5)))
-    (br_if $miss (i32.gt_u (local.get $length) (i32.const ,(floor #xffffffff 15))))
-    (local.set $limb (array.get $digits (local.get $digits) (i32.sub (local.get $length) (i32.const 1))))
-    (br_if $miss (i32.ge_u (i32.sub (local.get $limb) (i32.const 1)) (i32.const 32767)))
-    (br_if $miss (i32.and (i32.eq (local.get $length) (i32.const 5))
-                          (i32.lt_u (local.get $limb) (i32.const 8))))
-    (local.set $kind (i32.add (i32.const 1)
-      (i32.and (i32.eq (local.get $sign) (i32.const 1))
-        (i32.and (i32.eq (local.get $length) (i32.const 5)) (i32.lt_u (local.get $limb) (i32.const 16))))))
-    ;; Only five radix-2^15 limbs contribute. The i64 fold truncates bits
-    ;; above bit 63, and modular negation supplies a negative value's low bits.
-    (local.set $bits (i64.const 0))
-    (local.set $index (i32.const 5))
-    (loop $low-limbs
-      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
-      (local.set $limb (array.get $digits (local.get $digits) (local.get $index)))
-      (br_if $miss (i32.ge_u (local.get $limb) (i32.const 32768)))
-      (local.set $bits (i64.or (i64.shl (local.get $bits) (i64.const 15))
-                             (i64.extend_i32_u (local.get $limb))))
-      (br_if $low-limbs (local.get $index)))
-    (return (select (i64.sub (i64.const 0) (local.get $bits)) (local.get $bits)
-      (i32.lt_s (local.get $sign) (i32.const 0))) (local.get $kind)))
+        (br_if $miss (i64.gt_u (local.get $shift) (i64.clz (local.get $bits))))
+        (local.set $bits (i64.shl (local.get $bits) (local.get $shift)))))
+    (return (local.get $bits) (i32.const 1)))
   #@(i64.const 0)
   #@(i32.const 0))
 
-(define-runtime-function $low64-integer-field-value
+(define-runtime-function $word-integer-field-value
     (($x :nullable-object) ($bits i64) ($kind i32) ($predicate i32)) (:nullable-object)
   #@(if (local.get $predicate)
     (then (return (call $bool (i64.ne (local.get $bits) (i64.const 0))))))
@@ -131,13 +124,6 @@
 
 (define-runtime-function $ldb-native
     (($x :nullable-object) ($size :nullable-object) ($position :nullable-object) ($predicate i32)) (:nullable-object)
-  (:locals ($field i64))
-  #@(block $fallback
-    (call $try-scalar-integer-field (local.get $x) (local.get $size) (local.get $position))
-    (br_if $fallback)
-    (local.set $field)
-    (if (local.get $predicate) (then (return (call $bool (i64.ne (local.get $field) (i64.const 0))))))
-    (return (call $int64 (local.get $field))))
   ;; A foreign canonical object can hold conflicting tags or private GC
   ;; values. Check the storage before the CL worker reads tags or digits.
   #@(call $validate-bit-integer-layout (local.get $x))
@@ -152,18 +138,6 @@
   (runtime-function-definition '$deposit-native-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$deposit-native-cl 'miricl-runtime:deposit-integer-field))))
 
-(defun wat-decode-deposit-scalar (source destination miss)
-  (runtime-wat-sequence
-    (wat-decode-scalar-integer source destination miss)
-    ;; The existing decoder checks the physical subtype and integer tag.
-    ;; A scalar box also carries a sign header, which must agree with its word.
-    #@(if (ref.test (ref $fixnum) (local.get ,source))
-      (then
-        (br_if ,miss (i32.ne
-          (struct.get $obj $n (ref.cast (ref $fixnum) (local.get ,source)))
-          (i32.sub (i64.gt_s (local.get ,destination) (i64.const 0))
-                   (i64.lt_s (local.get ,destination) (i64.const 0)))))))))
-
 (define-runtime-function $try-deposit-scalar
     (($new :nullable-object) ($spec :nullable-object) ($x :nullable-object) ($aligned i32)) (:nullable-object)
   (:locals ($value i64) ($replacement i64) ($size i64) ($position i64) ($delta i64)
@@ -171,15 +145,15 @@
   #@(block $fallback
     ;; This probe neither polls nor signals. NIL means that the caller still
     ;; owns the original operands, validation order and application frame.
-    ,(wat-decode-deposit-scalar '$x '$value '$fallback)
-    ,(wat-decode-deposit-scalar '$new '$replacement '$fallback)
+    ,(wat-decode-scalar-integer '$x '$value '$fallback)
+    ,(wat-decode-scalar-integer '$new '$replacement '$fallback)
     (br_if $fallback (i32.eqz (ref.test (ref $cons) (local.get $spec))))
     (local.set $bytespec (ref.cast (ref $cons) (local.get $spec)))
     (local.set $component (struct.get $cons $car (local.get $bytespec)))
-    ,(wat-decode-deposit-scalar '$component '$size '$fallback)
+    ,(wat-decode-scalar-integer '$component '$size '$fallback)
     (br_if $fallback (i64.gt_u (local.get $size) (i64.const 63)))
     (local.set $component (struct.get $cons $cdr (local.get $bytespec)))
-    ,(wat-decode-deposit-scalar '$component '$position '$fallback)
+    ,(wat-decode-scalar-integer '$component '$position '$fallback)
     (if (i64.eqz (local.get $size))
       (then
         (br_if $fallback (i64.lt_s (local.get $position) (i64.const 0)))
@@ -214,5 +188,5 @@
 
 (define-runtime-section byte-fields-runtime-wat ()
   ($check-byte-count-layout) ($byte-spec-component) ($byte-component) ($extract-integer-field-cl)
-  ($try-scalar-integer-field) ($try-low64-integer-field) ($low64-integer-field-value)
+  ($try-word-integer-field) ($word-integer-field-value)
   ($ldb-native) ($deposit-native-cl) ($try-deposit-scalar) ($deposit-native))

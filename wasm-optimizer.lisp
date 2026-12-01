@@ -34,7 +34,7 @@
     (declare (type (unsigned-byte 8) byte))
     (when (< byte 128) (return-from native-read-uleb (values byte (1+ position)))))
   (let ((value 0) (shift 0))
-    (declare (type (integer 0 *) value) (type fixnum shift))
+    (declare (type (integer 0 *) value) (type (integer 0 63) shift))
     (loop do
       (when (>= position (length bytes))
         (compiler-input-fail "native LEB128" bytes "truncated unsigned operand"))
@@ -54,7 +54,8 @@
       (return-from native-read-sleb
         (values (if (< byte 64) byte (- byte 128)) (1+ position)))))
   (let ((value 0) (shift 0))
-    (declare (type (integer 0 *) value) (type fixnum shift))
+    ;; The tenth payload group can contribute seven sign bits before subtraction.
+    (declare (type (unsigned-byte 70) value) (type (integer 0 70) shift))
     (loop do
       (when (>= position (length bytes))
         (compiler-input-fail "native LEB128" bytes "truncated signed operand"))
@@ -92,7 +93,7 @@
 (defun native-read-ops-portable (bytes &optional references-only)
   (declare (type vector bytes))
   (let ((position 0) (offset 2) (locals 0) (ops nil) (preserve nil))
-    (declare (type (unsigned-byte 32) position offset locals))
+    (declare (type (unsigned-byte 32) position offset locals) (type list ops) (type boolean preserve))
     (multiple-value-bind (groups next) (native-read-uleb bytes position)
       (unless (<= next 5)
         (compiler-input-fail "native locals" bytes "local group count exceeds unsigned 32 bits"))
@@ -182,6 +183,7 @@
                           ((#x50 #x51 #xab #xad #xae) 0)
                           (otherwise
                            (compiler-input-fail "native SIMD instruction" bytes "unsupported subopcode")))))
+             (declare (type (member 0 1 16) lanes))
              (unless (<= (+ position lanes) (length bytes))
                (compiler-input-fail "native SIMD instruction" bytes "missing lane immediate"))
              (dotimes (lane lanes)
@@ -223,11 +225,12 @@
   (multiple-value-bind (ends elses) (native-control-matches ops)
    (declare (type simple-vector ends elses))
    (let ((size (length ops)) (scopes nil) (exceptions nil))
-    (declare (type (unsigned-byte 32) size) (type list scopes))
+    (declare (type (unsigned-byte 32) size) (type list scopes) (type boolean exceptions))
     (dotimes (i size)
       (declare (type (unsigned-byte 32) i))
       (let* ((op (aref ops i)) (code (native-op-code op)) (next (and (< (1+ i) size) (1+ i)))
              (successors (and next (list next))))
+        (declare (type (or null (unsigned-byte 32)) next) (type list successors))
         (case code
           ((#x02 #x03 #x1f) (push i scopes) (when (= code #x1f) (setq exceptions t)))
           (#x04 (push (if (aref elses i) (1+ (aref elses i)) (aref ends i)) successors)
@@ -252,27 +255,29 @@
   ;; Stackification and coloring change local reads/writes, never CFG edges.
   ;; Build the block topology once and reuse it across all liveness passes.
   (let* ((size (length ops)) (leaders (make-array size :initial-element nil))
-         (owners (make-array size)) (blocks nil) (block nil) (count -1))
+         (owners (make-array size)) (block-list nil) (block nil) (count -1))
     (declare (type (unsigned-byte 32) size) (type simple-vector leaders owners)
-             (type (or list simple-vector) blocks) (type fixnum count))
+             (type list block-list) (type (or null simple-vector) block)
+             (type (integer -1 #xfffffffe) count))
     (setf (aref leaders 0) t)
     (dotimes (i size)
       (let ((successors (native-op-successors (aref ops i))))
+        (declare (type list successors))
         (unless (and (= (length successors) 1) (eql (first successors) (1+ i)))
           (dolist (next successors) (setf (aref leaders next) t))
           (when (< (1+ i) size) (setf (aref leaders (1+ i)) t)))))
     (dotimes (i size)
       (when (aref leaders i)
         (when block (setf (native-flow-end block) i))
-        (setq block (make-native-flow i)) (push block blocks) (incf count))
+        (setq block (make-native-flow i)) (push block block-list) (incf count))
       (setf (aref owners i) count))
     (setf (native-flow-end block) size)
-    (setq blocks (coerce (nreverse blocks) 'simple-vector))
-    (loop for block across blocks do
-      (setf (native-flow-successors block)
-        (remove-duplicates (mapcar (lambda (next) (aref owners next))
-          (native-op-successors (aref ops (1- (native-flow-end block))))))))
-    blocks))
+    (let ((blocks (coerce (nreverse block-list) 'simple-vector)))
+      (loop for block across blocks do
+        (setf (native-flow-successors block)
+          (remove-duplicates (mapcar (lambda (next) (aref owners next))
+            (native-op-successors (aref ops (1- (the (unsigned-byte 32) (native-flow-end block)))))))))
+      blocks)))
 
 (defun native-op-liveness (ops total exceptions &optional blocks)
   (declare (type simple-vector ops) (type (unsigned-byte 32) total)
@@ -291,13 +296,14 @@
   ;; represented in the normal CFG. Those functions are not coalesced.
   (let ((all (1- (ash 1 total))) (blocks (or blocks (native-liveness-blocks ops)))
         (cyclic nil) (changed t))
-    (declare (type (integer 0 *) all) (type simple-vector blocks))
+    (declare (type (integer 0 *) all) (type simple-vector blocks) (type boolean cyclic changed))
     (loop for block across blocks for index from 0 do
       (when (some (lambda (next) (<= next index)) (native-flow-successors block))
         (setq cyclic t))
       (setf (native-flow-uses block) 0 (native-flow-definitions block) 0
             (native-flow-in block) 0 (native-flow-out block) 0)
-      (loop for i from (native-flow-start block) below (native-flow-end block) do
+      (loop for i from (the (unsigned-byte 32) (native-flow-start block))
+            below (the (unsigned-byte 32) (native-flow-end block)) do
         (let* ((op (aref ops i)) (code (native-op-code op)))
           (setf (native-op-uses op)
                   (cond ((eql code #x20) (ash 1 (native-op-argument op)))
@@ -325,19 +331,19 @@
     (loop while changed do
       (setq changed nil)
       (loop for i downfrom (1- (length blocks)) to 0 do
-        (let* ((block (aref blocks i)) (out 0) (in nil))
-          (declare (type simple-vector block) (type (integer 0 *) out)
-                   (type (or null (integer 0 *)) in))
+        (let ((block (aref blocks i)) (out 0))
+          (declare (type simple-vector block) (type (integer 0 *) out))
           (dolist (next (native-flow-successors block))
             (setq out (logior out (native-flow-in (aref blocks next)))))
-          (setq in (logior (native-flow-uses block) (logandc2 out (native-flow-definitions block))))
-          (unless (and (= in (native-flow-in block)) (= out (native-flow-out block)))
-            (when cyclic (setq changed t))
-            (setf (native-flow-in block) in (native-flow-out block) out)))))
+          (let ((in (logior (native-flow-uses block) (logandc2 out (native-flow-definitions block)))))
+            (declare (type (integer 0 *) in))
+            (unless (and (= in (native-flow-in block)) (= out (native-flow-out block)))
+              (when cyclic (setq changed t))
+              (setf (native-flow-in block) in (native-flow-out block) out))))))
     (loop for block across blocks do
       (let ((out (native-flow-out block)))
         (declare (type (integer 0 *) out))
-        (loop for i downfrom (1- (native-flow-end block)) to (native-flow-start block) do
+        (loop for i downfrom (1- (the (unsigned-byte 32) (native-flow-end block))) to (native-flow-start block) do
           (let ((op (aref ops i)))
             (setf (native-op-live-out op) out)
             (unless (or (zerop (native-op-definitions op))
@@ -510,6 +516,7 @@
     (loop for op across ops do
       (when (member (native-op-code op) '(#x20 #x21 #x22))
         (let ((local (native-op-argument op)))
+          (declare (type (unsigned-byte 32) local))
           (incf (aref uses local))
           ;; Exceptional successors conservatively forbid sharing, so their
           ;; interference graph cannot affect the allocation. Avoid building

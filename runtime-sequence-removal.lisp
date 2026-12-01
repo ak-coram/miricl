@@ -9,9 +9,87 @@
 (define-runtime-function $copy-with-removals
     (($sequence :nullable-object) ($length i32) ($first i32) ($stop i32)
      ($marks :object) ($removed i32) ($write i32)) (:nullable-object)
-  (:locals ($result :nullable-object))
+  (:locals ($result :nullable-object) ($source (ref null $array-blocks)) ($target (ref $array-blocks))
+           ($marker (ref $array-blocks)) ($offset i32) ($kind i32) ($shift i32)
+           ($pos i32) ($index i32) ($word i64) ($skip i32) ($marked i32)
+           ($begin i32) ($run i32) ($out i32) ($units i32) ($validation i32)
+           ($selected i32) ($changes i32) ($kept i32))
   #@(call $clear-values)
   #@(if (i32.eqz (local.get $removed)) (then (return (local.get $sequence))))
+  #@(block $ordinary
+    (br_if $ordinary (global.get $debug-evaluating))
+    ;; A nested displaced header may have up to 255 axes at each of four
+    ;; parent links. Reserve the fixed overhead and charge the descriptor
+    ;; probe before it can traverse a chain which ultimately misses.
+    ,(wat-fragment (miricl-cross::thread-work-gate-wat
+      '(br_if $ordinary (i32.eqz (ref.is_null (global.get $thread-pending))))
+      '(local.set $units (i32.const 12))
+      '(if (ref.test (ref $array) (local.get $sequence))
+         (then (if (ref.test (ref $array)
+                  (struct.get $obj $a (ref.cast (ref $array) (local.get $sequence))))
+           (then (local.set $units (i32.const 1032)))))
+         (else (br_if $ordinary (i32.eqz (ref.test (ref $packed-vector) (local.get $sequence))))))
+      '(br_if $ordinary (i32.le_s (global.get $thread-budget) (local.get $units)))
+      '(global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $units)))))
+    (call $packed-region (local.get $sequence) (i32.const 0) (local.get $length) (i32.const 1))
+    (local.set $kind) (local.set $offset) (local.set $source)
+    (br_if $ordinary (ref.is_null (local.get $source)))
+    (local.set $shift (i32.sub (i32.const 7) (call $array-kind-scale (local.get $kind))))
+    (local.set $kept (i32.sub (local.get $length) (local.get $removed)))
+    ;; A marker word or transition ends each CTZ step. Every survivor interval
+    ;; uses at most four shifted fringe chunks plus complete blocks. Include
+    ;; destination initialization and payload validation before reserving work.
+    ,(wat-fragment (miricl-cross::thread-work-gate-wat
+      '(local.set $selected (i32.sub (local.get $stop) (local.get $first)))
+      `(local.set $changes ,(wat-unsigned-min '(local.get $removed)
+         '(i32.sub (local.get $selected) (local.get $removed))))
+      ;; Bounds the multiplication below. At most two extra survivor runs come
+      ;; from the prefix and suffix when the kept selected bits are the minority.
+      '(br_if $ordinary (i32.ge_s (local.get $changes) (global.get $thread-budget)))
+      '(local.set $units (i32.add (i32.mul (local.get $changes) (i32.const 7))
+          (i32.add (i32.shr_u (i32.add (local.get $selected) (i32.const 63)) (i32.const 6))
+            (i32.shl (i32.shr_u (local.get $kept) (local.get $shift)) (i32.const 1)))))
+      '(if (i32.or (i32.eq (local.get $kind) (i32.const 1))
+                 (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7))))
+         (then (local.set $validation
+           (i32.add (i32.const 2) (i32.shr_u (local.get $length) (local.get $shift))))))
+      '(br_if $ordinary (i32.le_s (global.get $thread-budget)
+        (i32.add (local.get $units) (local.get $validation))))
+      '(global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $validation)))))
+    (br_if $ordinary (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $source))
+      (local.get $offset) (local.get $length) (local.get $kind) (local.get $shift))))
+    (if (local.get $units) (then (global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $units)))))
+    (local.set $result (call $array-numeric-new (local.get $kind) (local.get $kept) (i64.const 0)))
+    (if (i32.eqz (local.get $kept)) (then (return (local.get $result))))
+    (local.set $target (call $packed-blocks (local.get $result)))
+    ;; Both callers allocate this private simple-bit-vector at the selected length.
+    (local.set $marker (call $packed-blocks (local.get $marks)))
+    (local.set $pos (local.get $first))
+    (loop $next
+      (if (i32.lt_u (local.get $pos) (local.get $stop))
+        (then
+          (local.set $index (i32.sub (local.get $pos) (local.get $first)))
+          (local.set $word (i64.shr_u (call $array-word-get (local.get $marker)
+            (i32.shr_u (local.get $index) (i32.const 6))) (i64.extend_i32_u (local.get $index))))
+          (local.set $marked (i32.and (i32.wrap_i64 (local.get $word)) (i32.const 1)))
+          (local.set $skip (i32.wrap_i64 (i64.ctz (i64.xor (local.get $word)
+            (i64.sub (i64.const 0) (i64.extend_i32_u (local.get $marked)))))))
+          (local.set $skip ,(wat-unsigned-min '(local.get $skip)
+            '(i32.sub (i32.const 64) (i32.and (local.get $index) (i32.const 63)))))
+          (local.set $skip ,(wat-unsigned-min '(local.get $skip)
+            '(i32.sub (local.get $stop) (local.get $pos))))
+          (if (i32.eqz (local.get $marked))
+            (then (local.set $pos (i32.add (local.get $pos) (local.get $skip))) (br $next))))
+        (else (local.set $pos (local.get $length)) (local.set $skip (i32.const 0))))
+      ;; Carry the survivor interval through word boundaries, prefix and suffix.
+      (local.set $run (i32.sub (local.get $pos) (local.get $begin)))
+      (if (local.get $run) (then (call $packed-copy-region (local.get $target) (ref.as_non_null (local.get $source))
+        (local.get $out) (i32.add (local.get $offset) (local.get $begin)) (local.get $run) (local.get $shift))
+        (local.set $out (i32.add (local.get $out) (local.get $run)))))
+      (if (i32.eqz (local.get $skip)) (then (return (local.get $result))))
+      (local.set $pos (i32.add (local.get $pos) (local.get $skip)))
+      (local.set $begin (local.get $pos))
+      (br $next)))
   #@(local.set $result (call $remove-marked-values-cl (local.get $sequence)
     (local.get $marks)
     (array.new_fixed $vector 6 (call $int (local.get $length))
@@ -89,6 +167,139 @@
     (local.set $count (i32.sub (local.get $count) (local.get $chunk)))
     (br_if $next (local.get $count))))
 
+(defun wat-packed-item-logical-mask ()
+  (wat-fragment #@(if (result v128) (i32.or (i32.eq (local.get $kind) (i32.const 1))
+        (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7))))
+    (then (i64x2.splat (i64.const -1)))
+    (else (call $packed-logical-lanes (local.get $kind) (local.get $scale))))))
+
+(defun removal-gather-wat (stages)
+  (runtime-wat-forms
+   (loop for (distance mask) in stages collect
+     `(local.set $word (i64.and
+       (i64.or (local.get $word) (i64.shr_u (local.get $word) (i64.const ,distance)))
+       (i64.const ,mask))))))
+
+(define-runtime-function $packed-mark-bits
+    (($value v128) ($needle v128) ($scale i32) ($invert i32) ($lane i32)) (i64)
+  (:locals ($matches v128) ($word i64))
+  #@(local.set $matches (call $packed-match-lanes (local.get $scale) (local.get $value)
+      (local.get $needle) (local.get $invert)))
+  #@(block $bits
+    ,(runtime-wat-forms
+      (loop for scale from 3 to 6 for op in '(i8x16.bitmask i16x8.bitmask i32x4.bitmask i64x2.bitmask)
+         collect `(if (i32.eq (local.get $scale) (i32.const ,scale))
+                    (then (local.set $word (i64.extend_i32_u (,op (local.get $matches))))
+                          (br $bits)))))
+    (if (i32.eq (local.get $scale) (i32.const 7))
+      (then (return (i64.extend_i32_u (v128.any_true (local.get $matches))))))
+    ;; Sub-byte comparisons expose one low bit per physical slot. The caller
+    ;; limits each chunk to one half block. Compact its spaced marker bits.
+    (local.set $word (select (i64x2.extract_lane 1 (local.get $matches))
+      (i64x2.extract_lane 0 (local.get $matches))
+      (i32.and (i32.shl (local.get $lane) (local.get $scale)) (i32.const 64))))
+    (local.set $lane (i32.and (local.get $lane)
+      (i32.sub (i32.shr_u (i32.const 64) (local.get $scale)) (i32.const 1))))
+    (if (i32.eq (local.get $scale) (i32.const 1))
+      (then ,(removal-gather-wat '((1 #x3333333333333333) (2 #x0f0f0f0f0f0f0f0f)
+                                   (4 #x00ff00ff00ff00ff) (8 #x0000ffff0000ffff) (16 #xffffffff))))))
+  #@(if (i32.eq (local.get $scale) (i32.const 2))
+      (then ,(removal-gather-wat '((3 #x0303030303030303) (6 #x000f000f000f000f)
+                                   (12 #x000000ff000000ff) (24 #xffff)))))
+  #@(i64.shr_u (local.get $word) (i64.extend_i32_u (local.get $lane))))
+
+(define-runtime-function $try-packed-mark
+    (($sequence :nullable-object) ($item :nullable-object) ($marks :object)
+     ($first i32) ($count i32) ($reverse i32) ($invert i32) ($limit i32) ($character-only i32)) (i32)
+  (:locals ($source (ref null $array-blocks)) ($target (ref $array-blocks)) ($offset i32) ($kind i32)
+           ($scale i32) ($shift i32) ($lanes i32) ($units i32) ($remaining i32) ($cursor i32)
+           ($index i32) ($chunk i32) ($lane i32) ($word-index i32) ($status i32) ($hits i32)
+           ($removed i32) ($needle v128) ($logical v128) ($bits i64))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    ;; Check before the view probe. A displaced rank-one header may lead
+    ;; through four backing headers with up to 255 dimensions apiece.
+    ,(wat-fragment (miricl-cross::thread-work-gate-wat
+       '(br_if $miss (i32.eqz (ref.is_null (global.get $thread-pending))))
+       '(local.set $units (i32.const 12))
+       '(if (ref.test (ref $array) (local.get $sequence))
+          (then (if (ref.test (ref $array)
+                   (struct.get $obj $a (ref.cast (ref $array) (local.get $sequence))))
+            (then (local.set $units (i32.const 1032)))))
+          (else (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (local.get $sequence))))))
+       '(br_if $miss (i32.le_s (global.get $thread-budget)
+          (i32.add (local.get $units) (i32.shl (local.get $count) (i32.const 1)))))
+       '(global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $units)))))
+    (call $packed-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
+    (local.set $kind) (local.set $offset) (local.set $source)
+    (br_if $miss (ref.is_null (local.get $source)))
+    (br_if $miss (i32.and (local.get $character-only) (i32.ne (local.get $kind) (i32.const 1))))
+    (call $packed-eql-needle (local.get $kind) (local.get $item))
+    (local.set $status) (local.set $needle)
+    (br_if $miss (i32.lt_s (local.get $status) (i32.const 0)))
+    (br_if $miss (i32.and (local.get $character-only) (i32.eqz (local.get $status))))
+    (local.set $scale (call $array-kind-scale (local.get $kind)))
+    (local.set $shift (i32.sub (i32.const 7) (local.get $scale)))
+    ;; No callback or service intervenes. Charge each admitted pass at its
+    ;; entry, so malformed payloads consume only the validation allowance.
+    (if (local.get $units)
+      (then (global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $count)))))
+    (br_if $miss (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $source))
+      (local.get $offset) (local.get $count) (local.get $kind) (local.get $shift))))
+    (if (i32.eqz (i32.or (local.get $status) (local.get $invert))) (then (return (i32.const 0))))
+    (if (local.get $units)
+      (then (global.set $thread-budget (i32.sub (global.get $thread-budget) (local.get $count)))))
+    (local.set $logical ,(wat-packed-item-logical-mask))
+    (local.set $needle (v128.and (local.get $logical) (call $packed-splat (local.get $scale) (local.get $needle))))
+    (local.set $target (call $packed-blocks (local.get $marks)))
+    (local.set $lanes (i32.shr_u (select (i32.const 64) (i32.const 128)
+        (i32.lt_u (local.get $scale) (i32.const 3))) (local.get $scale)))
+    (local.set $remaining (local.get $count))
+    ;; Split at both physical source chunks and destination bitmap words.
+    (loop $next
+      (local.set $index (select (i32.sub (local.get $remaining) (i32.const 1))
+        (i32.sub (local.get $count) (local.get $remaining)) (local.get $reverse)))
+      (local.set $cursor (i32.add (local.get $offset) (local.get $index)))
+      (local.set $lane (i32.and (local.get $cursor) (i32.sub (local.get $lanes) (i32.const 1))))
+      (local.set $chunk ,(wat-packed-lanes-left '$lane '$lanes '$reverse))
+      (local.set $lane (i32.and (local.get $index) (i32.const 63)))
+      (local.set $chunk ,(wat-unsigned-min '(local.get $chunk)
+        '(select (i32.add (local.get $lane) (i32.const 1)) (i32.sub (i32.const 64) (local.get $lane)) (local.get $reverse))))
+      (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $remaining)))
+      (if (local.get $reverse) (then
+        (local.set $index (i32.sub (i32.add (local.get $index) (i32.const 1)) (local.get $chunk)))
+        (local.set $cursor (i32.add (local.get $offset) (local.get $index)))))
+      (local.set $bits (call $packed-low-word-mask (local.get $chunk)))
+      (if (local.get $status)
+        (then (local.set $bits (i64.and (local.get $bits) (call $packed-mark-bits
+          (v128.and (local.get $logical) (array.get $array-blocks (local.get $source)
+            (i32.shr_u (local.get $cursor) (local.get $shift))))
+          (local.get $needle) (local.get $scale) (local.get $invert)
+          (i32.and (local.get $cursor) (i32.sub (i32.shl (i32.const 1) (local.get $shift)) (i32.const 1))))))))
+      (if (i64.ne (local.get $bits) (i64.const 0))
+        (then
+          (local.set $hits (i32.wrap_i64 (i64.popcnt (local.get $bits))))
+          ;; Keep the earliest hits in traversal order when the quota ends here.
+          (if (i32.gt_u (local.get $hits) (local.get $limit))
+            (then (loop $trim
+              (local.set $bits (if (result i64) (local.get $reverse)
+                (then (i64.and (local.get $bits) (i64.sub (local.get $bits) (i64.const 1))))
+                (else (i64.xor (local.get $bits)
+                  (i64.shr_u (i64.const -9223372036854775808) (i64.clz (local.get $bits)))))))
+              (local.set $hits (i32.sub (local.get $hits) (i32.const 1)))
+              (br_if $trim (i32.gt_u (local.get $hits) (local.get $limit))))))
+          (local.set $word-index (i32.shr_u (local.get $index) (i32.const 6)))
+          (call $array-word-set (local.get $target) (local.get $word-index)
+            (i64.or (call $array-word-get (local.get $target) (local.get $word-index))
+              (i64.shl (local.get $bits) (i64.extend_i32_u (local.get $index)))))
+          (local.set $removed (i32.add (local.get $removed) (local.get $hits)))
+          (local.set $limit (i32.sub (local.get $limit) (local.get $hits)))
+          (if (i32.eqz (local.get $limit)) (then (return (local.get $removed))))))
+      (local.set $remaining (i32.sub (local.get $remaining) (local.get $chunk)))
+      (br_if $next (local.get $remaining)))
+    (return (local.get $removed)))
+  #@(i32.const -1))
+
 (define-runtime-function $try-packed-substitute
     (($item :nullable-object) ($sequence :nullable-object) ($new :nullable-object)
      ($first i32) ($stop i32) ($length i32) ($limit i32) ($reverse i32) ($invert i32) ($write i32) ($character-only i32))
@@ -137,10 +348,7 @@
             (local.get $offset) (local.get $reverse))
           (local.get $limit) (local.get $scale) (local.get $replacement)))
       (else
-        (local.set $logical (i64x2.splat (i64.const -1)))
-        (if (i32.eqz (i32.or (i32.eq (local.get $kind) (i32.const 1))
-            (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7)))))
-          (then (local.set $logical (call $packed-logical-lanes (local.get $kind) (local.get $scale)))))
+        (local.set $logical ,(wat-packed-item-logical-mask))
         (call $packed-substitute-region (ref.as_non_null (local.get $blocks)) (local.get $offset) (local.get $count)
           (local.get $limit) (local.get $reverse) (local.get $invert) (local.get $scale) (local.get $logical)
           (v128.and (local.get $logical) (call $packed-splat (local.get $scale) (local.get $needle)))
@@ -154,7 +362,7 @@
      ($start :nullable-object) ($end :nullable-object) ($from-end i32)
      ($count :nullable-object) ($write i32) ($new :nullable-object) ($substitute i32)) (:nullable-object)
   (:locals ($length i32) ($first i32) ($stop i32) ($selected i32) ($limit i32)
-           ($reverse i32) ($string i32) ($removed i32) ($needle i32) ($fast-character i32)
+           ($reverse i32) ($string i32) ($removed i32) ($needle i32) ($fast-character i32) ($canonical-item i32)
            ($function :nullable-object) ($function-result :nullable-object) ($marks :object))
   #@(local.set $length (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end))
@@ -195,13 +403,21 @@
             (i32.eq (local.get $fast-character) (i32.const 2))))
           (if (i32.eqz (ref.is_null (local.get $function-result)))
             (then (call $clear-values) (return (local.get $function-result))))))
+      (local.set $canonical-item (local.get $fast-character))
       (if (local.get $string)
         (then (if (local.get $fast-character)
           (then (local.set $needle (call $sequence-character-needle (local.get $fast-character) (local.get $item))))))
         (else (local.set $fast-character (i32.const 0))))))
   ;; One bit per selected position; predicates run before DELETE relinks cells.
   #@(local.set $marks (call $array-numeric-new (i32.const 2) (local.get $selected) (i64.const 0)))
-  #@(local.set $removed (i32.wrap_i64 (call $scalar-integer-value
+  #@(block $marked
+    (if (i32.and (i32.eqz (local.get $substitute))
+          (i32.le_u (i32.sub (local.get $canonical-item) (i32.const 1)) (i32.const 1)))
+      (then (local.set $removed (call $try-packed-mark (local.get $sequence) (local.get $item)
+        (local.get $marks) (local.get $first) (local.get $selected) (local.get $reverse)
+        (local.get $negate) (local.get $limit) (i32.eq (local.get $canonical-item) (i32.const 2))))
+        (br_if $marked (i32.ge_s (local.get $removed) (i32.const 0)))))
+    (local.set $removed (i32.wrap_i64 (call $scalar-integer-value
     (call $mark-sequence-values-cl (local.get $item) (local.get $sequence)
       (local.get $marks)
       (array.new_fixed $vector 12 (call $int (local.get $mode))
@@ -209,7 +425,7 @@
         (call $int (local.get $first)) (call $int (local.get $stop))
         (call $bool (local.get $reverse)) (call $int (local.get $limit))
         (call $int (local.get $fast-character)) (call $int (local.get $needle))
-        (call $sequence-character-fold-function (i32.eq (local.get $fast-character) (i32.const 3))) (ref.null eq))))))
+        (call $sequence-character-fold-function (i32.eq (local.get $fast-character) (i32.const 3))) (ref.null eq)))))))
   #@(if (local.get $substitute)
     (then (return (call $copy-with-substitutions (local.get $sequence) (local.get $first) (local.get $stop)
       (local.get $marks) (local.get $removed) (local.get $write) (local.get $new)))))
@@ -219,4 +435,4 @@
 (define-runtime-section sequence-removal-runtime-wat ()
   ($remove-marked-values-cl) ($copy-with-removals)
   ($substitute-marked-values-cl) ($copy-with-substitutions) ($mark-sequence-values-cl)
-  ($packed-substitute-region) ($try-packed-substitute) ($remove-sequence-native))
+  ($packed-substitute-region) ($try-packed-substitute) ($packed-mark-bits) ($try-packed-mark) ($remove-sequence-native))

@@ -102,6 +102,7 @@
       (local.set $sign (struct.get $obj $n (local.get $object)))
       (if (ref.test (ref $fixnum) (local.get $object))
         (then
+          ,(wat-fail-when #@(i32.eqz (ref.is_null (struct.get $obj $digits (local.get $object)))) :malformed-form)
           (local.set $scalar (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $object))))
           ,(wat-fail-when #@(i32.or (i32.ne (local.get $tag) (i32.const 1))
             (i32.ne (local.get $sign) (i32.sub (i64.gt_s (local.get $scalar) (i64.const 0))
@@ -358,13 +359,12 @@
   #@(local.set $size (call $car (local.get $a)))
   #@(local.set $position (call $cdr (local.get $a)))
   #@(local.set $predicate (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test))))
-  ;; At position zero all three operations use the same low word. No
-  ;; position reload is needed when the bounded extraction cannot run Lisp.
-  #@(call $try-low64-integer-field (local.get $b) (local.get $size) (local.get $position))
+  #@(call $try-word-integer-field (local.get $b) (local.get $size) (local.get $position)
+      (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mask-field))) (i32.const 1))
   #@(local.set $field-kind)
   #@(local.set $field)
   #@(if (local.get $field-kind)
-    (then (return_call $low64-integer-field-value (local.get $b) (local.get $field)
+    (then (return_call $word-integer-field-value (local.get $b) (local.get $field)
       (local.get $field-kind) (local.get $predicate))))
   #@(local.set $result (call $ldb-native (local.get $b) (local.get $size)
     (local.get $position) (local.get $predicate)))

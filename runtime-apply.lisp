@@ -89,21 +89,13 @@
           #@(local.set $size (struct.get $cons $car (local.get $spec)))
           #@(local.set $position (struct.get $cons $cdr (local.get $spec)))
           #@(local.set $predicate (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'ldb-test))))
-          #@(block $narrow-miss
-            (br_if $narrow-miss (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mask-field))))
-            (call $try-scalar-integer-field (local.get $b) (local.get $size) (local.get $position))
-            (br_if $narrow-miss)
-            (local.set $field)
-            (call $clear-values)
-            (if (local.get $predicate)
-              (then (return (extern.convert_any (call $bool (i64.ne (local.get $field) (i64.const 0)))))))
-            (return (extern.convert_any (call $int64 (local.get $field)))))
-          #@(call $try-low64-integer-field (local.get $b) (local.get $size) (local.get $position))
+          #@(call $try-word-integer-field (local.get $b) (local.get $size) (local.get $position)
+            (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mask-field))) (i32.const 0))
           #@(local.set $field-kind)
           #@(local.set $field)
           #@(br_if $framed (i32.eqz (local.get $field-kind)))
           #@(call $clear-values)
-          #@(return (extern.convert_any (call $low64-integer-field-value
+          #@(return (extern.convert_any (call $word-integer-field-value
             (local.get $b) (local.get $field) (local.get $field-kind) (local.get $predicate)))))))
     (return_call $fixed-byte-apply-framed (local.get $name) (local.get $id) (local.get $a) (local.get $b)))
   ;; Resume the original ordinary entry after its checkpoint.

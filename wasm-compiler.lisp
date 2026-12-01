@@ -313,6 +313,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-aref-float-snapshot" (:object :object :i64 :i32 :i32) (:i64 :i32 :object))
     ("native-integer-flow-box" (:i64 :i32 :object) :object)
     ("native-set-aref-int64" (:object :i64 :object :object) nil)
+    ("native-packed-map4" (:object :object :object :object) :object)
     ("native-search-list" (:object :object :i32) :object)
     ("native-poll" nil nil)
     ("native-apply-checkpoints" nil nil)
@@ -606,6 +607,38 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   ;; expanding its call. Its producer and ordinary value consumers stay live.
   (or (and *hir-standard-operations* (gethash value *hir-standard-operations*))
       (hir-standard-operation-leaf value)))
+
+(defun native-packed-map-p (inputs)
+  ;; Quoted data can have circular or dotted tails. Inspect only the bounded
+  ;; constructor syntax implemented by the checked entry.
+  (when (and (= (length inputs) 6) (eq (native-scalar-call-name inputs) 'map))
+    (let ((type (hir-primary-constant (third inputs)))
+          (callback (fourth inputs)))
+      (when (and (consp type) (member (car type) '(vector array simple-array))
+                 (consp (cdr type)))
+        (let ((element (cadr type)) (tail (cddr type)))
+          (when (and (consp element) (member (car element) '(signed-byte unsigned-byte))
+                     (consp (cdr element)) (null (cddr element))
+                     (typep (cadr element) '(integer 1 128))
+                     (or (and (eq (car type) 'vector) (null tail))
+                         (and (consp tail) (null (cdr tail))
+                              (let ((extent (if (eq (car type) 'vector) (car tail)
+                                                (cond ((eql (car tail) 1) '*)
+                                                      ((and (consp (car tail)) (null (cdar tail)))
+                                                       (caar tail))))))
+                                (or (eq extent '*) (typep extent '(integer 0 536870910)))))))
+            (dotimes (depth 32)
+              (let ((source (hir-value-producer callback)))
+                (unless (%hir-instruction-p source) (return nil))
+                (case (hir-instruction-opcode source)
+                  ((:copy :primary :values)
+                   (unless (setf callback (first (hir-instruction-inputs source))) (return nil)))
+                  (:function-reference
+                   (let ((name (native-scalar-call-name (list nil callback))))
+                     (return (or (member name '(logand logior logxor logandc1 logandc2))
+                                 (and (eq (car element) 'signed-byte)
+                                      (member name '(logeqv lognand lognor logorc1 logorc2)))))))
+                  (otherwise (return nil)))))))))))
 
 (defun native-search-list-code (name inputs)
   "Select a shared checked EQ/EQL search from statically known controls."
@@ -3133,6 +3166,10 @@ exhausted work budgets keep every incoming value group."
                      ((null not) (and (= (length inputs) 3) :null))
                      (otherwise (and (equal name '(setf gethash))
                                      (member (length inputs) '(5 6)) :puthash)))))
+              (when (and (eq name 'map) (eq standard-name 'map)
+                         (null *wasm-fixed-call-emitter*)
+                         (native-packed-map-p inputs))
+                (setq kind :packed-map4))
               ;; These are compact checked calls, including under NOTINLINE.
               ;; The shared worker preserves NIL and checks each intermediate
               ;; CAR/CDR rather than expanding every composite path in callers.
@@ -4643,6 +4680,9 @@ exhausted work budgets keep every incoming value group."
                                '("native-standard-call0" "native-standard-call1" "native-standard-call2"
                                  "native-standard-call3" "native-standard-call4")))))))
                   (when snapshot (wasm-byte #x0b)))))
+             ((eq kind :packed-map4)
+              (dolist (input (cddr inputs)) (wasm-get input))
+              (wasm-call "native-packed-map4"))
              ((eq kind :search-list)
               (wasm-get (third inputs)) (wasm-get (fourth inputs))
               (wasm-integer (native-search-list-code
@@ -9490,7 +9530,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    standard-function-contract standard-function-name-p standard-function-property
                    standard-function-result-type standard-function-result-count
                    standard-function-predicate-type standard-function-list-path
-                   native-standard-function-name-p native-standard-operation native-search-list-code native-list-path-code native-standard-effect-free-p
+                   native-standard-function-name-p native-standard-operation native-packed-map-p native-search-list-code native-list-path-code native-standard-effect-free-p
                    wasm-byte wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section wasm-call
                    native-signature-stack-effect wasm-remember-local wasm-get wasm-set wasm-integer wasm-local wasm-null wasm-gc wasm-as-object
                    emit-native-tag-test

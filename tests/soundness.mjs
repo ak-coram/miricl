@@ -1480,6 +1480,32 @@ try {
   const rank1Type = vm.vm['core-object-type'](rank1Numeric);
   const rank1Reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${rank1Type}:`));
   const rank1Private = packedBlocks(rank1FlatBits);
+  {
+    const map = vm.vm['native-packed-map4'];
+    const type = rank1Value("'(vector (unsigned-byte 8))");
+    const xor = packetFunction("#'logxor");
+    const left = rank1Value("(make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(17 43))");
+    const right = rank1Value("(make-array 1 :element-type '(unsigned-byte 8) :initial-element 7)");
+    const args = [type, xor, left, right];
+    for (const bad of [foreign, rank1Private]) {
+      for (let i = 0; i < args.length; i++) {
+        const malformed = [...args];
+        malformed[i] = bad;
+        rejectPacketOperation(() => map(...malformed));
+      }
+    }
+    const truncated = rank1Clone(left, fields => {fields[3] = emptyBlocks;});
+    rejectPacketOperation(() => map(type, xor, truncated, right));
+    rejectPacketOperation(() => map(type, xor, left, truncated));
+    rejectPacketOperation(() => map(rank1Value("'(vector (unsigned-byte 8) 2)"), xor, left, right));
+    const result = map(...args);
+    assert.notEqual(result, left);
+    assert.notEqual(result, right);
+    rank1Equal(rank1ReadRaw(result, 0n), rank1Value('22'));
+    rank1Equal(vm.vm['native-call1'](packetFunction("#'length"), result), rank1Value('1'));
+    const alternate = packetFunction('(lambda (x y) (values (+ x y) :extra))');
+    rank1Equal(rank1ReadRaw(map(type, alternate, left, right), 0n), rank1Value('24'));
+  }
   const rank1BackingSlot = vm.vm[rank1Reader](rank1View).indexOf(rank1Base);
   assert.notEqual(rank1BackingSlot, -1, 'The displaced view stores its immediate target.');
   const rawHashGet = vm.vm['native-gethash-inline'];
@@ -1702,6 +1728,23 @@ try {
     rank1Equal(vm.vm['native-call4'](bulkPosition,
       ordinaryElement, source, rank1Value(':start'), previousIndex), previousIndex);
     rank1Equal(vm.vm['native-call4'](bulkCount, ordinaryElement, source, rank1Value(':end'), boxedLane), boxedLane);
+    for (const name of ['remove', 'delete']) {
+      const op = packetFunction("#'" + name);
+      rejectPacketOperation(() => vm.vm['native-call2'](op, ordinaryElement, source));
+      const editable = name === 'delete' ? vm.vm['native-call1'](bulkCopy, validView) : validView;
+      const empty = vm.vm['native-call2'](op, ordinaryElement, editable);
+      rank1Equal(vm.vm['native-call1'](packetFunction("#'length"), empty), rank1Value('0'));
+      // Scanning a different-type EQL item still reads every selected lane.
+      rejectPacketOperation(() => vm.vm['native-call2'](op, null, source));
+      const kept = vm.vm['native-call2'](op, null, validView);
+      rank1Equal(rank1ReadRaw(kept, BigInt(lane - 1)), ordinaryElement);
+      // A nonpositive quota consumes no element, even on a malformed payload.
+      for (const quota of ['0', '-1']) {
+        const unchanged = vm.vm['native-call4'](op, ordinaryElement, source, rank1Value(':count'), rank1Value(quota));
+        rank1Equal(rank1ReadRaw(unchanged, 0n), ordinaryElement);
+        rank1Equal(vm.vm['native-call1'](packetFunction("#'length"), unchanged), rank1Value('24'));
+      }
+    }
     rank1Equal(vm.vm['native-call2'](bulkMismatch, target, source), rank1Value('0'));
     rejectPacketOperation(() => vm.vm['native-call2'](bulkCount, ordinaryElement, source));
     rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, source));
@@ -2851,6 +2894,35 @@ try {
   // valid magnitude. Exercise both the compiled and ordinary fixed entries.
   const bigintFields = coreFields(bValue);
   const magnitude = bigintFields.values.findIndex(field => field !== null && typeof field === 'object');
+  // An integer must have one consistent representation even when the
+  // requested field uses none of the malformed digits.
+  const mixedInteger = rank1Clone(integerSample, fields => {fields[magnitude] = bigintFields.values[magnitude];});
+  const literalField = packetFunction(`(compile-native '(lambda (x)
+    (declare (optimize (safety 1) (debug 0))) (values (ldb (byte 8 4) x) :tail)))`);
+  for (const invalid of [mixedInteger, wrongSign, privateArray])
+    rejectPacketOperation(() => vm.vm['native-call1'](literalField, invalid));
+  assert.equal(vm.javascript.integer(vm.vm['native-call1'](literalField, vm.javascript.makeInteger(-32n))), 254n);
+  const fieldCode = canonicalCode('mask-field'), predicateCode = canonicalCode('ldb-test');
+  const interiorIndex = 5, interiorOriginal = readDigit(bigintDigits, interiorIndex);
+  try {
+    setDigit(bigintDigits, interiorIndex, 32768);
+    for (const code of [ldbCode, fieldCode, predicateCode]) {
+      rejectPacketOperation(() => callStandard2(code, byteSpec64, aValue));
+      rejectPacketOperation(() => callStandard2(code, byteSpec, mixedInteger));
+      for (const spec of [vm.vm['native-cons'](mixedInteger, byteOrigin),
+        vm.vm['native-cons'](byteSize, mixedInteger)]) {
+        rejectPacketOperation(() => callStandard2(code, spec, byteInput));
+      }
+    }
+  } finally {setDigit(bigintDigits, interiorIndex, interiorOriginal);}
+  const highByte = callStandard2(canonicalCode('byte'), vm.javascript.makeInteger(8n),
+    vm.javascript.makeInteger(60n));
+  for (const number of [-(1n << 63n), unsignedMax, -aNumber, bNumber]) {
+    const operand = vm.javascript.makeInteger(number), expected = (number >> 60n) & 255n;
+    assert.equal(vm.javascript.integer(callStandard2(ldbCode, highByte, operand)), expected);
+    assert.equal(callStandard2(predicateCode, highByte, operand) !== null, expected !== 0n);
+    assert.equal(vm.javascript.integer(callStandard2(fieldCode, highByte, operand)), expected << 60n);
+  }
   const shortDigits = vm.vm[`core-new:${digitsType}`](1);
   setDigit(shortDigits, 0, 1);
   const readSvref = packetFunction("#'svref");

@@ -439,11 +439,103 @@
   (runtime-function-definition '$map-sequence-result-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$map-sequence-result-cl 'miricl-runtime:map-sequence-result-value))))
 
+;; MAKE-SEQUENCE may run user type expansion or service a checkpoint. Observe
+;; the current callback, argument spine, active lengths and storage together
+;; after it returns. No guest calls intervene between admission and the stores.
+(define-runtime-function $try-packed-map
+    (($function :nullable-object) ($inputs :nullable-object) ($output :nullable-object)) (i32)
+  (:locals ($left :nullable-object) ($right :nullable-object) ($tail :nullable-object)
+           ($source :nullable-object) ($other (ref null $array-blocks))
+           ($id i32) ($family i32) ($opcode i32) ($kind i32) ($source-kind i32)
+           ($count i32) ($first i32) ($second i32) ($scale i32))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $function))))
+    (br_if $miss (i32.eqz (call $packed-bulk-inert-p)))
+    (local.set $id (i32.sub (struct.get $obj $n (ref.cast (ref $obj) (local.get $function))) (i32.const 1)))
+    (br_if $miss (i32.ge_u (local.get $id) (i32.const ,(length *runtime-symbols*))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $function)
+      (array.get $objects (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $inputs))))
+    (local.set $left (struct.get $cons $car (ref.cast (ref $cons) (local.get $inputs))))
+    (local.set $tail (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $inputs))))
+    (local.set $family (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'logand))))
+    (if (ref.is_null (local.get $tail))
+      (then
+        ;; A one-argument variadic bit operation reduces to its integer input.
+        (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'lognot)))
+          (then (local.set $opcode (i32.const ,(cdr (assoc 'bit-not *bit-array-functions*)))))
+          (else (br_if $miss (i32.and
+            (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'identity)))
+            (i32.ge_u (local.get $family) (i32.const ,(length *variadic-integer-bit-operations*))))))))
+      (else
+        (br_if $miss (i32.ge_u (local.get $family) (i32.const ,(length *binary-integer-bit-operations*))))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+        (br_if $miss (i32.eqz (ref.is_null (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))))
+        (local.set $right (struct.get $cons $car (ref.cast (ref $cons) (local.get $tail))))
+        (local.set $opcode ,(wat-integer-bit-operation '(local.get $family) *binary-integer-bit-operations*))))
+    (if (ref.test (ref $packed-vector) (local.get $output))
+      (then
+        (local.set $kind (call $packed-kind (local.get $output)))
+        (local.set $count (call $array-numeric-capacity (local.get $kind) (local.get $output))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $output))))
+        (local.set $count (call $vector-shape-length (ref.cast (ref $vector) (local.get $output))))))
+    (br_if $miss (i32.lt_s (local.get $count) (i32.const 0)))
+    (if (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'identity)))
+      (then
+        (br_if $miss (i32.eqz (call $array-numeric-request-p (local.get $kind) (i32.const 4))))
+        ;; An unsigned lane has zero high bits. A table with bit zero set
+        ;; would produce infinitely many high ones, outside the result type.
+        (br_if $miss (i32.and (i32.and (local.get $opcode) (i32.const 1))
+          (i32.ge_s (array.get $digits (global.get $array-widths) (local.get $kind)) (i32.const 0))))))
+    (call $array-region (local.get $left) (i32.const 0) (local.get $count) (i32.const 1))
+    (local.set $source-kind) (local.set $first) (local.set $source)
+    (br_if $miss (i32.or (ref.is_null (local.get $source)) (i32.ne (local.get $kind) (local.get $source-kind))))
+    (if (ref.is_null (local.get $tail))
+      (then
+        (br_if $miss (i32.ne (local.get $count) (call $array-sequence-length (local.get $left))))
+        (if (i32.eqz (local.get $kind))
+          (then
+            (call $copy-reference-region (ref.cast (ref $vector) (local.get $output))
+              (ref.cast (ref $vector) (local.get $source)) (i32.const 0) (local.get $first) (local.get $count))
+            (return (i32.const 1))))
+        (local.set $other (ref.cast (ref $array-blocks) (local.get $source)))
+        (local.set $second (local.get $first)))
+      (else
+        (call $packed-region (local.get $right) (i32.const 0) (local.get $count) (i32.const 1))
+        (local.set $source-kind) (local.set $second) (local.set $other)
+        (br_if $miss (i32.ne (local.get $source-kind) (local.get $kind)))
+        ;; Both active ranges cover COUNT. At least one must still end there.
+        (if (i32.ne (local.get $count) (call $array-sequence-length (local.get $left)))
+          (then (br_if $miss (i32.ne (local.get $count) (call $array-sequence-length (local.get $right))))))))
+    (local.set $scale (call $array-kind-scale (local.get $kind)))
+    (if (i32.eqz (local.get $opcode))
+      (then
+        (local.set $scale (i32.sub (i32.const 7) (local.get $scale)))
+        (br_if $miss (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $other))
+          (local.get $first) (local.get $count) (local.get $kind) (local.get $scale))))
+        (call $packed-copy-region (call $packed-blocks (local.get $output)) (ref.as_non_null (local.get $other))
+          (i32.const 0) (local.get $first) (local.get $count) (local.get $scale)))
+      (else
+        ;; Checked element endpoints fit i32. Check the larger endpoint
+        ;; again in physical bits before converting indices for the worker.
+        (br_if $miss (i32.gt_u (i32.add (local.get $count)
+          (select (local.get $first) (local.get $second) (i32.gt_u (local.get $first) (local.get $second))))
+          (i32.shr_u (i32.const -1) (local.get $scale))))
+        (call $bit-array-transform (local.get $opcode) (ref.cast (ref $array-blocks) (local.get $source))
+          (ref.as_non_null (local.get $other)) (call $packed-blocks (local.get $output))
+          (i32.shl (local.get $first) (local.get $scale)) (i32.shl (local.get $second) (local.get $scale))
+          (i32.const 0) (i32.shl (local.get $count) (local.get $scale)))))
+    (return (i32.const 1)))
+  #@(i32.const 0))
+
 (define-runtime-function $map-sequences-native
     (($type :nullable-object) ($function :nullable-object) ($inputs :nullable-object)) (:nullable-object)
   (:locals ($output :nullable-object))
   #@(local.set $function (call $callable (local.get $function)))
   #@(local.set $output (call $map-sequence-result-cl (local.get $type) (local.get $inputs)))
+  #@(if (call $try-packed-map (local.get $function) (local.get $inputs) (local.get $output))
+    (then (call $clear-values) (return (local.get $output))))
   #@(call $map-lists-native (local.get $function) (local.get $inputs)
     (select (i32.const 6) (i32.const 7) (i32.eqz (ref.is_null (local.get $type)))) (local.get $output)))
 
@@ -1033,6 +1125,6 @@
   ($make-list-bounded) ($make-list-native) ($nthcdr-bounded) ($nthcdr-general) ($nthcdr-native) ($public-nth-cl) ($last-bounded) ($last-native)
   ($copy-butlast-bounded) ($truncate-butlast-bounded) ($butlast-native)
   ($copy-before-tail) ($tail-member-p) ($tail-difference)
-  ($list-length-native) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($map-sequences-native) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
+  ($list-length-native) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($try-packed-map) ($map-sequences-native) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
   ($sequence-character-kind) ($sequence-character-needle) ($simple-predicate-value) ($sequence-key-value) ($sequence-item-match)
   ($search-list-cl) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-set-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))

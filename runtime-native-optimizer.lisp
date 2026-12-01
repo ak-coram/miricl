@@ -369,6 +369,160 @@
     (then (i32.const -1))
     (else (call $natural-count (array.get $vector (local.get $op) (i32.const 0)))))))
 
+;; Pack four base-2^15 limbs into a 60-bit word. Scalar integer storage
+;; and limb arrays implement the same magnitude access through $digit.
+(define-runtime-function $live-read60 (($value :object) ($start i32)) (i64)
+  (:locals ($end i32) ($bits i64))
+  #@(local.set $end (i32.add (local.get $start) (i32.const 4)))
+  #@(loop $digits
+    (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+    (local.set $bits (i64.or (i64.shl (local.get $bits) (i64.const 15))
+      (i64.extend_i32_u (call $digit (local.get $value) (local.get $end)))))
+    (br_if $digits (i32.ne (local.get $start) (local.get $end))))
+  #@(local.get $bits))
+
+(define-runtime-function $live-write60 (($digits :digits) ($start i32) ($bits i64)) ()
+  ;; The caller reserves four digit slots for every word.
+  #@(loop $write
+    (array.set $digits (local.get $digits) (local.get $start)
+      (i32.and (i32.wrap_i64 (local.get $bits)) (i32.const 32767)))
+    (local.set $start (i32.add (local.get $start) (i32.const 1)))
+    (local.set $bits (i64.shr_u (local.get $bits) (i64.const 15)))
+    (br_if $write (i64.ne (local.get $bits) (i64.const 0)))))
+
+(define-runtime-function $live-pack-row
+    (($rows (ref $array-blocks)) ($start i32) ($input :nullable-object) ($total i32)) (i32)
+  (:locals ($bits i32) ($digit i32) ($value :object))
+  #@(local.set $value (call $require-bit-integer (local.get $input)))
+  #@(if (i32.lt_s (call $value-n (local.get $value)) (i32.const 0)) (then (return (i32.const 0))))
+  #@(local.set $bits (call $bitlength (local.get $value)))
+  ;; Compiler summaries are nonnegative by construction. A local outside
+  ;; TOTAL must take the arbitrary-width path without truncating its mask.
+  #@(if (i32.gt_u (local.get $bits) (local.get $total)) (then (return (i32.const 0))))
+  #@(block $done (loop $pack
+    (br_if $done (i32.eqz (local.get $bits)))
+    (array.set $array-blocks (local.get $rows) (local.get $start)
+      (i64x2.replace_lane 1
+        (i64x2.splat (call $live-read60 (local.get $value) (local.get $digit)))
+        (call $live-read60 (local.get $value) (i32.add (local.get $digit) (i32.const 4)))))
+    (br_if $done (i32.le_u (local.get $bits) (i32.const 120)))
+    (local.set $bits (i32.sub (local.get $bits) (i32.const 120)))
+    (local.set $digit (i32.add (local.get $digit) (i32.const 8)))
+    (local.set $start (i32.add (local.get $start) (i32.const 1)))
+    (br $pack)))
+  #@(i32.const 1))
+
+(define-runtime-function $live-box-row
+    (($rows (ref $array-blocks)) ($start i32) ($columns i32)) (:object)
+  (:locals ($digits :digits) ($i i32) ($index i32) ($value v128))
+  #@(block $nonzero (loop $trim
+    (if (i32.eqz (local.get $columns)) (then (return (ref.i31 (i32.const 0)))))
+    (local.set $columns (i32.sub (local.get $columns) (i32.const 1)))
+    (local.set $value (array.get $array-blocks (local.get $rows) (i32.add (local.get $start) (local.get $columns))))
+    (br_if $nonzero (v128.any_true (local.get $value)))
+    (br $trim)))
+  #@(if (i32.and (i32.eqz (local.get $columns)) (i64.eqz (i64x2.extract_lane 1 (local.get $value))))
+    (then (return (call $int64 (i64x2.extract_lane 0 (local.get $value))))))
+  #@(local.set $columns (i32.add (local.get $columns) (i32.const 1)))
+  #@(local.set $digits (array.new_default $digits (i32.mul (local.get $columns) (i32.const 8))))
+  #@(loop $copy
+    (local.set $value (array.get $array-blocks (local.get $rows) (i32.add (local.get $start) (local.get $i))))
+    (call $live-write60 (local.get $digits) (local.get $index) (i64x2.extract_lane 0 (local.get $value)))
+    (call $live-write60 (local.get $digits) (i32.add (local.get $index) (i32.const 4)) (i64x2.extract_lane 1 (local.get $value)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (local.set $index (i32.add (local.get $index) (i32.const 8)))
+    (br_if $copy (i32.lt_u (local.get $i) (local.get $columns))))
+  #@(return_call $integer (i32.const 1) (local.get $digits)))
+
+(define-runtime-function $native-solve-wide (($blocks (ref $vector)) ($total i32)) (i32)
+  (:locals ($rows (ref $array-blocks)) ($block (ref $vector)) ($scan :nullable-object)
+           ($block-count i32) ($block-index i32) ($columns i32) ($plane-size i32) ($in-row i32) ($successor i32)
+           ($column i32) ($cell i32) ($out-cell i32) ($out-row i32) ($successor-row i32)
+           ($changed v128) ($old v128) ($value v128))
+  ;; The packed loops contain no callbacks. While checkpoints are observable,
+  ;; retain the ordinary integer operations and their polling behavior.
+  #@(if (i32.eqz (call $packed-bulk-inert-p)) (then (return (i32.const 0))))
+  #@(local.set $block-count (call $vector-length (local.get $blocks)))
+  #@(if (i32.or (i32.lt_u (local.get $block-count) (i32.const 2))
+                (i32.gt_u (local.get $total) (i32.const 4096)))
+    (then (return (i32.const 0))))
+  #@(local.set $columns (i32.div_u (i32.add (local.get $total) (i32.const 119)) (i32.const 120)))
+  ;; Four equal planes, capped at 4 MiB total. Widen before multiplying.
+  #@(if (i64.gt_u (i64.mul (i64.extend_i32_u (local.get $block-count)) (i64.extend_i32_u (local.get $columns)))
+                   (i64.const 65536))
+    (then (return (i32.const 0))))
+  #@(local.set $plane-size (i32.mul (local.get $block-count) (local.get $columns)))
+  #@(local.set $rows (array.new_default $array-blocks (i32.mul (local.get $plane-size) (i32.const 4))))
+  ;; IN and OUT occupy the first two planes. Pack USES and DEFS before
+  ;; publishing any result, so width rejection can use the integer solver.
+  #@(loop $setup
+    (local.set $in-row (i32.mul (local.get $block-index) (local.get $columns)))
+    (local.set $block (call $vector-data (array.get $vector (local.get $blocks) (local.get $block-index))))
+    (if (i32.eqz (i32.and
+          (call $live-pack-row (local.get $rows) (i32.add (i32.mul (local.get $plane-size) (i32.const 2)) (local.get $in-row))
+            (array.get $vector (local.get $block) (i32.const 3)) (local.get $total))
+          (call $live-pack-row (local.get $rows) (i32.add (i32.mul (local.get $plane-size) (i32.const 3)) (local.get $in-row))
+            (array.get $vector (local.get $block) (i32.const 4)) (local.get $total))))
+      (then (return (i32.const 0))))
+    (local.set $block-index (i32.add (local.get $block-index) (i32.const 1)))
+    (br_if $setup (i32.lt_u (local.get $block-index) (local.get $block-count))))
+  #@(loop $solve
+    (local.set $changed (i64x2.splat (i64.const 0)))
+    (local.set $block-index (local.get $block-count))
+    (loop $backward
+      (local.set $block-index (i32.sub (local.get $block-index) (i32.const 1)))
+      (local.set $in-row (i32.mul (local.get $block-index) (local.get $columns)))
+      (local.set $out-row (i32.add (local.get $plane-size) (local.get $in-row)))
+      (local.set $block (call $vector-data (array.get $vector (local.get $blocks) (local.get $block-index))))
+      (local.set $scan (array.get $vector (local.get $block) (i32.const 2)))
+      ;; IN grows monotonically from zero, so an earlier OUT is already
+      ;; a subset of the new successor union, including on self-edges.
+      (block $joined (loop $edge
+        (br_if $joined (ref.is_null (local.get $scan)))
+        (local.set $successor (call $natural-count (call $car (local.get $scan))))
+        (if (i32.ge_u (local.get $successor) (local.get $block-count)) (then ,(wat-fail :malformed-form)))
+        (local.set $successor-row (i32.mul (local.get $successor) (local.get $columns)))
+        (local.set $column (i32.const 0))
+        (loop $join
+          (local.set $cell (i32.add (local.get $out-row) (local.get $column)))
+          (local.set $old (array.get $array-blocks (local.get $rows) (local.get $cell)))
+          (local.set $value (v128.or (local.get $old)
+            (array.get $array-blocks (local.get $rows) (i32.add (local.get $successor-row) (local.get $column)))))
+          (local.set $changed (v128.or (local.get $changed) (v128.xor (local.get $value) (local.get $old))))
+          (array.set $array-blocks (local.get $rows) (local.get $cell) (local.get $value))
+          (local.set $column (i32.add (local.get $column) (i32.const 1)))
+          (br_if $join (i32.lt_u (local.get $column) (local.get $columns))))
+        (local.set $scan (call $cdr (local.get $scan)))
+        (br $edge)))
+      (local.set $column (i32.const 0))
+      (loop $transfer
+        (local.set $cell (i32.add (local.get $in-row) (local.get $column)))
+        (local.set $out-cell (i32.add (local.get $out-row) (local.get $column)))
+        ;; IN = USES OR (OUT AND NOT DEFS).
+        (local.set $value (v128.or
+          (array.get $array-blocks (local.get $rows) (i32.add (local.get $out-cell) (local.get $plane-size)))
+          (v128.andnot
+            (array.get $array-blocks (local.get $rows) (local.get $out-cell))
+            (array.get $array-blocks (local.get $rows)
+              (i32.add (local.get $out-cell) (i32.mul (local.get $plane-size) (i32.const 2)))))))
+        (local.set $changed (v128.or (local.get $changed)
+          (v128.xor (local.get $value) (array.get $array-blocks (local.get $rows) (local.get $cell)))))
+        (array.set $array-blocks (local.get $rows) (local.get $cell) (local.get $value))
+        (local.set $column (i32.add (local.get $column) (i32.const 1)))
+        (br_if $transfer (i32.lt_u (local.get $column) (local.get $columns))))
+      (br_if $backward (local.get $block-index)))
+    (br_if $solve (v128.any_true (local.get $changed))))
+  #@(loop $publish
+    (local.set $in-row (i32.mul (local.get $block-index) (local.get $columns)))
+    (local.set $block (call $vector-data (array.get $vector (local.get $blocks) (local.get $block-index))))
+    (array.set $vector (local.get $block) (i32.const 5)
+      (call $live-box-row (local.get $rows) (local.get $in-row) (local.get $columns)))
+    (array.set $vector (local.get $block) (i32.const 6)
+      (call $live-box-row (local.get $rows) (i32.add (local.get $in-row) (local.get $plane-size)) (local.get $columns)))
+    (local.set $block-index (i32.add (local.get $block-index) (i32.const 1)))
+    (br_if $publish (i32.lt_u (local.get $block-index) (local.get $block-count))))
+  #@(i32.const 1))
+
 ;; Same block summaries and backwards equations as NATIVE-OP-LIVENESS-LISP.
 ;; Private decoded ops use fields 5/6 for live-in/out and 7/8 for uses/defs;
 ;; block records use fields 3/4 for uses/defs and 5/6 for live-in/out.
@@ -439,34 +593,37 @@
             ,(wat-native-bitmap 14 '(array.get $vector (local.get $block) (i32.const 4)) '(local.get $definitions)))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $operation)))
     (local.set $b (i32.add (local.get $b) (i32.const 1))) (br $summary)))
-  #@(local.set $changed (i32.const 1))
-  #@(loop $solve
-    (local.set $changed (i32.const 0))
-    (local.set $b (call $vector-length (local.get $blocks)))
-    (block $blocks-done (loop $backward
-      (br_if $blocks-done (i32.eqz (local.get $b)))
-      (local.set $b (i32.sub (local.get $b) (i32.const 1)))
-      (local.set $block (call $vector-data (array.get $vector (local.get $blocks) (local.get $b))))
-      (local.set $out (local.get $zero))
-      (local.set $scan (array.get $vector (local.get $block) (i32.const 2)))
-      (block $successors-done (loop $successor
-        (br_if $successors-done (ref.is_null (local.get $scan)))
-        (local.set $next-block (call $vector-data (array.get $vector (local.get $blocks)
-          (call $natural-count (call $car (local.get $scan))))))
-        (local.set $out ,(wat-native-bitmap 14 '(local.get $out)
-          '(array.get $vector (local.get $next-block) (i32.const 5))))
-        (local.set $scan (call $cdr (local.get $scan))) (br $successor)))
-      (local.set $in ,(wat-native-bitmap 14 '(array.get $vector (local.get $block) (i32.const 3))
-        (wat-native-bitmap 4 '(local.get $out) '(array.get $vector (local.get $block) (i32.const 4)))))
-      (if (i32.eqz (i32.and
-            (call $eql (local.get $in) (array.get $vector (local.get $block) (i32.const 5)))
-            (call $eql (local.get $out) (array.get $vector (local.get $block) (i32.const 6)))))
-        (then
-          (local.set $changed (local.get $cyclic))
-          (array.set $vector (local.get $block) (i32.const 5) (local.get $in))
-          (array.set $vector (local.get $block) (i32.const 6) (local.get $out))))
-      (br $backward)))
-    (br_if $solve (local.get $changed)))
+  #@(block $solved
+    (if (i32.and (local.get $cyclic) (i32.ge_u (local.get $total) (i32.const 128)))
+      (then (br_if $solved (call $native-solve-wide (local.get $blocks) (local.get $total)))))
+    (local.set $changed (i32.const 1))
+    (loop $solve
+      (local.set $changed (i32.const 0))
+      (local.set $b (call $vector-length (local.get $blocks)))
+      (block $blocks-done (loop $backward
+        (br_if $blocks-done (i32.eqz (local.get $b)))
+        (local.set $b (i32.sub (local.get $b) (i32.const 1)))
+        (local.set $block (call $vector-data (array.get $vector (local.get $blocks) (local.get $b))))
+        (local.set $out (local.get $zero))
+        (local.set $scan (array.get $vector (local.get $block) (i32.const 2)))
+        (block $successors-done (loop $successor
+          (br_if $successors-done (ref.is_null (local.get $scan)))
+          (local.set $next-block (call $vector-data (array.get $vector (local.get $blocks)
+            (call $natural-count (call $car (local.get $scan))))))
+          (local.set $out ,(wat-native-bitmap 14 '(local.get $out)
+            '(array.get $vector (local.get $next-block) (i32.const 5))))
+          (local.set $scan (call $cdr (local.get $scan))) (br $successor)))
+        (local.set $in ,(wat-native-bitmap 14 '(array.get $vector (local.get $block) (i32.const 3))
+          (wat-native-bitmap 4 '(local.get $out) '(array.get $vector (local.get $block) (i32.const 4)))))
+        (if (i32.eqz (i32.and
+              (call $eql (local.get $in) (array.get $vector (local.get $block) (i32.const 5)))
+              (call $eql (local.get $out) (array.get $vector (local.get $block) (i32.const 6)))))
+          (then
+            (local.set $changed (local.get $cyclic))
+            (array.set $vector (local.get $block) (i32.const 5) (local.get $in))
+            (array.set $vector (local.get $block) (i32.const 6) (local.get $out))))
+        (br $backward)))
+      (br_if $solve (local.get $changed))))
   #@(local.set $b (i32.const 0))
   #@(block $instructions-done (loop $instruction-block
     (br_if $instructions-done (i32.ge_u (local.get $b) (call $vector-length (local.get $blocks))))
@@ -760,6 +917,7 @@
   (if *include-compiler*
       (runtime-wat-sequence
         ($native-op-operand) ($native-read-ops) ($native-stackify-ops) ($compiler-list-length)
+        ($live-read60) ($live-write60) ($live-pack-row) ($live-box-row) ($native-solve-wide)
         ($native-op-liveness) ($native-simplify-code) ($native-simplify-argument)
         ($native-fold-i32) ($native-simplify-matches) ($native-simplify-ops))
       ($compiler-list-length)))

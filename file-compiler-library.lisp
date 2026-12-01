@@ -581,6 +581,7 @@
     (miricl-compiler::write-indexed-unit stream roots records :metadata metadata)))
 (defun %fasl-read-uleb (stream)
   (let ((value 0) (shift 0))
+    (declare (type (integer 0 28) shift))
     (loop for byte = (read-byte stream) do
       (when (or (> shift 28) (and (= shift 28) (> byte 15)))
         (error "Invalid compiled section length."))

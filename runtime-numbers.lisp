@@ -44,7 +44,8 @@
             (i32.const 0)))))
     (local.set $value (struct.get $fixnum $value (local.get $boxed)))
     (if (i32.and
-          (i32.eq (i32.and (struct.get $obj $tag (local.get $boxed)) (i32.const 63)) (i32.const 1))
+          (i32.and (ref.is_null (struct.get $obj $digits (local.get $boxed)))
+            (i32.eq (i32.and (struct.get $obj $tag (local.get $boxed)) (i32.const 63)) (i32.const 1)))
           (i32.eq (struct.get $obj $n (local.get $boxed))
             (i32.sub (i64.gt_s (local.get $value) (i64.const 0))
                      (i64.lt_s (local.get $value) (i64.const 0)))))
@@ -374,11 +375,132 @@
     (br_if $pair (i32.lt_u (local.get $i) (local.get $length))))
   #@(return_call $integer-normalized (local.get $sign) (local.get $result) (local.get $wide)))
 
+;; Both conversions stream low bits first. Read only as far as the
+;; prescribed output needs. An incomplete final chunk is zero extended.
+(defun wat-repack-magnitude-digits (from to pad)
+  (wat-fragment #@(block
+      (loop $out
+        (block $ready (loop $fill
+          (br_if $ready (i32.ge_u (local.get $bits) (i32.const ,to)))
+          (if (i32.lt_u (local.get $read) (array.len (local.get $src)))
+            (then
+              (local.set $bucket (i64.or (local.get $bucket)
+                (i64.shl (i64.extend_i32_u (array.get $digits (local.get $src) (local.get $read)))
+                         (i64.extend_i32_u (local.get $bits)))))
+              (local.set $read (i32.add (local.get $read) (i32.const 1)))))
+          (local.set $bits (i32.add (local.get $bits) (i32.const ,from)))
+          (br $fill)))
+        (array.set $digits (local.get $dst) (i32.add (local.get $write) (i32.const ,pad))
+          (i32.and (i32.wrap_i64 (local.get $bucket)) (i32.const ,(1- (ash 1 to)))))
+        (local.set $bucket (i64.shr_u (local.get $bucket) (i64.const ,to)))
+        (local.set $bits (i32.sub (local.get $bits) (i32.const ,to)))
+        (local.set $write (i32.add (local.get $write) (i32.const 1)))
+        (br_if $out (i32.lt_u (local.get $write) (local.get $count)))))))
+
+(defun wat-radix28-length (length)
+  (wat-fragment
+   #@(i32.div_u (i32.add (i32.mul (local.get ,length) (i32.const 15)) (i32.const 27))
+                (i32.const 28))))
+
+(define-runtime-function $radix28-pack (($operand :object) ($count i32)) (:digits)
+  (:locals ($src :digits) ($dst :digits) ($read i32) ($write i32) ($bits i32) ($bucket i64))
+  ;; Leave a zero on either end for the adjacent-column windows.
+  #@(local.set $src
+    (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $operand)))))
+  #@(local.set $dst (array.new_default $digits (i32.add (local.get $count) (i32.const 2))))
+  (wat-repack-magnitude-digits 15 28 1)
+  #@(local.get $dst))
+
+(define-runtime-function $radix28-multiply
+    (($a :object) ($b :object) ($na i32) ($nb i32)) (:object)
+  (:locals ($left :digits) ($right :digits) ($product :digits)
+           ($src :digits) ($dst :digits) ($windows (ref $array-blocks))
+           ($count i32) ($read i32) ($write i32) ($bits i32) ($bucket i64)
+           ($output i32) ($square i32) ($middle i32) ($k i32) ($i i32) ($end i32) ($j i32) ($x i32)
+           ($w v128) ($s v128) ($lo i64) ($hi i64) ($carry i64) ($center i64))
+  ;; Both inputs have validated signs and digits and at most 256 public limbs.
+  ;; For B=2^28 there are at most m=138 packed digits per operand. Each
+  ;; column plus its incoming carry is at most m*(B-1)^2 + m*(B-1)
+  ;; = m*B*(B-1) < 2^64. Its outgoing carry is at most m*(B-1).
+  #@(local.set $square (ref.eq (local.get $a) (local.get $b)))
+  #@(local.set $output (i32.add (local.get $na) (local.get $nb)))
+  #@(local.set $na ,(wat-radix28-length '$na))
+  #@(local.set $nb ,(wat-radix28-length '$nb))
+  #@(local.set $left (call $radix28-pack (local.get $a) (local.get $na)))
+  #@(local.set $right (if (result (ref $digits)) (local.get $square)
+      (then (local.get $left))
+      (else (call $radix28-pack (local.get $b) (local.get $nb)))))
+  ;; For adjacent diagonals k,k+1, the terms for fixed i are x_i
+  ;; times y_j,y_{j+1}. The zero digit at either end handles both edges.
+  #@(local.set $windows (array.new_default $array-blocks (i32.add (local.get $nb) (i32.const 1))))
+  #@(loop $window
+      (array.set $array-blocks (local.get $windows) (local.get $j)
+        (i32x4.replace_lane 1 (i32x4.splat (array.get $digits (local.get $right) (local.get $j)))
+          (array.get $digits (local.get $right) (i32.add (local.get $j) (i32.const 1)))))
+      (local.set $j (i32.add (local.get $j) (i32.const 1)))
+      (br_if $window (i32.le_u (local.get $j) (local.get $nb))))
+  #@(local.set $count (i32.add (local.get $na) (local.get $nb)))
+  #@(local.set $product (array.new_default $digits (i32.add (local.get $count) (i32.const 1))))
+  #@(loop $pair
+    (local.set $s (v128.const i32x4 0 0 0 0))
+    (local.set $end (i32.add (local.get $k) (i32.const 2)))
+    (local.set $end (select (local.get $na) (local.get $end) (i32.lt_u (local.get $na) (local.get $end))))
+    (local.set $middle (i32.shr_u (local.get $k) (i32.const 1)))
+    (local.set $end (select (local.get $middle) (local.get $end) (local.get $square)))
+    (local.set $i (select (i32.sub (i32.add (local.get $k) (i32.const 1)) (local.get $nb)) (i32.const 0)
+                   (i32.ge_u (local.get $k) (local.get $nb))))
+    (block $accumulated (loop $term
+      (br_if $accumulated (i32.ge_u (local.get $i) (local.get $end)))
+      (local.set $x (array.get $digits (local.get $left) (i32.add (local.get $i) (i32.const 1))))
+      (local.set $j (i32.sub (i32.add (local.get $k) (i32.const 1)) (local.get $i)))
+      (local.set $w (array.get $array-blocks (local.get $windows) (local.get $j)))
+      (local.set $s (i64x2.add (local.get $s)
+        (i64x2.extmul_low_i32x4_u (i32x4.splat (local.get $x)) (local.get $w))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $term)))
+    (local.set $lo (i64x2.extract_lane 0 (local.get $s)))
+    (local.set $hi (i64x2.extract_lane 1 (local.get $s)))
+    ;; For even k=2*h the visited rows i<h contain one copy of each
+    ;; symmetric pair except the central pair of the odd column. Add the
+    ;; center h*h once to the even column and h*(h+1) twice to the odd.
+    ;; At the final pair h=m-1, the padded digit at m represents zero.
+    (if (local.get $square)
+      (then
+        (local.set $w (array.get $array-blocks (local.get $windows)
+          (i32.add (local.get $middle) (i32.const 1))))
+        (local.set $center (i64.extend_i32_u (i32x4.extract_lane 0 (local.get $w))))
+        (local.set $lo (i64.add (i64.shl (local.get $lo) (i64.const 1))
+          (i64.mul (local.get $center) (local.get $center))))
+        (local.set $hi (i64.shl (i64.add (local.get $hi)
+          (i64.mul (local.get $center) (i64.extend_i32_u (i32x4.extract_lane 1 (local.get $w)))))
+          (i64.const 1)))))
+    (local.set $lo (i64.add (local.get $lo) (local.get $carry)))
+    (local.set $hi (i64.add (local.get $hi) (i64.shr_u (local.get $lo) (i64.const 28))))
+    (array.set $digits (local.get $product) (local.get $k)
+      (i32.and (i32.wrap_i64 (local.get $lo)) (i32.const 268435455)))
+    (array.set $digits (local.get $product) (i32.add (local.get $k) (i32.const 1))
+      (i32.and (i32.wrap_i64 (local.get $hi)) (i32.const 268435455)))
+    (local.set $carry (i64.shr_u (local.get $hi) (i64.const 28)))
+    (local.set $k (i32.add (local.get $k) (i32.const 2)))
+    (br_if $pair (i32.lt_u (local.get $k) (local.get $count))))
+  #@(local.set $src (local.get $product))
+  #@(local.set $count (local.get $output))
+  #@(local.set $dst (array.new_default $digits (local.get $count)))
+  (wat-repack-magnitude-digits 28 15 0)
+  #@(return_call $integer-normalized (i32.mul (call $value-n (local.get $a)) (call $value-n (local.get $b)))
+          (local.get $dst) (i32.const 1)))
+
 (define-runtime-function $radix30-multiply
     (($a :object) ($b :object) ($na i32) ($nb i32)) (:object)
   (:locals ($left :digits) ($right :digits) ($product :digits)
            ($i i32) ($j i32) ($k i32) ($size i32)
            ($factor i64) ($mid i64) ($carry i64))
+  #@(if (if (result i32) (ref.eq (local.get $a) (local.get $b))
+        (then (i32.ge_u (local.get $na) (i32.const 32)))
+        (else (i32.and (i32.ge_u (local.get $na) (i32.const 80))
+                       (i32.ge_u (local.get $nb) (i32.const 80)))))
+    (then (return_call $radix28-multiply (local.get $a) (local.get $b)
+            (local.get $na) (local.get $nb))))
   ;; An aliased square can reuse the checked operand snapshot. The product
   ;; always has its own backing.
   #@(local.set $left (call $radix30-pack (local.get $a) (local.get $na) (i32.const 0)))
@@ -447,8 +569,8 @@
     (local.set $na (call $radix30-bignum-length (local.get $a)))
     (local.set $nb (call $radix30-bignum-length (local.get $b)))
     ;; Converting each operand pays off for sufficiently large, balanced
-    ;; products. 15..256 narrow limbs bound the inner work to 128 by 128
-    ;; wide limbs between existing caller checkpoints.
+    ;; products. The upper bound limits work between caller checkpoints
+    ;; and keeps radix-28 diagonal sums within unsigned i64.
     (br_if $narrow-multiply
       (i32.or (i32.gt_u (i32.sub (local.get $na) (i32.const 15)) (i32.const 241))
               (i32.gt_u (i32.sub (local.get $nb) (i32.const 15)) (i32.const 241))))
@@ -793,7 +915,7 @@
   ($cmpabs)
   ($addabs)
   ($iadd) ($isub) ($bignum-step) ($number-step)
-  ($radix30-bignum-length) ($radix30-pack) ($radix30-box) ($radix30-multiply)
+  ($radix30-bignum-length) ($radix30-pack) ($radix30-box) ($radix28-pack) ($radix28-multiply) ($radix30-multiply)
   ($radix30-normalize) ($radix30-remainder)
   ($imul)
   ($idiv-magnitudes) ($idiv) ($irem-magnitude)

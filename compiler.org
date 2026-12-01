@@ -980,14 +980,21 @@ Packed FILL packs the item once for a nonempty region. It shares full-block
 initialization with packed vector adjustment. With matching element kinds,
 REPLACE, SUBSEQ, its setter, COPY-SEQ and eligible CONCATENATE segments
 use the same packed move. Equal phases move complete blocks with WasmGC
-array copy. Differing phases shift the loaded source block and move a
-chunk bounded by both block edges. Masked stores preserve neighboring
-elements. Aliases copy in physical overlap order, including the boundary
+array copy. At differing phases, regions at least two blocks long
+assemble each complete destination block from two adjacent source blocks.
+Shorter regions and partial end blocks use masked stores that preserve
+neighboring elements. Aliases copy in physical overlap order, including the boundary
 stores. Character and float copies validate the selected Unicode scalars
 and finite exponents with SIMD masks before committing stores. Fresh
 copies retain the upgraded element kind and own independent storage.
 Internal simple string slices use the checked move when at least a
 block of lanes fits. Mixed kinds and failed probes use scalar workers.
+
+Operations that need flat string contents, including PARSE-INTEGER and
+aesthetic printing, reuse simple strings directly. For other strings
+they allocate a fresh simple string of the active length and use the
+same checked packed move. Unsupported displacement chains or active
+scheduling or debugging use the ordinary element traversal.
 
 REVERSE allocates fresh packed storage of the original kind and active
 length. NREVERSE exchanges opposite portions of the active region in place.
@@ -1010,6 +1017,11 @@ retaining a common block phase when possible. Differing phases use the
 Callback-free COUNT, FIND, POSITION, MISMATCH and singleton SEARCH
 use the packed region probe for supported canonical tests with no key.
 A common SIMD predicate supplies count, first-hit and last-hit queries.
+For one exact character, each block supplies four match bits. The scan
+clips both end blocks to the active range and counts or selects the
+matching lanes in traversal order. A block equal to the validated
+character needs no further Unicode checks. Other blocks check the
+selected lanes and replay checked traversal on an invalid character.
 Two-input traversal clips each chunk to both block edges and aligns
 the loaded lanes when phases differ. Integer comparisons ignore
 physical padding, including narrow and sub-byte slots. EQL observes
@@ -1017,6 +1029,20 @@ the float format and zero sign, while EQUALP compares corresponding
 float elements numerically. FIND boxes the matching element.
 MISMATCH searches the common prefix or suffix and returns the original
 sequence bounding index.
+
+READ-LINE on a built-in string input stream searches its remaining
+character range for a newline and copies only the line into fresh
+storage. The stream retains its original end index. The packed scan
+resolves the current backing storage and checks character lanes through
+the first match. Unsupported views and active scheduling or debugging
+use checked character traversal.
+
+STRING-TRIM, STRING-LEFT-TRIM and STRING-RIGHT-TRIM use the inverted
+item scan when the validated bag has one active character and the
+string has packed character storage. Each requested end stops at the
+first different character within the active bounds. A changed result
+uses the ordinary subsequence copy. Larger bags and active scheduling
+or debugger evaluation use checked traversal.
 
 SUBSTITUTE and NSUBSTITUTE use the packed item scan with EQL, or with
 CHAR= on character storage, when called without a key. The scan locates
@@ -1027,6 +1053,26 @@ with its original element kind. NSUBSTITUTE updates the original backing.
 Both operations mask stores to matching lanes within the bounds and
 honor TEST-NOT, COUNT and FROM-END. If bulk validation fails, checked
 traversal observes elements in the order required by the call.
+
+REMOVE and DELETE build a private removal bitmap for the selected range.
+With canonical EQL, or CHAR= on character storage, and no key, a packed
+worker resolves the active view and checks the selected payload before
+writing any marks. It compacts matching lanes into bitmap words and keeps
+the first COUNT matches in traversal order, including for TEST-NOT and
+FROM-END. An invalid payload replays ordinary traversal with a pristine
+bitmap. A pending interrupt, insufficient work budget or debugger
+evaluation also selects ordinary traversal. User tests, keys and predicates
+use the ordinary marker and the same survivor copier.
+
+After marking, REMOVE, DELETE and their duplicate-removal variants resolve
+the current packed storage for the original range. They scan the private
+bitmap by runs, carry surviving runs across word boundaries and copy each
+run into a fresh vector of the original element kind. Under cooperative
+scheduling, the copier bounds the number of runs from the smaller of the
+marked and unmarked counts in the selected range. It also accounts for
+bitmap words, physical copy and allocation blocks, and payload validation.
+If the work exceeds available credit, the debugger is evaluating, or the
+source fails validation, the ordinary copier reads survivors in order.
 
 The pair worker also serves packed EQUAL and EQUALP and the exact and
 ASCII-folded string relations. It validates observed character and
@@ -1143,6 +1189,36 @@ before invoking the callback and advances list cursors after any aliased
 output store. With one or two inputs it passes the current elements or
 list tails directly to the callback. Other arities use =APPLY=.
 
+After =MAP= allocates a fresh vector, it rechecks the input spine, active
+lengths and storage. With matching packed integer representations, it can
+apply canonical bitwise functions directly to the input ranges. A binary
+operation must preserve the element type under infinite sign extension.
+All ten binary logical functions qualify for signed elements. For unsigned
+elements, =LOGAND=, =LOGIOR=, =LOGXOR=, =LOGANDC1= and =LOGANDC2= qualify
+because they map two zero high bits to zero. Unary =LOGNOT= qualifies for
+signed elements. These cases share the SIMD and word workers with the
+bit-array operations.
+
+Unary =LOGAND=, =LOGIOR=, =LOGXOR= and =LOGEQV= copy the integer elements.
+=IDENTITY= also uses the checked copy paths for matching reference,
+character and float vectors. An incompatible callback, arity, storage
+kind or extent selects ordinary mapping, as does observable scheduling
+or debugger evaluation.
+
+For binary bitwise =MAP= with a literal rank-one byte-array result type
+and a direct standard function reference, the native compiler can call a
+shared worker with the four evaluated operands. The worker validates the
+operands at entry. It requires two flat vectors with the same packed
+representation, a canonical callback and a result element type that
+upgrades to that representation. Any explicit result length must equal
+the shorter input length. Width, rank and extent checks use the integer
+value for both immediate and boxed fixnums. A match allocates fresh
+storage for that prefix.
+When scheduling work is charged, the worker reserves credit for entry,
+initialization and transformation before allocation. A pending interrupt
+or insufficient credit then selects ordinary =MAP=. Debugger evaluation
+and other valid operand combinations also use ordinary =MAP=.
+
 With two packed vectors of the same element representation, =EVERY= and
 =SOME= can scan the common active prefix with the canonical =EQL= function.
 Packed strings also admit =CHAR== and =CHAR-EQUAL=. The first decisive
@@ -1240,6 +1316,15 @@ kernels directly, with scope cleanup and opcode filtering in the shared
 Lisp pipeline. The host retains portable implementations of those passes.
 The guest decoder and stackifier keep portable paths for cases outside
 the native kernels' supported inputs.
+
+For control-flow graphs with a backward edge and many locals, the guest
+liveness solver can keep block sets in a private array of SIMD words.
+It joins successor live-in sets and applies the block uses and definitions
+until the sets stop changing. It then publishes ordinary integer bitmaps
+for the instruction pass. Admission bounds scratch space and checks each
+summary against the local count before publishing results. The integer
+solver handles other graphs and preserves ordinary polling when scheduling
+or debugging requires it.
 
 *** Module passes
 
@@ -1378,16 +1463,18 @@ comparisons and the target's float handling.
 
 *** Exact integer multiplication
 
-The shared integer product worker first handles scalar operands that
-fit its existing scalar arithmetic paths. For two sufficiently large,
-balanced bignums it checks their signed magnitude layout and copies
-pairs of validated base-2^15 limbs into private base-2^30 scratch
-arrays. Schoolbook multiplication accumulates each digit product and
-carry in a Wasm i64. A square can reuse one input snapshot. The result
-uses the signed base-2^15 representation shared by literals and saved
-images. The admitted operand sizes
-bound the work between caller checkpoints. Mixed sizes and scalar
-products outside this path use the ordinary digit worker.
+The shared integer product worker handles scalar products in i64 when
+they fit. For sufficiently large, balanced bignums it validates the
+signs and base-2^15 digits and packs the operands into private scratch
+arrays. Smaller admitted products use base-2^30 schoolbook rows with
+an i64 carry. Larger products use base-2^28 digits and accumulate two
+adjacent product columns in parallel. When both operands are the same
+object, the worker packs it once and exploits square symmetry to visit
+each off-diagonal pair once. This pays for packing at a smaller width.
+The width limit bounds each column sum and the work between caller
+checkpoints. Both paths return a normalized signed base-2^15 result.
+Products outside the scalar and balanced paths use ordinary digit
+multiplication.
 
 *** Exact integer division
 
@@ -1467,16 +1554,15 @@ global binding.
 
 Linked scalar integer extraction shares its null check at the private
 helper entry before dispatching on the WasmGC integer representation.
-Byte-field extraction checks the integer representations and count bounds
-before extracting fields of up to 63 bits from a scalar integer. The
-bounded path preserves sign extension and serves LDB and LDB-TEST under
-the ordinary call checkpoint. MASK-FIELD shifts the extracted bits back
-to their original position. A 64-bit field at position zero can also use
-checked limb storage. The worker reads up to five radix-2^15 limbs and
-applies the integer sign to the low word before producing an exact unsigned
-Lisp integer. The general worker sends other fields to the exact Common Lisp
-kernel as needed. The checked bit-operation boundary validates the sign, top
-limb and all lower digit ranges before general arithmetic reads the magnitude.
+LDB, LDB-TEST and MASK-FIELD share a checked word extractor for fields
+up to 64 bits. Signed scalar inputs supply sign bits beyond the word.
+Unsigned 64-bit magnitudes supply zero bits there. Wider integers supply
+windows wholly within their low word, folding five radix-2^15 limbs and
+applying the sign modulo 2^64. MASK-FIELD shifts a nonzero result back
+only when it fits the word. Other fields use the arbitrary-precision
+Common Lisp kernel. The checked bit-operation boundary requires a scalar
+box's sign to agree with its word and its digit slot to be empty. It
+validates the sign and every limb of a digit-backed integer.
 
 DPB and DEPOSIT-FIELD share a checked runtime worker. It reads the live
 bytespec and both scalar integers, then updates the selected bits while
@@ -1504,11 +1590,11 @@ evaluation and identity misses use ordinary framed application.
 Fixed native calls to BYTE, LDB, LDB-TEST and MASK-FIELD keep the call
 and application checkpoints and authenticate the captured builtin after
 both. BYTE with immediate nonnegative counts returns a fresh bytespec
-without an application frame. LDB and LDB-TEST share the bounded scalar
-worker and omit the frame when the live bytespec and integer pass its
-checks. LDB, LDB-TEST and position-zero MASK-FIELD also use the bounded
-limb path for a 64-bit field and return one value. Other inputs use the
-framed worker with dynamic cleanup. General MASK-FIELD rereads the
+without an application frame. The three extraction operations return a
+single value without a frame when the live bytespec and integer pass
+the word extractor's checks and the magnitude has at most six limbs.
+Larger magnitudes undergo full validation in the framed worker before
+word extraction. Other misses enter the general kernel with dynamic cleanup. General MASK-FIELD rereads the
 bytespec position when extraction can call back into Lisp. Debugger
 evaluation and dispatch misses follow general application.
 
