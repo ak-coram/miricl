@@ -1992,11 +1992,16 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                    (:aux (let ((*hir-file-write-checks* nil))
                            (setq value (hir-single (hir-form (second spec) local functions targets)))))
                    ((:optional :key)
-                    (if (and (eq mode :key) (null supplied) (null (second spec)))
+                    (if (and (null supplied) (null (second spec))
+                             (or (eq mode :key)
+                                 (not (and *hir-debug-info-enabled* (= *hir-debug-level* 3)))))
                         ;; Missing and supplied NIL have the same value when
                         ;; no supplied-p binding observes their distinction.
+                        ;; At DEBUG 3 keep the optional initializer's step.
                         ;; Keep the final keyword check after all initializers.
-                        (setq value (hir-emit :keyword-argument nil :single (list key-start key) :read))
+                        (setq value (if (eq mode :key)
+                                        (hir-emit :keyword-argument nil :single (list key-start key) :read)
+                                        (hir-emit :argument nil :single (list index))))
                         (progn
                           ;; Keep the packet private to this activation. Presence
                           ;; is independent of the supplied argument's truth value.

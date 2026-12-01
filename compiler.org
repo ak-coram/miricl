@@ -602,18 +602,40 @@ and generic entries can receive owned slots, while list consumers receive
 a fresh argument spine directly. The ordinary invocation owns frames and
 values after this selection. General application retains the
 binder for optional, rest and keyword arguments, debugger entry and arity
-errors. Keyword binding can share lookup and default handling when the
-missing-argument result supplies the default and no supplied-p value is
-needed. Native packet ingress checks representation, bounds and elements,
+errors. An optional or keyword parameter with a NIL default and no
+supplied-p variable can bind the result of one checked read. An absent
+argument already reads as NIL. Optional binding keeps the initializer's
+step when DEBUG 3 stepping is enabled. Other defaults and supplied-p
+variables use the presence check and conditional initializer. Native
+packet ingress checks representation, bounds and elements,
 and snapshots mutable storage before defaults or callbacks. Ordinary
 native packet adapters reuse that private checked snapshot at the
-application entry. The debugger selects its path before the entry
+application entry. Cons spines keep their sharing and use the checked
+list walker to validate every argument value and any private dotted
+REST tail. Executable HIR observes a shared spine after the application
+checkpoint. The debugger selects its path before the entry
 checkpoint, and the ordinary frame dispatches after it. Public binder
 entries perform their own validation. Individual
 positional reads from list and vector transports also validate the
 physical representation of the selected value. Ordinary REST
 bindings materialize a fresh list where required. Proven private
 observations may use the packet.
+
+Ordinary HIR, native method binders and generic effective adapters share
+the packet keyword validator. A bounded, nonpolling check admits a short
+proper descriptor of symbolic names, then validates every name and value
+in a short packet suffix. The same check handles an empty suffix after
+the descriptor has been validated. It compares names by identity and
+honors the first supplied allowance. Keyword lookup still binds the
+leftmost matching value. For wider descriptors, the proper-list and symbol
+checks resume at the first unread cell. A malformed prefix restarts validation
+at the descriptor root to preserve error precedence. Wider descriptors retain
+native acceptance for empty suffixes and eligible single pairs. Wider suffixes
+and failed acceptance checks use the shared Lisp kernel. The raw entry
+validates packet slots even when allowance suppresses unknown-name errors.
+Ordinary binders retain final acceptance after parameter initializers.
+Generic effective adapters validate the applicable-method keyword contract
+before method invocation.
 
 Raw and standard two-argument native calls share an internal dispatch
 entry for references whose Lisp-value shape has been checked. The raw
@@ -1394,10 +1416,11 @@ within the same nonpolling scan. Each candidate still checks its live key
 cells. Operations that may run Lisp end the interval for reusing class
 observations. The fixed arity check reads the live lambda list within the
 supported count bound, using canonical symbol identity to recognize its
-markers. Packet calls retain optional, rest and keyword arguments for the
-ordinary arity and effective method checks. After potentially polling arity
-validation, the runtime checks the versions, backing roots and argument
-keys again before committing the packet plan.
+markers. Packet calls retain optional, rest and keyword arguments for
+arity and effective method checks. In the backing dispatch path, the
+runtime checks versions, backing roots and argument keys again after
+potentially polling arity validation. Eligible recent packet hits use
+the bounded arity check described below.
 
 When a fixed native call adapter has identified the generic function, it
 passes the held function directly to the checked fixed dispatcher. The
@@ -1423,17 +1446,25 @@ which can reuse a cached selection without recomputing the applicable
 methods.
 
 The runtime stores up to eight recent rows in flat Wasm arrays. The backing
-lookup publishes typed companions for eligible zero- through three-argument
-calls after checking the owner, current roots, versions and arguments. These
-companions carry the flattened class and positive EQL keys, fixed arity and
-admitted target. A hit checks live argument classes, positive EQL identity,
-the applicable epochs and the method's current property root, adapter cell
-and direct entry. Typed plans remain in runtime-owned derived storage and
-are rebuilt after image restoration. Fixed hits leave row order alone.
-Backing lookup moves or clears rows and companions together. A compatible
-worker can omit argument packet and method context construction when it
-needs neither. Unknown keys, classes and changed protocol state reenter live
-dispatch with the evaluated operands.
+lookup publishes typed companions for eligible calls with up to three
+required arguments after checking the owner, current roots, versions and
+arguments. Those companions carry flattened class and positive EQL keys,
+the required prefix length and the selected target. A fixed hit also
+checks the method's current property root, adapter cell and direct entry
+when the plan depends on them. A compatible fixed worker can omit
+argument packet and method context construction when it needs neither.
+
+A variable hit checks the row and live lambda-list identities and verifies
+that a complete bounded walk of the lambda list accepts the supplied
+count. It commits method selection and passes every operand to the
+ordinary effective adapter, which still checks its live keyword
+descriptor where applicable. A short fixed-operand caller can build an
+owned packet for that adapter. A packet caller can reuse its existing
+packet, including optional, rest and keyword operands beyond the
+required prefix. Misses reenter live dispatch with the evaluated operands.
+Typed plans remain in runtime-owned derived storage and are rebuilt
+after image restoration. Hits leave row order alone. Backing lookup
+moves or clears rows and companions together.
 
 For a single primary method whose adapter accepts the original arguments,
 a short fixed call can pass the selected method and all its operands to

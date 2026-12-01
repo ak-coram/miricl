@@ -367,13 +367,26 @@
     ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next))))
 
+(define-runtime-function $native-checked-spine-length (($args :nullable-object)) (:nullable-object)
+  (:locals ($count :nullable-object))
+  ;; Private REST can receive a dotted tail. The shared walker checks each
+  ;; slot, the terminal atom and finiteness without polling.
+  #@(local.set $count (call $checked-list-length (local.get $args) (i32.const 3)))
+  #@(if (i64.lt_s (call $scalar-integer-value (local.get $count)) (i64.const 0))
+    (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+      (i32.const ,(runtime-error-code :expected-designator)))))
+  #@(local.get $count))
+
 (define-runtime-function $native-ingress-arguments (($args externref)) (externref)
   (:export-raw "native-ingress-arguments")
   (:locals ($value :nullable-object) ($source (ref null $objects))
            ($packet (ref null $objects)) ($item :nullable-object) ($index i32) ($count i32))
   #@(local.set $value (call $native-checked-object (local.get $args)))
   #@(if (i32.eqz (ref.test (ref $objects) (local.get $value)))
-    (then (return (local.get $args))))
+    (then
+      (if (ref.test (ref $cons) (local.get $value))
+        (then (drop (call $native-checked-spine-length (local.get $value)))))
+      (return (local.get $args))))
   #@(local.set $source (ref.cast (ref $objects) (local.get $value)))
   #@(local.set $count (array.len (local.get $source)))
   ;; Generated method entries may include one extra hidden context operand.
@@ -616,36 +629,119 @@
   #@(if (result externref) (ref.is_null (local.get $index)) (then (ref.null extern))
     (else (call $native-argument (local.get $args) (call $natural-count (local.get $index))))))
 
+(define-runtime-function $native-keyword-symbol-p (($value :nullable-object)) (i32)
+  ;; A header carrying the symbol tag and the null reference both pass.
+  ;; Check the physical type before inspecting the tag.
+  #@(if (ref.is_null (local.get $value)) (then (return (i32.const 1))))
+  #@(if (i32.eqz (ref.test (ref $obj) (local.get $value))) (then (return (i32.const 0))))
+  #@(i32.eq (i32.const 6)
+    (i32.and (i32.const 63) (struct.get $obj $tag (ref.cast (ref $obj) (local.get $value))))))
+
+(define-runtime-function $native-keyword-names-tail (($names :nullable-object)) (:nullable-object)
+  (:locals ($scan :nullable-object) ($cell (ref $cons)) ($budget i32))
+  ;; Return the first unchecked tail. A malformed prefix requires the checked
+  ;; path from the root so whole-list validation still precedes symbol errors.
+  #@(local.set $scan (local.get $names))
+  #@(local.set $budget (i32.const 8))
+  #@(block $miss
+    (loop $next
+      (if (ref.is_null (local.get $scan)) (then (return (ref.null eq))))
+      (if (i32.eqz (local.get $budget)) (then (return (local.get $scan))))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $cell (ref.cast (ref $cons) (local.get $scan)))
+      (br_if $miss (i32.eqz (call $native-keyword-symbol-p (struct.get $cons $car (local.get $cell)))))
+      (local.set $scan (struct.get $cons $cdr (local.get $cell)))
+      (local.set $budget (i32.sub (local.get $budget) (i32.const 1)))
+      (br $next)))
+  #@(local.get $names))
+
+(define-runtime-function $native-short-keyword-pairs-p
+    (($packet (ref $objects)) ($index i32) ($count i32) ($names :nullable-object) ($allow i32)) (i32)
+  (:locals ($allow-key :nullable-object) ($name :nullable-object) ($value :nullable-object)
+           ($scan :nullable-object) ($cell (ref $cons)) ($seen i32) ($unknown i32))
+  ;; The caller checked the descriptor spine and the suffix bound. Neither
+  ;; check authenticates these packet slots, and this scan neither calls Lisp
+  ;; callbacks nor polls. A miss reenters the checked error path.
+  #@(if (i32.and (i32.sub (local.get $count) (local.get $index)) (i32.const 1))
+    (then (return (i32.const 0))))
+  #@(local.set $allow-key (call $symbol (i32.const ,(runtime-symbol-id :allow-other-keys))))
+  #@(block $done (loop $pairs
+    (br_if $done (i32.eq (local.get $index) (local.get $count)))
+    (local.set $name (array.get $objects (local.get $packet) (local.get $index)))
+    (local.set $value (array.get $objects (local.get $packet) (i32.add (local.get $index) (i32.const 1))))
+    (if (i32.eqz (i32.and (call $native-keyword-symbol-p (local.get $name)) (call $lisp-value-p (local.get $value))))
+      (then (return (i32.const 0))))
+    (if (ref.eq (local.get $name) (local.get $allow-key))
+      (then
+        (if (i32.eqz (local.get $seen))
+          (then
+            (local.set $seen (i32.const 1))
+            (local.set $allow (i32.or (local.get $allow) (i32.eqz (ref.is_null (local.get $value))))))))
+      (else
+        (if (i32.eqz (i32.or (local.get $allow) (local.get $unknown)))
+          (then
+            (local.set $scan (local.get $names))
+            (block $found (loop $member
+              (if (ref.is_null (local.get $scan))
+                (then (local.set $unknown (i32.const 1)) (br $found)))
+              (local.set $cell (ref.cast (ref $cons) (local.get $scan)))
+              (br_if $found (ref.eq (local.get $name) (struct.get $cons $car (local.get $cell))))
+              (local.set $scan (struct.get $cons $cdr (local.get $cell)))
+              (br $member)))))))
+    (local.set $index (i32.add (local.get $index) (i32.const 2)))
+    (br $pairs)))
+  #@(i32.or (local.get $allow) (i32.eqz (local.get $unknown))))
+
 (define-runtime-function $native-check-keywords (($args externref) ($start i32) ($keys externref) ($allow i32)) ()
   (:export-raw "native-check-keywords")
-  (:locals ($names :nullable-object) ($name :nullable-object) ($value :nullable-object)
-           ($packet (ref null $objects)) ($count i32))
+  (:locals ($names :nullable-object) ($scan :nullable-object) ($value :nullable-object)
+           ($packet-object :nullable-object) ($packet (ref $objects))
+           ($short i32) ($count i32) ($index i32))
   (wat-fail-when #@(i32.lt_s (local.get $start) (i32.const 0)) :malformed-form)
-  #@(call $check-apply-list (call $native-checked-value (local.get $keys)))
   #@(local.set $names (call $native-checked-value (local.get $keys)))
-  #@(block $done (loop $keys
-    (br_if $done (ref.is_null (local.get $names)))
-    (local.set $name (call $car (local.get $names)))
-    ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $name))) :malformed-form)
-    (local.set $names (call $cdr (local.get $names))) (br $keys)))
-  #@(local.set $value (call $native-checked-object (local.get $args)))
-  #@(if (ref.test (ref $objects) (local.get $value))
+  #@(local.set $scan (call $native-keyword-names-tail (local.get $names)))
+  #@(local.set $short (ref.is_null (local.get $scan)))
+  #@(if (i32.eqz (local.get $short))
     (then
-      (local.set $packet (ref.cast (ref $objects) (local.get $value)))
+      (if (i64.lt_s (call $scalar-integer-value (call $checked-list-length (local.get $scan) (i32.const 1)))
+                    (i64.const 0))
+        (then (call $type-fail (local.get $names) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+          (i32.const ,(runtime-error-code :expected-designator)))))
+      (block $done (loop $keys
+        (br_if $done (ref.is_null (local.get $scan)))
+        ,(wat-fail-when #@(i32.eqz (call $symbolp (call $car (local.get $scan)))) :malformed-form)
+        (local.set $scan (call $cdr (local.get $scan))) (br $keys)))))
+  #@(local.set $value (call $native-checked-object (local.get $args)))
+  #@(local.set $packet-object (call $argument-context-arguments (local.get $value)))
+  #@(if (ref.test (ref $objects) (local.get $packet-object))
+    (then
+      (local.set $packet (ref.cast (ref $objects) (local.get $packet-object)))
       (local.set $count (array.len (local.get $packet)))
       ,(wat-fail-when #@(i32.gt_u (local.get $count) (i32.const 65536)) :malformed-form)
       (if (i32.ge_u (local.get $start) (local.get $count)) (then (return)))
-      (if (i32.eq (i32.sub (local.get $count) (local.get $start)) (i32.const 2))
+      (if (i32.and (local.get $short)
+                   (i32.le_u (i32.sub (local.get $count) (local.get $start)) (i32.const 8)))
         (then
-          (local.set $name (call $native-checked-value
-            (extern.convert_any (array.get $objects (local.get $packet) (local.get $start)))))
-          (drop (call $native-checked-value (extern.convert_any
-            (array.get $objects (local.get $packet) (i32.add (local.get $start) (i32.const 1))))))
-          (if (call $keyword-single-pair-valid-p (local.get $name)
-                (call $native-checked-value (local.get $keys)) (local.get $allow))
+          (if (call $native-short-keyword-pairs-p (local.get $packet) (local.get $start) (local.get $count)
+                (local.get $names) (local.get $allow))
+            (then (return)))))
+      ;; The Lisp fallback accesses only the values it needs for acceptance.
+      ;; Still reject hidden non-Lisp slots at the raw boundary, including
+      ;; duplicate keys and ignored allowance values.
+      (local.set $index (local.get $start))
+      (block $done (loop $slots
+        (br_if $done (i32.eq (local.get $index) (local.get $count)))
+        ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (array.get $objects (local.get $packet) (local.get $index)))) :malformed-form)
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $slots)))
+      ;; Keep the established one-pair acceptance for a wide descriptor.
+      (if (i32.and (i32.eqz (local.get $short))
+                   (i32.eq (i32.sub (local.get $count) (local.get $start)) (i32.const 2)))
+        (then
+          (if (call $keyword-single-pair-valid-p (array.get $objects (local.get $packet) (local.get $start))
+                (local.get $names) (local.get $allow))
             (then (return)))))))
   #@(drop (call $native-check-keywords-cl (local.get $value)
-    (call $int (local.get $start)) (call $native-checked-value (local.get $keys)) (call $bool (local.get $allow)))))
+    (call $int (local.get $start)) (local.get $names) (call $bool (local.get $allow)))))
 
 (define-runtime-function $native-check-apply-arguments (($args externref) ($count i32)) ()
   (:export-raw "native-check-apply-arguments")
@@ -4187,9 +4283,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
   ($native-wide-call) ($native-narrow-entry) ($native-attach-direct) ($native-attach-direct-root) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
-  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
+  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-checked-spine-length) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
   ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
+  ($native-keyword-symbol-p) ($native-keyword-names-tail) ($native-short-keyword-pairs-p)
   ($native-keyword-find) ($native-keyword-present) ($native-keyword-argument) ($native-check-keywords)
   ($native-two-arguments) ($native-packed-argument) ($native-list-tail-cl) ($native-list-tail) ($native-private-spine-count-cl) ($native-check-private-spine) ($native-argument-cl) ($native-argument) ($native-rest-argument-cl) ($native-rest-argument) ($native-prepare-dynamic-rest) ($native-dynamic-rest-length) ($native-check-arguments-cl) ($native-check-arguments) ($native-check-apply-arguments) ($native-check-apply-list) ($native-environment)
   ($native-restore-environment) ($native-bind)

@@ -230,10 +230,7 @@
     (then
       ;; The postcheckpoint boundary admits finite dotted private REST tails.
       ;; The packet copy below declines those tails and keeps the original.
-      (local.set $count (call $checked-list-length (local.get $args) (i32.const 3)))
-      (if (i64.lt_s (call $scalar-integer-value (local.get $count)) (i64.const 0))
-        (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-          (i32.const ,(runtime-error-code :expected-designator)))))
+      (local.set $count (call $native-checked-spine-length (local.get $args)))
       (block $ordinary-spine
         (br_if $ordinary-spine (global.get $debug-evaluating))
         (br_if $ordinary-spine (i64.gt_u
@@ -385,9 +382,13 @@
         (call $native-spread-arguments (local.get $args)))))
   ;; HIR argument binders accept owned raw packets as well as Lisp lists.
   ;; APPLY0 has validated every raw slot before its checkpoint, independently
-  ;; of whether the public HIR body contains CHECK-ARGUMENTS.
+  ;; of whether the public HIR body contains CHECK-ARGUMENTS. A shared cons
+  ;; spine can change at the checkpoint, so validate its current slots here.
   #@(if (i32.eq (local.get $code) (i32.const 2147483641))
-    (then (return_call $hir-apply (local.get $name) (local.get $args))))
+    (then
+      (if (ref.test (ref $cons) (local.get $args))
+        (then (drop (call $native-checked-spine-length (local.get $args)))))
+      (return_call $hir-apply (local.get $name) (local.get $args))))
   #@(if (ref.test (ref $objects) (local.get $args))
     (then
       (block $bit-packet-miss

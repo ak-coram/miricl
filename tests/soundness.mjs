@@ -2157,6 +2157,18 @@ try {
     rejectPacketOperation(() => vm.vm['native-check-arguments'](badTail, 1, 1));
   }
   console.log('Soundness: APPLY list transport validates raw ingress and recovers in full and primary modes.');
+  const ignoredOptional = packetFunction(`(compile-native '(lambda (&optional unused)
+    (declare (ignore unused) (optimize (debug 0))) 1))`);
+  const optionalFields = coreFields(ignoredOptional);
+  const optionalEntry = optionalFields.values[optionalFields.signature.indexOf('e')];
+  const malformedOptional = vm.vm['native-cons'](digits, null);
+  for (const call of [
+    args => vm.vm['native-primary-call'](null, ignoredOptional, args),
+    args => optionalEntry(ignoredOptional, args),
+  ]) {
+    rejectPacketOperation(() => call(malformedOptional));
+    assert.equal(vm.javascript.integer(call(applyArguments)), 1n);
+  }
   for (const terminal of [integerOne, elements[0]]) {
     const dotted = vm.vm['native-cons'](elements[0], terminal);
     vm.vm['native-check-arguments'](dotted, 1, -1);
@@ -2315,6 +2327,59 @@ try {
   assert.equal(vm.vm['native-keyword-argument'](suppliedNil, 0, later), null);
   assert.equal(vm.vm['native-keyword-present'](suppliedNil, 0x7fffffff, later), null);
   vm.vm['native-check-keywords'](suppliedNil, 0, allowedKeyword, 0);
+  // Reject foreign cars in both regions of a wide descriptor and a cycle
+  // from its tail into the prefix. The repaired descriptor remains usable.
+  const suppliedThird = packets.make(third, null);
+  for (const invalidAt of [0, 11]) {
+    const cells = [];
+    let names = null;
+    for (let index = 11; index >= 0; index--) {
+      const name = index === 11 ? third : later;
+      names = vm.vm['native-cons'](index === invalidAt ? digits : name, names);
+      cells[index] = names;
+    }
+    const checkNames = packet => vm.vm['native-check-keywords'](packet, 0, names, 0);
+    rejectPacketOperation(() => checkNames(suppliedNil));
+    const setPath = vm.vm['native-set-list-path'];
+    setPath(invalidAt === 11 ? third : later, cells[invalidAt], 2);
+    checkNames(suppliedNil);
+    checkNames(suppliedThird);
+    setPath(cells[1], cells[11], 3);
+    rejectPacketOperation(() => checkNames(suppliedNil));
+    setPath(null, cells[11], 3);
+    checkNames(suppliedThird);
+  }
+  const checkWideKeywords = (packet, allow = 0) =>
+    vm.vm['native-check-keywords'](packet, 1, allowedKeyword, allow);
+  // The checked raw entry must validate values that argument lookup would
+  // never read, including duplicates and ignored allowances in a wide packet.
+  for (const invalid of [packets.empty(), digits]) {
+    for (const [firstName, lastName] of [[later, later], [allowOtherKeys, allowOtherKeys], [later, third]]) {
+      const packet = packets.wide(originalFirst, firstName, null, later, null, lastName, invalid);
+      const allow = lastName === third ? 1 : 0;
+      rejectPacketOperation(() => checkWideKeywords(packet, allow));
+      packets.set(packet, 6, null);
+      checkWideKeywords(packet, allow);
+    }
+  }
+  const allowedAfterUnknown = packets.wide(originalFirst, third, null, allowOtherKeys,
+    vm.javascript.true, allowOtherKeys, null);
+  checkWideKeywords(allowedAfterUnknown);
+  packets.set(allowedAfterUnknown, 4, null);
+  packets.set(allowedAfterUnknown, 6, vm.javascript.true);
+  rejectPacketOperation(() => checkWideKeywords(allowedAfterUnknown));
+  checkWideKeywords(allowedAfterUnknown, 1);
+  rejectPacketOperation(() => vm.vm['native-check-keywords'](allowedAfterUnknown, 2, allowedKeyword, 1));
+  rejectPacketOperation(() => vm.vm['native-check-keywords'](allowedAfterUnknown, -1, allowedKeyword, 1));
+  checkWideKeywords(allowedAfterUnknown, 1);
+  const manyPairs = [originalFirst, ...Array.from({length: 12}, () => [later, null]).flat()];
+  const longKeywordPacket = vm.vm['native-arguments'](manyPairs.length);
+  manyPairs.forEach((value, index) => packets.set(longKeywordPacket, index, value));
+  checkWideKeywords(longKeywordPacket);
+  packets.set(longKeywordPacket, manyPairs.length - 1, digits);
+  rejectPacketOperation(() => checkWideKeywords(longKeywordPacket));
+  packets.set(longKeywordPacket, manyPairs.length - 1, null);
+  checkWideKeywords(longKeywordPacket);
   const initialized = packetFunction(`(compile-native '(lambda (a &key
       (first (soundness-packet-mutate)) later third)
     (declare (optimize (debug 0)) (ignore first)) (list a later third)))`);
