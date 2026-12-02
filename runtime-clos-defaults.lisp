@@ -260,12 +260,11 @@
       (if (i32.eq (local.get $selector) (i32.const 6))
         (then (return ,(clos-default-call 'slot-boundp-using-class
           (loop for i below 3 collect #@(array.get $vector (local.get $data) (i32.const ,i)))))))
-      (return (call $apply
+      (return (call $callback4
         (call $fdefinition ,(clos-default-arguments
           (list (clos-library-reference 'setf) (clos-library-reference 'slot-value-using-class))))
-        ,(clos-default-arguments
-          (cons #@(local.get $extra)
-            (loop for i below 3 collect #@(array.get $vector (local.get $data) (i32.const ,i)))))))))
+        (local.get $extra)
+        ,@(loop for i below 3 collect `(array.get $vector (local.get $data) (i32.const ,i)))))))
   (wat-fail :malformed-form)
   #@(unreachable))
 

@@ -514,7 +514,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (if (i32.eqz (ref.is_null (local.get $binding)))
           (then
             ,(wat-fail-when #@(i32.ne (call $tag (local.get $binding)) (i32.const 8)) :malformed-form)
-            (local.set $value (call $apply (local.get $binding) (ref.null eq)))))))
+            (local.set $value (call $callback0 (local.get $binding)))))))
     (local.set $pair (call $cons (local.get $value) (ref.null eq)))
     (if (ref.is_null (local.get $tail))
       (then (local.set $initargs (call $cons (local.get $key) (local.get $pair))))
@@ -736,7 +736,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (if (i32.eqz (ref.is_null (local.get $cell)))
       (then (local.set $value (call $car (local.get $cell))))
       (else (if (i32.eqz (ref.is_null (local.get $function)))
-        (then (local.set $value (call $apply (local.get $function) (ref.null eq)))))))
+        (then (local.set $value (call $callback0 (local.get $function)))))))
     (if (i32.or (i32.eqz (ref.is_null (local.get $cell))) (i32.eqz (ref.is_null (local.get $function))))
       (then (call $check-type (local.get $value)
         (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :type))))))

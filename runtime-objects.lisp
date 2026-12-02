@@ -36,12 +36,8 @@
   #@(struct.get $packed-vector $dimension (ref.cast (ref $packed-vector) (local.get $x))))
 
 (define-runtime-function $packed-valid-p (($x :nullable-object)) (i32)
-  (:locals ($kind i32))
-  #@(local.set $kind (call $packed-kind (local.get $x)))
-  #@(i32.and (i32.and (i32.ge_u (local.get $kind) (i32.const 1))
-    (i32.and (i32.or (i32.ne (local.get $kind) (i32.const 3)) (i32.eqz (call $packed-length (local.get $x))))
-      (i32.le_u (local.get $kind) (i32.const 38))))
-    (i32.ge_s (call $array-numeric-capacity (local.get $kind) (local.get $x)) (i32.const 0))))
+  #@(i32.ge_s (call $array-numeric-capacity (call $packed-kind (local.get $x)) (local.get $x))
+    (i32.const 0)))
 
 (define-runtime-function $header-tag-valid-p (($x (ref $obj)) ($kind i32)) (i32)
   ;; These kinds belong to distinct WasmGC types and cannot be represented

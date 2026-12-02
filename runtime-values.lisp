@@ -41,14 +41,17 @@
       (else (call $car (global.get $extra-values)))))
     (else (ref.null eq))))
 
-(define-runtime-function $secondary-values-list
-    (($payload (ref $secondary-values)) ($count i32)) (:nullable-object)
-  (:locals ($index i32) ($list :nullable-object))
+(defun wat-check-secondary-array ()
   ;; This worker also handles a shape supplied by an external Wasm module.
   ;; Canonical array types establish immutability, but not slot validity.
   (wat-fail-when #@(i32.or
     (i32.ge_u (i32.sub (local.get $count) (i32.const 4)) (i32.const 5))
-    (i32.ne (array.len (local.get $payload)) (i32.const 7))) :malformed-form)
+    (i32.ne (array.len (local.get $payload)) (i32.const 7))) :malformed-form))
+
+(define-runtime-function $secondary-values-list
+    (($payload (ref $secondary-values)) ($count i32)) (:nullable-object)
+  (:locals ($index i32) ($list :nullable-object))
+  (wat-check-secondary-array)
   #@(local.set $index (i32.sub (local.get $count) (i32.const 1)))
   #@(block $done (loop $next
     (br_if $done (i32.eqz (local.get $index)))
@@ -92,6 +95,48 @@
     (then (return (global.get $secondary-value) (global.get $tertiary-value)
       (call $extra-value-list) (global.get $value-count))))
   #@(call $capture-values))
+
+;; Snapshot the first three results and position a list cursor at the fourth.
+;; Counted arrays are immutable, but may be supplied by an external module.
+;; Check every present element before the first binding or assignment.
+(define-runtime-function $capture-value-cursor ()
+    (:nullable-object :nullable-object :nullable-object i32)
+  (:locals ($payload (ref $secondary-values)) ($count i32) ($index i32) ($tail :nullable-object))
+  #@(local.set $count (global.get $value-count))
+  #@(local.set $tail (global.get $extra-values))
+  #@(if (ref.test (ref $secondary-values) (local.get $tail))
+    (then
+      (local.set $payload (ref.cast (ref $secondary-values) (local.get $tail)))
+      ,(wat-check-secondary-array)
+      (local.set $index (i32.sub (local.get $count) (i32.const 1)))
+      (loop $check
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (drop (call $native-checked-value (extern.convert_any
+          (array.get $secondary-values (local.get $payload) (local.get $index)))))
+        (br_if $check (local.get $index)))))
+  #@(if (i32.or (ref.is_null (local.get $tail)) (ref.test (ref $secondary-values) (local.get $tail)))
+    (then (return (global.get $secondary-value) (global.get $tertiary-value)
+      (local.get $tail) (local.get $count))))
+  #@(call $car (local.get $tail))
+  #@(local.set $tail (call $cdr (local.get $tail)))
+  #@(call $car (local.get $tail))
+  #@(call $cdr (local.get $tail))
+  #@(local.get $count))
+
+;; INDEX is the position in the complete group. List cursors already point at
+;; the requested wide component. Return the next cursor alongside the value.
+(define-runtime-function $project-captured-value
+    (($index i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($tail :nullable-object)) (:nullable-object :nullable-object)
+  #@(if (i32.ge_u (local.get $index) (local.get $count)) (then (return (ref.null eq) (local.get $tail))))
+  #@(if (i32.eqz (local.get $index)) (then (return (local.get $a) (local.get $tail))))
+  #@(if (i32.eq (local.get $index) (i32.const 1)) (then (return (local.get $b) (local.get $tail))))
+  #@(if (i32.eq (local.get $index) (i32.const 2)) (then (return (local.get $c) (local.get $tail))))
+  #@(if (ref.test (ref $secondary-values) (local.get $tail))
+    (then (return (array.get $secondary-values (ref.cast (ref $secondary-values) (local.get $tail))
+      (i32.sub (local.get $index) (i32.const 1))) (local.get $tail))))
+  #@(call $car (local.get $tail))
+  #@(call $cdr (local.get $tail)))
 
 (define-runtime-function $restore-values
     (($b :nullable-object) ($c :nullable-object) ($extra :nullable-object) ($count i32)) ()
@@ -185,7 +230,7 @@
   #@(global $value-count (mut i32) (i32.const 1))
   ($clear-values)
   ($small-values) ($secondary-value) ($secondary-values-list) ($extra-value-list)
-  ($capture-values) ($capture-values-list) ($restore-values)
+  ($capture-values) ($capture-values-list) ($capture-value-cursor) ($project-captured-value) ($restore-values)
   ($return-values)
   ($return-values-count)
   ($snapshot-values)

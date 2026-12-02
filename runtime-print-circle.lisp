@@ -107,10 +107,9 @@
   #@(if (global.get $circle-phase) (then (global.set $circle-stream (local.get $stream))))
   #@(block $failed
     (try_table (catch $transfer $failed)
-      (drop (call $apply (local.get $function)
-        (if (result (ref null eq)) (i32.and (local.get $stream-first) (i32.const 1))
-          (then (call $cons (local.get $stream) (call $cons (local.get $x) (ref.null eq))))
-          (else (call $cons (local.get $x) (call $cons (local.get $stream) (ref.null eq)))))))
+      (if (i32.and (local.get $stream-first) (i32.const 1))
+        (then (drop (call $callback2 (local.get $function) (local.get $stream) (local.get $x))))
+        (else (drop (call $callback2 (local.get $function) (local.get $x) (local.get $stream)))))
       (global.set $circle-stream (local.get $saved))
       (global.set $dynamic-variables (local.get $dynamic))
       (global.set $method-print-depth (local.get $old-depth))

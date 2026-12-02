@@ -69,7 +69,7 @@
   #@(if (i64.eq (local.get $code) (i64.const 2))
     (then
       ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $argument))) :malformed-type)
-      (local.set $result (call $apply (local.get $argument) (call $cons (local.get $object) (ref.null eq))))
+      (local.set $result (call $callback1 (local.get $argument) (local.get $object)))
       (call $clear-values) (return (call $bool (i32.eqz (ref.is_null (local.get $result)))))))
   #@(if (i64.eq (local.get $code) (i64.const 5))
     (then (call $check-type-control-structure (local.get $object)) (return (local.get $object))))

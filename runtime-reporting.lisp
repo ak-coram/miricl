@@ -209,7 +209,7 @@
             (then (call $print-text (local.get $report)) (return)))
         (if (i32.eqz (ref.is_null (local.get $report)))
           (then (local.set $stream (call $report-stream))
-            (drop (call $apply (local.get $report) (call $cons (local.get $stream) (ref.null eq))))
+            (drop (call $callback1 (local.get $report) (local.get $stream)))
             (call $print-text (call $report-text (local.get $stream))) (return)))))
   #@(call $print-object (local.get $x) (local.get $depth)))
 

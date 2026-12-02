@@ -3,7 +3,7 @@
 
 (defparameter *shared-loop-symbols*
   '(%%while %%arithmetic-step %%case-form %%list-test %%list-accumulate
-    %%numeric-collect %%parallel-place-form %last-cell))
+    %%numeric-collect %%parallel-place-form %last-cell %iterator-operations))
 
 (defvar *runtime-library-compiler-statistics* t)
 

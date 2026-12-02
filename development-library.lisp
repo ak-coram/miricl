@@ -1025,19 +1025,27 @@
         (list 'setf (list 'compiler-macro-function (list 'quote name)) function)
         (list 'quote name)))))
 
-(defmacro with-hash-table-iterator ((name table) &body body)
+;; LOOP and the public macros emit the same private, checked operations.
+(defun %iterator-operations (source symbol-types)
+  (if symbol-types
+      (let ((mask 0))
+        (dolist (type symbol-types)
+          (setq mask (logior mask (case type (:internal 1) (:external 2) (:inherited 4)
+                                           (otherwise (error 'program-error))))))
+        (list (list '%%package-iterator-state source mask) '%%package-iterator-next))
+      (list (list '%%hash-iterator-state source) '%%hash-iterator-next)))
+
+(defun %with-iterator (name operations body)
   (let ((state (gensym)))
-    (list 'let (list (list state (list '%%hash-iterator-state table)))
-      (list* 'macrolet (list (list name nil (list 'quote (list '%%hash-iterator-next state)))) body))))
+    (list 'let (list (list state (car operations)))
+      (list* 'macrolet (list (list name nil (list 'quote (list (cadr operations) state)))) body))))
+
+(defmacro with-hash-table-iterator ((name table) &body body)
+  (%with-iterator name (%iterator-operations table nil) body))
+
 (defmacro with-package-iterator ((name packages &rest symbol-types) &body body)
-  (let ((state (gensym)) (mask 0))
-    (unless symbol-types (error 'program-error))
-    (dolist (type symbol-types)
-      (setq mask (logior mask (case type (:internal 1) (:external 2) (:inherited 4)
-                                     (otherwise (error 'program-error))))))
-    (list 'let (list (list state (list '%%package-iterator-state packages mask)))
-      (list* 'macrolet
-        (list (list name nil (list 'quote (list '%%package-iterator-next state)))) body))))
+  (unless symbol-types (error 'program-error))
+  (%with-iterator name (%iterator-operations packages symbol-types) body))
 
 ;; This implementation currently defers no compiler diagnostics.
 (defmacro with-compilation-unit ((&key override) &body body)

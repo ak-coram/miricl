@@ -53,6 +53,60 @@
               (extern.convert_any (local.get $args)))))))
       (else (call $apply1 (local.get $name) (local.get $args))))))
 
+;; A runtime callback already has its operands in locals. Only a function
+;; object that ordinary APPLY0 would send to the shared attached entry can
+;; elide its argument spine. Symbol designators keep APPLY1's live lookup.
+(define-runtime-function $callback-entry
+    (($name :nullable-object) ($count i32)) ((ref null $native-function))
+  (:locals ($function (ref $native-function)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $name))))
+    (local.set $function (ref.cast (ref $native-function) (local.get $name)))
+    (br_if $miss (ref.test (ref $native-debug-function) (local.get $function)))
+    (br_if $miss (f64.ne (struct.get $obj $f (local.get $function))
+      (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
+    (br_if $miss (ref.is_null (struct.get $native-function $direct (local.get $function))))
+    (return (local.get $function)))
+  #@(ref.null $native-function))
+
+(defun runtime-callback-wat (parameters)
+  (let* ((arguments (loop for p in parameters collect (list 'local.get p)))
+         (spine (reduce (lambda (item tail) (list 'call '$cons item tail))
+                        arguments :from-end t :initial-value '(ref.null eq))))
+    (runtime-wat-sequence
+      ;; Select the debugger envelope before its checkpoint, as APPLY does.
+      #@(local.set $debug (global.get $debug-evaluating))
+      #@(block $ordinary
+        (br_if $ordinary (local.get $debug))
+        (if (global.get $thread-active) (then (call $thread-checkpoint)))
+        (local.set $function (br_on_null $ordinary
+          (call $callback-entry (local.get $name) (i32.const ,(length arguments)))))
+        ;; A fixed count does not authenticate private or restored slots.
+        ,@(loop for argument in arguments collect
+                `(br_if $ordinary (i32.eqz (call $lisp-value-p ,argument))))
+        (return (ref.cast (ref null eq) (any.convert_extern
+          (call $native-direct-apply-ready (local.get $function)
+            ,@arguments ,@(make-list (- 4 (length arguments)) :initial-element '(ref.null eq))
+            (i32.const 0))))))
+      #@(local.set $args ,spine)
+      #@(if (local.get $debug)
+        (then (return_call $debug-apply (local.get $name) (local.get $args) (i32.const 0))))
+      #@(return_call $apply0-ready (local.get $name) (local.get $args)))))
+
+(defmacro define-runtime-callback (name &rest parameters)
+  `(define-runtime-function ,name
+       (($name :nullable-object) ,@(loop for p in parameters collect (list p :nullable-object)))
+       (:nullable-object)
+     (:locals ($function (ref $native-function)) ($debug i32) ($args :nullable-object))
+     (runtime-callback-wat ',parameters)))
+
+(define-runtime-callback $callback0)
+(define-runtime-callback $callback1 $a)
+(define-runtime-callback $callback2 $a $b)
+(define-runtime-callback $callback3 $a $b $c)
+(define-runtime-callback $callback4 $a $b $c $d)
+
 (define-runtime-function $fixed-byte-apply
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)) (externref)
   (:locals ($spec (ref $cons)) ($size :nullable-object) ($position :nullable-object)
@@ -713,6 +767,7 @@
 
 (define-runtime-section apply-runtime-wat ()
   ($apply0) ($apply0-ready) ($fixed-byte-apply) ($fixed-byte-apply-framed)
+  ($callback-entry) ($callback0) ($callback1) ($callback2) ($callback3) ($callback4)
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)

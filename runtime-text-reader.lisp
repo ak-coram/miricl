@@ -299,8 +299,8 @@
         (local.set $entry (call $readtable-entry (global.get $reader-readtable) (local.get $code)))
         (drop (call $source-take))
         (local.set $value (call $source-reader-callback (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry)))
-          (call $cons (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))
-            (ref.null eq))))
+          (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))
+          (ref.null eq) (i32.const 0)))
         (global.set $reader-object-present (i32.ne (global.get $value-count) (i32.const 0))))
       (else (local.set $value (call $source-form1))))
     (br_if $again (i32.and (local.get $skip-empty)
@@ -311,7 +311,8 @@
     (then (ref.null eq)) (else (local.get $value))))
 
 (define-runtime-function $source-reader-callback
-    (($function :nullable-object) ($arguments :nullable-object)) (:nullable-object)
+    (($function :nullable-object) ($character :nullable-object) ($number :nullable-object)
+     ($dispatch i32)) (:nullable-object)
   (:locals ($stream :nullable-object) ($old-stream :nullable-object) ($value :nullable-object) ($thrown i32)
            ($dynamic :nullable-object) ($count i32) ($extra :nullable-object))
   #@(local.set $old-stream (global.get $reader-stream))
@@ -335,7 +336,9 @@
   #@(local.set $thrown (i32.const 1))
   #@(block $failed
     (try_table (catch $transfer $failed)
-      (local.set $value (call $apply (local.get $function) (call $cons (local.get $stream) (local.get $arguments))))
+      (local.set $value (if (result (ref null eq)) (local.get $dispatch)
+        (then (call $callback3 (local.get $function) (local.get $stream) (local.get $character) (local.get $number)))
+        (else (call $callback2 (local.get $function) (local.get $stream) (local.get $character)))))
       (local.set $thrown (i32.const 0))))
   #@(if (i32.eq (call $tag (local.get $stream)) (i32.const 39))
     (then (global.set $source-position (call $value-n (local.get $stream)))))
@@ -462,8 +465,8 @@
           (local.set $present) (local.set $function)
           (if (local.get $present)
             (then (return (call $source-reader-callback (local.get $function)
-              (call $cons (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))
-                (call $cons (local.get $number) (ref.null eq)))))))))
+              (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))
+              (local.get $number) (i32.const 1)))))))
       ,(wat-fail-when #@(i32.ne (call $value-n (local.get $entry)) (i32.const 35)) :reader-syntax)))
   #@(call $source-dispatch-builtin (local.get $upper) (local.get $number)))
 

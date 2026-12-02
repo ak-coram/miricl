@@ -149,7 +149,7 @@
   #@(if (i32.eq (local.get $test) (i32.const ,+custom-hash-test+))
     (then (return (i32.eqz (ref.is_null (call $hash-callback-primary
       (struct.get $hash-table $hash-predicate (local.get $table))
-      (call $cons (local.get $key) (call $cons (local.get $candidate) (ref.null eq)))))))))
+      (local.get $key) (local.get $candidate) (i32.const 1)))))))
   ;; EQUAL extends EQL for selected aggregates. A float takes the EQL result.
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'equal)))
     (then

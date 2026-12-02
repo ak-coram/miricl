@@ -21,8 +21,8 @@
     (if (ref.is_null (local.get $binding)) (then (return (local.get $type))))
     (local.set $form (if (result (ref null eq)) (call $symbolp (local.get $type))
       (then (call $cons (local.get $type) (ref.null eq))) (else (local.get $type))))
-    (local.set $type (call $apply (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding)))
-      (call $cons (local.get $form) (call $cons (local.get $environment) (ref.null eq)))))
+    (local.set $type (call $callback2 (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding)))
+      (local.get $form) (local.get $environment)))
     (call $clear-values) (br $expand))
   #@(unreachable))
 

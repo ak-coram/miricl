@@ -919,14 +919,14 @@
           (if (i32.eq (call $value-n (local.get $function)) (i32.const ,(1+ (runtime-symbol-id 'evenp))))
             (then (local.set $match (i32.eqz (local.get $match))))))
         (else (local.set $match (i32.eqz (ref.is_null
-          (call $apply (local.get $function) (call $cons (local.get $value) (ref.null eq))))))))
+          (call $callback1 (local.get $function) (local.get $value)))))))
       (return (i32.xor (local.get $match) (i32.eq (local.get $mode) (i32.const 2))))))
   #@(if (i32.eq (call $value-n (local.get $function)) (i32.const ,(1+ (runtime-symbol-id 'eql))))
     (then (local.set $match (call $eql (local.get $item) (local.get $value))))
     (else (if (i32.eq (call $value-n (local.get $function)) (i32.const ,(1+ (runtime-symbol-id 'eq))))
       (then (local.set $match (ref.eq (local.get $item) (local.get $value))))
-      (else (local.set $match (i32.eqz (ref.is_null (call $apply (local.get $function)
-        (call $cons (local.get $item) (call $cons (local.get $value) (ref.null eq)))))))))))
+      (else (local.set $match (i32.eqz (ref.is_null (call $callback2 (local.get $function)
+        (local.get $item) (local.get $value)))))))))
   #@(i32.xor (local.get $match) (local.get $negate)))
 
 ;; COUNT=0, COUNT-IF=1, COUNT-IF-NOT=2. Forward lists use a single

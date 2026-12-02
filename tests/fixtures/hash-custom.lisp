@@ -146,4 +146,19 @@
            (multiple-value-list (gethash 7 table :missing))
            (multiple-value-list (gethash 8 table :missing)))))
 
+;; The hash callback adapter discards ordinary extra values, but a transfer
+;; must keep its own complete value group and unwind the callback's bindings.
+(defvar *hash-custom-scope* :outer)
+(defparameter *hash-custom-throwing-callback*
+  '(lambda (key)
+     (let ((*hash-custom-scope* :inside))
+       (throw 'hash-custom-result (values key nil *hash-custom-scope* :fourth)))))
+(defun hash-custom-native-exit (callback)
+  (let ((table (make-hash-table :hash-function callback)))
+    (and (equal (multiple-value-list (catch 'hash-custom-result
+                                       (setf (gethash :key table) :value)))
+                '(:key nil :inside :fourth))
+         (eq *hash-custom-scope* :outer)
+         (zerop (hash-table-count table)))))
+
 :hash-custom-ok)

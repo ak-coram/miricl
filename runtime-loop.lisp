@@ -233,17 +233,14 @@
               (externalp (or (%word kind "EXTERNAL-SYMBOL") (%word kind "EXTERNAL-SYMBOLS")))
               (source (if (or (%accept "IN") (%accept "OF")) (%take)
                           (if hashp (error 'program-error) '*package*)))
-              (next (gensym))
-              (iterator (%bind (gensym)
-                (list (if hashp 'with-hash-table-iterator 'with-package-iterator)
-                  (append (list next source)
-                    (if hashp nil
-                      (cond (allp '(:internal :external :inherited))
-                            (presentp '(:internal :external))
-                            (externalp '(:external)) (t (error 'program-error)))))
-                  (list 'function (list 'lambda nil (list next))))))
+              (operations (%iterator-operations source
+                (cond (hashp nil) (allp '(:internal :external :inherited))
+                      (presentp '(:internal :external)) (externalp '(:external))
+                      (t (error 'program-error)))))
+              (state (%bind (gensym) (car operations)))
+              (step (%bind (gensym) (list 'function (cadr operations))))
               (key (%bind (gensym) nil)) (value (%bind (gensym) nil)) (more (%bind (gensym) nil))
-              (advance (list 'multiple-value-setq (list more key value) (list 'funcall iterator))))
+              (advance (list 'multiple-value-setq (list more key value) (list 'funcall step state))))
          (%bind (gensym) advance)
          (%pattern var (if (and hashp (not keyp)) value key) t)
          (push (%stop (list 'not more)) %body)
@@ -330,13 +327,13 @@
                 (setq %result var))
               (cond
                 (listp
-                 (let ((tail (caddr record)))
+                 (let* ((tail (caddr record))
+                        (link (list 'if var (list 'rplacd tail temp) (list 'setq var temp)))
+                        (extend (list 'progn link
+                                      (list 'setq tail (if collect temp (list '%last-cell temp))))))
                    (list 'let (list (list temp (cond (collect (list 'list expr))
                                                     (appendp (list 'copy-list expr)) (t expr))))
-                         (list 'if temp
-                               (list 'progn
-                                     (list 'if var (list 'rplacd tail temp) (list 'setq var temp))
-                                     (list 'setq tail (list '%last-cell temp)))))))
+                         (if collect extend (list 'if temp extend)))))
                 ((or minp maxp)
                  (list 'let (list (list temp expr))
                        (list 'if (list 'or (list 'not var) (list (if minp '< '>) temp var))
@@ -563,10 +560,12 @@
                 (if (ref.is_null (local.get $tail)) (then (local.set $result (local.get $value)))
                   (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $value))))
                 (local.set $tail (local.get $value))
-                (block $last (loop $advance
-                  (local.set $cell (call $cdr (local.get $tail)))
-                  (br_if $last (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
-                  (local.set $tail (local.get $cell)) (br $advance)))))))
+                (block $last
+                  (br_if $last (local.get $collect))
+                  (loop $advance
+                    (local.set $cell (call $cdr (local.get $tail)))
+                    (br_if $last (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
+                    (local.set $tail (local.get $cell)) (br $advance)))))))
         (local.set $scan (call $cdr (local.get $scan))) (br $next)))
       (call $clear-values) (return (local.get $result))))
   #@(if (i32.eqz (ref.eq (global.get $transfer-target) (local.get $finish))) (then (throw $transfer)))

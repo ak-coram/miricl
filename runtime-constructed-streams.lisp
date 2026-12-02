@@ -17,9 +17,8 @@
 
 (define-runtime-function $gray-call
     (($operation i32) ($stream :nullable-object) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
-  #@(call $apply (call $gray-function)
-    (call $cons (call $int (local.get $operation))
-      (call $cons (local.get $stream) (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq)))))))
+  #@(call $callback4 (call $gray-function)
+    (call $int (local.get $operation)) (local.get $stream) (local.get $a) (local.get $b)))
 
 (define-runtime-function $gray-p (($stream :nullable-object)) (i32)
   #@(if (i32.ne (call $tag (local.get $stream)) (i32.const 23)) (then (return (i32.const 0))))

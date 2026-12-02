@@ -61,7 +61,16 @@ ADAPTERS explicitly implements the target primitives used by the constructor."
                                   (eq (second form) 'miricl::*loop-library*))
                           return (second (third (third form))))))))
         (unless source (error "Missing target LOOP source."))
-        (setf *bootstrap-loop-expander* (bootstrap-source-constructor source 'miricl::%expand-loop)))))
+        (let ((operations
+                (with-open-file (stream (asdf:system-relative-pathname :miricl/cross "development-library.lisp"))
+                  (let ((*package* (find-package :miricl)) (*read-eval* nil))
+                    (loop for form = (read stream nil stream) until (eq form stream)
+                          when (and (consp form) (eq (first form) 'defun)
+                                    (eq (second form) 'miricl::%iterator-operations))
+                            return form)))))
+          (unless operations (error "Missing target iterator constructor."))
+          (setf *bootstrap-loop-expander*
+            (bootstrap-source-constructor (cons operations source) 'miricl::%expand-loop))))))
 
 (defun prepare-bootstrap-source-adapters ()
   "Provide the target lambda-list constructor required by host HIR lowering."

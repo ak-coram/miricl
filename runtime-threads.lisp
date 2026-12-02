@@ -338,7 +338,7 @@
   (:export-raw "thread-run")
   (:locals ($thread (ref $green-thread)))
   #@(local.set $thread (call $thread-find (local.get $id)))
-  #@(drop (call $apply (struct.get $obj $a (ref.cast (ref $obj) (local.get $thread))) (ref.null eq)))
+  #@(drop (call $callback0 (struct.get $obj $a (ref.cast (ref $obj) (local.get $thread)))))
   #@(struct.set $green-thread $state (local.get $thread) (i32.const 2)))
 
 (define-runtime-function $thread-failed (($id i32)) ()
@@ -394,7 +394,7 @@
         (if (result i32) (local.get $enable)
           (then (i32.and (local.get $mask) (i32.const -3)))
           (else (i32.or (local.get $mask) (i32.const 2)))))
-      #@(call $apply (local.get $function) (ref.null eq)))
+      #@(call $callback0 (local.get $function)))
     :cleanup #@(global.set $thread-mask (local.get $mask))))
 
 (define-runtime-function $thread-operation (($operation i32) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)

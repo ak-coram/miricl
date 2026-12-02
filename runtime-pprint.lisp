@@ -387,7 +387,7 @@
 (define-runtime-function $pretty-action (($function :nullable-object) ($stream :nullable-object)) ()
   #@(if (i32.eq (call $tag (local.get $function)) (i32.const 13))
     (then (call $pretty-list-pass (local.get $function) (local.get $stream)))
-    (else (drop (call $apply (local.get $function) (call $cons (local.get $stream) (ref.null eq)))))))
+    (else (drop (call $callback1 (local.get $function) (local.get $stream))))))
 
 (define-runtime-function $pretty-list-apply (($id i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($stream :nullable-object) ($object :nullable-object) ($colon i32) ($kind i32) ($tab :nullable-object))

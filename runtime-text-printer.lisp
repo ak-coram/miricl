@@ -705,7 +705,7 @@
   #@(if (i32.eqz (ref.is_null (local.get $control)))
       (then
         (local.set $stream (call $report-stream))
-        (drop (call $apply (local.get $control) (call $cons (local.get $condition) (call $cons (local.get $stream) (ref.null eq)))))
+        (drop (call $callback2 (local.get $control) (local.get $condition) (local.get $stream)))
         (call $print-text (call $report-text (local.get $stream))) (return)))
   #@(local.set $control (call $condition-slot (local.get $condition) (call $symbol (i32.const ,(runtime-symbol-id :format-control)))))
   #@(local.set $args (call $condition-slot (local.get $condition) (call $symbol (i32.const ,(runtime-symbol-id :format-arguments)))))

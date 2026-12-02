@@ -17,6 +17,9 @@ try {
           (t miricl-compiler::*compiler-state*)))`, options).output.trim();
   assert.equal((await vm.evaluateAsync(source, options)).output.trim(), ':HASH-CUSTOM-OK');
   if (compiler === ':READY') {
+    assert.equal(vm.evaluate(`(hash-custom-native-exit
+      (miricl-compiler:compile-native *hash-custom-throwing-callback*))`, options).output.trim(),
+      'T');
     assert.equal(vm.evaluate(`(funcall (miricl-compiler:compile-native *hash-custom-native-caller*)
                               (make-hash-table :hash-function
                                 (lambda (key) (values key :ignored :ignored))))`, options).output.trim(),

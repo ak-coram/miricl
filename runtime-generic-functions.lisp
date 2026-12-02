@@ -349,8 +349,8 @@
             (call $argument-context-arguments (local.get $args))
             (call $car (call $cdr (call $cdr (local.get $plan)))) (i32.const 0))))))
   ;; A custom/public effective function retains its unary list protocol.
-  #@(return_call $apply (local.get $function) (call $cons
-    (call $native-arguments-list (call $argument-context-arguments (local.get $args))) (ref.null eq))))
+  #@(return_call $callback1 (local.get $function)
+    (call $native-arguments-list (call $argument-context-arguments (local.get $args)))))
 
 (define-runtime-function $keyword-effective-call
     (($function (ref $direct-function)) ($args :nullable-object)) (:nullable-object)

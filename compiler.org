@@ -498,6 +498,13 @@ normal application returns and before clearing the current result group.
 They retain argument validation, entry checkpoints and frame cleanup.
 Missing projections yield NIL. Raw projection and
 materialization check the transport shape, value count and read operands.
+The evaluator captures the count and first three components before binding,
+assigning or selecting values. Wider groups use indexed immutable arrays
+or a single forward pass over the secondary-value list. Simple variable
+assignments share this projection with MULTIPLE-VALUE-BIND and NTH-VALUE.
+Symbol macro places retain general SETF expansion. Inside lexical macro
+environments HIR preserves MULTIPLE-VALUE-BIND when its visible expander
+is the standard one, so its body can consume the components directly.
 Compact overflow projects directly from its private array. Legacy overflow
 retains its result spine. Full-group consumers use an ordinary Lisp spine.
 Scheduling preserves the ambient result group across callbacks. Lisp list
@@ -646,6 +653,15 @@ entry checks the callable before the operands. The standard fallback
 checks its operands before resolving the signed identity and checking
 the selected callable. Dispatch reads the callable's builtin ID before
 the checkpoint and observes live bindings and storage after it.
+
+Runtime operations that call a function on up to four individually evaluated
+operands can enter an attached native worker directly. The callback adapter
+enters the ordinary debugger or performs the application checkpoint before
+checking the current entry, arity and physical operand shapes. It preserves
+the complete multiple-value group. The caller can forward it, take the
+primary value, or discard the group according to the operation. Other
+callables receive a fresh argument list through ordinary application,
+including live lookup for symbol designators.
 
 The checked narrow native entry preserves dynamic scope with a private
 snapshot of the package and special bindings, handlers, restarts, restart
@@ -833,11 +849,15 @@ comparison. At boxed observations, including live array reads, a canonical
 integer snapshot in the signed i31 range can supply an immediate directly.
 The selected array operation still checks its live storage and subscript.
 
-A structured loop with matching single-float or double-float operand hints
-can use the same private-cell and backedge machinery for binary addition
-or subtraction. The bounded ownership audit runs after candidate discovery
-in the loop body. The accumulator and checked AREF result carry raw bits,
-a validity status, and an ordinary Lisp value for the fallback arm.
+A structured loop can carry single-float or double-float snapshots across
+private stores and backedges for unary negation and binary addition,
+subtraction and multiplication. Hints from the initializer, operands and
+results guide a bounded walk of arithmetic and single-value joins. Each
+incoming edge transfers its actual value, and an ordinary object can enter
+without an eager numeric check. The planner audits cell ownership across
+the function before assigning storage. Arithmetic results, branch values and
+checked AREF results carry raw bits, a validity status and an ordinary Lisp
+value for the fallback arm.
 The transport represents binary32 values by exact promotion to binary64.
 Each update rounds at the operation to the result precision, preserves
 signed zero, and checks finiteness. The original entry checkpoints remain.
@@ -944,6 +964,19 @@ setter checks the evaluated callable against the canonical setter. Other
 callables, active thread or debugger checkpoints, and rank or subscript
 misses use ordinary calls with the original operands.
 
+Fixed calls to rank-two AREF, BIT and SBIT and their setters check both
+subscripts against the current dimensions. The same logical position serves
+ARRAY-ROW-MAJOR-INDEX and ARRAY-IN-BOUNDS-P. When both subscripts are
+validated scalar integers, an axis outside its bound proves a false result
+for ARRAY-IN-BOUNDS-P. Accessors
+resolve current storage separately, with bit element and simplicity checks
+where required. Standard and computed calls select the actual builtin after
+operand admission. An active checkpoint revalidates the operands before the
+fixed dispatcher. Cases requiring an application or debugger entry retain
+that path. List calls also use the two-axis check after arity and operation
+admission. Other ranks and unsupported integer representations use the
+general subscript worker.
+
 Fixed integer AREF and its setter share the live rank-one probe with the
 checked snapshot reader. The snapshot reader also admits each packed float
 kind and can pass octets to the integer backedge worker. After the entry
@@ -966,6 +999,11 @@ physical extent excludes the trailing identity-hash slot. Deeper views follow
 the scalar resolver, which checks each live target and detects cycles. Both
 resolvers require storage for the full extent of an owned array. For displaced
 arrays, they check the portion accessed against the current target extent.
+On reaching an owned header, the scalar resolver uses the checked backing
+immediately for the selected read or write. Bare vectors reach the same
+element operation after their own capacity check. General-vector access
+validates the selected Lisp object on read and the supplied object before
+store. Packed access uses the validated element kind for conversion.
 Sequence paths that bypass scalar checkpoints require inert scheduling and
 inactive debugger evaluation.
 
@@ -1188,6 +1226,14 @@ The runtime LOOP ACROSS expander validates the vector and captures its
 active length during initialization, then reads current elements through
 checked AREF.
 General mutable list traversal supplies no list-length inference.
+
+LOOP list accumulation keeps a head and a private tail for each destination.
+COLLECT and COLLECTING add one fresh cons containing the item's primary
+value. The expansion and the interpreter use that cons directly as the
+new tail. APPEND copies each chunk's spine and NCONC links the supplied
+spine. Both skip empty chunks and find the last cons of each nonempty
+chunk. Compatible clauses share the tail when they share a destination,
+and subsequent clauses can read the current head through an INTO binding.
 
 Unary element mapping and quantifiers can walk a fresh =LIST= directly when
 the source supplies a function reference or lambda. The loop evaluates the
@@ -1942,6 +1988,15 @@ value when it reaches the slot. It advances before invoking a
 callback. Insertion, migration, and clear advance the layout
 generation. Replacement and removal preserve later slots and allow
 edits to the current mapping. Traversal order is unspecified.
+
+Hash and package LOOP drivers bind a cursor and its private step function
+at the driver's initialization site. They use the same checked operations
+as WITH-HASH-TABLE-ITERATOR and WITH-PACKAGE-ITERATOR. Each advance
+produces the full value group, including the package for a package entry
+and a single NIL on exhaustion. Fixed unary calls can invoke the checked
+worker in the ordinary application frame after selecting the actual
+builtin. The debugger uses its ordinary entry and the caller retains
+its full-group, projection or primary-value convention.
 
 **** Serialization
 

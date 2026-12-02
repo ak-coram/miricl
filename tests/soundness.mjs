@@ -1608,6 +1608,16 @@ try {
     const packet = readFloat(array, 0n);
     const exact = rank1Value(`8${marker}0`);
     rank1Equal(boxFloat(packet), exact);
+    const negate = (...left) => floatFlow(3, ...left, 0n, 0, null);
+    rejectPacketOperation(() => negate(0n, 0, rank1Private));
+    rejectPacketOperation(() => negate(0x7ff0000000000000n, 1, null));
+    rejectPacketOperation(() => floatFlow(3, ...packet, 0n, 0, exact));
+    for (const [seed, result] of [['0.0', '-0.0'], ['-0.0', '0.0']]) {
+      rank1Equal(boxFloat(negate(0n, 0, rank1Value(seed + marker + '0'))),
+        rank1Value(result + marker + '0'));
+    }
+    rank1Equal(boxFloat(negate(...packet)), rank1Value('-8' + marker + '0'));
+    rank1Equal(boxFloat(negate(0n, 0, rank1Value('3/2'))), rank1Value('-3/2'));
     rank1Equal(boxFloat(floatFlow(1, ...packet, 0n, 0, rank1Value('1.5f0'))),
       rank1Value(`6.5${marker}0`));
     rank1Equal(boxFloat(floatFlow(0, ...packet, 0n, 0, rank1Value('3/2'))),
@@ -3239,6 +3249,14 @@ try {
   evaluate(`(defmacro soundness-bad-mvb ()
     '(multiple-value-bind (x x) (values 1 2) x)) (values)`);
   reject("(compile-native '(lambda () (soundness-bad-mvb)))", /duplicate variable/);
+  reject(`(compile-native '(lambda ()
+    (macrolet ((bad () '(multiple-value-bind (x x) (values 1 2) x))) (bad))))`, /duplicate variable/);
+  check(`(let ((worker (compile-native '(lambda (producer)
+      (symbol-macrolet ((item :outer))
+        (macrolet ((next () '(funcall producer item)))
+          (multiple-value-bind (item absent) (next)
+            (values item absent))))))))
+    (equal (multiple-value-list (funcall worker (lambda (outer) (list outer)))) '((:outer) nil)))`);
   vm.mountFile('/soundness-mvb.lisp', `(in-package :miricl-compiler)
     (defun soundness-file-mvb () (soundness-bad-mvb))`);
   reject('(compile-file "/soundness-mvb.lisp" :verbose nil)', /duplicate variable/);

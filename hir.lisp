@@ -1667,7 +1667,9 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                (lower (car membership) variables functions targets))
                              (direct-call form variables functions targets t discard))))))
                    ((and *hir-macro-context* (consp form) (symbolp (car form))
-                         (macro-function (car form) (hir-macro-environment variables functions)))
+                         (let ((macro (macro-function (car form) (hir-macro-environment variables functions))))
+                           (and macro (or (not (eq (car form) 'multiple-value-bind))
+                                          (not (eq macro (macro-function 'multiple-value-bind)))))))
                     (lower (macroexpand-1 form (hir-macro-environment variables functions)) variables functions targets))
                    ((atom form)
                     (if (and (symbolp form) form (not (eq form t)) (not (keywordp form))
@@ -1893,7 +1895,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (miricl::%%native-value-list
           (hir-emit :values-list (list (hir-multiple (hir-form (second form) variables functions targets)))
             :single))
-         (multiple-value-bind (hir-multiple-value-bind-form form variables functions targets))
+         (multiple-value-bind
+          (if (hir-lexical-function-entry (car form) functions)
+              (hir-call-arguments (hir-function-reference (car form) functions) (cdr form) variables functions targets)
+              (hir-multiple-value-bind-form form variables functions targets)))
          (miricl::%%check-apply-list
           (hir-emit :check-apply-list
             (list (hir-single (hir-form (second form) variables functions targets))) nil nil :check))
