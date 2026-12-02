@@ -37,8 +37,6 @@
     %context-invoke-method %context-invoke-without-next %call-next-packet %apply-effective)))
 (setf *clos-primitives* (append *clos-primitives*
   '(miricl-runtime:packet-length miricl-runtime:packet-ref)))
-(setf *runtime-symbols* (append *runtime-symbols*
-  '(miricl-runtime:packet-length miricl-runtime:packet-ref)))
 
 (defparameter *native-clos-defaults*
   '((allocate-instance . %%standard-allocate-instance)

@@ -534,3 +534,6 @@
 (setf *runtime-symbols* (append *runtime-symbols* '(float-bits bits-float)))
 (setf *runtime-functions* (append *runtime-functions* '(float-bits bits-float)))
 (setf *runtime-symbols* (append *runtime-symbols* '(:index)))
+;; The kernel library exports these symbols later in the host bootstrap.
+(setf *runtime-symbols* (append *runtime-symbols*
+  '(miricl-runtime::packet-length miricl-runtime::packet-ref)))

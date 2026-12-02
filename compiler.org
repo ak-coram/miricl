@@ -964,6 +964,14 @@ setter checks the evaluated callable against the canonical setter. Other
 callables, active thread or debugger checkpoints, and rank or subscript
 misses use ordinary calls with the original operands.
 
+ARRAY-DIMENSION, ARRAY-RANK and ARRAY-TOTAL-SIZE read the current shape
+at the call. A displaced view supplies its own dimensions, and a fill
+pointer leaves the dimension and total size unchanged. List calls and
+fixed calls share the checked shape query. Fixed calls to the canonical
+builtin can return one integer directly while scheduling and debugger
+evaluation are inactive. Failed probes use ordinary application so errors
+retain their call frame.
+
 Fixed calls to rank-two AREF, BIT and SBIT and their setters check both
 subscripts against the current dimensions. The same logical position serves
 ARRAY-ROW-MAJOR-INDEX and ARRAY-IN-BOUNDS-P. When both subscripts are
@@ -971,10 +979,14 @@ validated scalar integers, an axis outside its bound proves a false result
 for ARRAY-IN-BOUNDS-P. Accessors
 resolve current storage separately, with bit element and simplicity checks
 where required. Standard and computed calls select the actual builtin after
-operand admission. An active checkpoint revalidates the operands before the
-fixed dispatcher. Cases requiring an application or debugger entry retain
-that path. List calls also use the two-axis check after arity and operation
-admission. Other ranks and unsupported integer representations use the
+operand admission. While scheduling and debugger evaluation are inactive,
+a three-argument standard read or shape query can admit an array header and
+two immediate integers directly. Its positive operation code selects a live
+standard binding whose identity, function tag and payload must match the
+canonical builtin. Other inputs use the general checked entry. An active
+checkpoint revalidates the operands before the fixed dispatcher. Cases
+requiring an application or debugger entry retain that path. List calls also
+use the two-axis check after arity and operation admission. Other ranks and unsupported integer representations use the
 general subscript worker.
 
 Fixed integer AREF and its setter share the live rank-one probe with the

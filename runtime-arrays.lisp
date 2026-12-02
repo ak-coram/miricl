@@ -611,6 +611,57 @@
   #@(select (i32.const -1) (i32.wrap_i64 (local.get $total))
     (i64.eq (local.get $total) (i64.const 536870911))))
 
+(define-runtime-function $array-shape-query
+    (($id i32) ($array :nullable-object) ($index :nullable-object) ($signal i32)) (i32)
+  (:locals ($header (ref $array)) ($extent i32) ($rank i32) ($axis i32) ($wide i64))
+  ;; No callback or poll separates classification, extent and dimension reads.
+  ;; The fixed caller requests a miss so errors retain the ordinary APPLY frame.
+  #@(block $malformed
+    (block $classified
+      (if (ref.test (ref $array) (local.get $array))
+        (then
+          (local.set $header (ref.cast (ref $array) (local.get $array)))
+          (br_if $malformed (i32.gt_u
+            (call $array-flags-kind (struct.get $obj $n (local.get $header))) (i32.const 38)))
+          (local.set $extent (call $array-header-extent (local.get $header)))
+          (local.set $rank (array.len (struct.get $array $shape (local.get $header))))
+          (br $classified)))
+      (local.set $rank (i32.const 1))
+      (if (ref.test (ref $vector) (local.get $array))
+        (then (local.set $extent (call $vector-shape-length (ref.cast (ref $vector) (local.get $array))))
+          (br $classified)))
+      (if (ref.test (ref $packed-vector) (local.get $array))
+        (then (local.set $extent (call $array-numeric-capacity
+          (call $packed-kind (local.get $array)) (local.get $array))) (br $classified)))
+      (if (local.get $signal)
+        (then (drop (call $tag (local.get $array)))
+          (call $list-type-error (local.get $array) (i32.const ,(runtime-symbol-id 'array)))))
+      (return (i32.const -1)))
+    (br_if $malformed (i32.lt_s (local.get $extent) (i32.const 0)))
+    (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'array-rank)))
+      (then (return (local.get $rank))))
+    (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'array-total-size)))
+      (then (return (local.get $extent))))
+    (block $axis-miss
+      ,(wat-decode-scalar-integer '$index '$wide '$axis-miss)
+      (br_if $axis-miss (i64.ge_u (local.get $wide) (i64.extend_i32_u (local.get $rank))))
+      ;; For every rank-one representation the total size equals dimension zero.
+      (if (i32.eq (local.get $rank) (i32.const 1)) (then (return (local.get $extent))))
+      (return (array.get $digits (struct.get $array $shape (ref.cast (ref $array) (local.get $array)))
+        (i32.wrap_i64 (local.get $wide)))))
+    (if (local.get $signal)
+      (then
+        (call $validate-bit-integer-layout (local.get $index))
+        (local.set $axis (call $natural-count (local.get $index)))
+        (if (i32.ge_u (local.get $axis) (local.get $rank))
+          (then (call $index-error (local.get $index) (local.get $rank))))
+        ;; General integer conversion can call Lisp. Observe shape again.
+        (return_call $array-shape-query (local.get $id) (local.get $array)
+          (call $int (local.get $axis)) (local.get $signal))))
+    (return (i32.const -1)))
+  (wat-fail-when #@(local.get $signal) :malformed-form)
+  #@(i32.const -1))
+
 ;; Check the entire logical extent of an owned header at raw AREF ingress.
 ;; A view's target is live. Validate each target when the resolver reaches it,
 ;; without requiring the entire view to fit a target that has since shrunk.
@@ -1600,7 +1651,7 @@
   #@(call $int (struct.get $array $fill (local.get $vector))))
 
 (define-runtime-function $array-apply (($id i32) ($args :nullable-object)) (:nullable-object)
-  (:locals ($array :nullable-object) ($index :nullable-object) ($length i32) ($axis i32) ($rank i32)
+  (:locals ($array :nullable-object) ($index :nullable-object) ($length i32) ($axis i32)
            ($value :nullable-object) ($kind i32))
   #@(local.set $array (call $car (local.get $args)))
   #@(local.set $index (call $car (call $cdr (local.get $args))))
@@ -1625,14 +1676,21 @@
     (fill-pointer (wat-arity 1)
       #@(return (call $array-fill-pointer (local.get $array) (ref.null eq) (i32.const 0))))
     (array-dimension (wat-arity 2)
-      #@(local.set $rank (call $array-rank-value (local.get $array)))
-      #@(local.set $axis (call $natural-count (local.get $index)))
-      #@(if (i32.ge_u (local.get $axis) (local.get $rank)) (then (call $index-error (local.get $index) (local.get $rank))))
-      #@(return (call $int (call $array-dimension-value (local.get $array) (local.get $axis))))))
+      #@(return (call $int (call $array-shape-query (local.get $id) (local.get $array)
+        (local.get $index) (i32.const 1)))))
+    (array-dimensions (wat-arity 1)
+      #@(local.set $axis (call $array-shape-query (i32.const ,(runtime-symbol-id 'array-rank))
+        (local.get $array) (ref.null eq) (i32.const 1)))
+      #@(block $done (loop $next (br_if $done (i32.eqz (local.get $axis)))
+        (local.set $axis (i32.sub (local.get $axis) (i32.const 1)))
+        (local.set $value (call $cons (call $int (call $array-dimension-value (local.get $array) (local.get $axis))) (local.get $value)))
+        (br $next))) #@(return (local.get $value)))
+    ((array-rank array-total-size) (wat-arity 1)
+      #@(return (call $int (call $array-shape-query (local.get $id) (local.get $array)
+        (ref.null eq) (i32.const 1))))))
   (wat-arity 1)
   #@(local.set $length (call $array-length (local.get $array)))
   (wat-symbol-case #@(local.get $id)
-    (array-rank #@(return (call $int (call $array-rank-value (local.get $array)))))
     (array-element-type #@(return (call $array-kind-type (call $array-kind (local.get $array)))))
     (array-displacement
       #@(if (i32.eq (call $tag (local.get $array)) (i32.const 35))
@@ -1644,13 +1702,7 @@
       #@(if (i32.eqz (ref.test (ref $array) (local.get $array))) (then (return (ref.null eq))))
       #@(return (call $bool (if (result i32) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'adjustable-array-p)))
         (then (i32.ne (i32.and (call $value-n (local.get $array)) (i32.const 4)) (i32.const 0)))
-        (else (i32.ge_s (struct.get $array $fill (ref.cast (ref $array) (local.get $array))) (i32.const 0)))))))
-    (array-dimensions
-      #@(local.set $axis (call $array-rank-value (local.get $array)))
-      #@(block $done (loop $next (br_if $done (i32.eqz (local.get $axis)))
-        (local.set $axis (i32.sub (local.get $axis) (i32.const 1)))
-        (local.set $value (call $cons (call $int (call $array-dimension-value (local.get $array) (local.get $axis))) (local.get $value)))
-        (br $next))) #@(return (local.get $value))))
+        (else (i32.ge_s (struct.get $array $fill (ref.cast (ref $array) (local.get $array))) (i32.const 0))))))))
   #@(call $int (local.get $length)))
 
 (define-runtime-function $print-array-content
@@ -2234,7 +2286,7 @@
   ($array-rank1-integer-element) ($array-rank1-integer-element64) ($array-numeric-request-p)
   ($array-rank1-header-dimension) ($array-rank1-numeric-backing)
   ($array-rank1-dimension) ($array-rank1-index) ($array-rank1-index64)
-  ($array-check-raw-read-miss) ($array-header-extent) ($array-check-header-layout)
+  ($array-check-raw-read-miss) ($array-shape-query) ($array-header-extent) ($array-check-header-layout)
   ($array-region) ($packed-region) ($packed-bulk-inert-p) ($packed-region-parts)
   ($packed-low-word-mask) ($packed-block-mask) ($packed-fringe-mask) ($packed-write-fringe)
   ($packed-fill-region) ($packed-invalid-lanes) ($packed-payload-valid-p)
