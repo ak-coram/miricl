@@ -1262,6 +1262,31 @@ try {
     assert.ok(function_, 'The Lisp callback bridge supplied its function.');
     return function_;
   };
+  // The arithmetic callback ingress sees externrefs even when invoked by
+  // a sealed mapper. A valid list can still contain a private GC array.
+  const step = packetFunction("#'1+");
+  const add = packetFunction("#'+");
+  const mapAdd = packetFunction("(lambda (a b) (mapcar #'+ a b))");
+  const singleton = vm.vm['native-cons'](1, null);
+  const malformedSingleton = vm.vm['native-cons'](privateArray, null);
+  const call1 = vm.vm['native-call1'], call2 = vm.vm['native-call2'];
+  for (const invalid of [foreign, privateArray]) {
+    rejectPacketOperation(() => call1(invalid, 1));
+    rejectPacketOperation(() => call1(step, invalid));
+    rejectPacketOperation(() => call2(invalid, 1, 2));
+    rejectPacketOperation(() => call2(add, invalid, 2));
+    rejectPacketOperation(() => call2(add, 1, invalid));
+    assert.equal(vm.javascript.integer(call1(step, 1)), 2n);
+    assert.equal(vm.javascript.integer(call2(add, 1, 2)), 3n);
+  }
+  rejectPacketOperation(() => call2(mapAdd, malformedSingleton, singleton));
+  rejectPacketOperation(() => call2(mapAdd, singleton, malformedSingleton));
+  // Both source spines must be checked even when the other input is empty.
+  const privateTail = vm.vm['native-cons'](integerOne, privateArray);
+  rejectPacketOperation(() => call2(mapAdd, privateTail, null));
+  rejectPacketOperation(() => call2(mapAdd, null, privateTail));
+  const mappedSum = call2(mapAdd, singleton, singleton);
+  assert.equal(vm.javascript.integer(call1(packetFunction("#'car"), mappedSum)), 2n);
   // Checked writers reject private values in either operand before they
   // can corrupt a caller-owned cons reached through an alias.
   for (const [name, field, other] of [['rplaca', 2, 3], ['rplacd', 3, 2]]) {
@@ -2776,9 +2801,17 @@ try {
     (declare (type (signed-byte 31) value) (optimize (debug 1) (space 2) (speed 1)))
     value))`);
   const boxedOne = boxedInteger(1n);
+  const maskProbe = vm.vm['native-i31-bit-mask'];
+  const checkedMask = packetFunction(`(compile-native '(lambda (cell)
+    (rplaca cell (logxor 3 (car cell))) (car cell)))`);
+  for (const invalid of [foreign, packets.empty()]) assert.equal(maskProbe(invalid, -1, 3)[1], 0);
+  // A checked caller must reject a private value stored inside a real cons.
+  const maskCell = vm.vm['native-cons'](packets.empty(), null);
+  rejectPacketOperation(() => vm.vm['native-call1'](checkedMask, maskCell));
+  const boxedMaskCell = vm.vm['native-cons'](boxedOne, null);
+  assert.equal(vm.javascript.integer(vm.vm['native-call1'](checkedMask, boxedMaskCell)), 2n);
   const eqlCode = canonicalCode('eql');
   const rawEql = vm.vm['native-eql-test'];
-  const call2 = vm.vm['native-call2'];
   const equal = packetFunction("#'equal");
   const equalp = packetFunction("#'equalp");
   const freshNegative = vm.vm['native-int64'](-(1n << 30n));
@@ -4838,6 +4871,10 @@ try {
   assert.equal((await vm.evaluateAsync(bitwiseCheckpoints, {eof: true})).output, 'T\n', 'typed bitwise checkpoints');
   const consMutationCheckpoints = await fs.readFile(new URL('./soundness-cons-mutation-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(consMutationCheckpoints, {eof: true})).output, 'T\n', 'cons mutation checkpoints');
+  const consObservations = await fs.readFile(new URL('./soundness-cons-observations.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(consObservations, {eof: true})).output, 'T\n', 'live cons observations and control flow');
+  const maskJoin = await fs.readFile(new URL('./soundness-mask-checkpoint-join.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(maskJoin, {eof: true})).output, 'T\n', 'mask result followed by a callback on one predecessor');
   const vectorCheckpoints = await fs.readFile(new URL('./soundness-svref-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(vectorCheckpoints, {eof: true})).output, 'T\n', 'SVREF read and write checkpoints');
   const inlinePoll = await fs.readFile(new URL('./soundness-lexical-inline-poll.lisp', import.meta.url), 'utf8');

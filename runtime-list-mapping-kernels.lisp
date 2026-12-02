@@ -13,66 +13,121 @@
                   (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
               (checked-path-car sequence))))
 
+;; The host has no Wasm representation proof. Its ordinary traversal also
+;; supplies the reference implementation for each linker-only scalar probe.
+(defun mapping-scalar-kind (function binary mode)
+  (declare (ignore function binary mode))
+  nil)
+
+(defun mapping-scalar-unary (kind argument miss)
+  (declare (ignore kind argument))
+  miss)
+
+(defun mapping-scalar-binary (kind left right miss)
+  (declare (ignore kind left right))
+  miss)
+
+;; Expand the two fixed arities into a scalar prefix and an ordinary loop.
+;; Both loops own the same cursor(s) and fresh output spine. Their only
+;; cross-edge carries the already-read arguments to the ordinary call.
+(defmacro map-fixed-list-body (&optional second-input)
+  (let* ((cursors (if second-input '(left right) '(left)))
+         (args (if second-input '(a b) '(a)))
+         (snapshot
+           (loop for cursor in cursors for arg in args collect
+             `(setq ,arg (if tails ,cursor (car (the cons ,cursor))))))
+         (prepare
+           `((if (= remaining 0) (go finish))
+             ,@(loop for cursor in cursors collect
+                 `(if (consp ,cursor) nil
+                      (if ,cursor (error 'type-error :datum ,cursor :expected-type 'list)
+                          (go finish))))
+             ,@(reverse snapshot)))
+         (commit
+           `((if collect
+                 (let ((cell (cons value nil)))
+                   (if last (rplacd (the cons last) cell) (setq result cell))
+                   (setq last cell)))
+             ;; A callback may change the next link. Read it after collection.
+             ,@(loop for cursor in cursors collect
+                 `(setq ,cursor (cdr (the cons ,cursor))))
+             (setq remaining (the (integer 0 #x1ffffffe) (1- remaining))))))
+    `(values
+       (let ((left first) ,@(when second-input `((right ,second-input)))
+             (remaining limit) (result nil) (last nil) (value nil)
+             ,@(loop for arg in args collect `(,arg nil))
+             (tails (>= mode 2)) (collect (if (= mode 0) t (= mode 2)))
+             (kind (if (= limit 0) nil (mapping-scalar-kind function ,(not (null second-input)) mode))))
+         (declare (type (integer 0 #x1ffffffe) remaining))
+         (tagbody
+           ,@prepare
+           (if kind nil (go invoke))
+          scalar
+           (setq value (,(if second-input 'mapping-scalar-binary 'mapping-scalar-unary)
+                         kind ,@args function))
+           (if (eq value function) (go invoke))
+           ,@commit
+           ,@prepare
+           (go scalar)
+          invoke
+           (setq value (funcall function ,@args))
+           ,@commit
+           ,@prepare
+           (go invoke)
+          finish)
+         (if collect result first)))))
+
 (defun map-unary-list (function first limit mode)
   ;; Modes 0..3 select element/tail arguments and fresh-list/effect results.
   ;; The caller resolves the callback and validates the whole spine first.
   (declare (type (integer 0 #x1ffffffe) limit)
            (type (integer 0 3) mode)
            (optimize (safety 0) (debug 0))
-           (inline = >= consp car cdr cons rplacd 1-))
-  (values
-   (let ((cursor first) (remaining limit) (result nil) (last nil)
-         (tail-argument (>= mode 2))
-         (collect (if (= mode 0) t (= mode 2))))
-     (declare (type (integer 0 #x1ffffffe) remaining))
-     (tagbody next
-       (if (= remaining 0) (go finish))
-       (if (consp cursor) nil
-           (if cursor (error 'type-error :datum cursor :expected-type 'list)
-               (go finish)))
-       (let ((value (funcall function (if tail-argument cursor (car (the cons cursor))))))
-         (if collect
-             (let ((cell (cons value nil)))
-               (if last (rplacd (the cons last) cell) (setq result cell))
-               (setq last cell))))
-       ;; A callback may change the next link; observe it after its primary
-       ;; result has been stored, and stop at the validated traversal bound.
-       (setq cursor (cdr (the cons cursor))
-             remaining (the (integer 0 #x1ffffffe) (1- remaining)))
-       (go next)
-      finish)
-     (if collect result first))))
+           (inline = >= consp car cdr cons rplacd eq 1-))
+  (map-fixed-list-body))
+
+(defun mapped-list-limit (list limit)
+  (declare (type (integer 0 #x1ffffffe) limit)
+           (optimize (safety 0) (debug 0))
+           (inline <))
+  (values (let ((count (list-length list)))
+            (if count (if (< count limit) count limit)
+                (error 'type-error :datum list
+                       :expected-type (cons 'satisfies (cons 'list-length nil)))))))
 
 (defun map-unary-list-entry (function first mode)
   (declare (type (integer 0 3) mode)
            (optimize (safety 0) (debug 0))
-           (inline <)
+           (inline mapped-list-limit)
            (notinline map-unary-list))
-  (values (let ((count (list-length first)))
-            (if count
-                (map-unary-list function first (if (< count #x1ffffffe) count #x1ffffffe) mode)
-                (error 'type-error :datum first
-                       :expected-type (cons 'satisfies (cons 'list-length nil)))))))
+  (values (map-unary-list function first (mapped-list-limit first #x1ffffffe) mode)))
 
-(defun map-list-values (function inputs mode output)
+(defun map-two-list-values (function first second limit mode)
+  (declare (type (integer 0 #x1ffffffe) limit)
+           (type (integer 0 3) mode)
+           (optimize (safety 0) (debug 0))
+           (inline = >= consp car cdr cons rplacd eq 1-))
+  (map-fixed-list-body second))
+
+(defun map-variable-inputs (function inputs mode output)
   "Map separately owned cursors with the live callback arguments at each index."
   (declare (type (integer 0 #x7fffffff) mode)
            (optimize (safety 0) (debug 0))
            (inline checked-path-car checked-path-cdr consp car cdr cons rplaca rplacd
-                   svref (setf svref) (setf row-major-aref) symbolp vectorp length = < <= >= 1+ 1- mapping-argument-value))
+                   svref (setf svref) (setf row-major-aref) symbolp vectorp length = < <= >= 1+ 1-
+                   mapping-argument-value))
   (values (block done
-    (let* ((function (if (symbolp function) (fdefinition function) function))
-           (n (let ((count (list-length inputs)))
+    (let* ((n (let ((count (list-length inputs)))
                 (if count count (error 'type-error :datum inputs
                                        :expected-type (cons 'satisfies (cons 'list-length nil))))))
-           (unary (= n 1)) (binary (= n 2)) (cursors (if unary nil (make-array n)))
-           (first (checked-path-car inputs)) (cursor first)
-           (vector-input (if unary (if (>= mode 4) (vectorp first) nil) nil))
+           (unary (= n 1)) (binary (= n 2)) (fixed (if unary t binary))
+           (cursors (if fixed nil (make-array n)))
+           (first (checked-path-car inputs)) (cursor nil) (other nil)
+           (vector-input nil) (other-vector nil)
            (pass-tail (if (>= mode 2) (<= mode 3) nil))
            (result output) (tail output) (index 0) (limit #x1ffffffe)
            (i 0) (scan inputs))
       (declare (type (integer 0 #x7fffffff) n index limit i))
-      (if (functionp function) nil (error 'type-error :datum function :expected-type 'function))
       (if (= n 0) (if (= mode 8) nil (error 'program-error)))
       (if (= mode 8)
           (setq limit (if (vectorp output) (array-total-size output)
@@ -93,33 +148,39 @@
           ;; spine. Such structural changes have undefined traversal results;
           ;; the boundary must nevertheless not permit an unbounded cycle.
           (if (< count limit) (setq limit count))
-          (if unary nil (setf (svref (the simple-vector cursors) i) sequence)))
+          (if fixed
+              (if (= i 0)
+                  (setq cursor sequence vector-input (if (>= mode 4) (vectorp sequence) nil))
+                  (setq other sequence other-vector (if (>= mode 4) (vectorp sequence) nil)))
+              (setf (svref (the simple-vector cursors) i) sequence)))
         (setq scan (checked-path-cdr scan) i (the (integer 0 #x7fffffff) (1+ i)))
         (go initialize)
        initialized
        next
         (if (>= index limit) (go finish))
-        (if unary
+        (if fixed
             (progn
               (if vector-input
                   (if (>= index (length cursor)) (go finish))
                   (if (consp cursor) nil
                       (if cursor (error 'type-error :datum cursor :expected-type 'list)
                           (go finish))))
+              (if binary
+                  (if other-vector
+                      (if (>= index (length other)) (go finish))
+                      (if (consp other) nil
+                          (if other (error 'type-error :datum other :expected-type 'list)
+                              (go finish)))))
               (go invoke)))
         (setq i 0)
        check
         (if (= i n) (go invoke))
         (let ((sequence (svref (the simple-vector cursors) i)))
-          (if (>= mode 4)
-              (if (vectorp sequence)
-                  (if (>= index (length sequence)) (go finish))
-                  (if sequence
-                      (if (consp sequence) nil (error 'type-error :datum sequence :expected-type 'list))
-                      (go finish)))
-              (if sequence
-                  (if (consp sequence) nil (error 'type-error :datum sequence :expected-type 'list))
-                  (go finish))))
+          (if (if (>= mode 4) (vectorp sequence) nil)
+              (if (>= index (length sequence)) (go finish))
+              (if (consp sequence) nil
+                  (if sequence (error 'type-error :datum sequence :expected-type 'list)
+                      (go finish)))))
         (setq i (the (integer 0 #x7fffffff) (1+ i)))
         (go check)
        invoke
@@ -133,11 +194,11 @@
                   (binary
                     ;; Preserve the variadic path's right-to-left reads before
                     ;; passing the two arguments in sequence order.
-                    (let ((right (mapping-argument-value
-                                   (svref (the simple-vector cursors) 1) index mode)))
+                    (let ((right (if other-vector (elt other index)
+                                     (if pass-tail other (car (the cons other))))))
                       (funcall function
-                               (mapping-argument-value
-                                 (svref (the simple-vector cursors) 0) index mode)
+                               (if vector-input (elt cursor index)
+                                   (if pass-tail cursor (car (the cons cursor))))
                                right)))
                   (t
                     (let ((arguments nil))
@@ -174,9 +235,10 @@
                 (setq tail (cdr (the cons tail)))))))
        advance
         ;; Read the live link after the callback and any aliased output store.
-        (if unary
+        (if fixed
             (progn
               (if vector-input nil (setq cursor (cdr (the cons cursor))))
+              (if binary (if other-vector nil (setq other (cdr (the cons other)))))
               (go advanced)))
         (setq i 0)
        cursor
@@ -197,6 +259,27 @@
       (if (= mode 1) (return-from done first))
       (if (= mode 3) (return-from done first))
       result))))
+
+(defun map-list-values (function inputs mode output)
+  (declare (type (integer 0 #x7fffffff) mode)
+           (optimize (safety 0) (debug 0))
+           (inline callable-value consp car cdr null < checked-path-car mapped-list-limit)
+           (notinline map-two-list-values map-variable-inputs))
+  (values
+   (block done
+     (let ((function (callable-value function)))
+       (when (and (< mode 4) (consp inputs))
+         (let ((rest (cdr (the cons inputs))))
+           (when (and (consp rest) (null (cdr (the cons rest))))
+             (let* ((first (car (the cons inputs)))
+                    (limit (mapped-list-limit first #x1ffffffe))
+                    ;; Length validation may service an interrupt. Read
+                    ;; the second slot from the current argument spine.
+                    (second (checked-path-car (cdr (the cons inputs))))
+                    (limit (mapped-list-limit second limit)))
+               (return-from done
+                 (map-two-list-values function first second limit mode))))))
+       (map-variable-inputs function inputs mode output)))))
 
 (defun map-sequence-result-value (type inputs)
   "Validate MAP inputs and allocate its result before invoking callbacks."

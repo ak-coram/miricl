@@ -90,6 +90,7 @@
   (assert (= (length *core-root-names*) (length *core-roots*)))
   (let* ((roots (reverse *core-roots*))
          (types (mapcar #'second roots))
+         (canonical (position '$canonical-builtin-functions roots :key #'first :test #'string-equal))
          (bindings (mapcar (lambda (name) (position name roots :key #'first :test #'string-equal))
                            '($function-bindings $setf-bindings
                              $standard-function-bindings $standard-setf-bindings)))
@@ -108,6 +109,30 @@
                 (then (return (i32.const 0))))
               (if (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $value)))
                                     (i32.const 63)) (i32.const 8))
+                (then (return (i32.const 0))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $next)))
+        (i32.const 1))
+      (func $core-canonical-slots-valid (param $slots (ref $objects)) (result i32)
+        (local $index i32) (local $value (ref null eq)) (local $header (ref $obj))
+        (local $code i32)
+        (if (i32.ne (array.len (local.get $slots)) (i32.const ,(* 2 (length *runtime-symbols*))))
+          (then (return (i32.const 0))))
+        (block $done (loop $next
+          (br_if $done (i32.eq (local.get $index) (array.len (local.get $slots))))
+          (local.set $value (array.get $objects (local.get $slots) (local.get $index)))
+          (if (i32.eqz (ref.is_null (local.get $value)))
+            (then
+              ;; APPLY honors a native entry before reading a builtin's code.
+              (if (i32.or (ref.test (ref $native-function) (local.get $value))
+                    (i32.eqz (ref.test (ref $obj) (local.get $value))))
+                (then (return (i32.const 0))))
+              (local.set $header (ref.cast (ref $obj) (local.get $value)))
+              (local.set $code (i32.add (i32.shr_u (local.get $index) (i32.const 1)) (i32.const 1)))
+              (if (i32.or (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63)) (i32.const 8))
+                    (i32.ne (struct.get $obj $n (local.get $header))
+                      (select (i32.sub (i32.const 0) (local.get $code)) (local.get $code)
+                        (i32.and (local.get $index) (i32.const 1)))))
                 (then (return (i32.const 0))))))
           (local.set $index (i32.add (local.get $index) (i32.const 1)))
           (br $next)))
@@ -148,6 +173,9 @@
                 collect `(if (i32.eqz (ref.test ,type (any.convert_extern
                                            (local.get ,(core-field-variable index)))))
                            (then (return (i32.const ,(1+ index))))))
+        (if (i32.eqz (call $core-canonical-slots-valid
+                       ,(core-field-write '(ref $objects) `(local.get ,(core-field-variable canonical)))))
+          (then (return (i32.const ,(1+ canonical)))))
         ,@(loop for index in bindings
                 collect `(if (i32.eqz (call $core-function-index-valid
                               ,(core-field-write '(ref $symbol-index)

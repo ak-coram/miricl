@@ -375,7 +375,8 @@
 (setf *runtime-functions* (append *runtime-functions* '(mismatch search)))
 
 (setf *runtime-symbols* (append *runtime-symbols* '(map-into)))
-(setf *runtime-functions* (append *runtime-functions* '(map-into)))
+(setf *runtime-functions* (append *runtime-functions*
+  '(mapcar mapc maplist mapl mapcan mapcon every some notevery notany map map-into)))
 
 (setf *runtime-symbols* (append *runtime-symbols* '(otherwise)))
 

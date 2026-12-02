@@ -3159,8 +3159,83 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(return_call $native-call1
     (extern.convert_any (local.get $function-object)) (extern.convert_any (local.get $a))))
 
+(defparameter *native-small-binary-operations*
+  '((+ i32.add $int) (- i32.sub $int) (* i64.mul $int64)
+    (= i32.eq $bool) (/= i32.ne $bool) (< i32.lt_s $bool) (> i32.gt_s $bool)
+    (<= i32.le_s $bool) (>= i32.ge_s $bool)))
+
+(define-runtime-function $native-small-binary
+    (($id i32) ($left i32) ($right i32)) (:nullable-object)
+  ;; Both inputs are signed i31 payloads. Their sum and difference fit i32
+  ;; and their product fits i64, including at the signed endpoints.
+  (wat-symbol-dispatch '(local.get $id)
+    (loop for (name op result) in *native-small-binary-operations*
+      for x = '(local.get $left) for y = '(local.get $right)
+      collect (cons (list name)
+        (wat-fragment (wat-string
+          `(return (call ,result
+            (,op ,(if (eq name '*) `(i64.extend_i32_s ,x) x)
+                 ,(if (eq name '*) `(i64.extend_i32_s ,y) y)))))))))
+  #@(unreachable))
+
+(defun native-small-callback-wat ()
+  ;; Select the callable before checking arithmetic arguments or policy.
+  ;; The bounded ID permits the canonical table lookup. Its identity and
+  ;; tag authenticate the callable for the duration of this nonreentrant path.
+  #@(drop (block $ordinary (result (ref null any))
+    (local.set $header (br_on_cast_fail $ordinary (ref null any) (ref $obj)
+      (any.convert_extern (local.get $function))))
+    (local.set $id (i32.sub (struct.get $obj $n (local.get $header)) (i32.const 1)))
+    ,(wat-symbol-branch '(local.get $id) (mapcar #'car *native-small-binary-operations*)
+      (wat-fragment #@(block $probe
+        (br_if $probe (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+        (br_if $probe (ref.test (ref $native-function) (local.get $header)))
+        (br_if $probe (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63))
+                              (i32.const 8)))
+        (br_if $probe (i32.eqz (ref.eq (local.get $header)
+          (array.get $objects (global.get $canonical-builtin-functions)
+            (i32.shl (local.get $id) (i32.const 1))))))
+        (local.set $small-left (br_on_cast_fail $ordinary (ref null any) (ref i31)
+          (any.convert_extern (local.get $left))))
+        (local.set $small-right (br_on_cast_fail $ordinary (ref null any) (ref i31)
+          (any.convert_extern (local.get $right))))
+        (return (extern.convert_any (call $native-small-binary (local.get $id)
+          (i31.get_s (local.get $small-left)) (i31.get_s (local.get $small-right))))))))
+    (ref.null any))))
+
 (define-runtime-function $native-call1 (($function externref) ($value externref)) (externref)
   (:export-raw "native-call1")
+  (:locals ($header (ref $obj)) ($subtract i32) ($operand (ref i31)))
+  ;; Compare only non-null header objects with the two runtime-owned slots:
+  ;; an uninitialized slot also contains null. Most other Lisp functions
+  ;; miss here, before argument validation or scheduler/debugger checks.
+  #@(drop (block $ordinary (result (ref null any))
+    (local.set $header (br_on_cast_fail $ordinary (ref null any) (ref $obj)
+      (any.convert_extern (local.get $function))))
+    (local.set $subtract (i32.eqz (ref.eq (local.get $header)
+      (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.const ,(* 2 (runtime-symbol-id '1+)))))))
+    (if (local.get $subtract)
+      (then (drop (br_if $ordinary (ref.null any) (i32.eqz (ref.eq (local.get $header)
+        (array.get $objects (global.get $canonical-builtin-functions)
+          (i32.const ,(* 2 (runtime-symbol-id '1-))))))))))
+    (drop (br_if $ordinary (ref.null any)
+      (i32.or (global.get $thread-active) (global.get $debug-evaluating))))
+    (drop (br_if $ordinary (ref.null any) (ref.test (ref $native-function) (local.get $header))))
+    (local.set $operand (br_on_cast_fail $ordinary (ref null any) (ref i31)
+      (any.convert_extern (local.get $value))))
+    ;; Identity identifies the candidate. Verify its live callable header
+    ;; also agrees with that operation. No service or reentry occurs here.
+    (drop (br_if $ordinary (ref.null any) (i32.or
+      (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63)) (i32.const 8))
+      (i32.ne (struct.get $obj $n (local.get $header))
+        (select (i32.const ,(1+ (runtime-symbol-id '1-))) (i32.const ,(1+ (runtime-symbol-id '1+)))
+          (local.get $subtract))))))
+    (return (extern.convert_any (call $int (i32.add (i31.get_s (local.get $operand))
+      (select (i32.const -1) (i32.const 1) (local.get $subtract))))))))
+  #@(return_call $native-call1-ordinary (local.get $function) (local.get $value)))
+
+(define-runtime-function $native-call1-ordinary (($function externref) ($value externref)) (externref)
   (:locals ($a :nullable-object) ($function-object :nullable-object)
            ($native-function (ref $native-function)) ($id i32))
   #@(local.set $a (call $native-checked-value (local.get $value)))
@@ -3187,10 +3262,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (identity #@(return (extern.convert_any (local.get $a))))
     ((car first)
       #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
-        (then (return (extern.convert_any (call $car (local.get $a)))))))
+        (then (return (extern.convert_any (call $native-checked-value
+          (extern.convert_any (call $car (local.get $a)))))))))
     ((cdr rest)
       #@(if (i32.or (ref.is_null (local.get $a)) (i32.eq (local.get $tag) (i32.const 7)))
-        (then (return (extern.convert_any (call $cdr (local.get $a)))))))
+        (then (return (extern.convert_any (call $native-checked-value
+          (extern.convert_any (call $cdr (local.get $a)))))))))
     (consp #@(return (extern.convert_any (call $bool (i32.eq (local.get $tag) (i32.const 7))))))
     (atom #@(return (extern.convert_any (call $bool (i32.ne (local.get $tag) (i32.const 7))))))
     ((1+ 1-)
@@ -3333,6 +3410,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call2
     (($function externref) ($left externref) ($right externref)) (externref)
   (:export-raw "native-call2")
+  (:locals ($header (ref $obj)) ($id i32) ($small-left (ref i31)) ($small-right (ref i31)))
+  (native-small-callback-wat)
   #@(return_call $native-call2-checked
     (call $native-checked-value (local.get $function))
     (call $native-checked-value (local.get $left))
@@ -3726,6 +3805,21 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (call $clear-values)
     (return (extern.convert_any (local.get $result))))
   #@(return_call $native-call1 (extern.convert_any (local.get $function)) (local.get $value)))
+
+(define-runtime-function $native-i31-bit-mask
+    (($value externref) ($mask i32) ($zero i32)) (externref i32)
+  (:export-raw "native-i31-bit-mask")
+  ;; On a miss the caller enters the original operation with untouched
+  ;; arguments, debugger state, checkpoints and multiple-value registers.
+  #@(if (i32.and (i32.eqz (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+                 (ref.test (ref i31) (any.convert_extern (local.get $value))))
+    (then
+      (call $clear-values)
+      (return (extern.convert_any (ref.i31 (i32.xor (local.get $zero)
+        (i32.and (local.get $mask) (i31.get_s (ref.cast (ref i31)
+          (any.convert_extern (local.get $value)))))))) (i32.const 1))))
+  #@(ref.null extern)
+  #@(i32.const 0))
 
 (define-runtime-function $native-standard-call2
     (($code i32) ($left externref) ($right externref)) (externref)
@@ -4536,9 +4630,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
   ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
-  ($native-call0) ($native-call1) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
+  ($native-small-binary) ($native-call0) ($native-call1) ($native-call1-ordinary) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4)
-  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4) ($native-packed-map4)
+  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
   ($native-scalar-box)
   ($native-literal-byte-extract)

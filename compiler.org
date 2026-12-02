@@ -864,6 +864,17 @@ preserving the supplied LIST* tail.
 Simple list operations specialize CAR, FIRST, CDR, REST and ENDP with
 applicable list facts. A cons proof can specialize RPLACA and RPLACD.
 At positive SAFETY, executable facts admit these specializations.
+Within a basic block, a normally returning field read or ENDP establishes
+LIST for subsequent observations of the same SSA value through copies.
+A returning cons mutation establishes CONS. When a branch also proves
+the value non-NIL, a repeated access can test the physical cons at the
+first read and take the ordinary checked accessor on a miss. Later reads
+load the current field, including after calls or writes through aliases.
+Separate cell reads and block entries start with independent evidence.
+Checked mutations validate the previously evaluated replacement before
+their entry checkpoints. A boxed local can pass a physical NIL, immediate
+integer, cons or ordinary object-header check. Other representations use
+the runtime validator. The store uses the saved replacement after polling.
 Checked ENDP validates the operand and preserves the call and apply entry
 checkpoints. A physical cons or NIL passes directly. Other values receive the
 ordinary list-domain check, including when the result is unused. An
@@ -1175,16 +1186,45 @@ operations use ordinary dispatch. The native emitter uses the same prefix
 loop for scoped call-site searches on privately constructed or reconstructed
 HIR. Emission from caller-supplied HIR retains the checked mapper.
 
+The public list mappers, sequence predicates and =MAP= have canonical builtin
+entries. Their shared adapter checks arity and the complete argument spine,
+then snapshots the source arguments before resolving the callback. =MAPCAN=
+and =MAPCON= apply destructive concatenation after all callbacks finish.
+=NOTANY= and =NOTEVERY= negate the corresponding predicate result.
 The runtime mapper validates each input before invoking the callback and
 bounds traversal by the shortest initial length. For the unary list mappers
 (=MAPCAR=, =MAPC=, =MAPLIST=, =MAPL= and the mapping phases of =MAPCAN= and
 =MAPCON=), a singleton argument spine selects a dedicated loop. The adapter
 resolves the function designator and rechecks the spine before reading the
-input list. A proper-list length check supplies the loop's countdown. The
-loop passes successive elements or tails, collects primary values in fresh
+input list. A proper-list length check supplies the loop's countdown.
+The shared =LIST-LENGTH= kernel checks every link before reading its CDR.
+It detects cycles by comparing every fourth cursor with an anchor at
+exponentially increasing distances. When the window reaches its finite
+arithmetic limit, a two-cursor scan continues from the same suffix and
+retains the accumulated count. Circular input returns NIL. Callers that
+require a proper list translate NIL into their own condition.
+The loop passes successive elements or tails, collects primary values in fresh
 conses when required, and reads the live CDR after the call and collection.
-The general sequence mapper keeps a single cursor in a local or uses a
-private vector for multiple inputs. It checks each vector's active length
+After function resolution, an argument spine containing exactly two inputs
+selects the paired list mapper directly. It validates the first list, reads
+the second input from the live argument spine, and validates that entire list
+even when the first is empty. The two-cursor loop counts down from the
+shorter validated length.
+The callback receives both elements or both tails, and both links remain
+live until the callback and collection have finished.
+After spine validation, both loops can select a canonical scalar callback
+while scheduling and debugger evaluation are inactive. The private kernel
+linker supplies the selector and single-element probes. Arithmetic requires
+physical immediate integers and uses the ordinary integer result constructors.
+List constructors, projections and simple predicates check the actual Lisp
+objects. A failed probe transfers its argument snapshots to the ordinary
+invocation loop, which retains the cursors, collector and remaining count.
+That loop performs no further scalar probes or admission checks. Saving or
+restoring an image carries no traversal permission. Restoring the canonical
+builtin table checks its length and each occupied slot's callable kind and
+dispatch code before publishing the roots.
+The general sequence mapper keeps one or two cursors in locals and uses a
+private cursor vector at higher arities. It checks each vector's active length
 before invoking the callback and advances list cursors after any aliased
 output store. With one or two inputs it passes the current elements or
 list tails directly to the callback. Other arities use =APPLY=.
@@ -1263,6 +1303,18 @@ environments and backedge checkpoints survive either lowering.
 Native BLOCK exits can bypass runtime target and environment objects when
 the target is uncaptured. Adjacent restores to the same environment can
 share the first checked restore.
+
+On a successful literal integer bit operation, the immediate-operand
+helper has observed an inactive scheduler and debugger and reset the
+physical multiple-value registers. The body pass can therefore place
+subsequent application or bitwise checkpoints on the fallback edge alone.
+Ordinary loop polls retain their epoch protocol at the backedge.
+The pass recognizes the success branch in emitted code and follows
+it through private stack and local moves and nontrapping scalar operations.
+A new control edge, a call
+with unknown effects, or a heap observation ends the proof. In bodies
+with exception handlers, local writes also end it so that handlers see
+the values established before a transferring checkpoint.
 
 Structured native loops that keep ordinary polls can use epoch polling at
 their existing poll sites. Each invocation holds a token combining the
@@ -1461,6 +1513,17 @@ operators check for real operands and numeric equality accepts complex
 operands. The comparison workers retain exact integer and rational
 comparisons and the target's float handling.
 
+The unary primary-value FUNCALL wrapper recognizes the captured function
+objects for 1+ and 1- by identity. The binary entry recognizes addition,
+subtraction, multiplication and the six numeric comparisons by checking
+the captured function against its runtime-owned canonical object.
+Both paths require a matching live callable header, physical i31 operands,
+and inactive scheduling and debugger evaluation. Sums, differences,
+successors and predecessors fit signed i32, and products fit signed i64.
+Results outside the i31 range promote to boxed integers. On a miss the
+ordinary checked entry receives the original operands and handles its
+call checkpoint. Direct standard calls retain their fixed-operation paths.
+
 *** Exact integer multiplication
 
 The shared integer product worker handles scalar products in i64 when
@@ -1611,6 +1674,15 @@ can apply the operation's truth table immediately. Active calls retain
 their checkpoint, and the fixed binary fold can use the same word
 operation after checking the builtin identity. Boxed integers and
 arbitrary-precision operands retain their ordinary numeric paths.
+
+For a direct binary call with a signed i31 literal in either operand
+position, the compiler evaluates the operation with the other operand
+set to zero and to minus one. These two answers determine a mask and
+an XOR constant for the complete signed result. A shared runtime entry
+applies them when the live operand is physically i31 and both scheduling
+and debugger evaluation are inactive. It clears secondary values on
+success. A miss takes the original checked call with both operands in
+source order. NOTINLINE preserves the out-of-line call.
 
 General application also folds four through eight operands for those
 same builtins when they arrive in a checked, owned argument packet. The

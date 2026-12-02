@@ -48,7 +48,7 @@
   ;; by an ordinary object header. KIND is the six-bit header field.
   #@(if (i32.eq (local.get $kind) (i32.const 35)) (then (return (ref.test (ref $array) (local.get $x)))))
   #@(i64.eqz (i64.and (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $kind)))
-    (i64.const ,(logior (ash 1 7) (ash 1 10) (ash 1 34) (ash 1 36))))))
+    (i64.const ,(miricl-compiler::native-special-header-mask)))))
 
 (define-runtime-function $tag
     (($x :nullable-object))

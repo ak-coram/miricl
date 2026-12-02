@@ -504,7 +504,10 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   ;; These operations exist only in the trusted host kernel linker.
   '((miricl-runtime:packet-length "native-packet-length" 1 "$native-packet-length-cl")
     (miricl-runtime:packet-ref "native-packet-ref" 2 "$native-packet-ref-cl")
-    (miricl-runtime::copy-packed-segment-p "native-copy-packed-segment" 4 "$copy-packed-segment")))
+    (miricl-runtime::copy-packed-segment-p "native-copy-packed-segment" 4 "$copy-packed-segment")
+    (miricl-runtime::mapping-scalar-kind "native-mapping-scalar-kind" 3 "$mapping-scalar-kind")
+    (miricl-runtime::mapping-scalar-unary "native-mapping-scalar-unary" 3 "$mapping-scalar-unary")
+    (miricl-runtime::mapping-scalar-binary "native-mapping-scalar-binary" 4 "$mapping-scalar-binary")))
 
 (defun kernel-emit-native-module (unit selected descriptor entries)
   ;; Kernel literals are resolved by the worker adapter before whole-image
@@ -536,6 +539,9 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
     (miricl-compiler::emit-native-module-checked unit entries nil)))
 
 (defun kernel-macroexpand-hook (expander form environment)
+  ;; This private source macro expands solely to target control and list forms.
+  (when (and (consp form) (eq (car form) 'miricl-runtime::map-fixed-list-body))
+    (return-from kernel-macroexpand-hook (funcall expander form environment)))
   ;; Kernel and frontend sources share the target's control-form expansions.
   (when (and (consp form) (member (car form) '(and or when unless cond)))
     (return-from kernel-macroexpand-hook
@@ -584,6 +590,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
       (fdefinition 'miricl::native-fixed-primitive-entries))
     (copy-tree (kernel-fixed-imports))
     (fdefinition 'kernel-macroexpand-hook)
+    (macro-function 'miricl-runtime::map-fixed-list-body)
     (copy-tree miricl-compiler::*native-imports*)
     ;; Portable passes remain active on the host. Track their definitions
     ;; independently of which passes ship in the guest compiler.
@@ -940,7 +947,11 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                     (loop for slot downfrom (1- count) to 0 do (format out "local.set ~D~%" (+ call-base slot)))
                     (dotimes (slot count) (format out "local.get ~D extern.convert_any~%" (+ call-base slot)))
                     (format out "call $~A any.convert_extern ref.cast (ref null eq)~%" target)))
-                 ((string= target "native-int64") (write-line "call $box-int64" out))
+                 ((string= target "native-int64")
+                  ;; A freshly computed count has no input representation to
+                  ;; preserve. Only materialize it canonically at the return.
+                  (write-line (if (and (eq result :count-or-nil) (return-next-p index))
+                                  "call $int64" "call $box-int64") out))
                  ((string= target "native-integer-flow-box")
                   (write-line "extern.convert_any call $native-integer-flow-object" out))
                  ((string= target "native-unbox-int64") (write-line "call $scalar-integer-value" out))
@@ -1197,21 +1208,23 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                      ;; No function object or closure survives the closed-group
                      ;; proof. Literals are resolved by KERNEL-WORKER-WAT before
                      ;; comparison, so equal pools never justify sharing.
-                     (let* ((worker-interruptible (if (= index selected-index)
+                     (let* ((worker-result (if (and (= index selected-index) (eq result :count-or-nil))
+                                               :count-or-nil :object))
+                            (worker-interruptible (if (= index selected-index)
                                                       interruptible
                                                       (and interruptible t)))
                             (key (when (and share (zerop debug)
                                             (< (hash-table-count *kernel-shared-workers*) 4096))
                                    (setf (gethash index *kernel-module-workers*) "$kernel-sharing-self")
                                    (kernel-worker-wat bytes index "$kernel-sharing-self" arity
-                                     :object worker-interruptible pool)))
+                                     worker-result worker-interruptible pool)))
                             (previous (and key (gethash key *kernel-shared-workers*))))
                        (setf (gethash index *kernel-module-workers*) (or previous original)
                              (gethash index done) t)
                        (miricl-compiler::record-wasm-outline-policy (or previous original) policy)
                        (unless previous
                          (setf (gethash index emitted)
-                           (kernel-worker-wat bytes index original arity :object worker-interruptible pool))
+                           (kernel-worker-wat bytes index original arity worker-result worker-interruptible pool))
                          (when key (setf (gethash key *kernel-shared-workers*) original)))))))
           ;; Resolve callees first. Self recursion is normalized in the key;
           ;; other recursive components retain their ordinary distinct bodies.
@@ -1282,7 +1295,7 @@ Unsupported dependencies and captures are errors, never fallbacks."
   ;; The cache tracks replacements of this linker entry. Same-file calls may
   ;; otherwise retain the compiled definition on hosts such as ECL.
   (declare (notinline kernel-worker-wat kernel-macroexpand-hook))
-  (unless (member result '(:object :truth)) (error "Unsupported runtime result ABI: ~S." result))
+  (unless (member result '(:object :truth :count-or-nil)) (error "Unsupported runtime result ABI: ~S." result))
   (miricl-compiler::compiler-function-name entry "runtime kernel entry")
   (setf fixed-callbacks (kernel-fixed-callback-descriptor fixed-callbacks))
   (let ((backend (kernel-backend)))

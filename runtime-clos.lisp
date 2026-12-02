@@ -8,10 +8,10 @@
     %%make-source-path %%make-hash-table %%source-file-p
     %%list-copy %%make-list %%pairlis %%nthcdr %%list-last %%list-butlast
     %%tail-difference %%list-length %%reverse-onto %%reverse-sequence
-    %%map-lists %%count-sequence %%fresh-line %%search-list %%oddp %%string-element %%list-set %%directory
+    %%count-sequence %%fresh-line %%search-list %%oddp %%string-element %%list-set %%directory
     %%structure-access %%structure-copy %%structure-make %%sequence-construction
     %%incf-expander %%decf-expander %%when-expander %%unless-expander %%cond-expander
-    %%remove-sequence %%find-sequence %%map-sequences %%case-expander
+    %%remove-sequence %%find-sequence %%case-expander
     %%typecase-expander %%ecase-expander %%etypecase-expander %%ccase-expander %%ctypecase-expander
     %%psetf-expander %%rotatef-expander %%shiftf-expander %%multiple-value-setq-expander
     %%property-list-edit %%remf-expander %%pushnew-expander %%define-symbol-macro %%psetq-expander %%function-name-symbol %%function-documentation %%hash-iterator-state %%hash-iterator-next %%constant-macro-function %%package-iterator-state %%package-iterator-next %%formatter-function %%formatter-expander

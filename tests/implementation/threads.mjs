@@ -107,6 +107,29 @@ for (const fixed of [true, false]) for (const repair of [false, true]) {
 }
 console.log('PASS APPLY queued list validation, shared selection and packet snapshots');
 
+// Only the observed native call runs with scheduling enabled. A missed
+// checkpoint cannot deliver the marker later during verification.
+vm.evaluate(`(defvar *thread-arithmetic-fired* nil)
+  (defparameter *thread-arithmetic-mark*
+    (lambda () (setq *thread-arithmetic-fired* t) (values :noise :tail))) (values)`);
+for (const [name, operands, expected] of [['1+', [7], 8], ['+', [3, 7], 10]]) {
+  const fn = applyObject(`#'${name}`);
+  vm.evaluate(`(setq *thread-arithmetic-fired* nil)
+    (funcall *thread-apply-queue* 16 nil nil)
+    (funcall *thread-apply-queue* 12 (funcall *thread-apply-queue* 0 nil nil) *thread-arithmetic-mark*)
+    (funcall *thread-apply-queue* 13 0 nil) (values)`);
+  vm.vm['thread-enter'](0); vm.vm['thread-main-state'](0);
+  vm.vm['thread-active'].value = 1;
+  try {
+    assert.equal(vm.javascript.integer(vm.vm[`native-call${operands.length}`](fn, ...operands)), BigInt(expected));
+  } finally {
+    vm.vm['thread-active'].value = 0;
+    vm.vm['thread-save'](); vm.vm['thread-main-state'](1);
+  }
+  assert.equal(vm.evaluate('*thread-arithmetic-fired*').output, 'T\n');
+}
+console.log('PASS unary and binary integer callbacks deliver queued work at the call');
+
 vm.evaluate(`(defparameter *thread-list-eq*
     (symbol-function (miricl-compiler::compiler-primitive 10 1 "%LIST-EQ")))
   (defparameter *thread-list-left* (list :head :middle :left-before))

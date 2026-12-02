@@ -589,14 +589,15 @@ The reader's size-prefix checks and allocation boundary remain with the caller."
         (setq left (the (integer 0 #x7fffffff) (1+ left)))
         (go next))))))
 
-(defun list-length-or-cycle (items)
-  "Count a proper spine or return NIL for a cycle, checking every CDR."
-  (declare (optimize (safety 0) (debug 0)) (inline consp cdr eq 1+))
+(defun long-list-length-or-cycle (items count)
+  "Continue an unusually long scan with constant-space pairwise cycle detection."
+  ;; Floyd visits at most twice the number of distinct remaining cells.
+  ;; Two reference fields per cons leave room in i64 for those visits
+  ;; and the bounded prefix already counted by the caller.
+  (declare (type (integer 0 #x3fffffffffffffff) count)
+           (optimize (safety 0) (debug 0)) (inline consp cdr eq 1+))
   (values (block done
-    (let ((fast items) (slow items) (count 0))
-      ;; Count beyond 32 bits too. Even a 64-bit addressable heap cannot hold
-      ;; 2^62 distinct cons cells; the arithmetic still fits a signed i64.
-      (declare (type (integer 0 #x3fffffffffffffff) count))
+    (let ((fast items) (slow items))
       (tagbody next
         (if fast nil (return-from done count))
         (if (consp fast) nil (return-from done (checked-cdr fast)))
@@ -608,6 +609,38 @@ The reader's size-prefix checks and allocation boundary remain with the caller."
               slow (cdr (the cons slow))
               count (the (integer 0 #x3fffffffffffffff) (1+ count)))
         (if (eq fast slow) (return-from done nil))
+        (go next))))))
+
+(defun list-length-or-cycle (items)
+  "Count a proper spine, return NIL for a cycle, and reject a dotted tail."
+  (declare (optimize (safety 0) (debug 0)) (inline consp cdr eq + =))
+  (values (block done
+    (let ((cursor items) (anchor items) (count 0) (boundary 4))
+      ;; Check each link before loading it. Brent compares every fourth
+      ;; endpoint, which itself eventually repeats on any finite cycle.
+      ;; Change anchors after 4, 8, 16, ... links. Switch algorithms before
+      ;; doubling the bounded window could overflow.
+      (declare (type (integer 0 #x10000000) count boundary))
+      (tagbody next
+        (unless cursor (return-from done count))
+        (unless (consp cursor) (return-from done (checked-cdr cursor)))
+        (setq cursor (cdr (the cons cursor)))
+        (unless cursor (return-from done (the (integer 0 #x10000000) (+ count 1))))
+        (unless (consp cursor) (return-from done (checked-cdr cursor)))
+        (setq cursor (cdr (the cons cursor)))
+        (unless cursor (return-from done (the (integer 0 #x10000000) (+ count 2))))
+        (unless (consp cursor) (return-from done (checked-cdr cursor)))
+        (setq cursor (cdr (the cons cursor)))
+        (unless cursor (return-from done (the (integer 0 #x10000000) (+ count 3))))
+        (unless (consp cursor) (return-from done (checked-cdr cursor)))
+        (setq cursor (cdr (the cons cursor)))
+        (if (eq cursor anchor) (return-from done nil))
+        (setq count (the (integer 0 #x10000000) (+ count 4)))
+        (when (= count boundary)
+          (when (= boundary #x10000000)
+            (return-from done (long-list-length-or-cycle cursor count)))
+          (setq boundary (the (integer 0 #x10000000) (+ boundary boundary))
+                anchor cursor))
         (go next))))))
 
 (defun property-cell (plist key)
@@ -1704,11 +1737,17 @@ signal a condition before a private binder can traverse unchecked input."
 (defun loop-word-value-p (word text)
   (declare (type string text) (optimize (safety 0) (debug 0)) (inline symbolp))
   (values (if (symbolp word) (string= (symbol-name word) text) nil)))
+
+(defun proper-list-count (items)
+  (declare (optimize (safety 3) (debug 0)) (inline list-length list))
+  (values (let ((count (list-length items)))
+    (if count count (error 'type-error :datum items :expected-type (list 'satisfies 'list-length))))))
+
 (defun splice-call-arguments (arguments proper-tail-p)
   "Copy a private nonempty argument spine onto its last object.
 PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
   (declare (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr consp car cdr cons rplacd eq length <))
+           (inline checked-path-car checked-path-cdr cons rplacd proper-list-count))
   (values (block done
     (let ((scan arguments) (head nil) (tail nil))
       (tagbody next
@@ -1719,19 +1758,7 @@ PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
         (go next)
        last
         (let ((remaining (checked-path-car scan)))
-          (if proper-tail-p
-            (let ((fast remaining) (slow remaining) (phase nil))
-            (tagbody validate
-              (if fast nil (go valid))
-              (if (consp fast) nil (return-from done (checked-cdr fast)))
-              (setq fast (cdr (the cons fast)))
-              (if phase
-                  (progn (setq slow (checked-path-cdr slow))
-                    (if (if fast (eq fast slow) nil)
-                        (error 'type-error :datum remaining :expected-type (list 'satisfies 'list-length)))))
-              (setq phase (not phase))
-              (go validate)
-             valid)))
+          (when proper-tail-p (proper-list-count remaining))
           (if tail (progn (rplacd (the cons tail) remaining) (return-from done head))
               (return-from done remaining))))))))
 (defun list-star-value (arguments)
@@ -1757,26 +1784,6 @@ PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
             (if exclusive (if lower (1+ number) (1- number)) number)
             (if lower (ceiling number) (floor number))))))))
 
-(defun proper-list-count (items)
-  (declare (optimize (safety 0) (debug 0)) (inline consp cdr eq 1+ list))
-  (values (let ((count (block done
-    (let ((fast items) (slow items) (count 0))
-      ;; Count beyond 32 bits too. Even a 64-bit addressable heap cannot hold
-      ;; 2^62 distinct cons cells; the arithmetic still fits a signed i64.
-      (declare (type (integer 0 #x3fffffffffffffff) count))
-      (tagbody next
-        (if fast nil (return-from done count))
-        (if (consp fast) nil (return-from done (checked-cdr fast)))
-        (setq fast (cdr (the cons fast))
-              count (the (integer 0 #x3fffffffffffffff) (1+ count)))
-        (if fast nil (return-from done count))
-        (if (consp fast) nil (return-from done (checked-cdr fast)))
-        (setq fast (cdr (the cons fast))
-              slow (cdr (the cons slow))
-              count (the (integer 0 #x3fffffffffffffff) (1+ count)))
-        (if (eq fast slow) (return-from done nil))
-        (go next))))))
-    (if count count (error 'type-error :datum items :expected-type (list 'satisfies 'list-length))))))
 (defun check-arity-count (count minimum maximum)
   (declare (type (integer 0 #x7fffffff) count minimum maximum)
            (optimize (safety 0) (debug 0)) (inline < >))

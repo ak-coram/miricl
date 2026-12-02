@@ -75,6 +75,35 @@ async function rejectMalformedFunctionIndexes(vm, original) {
   const shortDense = core[`core-new:${slotsType}`](arrayLength(slotsType, dense) - 1);
   const shortPage = core[`core-new:${slotsType}`](arrayLength(slotsType, page) - 1);
   const privateValue = core[`core-new:${slotsType}`](0);
+  // The canonical table has ordinary and SETF slots for each dense symbol.
+  // Identify it by its live builtin identities, allowing new roots and IDs.
+  const canonicalLength = 2 * arrayLength(slotsType, ordinaryDense);
+  const readSlot = core[`core-read:${slotsType}`];
+  const canonical = roots.findIndex(root => root && typeof root === 'object' &&
+    core['core-object-type'](root) === core['core-object-type'](ordinaryDense) &&
+    arrayLength(slotsType, root) === canonicalLength &&
+    Array.from({length: canonicalLength / 2}, (_, id) => id).some(id => {
+      const callable = readSlot(root, 2 * id);
+      return callable !== null && callable === readSlot(ordinaryDense, id);
+    }));
+  assert.ok(canonical >= 0, 'Locate the restored canonical builtin table.');
+  const writeSlot = core[`core-set:${slotsType}`];
+  const wrongSlots = core[`core-new:${slotsType}`](canonicalLength);
+  const rejectCanonical = invalid => {
+    const incoming = roots.slice();
+    incoming[canonical] = invalid;
+    assert.equal(core['core-set-roots'](...incoming), canonical + 1);
+    assert.equal(readRoots()[canonical], roots[canonical]);
+    checkBindings(vm);
+  };
+  rejectCanonical(shortDense);
+  writeSlot(wrongSlots, 0, privateValue);
+  rejectCanonical(wrongSlots);
+  let slot = 0;
+  while (readSlot(roots[canonical], slot) === null) slot++;
+  writeSlot(wrongSlots, 0, null);
+  writeSlot(wrongSlots, slot ^ 1, readSlot(roots[canonical], slot));
+  rejectCanonical(wrongSlots);
   const alternate = makeIndex(ordinaryDense, ordinaryPages);
   for (const malformed of [null, privateValue, makeIndex(shortDense, pages)]) {
     const incoming = roots.slice();
