@@ -894,12 +894,12 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                   (format out "local.set ~D local.set ~D drop local.get ~D local.get ~D call $native-primary-apply~%"
                     (1+ call-base) call-base call-base (1+ call-base)))
                  ((string= target "native-primary") (write-line "call $car" out))
-                 ((string= target "native-cell-read") (write-line "call $require-cell call $cell-value" out))
+                 ((string= target "native-cell-read") (write-line "call $require-cell i32.const 1 array.get $vector" out))
                  ((string= target "native-cell")
                   (format out "local.set ~D i32.const 0 local.get ~D call $make-cell~%" call-base call-base))
                  ((string= target "native-cell-write")
-                  (format out "local.set ~D call $require-cell local.get ~D call $set-cell-value local.get ~D~%"
-                    call-base call-base call-base))
+                  (format out "local.set ~D call $require-cell local.get ~D call $write-bound-cell~%"
+                    call-base call-base))
                  ((find target direct-adapters :key #'second :test #'equal)
                   (format out "call ~A~%" (fourth (find target direct-adapters :key #'second :test #'equal))))
                  ((member target '("native-arguments" "native-argument-set" "native-argument"

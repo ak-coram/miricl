@@ -44,9 +44,8 @@
   #@(array.new_fixed $vector 3
     (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))) (local.get $value) (ref.null eq)))
 
-(define-runtime-function $cell-state (($cell :nullable-object)) (i32)
-  (:locals ($header :nullable-object) ($number i64) ($miss i32))
-  #@(local.set $header (array.get $vector (call $vector-data (local.get $cell)) (i32.const 0)))
+(define-runtime-function $cell-header-state (($header :nullable-object)) (i32)
+  (:locals ($number i64) ($miss i32))
   #@(if (ref.test (ref i31) (local.get $header))
     (then (return (i32.sub (i31.get_u (ref.cast (ref i31) (local.get $header))) (i32.const ,+cell-header+)))))
   ;; File compilation externalizes integers by value; a restored header can
@@ -57,24 +56,36 @@
   #@(if (result i32) (i32.or (local.get $miss) (i64.gt_u (local.get $number) (i64.const 3)))
     (then (i32.const -1)) (else (i32.wrap_i64 (local.get $number)))))
 
-(define-runtime-function $cell-record-p (($cell :nullable-object)) (i32)
-  (:locals ($data (ref $vector)) ($value :nullable-object))
-  #@(if (i32.eqz (ref.test (ref $vector) (local.get $cell))) (then (return (i32.const 0))))
-  #@(if (i32.ne (call $tag (local.get $cell)) (i32.const 34)) (then (return (i32.const 0))))
-  #@(local.set $data (call $vector-data (local.get $cell)))
-  #@(if (i32.ne (call $vector-length (local.get $data)) (i32.const 2)) (then (return (i32.const 0))))
-  #@(local.set $value (array.get $vector (local.get $data) (i32.const 1)))
-  #@(i32.and (i32.le_u (call $cell-state (local.get $cell)) (i32.const 3))
-    (call $lisp-value-p (local.get $value))))
+(define-runtime-function $cell-state (($cell :nullable-object)) (i32)
+  #@(return_call $cell-header-state (array.get $vector (call $vector-data (local.get $cell)) (i32.const 0))))
+
+;; The raw native ABI can supply any reference. Establish the vector shape,
+;; including its identity-hash trailer, before loading either Lisp slot.
+;; A valid record has a state in [0,3]; all other results are invalid.
+(define-runtime-function $cell-record-state (($cell (ref null any))) (i32)
+  (:locals ($data (ref $vector)))
+  #@(block $wrong-type (result (ref null any))
+    (local.set $data (br_on_cast_fail $wrong-type (ref null any) (ref $vector) (local.get $cell)))
+    (if (i32.ne (call $vector-shape-length (local.get $data)) (i32.const 2))
+      (then (return (i32.const -1))))
+    (if (i32.eqz (call $lisp-value-p (array.get $vector (local.get $data) (i32.const 1))))
+      (then (return (i32.const -1))))
+    (return_call $cell-header-state (array.get $vector (local.get $data) (i32.const 0))))
+  #@(drop)
+  #@(i32.const -1))
 
 ;; Only a bound, writable location can be imported as a live lexical variable.
-(define-runtime-function $cell-p (($cell :nullable-object)) (i32)
-  #@(if (result i32) (call $cell-record-p (local.get $cell))
-    (then (i32.eqz (call $cell-state (local.get $cell)))) (else (i32.const 0))))
+(define-runtime-function $cell-p (($cell (ref null any))) (i32)
+  #@(i32.eqz (call $cell-record-state (local.get $cell))))
 
-(define-runtime-function $require-cell (($cell :nullable-object)) (:object)
+(define-runtime-function $require-cell (($cell (ref null any))) ((ref $vector))
   (wat-fail-when #@(i32.eqz (call $cell-p (local.get $cell))) :malformed-form)
-  #@(ref.as_non_null (local.get $cell)))
+  #@(ref.cast (ref $vector) (local.get $cell)))
+
+(define-runtime-function $write-bound-cell (($cell (ref $vector)) ($value (ref null any))) (:nullable-object)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
+  #@(array.set $vector (local.get $cell) (i32.const 1) (ref.cast (ref null eq) (local.get $value)))
+  #@(ref.cast (ref null eq) (local.get $value)))
 
 (define-runtime-function $cell-value (($cell :nullable-object)) (:nullable-object)
   #@(array.get $vector (call $vector-data (local.get $cell)) (i32.const 1)))
@@ -258,7 +269,7 @@
   #@(global $variables (mut (ref null eq)) (ref.null eq))
   ($find)
   ($environment-binding)
-  ($make-cell) ($cell-state) ($cell-record-p) ($cell-p) ($require-cell) ($cell-value) ($set-cell-value) ($set-cell-state)
+  ($make-cell) ($cell-header-state) ($cell-state) ($cell-record-state) ($cell-p) ($require-cell) ($write-bound-cell) ($cell-value) ($set-cell-value) ($set-cell-state)
   ($bind)
   ($binding-value)
   ($lookup)

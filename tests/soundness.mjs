@@ -1583,6 +1583,22 @@ try {
     rejectPacketOperation(() => search(cursorTerminal, malformedCursor, 0));
     assert.equal(search(elements[0], malformedCursor, 0), malformedCursor);
   }
+  // The checked call entry sees a valid cons. The numeric predicate must
+  // validate the value extracted from it before using its representation.
+  for (const [name, result] of [
+    ['minusp', ':no'], ['plusp', ':yes'], ['zerop', ':no'],
+    ['evenp', ':no'], ['oddp', ':yes'],
+  ]) {
+    const predicate = packetFunction(`(compile-native '(lambda (cell)
+      (if (${name} (car cell)) :yes :no)))`);
+    const healthy = vm.vm['native-cons'](integerOne, null);
+    const expected = rank1Value(result);
+    for (const invalid of [privateArray, rank1Private]) {
+      const malformed = vm.vm['native-cons'](invalid, null);
+      rejectPacketOperation(() => vm.vm['native-call1'](predicate, malformed));
+      rank1Equal(vm.vm['native-call1'](predicate, healthy), expected);
+    }
+  }
   for (const [kind, precision, marker] of [['double-float', 4, 'd'], ['single-float', 3, 'f']]) {
     const readFloat = (array, index) => vm.vm['native-aref-float-snapshot'](array, null, index, 1, precision);
     const floatFlow = (op, ...args) => vm.vm['native-float-flow'](op, precision, ...args);
@@ -2503,12 +2519,17 @@ try {
   }
   const sharedOperand = vm.vm['native-cons'](originalFirst, null);
   const captured = vm.vm['native-cell'](originalFirst);
-  for (const invalid of [null, sharedOperand, packets.empty(), digits]) {
+  for (const invalid of [null, sharedOperand, digits, emptyVector, ...invalidVectors]) {
     rejectPacketOperation(() => vm.vm['native-cell-read'](invalid));
     rejectPacketOperation(() => vm.vm['native-cell-write'](invalid, changedFirst));
   }
   rejectPacketOperation(() => vm.vm['native-cell-write'](captured, digits));
   assert.equal(vm.vm['native-cell-read'](captured), originalFirst);
+  vm.vm[`core-set:${vectorType}`](captured, 1, digits);
+  rejectPacketOperation(() => vm.vm['native-cell-read'](captured));
+  rejectPacketOperation(() => vm.vm['native-cell-write'](captured, changedFirst));
+  assert.equal(vm.vm[`core-read:${vectorType}`](captured, 1), digits);
+  vm.vm[`core-set:${vectorType}`](captured, 1, originalFirst);
   assert.equal(vm.vm['native-cell-write'](captured, changedFirst), changedFirst);
   assert.equal(vm.vm['native-cell-read'](captured), changedFirst);
   const sharedPacket = packets.wide(originalFirst, sharedOperand, ...originalOperands.slice(2));
@@ -2801,6 +2822,23 @@ try {
     (declare (type (signed-byte 31) value) (optimize (debug 1) (space 2) (speed 1)))
     value))`);
   const boxedOne = boxedInteger(1n);
+  // A restored cell may already have an identity hash and a boxed header.
+  const restoredCell = vm.vm['native-cell'](originalFirst);
+  const boundHeader = vm.javascript.integer(vm.vm['native-svref'](restoredCell, freshZero));
+  vm.vm['core-set-vector-word'](restoredCell, 17);
+  vm.vm['native-set-svref'](boxedInteger(boundHeader), restoredCell, freshZero);
+  assert.equal(vm.vm['native-cell-read'](restoredCell), originalFirst);
+  assert.equal(vm.vm['native-cell-write'](restoredCell, null), null);
+  for (const offset of [1n, 2n, 3n, 1n << 32n]) {
+    vm.vm['native-set-svref'](boxedInteger(boundHeader + offset), restoredCell, freshZero);
+    rejectPacketOperation(() => vm.vm['native-cell-read'](restoredCell));
+    rejectPacketOperation(() => vm.vm['native-cell-write'](restoredCell, changedFirst));
+    assert.equal(vm.vm['native-svref'](restoredCell, freshOne), null);
+  }
+  vm.vm['native-set-svref'](boxedInteger(boundHeader), restoredCell, freshZero);
+  assert.equal(vm.vm['native-cell-write'](restoredCell, changedFirst), changedFirst);
+  assert.equal(vm.vm['native-cell-read'](restoredCell), changedFirst);
+  assert.equal(vm.vm['core-vector-word'](restoredCell), 17);
   const maskProbe = vm.vm['native-i31-bit-mask'];
   const checkedMask = packetFunction(`(compile-native '(lambda (cell)
     (rplaca cell (logxor 3 (car cell))) (car cell)))`);

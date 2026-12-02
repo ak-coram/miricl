@@ -804,7 +804,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (when (and (eq (hir-instruction-opcode instruction) :call) *wasm-inline-simple-calls*
              (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
                (or (native-inline-binary-bit-p instruction plan)
-                   (member plan '(:checked-endp :endp-list :typep-cons)) (and (consp plan) (plusp (cdr plan))))))
+                   (member plan '(:checked-endp :endp-list :typep-cons :checked-number-predicate)) (and (consp plan) (plusp (cdr plan))))))
     (return-from native-removable-p nil))
   ;; The compound LDB performs the covered BYTE and arithmetic effects. The other
   ;; cases below can disappear when unused without transferring effects.
@@ -1326,7 +1326,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                                     (and (or (and (member plan '(:atom :listp))
                                                   (native-stable-predicate-p plan))
                                              (consp plan)
-                                             (member plan '(:less-real :greater-real :not-greater-real :not-less-real
+                                             (member plan '(:checked-number-predicate :less-real :greater-real :not-greater-real :not-less-real
                                                        :proven-less-int64 :proven-greater-int64
                                                        :proven-not-greater-int64 :proven-not-less-int64)))
                                          (every (lambda (target)
@@ -1701,7 +1701,7 @@ exhausted work budgets keep every incoming value group."
                                                 :evenp :oddp :puthash :character-ref :character-set :simple-character-set :code-character :make-character-vector :make-string :make-simple-vector :character-code :character-code-at
                                                 :integer-length :ash-general :logand-general :mod-general :truncate-primary
                                                 :sbit-ref :row-major-ref :row-major-set :svref :set-svref
-                                                :less-real :greater-real :not-greater-real :not-less-real :zero-number
+                                                :less-real :greater-real :not-greater-real :not-less-real :zero-number :checked-number-predicate
                                                 :proven-less-int64 :proven-greater-int64
                                                 :proven-not-greater-int64 :proven-not-less-int64)))))))
           (setf (native-value-slot scalar (hir-instruction-output instruction)) t)))
@@ -3059,7 +3059,7 @@ exhausted work budgets keep every incoming value group."
                      (hir-instruction-attributes producer)))
                    (standard-name (native-standard-operation reference))
                    (name (case (first attributes)
-                           ((ash atom listp consp null not car first cdr rest rplaca rplacd endp typep)
+                           ((< > <= >= = /= ash atom listp consp null not car first cdr rest rplaca rplacd endp typep zerop minusp plusp evenp oddp)
                             (native-scalar-call-name inputs))
                            (otherwise
                             (and (not (eq (second attributes) 'notinline)) (first attributes)))))
@@ -3075,7 +3075,11 @@ exhausted work budgets keep every incoming value group."
                                (case name (ash :ash-general) (logand :logand-general)
                                  (< :less-real) (> :greater-real)
                                  (<= :not-greater-real) (>= :not-less-real)))
-                          (and (= (length inputs) 3) (eq name 'zerop) :zero-number)))
+                          (and (= (length inputs) 3)
+                               (member name '(zerop minusp plusp evenp oddp))
+                               (if (or *wasm-fixed-call-emitter* *wasm-closed-worker-functions*)
+                                   (and (eq name 'zerop) :zero-number)
+                                   :checked-number-predicate))))
                      (integer-length (and (= (length inputs) 3) :integer-length))
                      (characterp (and (= (length inputs) 3) :characterp))
                      (mod (and (= (length inputs) 4)
@@ -3733,8 +3737,9 @@ exhausted work budgets keep every incoming value group."
            ;; the selected ordinary route. APPLY owns a debugger-aware second
            ;; checkpoint. The standard NUMBERP adapter instead clears values
            ;; directly after its one checkpoint.
-           (residual (if (eq kind :standard-call)
+           (residual (if (member kind '(:standard-call :checked-number-predicate))
                          (case name
+                           (zerop 0)
                            ((evenp oddp complexp floatp rationalp realp) 1)
                            ((plusp minusp arrayp bit-vector-p compiled-function-p hash-table-p
                              packagep random-state-p readtablep simple-bit-vector-p simple-string-p) 2)
@@ -3761,6 +3766,31 @@ exhausted work budgets keep every incoming value group."
            (cond ((fourth inputs) (emit-native-proven-integer-operand (fourth inputs)))
                  ((/= opcode #x50) (wasm-byte #x42) (wasm-s32 0)))
            (wasm-byte opcode))))))
+
+(defun emit-native-checked-number-predicate (inputs raw)
+  (let ((value (third inputs))
+        (name (native-standard-operation (second inputs))))
+    ;; The physical test admits an arbitrary reference before any checkpoint.
+    ;; Only the miss enters the original checked operation.
+    (emit-native-i31-operand value t)
+    (wasm-byte #x04) (wasm-type (if raw :i32 :object))
+    (case name
+      ((minusp plusp) (wasm-call "native-apply-checkpoints"))
+      ((oddp evenp) (wasm-call "native-poll")))
+    (emit-native-i31-operand value)
+    (ecase name
+      (zerop (wasm-byte #x45))
+      ((minusp plusp) (wasm-integer 0) (wasm-byte (if (eq name 'minusp) #x48 #x4a)))
+      ((oddp evenp) (wasm-integer 1) (wasm-byte #x71)
+       (when (eq name 'evenp) (wasm-byte #x45))))
+    (unless raw (wasm-call "native-boolean"))
+    (wasm-byte #x05)
+    (if (eq name 'zerop)
+        (progn (wasm-get value) (wasm-call "native-vector-value") (wasm-call "native-zero-inline"))
+        (progn (wasm-integer (native-canonical-builtin-code name))
+               (wasm-get value) (wasm-call "native-standard-call1")))
+    (when raw (wasm-byte #xd1) (wasm-byte #x45))
+    (wasm-byte #x0b)))
 
 (defun emit-native-endp-miss (value)
   (wasm-integer (native-canonical-builtin-code 'endp))
@@ -4740,6 +4770,7 @@ exhausted work budgets keep every incoming value group."
               (emit-native-proven-integer-comparison inputs kind))
              ((member kind '(:less-real :greater-real :not-greater-real :not-less-real))
               (emit-native-i31-comparison inputs kind))
+             ((eq kind :checked-number-predicate) (emit-native-checked-number-predicate inputs nil))
              ((eq kind :true) (wasm-literal t))
              ((eq kind :false) (wasm-null))
              ((eq kind :left) (wasm-get (third inputs)))
@@ -5230,6 +5261,7 @@ exhausted work budgets keep every incoming value group."
             ((emit-native-tiered-comparison call t))
             ((consp kind) (emit-native-proven-predicate inputs (car kind)))
             ((integerp kind) (emit-native-inline-integer inputs kind t))
+            ((eq kind :checked-number-predicate) (emit-native-checked-number-predicate inputs t))
             ((member kind '(:less-real :greater-real :not-greater-real :not-less-real))
              (emit-native-i31-comparison inputs kind t))
             ((member kind '(:proven-less-int64 :proven-greater-int64
@@ -6075,23 +6107,20 @@ exhausted work budgets keep every incoming value group."
       (dolist (block blocks)
         (dolist (instruction (hir-block-instructions block))
           (let* ((inputs (hir-instruction-inputs instruction))
-                 (reference (and (eq (hir-instruction-opcode instruction) :call) (second inputs)))
-                 (producer (and reference (hir-value-producer reference)))
-                 (name (and (%hir-instruction-p producer)
-                            (eq (hir-instruction-opcode producer) :function-reference)
-                            (not (eq (second (hir-instruction-attributes producer)) 'notinline))
-                            (first (hir-instruction-attributes producer))))
+                 (name (and (eq (hir-instruction-opcode instruction) :call)
+                            (native-scalar-call-name inputs)))
                  (kind (gethash instruction *wasm-inline-simple-calls*)))
             ;; Proof plans own their operand demand and call residuals.
             ;; A tiered fallback would read discarded operands or poll again.
             (when (and (= (length inputs) 4) (member name '(< > <= >= = /=))
                        (not (and *wasm-checked-integer-consumers*
                                  (gethash instruction *wasm-checked-integer-consumers*)))
-                       (not (or (consp kind) (member kind '(:true :false)))))
+                       (member kind '(:standard-call :less-real :greater-real :not-greater-real :not-less-real)))
               (let ((left (native-value-slot table (third inputs)))
                     (right (native-value-slot table (fourth inputs))))
                 (when (and (or left right)
-                           (not (or (and left (> (length left) 4)) (and right (> (length right) 4)))))
+                           (not (or (and (> (length left) 4) (svref left 5))
+                                    (and (> (length right) 4) (svref right 5)))))
                   (when (> (incf count) 16) (return-from native-compute-tiered-comparisons :exhausted))
                   (setf (gethash instruction comparisons)
                         (vector (or left (make-array 4)) (or right (make-array 4))
@@ -6127,6 +6156,9 @@ exhausted work budgets keep every incoming value group."
   (wasm-local (svref record 1)) (wasm-gc #x16 #x6c) (wasm-gc #x1d))
 
 (defun emit-native-tiered-i64 (record)
+  (when (> (length record) 4)
+    (wasm-local (svref record 2))
+    (return-from emit-native-tiered-i64 nil))
   (wasm-local (svref record 0)) (wasm-byte #x45)
   (wasm-byte #x04) (wasm-type :i64)
   (emit-native-tiered-small record) (wasm-byte #xac)
@@ -6140,7 +6172,16 @@ exhausted work budgets keep every incoming value group."
           (wasm-local (svref record 0)) (wasm-integer (svref record 5)) (wasm-byte #x6c)
           (wasm-local (svref record 3)) (wasm-integer (svref record 5))
           (wasm-call "native-scalar-box"))
-        (progn (emit-native-integer-flow-get record) (wasm-call "native-integer-flow-box")))
+        (progn
+          ;; Only status 1 permits canonical i31 conversion. Check the full
+          ;; signed value before wrapping, including on live array indices.
+          (wasm-local (svref record 0)) (wasm-integer 1) (wasm-byte #x46)
+          (wasm-local (svref record 2)) (wasm-byte #x42) (wasm-s64 1073741824) (wasm-byte #x7c)
+          (wasm-byte #x42) (wasm-s64 2147483647) (wasm-byte #x58) (wasm-byte #x71)
+          (wasm-byte #x04) (wasm-type :object)
+          (wasm-local (svref record 2)) (wasm-byte #xa7) (wasm-gc #x1c) (wasm-gc #x1b)
+          (wasm-byte #x05) (emit-native-integer-flow-get record) (wasm-call "native-integer-flow-box")
+          (wasm-byte #x0b)))
     (return-from emit-native-tiered-materialize nil))
   ;; Keep an existing original scalar object until arithmetic changes it.
   ;; This also preserves zero-trip object identity without another local.
@@ -6248,7 +6289,9 @@ exhausted work budgets keep every incoming value group."
 (defun emit-native-integer-flow-operand (value precision)
   (let ((record (native-value-slot *wasm-tiered-values* value))
         (raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* value))))
-    (cond ((and record (> (length record) 4) (eql (svref record 5) precision))
+    (cond ((and (not precision) (native-i31-literal value))
+           (wasm-byte #x42) (wasm-s64 (native-i31-literal value)) (wasm-integer 1) (wasm-null))
+          ((and record (> (length record) 4) (eql (svref record 5) precision))
            (emit-native-integer-flow-get record))
           ((and (not precision) (null record) raw (eq (svref raw 4) :result))
            (wasm-local (svref raw 0))
@@ -6302,39 +6345,55 @@ exhausted work budgets keep every incoming value group."
 (defun emit-native-tiered-comparison-worker (instruction raw)
   (let ((plan (and *wasm-tiered-comparisons* (gethash instruction *wasm-tiered-comparisons*))))
     (when plan
-      (let ((left (svref plan 0)) (right (svref plan 1)) (name (svref plan 4))
-            (inputs (hir-instruction-inputs instruction)))
-        ;; These operands already ran at their original producer positions.
-        ;; Classification itself is total and has no scheduling checkpoint.
-        (when (svref plan 2) (wasm-get (third inputs)) (emit-native-tiered-classify left))
-        (when (svref plan 3) (wasm-get (fourth inputs)) (emit-native-tiered-classify right))
-        (wasm-local (svref left 0)) (wasm-integer 2) (wasm-byte #x46) (wasm-byte #x45)
-        (wasm-local (svref right 0)) (wasm-integer 2) (wasm-byte #x46) (wasm-byte #x45) (wasm-byte #x71)
+      (let* ((left (svref plan 0)) (right (svref plan 1)) (name (svref plan 4))
+             (inputs (hir-instruction-inputs instruction))
+             (flow (or (> (length left) 4) (> (length right) 4))))
+        ;; A plain operand paired with an integer flow only needs an i31
+        ;; shape test. Keep its evaluated object for the original miss.
+        (loop for index from 0 below 2 for value in (cddr inputs) do
+          (let ((record (svref plan index)))
+            (cond ((and flow (svref plan (+ 2 index)))
+                   (wasm-get value) (wasm-byte #x22) (wasm-u32 (svref record 3))
+                   (wasm-gc #x1a) (wasm-gc #x14 #x6c))
+                  ((> (length record) 4)
+                   (wasm-local (svref record 0)) (wasm-integer 0) (wasm-byte #x47))
+                  (t
+                   (when (svref plan (+ 2 index))
+                     (wasm-get value) (emit-native-tiered-classify record))
+                   (wasm-local (svref record 0)) (wasm-integer 2) (wasm-byte #x47)))))
+        (wasm-byte #x71)
         (wasm-byte #x04) (wasm-type :i32)
         ;; The ordinary ordered inline worker has no poll. Other canonical
         ;; comparison workers retain the checked standard call's checkpoint.
         (when (eq (gethash instruction *wasm-inline-simple-calls*) :standard-call)
           (wasm-call "native-poll"))
-        (wasm-local (svref left 0)) (wasm-byte #x45)
-        (wasm-local (svref right 0)) (wasm-byte #x45) (wasm-byte #x71)
-        (wasm-byte #x04) (wasm-type :i32)
-        (emit-native-tiered-small left) (emit-native-tiered-small right)
-        (wasm-byte (ecase name (< #x48) (> #x4a) (<= #x4c) (>= #x4e) ((= /=) #x46)))
-        (when (eq name '/=) (wasm-byte #x45))
-        (wasm-byte #x05)
-        (emit-native-tiered-i64 left) (emit-native-tiered-i64 right)
+        (unless flow
+          (wasm-local (svref left 0)) (wasm-byte #x45)
+          (wasm-local (svref right 0)) (wasm-byte #x45) (wasm-byte #x71)
+          (wasm-byte #x04) (wasm-type :i32)
+          (emit-native-tiered-small left) (emit-native-tiered-small right)
+          (wasm-byte (ecase name (< #x48) (> #x4a) (<= #x4c) (>= #x4e) ((= /=) #x46)))
+          (when (eq name '/=) (wasm-byte #x45))
+          (wasm-byte #x05))
+        (dotimes (index 2)
+          (let ((record (svref plan index)))
+            (if (and flow (svref plan (+ 2 index)))
+                (progn (wasm-local (svref record 3)) (wasm-gc #x1a)
+                       (wasm-gc #x16 #x6c) (wasm-gc #x1d) (wasm-byte #xac))
+                (emit-native-tiered-i64 record))))
         (wasm-byte (ecase name (< #x53) (> #x55) (<= #x57) (>= #x59) (= #x51) (/= #x52)))
-        (wasm-byte #x0b)
+        (unless flow (wasm-byte #x0b))
         (wasm-byte #x05)
-        (cond
-          ((member (gethash instruction *wasm-inline-simple-calls*)
-                   '(:less-real :greater-real :not-greater-real :not-less-real))
-           (emit-native-tiered-materialize left) (emit-native-tiered-materialize right)
-           (wasm-integer (position name '(< > <= >=))) (wasm-call "native-ordered-compare-inline"))
-          (t
-           (wasm-integer (native-canonical-builtin-code name))
-           (emit-native-tiered-materialize left) (emit-native-tiered-materialize right)
-           (wasm-call "native-standard-call2")))
+        (let ((standard (eq (gethash instruction *wasm-inline-simple-calls*) :standard-call)))
+          (when standard (wasm-integer (native-canonical-builtin-code name)))
+          (dotimes (index 2)
+            (let ((record (svref plan index)))
+              (cond ((and flow (svref plan (+ 2 index))) (wasm-local (svref record 3)))
+                    ((> (length record) 4)
+                     (emit-native-integer-flow-get record) (wasm-call "native-integer-flow-box"))
+                    (t (emit-native-tiered-materialize record)))))
+          (unless standard (wasm-integer (position name '(< > <= >=))))
+          (wasm-call (if standard "native-standard-call2" "native-ordered-compare-inline")))
         (wasm-byte #xd1) (wasm-byte #x45) (wasm-byte #x0b)
         (unless raw (wasm-call "native-boolean")))
       t)))
@@ -9763,7 +9822,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
                    emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box
                    emit-native-unboxed-integer native-integer-result-fits-p native-inline-shift-opcode native-inline-nonnegative-division-opcode native-inline-integer-opcode emit-native-integer-chain emit-native-inline-integer native-i31-literal emit-native-i31-operand native-binary-bit-name-p emit-native-literal-bit emit-native-i31-step emit-native-i31-comparison emit-native-integer-call
                    native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-access emit-native-vector-call emit-native-list-call emit-native-character-call
-                   native-plan-inline-simple native-plan-dynamic-rests native-store-snapshot-local emit-native-store-local-check native-store-value-admitted-p native-plan-cons-observations native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-endp-miss emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
+                   native-plan-inline-simple native-plan-dynamic-rests native-store-snapshot-local emit-native-store-local-check native-store-value-admitted-p native-plan-cons-observations native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-checked-number-predicate emit-native-endp-miss emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
                    native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
                    native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call
                    native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store-p native-raw-array-store

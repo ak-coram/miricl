@@ -911,7 +911,7 @@
 
 (define-runtime-function $native-cell-read (($cell externref)) (externref)
   (:export-raw "native-cell-read")
-  #@(extern.convert_any (call $cell-value (call $require-cell (call $native-checked-object (local.get $cell))))))
+  #@(extern.convert_any (array.get $vector (call $require-cell (any.convert_extern (local.get $cell))) (i32.const 1))))
 
 (define-runtime-function $native-primary (($values externref)) (externref)
   (:export-raw "native-primary")
@@ -920,9 +920,8 @@
 
 (define-runtime-function $native-cell-write (($cell externref) ($value externref)) (externref)
   (:export-raw "native-cell-write")
-  #@(call $set-cell-value (call $require-cell (call $native-checked-object (local.get $cell)))
-    (call $native-checked-value (local.get $value)))
-  #@(local.get $value))
+  #@(extern.convert_any (call $write-bound-cell (call $require-cell (any.convert_extern (local.get $cell)))
+    (any.convert_extern (local.get $value)))))
 
 (define-runtime-function $native-block-enter (($environment externref)) (externref)
   (:export-raw "native-block-enter")

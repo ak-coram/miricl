@@ -825,7 +825,13 @@ signed overflow before publishing the result and keeps the entry checkpoint.
 Unsupported operands and overflow use the original evaluated operands
 at the ordinary operation. Boxed consumers materialize a scalar at the use
 and keep the original object when one is available. Full-value calls and
-captured cells use the ordinary representation.
+captured cells use the ordinary representation. Binary comparisons can
+compare the signed bits directly when the snapshot status admits an
+integer and the other operand is also a scalar integer snapshot or a
+checked immediate. Mixed and unsupported operands use the original
+comparison. At boxed observations, including live array reads, a canonical
+integer snapshot in the signed i31 range can supply an immediate directly.
+The selected array operation still checks its live storage and subscript.
 
 A structured loop with matching single-float or double-float operand hints
 can use the same private-cell and backedge machinery for binary addition
@@ -1134,6 +1140,13 @@ Known predicate outcomes can fold before considering scalar width. Other
 proved integer tests use raw operands or the shared signed-i64 extractor.
 The selected call's checkpoints and value cleanup stay at its original
 observation, including when a result is discarded or feeds a branch.
+For unknown operands, ZEROP, MINUSP, PLUSP, EVENP and ODDP test the
+physical immediate-integer representation. An immediate uses a word test
+and retains the selected operation's entry checkpoints. Other operands
+enter the checked numeric implementation. A single-use test feeding a
+forward branch can carry machine truth directly. A backward edge keeps
+the test before its scheduling checkpoint, and a value consumer receives
+the Lisp boolean.
 Executed sign tests narrow the range of an independently established
 integer, and stable type predicates refine the observed value. Mutable
 classification such as keyword package membership keeps a live test.
@@ -2036,7 +2049,10 @@ uses live lexical cells, copied and checked frame metadata, checked writes
 and ordinary nonlocal cleanup. Named environment entries carry debugger names.
 Boxed bindings share two-element vector records containing a discriminated
 state and a mutable value. Source evaluation, portable HIR and compiled
-closures retain the same cell through capture. File compilation and saved
+closures retain the same cell through capture. At each checked access the
+runtime validates the vector shape, binding state and current value. Only a
+bound cell admits a lexical read or write, and writes validate the incoming
+value before changing the shared slot. File compilation and saved
 images use their vector graph codecs to retain sharing and cycles. Native Wasm has listings and backtraces,
 with interactive stepping available through HIR.
 
