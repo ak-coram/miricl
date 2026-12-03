@@ -68,6 +68,9 @@ try {
         (defparameter *soundness-shared-serial*
           (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 1)))
         (values)`, {eof: true});
+      await generated.mountFile('/soundness-structure-writer.lisp',
+        await fs.readFile(new URL('./soundness-structure-writer.lisp', import.meta.url), 'utf8'));
+      assert.equal(generated.evaluate('(load "/soundness-structure-writer.lisp")', {eof: true}).output, 'T\n');
       await generated.mountFile('/soundness-reference-calls.lisp',
         await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate('(load "/soundness-reference-calls.lisp")', {eof: true}).output, 'T\n');

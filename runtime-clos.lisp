@@ -312,8 +312,38 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (named-readtables:in-readtable :miricl-wat)
 
+(define-runtime-function $structure-access-metadata
+    (($class :nullable-object) ($slot :nullable-object)) (:nullable-object :nullable-object)
+  (:locals ($storage :nullable-object) ($layout :nullable-object) ($representation :nullable-object)
+           ($cell :nullable-object) ($key :nullable-object))
+  ;; Both the wrapper factory and the descriptor-based primitive accept Lisp
+  ;; arguments. Validate the descriptors before decoding their physical fields.
+  (wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
+  (wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
+  #@(local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
+  #@(call $check-apply-list (local.get $storage))
+  #@(local.set $layout (call $car (call $property-cell (local.get $storage) ,(clos-library-reference :slots))))
+  #@(call $check-apply-list (local.get $layout))
+  (wat-fail-when #@(i32.eqz (call $member-eq (local.get $slot) (local.get $layout))) :malformed-form)
+  #@(if (call $value-n (local.get $class))
+    (then (local.set $representation (call $car (call $property-cell (local.get $storage)
+      ,(clos-library-reference :representation))))
+      ,(wat-fail-when #@(ref.is_null (local.get $representation)) :malformed-form)))
+  #@(local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
+  #@(call $check-apply-list (local.get $storage))
+  #@(local.set $cell (call $property-cell (local.get $storage)
+    (if (result (ref null eq)) (ref.is_null (local.get $representation))
+      (then ,(clos-library-reference :name)) (else ,(clos-library-reference :location)))))
+  (wat-fail-when #@(ref.is_null (local.get $cell)) :malformed-form)
+  #@(local.set $key (call $car (local.get $cell)))
+  #@(if (ref.is_null (local.get $representation))
+    (then ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $key))) :malformed-form))
+    (else (drop (call $natural-count (local.get $key)))))
+  #@(local.get $key) #@(local.get $representation))
+
 (define-runtime-function $direct-function
     (($function :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($mode i32)) (:object)
+  (:locals ($key :nullable-object) ($representation :nullable-object))
   (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 21)) :malformed-form)
   (wat-fail-when #@(i32.ne (call $tag (local.get $function)) (i32.const 8)) :malformed-form)
   #@(if (i32.eq (local.get $mode) (i32.const 20))
@@ -328,11 +358,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (i32.const 0) (f64.const 1) (ref.null $digits)
         (ref.null eq) (ref.null eq) (ref.null eq)
         (local.get $function) (local.get $slot) (local.get $mode)))))
+  #@(if (i32.le_u (local.get $mode) (i32.const 1))
+    (then (call $structure-access-metadata (local.get $class) (local.get $slot))
+      (local.set $representation) (local.set $key)))
   ;; Keep the callable itself: HIR and native functions do not share the
   ;; parameter/body/environment layout of an interpreted source closure.
   #@(struct.new $direct-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (struct.get $obj $f (ref.cast (ref $obj) (local.get $function))) (ref.null $digits)
-    (local.get $function) (ref.null eq) (ref.null eq)
+    (local.get $function) (local.get $key) (local.get $representation)
     (local.get $class) (local.get $slot) (local.get $mode)))
 
 (define-runtime-function $direct-function-call
@@ -430,8 +463,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (local.set $object (call $car (call $cdr (local.get $args)))))
     (else ,(wat-arity 1)
       (local.set $object (call $car (local.get $args)))))
-  #@(call $structure-access (local.get $object) (local.get $class)
-    (struct.get $direct-function $slot (local.get $function)) (local.get $value) (local.get $mode)))
+  #@(return_call $structure-accessor-call (local.get $function) (local.get $object) (local.get $value)))
+
+(define-runtime-function $structure-accessor-call
+    (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object)) (:nullable-object)
+  #@(return_call $structure-access-resolved (local.get $object)
+    (struct.get $direct-function $owner (local.get $function)) (struct.get $direct-function $slot (local.get $function))
+    (struct.get $obj $b (local.get $function)) (struct.get $obj $c (local.get $function))
+    (local.get $value) (struct.get $direct-function $mode (local.get $function))))
 
 (define-runtime-function $boa-plan-data
     (($class :nullable-object) ($plan :nullable-object)) ((ref $vector))
@@ -567,22 +606,26 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $structure-access
     (($object :nullable-object) ($class :nullable-object) ($slot :nullable-object)
      ($value :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($name :nullable-object) ($cell :nullable-object) ($type :nullable-object)
-           ($slots :nullable-object) ($effective :nullable-object))
-  #@(if (call $value-n (local.get $class))
+  (:locals ($key :nullable-object) ($representation :nullable-object))
+  #@(call $structure-access-metadata (local.get $class) (local.get $slot))
+  #@(local.set $representation) #@(local.set $key)
+  #@(return_call $structure-access-resolved (local.get $object) (local.get $class) (local.get $slot)
+    (local.get $key) (local.get $representation) (local.get $value) (local.get $write)))
+
+(define-runtime-function $structure-access-resolved
+    (($object :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($name :nullable-object)
+     ($representation :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
+  (:locals ($cell :nullable-object) ($type :nullable-object) ($slots :nullable-object) ($effective :nullable-object))
+  #@(if (i32.eqz (ref.is_null (local.get $representation)))
     (then
-      (local.set $type (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
-        ,(clos-library-reference :representation))))
       (if (local.get $write)
         (then (call $check-type (local.get $value)
           (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :type))))))
       (local.set $value (call $structure-sequence-element (local.get $object)
-        (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :location)))
+        (local.get $name)
         (local.get $value) (local.get $write)
-        (i32.eq (call $id (local.get $type)) (i32.const ,(runtime-symbol-id 'list)))))
+        (i32.eq (call $id (local.get $representation)) (i32.const ,(runtime-symbol-id 'list)))))
       (call $clear-values) (return (local.get $value))))
-  #@(local.set $name (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot)))
-    ,(clos-library-reference :name))))
   ;; Included structures share their inherited slots. Read the same storage
   ;; directly; writes use the child's effective slot type when it is refined.
   #@(if (i32.ne (call $tag (local.get $object)) (i32.const 23))
@@ -605,12 +648,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
                   (struct.get $obj $b (ref.cast (ref $obj) (local.get $effective))) ,(clos-library-reference :name))))
               (then (local.set $slot (local.get $effective)) (br $found)))
             (local.set $slots (call $cdr (local.get $slots))) (br $next)))))))
-  #@(local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name)))
   #@(if (local.get $write)
     (then
       (local.set $type (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot)))
         ,(clos-library-reference :type))))
       (call $check-type (local.get $value) (local.get $type))
+      ;; Type predicates can call Lisp. Resolve the current storage after checking.
+      (local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name)))
       ;; A BOA &AUX variable without an initializer leaves its slot unbound.
       ;; Its first assignment creates the cell, just as SLOT-VALUE does.
       (if (ref.is_null (local.get $cell))
@@ -619,6 +663,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))))
       (call $clear-values)
       (return (local.get $value))))
+  #@(local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name)))
   #@(local.set $value (call $car (local.get $cell)))
   #@(if (i32.or (ref.is_null (local.get $cell))
                  (ref.eq (local.get $value) (call $symbol-value ,(clos-library-reference '%unbound))))
@@ -649,7 +694,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (local.set $name (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :name))))
     (call $print-symbol (call $intern (call $symbol-name (local.get $name)) (global.get $keyword-package)))
     (call $emit-char (i32.const 32))
-    (local.set $value (call $structure-access (local.get $object) (local.get $class) (local.get $slot) (ref.null eq) (i32.const 0)))
+    (local.set $value (call $structure-access-resolved (local.get $object) (local.get $class) (local.get $slot)
+      (local.get $name) (ref.null eq) (ref.null eq) (i32.const 0)))
     (if (i32.or
         (i32.eqz (ref.is_null (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*print-escape*))))))
         (i32.eqz (ref.is_null (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*print-readably*)))))))
@@ -1386,7 +1432,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global $clos-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   ($direct-function) ($direct-function-call) ($boa-plan-data) ($boa-constructor-call)
   ($structure-sequence-element) ($typed-structure-p)
-  ($structure-access) ($print-structure-default) ($structure-copy) ($structure-make)
+  ($structure-access-metadata) ($structure-accessor-call) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($structure-copy) ($structure-make)
   ($put-funcallable-property) ($store-funcallable-property) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

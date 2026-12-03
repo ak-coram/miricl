@@ -1708,6 +1708,19 @@ the sign bit use the arbitrary-precision kernel. Fallback validates the
 destination, replacement and bytespec in order. It checks the live byte
 counts again before the kernel reads them after a possible poll.
 
+A DEFSTRUCT accessor retains its owner and effective slot descriptor. When
+creating the accessor, the runtime checks that the descriptor belongs to
+the owner's slot list. For an ordinary structure it records the slot name.
+For a typed structure it records the sequence representation and position.
+Fixed native calls and APPLY use this metadata from the selected callable.
+
+Ordinary readers look up the named value cell. A parent writer applied to
+a child checks the child's effective slot type. Writers look up the cell
+after the type check, so a user type predicate can initialize a previously
+absent BOA slot before the assignment completes. If the slot is still
+absent, the writer creates its cell. Typed accessors read and write the
+underlying list or vector, preserving sharing with sequence operations.
+
 Fixed native calls keep both the call and application checkpoints. After
 both checkpoints, a canonical builtin with admitted scalar operands
 returns one value without allocating an argument list or entering an

@@ -9878,7 +9878,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
     native-observe-raw-integer-operand native-observe-tail-candidates compiler-input-summary
     hir-assert-form hir-correctable-place-form hir-restart-options
     hir-condition-initializer hir-define-condition hir-restart-expression
-    hir-literal-counter-cells hir-bounded-integer-cells hir-literal-clock-cells
+    hir-literal-counter-cells hir-literal-clock-cells
     structure-info class-info method-info))
 
 (defparameter *native-compiler-seeds*

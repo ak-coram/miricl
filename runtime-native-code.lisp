@@ -3411,10 +3411,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $direct-function) (local.get $function-object))
     (then (if (i32.eq (struct.get $direct-function $mode
         (ref.cast (ref $direct-function) (local.get $function-object))) (i32.const 0))
-      (then (local.set $a (call $structure-access (local.get $a)
-        (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function-object)))
-        (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function-object)))
-        (ref.null eq) (i32.const 0)))
+      (then (local.set $a (call $structure-accessor-call
+        (ref.cast (ref $direct-function) (local.get $function-object)) (local.get $a) (ref.null eq)))
         (call $clear-values)
         (return (extern.convert_any (local.get $a)))))))
   ;; Uncommon functions and exceptional arguments share the complete call
@@ -3641,10 +3639,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $direct-function) (local.get $function-object))
     (then (if (i32.eq (struct.get $direct-function $mode
         (ref.cast (ref $direct-function) (local.get $function-object))) (i32.const 1))
-      (then (return (extern.convert_any (call $structure-access (local.get $b)
-        (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function-object)))
-        (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function-object)))
-        (local.get $a) (i32.const 1))))))))
+      (then (return (extern.convert_any (call $structure-accessor-call
+        (ref.cast (ref $direct-function) (local.get $function-object)) (local.get $b) (local.get $a))))))))
   ;; Specialized rank-one arrays retain their live dimension and backing.
   ;; SVREF's SIMPLE-VECTOR contract stays on its ordinary path.
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'aref)))
