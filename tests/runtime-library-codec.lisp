@@ -1,5 +1,13 @@
 ;;;; Bootstrap packing round trips through the production reader. Test exports
 ;;;; exist only in this temporary artifact, never in a distributed image.
+(let ((getter 'miricl-compiler::packing-fixture-value)
+      (runtime 'cl-user::packing-fixture-value))
+  (dolist (name (list getter (list 'setf getter)))
+    (assert (miricl::compiler-library-definition-p (list 'defun name nil) nil)))
+  (let ((form (list 'defun (list 'setf runtime) nil)))
+    (assert (not (miricl::compiler-library-definition-p form nil)))
+    (assert (miricl::compiler-library-definition-p form t))))
+
 (labels ((unpack-bytes (packed expected-size)
            ;; Independent reference reader for the byte envelope, before the
            ;; production Wasm reader reconstructs any Lisp source objects.

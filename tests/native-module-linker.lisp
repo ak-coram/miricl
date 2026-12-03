@@ -1,4 +1,12 @@
 ;;;; Exercise the production Common Lisp linker without a compiler bootstrap.
+(let ((cyclic (list :setf "VALUE")))
+  (setf (cddr cyclic) cyclic)
+  (dolist (key (list '(:setf 42) '(:other "VALUE") '(:setf . "VALUE") cyclic))
+    (let ((manifest (list (list (list "MIRICL-COMPILER" key 0)) nil nil nil)))
+      (assert (handler-case
+                  (progn (miricl::native-compiler-image-from-manifest manifest) nil)
+                (miricl-compiler::compiler-input-error () t))))))
+
 ;; A public HIR entry need not begin with its arity check. A long valid entry
 ;; must consume the scope proof budget before callers can repeatedly rescan it.
 (let* ((unit (miricl-compiler:compile-to-hir '(lambda () nil)))

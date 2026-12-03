@@ -584,32 +584,22 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   ;; REPL reloads can change an emitter or proof helper while kernel source
   ;; stays unchanged. Cache against the actual host definitions, not a build
   ;; timestamp, and discard old generations instead of retaining their code.
-  (list (fdefinition 'kernel-worker-wat) (fdefinition 'kernel-literal-plan)
-    (fdefinition 'thread-checkpoint-wat)
-    (fdefinition 'kernel-import-name)
-    (fdefinition 'kernel-closed-helper-unit) (fdefinition 'kernel-helper-group-wat)
-    (fdefinition 'kernel-link-helper-group)
-    (fdefinition 'kernel-fixed-imports)
-    (fdefinition 'kernel-fixed-callback-descriptor)
-    (fdefinition 'kernel-fixed-callback-facts)
-    (fdefinition 'kernel-fixed-callback-emitter)
-    (copy-tree (kernel-direct-adapters))
-    (fdefinition 'kernel-emit-native-module)
-    (when (fboundp 'miricl::native-fixed-primitive-entries)
-      (fdefinition 'miricl::native-fixed-primitive-entries))
-    (copy-tree (kernel-fixed-imports))
-    (fdefinition 'kernel-macroexpand-hook)
-    (macro-function 'miricl-runtime::map-fixed-list-body)
+  (list (copy-tree (kernel-direct-adapters)) (copy-tree (kernel-fixed-imports))
     (copy-tree miricl-compiler::*native-imports*)
-    ;; Portable passes remain active on the host. Track their definitions
-    ;; independently of which passes ship in the guest compiler.
-    (loop for name in (append miricl-compiler::*native-compiler-seeds*
-                             miricl-compiler::*native-compiler-cold-functions*
-                             '(miricl-compiler::native-op-liveness-lisp
-                               miricl-compiler::native-simplify-ops-lisp
-                               miricl-compiler::native-i32 miricl-compiler::native-fold-i32))
-          when (and (fboundp name) (not (macro-function name)))
-            collect (cons name (fdefinition name)))))
+    *bootstrap-loop-expander* *bootstrap-destructuring-expander* *bootstrap-macro-lambda-constructor*
+    (loop for name in '(miricl::%normalize-lambda miricl::native-fixed-primitive-entries miricl:wat-string)
+          when (fboundp name) collect (fdefinition name))
+    ;; Include the host-only passes, source adapters and generalized function
+    ;; names independently of which definitions ship in the guest compiler.
+    (let ((definitions nil))
+      (dolist (package-name '(:miricl-compiler :miricl-cross :miricl-runtime) definitions)
+        (let ((package (find-package package-name)))
+          (do-symbols (name package)
+            (when (eq (symbol-package name) package)
+              (when (fboundp name)
+                (push (cons name (or (macro-function name) (fdefinition name))) definitions))
+              (let ((setter (list 'setf name)))
+                (when (fboundp setter) (push (cons setter (fdefinition setter)) definitions))))))))))
 
 (defparameter *kernel-source-files*
   '("runtime-kernel-library.lisp" "runtime-character-kernels.lisp"

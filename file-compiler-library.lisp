@@ -626,6 +626,17 @@
           (file-position binary end))))
     t))
 
+(defun compile-file-pathname (input-file &key (output-file nil output-file-p) &allow-other-keys)
+  (let* ((input (merge-pathnames input-file))
+         (default (make-pathname :defaults input :type "wasm"
+                    :name (or (pathname-name input) (pathname-name *default-pathname-defaults*)))))
+    (if output-file-p
+        (let ((output (merge-pathnames output-file default)))
+          (make-pathname :defaults output
+            :name (or (pathname-name output) (pathname-name default))
+            :type (or (pathname-type output) (pathname-type default))))
+        default)))
+
 (defun compile-file (input-file &key (output-file nil outputp) (verbose *compile-verbose*) (print *compile-print*) (external-format :default)
                                    (block-compile miricl-compiler:*block-compile-default*) entry-points)
   (let ((miricl-compiler::*compiling-evaluation* t))

@@ -42,6 +42,7 @@ try {
     (asdf:initialize-source-registry '(:source-registry (:tree "/mcclim/") (:tree "/deps/") (:tree "/port/backend/") :ignore-inherited-configuration))
     (asdf:initialize-output-translations '(:output-translations (t "/cache/") :ignore-inherited-configuration))
     (defparameter *mcclim-original-load* (symbol-function 'load))
+    ${process.env.MCCLIM_TRACE ? '(defparameter *mcclim-top-form* nil)' : ''}
     (setf (symbol-function 'load) (lambda (file &rest args)
       (format t "~&Loading ~A~%" file) (finish-output)
       (handler-bind ((unbound-variable (lambda (c) (format t "~&Unbound: ~S in ~A~%" (cell-error-name c) file)))
@@ -53,14 +54,6 @@ try {
                 (let ((*print-length* 3) (*print-level* 3)) (format t "~&Source form: ~S~%" form))
                 (setq cl-user::*mcclim-top-form* form) (eval form))))
           (apply *mcclim-original-load* file args))` : '(apply *mcclim-original-load* file args)'})))
-    (defparameter *mcclim-top-form* nil)
-    (labels ((find-private (tree)
-               (cond ((and (symbolp tree) (string= (symbol-name tree) "%COMPILE-TOP-LEVEL")) tree)
-                     ((consp tree) (or (find-private (car tree)) (find-private (cdr tree)))))))
-      (let* ((symbol (find-private (function-lambda-expression #'compile-file)))
-             (original (symbol-function symbol)))
-        (setf (symbol-function symbol) (lambda (form &rest arguments)
-          (setq cl-user::*mcclim-top-form* form) (apply original form arguments)))))
     (values)`);
   const system = {silex: 'silex', core: 'clim-core', browser: 'mcclim-browser', demo: 'clim-examples'}[mode];
   if (process.env.MCCLIM_METHOD_TRACE) await evaluate(`
@@ -89,7 +82,9 @@ try {
   console.log(`McCLIM ${mode} loaded successfully.`);
 } catch (error) {
   console.error(error.message, error.output ?? '', error.backtrace ?? '');
-  try {console.error((await vm.evaluateAsync('(let ((*print-length* 100) (*print-level* 6)) (prin1 cl-user::*mcclim-top-form*) (values))', {eof: true})).output);} catch {}
+  if (process.env.MCCLIM_TRACE) {
+    try {console.error((await vm.evaluateAsync('(let ((*print-length* 100) (*print-level* 6)) (prin1 cl-user::*mcclim-top-form*) (values))', {eof: true})).output);} catch {}
+  }
   process.exitCode = 1;
 } finally {
   for (const name of cachedFiles) {

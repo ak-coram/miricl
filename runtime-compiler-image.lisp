@@ -31,12 +31,12 @@
                      (let ((name (defun-name form)))
                        (cond
                          ((atom form) form)
-                         ((and (member name names)
-                               (or (eq (symbol-package name) compiler-package)
+                         ((and (member name names :test #'equal)
+                               (or (eq (symbol-package (if (consp name) (second name) name)) compiler-package)
                                    ;; A plain private DEFUN installs only its
                                    ;; function and optional documentation.
                                    (and top-level (not (stringp (fourth form)))
-                                        (= 1 (count name *clos-library* :key #'defun-name))))) nil)
+                                        (= 1 (count name *clos-library* :key #'defun-name :test #'equal))))) nil)
                          ((eq (car form) 'let)
                           (list* 'let (second form) (remove nil (mapcar #'filter-form (cddr form)))))
                          (t form)))))
@@ -84,9 +84,13 @@
     (miricl-compiler::compiler-list-length records "native compiler records")
     (dolist (name names)
       (unless (and (= 3 (miricl-compiler::compiler-list-length name "native compiler name"))
-                   (stringp (second name)) (typep (third name) '(integer 0 2))
+                   (let ((key (second name)))
+                     (or (stringp key)
+                         (and (consp key) (= 2 (miricl-compiler::compiler-list-length key "native compiler setter"))
+                              (eq (first key) :setf) (stringp (second key)))))
+                   (typep (third name) '(integer 0 2))
                    (or (null (first name)) (and (stringp (first name)) (zerop (third name)))))
-        (native-link-fail name "expected a package, symbol name and symbol namespace")))
+        (native-link-fail name "expected a package, symbol name or (:SETF name), and symbol namespace")))
     (unless (= (length codes) (length roots))
       (native-link-fail manifest "module and literal-root counts differ"))
     (let ((graph (coerce records 'vector)))
@@ -116,9 +120,11 @@
            (compiler-package (find-package :miricl-compiler)))
       (list wat
             (append (loop for (package name) in names
+                          for setter = (consp name)
                           for symbol = (when (equal package "MIRICL-COMPILER")
-                                         (find-symbol name compiler-package))
-                          when (and symbol (eq (symbol-package symbol) compiler-package)) collect symbol)
+                                         (find-symbol (if setter (second name) name) compiler-package))
+                          when (and symbol (eq (symbol-package symbol) compiler-package))
+                            collect (if setter (list 'setf symbol) symbol))
                     ;; Only the local producer has checked its instantiated
                     ;; factory entries. Graphs with active records may run
                     ;; code before the factory has installed those entries.

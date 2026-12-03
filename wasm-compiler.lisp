@@ -9536,7 +9536,8 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-optimization-barriers* (hir-optimization-barriers unit))
          (factory (first *native-functions*))
          (*wasm-debug* (some (lambda (function) (>= (hir-function-debug-level function) 2)) *native-functions*))
-         (sealed (and (eq sealed-unit unit) (not *compiler-bootstrapping*) (not *wasm-debug*)
+         (sealed (and (eq sealed-unit unit) (not *wasm-debug*)
+                      (or (not *compiler-bootstrapping*) (eq unit *wasm-reference-image-unit*))
                       (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)))
          (primary-flow (multiple-value-list
                          (hir-primary-result-sources unit *wasm-optimization-barriers* (and sealed factory))))
@@ -9854,151 +9855,9 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
     miricl::%dispatch-cache-permitted-p miricl::%quote miricl::%coerce
     nreverse member (setf slot-value) (setf cdr)))
 
-(defparameter *native-compiler-cold-functions*
-  ;; Keep opt-in expansion machinery and rarely used source/report builders
-  ;; in the ordinary compiler library. Native admission wrappers avoid an
-  ;; interpreted call on the compact compiler's normal path. The image builder
-  ;; may compile these functions in its disposable bootstrap generation.
-  '(emit-native-i31-operand emit-native-i31-step-worker emit-native-i31-comparison-worker
-    native-tiered-unary native-tiered-source native-tiered-flow-update native-tiered-float-update
-    native-compute-tiered-comparisons native-compute-tiered-locals
-    emit-native-tiered-copy emit-native-tiered-small emit-native-tiered-i64
-    emit-native-tiered-materialize emit-native-tiered-classify emit-native-tiered-update
-    emit-native-tiered-instruction-worker emit-native-tiered-comparison-worker
-    emit-native-integer-flow-get emit-native-integer-flow-store emit-native-integer-flow-operand
-    native-ordinary-snapshot-p native-ordinary-snapshot-source
-
-    native-forward-return-source
-    native-plan-low-field-chain native-plan-literal-byte-extract
-    native-checked-loop-call-p native-checked-loop-edges native-checked-loop-induction native-plan-checked-loop-cells
-    native-vector-snapshot-region
-
-    native-epoch-poll-body
-    compilation-statistics-report publish-native-decision-statistics record-native-decision-statistic record-compilation-size
-    native-observe-raw-integer-operand native-observe-tail-candidates compiler-input-summary
-    hir-assert-form hir-correctable-place-form hir-restart-options
-    hir-condition-initializer hir-define-condition hir-restart-expression
-    hir-literal-counter-cells hir-literal-clock-cells
-    structure-info class-info method-info))
-
-(defparameter *native-compiler-seeds*
-  (remove-if (lambda (name) (member name *native-compiler-cold-functions*))
-  '(compiler-primitive record-compilation-statistic compilation-statistics-report
-                   standard-function-contract standard-function-name-p standard-function-property
-                   standard-function-result-type standard-function-result-count
-                   standard-function-predicate-type standard-function-list-path
-                   native-standard-function-name-p native-standard-operation native-packed-map-p native-search-list-code native-list-path-code native-standard-effect-free-p
-                   wasm-byte wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section wasm-call
-                   native-signature-stack-effect wasm-remember-local wasm-get wasm-set wasm-integer wasm-local wasm-null wasm-gc wasm-as-object
-                   emit-native-tag-test
-                   ;; These small constructors and declaration readers are
-                   ;; exercised while compiling nearly every remaining kernel.
-                   compiler-input-summary compiler-input-fail compiler-type-specifier compiler-variable-name compiler-function-name
-                   compiler-lambda-list compiler-body compiler-source-form validate-hir-shapes
-                   hir-new-value hir-new-block hir-emit hir-terminate hir-single hir-multiple hir-nth-value hir-constant
-                   hir-clear-source
-                   ;; FASL loading and lazy application modules traverse these
-                   ;; checked boundaries too. Keep the complete debug-copy
-                   ;; path native, including the per-binding type traversal.
-                   validate-fasl-graph
-                   hir-code-error hir-debug-check-write pack-hir-blocks unpack-hir-blocks copy-hir-debug-info copy-hir-debug-sites copy-hir-debug-type copy-hir-debug-type-checked copy-hir-parameters
-                   read-hir-code-instruction validate-hir-code copy-hir-code verify-hir-code-operands
-                   verify-hir-code-dominance hir-code-to-unit hir-code-to-unit-checked
-                   hir-special-p hir-declarations hir-intersect-types hir-type-environment hir-bound-type-environment hir-declared-argument-types
-                   native-optimization-level native-size-policy native-debug-level native-safety-level hir-note-optimization-policy hir-inline-limit
-                   native-canonical-builtin-code native-special-header-mask native-cons-layout emit-native-object-types wasm-literal wasm-list wasm-arguments
-                   native-active-branch-test native-inline-binary-bit-p native-removable-p native-live-inputs native-direct-cells native-forward-blocks native-reachable-blocks native-loop-region-order native-loop-plan native-live-values native-local-layout native-single-calls native-secondary-uses native-full-groups native-proven-truth native-proof-reachable-blocks native-scalar-groups native-plan-branch-tests native-stable-predicate-p native-predicate-source native-predicate-key native-plan-cons-forwarding native-plan-predicate-reuse native-predicate-aliases native-block-targets native-single-return-target-p
-                   native-argument-usage native-primary-functions native-plan-argument-usages native-call-usage emit-native-call-operands emit-native-packet-operands
-                   native-reference-value-p emit-native-reference-edge native-reference-expression native-reference-leaf native-reference-policy-p native-image-reference-targets native-plan-reference-calls native-reference-body native-reference-edges-valid-p
-                   native-direct-workers native-direct-worker-body native-optimize-typed-body native-direct-wrapper native-boxed-result-worker native-direct-fallback native-direct-relocations
-                   native-simple-body-p native-simple-callee-p native-multiple-result-functions native-multiple-result-bodies native-local-call-functions emit-native-local-call
-                   native-named-call-p native-named-call-mode native-named-single-call-p native-plan-named-call-sites native-named-single-result-p native-named-worker-protocol-p native-named-worker-edges-valid-p native-scoped-call-functions native-scoped-call-target native-scoped-call-sites-p emit-native-call-frame-enter emit-native-call-frame-leave emit-native-scoped-call
-                   native-no-prefix-apply-p native-captured-call-kind native-fixed-capture-projections native-captured-result-groups emit-native-captured-test emit-native-captured-list
-                   native-counted-result-return-p
-                   native-result-signature emit-native-result emit-native-results native-local-result-groups native-call-frame-elidable-p native-multiple-call-count emit-native-multiple-call
-                   emit-native-fixed-value-call emit-native-fixed-call native-type-integer-width native-compute-integer-width native-integer-width emit-native-integer-box
-                   emit-native-unboxed-integer native-integer-result-fits-p native-inline-shift-opcode native-inline-nonnegative-division-opcode native-inline-integer-opcode emit-native-integer-chain emit-native-inline-integer native-i31-literal emit-native-i31-operand native-binary-bit-name-p emit-native-literal-bit emit-native-i31-step emit-native-i31-comparison emit-native-integer-call
-                   native-simple-vector-value-p native-list-value-p native-vector-call-width emit-native-vector-access emit-native-vector-call emit-native-list-call emit-native-character-call
-                   native-plan-inline-simple native-plan-dynamic-rests native-store-snapshot-local emit-native-store-local-check native-store-value-admitted-p native-plan-cons-observations native-cell-storage-roots native-plan-checked-integer-copies native-checked-integer-plans native-checked-integer-live-uses native-plan-declared-integer-guards native-exact-shift-count native-plan-proven-integers native-plan-proven-predicate emit-native-proven-predicate emit-native-proven-predicate-effects emit-native-checked-number-predicate emit-native-endp-miss emit-native-endp-effects native-plan-proven-integer-arithmetic emit-native-proven-integer-arithmetic native-plan-proven-integer-comparisons emit-native-proven-integer-operand emit-native-proven-integer-comparison
-                   native-plan-character-code-fusion native-keep-shared-references native-plan-inline-vectors emit-native-inline-vector
-                   native-tail-forward-p native-tail-environment-p native-tail-calls native-known-callee emit-native-tail-builtin emit-native-tail-call
-                   native-fixed-arity native-worker-width emit-native-wide-tail-call native-proven-shift-result-p native-immediate-integer-result-p native-canonical-integer-result-p native-raw-aref-index native-scalar-call-name native-raw-array-store-p native-raw-array-store
-                   emit-native-snapshot-arithmetic emit-native-snapshot-literal-field
-                   emit-native-snapshot-mask emit-native-snapshot-bit-measure emit-native-scalar-snapshot
-                   native-float-call-op native-float-precision native-scalar-pair-plans emit-native-scalar-pair
-                   emit-native-character-code-at emit-native-canonical-integer-box emit-native-raw-result-box emit-native-raw-result-store emit-native-unused-context emit-native-restore native-record-checked-integer-use emit-native-instruction emit-native-jump-value native-dispatch-targets native-block-label-depths emit-native-dispatch-target emit-native-jump emit-native-endp-edge emit-native-condition emit-native-branch emit-native-return emit-native-throw emit-native-block-return emit-native-forward
-
-                   native-structured-target-depth emit-native-structured-jump emit-native-structured-region
-                   hir-capture hir-cell-for-binding
-                   hir-value-type-at hir-type-equal-p hir-integer-interval hir-integer-bounds hir-nominal-type-mask hir-disjoint-type-mask hir-type-proves-p hir-type-join hir-widen-integer-interval hir-type-restrict hir-constant-type hir-type-cell
-                   hir-type-without-null hir-copy-source hir-type-truth-premise hir-type-branch-guards
-                   hir-standard-property-negative-p hir-inline-primitive hir-primary-result-sources hir-primary-result-facts hir-standard-operation-leaf hir-standard-operations hir-primary-constant hir-literal-list-cells hir-literal-counter-cells hir-bounded-integer-cells hir-literal-clock-cells hir-symbolic-target-type-p hir-typep-result-type hir-literal-byte-field-chain hir-literal-byte-field-use-index hir-literal-byte-field-type hir-integer-identity hir-integer-branch-type hir-integer-comparison-branch-type hir-integer-predicate-type hir-integer-comparison-type hir-integer-bit-measure-type hir-inline-result-type infer-hir-types infer-hir-types-checked hir-primary-flow hir-local-callee-flow hir-result-callee hir-result-callees hir-result-arities-checked
-                   hir-dispatch-candidate
-                   hir-forward-blocks hir-optimization-barriers hir-private-cells hir-copy-instruction hir-forward-private-cells
-                   hir-constant-fact hir-constant-join hir-update-constant hir-constant-edge hir-propagate-constants hir-simplify-cfg hir-tail-pair-p hir-share-branch-tails hir-refresh-predecessors optimize-hir-checked optimize-hir
-                   hir-lexical-function-entry hir-inline-environment hir-function-result-type hir-inline-size hir-inline-cost hir-inline-candidate hir-inline-prepared-body-p hir-inline-body hir-shadow-specials
-                   compiler-source-policy native-entry-sections
-                   hir-bind-value hir-read-variable hir-write-variable hir-function-reference hir-direct-function-reference
-                   hir-small-membership hir-membership-branches hir-stable-list-loop hir-owned-list-call hir-call-arguments hir-literal-apply-form hir-case-form hir-macro-environment hir-assert-form
-                   hir-expand-parallel-places hir-expand-arithmetic-step hir-restart-options hir-correctable-place-form
-                   hir-condition-initializer hir-define-condition hir-restart-expression hir-control-form verify-hir verify-hir-contents
-                   native-inline-constants native-loop-literals native-loop-dominates-p native-hoist-source native-hoist-width native-hoist-type native-hoist-immediate-result-p native-plan-loop-hoists native-finalize-loop-hoists emit-native-invariant-value emit-native-hoisted-primitive native-tiered-unary native-tiered-source native-plan-tiered-counters native-plan-tiered-comparisons
-                   native-compute-tiered-counters native-assign-tiered-locals emit-native-tiered-copy emit-native-tiered-small emit-native-tiered-i64
-                   emit-native-tiered-materialize emit-native-tiered-classify emit-native-tiered-update
-                   emit-native-tiered-instruction emit-native-tiered-comparison
-                   native-plan-vector-snapshots
-                   emit-native-vector-snapshot-prefix emit-native-vector-snapshot-mode
-                   emit-native-vector-snapshot-comparison emit-native-vector-snapshot-operation
-                   native-snapshot-masks native-snapshot-operand native-snapshot-bit-measure native-snapshot-integer-operation native-snapshot-literal-field
-
-                   native-plan-unboxed-arguments native-plan-unboxed-cell-values native-snapshot-source native-unboxed-join-input-p native-plan-unboxed-join native-plan-unboxed-single-edges native-plan-unboxed-values native-checked-integer-bound-root native-plan-unboxed-checked-copies native-function-plan emit-native-function-body emit-native-function-body-checked emit-native-function native-literal-groups native-function-indices native-coalesce-bodies native-relocate-body native-order-bodies emit-native-bodies native-type-roots emit-native-module-with-results emit-native-module-checked emit-native-module
-                   hir-body hir-close hir-local-macros-form hir-lambda
-                   hir-tagbody-form hir-setq-form hir-local-functions-form
-                   hir-multiple-value-bind-form hir-block-form hir-simple-restart-form
-                   hir-restart-signal-form hir-symbol-iterate-form hir-while-form
-                   hir-multiple-value-call-form hir-return-from-form
-                   hir-body-declaration-base hir-body-macro-context hir-literal-membership hir-application-form hir-recursive-form hir-form lower-source-to-hir compile-source-hir compile-to-hir compile-module-to-hir compile-native-module
-                   make-native-op make-native-flow native-read-uleb native-read-sleb native-read-ops native-read-ops-portable native-op-target native-control-matches native-op-flow native-liveness-blocks native-op-liveness native-op-stack native-scalar-call-effects native-stackify-ops native-stackify-ops-lisp native-coalesce-ops native-forward-locals native-result-blocks native-fold-locals native-optimize-body
-                   ;; Compile larger size passes after the frontend and emitter.
-                   native-clean-scopes native-simplify-ops native-literal-unary-box-p native-fuse-literal-functions native-prune-module native-sink-mask-checkpoints native-mask-checkpoint-bodies native-epoch-poll-bodies native-outline-result native-outline-match-region native-outline-region native-outline-site native-outline-code native-outline-bodies
-                   symbol-key function-key literal-initializer-p static-type-form-p structure-info class-info method-info
-                   definition-info namespace reachability-case-clauses form-written-variables form-references
-                   miricl::%normalize-lambda-1 miricl::%normalize-lambda
-                   miricl::%compile-place-form miricl::%compile-parallel-places miricl::%compile-loop-collector
-                   miricl::%body-declaration-environment miricl::%declaration-environment
-                   miricl::%compile-forms miricl::%compile-body miricl::%compile-lambda-parts
-                   miricl::%compile-lambda-form miricl::%compile-closure miricl::%compile-bindings
-                   miricl::%compile-local-functions miricl::%expand-backquote miricl::%compile-backquote
-                   miricl::%compile-option-function miricl::%compile-condition miricl::%compile-recursive-form miricl::%compile-form
-                   miricl::%file-lexical-name miricl::%file-lexical-specials miricl::%file-lexical-bind
-                   miricl::%file-lexical-reference miricl::%file-code-cons miricl::%file-lexical-forms
-                   miricl::%file-lexical-function miricl::%file-lexical-call miricl::%file-lexical-form
-                   miricl::%fasl-reference miricl::%fasl-dump
-                   miricl::%fasl-initialize miricl::%fasl-object-slow miricl::%fasl-finish-initializations
-                   miricl::%execute-fasl-initializer
-                   ;; Cached generic dispatch still executes method plans and
-                   ;; CALL-NEXT-METHOD continuations on every invocation.
-                   ;; Keep those shared paths native alongside the compiler.
-                   miricl::%effective-call miricl::%around-plan miricl::%call-next miricl::%make-effective-function miricl::%invoke-effective
-                   ;; Allocation and protocol introspection select methods too,
-                   ;; independently of the executable generic-call cache.
-                   miricl::%compute-applicable miricl::%applicable miricl::%specializer-matches
-                   miricl::%more-specific miricl::%insert-method
-                   miricl::%lambda-profile miricl::%dispatch-key miricl::%key-equal
-                   miricl::%required miricl::%instancep miricl::%subclassp
-                   miricl::%keyword
-                   find-class
-                   ;; Externalizing large constant graphs repeatedly uses
-                   ;; these shared slot and load-form operations.
-                   miricl::%slot-cell miricl::%cpl make-load-form-saving-slots
-                   compile-native compile-native-source record-edges pool-record-less-p layout-records compact-unit compile-linker ensure-compiler compile-compiler
-                   ;; Traverse large initializer and literal graphs natively.
-                   prepare-native-unit native-unit-records compile-native-bundle
-                   hir-code-parameters hir-code-name hir-code-debug-info hir-code-cell-aliases hir-code-register hir-code-single-calls
-                   hir-code-scope-aliases
-                   emit-hir-code emit-hir-code-checked hir-unit-function compile-native-hir)))
-
-(defvar *native-compiler-functions* (make-hash-table :test 'eq))
+(defvar *native-compiler-seeds* nil
+  "Ordered names of compiler definitions selected when packing the guest library.")
+(defvar *native-compiler-functions* (make-hash-table :test 'equal))
 (defparameter *native-compiler-blocks*
   ;; Each block starts at its first seed. Only its own definitions are sealed;
   ;; calls into later bootstrap stages retain their global bindings. The
@@ -10055,10 +9914,13 @@ This does not change the policy for compiling application bodies."
   ;; Bootstrap uses the ordinary optimization policy. Only recursion into
   ;; ENSURE-COMPILER is suppressed while its own kernels are being compiled.
   (let ((*compiler-bootstrapping* t) (installed nil) (unsupported nil))
-    (dolist (name *native-compiler-seeds*)
+    ;; Compile the small bootstrap blocks first so the first members can use
+    ;; their module path independently of the order of the library files.
+    (dolist (name (remove-duplicates (append (mapcar #'car *native-compiler-blocks*) *native-compiler-seeds*)
+                                     :from-end t :test #'equal))
       (unless (gethash name *native-compiler-functions*)
         (handler-case
-            (let* ((block (assoc name *native-compiler-blocks*))
+            (let* ((block (assoc name *native-compiler-blocks* :test #'equal))
                    ;; Packed HIR kernels need no retained source. Keep their
                    ;; existing individual bootstrap path when a source block
                    ;; cannot be reconstructed in its entirety.
@@ -10073,15 +9935,15 @@ This does not change the policy for compiling application bodies."
                     ;; Publish the complete block only after compilation and
                     ;; factory invocation succeed.
                     (dolist (entry functions)
-                      (setf (symbol-function (car entry)) (cdr entry)
+                      (setf (fdefinition (car entry)) (cdr entry)
                             (gethash (car entry) *native-compiler-functions*) t)))
                   (let* ((original (compiler-function-source name))
                          (source (and original (compiler-source-policy original)))
-                         (code (unless source (compiler-primitive 43 (symbol-function name))))
+                         (code (unless source (compiler-primitive 43 (fdefinition name))))
                          (function (cond (code (compile-native-hir code :name name))
                                          (source (compile-native source :name name))
                                          (t (error "Missing compiler bootstrap code for ~S." name)))))
-                    (setf (symbol-function name) function (gethash name *native-compiler-functions*) t))))
+                    (setf (fdefinition name) function (gethash name *native-compiler-functions*) t))))
           (error (condition) (push (list name (princ-to-string condition)) unsupported))))
       (when (gethash name *native-compiler-functions*) (push name installed)))
     (unless unsupported

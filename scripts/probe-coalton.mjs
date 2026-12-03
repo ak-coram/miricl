@@ -102,14 +102,6 @@ try {
     (js:define-import coalton-build-event ("coaltonBuild" "event") (:string :string) :void)
     (defparameter *coalton-original-compile* (symbol-function 'compile-file))
     (defparameter *coalton-original-load* (symbol-function 'load))
-    (defparameter *coalton-top-form* nil)
-    (labels ((find-private (tree name)
-               (cond ((and (symbolp tree) (string= (symbol-name tree) name)) tree)
-                     ((consp tree) (or (find-private (car tree) name) (find-private (cdr tree) name))))))
-      (let* ((symbol (find-private (function-lambda-expression #'compile-file) "%COMPILE-TOP-LEVEL"))
-             (original (symbol-function symbol)))
-        (setf (symbol-function symbol) (lambda (form &rest args)
-          (setq cl-user::*coalton-top-form* form) (apply original form args)))))
     (setf (symbol-function 'compile-file) (lambda (file &rest args)
       (let ((name (namestring file)))
         (coalton-build-event "compile" name)
@@ -170,7 +162,6 @@ try {
 } catch (error) {
   report.passed = false; report.stage = stage;
   report.failure = {message: error.message, output: error.output, backtrace: error.backtrace};
-  try { report.form = (await vm.evaluateAsync('(let ((*print-length* 30) (*print-level* 8)) (write *coalton-top-form* :readably nil))', {eof: true})).output; } catch {}
   try {report.readerDiagnostic = (await vm.evaluateAsync(`
     (cl:in-package :cl-user)
     (format t "Features: ~S~%" *features*)

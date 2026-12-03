@@ -16,10 +16,7 @@
     ;; The first native compiler is disposable. Favor its execution speed,
     ;; then restore the original policy before emitting the saved source corpus
     ;; for shipping. SAFETY, DEBUG and COMPILATION-SPEED keep their contracts.
-    (let ((policy (compiler-primitive 52 nil))
-          ;; Cold helpers stay interpreted in the shipped compiler, while the
-          ;; disposable bootstrap can use them natively for speed-oriented work.
-          (*native-compiler-seeds* (append *native-compiler-seeds* *native-compiler-cold-functions*)))
+    (let ((policy (compiler-primitive 52 nil)))
       (unwind-protect
           (progn
             (proclaim '(optimize (speed 3) (space 1)))
@@ -53,10 +50,10 @@
                  (definitions
                    (mapcar (lambda (entry) (list* 'defun (first entry) (cdr (second entry)))) sources))
                  (*hir-grouped-module-definitions* (and (eq sources *image-sources*) definitions))
-                 (unit (compile-module-to-hir definitions :inline nil)))
+                 (unit (compile-module-to-hir definitions :inline (eq sources *image-sources*))))
             (multiple-value-bind (code literals)
                 (let ((*wasm-reference-image-unit* (and (eq sources *image-sources*) unit)))
-                  (emit-native-module-checked unit nil))
+                  (emit-native-module-checked unit nil t nil *wasm-reference-image-unit*))
               ;; One factory shares the module's literals and closes over its
               ;; internal function bindings. Runtime startup recreates the
               ;; same entries from the retained literal graph.
@@ -72,9 +69,12 @@
                     ;; symbol domains as the factory's FASL literals.
                     (setf names
                       (mapcar (lambda (name)
-                                (let ((package (symbol-package name)))
-                                  (list (and package (package-name package)) (symbol-name name)
-                                        (if package 0 (compiler-primitive 9 name)))))
+                                (let* ((symbol (if (consp name) (second name) name))
+                                       (package (symbol-package symbol))
+                                       (text (symbol-name symbol)))
+                                  (list (and package (package-name package))
+                                        (if (consp name) (list :setf text) text)
+                                        (if package 0 (compiler-primitive 9 symbol)))))
                               entry-names)))))
               (unless (= 42 (funcall (compile-native '(lambda (x) (+ x 2))) 40))
                 (error "Module-compiled compiler failed its compilation check"))

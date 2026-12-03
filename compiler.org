@@ -48,18 +48,26 @@ Bootstrap starts the compiler interpreted inside Wasm. It compiles its
 kernels and definitions to obtain a disposable native compiler, using a
 speed-oriented policy for that stage. After restoring the original policy,
 the native compiler emits a sealed shipping payload from the saved source
-corpus. =*native-compiler-seeds*= identifies its native definitions.
+corpus. The image builder derives =*native-compiler-seeds*= from the ordinary
+DEFUNs in the packaged compiler sources. The corpus includes the shared Lisp
+entry points for evaluation, file compilation and disassembly. Runtime-provided
+definitions keep their native implementations, and generated structure
+operations keep their descriptors. The sealed compiler group admits lexical
+inlining under the caller's growth policy. Each compiler function retains a
+callable entry for use outside the group. Ordinary names and SETF names
+identify their respective function bindings throughout installation.
+
 The main startup factory builds closures in the sealed group and pairs
 them with a literal vector of names in entry order. It returns fresh
 binding pairs for installation. The bootstrap checks their order and
 identity before recording their symbol namespaces. For passive startup
 graphs, the host uses these entries to omit source for private file
 preparation and FASL writing helpers that run after installation.
-=*native-compiler-cold-functions*= identifies opt-in planning, portable pass
-and infrequently used helpers retained in the interpreted library. Shared
-Wasm kernels serve common passes in the shipped compiler. =ensure-compiler=
-coordinates preparation and records failure or completion without reentering
-bootstrap. Explicit interpreted mode keeps live source definitions usable.
+Shared Wasm kernels serve common passes in the shipped compiler. Each separate
+runtime singleton module retains live calls to private functions outside it.
+=ensure-compiler= coordinates preparation and records failure or completion
+without reentering bootstrap. Explicit interpreted mode keeps live source
+definitions usable.
 
 ** Frontend, ownership and policy
 
@@ -339,17 +347,19 @@ bindings, declarations, SAFETY and DEBUG. INLINE encourages bounded
 expansion, NOTINLINE requires out-of-line calls, and =:inline nil= disables
 automatic module inlining. The bounded estimator uses residual calls,
 arguments, result traffic, literals and adapters, and can discard an IF arm
-under narrow literal facts. It approximates encoded growth while assuming
-the original out-of-line body remains. It declines opaque forms and does
-not expand macros or run user code. Whole-function policy summaries also
-let a local speed-oriented region veto Wasm outlining.
+under narrow literal facts. Leading declarations count toward the syntax
+work budget. The estimator models the executable body under its declarations
+and assumes the original out-of-line body remains. It declines opaque forms
+and does not expand macros or run user code. Whole-function policy summaries
+also let a local speed-oriented region veto Wasm outlining.
 
 Prepared file calls use their resolved lexical bindings for inlining and
 retain their definition-time macro decisions. File block compilation enables
 automatic small-function inlining for the definitions collected in its outer
 LABELS group. Ordinary compilation also considers bounded lexical expansion
-when SPEED exceeds SPACE. Its entry checkpoint follows operand evaluation
-and precedes callee bindings. For a resolved fallthrough expression with
+when SPEED exceeds SPACE. Lexical expansion, including explicit INLINE,
+preserves the entry checkpoint after operand evaluation and before callee
+bindings. For a resolved fallthrough expression with
 no reference to the implicit block, this expansion lets callers use the
 expression's original SSA result. Other expansions keep the callee's block
 scope. The estimator counts fallthrough forms where it can determine their

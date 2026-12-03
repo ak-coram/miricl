@@ -387,35 +387,41 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              (setq result (hir-intersect-types result (hir-function-result-type part))))))
         (t t)))
 
-(defun hir-inline-size (form limit)
+(defun hir-inline-size (forms limit)
   (declare (type fixnum limit))
-  ;; Bound original syntax, including dead arms, independently of growth.
-  ;; PLAIN admits only syntax whose residual cost we model, which also cannot
-  ;; assign or capture parameter cells. Macro lookup never runs its expander.
-  (let ((work form) (size 0) (plain (null *hir-macro-context*)))
-    (declare (type fixnum size) (type list work))
-    (loop while work do
-      (let ((next (pop work)))
-        (incf size) (incf *hir-inline-work*)
-        (when (or (> size limit) (> *hir-inline-work* (hir-inline-limit :work)))
-          (return-from hir-inline-size nil))
-        (when (consp next)
-          (let ((operator (car next)))
-            (unless (or (member operator '(quote if progn the values declare))
-                        (and (eq operator 'block) (consp (cdr next)) (symbolp (second next)))
-                        (and (symbolp operator) (<= (length (symbol-name operator)) 64)
-                             (not (special-operator-p operator))
-                             (or (not (macro-function operator))
-                                 (eql (compiler-primitive 8 next) 1))))
-              (setq plain nil))
-            (unless (eq operator 'quote)
-              (loop for tail = next then (cdr tail) while (consp tail) do
-                ;; Charge allocation/traversal before queuing a wide form.
-                (when (or (> (incf size) limit)
-                          (> (incf *hir-inline-work*) (hir-inline-limit :work)))
-                  (return-from hir-inline-size nil))
-                (push (car tail) work)
-                finally (when tail (setq plain nil))))))))
+  ;; Bound original syntax, including declarations and dead arms. Declaration
+  ;; data (such as a SETF function name) is never an executable call. The
+  ;; ordinary declaration splitter still determines the callee's environment.
+  (let ((size 0) (plain (null *hir-macro-context*)) (prefix t) (documentation t))
+    (declare (type fixnum size))
+    (loop for tail on forms for form = (car tail) do
+      (let* ((data (and prefix
+                        (cond ((and documentation (stringp form) (cdr tail))
+                               (setq documentation nil) t)
+                              ((and (consp form) (eq (car form) 'declare)) t))))
+             (work (list form)))
+        (unless data (setq prefix nil))
+        (loop while work for next = (pop work) do
+          (incf size) (incf *hir-inline-work*)
+          (when (or (> size limit) (> *hir-inline-work* (hir-inline-limit :work)))
+            (return-from hir-inline-size nil))
+          (when (consp next)
+            (let ((operator (car next)))
+              (unless (or data (member operator '(quote if progn the values))
+                          (and (eq operator 'block) (consp (cdr next)) (symbolp (second next)))
+                          (and (symbolp operator) (<= (length (symbol-name operator)) 64)
+                               (not (special-operator-p operator))
+                               (or (not (macro-function operator))
+                                   (eql (compiler-primitive 8 next) 1))))
+                (setq plain nil))
+              (when (or data (not (eq operator 'quote)))
+                (loop for rest = next then (cdr rest) while (consp rest) do
+                  ;; Charge allocation/traversal before queuing a wide form.
+                  (when (or (> (incf size) limit)
+                            (> (incf *hir-inline-work*) (hir-inline-limit :work)))
+                    (return-from hir-inline-size nil))
+                  (push (car rest) work)
+                  finally (when (and rest (not data)) (setq plain nil)))))))))
     (values size plain)))
 
 (defun hir-inline-cost (form constants depth)
@@ -536,6 +542,11 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                            (member form *hir-source-path* :test #'eq))
                      (return-from decline :recursive-expansion))
                    (multiple-value-bind (body specials) (hir-declarations (cddr definition) t)
+                     ;; Opaque declarations can change the macro environment
+                     ;; when the callee body is lowered. Its residual code is
+                     ;; unknown until the declaration handler has run.
+                     (when (and (consp (car body)) (eq (caar body) 'declare))
+                       (return-from decline :unsupported-syntax))
                      ;; The syntactic scan excludes transfers from the named
                      ;; block. Estimate its fallthrough body, but lower the
                      ;; original explicit block in HIR-INLINE-BODY.
@@ -611,10 +622,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (*hir-size-policy* (native-size-policy (cddr definition) (hir-local-size-policy info)))
          (*hir-inlining* (cons binding *hir-inlining*))
          (*hir-dynamic* *hir-dynamic*) (entry *hir-dynamic*))
-    ;; Dispatch polled after evaluating the arguments, before establishing
-    ;; the callee's dynamic bindings. Preserve that observation in the
-    ;; ordinary automatic expansion.
-    (when automatic (hir-emit :poll nil nil nil :control))
+    ;; Preserve the call's entry observation after argument evaluation and
+    ;; before establishing callee bindings. INLINE and growth policy govern
+    ;; expansion, independently of the scheduler's pending work.
+    (hir-emit :poll nil nil nil :control)
     (multiple-value-bind (body specials types policy) (hir-declarations (cddr definition) t)
       (loop for name in (second definition) for value in arguments do
         (setq variables (hir-bind-value name value variables specials)))

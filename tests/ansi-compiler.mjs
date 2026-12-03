@@ -4,15 +4,17 @@ export function installCompiler(vm) {
   const started = performance.now();
   const output = vm.evaluate(`(cl:progn (miricl-compiler::ensure-compiler)
     (cl:let ((installed miricl-compiler::*native-compiler-seeds*))
-    (cl:unless (cl:every (cl:lambda (name) (cl:member name installed))
-      '(miricl-compiler::hir-form miricl-compiler:compile-to-hir
-        miricl-compiler::emit-native-function miricl-compiler::emit-native-module
-        miricl-compiler:compile-native miricl-compiler::compile-compiler))
-      (cl:error "Compiler bootstrap did not install the frontend and backend."))
-    (cl:unless (cl:every (cl:lambda (name)
-        (cl:and (cl:compiled-function-p (cl:symbol-function name))
-                (cl:null (cl:function-lambda-expression (cl:symbol-function name))))) installed)
-      (cl:error "Compiler bootstrap left an interpreted compiler function."))
+    (cl:dolist (name '(miricl-compiler:compile-to-hir miricl-compiler:emit-native-module
+                       miricl-compiler::hir-bounded-integer-cells miricl-compiler::disassemble-native
+                       cl:compile cl:compile-file))
+      (cl:unless (cl:member name installed)
+        (cl:error "Compiler bootstrap omitted ~S from its native sources." name)))
+    (cl:dolist (name installed)
+      (cl:unless (cl:and (cl:gethash name miricl-compiler::*native-compiler-functions*)
+                         (cl:fboundp name)
+                         (cl:compiled-function-p (cl:fdefinition name))
+                         (cl:null (cl:function-lambda-expression (cl:fdefinition name))))
+        (cl:error "Compiler bootstrap left an interpreted compiler function: ~S." name)))
     (cl:format cl:t "~D~%" (cl:length installed)) (cl:values)))`, {eof: true}).output;
   const match = /^(\d+)\n$/.exec(output);
   if (!match || Number(match[1]) === 0) throw new Error(`Invalid compiler bootstrap result: ${output}`);

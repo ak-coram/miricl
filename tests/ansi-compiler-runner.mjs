@@ -43,8 +43,11 @@ for (const [name, run, options] of [['diagnostic', runFull, {records, sources}],
 // Reject invalid compiler state before RT hooks are installed, without a cold bootstrap.
 const vm = await Miricl.instantiate(fs.readFileSync(binary));
 try {
-  vm.evaluate(`(setq miricl-compiler:*compile-evaluations* nil)
-    (setf (symbol-function 'miricl-compiler::hir-form) (lambda (form) form))`);
+  vm.evaluate('(setq miricl-compiler:*compile-evaluations* nil)');
+  const setters = fs.readFileSync(new URL('./fixtures/compiler-setf-bootstrap.lisp', import.meta.url), 'utf8');
+  await vm.mountFile('/compiler-setf-bootstrap.lisp', setters);
+  assert.equal(vm.evaluate('(load "/compiler-setf-bootstrap.lisp")').output, 'T\n');
+  vm.evaluate("(setf (symbol-function 'miricl-compiler::hir-bounded-integer-cells) (lambda (unit) unit))");
   assert.throws(() => installCompiler(vm), /left an interpreted compiler function/);
   vm.evaluate('(setq miricl-compiler::*compiler-state* :failed)');
   assert.throws(() => installCompiler(vm), /Compiler bootstrap previously failed/);

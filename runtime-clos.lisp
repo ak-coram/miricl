@@ -151,13 +151,28 @@ Generate only source forms here; the compiler-free guest needs no contract table
         `(defsetf ,name (object) (value)
            (list 'progn (list ',writer ,parent value) value))))))
 
+(defparameter *compiler-shared-runtime-functions*
+  ;; These runtime paths are shared with the compiler and ship in its block.
+  '(%normalize-lambda-1 %normalize-lambda %body-declaration-environment %declaration-environment
+    %effective-call %around-plan %call-next %make-effective-function %invoke-effective
+    %compute-applicable %applicable %specializer-matches %more-specific %insert-method
+    %lambda-profile %dispatch-key %key-equal %required %instancep %subclassp %keyword find-class
+    %slot-cell %cpl make-load-form-saving-slots))
+
+(defun compiler-library-definition-p (form private)
+  (when (and (consp form) (eq (car form) 'defun))
+    (let* ((name (second form)) (symbol (if (consp name) (second name) name)))
+      (or private (eq (symbol-package symbol) (find-package :miricl-compiler))
+          (member name *compiler-shared-runtime-functions* :test #'equal)))))
+
 (defun read-clos-library (&optional (compiler t))
   ;; Record-macro expansion creates fresh lexical symbols. Keep their names
   ;; compact and independent of how much ASDF compiled before loading us.
   ;; GENSYM still creates distinct symbols throughout this library read.
   ;; The shared HIR frontend also serves the compiler-free image, where
   ;; diagnostic forms must lower away with their omitted statistics library.
-  (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler))
+  (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
+        (compiler-names nil) (private-names nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
                                   "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
     unless (and (not compiler)
@@ -254,6 +269,16 @@ Generate only source forms here; the compiler-free guest needs no contract table
                      '(defun miricl-compiler::read-binary-chunk (stream start end)
                         (%%compile 16 stream start end))))
                   (otherwise form)))))
+        ;; Collect the definitions the guest actually sees after native aliases
+        ;; and the host-only fallback bodies have been removed. Keep private
+        ;; symbols themselves so the packed source and factories share identity.
+        (when compiler
+          (let ((private (member file '("compiler-library.lisp" "file-compiler-library.lisp"
+                                        "evaluation-library.lisp" "interpreter-library.lisp") :test #'equal)))
+            (dolist (form forms)
+              (when (compiler-library-definition-p form private)
+                (if private (push (second form) private-names)
+                    (push (second form) compiler-names))))))
         ;; Establish the native package and symbol identities before DEFSTRUCT
         ;; generates accessors. Public exports are declared in PACKAGE.LISP.
         (when (member file '("thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
@@ -282,7 +307,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
                  (shadowing-import ',(remove-if-not
                    (lambda (symbol) (eq (symbol-package symbol) package)) symbols) package)
                  (export ',exports package))) forms)))
-        forms)))))
+        forms)) into library
+    finally (return
+              (if compiler
+                  (append library
+                    (list (lower-runtime-library
+                            `(setq miricl-compiler::*native-compiler-seeds*
+                                   ',(append (nreverse compiler-names) (nreverse private-names))))))
+                  library)))))
 (defparameter *clos-library* (read-clos-library))
 (defparameter *interpreter-library* (read-clos-library nil))
 (defun clos-library-symbols (forms)
