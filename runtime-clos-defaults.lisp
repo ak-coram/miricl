@@ -108,20 +108,20 @@
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-value)))
       (then
         (if (i32.or (ref.is_null (local.get $cell))
-              (ref.eq (call $car (local.get $cell)) (call $symbol-value ,(clos-library-reference '%unbound))))
+              (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker)))
           (then (return ,(clos-default-call 'slot-unbound
             (list #@(local.get $class) #@(local.get $object)
               (clos-default-call 'slot-definition-name (list #@(local.get $slot))))))))
         (local.set $result (call $car (local.get $cell))) (br $done)))
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-boundp)))
       (then (local.set $result (call $bool (i32.and (i32.eqz (ref.is_null (local.get $cell)))
-        (i32.eqz (ref.eq (call $car (local.get $cell)) (call $symbol-value ,(clos-library-reference '%unbound)))))))
+        (i32.eqz (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker))))))
         (br $done)))
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-makunbound)))
       (then
         (if (i32.eqz (ref.is_null (local.get $cell)))
           (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell))
-            (call $symbol-value ,(clos-library-reference '%unbound)))))
+            ,(clos-library-reference '%slot-unbound-marker))))
         (local.set $result (local.get $object)) (br $done)))
     (if (ref.is_null (local.get $cell))
       (then
@@ -157,7 +157,7 @@
           ,(clos-library-reference :instance))
       (then
         (local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
-        (local.set $pair (call $cons (call $symbol-value ,(clos-library-reference '%unbound)) (ref.null eq)))
+        (local.set $pair (call $cons ,(clos-library-reference '%slot-unbound-marker) (ref.null eq)))
         ;; A metaclass may reorder effective slots after locations were
         ;; assigned. Keep the ordinary protocol when ordinal indexing is
         ;; not justified by the stored locations.
@@ -569,7 +569,7 @@
                 (br_if $done (i32.eq (local.get $index) (struct.get $constructor-plan $count (local.get $plan))))
                 (local.set $cell (call $cons
                   (if (result (ref null eq)) (i32.and (struct.get $constructor-plan $mask (local.get $plan)) (i32.shl (i32.const 1) (local.get $index)))
-                    (then (local.get $value)) (else (call $symbol-value ,(clos-library-reference '%unbound)))) (ref.null eq)))
+                    (then (local.get $value)) (else ,(clos-library-reference '%slot-unbound-marker))) (ref.null eq)))
                 (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail))
                   (call $cons (array.get $objects (struct.get $constructor-plan $names (local.get $plan)) (local.get $index)) (local.get $cell)))
                 (array.set $objects (local.get $locations) (i32.add (local.get $index) (i32.const 1)) (local.get $cell))
@@ -796,7 +796,7 @@
         (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))
         (call $clear-values) (return (local.get $value))))
     (local.set $value (call $car (local.get $cell)))
-    (if (ref.eq (local.get $value) (call $symbol-value ,(clos-library-reference '%unbound)))
+    (if (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker))
       (then (local.set $value ,(clos-default-call 'slot-unbound
         (list (wat-fragment #@(array.get $objects (local.get $plan) (i32.const 1))) #@(local.get $object) #@(local.get $name))))))
     (call $clear-values) (return (local.get $value)))
@@ -837,7 +837,7 @@
       (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value)))
       (else
         (local.set $value (call $car (local.get $cell)))
-        (br_if $ordinary (ref.eq (local.get $value) (call $symbol-value ,(clos-library-reference '%unbound))))))
+        (br_if $ordinary (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))))
     (call $clear-values) (return (local.get $value)))
   #@(if (local.get $writer)
     (then (return ,(clos-default-call '%set-raw-instance-access-general

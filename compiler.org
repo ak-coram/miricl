@@ -1724,12 +1724,50 @@ the owner's slot list. For an ordinary structure it records the slot name.
 For a typed structure it records the sequence representation and position.
 Fixed native calls and APPLY use this metadata from the selected callable.
 
-Ordinary readers look up the named value cell. A parent writer applied to
-a child checks the child's effective slot type. Writers look up the cell
+An ordinary reader checks the receiver's physical header and structure
+tag before loading its class. An exact class match admits the read.
+An inherited read checks the actual class's precedence list, finalizing
+the class if necessary. Both cases look up the value by slot name and
+invoke SLOT-UNBOUND for an unbound slot. An ordinary structure retains
+its :INCLUDE overrides as direct slot declarations. Finalization keeps
+the inherited location and uses the most specific type and default.
+A parent writer checks the child's effective type and resolves it again
+if a predicate replaces the layout. Writers look up the cell
 after the type check, so a user type predicate can initialize a previously
 absent BOA slot before the assignment completes. If the slot is still
 absent, the writer creates its cell. Typed accessors read and write the
 underlying list or vector, preserving sharing with sequence operations.
+
+Generated structure predicates retain the defining class or the named
+sequence's representation, marker and position. Ordinary predicates test
+the receiver's actual class and its ancestry. Named list and vector
+predicates read the marker from the current sequence on each call.
+Native unary calls use the selected callable after the entry checkpoint,
+including when the caller captured the function before a redefinition.
+
+Simple positional BOA constructors record the argument position or
+default for each initialized slot. They evaluate the defaults in order
+before checking the slot types and building the instance. An installed
+constructor retains the slot names in binding order. If class
+finalization replaces the effective slots, the constructor uses those
+names to find the current descriptors. Keyword
+constructors look up the first occurrence of an initarg and distinguish
+a supplied NIL from an omitted argument. Structure and standard-object
+slot operations recognize unbound storage by the image's private marker.
+
+EQUALP compares ordinary structures of the same class by their
+corresponding effective slots. It walks aligned storage in order and
+looks up a slot by name when a sparse BOA constructor and later writes
+have placed it elsewhere. COPY-STRUCTURE and generated ordinary copiers
+copy the storage spine and share the slot values with the original
+instance. A parent copier checks membership and preserves the actual
+class and its descendant bindings. Typed copiers check the declared
+representation and use COPY-SEQ on the supplied sequence.
+
+Generated unary predicates and ordinary copiers retain their application
+frame on fixed native calls. Active scheduling or debugger evaluation
+uses ordinary application so pending interrupts can change the receiver
+before the predicate or copier observes it.
 
 Fixed native calls keep both the call and application checkpoints. After
 both checkpoints, a canonical builtin with admitted scalar operands

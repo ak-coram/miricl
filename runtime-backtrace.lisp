@@ -22,7 +22,10 @@
         (then
           (local.set $body (call $generic-property (local.get $function) ,(clos-library-reference :name)))
           (if (i32.eqz (ref.is_null (local.get $body))) (then (return (local.get $body))))))
-      (if (i32.eqz (local.get $id))
+      ;; Direct entries use B for accessor or predicate metadata. Only source
+      ;; closures carry the list of forms inspected for a named BLOCK here.
+      (if (i32.and (i32.eqz (local.get $id))
+                   (i32.eqz (ref.test (ref $direct-function) (local.get $function))))
         (then
           (local.set $body (struct.get $obj $b (ref.cast (ref $obj) (local.get $function))))
           (block $done (loop $declarations

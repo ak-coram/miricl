@@ -10,6 +10,19 @@ import {checkPollImports} from './soundness-poll-imports.mjs';
 import {checkScalarTransport} from './soundness-scalar-transport.mjs';
 import {genericMetadataFixture} from './generic-metadata-fixture.mjs';
 
+function lispFunction(instance, expression) {
+  const callback = instance.javascript.callback;
+  let function_;
+  instance.javascript.callback = function (value) {
+    function_ = value;
+    return callback.call(this, value);
+  };
+  try {instance.evaluate(`(js:callback ${expression}) (values)`, {eof: true});}
+  finally {instance.javascript.callback = callback;}
+  assert.ok(function_, 'The Lisp callback bridge supplied its function.');
+  return function_;
+}
+
 const image = await fs.readFile(process.argv[2] ?? 'miricl.wasm');
 const vm = await Miricl.instantiate(image);
 const evaluate = source => vm.evaluate(source, {eof: true}).output;
@@ -53,12 +66,17 @@ try {
                    (handler-case (progn (funcall (funcall maker (lambda () nil) owner plan 20) 1) nil)
                      (error () (recover)))))
           (and (reject class #())
-            (reject class (vector 1 slots #(:value :serial) #(-1 nil)))
-            (reject class (vector 1 slots #(:value) #(0)))
+            (reject class (vector 1 slots #(-1 nil)))
+            (reject class (vector 1 slots #(1 nil)))
+            (let ((bindings (vector nil 0)) (called nil))
+              (setf (svref bindings 0) (lambda ()
+                (setq called t) (setf (svref bindings 1) :invalid) 0))
+              (and (reject class (vector 1 slots bindings)) called))
+            (reject class (vector 1 slots #(0)))
             (let* ((bad-slots (list 3))
                    (forged (funcall allocate (class-of class)
                      (list :slots bad-slots :struct-initargs '(:value)))))
-              (reject forged (vector 1 bad-slots #(:value) #(0))))
+              (reject forged (vector 1 bad-slots #(0))))
             (recover))))`, {eof: true}).output, 'T\n');
       generated.evaluate(`(defgeneric soundness-shared-keyword (value &key marker))
         (defmethod soundness-shared-keyword ((value t) &key marker) (values value marker))
@@ -71,6 +89,19 @@ try {
       await generated.mountFile('/soundness-structure-writer.lisp',
         await fs.readFile(new URL('./soundness-structure-writer.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate('(load "/soundness-structure-writer.lisp")', {eof: true}).output, 'T\n');
+      const text = generated.javascript.makeText('slot');
+      const textType = generated.vm['core-object-type'](text);
+      const readText = Object.keys(generated.vm).find(name => name.startsWith(`core-read:${textType}:`));
+      const privateArray = generated.vm[readText](text)[3];
+      const invalidSlots = generated.vm['native-cons'](privateArray, null);
+      const checkMarker = lispFunction(generated, "#'cl-user::soundness-check-structure-marker");
+      assert.equal(generated.vm['native-call1'](checkMarker, invalidSlots), generated.javascript.true);
+      const checkSlots = lispFunction(generated, "#'cl-user::soundness-check-structure-slots");
+      assert.equal(generated.vm['native-call1'](checkSlots, invalidSlots), generated.javascript.true);
+      const checkCopy = lispFunction(generated, "#'cl-user::soundness-check-structure-copy");
+      const cons = generated.vm['native-cons'];
+      assert.equal(generated.vm['native-call2'](checkCopy, cons(null, privateArray), cons(null, invalidSlots)),
+        generated.javascript.true);
       await generated.mountFile('/soundness-reference-calls.lisp',
         await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate('(load "/soundness-reference-calls.lisp")', {eof: true}).output, 'T\n');
@@ -1253,18 +1284,7 @@ try {
 
   // Capture a Lisp function through the adapter's ordinary callback bridge,
   // then exercise the checked native boundary directly with foreign storage.
-  const packetFunction = expression => {
-    const callback = vm.javascript.callback;
-    let function_;
-    vm.javascript.callback = function (value) {
-      function_ = value;
-      return callback.call(this, value);
-    };
-    try {evaluate(`(js:callback ${expression}) (values)`);}
-    finally {vm.javascript.callback = callback;}
-    assert.ok(function_, 'The Lisp callback bridge supplied its function.');
-    return function_;
-  };
+  const packetFunction = expression => lispFunction(vm, expression);
   // The arithmetic callback ingress sees externrefs even when invoked by
   // a sealed mapper. A valid list can still contain a private GC array.
   const step = packetFunction("#'1+");

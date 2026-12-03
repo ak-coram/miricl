@@ -3275,9 +3275,31 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (select (i32.const -1) (i32.const 1) (local.get $subtract))))))))
   #@(return_call $native-call1-ordinary (local.get $function) (local.get $value)))
 
+(define-runtime-function $fixed-structure-apply
+    (($name :nullable-object) ($a :nullable-object) ($mode i32)) (externref)
+  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
+           ($handlers :nullable-object) ($restarts :nullable-object)
+           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
+           ($backtrace-frame :nullable-object) ($result :nullable-object))
+  ;; APPLY owns the debugger envelope and application checkpoint. Either can
+  ;; change live dispatch state. Otherwise the caller's admission is current.
+  #@(if (i32.or (global.get $thread-active) (global.get $debug-evaluating))
+    (then (return (extern.convert_any (call $native-primary-apply (local.get $name)
+      (call $cons (local.get $a) (ref.null eq)))))))
+  (wat-apply-frame
+    #@(if (result (ref null eq)) (i32.eqz (local.get $mode))
+      (then (call $structure-copy (local.get $a)))
+      (else (if (result (ref null eq)) (i32.eq (local.get $mode) (i32.const 22))
+        (then (call $structure-predicate-call (ref.cast (ref $direct-function) (local.get $name)) (local.get $a)))
+        (else (call $copy-structure-instance (local.get $a)
+          (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $name)))))))))
+  #@(call $clear-values)
+  #@(extern.convert_any))
+
 (define-runtime-function $native-call1-ordinary (($function externref) ($value externref)) (externref)
   (:locals ($a :nullable-object) ($function-object :nullable-object)
-           ($native-function (ref $native-function)) ($id i32))
+           ($native-function (ref $native-function)) ($reader (ref $direct-function)) ($id i32))
   #@(local.set $a (call $native-checked-value (local.get $value)))
   #@(local.set $function-object (call $native-checked-value (local.get $function)))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
@@ -3285,6 +3307,22 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (then (if (f64.eq (struct.get $obj $f
         (local.tee $native-function (ref.cast (ref $native-function) (local.get $function-object)))) (f64.const 3))
       (then ,(native-unary-apply-ready-wat)))))
+  ;; Check the selected callable after the checkpoint. Unary structure
+  ;; operations inspect the receiver's current class or sequence storage.
+  #@(drop (block $other (result (ref null eq))
+    (local.set $reader (br_on_cast_fail $other (ref null eq) (ref $direct-function) (local.get $function-object)))
+    (drop (br_if $other (local.get $reader) (struct.get $obj $n (local.get $reader))))
+    (drop (br_if $other (local.get $reader)
+      (i32.ne (i32.and (struct.get $obj $tag (local.get $reader)) (i32.const 63)) (i32.const 8))))
+    (if (i32.le_u (i32.sub (struct.get $direct-function $mode (local.get $reader)) (i32.const 22)) (i32.const 1))
+      (then (return_call $fixed-structure-apply (local.get $reader) (local.get $a)
+        (struct.get $direct-function $mode (local.get $reader)))))
+    (drop (br_if $other (local.get $reader) (struct.get $direct-function $mode (local.get $reader))))
+    (if (i32.eqz (ref.is_null (struct.get $obj $c (local.get $reader))))
+      (then (drop (call $tag (local.get $a)))))
+    (local.set $a (call $structure-accessor-call (local.get $reader) (local.get $a) (ref.null eq)))
+    (call $clear-values)
+    (return (extern.convert_any (local.get $a)))))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
   #@(if (i32.ne (local.get $id) (i32.const -1))
     (then (return_call $native-call1-leaf (local.get $function-object) (local.get $a) (local.get $id))))
@@ -3406,17 +3444,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call1-fallback
     (($function-object :nullable-object) ($a :nullable-object) ($id i32)) (externref)
   (:locals ($direct-result :nullable-object))
-  ;; DEFSTRUCT readers already carry their class and slot descriptor. Use
-  ;; the same checked access without constructing an APPLY argument list.
-  #@(if (ref.test (ref $direct-function) (local.get $function-object))
-    (then (if (i32.eq (struct.get $direct-function $mode
-        (ref.cast (ref $direct-function) (local.get $function-object))) (i32.const 0))
-      (then (local.set $a (call $structure-accessor-call
-        (ref.cast (ref $direct-function) (local.get $function-object)) (local.get $a) (ref.null eq)))
-        (call $clear-values)
-        (return (extern.convert_any (local.get $a)))))))
   ;; Uncommon functions and exceptional arguments share the complete call
   ;; path, including its backtrace, arity checks and dynamic cleanup.
+  #@(if (i32.eq (local.get $id) (i32.const ,(1- (+ +clos-primitive-base+ (clos-primitive-op '%%structure-copy)))))
+    (then (if (i32.eqz (ref.test (ref $native-function) (local.get $function-object)))
+      (then (return_call $fixed-structure-apply (local.get $function-object) (local.get $a) (i32.const 0))))))
   (wat-iterator-step-branch '(local.get $id)
     (runtime-wat-sequence
       #@(local.set $direct-result (call $fixed-iterator-apply (local.get $function-object) (local.get $a) (i32.const 0)))
@@ -4823,7 +4855,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
-  ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
+  ($fixed-structure-apply) ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
   ($native-small-binary) ($native-call0) ($native-call1) ($native-call1-ordinary) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4) ($native-call4-ready)
   ($native-rank2-direct-layout-p) ($native-rank2-result)

@@ -1,6 +1,7 @@
 ;;;; Guest Lisp, embedded as object literals; never evaluated by the host.
 ;;;; Private names are uninterned in the guest. Public MOP names use MIRICL-MOP.
-(defparameter %unbound (gensym))
+;; The native slot operations reference the same private symbol table entry.
+(defconstant %unbound '%slot-unbound-marker)
 ;; Optional Gray stream dispatcher and native generic-method recursion boundary.
 (defparameter %gray-dispatch nil)
 (defparameter %gray-native-call nil)
@@ -455,13 +456,21 @@
     (setf (%get slot :owner) (%get first :owner)
           (%get slot :initargs) (%unique initargs)
           (%get slot :readers) (%unique readers) (%get slot :writers) (%unique writers)
-          (%get slot :type) (if (cdr types) (cons 'and (reverse types)) (car types)))
+          (%get slot :type) (cond ((null (cdr types)) (car types))
+                                  ;; DEFSTRUCT requires an override to narrow the inherited type.
+                                  ((eq (%%raw-class class) (%%named-class 'structure-class))
+                                   (slot-definition-type first))
+                                  (t (cons 'and (reverse types)))))
     (when init (setf (%get slot :initfunction) (slot-definition-initfunction init)
                     (%get slot :initform) (slot-definition-initform init))) slot))
 (defun compute-slots (class)
   (let ((cpl (%get class :cpl)) (all nil) (names nil) (result nil) (index 0))
     (%%while cpl (setq all (append all (class-direct-slots (pop cpl)))))
-    (setq names (%unique (%map 'slot-definition-name all)))
+    (setq names (%map 'slot-definition-name all))
+    ;; An :INCLUDE override changes the declaration at the inherited location.
+    (setq names (if (eq (%%raw-class class) (%%named-class 'structure-class))
+                    (remove-duplicates names :test #'eq)
+                    (%unique names)))
     (%%while names
       (let* ((name (pop names)) (scan all) (matching nil) (slot nil))
         (%%while scan
@@ -1626,16 +1635,7 @@
       (push (intern (string (pop scan)) (find-package 'keyword)) args)
       (push (pop scan) args))
     (apply constructor (reverse args))))
-(defun %struct-copy (object class)
-  (if (%get class :representation)
-      (progn (unless (typep object (%get class :representation))
-               (error 'type-error :datum object :expected-type (%get class :representation)))
-             (copy-seq object))
-      (progn (unless (%instancep object class) (error 'type-error :datum object :expected-type class))
-             (%%structure-copy object))))
-(defun copy-structure (object)
-  (unless (%instancep object (find-class 'structure-object)) (error 'type-error))
-  (%struct-copy object (class-of object)))
+(defun copy-structure (object) (%%structure-copy object))
 (defun %boa-params (class params)
   (let ((mode nil) (result nil))
     (%%while params
@@ -1678,14 +1678,13 @@
                      (not (%member name seen)) (not (%%compile 18 name)))
           (return-from %simple-boa-plan nil))
         (push name seen))))
-  (let ((slots (%get class :slots)) (keys nil) (bindings nil))
+  (let ((slots (%get class :slots)) (bindings nil))
     (let ((scan slots))
       (%%while scan
         (let* ((slot (pop scan)) (name (slot-definition-name slot))
                (position (position name params :test #'eq)))
-          (push (%keyword name) keys)
           (push (if position position (slot-definition-initfunction slot)) bindings))))
-    (vector (length params) slots (coerce (reverse keys) 'vector) (coerce (reverse bindings) 'vector))))
+    (vector (length params) slots (coerce (reverse bindings) 'vector))))
 (defun %struct-boa-function (class params)
   (%proper-list-length params "BOA lambda list")
   (let ((plan (%simple-boa-plan class params)))
@@ -1705,13 +1704,17 @@
     (%compile-generated-function (list 'lambda (%boa-params class params)
       (list '%%structure-make (%quote class) (%quote (reverse slots))
         (cons 'list (reverse arguments)))))))
-(defun %typed-structure-descriptor (name representation direct-slots include offset named)
+(defun %typed-structure-descriptor (name representation direct-slots include offset named overrides)
   (let* ((index (+ (if include (%get include :size) 0) offset))
          (marker index) (slots nil) (scan (and include (%get include :slots))))
     (%%while scan
       ;; Include overrides belong to the child, including location-preserving
       ;; slot metadata. Never mutate the parent's defaults or declarations.
-      (push (let ((slot (pop scan))) (%%allocate (%%raw-class slot) (copy-list (%%raw-slots slot)))) slots))
+      (let* ((slot (pop scan))
+             (override (find (slot-definition-name slot) overrides :key #'cadr :test #'eq)))
+        (push (%%allocate (%%raw-class slot)
+                (if override (list* :location (slot-definition-location slot) override)
+                    (copy-list (%%raw-slots slot)))) slots)))
     (when named (incf index))
     (setq scan direct-slots)
     (%%while scan
@@ -1774,35 +1777,36 @@
           (unless (equal representation (%get include :representation)) (error 'program-error))
           (unless (eq (class-of include) (find-class 'structure-class)) (error 'error)))
       (setq readonly (%get include :read-only-slots)))
-    (let ((scan specs) (seen (and include (%map 'slot-definition-name (%get include :slots)))))
+    (let ((scan (append overrides specs)) (remaining overrides) (modified nil)
+          (seen (and include (%map 'slot-definition-name (%get include :slots)))))
       (%%while scan
         (let* ((spec (pop scan)) (compound (not (symbolp spec)))
                (slot (if compound (car spec) spec)) (init (if compound (cadr spec) (list nil (lambda () nil))))
                (options (if compound (cddr spec) nil)) (type-option (%cell options :type))
-               (type (if type-option (car type-option) t)))
-          (let ((names seen))
-            (%%while names
-              (when (string= (symbol-name slot) (symbol-name (pop names))) (error 'program-error))))
-          (push slot seen)
+               (inherited (and remaining (%struct-find-slot include slot)))
+               (type (cond (type-option (car type-option))
+                           (inherited (slot-definition-type inherited))
+                           (t t)))
+               (definition (list :name slot :initform (car init) :initfunction (cadr init)
+                                 :initargs (list (%keyword slot)) :type type :allocation :instance)))
           (when (car (%cell options :read-only)) (push slot readonly))
-          (push (list :name slot :initform (car init) :initfunction (cadr init)
-                      :initargs (list (%keyword slot)) :type type :allocation :instance) slots))))
+          (if remaining
+              (progn (pop remaining)
+                     (unless inherited (error 'program-error))
+                     (push definition modified))
+              (let ((names seen))
+                (%%while names
+                  (when (string= (symbol-name slot) (symbol-name (pop names))) (error 'program-error)))
+                (push slot seen)
+                (push definition slots)))))
+      (setq overrides (reverse modified)))
     (let ((class (if representation
-                    (%typed-structure-descriptor name representation (reverse slots) include offset named)
+                    (%typed-structure-descriptor name representation (reverse slots) include offset named overrides)
                     (ensure-class name :metaclass 'structure-class
                   :direct-superclasses (if include (list include) (list (find-class 'structure-object)))
-                  :direct-slots (reverse slots)))))
+                  :direct-slots (append (reverse slots) overrides)))))
       (when representation
         (setf (get name '%typed-structure) class))
-      (when include
-        (let ((scan overrides))
-          (%%while scan
-            (let* ((spec (pop scan)) (slot (%struct-find-slot class (car spec))) (init (cadr spec)))
-              (unless slot (error 'error))
-              (setf (%get slot :initform) (car init) (%get slot :initfunction) (cadr init))
-              (when (%cell (cddr spec) :type)
-                (setf (%get slot :type) (car (%cell (cddr spec) :type))))
-              (when (car (%cell (cddr spec) :read-only)) (push (car spec) readonly))))))
       (setf (%get class :read-only-slots) readonly (%get class :struct-reader-constructor) nil)
       (setf (%get class :documentation) documentation)
       (setf (%get class :struct-initargs) (%flatmap 'slot-definition-initargs (%get class :slots)))
@@ -1829,9 +1833,22 @@
                 (setf (fdefinition constructor) (%%structure-function
                   (lambda (&rest args) (%struct-construct class args)) class nil 2))))))
       (when predicate (setf (fdefinition predicate)
-        (if representation (lambda (object) (%%typed-structure-p object class))
-            (lambda (object) (%instancep object class)))))
-      (when copier (setf (fdefinition copier) (lambda (object) (%struct-copy object class))))
+        (%%structure-function
+          (if representation (lambda (object) (%%typed-structure-p object class))
+              (lambda (object) (%instancep object class)))
+          class representation 22)))
+      (when copier
+        (setf (fdefinition copier)
+          (if representation
+              (lambda (object)
+                (unless (typep object representation)
+                  (error 'type-error :datum object :expected-type representation))
+                (copy-seq object))
+              (%%structure-function
+                (lambda (object)
+                  (unless (%instancep object class) (error 'type-error :datum object :expected-type class))
+                  (%%structure-copy object))
+                class nil 23))))
       (when printer-option
         (%ensure-method 'print-object nil '(object stream) (list class (find-class t))
           (lambda (args next)

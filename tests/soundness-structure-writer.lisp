@@ -25,3 +25,114 @@
   (assert (eql observed 12))
   (assert (eql (soundness-write-checked object) 67))
   (assert (equalp object control)))
+
+(defstruct soundness-write-parent checked)
+(defstruct (soundness-write-child
+            (:include soundness-write-parent
+                      (checked 0 :type (satisfies soundness-slot-integer-p)))))
+
+(let ((object (make-soundness-write-child)) (calls 0))
+  ;; Finalizing the child during a parent write rebuilds its effective slots.
+  (let ((*structure-write-hook*
+          (lambda ()
+            (assert (= (incf calls) 1))
+            (miricl-mop:finalize-inheritance (class-of object)))))
+    (setf (soundness-write-parent-checked object) 17))
+  (assert (= calls 1))
+  (assert (handler-case
+              (progn (setf (soundness-write-parent-checked object) :invalid) nil)
+            (type-error () t)))
+  (assert (eql (soundness-write-child-checked object) 17)))
+
+(let ((calls 0))
+  (defstruct (soundness-boa-finalization (:constructor soundness-refinalizing-boa (value)))
+    (value 0 :type integer)
+    (serial (progn
+              (miricl-mop:finalize-inheritance (find-class 'soundness-boa-finalization))
+              (incf calls))))
+  (let ((constructor (symbol-function 'soundness-refinalizing-boa)))
+    (dolist (n '(1 2))
+      (let ((item (funcall constructor (- n))))
+        (assert (eql (soundness-boa-finalization-value item) (- n)))
+        (assert (eql (soundness-boa-finalization-serial item) n))))))
+
+(defstruct (soundness-sparse (:constructor soundness-sparse (&aux x y))
+                             (:constructor soundness-full))
+  x y)
+
+(let* ((a (soundness-sparse)) (b (soundness-sparse))
+       (payload (list "Abc")) (control (soundness-full :x (list "abc") :y nil)))
+  (setf (soundness-sparse-x a) payload
+        (soundness-sparse-y a) nil
+        (slot-value b 'y) nil
+        (slot-value b 'x) (list "abc"))
+  (assert (equalp a b))
+  (assert (equalp a control))
+  (let ((copy (copy-structure a)))
+    (assert (equalp copy control))
+    (assert (eq (soundness-sparse-x copy) payload))
+    (setf (soundness-sparse-y copy) 1)
+    (assert (null (soundness-sparse-y a)))
+    (assert (not (equalp copy a))))
+  (setf (soundness-sparse-x b) (list "xyz"))
+  (assert (not (equalp a b))))
+
+(let ((call (miricl-compiler:compile-native
+              '(lambda (reader object) (funcall reader object))))
+      (captured #'soundness-sparse-x)
+      (object (soundness-full :x nil :y 42)))
+  (unwind-protect
+       (progn
+         (setf (symbol-function 'soundness-selected-reader) captured)
+         (assert (equal (multiple-value-list (funcall call captured object)) '(nil)))
+         (assert (handler-case
+                     (progn (funcall call captured (make-soundness-write nil)) nil)
+                   (type-error () t)))
+         (assert (handler-case (progn (funcall call captured (soundness-sparse)) nil)
+                   (unbound-slot () t)))
+         (setf (symbol-function 'soundness-selected-reader) #'soundness-sparse-y)
+         (assert (eql (funcall call (symbol-function 'soundness-selected-reader) object) 42))
+         (assert (null (funcall call captured object))))
+    (fmakunbound 'soundness-selected-reader)))
+
+;; The image boundary can supply a private GC array inside a Lisp list.
+;; Install each malformed descriptor list only for the comparison under test.
+(defun soundness-check-structure-slots (foreign-slots)
+  (let* ((class (find-class 'soundness-sparse))
+         (get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
+         (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%PUT")))
+         (slots (funcall get class :slots))
+         (cycle (list (car slots)))
+         (left (soundness-full :x "a" :y 42))
+         (right (soundness-full :x "A" :y 42)))
+    (setf (cdr cycle) cycle)
+    (dolist (invalid (list foreign-slots cycle) t)
+      (assert (unwind-protect
+                  (progn (funcall put class :slots invalid)
+                         (handler-case (progn (equalp left right) nil)
+                           (error () t)))
+                (funcall put class :slots slots)))
+      (assert (equalp left right)))))
+
+(defun soundness-check-structure-copy (foreign-tail foreign-element)
+  (let* ((class (find-class 'soundness-sparse))
+         (allocate (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%ALLOCATE")))
+         (storage (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
+         (valid (soundness-full :x 42))
+         (cycle (list 'x 42)))
+    (setf (cddr cycle) cycle)
+    (dolist (invalid (list cycle (list 'x) foreign-tail foreign-element) t)
+      (let ((object (funcall allocate class invalid)))
+        (assert (eq (class-of object) class))
+        (assert (eq (funcall storage object) invalid))
+        (dolist (copy (list #'copy-structure #'copy-soundness-sparse))
+          (assert (handler-case (progn (funcall copy object) nil) (error () t)))
+          (assert (eql (soundness-sparse-x (funcall copy valid)) 42)))))))
+
+(defstruct (soundness-marker (:type list) :named))
+
+(defun soundness-check-structure-marker (foreign-marker-list)
+  (and (handler-case (progn (soundness-marker-p foreign-marker-list) nil)
+         (error () t))
+       (not (soundness-marker-p '(:different)))
+       (soundness-marker-p (make-soundness-marker))))
