@@ -23,6 +23,8 @@ try {
   assert.equal(vm.evaluate(`(and (find-package "CLIM")
     (not (find-package "ASDF")) (not (find-package "UIOP"))
     (eq miricl-compiler::*compiler-state* :ready))`).output, 'T\n');
+  vm.mountFile("/prepare-image.lisp", await fs.readFile(new URL("./prepare-image.lisp", import.meta.url)));
+  await vm.evaluateAsync('(load "/prepare-image.lisp") (delete-file "/prepare-image.lisp") (values)', {eof: true});
   // Applications retain the ready interactive compiler inherited from the base image.
   vm.evaluate('(setq miricl-compiler:*compile-evaluations* t) (values)');
   await fs.mkdir(path.dirname(output), {recursive: true});

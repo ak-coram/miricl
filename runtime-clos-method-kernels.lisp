@@ -2,7 +2,7 @@
 (in-package #:miricl-runtime)
 (export '(clos-initarg-cell-value clos-default-initargs-value
           clos-shared-initialize-value clos-find-slot-value
-          clos-class-slots-value clos-class-default-initargs-value))
+          clos-class-slots-value clos-class-default-initargs-value clos-class-precedence-value))
 
 (declaim (inline clos-initarg-cell-value))
 
@@ -169,3 +169,73 @@
        (setq scan (cdr scan)) (go next)
      done)
     (values found)))
+
+(defun clos-cpl-node (class)
+  ;; A node holds its class, incoming count, direct parents and successors.
+  (let ((node (make-array 4)))
+    (declare (type simple-vector node) (inline (setf svref) make-array))
+    (setf (svref node 0) class)
+    (setf (svref node 1) 0)
+    (setf (svref node 2) nil)
+    (setf (svref node 3) nil)
+    node))
+
+(defun clos-cpl-tie (emitted)
+  (declare (inline car cdr svref =))
+  (dolist (node emitted)
+    (dolist (parent (svref (the simple-vector node) 2))
+      (when (= (svref (the simple-vector parent) 1) 0)
+        (return-from clos-cpl-tie parent)))))
+
+(defun clos-class-precedence-value (class metadata)
+  "Topologically sort local precedence orders, using the latest emitted direct subclass for ties."
+  (declare (type function metadata) (optimize (safety 0) (debug 0))
+           (inline clos-cpl-node clos-cpl-tie make-array svref (setf svref)
+                   car cdr cons rplaca rplacd eq = 1+ 1-))
+  (let* ((root (clos-cpl-node class)) (index (make-hash-table :test 'eq))
+         (pending (list root)) (remaining 1) (ready nil) (emitted nil))
+    (declare (type simple-vector root))
+    (setf (gethash class index) root)
+    (loop while pending do
+      (let* ((node (pop pending)) (previous node)
+             ;; The checked reader returns an owned finite spine. Replace
+             ;; its class objects with their nodes as we add local edges.
+             (parents (funcall metadata 18 (svref node 0) nil)))
+        (declare (type simple-vector node previous))
+        (loop for scan on parents do
+          (let* ((super (car scan)) (parent (gethash super index)))
+            (unless parent
+              (setq parent (clos-cpl-node super))
+              (setf (gethash super index) parent)
+              (push parent pending)
+              (incf remaining))
+            ;; The adjacent pairs of (class . supers) imply its entire order.
+            ;; Keep repeated edges with matching increments and decrements.
+            (let ((parent (the simple-vector parent)))
+              (setf (svref previous 3) (cons parent (svref previous 3)))
+              (setf (svref parent 1) (1+ (svref parent 1)))
+              (rplaca scan parent)
+              (setq previous parent))))
+        (setf (svref node 2) parents)))
+    ;; Every other reachable class has at least one incoming edge.
+    (when (= (svref root 1) 0) (push root ready))
+    (loop while ready do
+      (let ((chosen (if (cdr ready) (clos-cpl-tie emitted) (car ready))))
+        (unless chosen (funcall metadata 19 class nil))
+        (if (eq chosen (car ready))
+            (pop ready)
+            (let ((scan ready))
+              (loop until (eq chosen (car (cdr scan))) do (setq scan (cdr scan)))
+              (rplacd scan (cdr (cdr scan)))))
+        (let ((chosen (the simple-vector chosen)))
+          (setf (svref chosen 1) -1)
+          (push chosen emitted)
+          (decf remaining)
+          (dolist (next (svref chosen 3))
+            (let* ((next (the simple-vector next)) (count (1- (svref next 1))))
+              (setf (svref next 1) count)
+              (when (= count 0) (push next ready)))))))
+    (unless (= remaining 0) (funcall metadata 19 class nil))
+    (let ((result nil))
+      (dolist (node emitted) (push (svref (the simple-vector node) 0) result))
+      (values result))))

@@ -33,6 +33,18 @@ export async function mcclimFiles() {
     if (!source || source.split(before).length !== 2) throw new Error(`McCLIM port anchor changed: ${file}`);
     files.set(file, Buffer.from(source.replace(before, after)));
   };
+  // The damage test runs inside the existing primary so custom methods
+  // participate even when the default primary has nothing to paint.
+  const repaintPrimary = '(defmethod repaint-sheet ((sheet basic-sheet) region)\n';
+  replace('/mcclim/Silex/windowing/repaint.lisp', repaintPrimary,
+    await fs.readFile(path.join(root, 'patches/repaint-children.lisp'), 'utf8') + '\n' +
+    repaintPrimary + await fs.readFile(path.join(root, 'patches/repaint-damage.lisp'), 'utf8'));
+  replace('/mcclim/Silex/windowing/repaint.lisp',
+    `(loop for child in (reverse (sheet-children sheet))
+            unless (sheet-direct-mirror child)
+              do (let* ((tr (sheet-transformation child))
+                        (cr (untransform-region tr region)))
+                   (repaint-sheet child cr)))`, '(repaint-sheet-children sheet region)');
   // Rectangle clipping needs no temporary rectangle sets or band lists.
   // Keep the protocol method and generic edge readers; touching areas are empty.
   replace('/mcclim/Silex/geometry/region-composition.lisp',
@@ -46,9 +58,29 @@ export async function mcclimFiles() {
             (y1 (if (< ay1 by1) by1 ay1))
             (x2 (if (< ax2 bx2) ax2 bx2))
             (y2 (if (< ay2 by2) ay2 by2)))
-        (if (and (< x1 x2) (< y1 y2))
-            (make-rectangle* x1 y1 x2 y2)
-            +nowhere+)))))`);
+        (cond ((or (>= x1 x2) (>= y1 y2)) +nowhere+)
+              ((and (= x1 ax1) (= y1 ay1) (= x2 ax2) (= y2 ay2)) xr)
+              ((and (= x1 bx1) (= y1 by1) (= x2 bx2) (= y2 by2)) yr)
+              (t (make-rectangle* x1 y1 x2 y2)))))))`);
+  const sheets = '/mcclim/Silex/windowing/sheets.lisp';
+  const cacheMacro = await fs.readFile(path.join(root, 'patches/device-cache.lisp'), 'utf8');
+  replace(sheets, '(defclass basic-sheet ', cacheMacro + '(defclass basic-sheet ');
+  for (const [slot, type] of [['device-region', 'region'], ['device-transformation', 'transformation']]) {
+    replace(sheets, `(${slot} :type (or null ${type})`, `(${slot} :type (or null cons)`);
+    replace(sheets, `(or (slot-value sheet '${slot})
+      (setf (slot-value sheet '${slot})
+            (call-next-method)))`, `(cached-device-value sheet ${slot})`);
+    replace(sheets, `(with-slots (${slot}) sheet
+    (setf ${slot} nil))
+  (mapc #'%invalidate-cached-${slot}s (sheet-children sheet))`,
+      '(setf *device-cache-generation* nil)');
+  }
+  replace('/mcclim/Toolkits/CLIM/panes/theming.lisp',
+    `(defun draw-bordered-rectangle* (medium x1 y1 x2 y2 &rest options)
+    (apply #'draw-bordered-polygon
+           medium
+           (polygon-points (make-rectangle* x1 y1 x2 y2))
+           options))`, await fs.readFile(path.join(root, 'patches/rectangle-border.lisp'), 'utf8'));
   // Use CL-WHO's existing once-only constant definitions on MIRICL too.
   for (const file of ['/deps/cl-who/packages.lisp', '/deps/cl-who/specials.lisp'])
     replace(file, '#+(or :clasp :sbcl)', '#+(or :clasp :sbcl :miricl)');

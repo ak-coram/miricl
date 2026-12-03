@@ -661,8 +661,16 @@ Raw and standard two-argument native calls share an internal dispatch
 entry for references whose Lisp-value shape has been checked. The raw
 entry checks the callable before the operands. The standard fallback
 checks its operands before resolving the signed identity and checking
-the selected callable. Dispatch reads the callable's builtin ID before
-the checkpoint and observes live bindings and storage after it.
+the selected callable. The arithmetic probe reads the callable's ID
+before the checkpoint. When the checkpoint runs, dispatch reads the ID
+again and rechecks both operand shapes.
+
+Fixed primary-value calls recognize a held generic function and pass its
+checked operands directly to generic dispatch, bypassing unrelated
+builtin cases. Native worker selection retains precedence. The generic
+selector checks the live discriminator and method state before invoking
+an eligible plan. A miss uses ordinary application, and debugger
+evaluation retains its ordinary entry.
 
 Runtime operations that call a function on up to four individually evaluated
 operands can enter an attached native worker directly. The callback adapter
@@ -757,6 +765,14 @@ authority, even when canonical WasmGC layouts match. Lookup checks the
 entry identity and arity. Eviction keeps ordinary execution available.
 Saved/restored objects carry no transient permission. The entry checkpoint
 and retained ancestor frames still apply.
+
+The adapter also tracks the origin of the single result through checked
+local operations. A returned argument or NIL can authorize a projection
+at the live direct method entry. The adapter verifies the binding of the
+result-normalization import and keys this fact by the actual instantiated
+Wasm function within its runtime. Nested workers can establish their own
+proof this way. Restoring a module checks its bytes and associates any
+new proof with the restored instance.
 
 *** Numeric, branch and storage specialization
 
@@ -1229,6 +1245,8 @@ simple-vector length, CHAR-CODE or INTEGER-LENGTH worker can establish
 that the saved bound fits a signed 32-bit word. The emitter initializes
 a raw counter on each entry, compares and increments it directly, and
 materializes the current Lisp integer where the program observes it.
+It constructs the successor directly as an immediate while the updated
+counter fits i31 and boxes the full integer when it exceeds that range.
 An array access can reuse this raw counter only while it still holds
 the observed index. Uses of an earlier index after the increment keep
 their saved value, including parallel DO updates.
@@ -1666,6 +1684,33 @@ own extent before reading or storing a slot. Fixed calls share the same
 physical slot check. An ordinary subscript or vector-domain miss continues
 through framed application with the evaluated operands. NOTINLINE retains
 the out-of-line call.
+
+In an epoch-polled loop, the compiler can cache a simple vector's physical
+extent and typed reference when the operand resides in a local that the
+loop never assigns. The entry check cannot signal, including on an empty
+iteration range. Each SVREF read or write checks the live scheduler,
+subscript, identity word and selected element. An inactive scheduler and
+a NIL identity word allow direct array access after these checks. Other
+cases use the checked worker with the original operands. This keeps the
+destination check at the store, after evaluation of the new value.
+
+A counted loop that maps a named call from one simple vector to another
+can process a bounded prefix in one runtime call. The compiler checks the
+complete loop body, including both indices, argument order, vector access
+order, increment, checkpoints and backedge. The element is the sole
+argument or is paired with the current index in either order. An
+out-of-line declaration disables this substitution. The last iteration
+uses the original body so every live-out local has its ordinary value.
+
+The runtime resolves the current function binding and dispatch row. A
+bound reader can read its checked slot directly. A primary method can
+return an argument or NIL when its installed executable proves that
+projection and its single result. Active scheduling, debugger activity,
+an incompatible layout or a change of receiver class stops the prefix.
+Each successful iteration reads its own input before storing its result,
+including for in-place maps. The scalar body resumes at the first
+unconsumed element and performs any required callback or error there.
+
 Sequence operations, structural hashing, and Lisp object codecs traverse
 the logical elements. The saved-image codec records the identity word as
 scalar metadata and restores it before hash tables are validated.
@@ -1723,6 +1768,19 @@ creating the accessor, the runtime checks that the descriptor belongs to
 the owner's slot list. For an ordinary structure it records the slot name.
 For a typed structure it records the sequence representation and position.
 Fixed native calls and APPLY use this metadata from the selected callable.
+
+The default COMPUTE-CLASS-PRECEDENCE-LIST method runs a cross-compiled
+Common Lisp kernel from the first bootstrap class onward. The kernel
+indexes classes by EQ, and its checked runtime callback snapshots and
+validates each reachable class's direct superclasses through the MOP
+reader. Each
+adjacent pair in a class's local precedence order contributes one edge.
+Emitting a class removes its outgoing edges and adds newly eligible
+classes to the candidate list. On a tie, the most recently emitted class
+with an eligible direct superclass determines the next class. Remaining
+classes with no eligible candidate signal inconsistent precedence. The
+graph belongs to one computation, including during class bootstrap and
+redefinition.
 
 An ordinary reader checks the receiver's physical header and structure
 tag before loading its class. An exact class match admits the read.
@@ -1826,8 +1884,8 @@ the original arguments through ordinary list conversion and dispatch.
 Generic dispatch caches method selection under runtime ownership, with
 checks on the actual discriminator, type and method state, argument
 classes and specializers, adapter and native entry. Current property
-values still come from live binding cells. A callback or poll ends any
-assumed selection interval. Commit paths reread the relevant owners and
+values still come from live binding cells. A checkpoint that can service
+Lisp ends the selection interval. Commit paths reread the relevant owners and
 versions before entry, and a miss returns to live dispatch, including a
 replacement discriminator. Native methods and generated effective methods
 retain method combination, auxiliary methods and escaped CALL-NEXT-METHOD
@@ -1842,73 +1900,80 @@ nonpolling operation. Long method-combination changes renew only the dispatch
 epoch. Installing saved roots renews both epochs so restored entries must
 establish a current selection before reuse.
 
-Small fixed calls and calls using owned argument packets check known
-dispatch classes and positive identity EQL keys over the required argument
-prefix. The fixed selector observes an argument's class when its first
-candidate reaches that key position and reuses the observation on later rows
-within the same nonpolling scan. Each candidate still checks its live key
-cells. Operations that may run Lisp end the interval for reusing class
-observations. The fixed arity check reads the live lambda list within the
-supported count bound, using canonical symbol identity to recognize its
-markers. Packet calls retain optional, rest and keyword arguments for
-arity and effective method checks. In the backing dispatch path, the
-runtime checks versions, backing roots and argument keys again after
-potentially polling arity validation. Eligible recent packet hits use
-the bounded arity check described below.
+Each generic function can retain a private standard hash table indexing its
+effective-method history. The dispatch profile identifies every required
+argument specialized on a class other than T or on an EQL object. Distinct
+instances of the same class share its key. A single class in a compact
+profile uses an EQ table directly. Multiple classes, value specializers and
+full-width profiles use EQUAL on a private list of opaque class and
+interned specializer identities. Optional, rest and keyword arguments do
+not determine the key. They still participate in arity checking and
+effective method invocation.
 
-When a fixed native call adapter has identified the generic function, it
-passes the held function directly to the checked fixed dispatcher. The
-recent-row selector first checks the current owned metadata and its
-runtime validation stamp. A warm stamp supplies the finite, even
-property-spine proof. The runtime binds this storage to the actual
-funcallable owner independently of its ordinary instance slots. It validates
-and shallow-copies CLOS metadata spines in a single callback-free observation.
-For generic lambda lists it also copies parameter and explicit keyword
-designator spines, preserving shared initforms. Selection still checks the current discriminator,
-versions, argument keys and executable entry. If the stamp is missing,
-the selector runs the checked metadata query once and rereads the held
-function's storage before attempting selection. If selection fails,
-ordinary application uses the held function and the evaluated operands.
+The normal publisher submits the cache token it observed along with a
+proposed history entry. The runtime validates and copies the entry, key
+and method-list spines before constructing a new head on the live history.
+A duplicate key supersedes its earlier table mapping. Replacing the history
+or editing semantic properties detaches the derived table. The backing list
+also permits distinct dispatch keys with the same ordered method list to
+share one effective function. The standard strong table provides allocation,
+growth and incremental migration. Saved generic-function state omits the
+derived table and its executable entries.
 
-The dispatch profile marks argument positions across the generic function's
-methods. A hit checks each marked class position, even when one operand
-determines the most specific primary method. Omitting another position
-would require establishing that it cannot affect keyword acceptance or
-the observable effective method, including auxiliary methods and the
-next-method chain. A negative EQL lookup uses the backing dispatch path,
-which can reuse a cached selection without recomputing the applicable
-methods.
+A hash hit nominates a publicly callable unary effective function.
+After operations that can yield, the runtime verifies owner, live history
+and table, dispatch and slot epochs, protocol eligibility and actual
+argument classes. A positive EQL key checks the current specializer
+object. A negative key verifies exclusion against the current list of EQL
+specializers. Identity, scalar integers, characters and floating-point
+values can use the callback-free test. Comparisons requiring arithmetic
+outside that proof keep ordinary dispatch. Long final scans check
+scheduler credit and abandon the speculative result if service may run
+Lisp. The complete-profile route checks arity and passes the effective
+function one ordinary Lisp list containing every argument. A changed
+discriminator can take over on a miss.
 
-The runtime stores up to eight recent rows in flat Wasm arrays. The backing
-lookup publishes typed companions for eligible calls with up to three
-required arguments after checking the owner, current roots, versions and
-arguments. Those companions carry flattened class and positive EQL keys,
-the required prefix length and the selected target. A fixed hit also
-checks the method's current property root, adapter cell and direct entry
-when the plan depends on them. A compatible fixed worker can omit
-argument packet and method context construction when it needs neither.
+For a single constrained argument, the runtime reads an instance's class
+directly or resolves the built-in class from its representation. When
+the scheduler establishes that the hash entry checkpoint cannot run
+Lisp, a bounded EQ hit can carry this class observation back to the
+selector. The owner and history checks made before the lookup still
+hold through that interval. The selector checks
+the current discriminator, protocol eligibility, plan epoch and target
+before invoking it.
 
-A variable hit checks the row and live lambda-list identities and verifies
-that a complete bounded walk of the lambda list accepts the supplied
-count. It commits method selection and passes every operand to the
-ordinary effective adapter, which still checks its live keyword
-descriptor where applicable. A short fixed-operand caller can build an
-owned packet for that adapter. A packet caller can reuse its existing
-packet, including optional, rest and keyword operands beyond the
-required prefix. Misses reenter live dispatch with the evaluated operands.
-Typed plans remain in runtime-owned derived storage and are rebuilt
-after image restoration. Hits leave row order alone. Backing lookup
-moves or clears rows and companions together.
+For a single constrained instance argument, each generic function can
+remember the physical key offset of a completed EQ lookup. Fixed callers
+and compiled vector loops probe that offset in the current table. If the
+key differs, a fixed caller can also search the tiny table or probe a
+bounded number of adjacent slots starting at the class's hash position
+in a flat table. Each candidate must pass the same checks on occupancy,
+key, live row, argument position, class, dispatch plan and method binding.
+An unsuccessful fixed call probe continues with ordinary live hash lookup.
+The offset resides in the derived metadata omitted from saved images.
 
-For a single primary method whose adapter accepts the original arguments,
-a short fixed call can pass the selected method and all its operands to
-the ordinary method invoker. This preserves the dynamic next-method
-context, callbacks, nonlocal cleanup and all returned values. Other
-interpreted adapters can still match a row's
-key and require the ordinary dispatcher to select that row again.
-Checking entry eligibility earlier could avoid repeated key tests,
-provided the check observes the current method adapter and still admits
-the runtime's native accessor plans.
+For fixed calls of up to three arguments, the runtime can attach an
+executable plan to the checked row. It independently ranks the current
+generic function's applicable methods and derives all discriminating
+positions from their specializers. For standard method combination it
+can verify a chain of unqualified primary methods against the submitted
+function, then construct private continuations from the ranked methods.
+The bounded applicability proof can decline large method sets, complex
+specializers and user-defined combinations while preserving ordinary
+table lookup. A fixed or tail caller receives the private plan after the
+selector rechecks its method function and native entry. A native worker
+that needs a method context receives the captured arguments and continuation.
+Other workers can omit the argument packet. A checked row can also
+commit a public unary call to a slot accessor or another effective
+function. When the selected function is a runtime property reader or
+slot accessor of matching arity, the caller passes its checked operands
+directly to the same property or slot operation as the public adapter.
+The effective call retains its application frame and dynamic cleanup.
+Other effective functions receive their public argument list. For a short variable lambda list, a bounded walk
+checks the supplied argument count against the current required,
+optional, rest and keyword parameters.
+The effective function receives the complete argument list and performs
+its ordinary keyword checks. Longer lists use the ordinary arity checker.
 
 A positive EQL specializer can identify a method before the first call
 with its literal. Reusing an effective method from the definition alone
@@ -1936,8 +2001,16 @@ plan. Applicability and effective-method caches memoize selection
 independently. The shared selector ships as runtime code and receives
 its input from the current definitions after image restore.
 
-Owned metadata can cache normalized method keyword lists and validated
-generic property-spine shape. Queries preserve live METHOD-LAMBDA-LIST
+On first checked access, a generic function validates its bounded metadata
+plist and takes a private copy of the spine, preserving the values. Its
+index records the first value cell for each selected key and records
+absent keys. Reads observe the current cell contents, and insertion updates
+the index. The index is transient and rebuilt from the live plist after
+image restore. Constant-key readers use known indices. The standard MOP
+getter check shares one checked index across its callback-free reads after
+consulting the cache protocol.
+
+Owned metadata can also cache normalized method keyword lists. Queries preserve live METHOD-LAMBDA-LIST
 and other MOP callbacks, return independent keyword spines, and recheck
 ownership before consuming descriptors. Mutation, borrowing and
 replacement can revoke ownership. Restored descriptors must reestablish
@@ -1968,8 +2041,12 @@ Flat storage has power-of-two capacity. It stores interleaved key/value
 pairs, one control byte per slot, and full placement digests in an
 unboxed fixnum array. Control 0 marks an empty slot, 1 marks a tombstone,
 and 2 through 129 encode seven hash bits. Low hash bits select the
-initial slot and a linear probe wraps at capacity. A live slot reaches
-key comparison only when both its fingerprint and full digest match.
+initial slot and a linear probe wraps at capacity. General probing compares
+keys whose fingerprint and full digest match. A built-in EQ lookup with
+one backing can resolve a live home slot by reference identity. EQUAL
+can also resolve it when a bounded walk completes the placement digest
+of a proper list of identity atoms and both spines have identical elements.
+A collision or tombstone continues through general probing.
 A probe remembers the first tombstone and continues checking for an
 equivalent key. An empty slot ends the search.
 
@@ -2001,9 +2078,13 @@ its fields.
 
 Structural hashing visits cons cells and vector elements in a deterministic
 order under a shared work budget. A shared subtree contributes the same
-digest as equivalent copies in those positions. EQUALP uses active vector
-lengths and elements across backing layouts, folds character case, and
-normalizes finite numeric values across representations. Numeric equality
+digest as equivalent copies in those positions. For EQUAL, a list prefix
+of symbols, instances, NIL and immediate integers can fold directly into
+the same traversal, spending one unit each for the cons and its car.
+Short proper lists with identical elements can compare equal without a
+recursive walk. Other comparisons retain the full EQUAL rules. EQUALP
+uses active vector lengths and elements across backing layouts, folds
+character case, and normalizes finite numeric values across representations. Numeric equality
 treats NaNs as unordered and distinguishes infinities by sign. Hashing
 those values uses fixed words, and an existing key remains reachable
 through object identity. Pathnames use a type marker. EQUALP uses

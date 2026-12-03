@@ -124,20 +124,22 @@
     (loop
       (when (and wait-function (funcall wait-function))
         (return (values nil :wait-function)))
-      ;; Frames can call PROCESS-NEXT-EVENT concurrently. Finish distributing
-      ;; each input before another frame removes the next item from the inbox.
-      (when (climi::with-port-locked (port)
-              (let ((input (next-browser-event port)))
-                (when input
-                  (let ((event (translate-browser-event port input)))
-                    (when event
-                      (if (typep event 'pointer-button-press-event)
-                          (let ((token (list nil)))
-                            (setf (focus-delivery-token port) token)
-                            (distribute-event port event)
-                            (finish-browser-focus-delivery port (event-sheet event) token))
-                          (distribute-event port event))
-                      t)))))
+      ;; Claim and distribute under the port lock. The initial check lets
+      ;; idle frames poll without acquiring it. NEXT-BROWSER-EVENT rechecks
+      ;; the queues inside the lock in case another frame claimed the input.
+      (when (and (or (outgoing-events port) (incoming-events port))
+                 (climi::with-port-locked (port)
+                   (let ((input (next-browser-event port)))
+                     (when input
+                       (let ((event (translate-browser-event port input)))
+                         (when event
+                           (if (typep event 'pointer-button-press-event)
+                               (let ((token (list nil)))
+                                 (setf (focus-delivery-token port) token)
+                                 (distribute-event port event)
+                                 (finish-browser-focus-delivery port (event-sheet event) token))
+                               (distribute-event port event))
+                           t))))))
         (return t))
       (when (and deadline (>= (get-internal-real-time) deadline))
         (return (values nil :timeout)))

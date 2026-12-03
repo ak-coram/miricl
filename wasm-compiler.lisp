@@ -70,6 +70,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *outlining-compiler-payload* nil)
 (defvar *wasm-bootstrap-direct-workers* nil)
 (defvar *wasm-import-counts* nil)
+(defvar *wasm-map-call-vetoes* nil)
 (defvar *native-import-indices* nil)
 (defvar *wasm-referenced-functions*)
 (defvar *wasm-local-cells*)
@@ -351,6 +352,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-literal-byte-extract" (:i32 :i32 :object) :object)
     ("native-call-captured" (:object :object :object) (:object :object :object :object :i32))
     ("native-argument-fill4" (:object :i32 :object :object :object :object) :object)
+    ("native-scan-call" (:object :i32 :object :object :i32 :i32 :i32) :i32)
     ("native-i31-bit-mask" (:object :i32 :i32) (:object :i32))
     ))
 
@@ -4235,17 +4237,20 @@ exhausted work budgets keep every incoming value group."
                  (not (native-vector-call-width inputs (hir-instruction-safety-level instruction))))
         record))))
 
+(defun native-out-of-line-reference-p (attributes)
+  (or (eq (second attributes) 'notinline)
+      (and (null (second attributes))
+           (boundp 'miricl::%global-inline-policy)
+           miricl::%global-inline-policy
+           (eq (gethash (first attributes) miricl::%global-inline-policy) 'notinline))))
+
 (defun native-scalar-call-name (inputs)
   (let ((reference (hir-value-producer (second inputs))))
     (when (and (%hir-instruction-p reference)
                (eq (hir-instruction-opcode reference) :function-reference))
       (let* ((attributes (hir-instruction-attributes reference))
              (name (first attributes)))
-        (unless (or (eq (second attributes) 'notinline)
-                    (and (null (second attributes))
-                         (boundp 'miricl::%global-inline-policy)
-                         miricl::%global-inline-policy
-                         (eq (gethash name miricl::%global-inline-policy) 'notinline)))
+        (unless (native-out-of-line-reference-p attributes)
           name)))))
 
 (defun native-raw-array-store-p (instruction)
@@ -4462,7 +4467,12 @@ exhausted work budgets keep every incoming value group."
                ;; The strict continuing edge keeps the updated mirror in
                ;; signed i32. Other consumers get the ordinary Lisp object.
                (wasm-byte #x22) (wasm-u32 (svref record 6))
-               (wasm-byte #xac) (emit-native-canonical-integer-box 32))
+               (wasm-integer 1073741823) (wasm-byte #x4d)
+               (wasm-byte #x04) (wasm-type :object)
+               (wasm-local (svref record 6)) (wasm-gc #x1c) (wasm-gc #x1b)
+               (wasm-byte #x05)
+               (wasm-local (svref record 6)) (wasm-byte #xac)
+               (emit-native-canonical-integer-box 32) (wasm-byte #x0b))
              (progn (wasm-gc #x1c) (wasm-gc #x1b))))
         (t
          (compiler-statistic :optimization/vector-snapshot :aref)
@@ -4594,6 +4604,11 @@ exhausted work budgets keep every incoming value group."
            (wasm-local 0)
            (progn
              (wasm-literal (first attributes))
+             ;; Shared bodies may execute with different literal banks. A veto
+             ;; for this slot in any bank preserves all out-of-line uses.
+             (when (and *wasm-map-call-vetoes* (native-out-of-line-reference-p attributes))
+               (setf (gethash (gethash (first attributes) *wasm-literal-index*)
+                              *wasm-map-call-vetoes*) t))
              ;; Host kernel adapters own early-bootstrap reference resolution.
              (wasm-call (if (and (null *wasm-fixed-call-emitter*)
                                  (native-standard-function-name-p (first attributes)))
@@ -9012,44 +9027,202 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (native-sink-mask-checkpoints body mask residuals)
           body))))
 
-(defun native-epoch-poll-body (body ops poll local)
-  ;; Replace only calls in the structured loop paths of the final body.
-  ;; Each replacement consumes and produces no operands and leaves the
-  ;; enclosing label stack unchanged.
-  (when (>= local #xffffffff) (return-from native-epoch-poll-body body))
-  (let ((scopes nil) (loops 0) (sites nil))
-    (loop for op across ops for code = (native-op-code op) do
+(defun emit-native-loop-vector-prefix (binding)
+  ;; A zero extent forces the ordinary call for a wrong layout, an empty
+  ;; vector and an oversized physical array. Entry into a zero-trip loop
+  ;; can inspect shape but must neither signal nor consult mutable elements.
+  (destructuring-bind (loop vector extent data) binding
+    (declare (ignore loop))
+    (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
+    (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x14 4)
+    (wasm-byte #x04) (wasm-byte #x40)
+    (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x16 4)
+    (wasm-byte #x22) (wasm-u32 data) (wasm-gc #x0f) (wasm-integer 1) (wasm-byte #x6b)
+    (wasm-byte #x22) (wasm-u32 extent) (wasm-integer 536870910) (wasm-byte #x4b)
+    (wasm-byte #x04) (wasm-byte #x40)
+    (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
+    (wasm-byte #x0b) (wasm-byte #x0b)))
+
+(defun emit-native-loop-vector-access (binding index local write site body)
+  ;; The two argument loads are replaced together with the call. A setter's
+  ;; value is already on the stack, including effects of producing it.
+  (let ((raw (+ local 1)) (element (+ local 2)) (vector (second binding))
+        (extent (third binding)) (data (fourth binding)))
+    (flet ((miss () (wasm-byte #x0d) (wasm-u32 0)))
+      (when write (wasm-byte #x21) (wasm-u32 element))
+      (wasm-byte #x02) (wasm-type :object)
+      (wasm-byte #x02) (wasm-byte #x40)
+      (wasm-byte #x23) (wasm-u32 1) (miss)
+      (wasm-local index) (wasm-gc #x1a) (wasm-gc #x14 #x6c) (wasm-byte #x45) (miss)
+      (wasm-local index) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+      (wasm-byte #x22) (wasm-u32 raw) (wasm-local extent) (wasm-byte #x4f) (miss)
+      ;; This range check proves the cached typed reference is nonnull.
+      ;; Recheck mutable hash metadata even across calls on the same vector.
+      (wasm-local data) (wasm-local extent) (wasm-gc #x0b 4) (wasm-byte #xd1) (wasm-byte #x45) (miss)
+      (unless write
+        (wasm-local data) (wasm-local raw) (wasm-gc #x0b 4) (wasm-gc #x1b)
+        (wasm-byte #x21) (wasm-u32 element))
+      (emit-native-store-local-check element)
+      (when write
+        (wasm-local data) (wasm-local raw) (wasm-local element) (wasm-gc #x1a)
+        (wasm-gc #x17 #x6d) (wasm-gc #x0e 4))
+      (wasm-local element) (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
+      (when write (wasm-local element))
+      (wasm-local vector) (wasm-local index)
+      (wasm-append body (native-op-start site) (native-op-end site))
+      (wasm-byte #x0b))))
+
+(defun native-vector-map-prefix (ops begin)
+  ;; Match the complete region, including exit, effects, overflow boxing and
+  ;; backedge. A later loop elsewhere in this body can use different locals.
+  (let ((i begin) (locals nil) (mode 1))
+    (labels ((take (code &optional (expected nil supplied))
+               (when (>= i (length ops)) (return-from native-vector-map-prefix nil))
+               (let* ((op (aref ops i)) (arg (native-op-argument op)))
+                 (incf i)
+                 (unless (and (eql code (native-op-code op))
+                              (or (not supplied) (eql expected arg)))
+                   (return-from native-vector-map-prefix nil))
+                 arg))
+             (var (code name)
+               (let* ((arg (take code)) (known (assoc name locals)))
+                 (if known
+                     (unless (eql arg (cdr known)) (return-from native-vector-map-prefix nil))
+                     (progn
+                       (when (rassoc arg locals) (return-from native-vector-map-prefix nil))
+                       (push (cons name arg) locals)))))
+             (call (name)
+               (unless (equal (first (nth (take #x10) *native-imports*)) name)
+                 (return-from native-vector-map-prefix nil))))
+      (take #x03 #x40) (var #x20 :raw) (var #x20 :limit) (take #x4e) (take #x0d 1)
+      (when (>= i (length ops)) (return-from native-vector-map-prefix nil))
+      (let ((insert (aref ops i)))
+        (var #x20 :source) (var #x20 :index) (call "native-svref") (var #x21 :receiver)
+        (var #x20 :owner)
+        (let ((literal (take #x41)))
+          (unless (and (integerp literal) (<= 0 literal #x7fffffff))
+            (return-from native-vector-map-prefix nil))
+          (call "native-literal") (call "native-function-reference")
+          (cond ((and (< i (length ops)) (eql (native-op-argument (aref ops i)) (cdr (assoc :index locals))))
+                 (var #x20 :index) (var #x20 :receiver) (setq mode 3))
+                (t
+                 (var #x20 :receiver)
+                 (when (and (< i (length ops)) (eql (native-op-code (aref ops i)) #x20))
+                   (var #x20 :index) (setq mode 2))))
+          (call (if (= mode 1) "native-call1" "native-call2"))
+          (var #x20 :dest) (var #x20 :index) (call "native-set-svref") (take #x1a)
+          (call "native-poll") (var #x20 :raw) (take #x41 1) (take #x6a) (var #x22 :raw)
+          (take #x41 1073741823) (take #x4d) (take #x04 #x6f) (var #x20 :raw)
+          (take #xfb #x1c) (take #xfb #x1b) (take #x05) (var #x20 :raw) (take #xac)
+          (take #x41 1) (take #xd0 #x6f) (call "native-integer-flow-box") (take #x0b)
+          (var #x21 :index) (call "native-poll") (take #x0c 0) (take #x0b)
+          (unless (gethash literal *wasm-map-call-vetoes*)
+            (list insert literal mode locals)))))))
+
+(defun emit-native-map-prefix (plan failed)
+  (destructuring-bind (site literal mode locals) plan
+    (declare (ignore site))
+    (flet ((var (name) (cdr (assoc name locals))))
+      ;; Always execute the last iteration as originally emitted, preserving
+      ;; every live-out local, not only the raw and boxed induction variables.
+      (wasm-byte #x02) (wasm-byte #x40)
+      (wasm-local failed) (wasm-byte #x0d) (wasm-u32 0)
+      (wasm-local (var :index)) (wasm-gc #x1a) (wasm-gc #x14 #x6c)
+      (wasm-byte #x45) (wasm-byte #x0d) (wasm-u32 0)
+      (wasm-local (var :index)) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+      (wasm-local (var :raw)) (wasm-byte #x47) (wasm-byte #x0d) (wasm-u32 0)
+      (wasm-local (var :raw))
+      (wasm-local (var :owner)) (wasm-integer literal)
+      (wasm-local (var :source)) (wasm-local (var :dest))
+      (wasm-local (var :raw)) (wasm-local (var :limit)) (wasm-integer 1) (wasm-byte #x6b)
+      (wasm-integer mode) (wasm-call "native-scan-call")
+      (wasm-byte #x22) (wasm-u32 (var :raw)) (wasm-byte #x46)
+      (wasm-byte #x22) (wasm-u32 failed) (wasm-byte #x0d) (wasm-u32 0)
+      (wasm-local (var :raw)) (wasm-gc #x1c) (wasm-gc #x1b)
+      (wasm-byte #x21) (wasm-u32 (var :index))
+      (wasm-byte #x0b))))
+
+(defun native-epoch-poll-body (body ops poll local read write)
+  ;; A loop-local snapshot may hoist only immutable shape and physical extent.
+  ;; Record all local writes through the matching END, including nested arms.
+  (when (> local (- #xffffffff 12)) (return-from native-epoch-poll-body body))
+  (let ((scopes nil) (loops nil) (sites nil) (polls 0) (accesses 0) (bindings nil) (maps nil))
+    (loop for op across ops for i from 0 for code = (native-op-code op) do
       (case code
         ((#x02 #x04) (push nil scopes))
         (#x03
          (unless (and (eql (native-op-argument op) #x40)
                       (= (- (native-op-end op) (native-op-start op)) 2))
            (return-from native-epoch-poll-body body))
-         (push t scopes) (incf loops))
-        (#x0b (when (pop scopes) (decf loops)))
+         (when *wasm-map-call-vetoes*
+           (let ((plan (native-vector-map-prefix ops i)))
+             (when plan (push plan maps))))
+         (when loops (setf (third (car loops)) t))
+         (push (list op nil nil) loops) (push t scopes))
+        (#x0b (when (pop scopes) (pop loops)))
+        ((#x21 #x22)
+         ;; Charge write observations only to the innermost loop. Outer
+         ;; snapshots spanning an inner loop are ineligible below.
+         (when loops (pushnew (native-op-argument op) (second (car loops)))))
         (#x1f (return-from native-epoch-poll-body body))
         (#x10
-         (when (and (plusp loops) (eql (native-op-argument op) poll))
-           (push op sites)))))
-    (unless (and sites (null scopes)) (return-from native-epoch-poll-body body))
-    (let ((cursor (native-op-start (aref ops 0))) (count (length sites)))
-      (compiler-statistic :optimization/epoch-poll nil count)
-      (decf (gethash "native-poll" *wasm-import-counts*) count)
+         (when loops
+           (let ((target (native-op-argument op)))
+             (cond ((eql target poll) (push (list op) sites) (incf polls))
+                   ((and (< accesses 4) (or (eql target read) (eql target write))
+                         (>= i 2) (eql (native-op-code (aref ops (- i 2))) #x20)
+                         (eql (native-op-code (aref ops (1- i))) #x20))
+                    (push (list op (car loops) (aref ops (- i 2)) (aref ops (1- i))) sites)
+                    (incf accesses))))))))
+    (unless (and (plusp polls) (null scopes)) (return-from native-epoch-poll-body body))
+    (let ((cursor (native-op-start (aref ops 0))) (events nil))
+      (dolist (site sites)
+        (destructuring-bind (op &optional loop vector index) site
+          (cond ((null loop) (push (list op :poll) events))
+                ((and (not (third loop)) (not (member (native-op-argument vector) (second loop))))
+                 (let* ((source (native-op-argument vector))
+                        (binding (find-if (lambda (item) (and (eq (first item) (first loop))
+                                                              (eql (second item) source))) bindings)))
+                   (unless binding
+                     (setq binding (list (first loop) source nil nil))
+                     (push binding bindings)
+                     (push (list (first loop) :prefix binding) events))
+                   (push (list vector :access binding (native-op-argument index) op) events))))))
+      ;; Insert before the scalar source read at the same byte offset.
+      (dolist (plan maps) (push (list (first plan) :map plan) events))
+      (compiler-statistic :optimization/epoch-poll nil polls)
+      (decf (gethash "native-poll" *wasm-import-counts*) polls)
       (with-wasm-bytes
         (multiple-value-bind (groups first) (native-read-uleb body 0)
-          (wasm-u32 (1+ groups)) (wasm-append body first cursor))
+          (wasm-u32 (+ groups (if bindings 5 1) (if maps 1 0))) (wasm-append body first cursor))
         (wasm-u32 1) (wasm-type :i64)
-        (dolist (site (nreverse sites))
-          (wasm-append body cursor (native-op-start site))
-          ;; If active, debit reserved credit only while it exceeds the
-          ;; live epoch base. The slow call performs the original poll and
-          ;; returns a token after any callback or suspension.
-          (dolist (byte '(#x23 1 #x04 #x40 #x20)) (wasm-byte byte)) (wasm-u32 local)
-          (dolist (byte '(#x23 0 #x55 #x04 #x7e #x20)) (wasm-byte byte)) (wasm-u32 local)
-          (dolist (byte '(#x42 1 #x7d #x05)) (wasm-byte byte))
-          (wasm-call "native-poll-token")
-          (wasm-byte #x0b) (wasm-byte #x21) (wasm-u32 local) (wasm-byte #x0b)
-          (setq cursor (native-op-end site)))
+        (when bindings
+          (setq *wasm-object-types* t)
+          (wasm-u32 1) (wasm-type :i32)
+          (wasm-u32 1) (wasm-type :object)
+          (wasm-u32 (length bindings)) (wasm-type :i32)
+          (wasm-u32 (length bindings)) (wasm-byte #x63) (wasm-u32 4)
+          (loop for binding in bindings for i from (+ local 3) do
+            (setf (third binding) i (fourth binding) (+ i (length bindings)))))
+        (when maps (wasm-u32 1) (wasm-type :i32))
+        (dolist (event (stable-sort events #'< :key (lambda (entry) (native-op-start (first entry)))))
+          (destructuring-bind (site kind &optional binding index call) event
+            (wasm-append body cursor (native-op-start site))
+            (setq cursor (native-op-end site))
+            (case kind
+              (:map (emit-native-map-prefix binding (+ local (if bindings (+ 3 (* 2 (length bindings))) 1)))
+                    (setq cursor (native-op-start site)))
+              (:prefix (emit-native-loop-vector-prefix binding) (setq cursor (native-op-start site)))
+              (:access (emit-native-loop-vector-access binding index local
+                         (eql (native-op-argument call) write) call body)
+                       (setq cursor (native-op-end call)))
+              (:poll
+               ;; Debit reserved credit only while it exceeds the live epoch.
+               (dolist (byte '(#x23 1 #x04 #x40 #x20)) (wasm-byte byte)) (wasm-u32 local)
+               (dolist (byte '(#x23 0 #x55 #x04 #x7e #x20)) (wasm-byte byte)) (wasm-u32 local)
+               (dolist (byte '(#x42 1 #x7d #x05)) (wasm-byte byte))
+               (wasm-call "native-poll-token")
+               (wasm-byte #x0b) (wasm-byte #x21) (wasm-u32 local) (wasm-byte #x0b)))))
         (wasm-append body cursor)))))
 
 (defun native-epoch-poll-bodies (bodies epoch-polling)
@@ -9059,6 +9232,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (return-from native-epoch-poll-bodies bodies))
   (let ((candidates (make-array (length bodies) :initial-element nil))
         (poll (position "native-poll" *native-imports* :key #'first :test #'equal))
+        (read (position "native-svref" *native-imports* :key #'first :test #'equal))
+        (write (position "native-set-svref" *native-imports* :key #'first :test #'equal))
         (fuel 8192))
     (dolist (function *native-functions*)
       (let* ((source (or (gethash function *wasm-worker-origins*) function))
@@ -9080,7 +9255,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                       (progn
                         (decf fuel (length body))
                         (multiple-value-bind (ops offset locals) (native-read-ops body)
-                          (native-epoch-poll-body body ops poll (+ parameters (- offset 2) locals))))
+                          (native-epoch-poll-body body ops poll (+ parameters (- offset 2) locals) read write)))
                       body))))
 
 (defun native-prune-module (bodies entries &optional (prune-functions t))
@@ -9356,7 +9531,11 @@ the named-entry format for hosts that translate individual Wasm workers."
           (multiple-value-setq (groups position) (native-read-uleb body position))
           (dotimes (group groups)
             (multiple-value-bind (size next) (native-read-uleb body position)
-              (setq position (1+ next) types (append types (make-list size :initial-element (list (aref body next)))))))
+              (setq position (native-local-type-end body next))
+              ;; This application outliner exposes only scalar ABI types in
+              ;; helper signatures. Typed GC snapshots stay in their owner.
+              (when (> (- position next) 1) (setf (aref eligible i) 0))
+              (setq types (append types (make-list size :initial-element (list (aref body next)))))))
           (push (list body (native-read-ops body) (coerce types 'vector) nil) records)))
       (multiple-value-bind (replacements helpers)
           (native-outline-code (coerce (nreverse records) 'vector)
@@ -9671,6 +9850,7 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-reference-sources* (first primary-flow))
          (*wasm-reference-sites* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
          (*wasm-reference-workers* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
+         (*wasm-map-call-vetoes* (and epoch-polling (not *compiler-bootstrapping*) (make-hash-table)))
          (bodies (emit-native-bodies entries))
          (bodies (native-mask-checkpoint-bodies bodies))
          (bodies (native-prune-module (native-epoch-poll-bodies bodies epoch-polling) entries))

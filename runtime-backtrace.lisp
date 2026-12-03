@@ -20,7 +20,7 @@
         (then (return (call $symbol (i32.sub (local.get $id) (i32.const 1))))))
       (if (i32.eq (local.get $id) (i32.const 2147483645))
         (then
-          (local.set $body (call $generic-property (local.get $function) ,(clos-library-reference :name)))
+          (local.set $body ,(wat-generic-property '$function :name))
           (if (i32.eqz (ref.is_null (local.get $body))) (then (return (local.get $body))))))
       ;; Direct entries use B for accessor or predicate metadata. Only source
       ;; closures carry the list of forms inspected for a named BLOCK here.

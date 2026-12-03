@@ -216,6 +216,27 @@
     (then (return ,(clos-default-call 'error
       (list (wat-text-literal "Class ~S has not been finalized.")
         (clos-default-call 'class-name (list #@(local.get $object))))))))
+  #@(if (i32.eq (local.get $selector) (i32.const 18))
+    (then
+      (call $require-cpl-class (local.get $object))
+      (local.set $object ,(clos-default-call 'class-direct-superclasses (list #@(local.get $object))))
+      (call $clos-copy-spine (local.get $object))
+      (local.set $count) (local.set $extra)
+      (if (local.get $count)
+        (then (local.set $extra ,(clos-default-call '%copy-checked-spine
+          (list #@(local.get $object) (wat-text-literal "direct superclass list"))))))
+      ;; Validate each key before the kernel indexes it or calls a MOP
+      ;; reader on it. The snapshot is private and its spine is finite.
+      (local.set $object (local.get $extra))
+      (block $checked (loop $parent
+        (br_if $checked (ref.is_null (local.get $object)))
+        (call $require-cpl-class (call $car (local.get $object)))
+        (local.set $object (call $cdr (local.get $object))) (br $parent)))
+      (return (local.get $extra))))
+  #@(if (i32.eq (local.get $selector) (i32.const 19))
+    (then (return ,(clos-default-call 'error
+      (list (wat-text-literal "Inconsistent class precedence for ~S.")
+        (clos-default-call 'class-name (list #@(local.get $object))))))))
   #@(if (i32.eq (local.get $selector) (i32.const 4))
     (then (return ,(clos-default-call 'slot-definition-name (list #@(local.get $object))))))
   #@(if (i32.eq (local.get $selector) (i32.const 5))
@@ -271,6 +292,10 @@
 ;; The private WAT ingresses below supply the saved immutable metadata
 ;; callback. Prove its uses through the CL workers while preserving the
 ;; checked service and every dynamic MOP call inside it.
+(defun $clos-class-precedence-cl ()
+  (runtime-function-definition '$clos-class-precedence-cl
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$clos-class-precedence-cl 'miricl-runtime:clos-class-precedence-value
+      :interruptible t :fixed-callbacks '((1 %%clos-method-metadata))))))
 (defun $clos-class-slots-cl ()
   (runtime-function-definition '$clos-class-slots-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$clos-class-slots-cl 'miricl-runtime:clos-class-slots-value
@@ -668,7 +693,7 @@
           (call $car (call $cdr (call $cdr (local.get $entry))))))
       (then
         (if (i32.eqz (call $generic-cache-permitted-p (local.get $function))) (then (return (i32.const 0))))
-        (local.set $discriminator (call $generic-property (local.get $function) ,(clos-library-reference :discriminating-function)))
+        (local.set $discriminator ,(wat-generic-property '$function :discriminating-function))
         (if (i32.eqz (ref.is_null (local.get $discriminator)))
           (then
             (if (i32.eqz (ref.test (ref $generic-discriminator) (local.get $discriminator))) (then (return (i32.const 0))))
@@ -1013,14 +1038,14 @@
     (br_if $miss (i32.ne (call $value-n (local.get $gf)) (i32.const 2147483645)))
     (br_if $miss (i32.eqz (ref.is_null (call $symbol-value ,(clos-library-reference '%booting)))))
     ;; Check arity before capturing proofs: checked workers can poll.
-    (local.set $parameters (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))
+    (local.set $parameters ,(wat-generic-property '$gf :lambda-list))
     (drop (call $check-generic-arity (local.get $parameters) (local.get $args)))
     (br_if $miss (i32.eqz (ref.eq (local.get $parameters)
-      (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))))
-    (local.set $cache (call $generic-property (local.get $gf) ,(clos-library-reference :applicable-cache)))
+      ,(wat-generic-property '$gf :lambda-list))))
+    (local.set $cache ,(wat-generic-property '$gf :applicable-cache))
     (br_if $miss (ref.is_null (local.get $cache)))
-    (local.set $token (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))
-    (local.set $profile (call $generic-property (local.get $gf) ,(clos-library-reference :dispatch-profile)))
+    (local.set $token ,(wat-generic-property '$gf :cache-token))
+    (local.set $profile ,(wat-generic-property '$gf :dispatch-profile))
     (local.set $version (global.get $generic-dispatch-version))
     (local.set $info (ref.cast (ref $obj) (call $funcallable-state (local.get $gf))))
     (local.set $owned (struct.get $obj $c (local.get $info)))
@@ -1049,13 +1074,13 @@
           (br_if $miss (i32.eqz (ref.eq (local.get $version)
             (global.get $generic-dispatch-version))))
           (br_if $miss (i32.eqz (ref.eq (local.get $token)
-            (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))))
+            ,(wat-generic-property '$gf :cache-token))))
           (br_if $miss (i32.eqz (ref.eq (local.get $cache)
-            (call $generic-property (local.get $gf) ,(clos-library-reference :applicable-cache)))))
+            ,(wat-generic-property '$gf :applicable-cache))))
           (br_if $miss (i32.eqz (ref.eq (local.get $profile)
-            (call $generic-property (local.get $gf) ,(clos-library-reference :dispatch-profile)))))
+            ,(wat-generic-property '$gf :dispatch-profile))))
           (br_if $miss (i32.eqz (ref.eq (local.get $parameters)
-            (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))))
+            ,(wat-generic-property '$gf :lambda-list))))
           (br_if $miss (i32.eqz (call $clos-applicable-class-key-p
             (local.get $key) (local.get $profile) (local.get $args))))
           (call $clear-values)
@@ -1325,7 +1350,7 @@
   ($clos-default-call1)
   #@(global $clos-method-metadata-function (mut (ref null eq)) (ref.null eq))
   ($clos-method-metadata-function) ($clos-method-metadata-call) ($clos-method-metadata-value)
-  ($clos-class-slots-cl) ($clos-class-default-initargs-cl)
+  ($clos-class-precedence-cl) ($clos-class-slots-cl) ($clos-class-default-initargs-cl)
   ($clos-default-initargs-cl) ($clos-shared-initialize-cl) ($clos-find-slot-cl)
   #@(global $clos-initarg-metadata-function (mut (ref null eq)) (ref.null eq))
   ($clos-initarg-metadata-function) ($clos-initarg-metadata-call) ($clos-initarg-metadata-value)

@@ -1,0 +1,25 @@
+(defun repaint-sheet-children (sheet damage)
+  (labels ((visit (child)
+             (unless (sheet-direct-mirror child)
+               (repaint-sheet child
+                 (untransform-region (sheet-transformation child) damage)))))
+    (let ((children (reverse (sheet-children sheet))))
+      (if (typep damage 'rectangle)
+          (multiple-value-bind (left top right bottom) (rectangle-edges* damage)
+            (dolist (child children)
+              (unless (sheet-direct-mirror child)
+                (let* ((tr (sheet-transformation child))
+                       (translation (eq (class-of tr) (find-class 'standard-translation)))
+                       (extent (and (or translation (eq tr +identity-transformation+))
+                                    (sheet-region child))))
+                  ;; Only overlapping descendants participate in recursive
+                  ;; repaint. Test in child coordinates using the same inverse
+                  ;; translation as UNTRANSFORM-REGION, before allocating it.
+                  (unless (and (typep extent 'rectangle)
+                               (multiple-value-bind (x1 y1 x2 y2) (rectangle-edges* extent)
+                                 (let ((dx (if translation (slot-value tr 'dx) 0))
+                                       (dy (if translation (slot-value tr 'dy) 0)))
+                                   (or (<= (- right dx) x1) (<= x2 (- left dx))
+                                       (<= (- bottom dy) y1) (<= y2 (- top dy))))))
+                    (repaint-sheet child (untransform-region tr damage)))))))
+          (mapc #'visit children)))))

@@ -105,7 +105,29 @@ try {
       await generated.mountFile('/soundness-reference-calls.lisp',
         await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate('(load "/soundness-reference-calls.lisp")', {eof: true}).output, 'T\n');
+      await generated.mountFile('/soundness-dispatch-working-set.lisp',
+        await fs.readFile(new URL('./soundness-dispatch-working-set.lisp', import.meta.url), 'utf8'));
+      assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
+        (load "/soundness-dispatch-working-set.lisp"))`, {eof: true}).output, 'T\n');
+      await generated.mountFile('/soundness-dispatch-scan.lisp',
+        await fs.readFile(new URL('./soundness-dispatch-scan.lisp', import.meta.url), 'utf8'));
+      assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
+        (load "/soundness-dispatch-scan.lisp"))`, {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-dispatch-scan::check-scans)',
+        {eof: true}).output, 'T\n');
+      const rejectsHistory = lispFunction(generated, "#'soundness-dispatch-working-set::rejects-history");
+      for (const invalid of [cons(null, privateArray), cons(null, cons(privateArray, null))])
+        assert.equal(generated.vm['native-call1'](rejectsHistory, invalid), generated.javascript.true);
+      assert.equal(generated.evaluate(`(let ((cycle (list nil)))
+        (setf (cdr cycle) cycle)
+        (soundness-dispatch-working-set::rejects-history cycle))`, {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-dispatch-working-set::evicted-warm)',
+        {eof: true}).output, 'T\n');
       const saved = generated.saveImage(); generated.close(); generated = await Miricl.instantiate(saved);
+      assert.equal(generated.evaluate('(soundness-dispatch-working-set::evicted-restored)',
+        {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-dispatch-scan::check-scans)',
+        {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate(`(and
         (ref-framed-match nil nil) (check-ref-live-observer)
         (= (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 2))
@@ -1006,6 +1028,14 @@ try {
       (funcall put #'soundness-metadata-shape :eql-dispatch-profile (list :updated)))
     (values)`);
   const metadataFixture = genericMetadataFixture(vm, "#'soundness-metadata-shape");
+  check("(equal (soundness-metadata-query) '(:updated))");
+  try {
+    metadataFixture.setRoot(null);
+    check(await fs.readFile(new URL('./soundness-metadata-insertion.lisp', import.meta.url), 'utf8'));
+    metadataFixture.setRoot(metadataFixture.object(
+      "(list :eql-dispatch-profile nil :eql-dispatch-profile :later)"));
+    check('(null (soundness-metadata-query))');
+  } finally { metadataFixture.restore(); }
   check("(equal (soundness-metadata-query) '(:updated))");
   for (const malformed of ["'(:dotted . :tail)", "'(:unpaired)",
     "(let ((root (list :cycle nil))) (setf (cddr root) root) root)"]) {

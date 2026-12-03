@@ -1,0 +1,11 @@
+;; The image codec installed an empty property root for this owner.
+(let ((put (symbol-function (compiler-primitive 10 1 "%%PUT")))
+      (generic #'soundness-metadata-shape))
+  (and (null (soundness-metadata-query))
+       (null (soundness-metadata-query))
+       (progn (funcall put generic :eql-dispatch-profile (list :inserted))
+              (equal (soundness-metadata-query) '(:inserted)))
+       (progn (funcall put generic :eql-dispatch-profile nil)
+              (null (soundness-metadata-query)))
+       (progn (funcall put generic :eql-dispatch-profile (list :new))
+              (equal (soundness-metadata-query) '(:new)))))

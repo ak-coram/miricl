@@ -552,7 +552,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
   (when (and (consp form) (eq (car form) 'miricl-runtime::map-fixed-list-body))
     (return-from kernel-macroexpand-hook (funcall expander form environment)))
   ;; Kernel and frontend sources share the target's control-form expansions.
-  (when (and (consp form) (member (car form) '(and or when unless cond)))
+  (when (and (consp form) (member (car form) '(and or when unless cond loop dolist push pop incf decf)))
     (return-from kernel-macroexpand-hook
       (bootstrap-macroexpand-hook expander form environment)))
   ;; The host's SETF expansion may name private operators; a SETF SVREF

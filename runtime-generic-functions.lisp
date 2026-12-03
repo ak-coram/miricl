@@ -182,10 +182,22 @@
   #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $backing)) (ref.null eq))
   #@(local.get $wrapper))
 
+(defparameter *generic-property-cache-keys*
+  '(:discriminating-function :cache :lambda-list :methods :cache-protocol :name :eql-dispatch-profile :cache-token
+    :dispatch-profile :applicable-cache :method-combination-name))
+
+(defun wat-generic-property (gf key &optional info cache)
+  (let ((index (1+ (position key *generic-property-cache-keys*))))
+    (if cache
+        `(call $generic-property-value (local.get ,info) (local.get ,cache)
+               ,(clos-library-reference key) (i32.const ,index))
+        `(call $generic-property-at (local.get ,gf) ,(clos-library-reference key)
+               (i32.const ,index)))))
+
 (define-runtime-function $generic-default-discriminator-p (($gf :nullable-object)) (i32)
   (:locals ($function :nullable-object))
   #@(if (ref.is_null (call $funcallable-state (local.get $gf))) (then (return (i32.const 0))))
-  #@(local.set $function (call $generic-property (local.get $gf) ,(clos-library-reference :discriminating-function)))
+  #@(local.set $function ,(wat-generic-property '$gf :discriminating-function))
   #@(if (ref.is_null (local.get $function)) (then (return (i32.const 1))))
   #@(if (i32.eqz (ref.test (ref $generic-discriminator) (local.get $function))) (then (return (i32.const 0))))
   #@(ref.eq (local.get $gf)
@@ -195,22 +207,16 @@
   #@(if (global.get $generic-protocol-dirty) (then (return (ref.null eq))))
   #@(call $symbol (i32.const 1)))
 
-(defparameter *generic-property-cache-keys*
-  '(:discriminating-function :cache :lambda-list :methods :cache-protocol :name :eql-dispatch-profile :cache-token
-    :dispatch-profile :applicable-cache))
-
-;; The owned metadata vector also holds recent flattened dispatch rows
-;; and the call-history identity under which they were populated. These
-;; entries belong to the semantic store and are rebuilt after image restore.
-(defparameter *generic-recent-count* 8)
-(defparameter *generic-recent-index* (1+ (length *generic-property-cache-keys*)))
-(defparameter *generic-history-index* (+ *generic-recent-index* *generic-recent-count*))
+(defparameter *generic-history-index* (1+ (length *generic-property-cache-keys*)))
 (defparameter *generic-validation-index* (1+ *generic-history-index*))
-(defparameter *generic-fixed-recent-index* (1+ *generic-validation-index*))
-(defparameter *generic-property-cache-size* (+ *generic-fixed-recent-index* *generic-recent-count*))
+(defparameter *generic-plan-index* (1+ *generic-validation-index*))
+(defparameter *generic-layout-index* (1+ *generic-plan-index*))
+(defparameter *generic-row-hint-index* (1+ *generic-layout-index*))
+(defparameter *generic-property-cache-size* (1+ *generic-row-hint-index*))
 
-(defparameter *generic-cache-row-size* 6)
 (defparameter *generic-cache-row-entry-index* 4)
+(defparameter *generic-cache-row-plan-index* 6)
+(defparameter *generic-cache-row-size* (1+ *generic-cache-row-plan-index*))
 
 ;; INFO comes from FUNCALLABLE-STATE for the owner being observed. The
 ;; restored store's null C and a stale proof both decline speculative reads.
@@ -230,32 +236,40 @@
     (return (local.get $cache)))
   #@(ref.null $objects))
 
-(define-runtime-function $generic-property (($gf :nullable-object) ($key :nullable-object)) (:nullable-object)
-  (:locals ($info :nullable-object) ($cache (ref null $objects))
-           ($properties :nullable-object) ($cell :nullable-object) ($index i32))
-  #@(local.set $info (call $funcallable-state (local.get $gf)))
+(define-runtime-function $generic-property-index (($key :nullable-object)) (i32)
+  (runtime-wat-forms
+    (loop for key in *generic-property-cache-keys* for index from 1 collect
+      `(if (ref.eq (local.get $key) ,(clos-library-reference key))
+           (then (return (i32.const ,index))))))
+  #@(i32.const 0))
+
+(define-runtime-function $generic-property-read-cache
+    (($gf :nullable-object) ($info :nullable-object)) ((ref null $objects))
+  (:locals ($cache (ref null $objects)))
   (wat-fail-when #@(ref.is_null (local.get $info)) :malformed-form)
   #@(local.set $cache (call $generic-checked-metadata-cache (local.get $info)))
   #@(if (ref.is_null (local.get $cache))
-    (then
-      (local.set $properties (call $generic-metadata-properties (local.get $gf) (local.get $info)))
-      (local.set $cache (call $generic-checked-metadata-cache (local.get $info))))
-    (else
-      (local.set $properties (struct.get $obj $b (ref.cast (ref $generic-state) (local.get $info))))))
-  #@(block $ordinary
-    (br_if $ordinary (ref.is_null (local.get $cache)))
-    (block $selected
-      ,@(loop for key in *generic-property-cache-keys* for index from 1 collect
-          `(if (ref.eq (local.get $key) ,(clos-library-reference key))
-              (then (local.set $index (i32.const ,index)) (br $selected))))
-      (br $ordinary))
-    (local.set $cell (array.get $objects (local.get $cache) (local.get $index)))
-    (if (ref.is_null (local.get $cell))
-      (then
-        (local.set $cell (call $property-cell (local.get $properties) (local.get $key)))
-        (array.set $objects (local.get $cache) (local.get $index) (local.get $cell))))
-    (return (call $car (local.get $cell))))
-  #@(call $car (call $property-cell (local.get $properties) (local.get $key))))
+    (then (drop (call $generic-metadata-properties (local.get $gf) (local.get $info)))
+      (return_call $generic-checked-metadata-cache (local.get $info))))
+  #@(local.get $cache))
+
+(define-runtime-function $generic-property-value
+    (($info :nullable-object) ($cache (ref null $objects)) ($key :nullable-object) ($index i32)) (:nullable-object)
+  #@(if (i32.and (i32.eqz (ref.is_null (local.get $cache))) (i32.ne (local.get $index) (i32.const 0)))
+    (then (return_call $car (array.get $objects (local.get $cache) (local.get $index)))))
+  #@(return_call $car (call $property-cell
+    (struct.get $obj $b (ref.cast (ref $generic-state) (local.get $info))) (local.get $key))))
+
+(define-runtime-function $generic-property-at
+    (($gf :nullable-object) ($key :nullable-object) ($index i32)) (:nullable-object)
+  (:locals ($info :nullable-object))
+  #@(local.set $info (call $funcallable-state (local.get $gf)))
+  #@(return_call $generic-property-value (local.get $info)
+    (call $generic-property-read-cache (local.get $gf) (local.get $info)) (local.get $key) (local.get $index)))
+
+(define-runtime-function $generic-property (($gf :nullable-object) ($key :nullable-object)) (:nullable-object)
+  #@(return_call $generic-property-at (local.get $gf) (local.get $key)
+    (call $generic-property-index (local.get $key))))
 
 ;; Opaque activation objects keep owned packets out of ordinary Lisp argument-
 ;; list variables. Raw storage here is private: public native call ingress
@@ -838,7 +852,8 @@
 (define-runtime-function $generic-metadata-properties
     (($gf :nullable-object) ($info :nullable-object)) (:nullable-object)
   (:locals ($properties :nullable-object) ($owned :nullable-object)
-           ($cache (ref null $objects)))
+           ($cache (ref null $objects)) ($scan :nullable-object) ($pair (ref $cons)) ($index i32)
+           ($key :nullable-object) ($link (ref $cons)) ($cell (ref $cons)) ($tail (ref null $cons)))
   (wat-fail-when #@(i32.or (ref.is_null (local.get $info))
     (i32.eqz (ref.eq (local.get $info) (call $funcallable-state (local.get $gf))))) :malformed-form)
   #@(local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))))
@@ -852,21 +867,44 @@
         (i32.and (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))) (local.get $properties))
           (ref.eq (struct.get $obj $c (ref.cast (ref $obj) (local.get $info))) (local.get $owned))))
     (then
-      (if (ref.is_null (local.get $owned))
+      ;; Rebuild from the complete validated spine. The first matching cell
+      ;; owns its index and a null entry establishes absence. An exposed
+      ;; store keeps its ordinary property reads.
+      (if (i32.eqz (ref.is_null (local.get $owned)))
         (then
-          (local.set $cache (array.new_default $objects (i32.const ,*generic-property-cache-size*)))
-          (array.set $objects (local.get $cache) (i32.const 0) (call $symbol (i32.const 1)))
-          (struct.set $obj $c (ref.cast (ref $obj) (local.get $info)) (local.get $cache))))
-      (if (ref.test (ref $objects) (local.get $owned))
-        (then (local.set $cache (ref.cast (ref $objects) (local.get $owned)))))
-      (if (ref.is_null (local.get $cache)) (then (return (local.get $properties))))
-      (if (i32.ne (array.len (local.get $cache)) (i32.const ,*generic-property-cache-size*))
-        (then (return (local.get $properties))))
-      (if (i32.eqz (ref.eq (array.get $objects (local.get $cache) (i32.const 0)) (call $symbol (i32.const 1))))
-        (then (return (local.get $properties))))
+          (if (i32.eqz (ref.test (ref $objects) (local.get $owned))) (then (return (local.get $properties))))
+          (local.set $cache (ref.cast (ref $objects) (local.get $owned)))
+          (if (i32.ne (array.len (local.get $cache)) (i32.const ,*generic-property-cache-size*))
+            (then (return (local.get $properties))))
+          (if (i32.eqz (ref.eq (array.get $objects (local.get $cache) (i32.const 0)) (call $symbol (i32.const 1))))
+            (then (return (local.get $properties))))))
+      (local.set $cache (array.new_default $objects (i32.const ,*generic-property-cache-size*)))
+      (array.set $objects (local.get $cache) (i32.const 0) (call $symbol (i32.const 1)))
+      ;; Image loading can reconstruct shared conses. Detach just the spine
+      ;; before claiming its locations; the metadata values stay live.
+      (local.set $scan (local.get $properties))
+      (local.set $properties (ref.null eq))
+      (block $done (loop $index-pair
+        (br_if $done (ref.is_null (local.get $scan)))
+        (local.set $key (call $car (local.get $scan)))
+        (local.set $index (call $generic-property-index (local.get $key)))
+        (local.set $pair (ref.cast (ref $cons) (call $cdr (local.get $scan))))
+        (local.set $cell (struct.new $cons (i32.const 0) (struct.get $cons $car (local.get $pair)) (ref.null eq)))
+        (local.set $link (struct.new $cons (i32.const 0) (local.get $key) (local.get $cell)))
+        (if (ref.is_null (local.get $tail))
+          (then (local.set $properties (local.get $link)))
+          (else (struct.set $cons $cdr (local.get $tail) (local.get $link))))
+        (local.set $tail (local.get $cell))
+        (if (local.get $index)
+          (then (if (ref.is_null (array.get $objects (local.get $cache) (local.get $index)))
+            (then (array.set $objects (local.get $cache) (local.get $index) (local.get $cell))))))
+        (local.set $scan (struct.get $cons $cdr (local.get $pair)))
+        (br $index-pair)))
       (if (ref.is_null (global.get $generic-metadata-proof))
         (then (global.set $generic-metadata-proof (call $cons (ref.null eq) (ref.null eq)))))
-      (array.set $objects (local.get $cache) (i32.const ,*generic-validation-index*) (global.get $generic-metadata-proof))))
+      (array.set $objects (local.get $cache) (i32.const ,*generic-validation-index*) (global.get $generic-metadata-proof))
+      (struct.set $obj $b (ref.cast (ref $generic-state) (local.get $info)) (local.get $properties))
+      (struct.set $obj $c (ref.cast (ref $generic-state) (local.get $info)) (local.get $cache))))
   #@(local.get $properties))
 
 (define-runtime-function $generic-dispatch-metadata-value
@@ -886,10 +924,12 @@
       ,(wat-fail-when #@(ref.is_null (local.get $info)) :malformed-form)
       (call $clear-funcallable-history (ref.cast (ref $generic-state) (local.get $info)))
       (return (ref.null eq))))
+  #@(if (i32.eq (local.get $selector) (i32.const 20))
+    (then (return_call $generic-prepend-history (local.get $object) (local.get $extra))))
   #@(if (i32.eq (local.get $selector) (i32.const 19))
     (then (return (call $bool (call $live-dispatch-protocol-p (local.get $object))))))
   #@(if (i32.eq (local.get $selector) (i32.const 11))
-    (then (return_call $generic-native-methods (local.get $object) (local.get $extra))))
+    (then (return_call $generic-native-methods (local.get $object) (local.get $extra) (i32.const 0))))
   #@(if (i32.eq (local.get $selector) (i32.const 12))
     (then (return (call $bool (call $generic-selection-key-ready-p (local.get $object) (local.get $extra))))))
   #@(if (i32.eq (local.get $selector) (i32.const 13))
@@ -977,9 +1017,9 @@
       (if (i32.eq (local.get $selector) (i32.const 1))
         (then (return (call $car (call $property-cell (local.get $properties) ,(clos-library-reference :object))))))
       (if (i32.eq (local.get $selector) (i32.const 2))
-        (then (return (call $generic-property (local.get $object) ,(clos-library-reference :eql-dispatch-profile)))))
+        (then (return ,(wat-generic-property '$object :eql-dispatch-profile))))
       (if (i32.eq (local.get $selector) (i32.const 4))
-        (then (return (call $generic-property (local.get $object) ,(clos-library-reference :cache-protocol)))))
+        (then (return ,(wat-generic-property '$object :cache-protocol))))
       (return (call $apply ,(clos-library-reference '%dispatch-cache-permitted-p)
         (call $cons (local.get $object) (ref.null eq))))))
   #@(call $generic-dispatch-invalid (local.get $selector-value) ,(wat-text-literal "Unknown generic dispatch metadata operation."))
@@ -1044,19 +1084,6 @@
   #@(global.set $value-count (local.get $saved-count))
   #@(throw $transfer))
 
-(define-runtime-function $generic-cache-row (($entry :nullable-object)) ((ref $objects))
-  (:locals ($row (ref $objects)) ($scan :nullable-object))
-  #@(local.set $row (array.new_default $objects (i32.const ,*generic-cache-row-size*)))
-  #@(local.set $scan (local.get $entry))
-  ;; Keep the backing entry identity in place of the unused methods field.
-  (runtime-wat-forms
-    (loop for index below *generic-cache-row-size* collect
-      `(block
-         (array.set $objects (local.get $row) (i32.const ,index)
-           ,(if (= index *generic-cache-row-entry-index*) '(local.get $entry) '(call $car (local.get $scan))))
-         (local.set $scan (call $cdr (local.get $scan))))))
-  #@(local.get $row))
-
 ;; Read the live lambda-list within the fixed callers' small count bound.
 ;; On a shape failure, use the checked predicates before declining eligibility.
 (define-runtime-function $generic-fixed-arity-p (($params :nullable-object) ($count i32)) (i32)
@@ -1095,9 +1122,6 @@
     (drop (call $checked-consp)))
   #@(i32.const 0))
 
-;; Count arity as CHECK-GENERIC-ARGUMENTS does, and validate the complete
-;; live spine even beyond a marker that ends arity counting. This speculative
-;; check neither signals nor polls. A miss uses the ordinary checked path.
 (define-runtime-function $generic-variable-arity-ready-p
     (($params :nullable-object) ($required i32) ($count i32)) (i32)
   (:locals ($cell (ref $cons)) ($name :nullable-object) ($budget i32)
@@ -1196,15 +1220,148 @@
     (return (i32.const 1)))
   #@(i32.const 0))
 
+;; The semantic history names a publicly callable unary effective function.
+;; It grants no permission to call a raw method worker. For a standard
+;; primary chain independently rank the owner's current methods, verify
+;; the candidate describes that chain, and construct private continuations
+;; from the ranked methods. No submitted descriptor spine enters the plan.
+(define-runtime-function $generic-verified-primary
+    (($gf :nullable-object) ($candidate (ref $direct-function)) ($packet (ref $objects)) ($layout i32))
+    ((ref null $direct-function))
+  (:locals ($info :nullable-object) ($root :nullable-object) ($methods :nullable-object)
+           ($scan :nullable-object) ($actual :nullable-object) ($reversed :nullable-object)
+           ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
+           ($cursor :nullable-object) ($tail :nullable-object) ($descriptor (ref $direct-function))
+           ($data :nullable-object) ($mode i32) ($result (ref null $direct-function)))
+  #@(block $miss
+    (local.set $mode (struct.get $direct-function $mode (local.get $candidate)))
+    (br_if $miss (i32.gt_u (i32.sub (local.get $mode) (i32.const 8)) (i32.const 1)))
+    (local.set $info (call $funcallable-state (local.get $gf)))
+    (br_if $miss (ref.is_null (local.get $info)))
+    (local.set $root (struct.get $obj $b (ref.cast (ref $generic-state) (local.get $info))))
+    (local.set $data (call $call-next-property (local.get $root) ,(clos-library-reference :method-combination-name)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $data))))
+    (br_if $miss (i32.eqz (ref.eq (call $car (local.get $data)) ,(clos-library-reference 'standard))))
+    (br_if $miss (i32.eqz (ref.is_null (call $cdr (local.get $data)))))
+    (local.set $actual (call $generic-native-methods (local.get $gf)
+      (call $native-arguments-list (local.get $packet)) (local.get $layout)))
+    (local.set $methods (call $cdr (local.get $actual)))
+    (br_if $miss (ref.is_null (local.get $methods)))
+    (local.set $descriptor (local.get $candidate))
+    (local.set $scan (local.get $methods))
+    (block $verified (loop $verify
+      (local.set $method (call $car (local.get $scan)))
+      (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
+      (br_if $miss (i32.eqz (call $generic-property-topology-p (local.get $root))))
+      (br_if $miss (i32.eqz (ref.is_null (call $call-next-property (local.get $root) ,(clos-library-reference :qualifiers)))))
+      (br_if $miss (i32.eqz (ref.eq (struct.get $direct-function $owner (local.get $descriptor)) (local.get $gf))))
+      (local.set $mode (struct.get $direct-function $mode (local.get $descriptor)))
+      (local.set $data (struct.get $direct-function $slot (local.get $descriptor)))
+      (local.set $reversed (call $cons (local.get $method) (local.get $reversed)))
+      (local.set $scan (call $cdr (local.get $scan)))
+      (if (ref.is_null (local.get $scan))
+        (then
+          (br_if $miss (i32.ne (local.get $mode) (i32.const 8)))
+          (br_if $miss (i32.eqz (ref.eq (local.get $data) (local.get $method))))
+          (br $verified)))
+      (br_if $miss (i32.ne (local.get $mode) (i32.const 9)))
+      (br_if $miss (i32.ne (call $call-next-small-list-count (local.get $data)) (i32.const 3)))
+      (br_if $miss (i32.eqz (ref.eq (call $car (local.get $data)) (local.get $method))))
+      (local.set $tail (call $car (call $cdr (local.get $data))))
+      (local.set $cursor (local.get $scan))
+      (block $matching (loop $remaining
+        (br_if $matching (ref.is_null (local.get $cursor)))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+        (br_if $miss (i32.eqz (ref.eq (call $car (local.get $cursor)) (call $car (local.get $tail)))))
+        (local.set $tail (call $cdr (local.get $tail))) (local.set $cursor (call $cdr (local.get $cursor)))
+        (br $remaining)))
+      (br_if $miss (i32.eqz (ref.is_null (local.get $tail))))
+      (local.set $next (call $car (call $cdr (call $cdr (local.get $data)))))
+      (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $next))))
+      (local.set $descriptor (ref.cast (ref $direct-function) (local.get $next))) (br $verify)))
+    (loop $construct
+      (if (ref.is_null (local.get $reversed)) (then (return (local.get $result))))
+      (local.set $method (call $car (local.get $reversed)))
+      (local.set $reversed (call $cdr (local.get $reversed)))
+      (local.set $data (if (result (ref null eq)) (ref.is_null (local.get $result))
+        (then (local.get $method))
+        (else (call $cons (local.get $method) (call $cons (local.get $rest)
+          (call $cons (local.get $result) (ref.null eq)))))))
+      (local.set $result (ref.cast (ref $direct-function) (call $direct-function
+        (local.get $candidate) (local.get $gf) (local.get $data)
+        (select (i32.const 8) (i32.const 9) (ref.is_null (local.get $result))))))
+      (local.set $rest (call $cons (local.get $method) (local.get $rest))) (br $construct)))
+  #@(ref.null $direct-function))
+
+(define-runtime-function $public-accessor-entry
+    (($selected :nullable-object) ($count i32)) ((ref null $direct-function))
+  (:locals ($function (ref $direct-function)) ($mode i32))
+  ;; Match APPLY1's ordinary function dispatch before interpreting mode.
+  ;; The public accessor descriptors alone consume their list as fixed operands.
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $selected))))
+    (local.set $function (ref.cast (ref $direct-function) (local.get $selected)))
+    (br_if $miss (i32.ne (call $tag (local.get $function)) (i32.const 8)))
+    (br_if $miss (struct.get $obj $n (local.get $function)))
+    (local.set $mode (struct.get $direct-function $mode (local.get $function)))
+    (if (i32.eq (local.get $count) (i32.const 1))
+      (then (if (i32.or (i32.eq (local.get $mode) (i32.const 4))
+                  (i32.or (i32.eq (local.get $mode) (i32.const 13)) (i32.eq (local.get $mode) (i32.const 15))))
+              (then (return (local.get $function))))))
+    (if (i32.and (i32.eq (local.get $count) (i32.const 2))
+          (i32.or (i32.eq (local.get $mode) (i32.const 14)) (i32.eq (local.get $mode) (i32.const 16))))
+      (then (return (local.get $function)))))
+  #@(ref.null $direct-function))
+
+(define-runtime-function $public-accessor-apply
+    (($name (ref $direct-function)) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
+  (:locals ($mode i32) ($writer i32) ($object :nullable-object)
+           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
+           ($handlers :nullable-object) ($restarts :nullable-object)
+           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
+           ($result :nullable-object))
+  #@(local.set $mode (struct.get $direct-function $mode (local.get $name)))
+  #@(local.set $writer (i32.eqz (i32.and (local.get $mode) (i32.const 1))))
+  #@(local.set $object (select (result (ref null eq)) (local.get $b) (local.get $a) (local.get $writer)))
+  #@(block $ordinary
+    (br_if $ordinary (i32.ne (local.get $mode) (i32.const 15)))
+    (br_if $ordinary (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+    (call $bound-specialized-read (local.get $name) (local.get $object))
+    (local.set $writer) (local.set $result)
+    (if (local.get $writer) (then (call $clear-values) (return (local.get $result)))))
+  (wat-apply-frame
+    #@(block $operation (result (ref null eq))
+      (if (i32.eq (local.get $mode) (i32.const 4))
+        (then (br $operation (call $method-property-read (local.get $name) (local.get $a)))))
+      (if (i32.ge_u (local.get $mode) (i32.const 15))
+        (then (br $operation (call $specialized-slot-operation
+          (local.get $name) (local.get $object) (local.get $a)))))
+      (call $instance-slot-operation (local.get $writer) (local.get $object)
+        (struct.get $direct-function $slot (local.get $name)) (local.get $a)))))
+
+;; Other public functions receive one Lisp argument, the complete list.
+(define-runtime-function $generic-public-effective (($selected :nullable-object) ($packet (ref $objects))) (:nullable-object)
+  (:locals ($function (ref $direct-function)))
+  #@(block $ordinary
+    (local.set $function (br_on_null $ordinary
+      (call $public-accessor-entry (local.get $selected) (array.len (local.get $packet)))))
+    (call $native-validate-packet (local.get $packet))
+    (return_call $public-accessor-apply (local.get $function) (array.get $objects (local.get $packet) (i32.const 0))
+      (call $native-packed-argument (local.get $packet) (i32.const 1))))
+  #@(return_call $apply0-ready (local.get $selected)
+    (call $cons (call $native-arguments-list (local.get $packet)) (ref.null eq))))
+
 ;; Check the target against the same ownership and native-entry requirements
 ;; as fixed selection. The method's ordinary property root and value cell
 ;; retain their live meanings. A cached body depends on both.
 (define-runtime-function $generic-fixed-plan
     (($gf :nullable-object) ($epoch :nullable-object) ($key :nullable-object)
      ($selected-object :nullable-object) ($mode i32) ($count i32) ($slot-token :nullable-object)
-     ($row :nullable-object) ($params :nullable-object) ($variable i32))
+     ($packet (ref $objects)))
     ((ref null $generic-fixed-plan))
-  (:locals ($selected (ref $direct-function)) ($target-mode i32)
+  (:locals ($verified (ref null $direct-function)) ($selected (ref $direct-function)) ($target-mode i32)
            ($class-a :nullable-object) ($class-b :nullable-object) ($class-c :nullable-object)
            ($eql-a (ref null $obj)) ($eql-b (ref null $obj)) ($eql-c (ref null $obj))
            ($object :nullable-object) ($key-cell (ref $cons)) ($adapter-mode i32)
@@ -1218,24 +1375,12 @@
     (br_if $miss (i32.gt_u (local.get $count) (i32.const 3)))
     (br_if $miss (i32.ne (i32.and (local.get $mode) (i32.const 7)) (local.get $count)))
     (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $selected-object))))
+    (local.set $verified (call $generic-verified-primary (local.get $gf)
+      (ref.cast (ref $direct-function) (local.get $selected-object)) (local.get $packet) (i32.and (local.get $mode) (i32.const 4095))))
     (local.set $selected (ref.cast (ref $direct-function) (local.get $selected-object)))
+    (if (i32.eqz (ref.is_null (local.get $verified)))
+      (then (local.set $selected (ref.as_non_null (local.get $verified)))))
     (local.set $target-mode (struct.get $direct-function $mode (local.get $selected)))
-    (br_if $miss (i32.eqz (ref.eq (struct.get $direct-function $owner (local.get $selected))
-      (if (result (ref null eq)) (i32.eq (local.get $target-mode) (i32.const 4))
-        (then (ref.null eq))
-        (else (if (result (ref null eq)) (i32.eq (local.get $target-mode) (i32.const 19))
-          (then (struct.get $direct-function $slot (local.get $selected)))
-          (else (local.get $gf))))))))
-    (block $supported-target
-      (if (local.get $variable)
-        (then (br_if $supported-target (i32.eq (local.get $target-mode) (i32.const 21))))
-        (else
-          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 4)) (i32.eq (local.get $count) (i32.const 1))))
-          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 15)) (i32.eq (local.get $count) (i32.const 1))))
-          (br_if $supported-target (i32.and (i32.eq (local.get $target-mode) (i32.const 16)) (i32.eq (local.get $count) (i32.const 2))))))
-      (br_if $miss (i32.and (i32.ne (local.get $target-mode) (i32.const 8))
-        (i32.and (i32.ne (local.get $target-mode) (i32.const 9))
-                 (i32.ne (local.get $target-mode) (i32.const 19))))))
     ;; The ordinary selector proved this key against the post-callback
     ;; packet. Flatten only its required prefix in the same order.
     ,@(loop for (position class eql) in '((2 $class-c $eql-c) (1 $class-b $eql-b) (0 $class-a $eql-a))
@@ -1259,72 +1404,95 @@
                  (local.set $key (struct.get $cons $cdr (local.get $key-cell))))))
     (br_if $miss (i32.eqz (ref.is_null (local.get $key))))
     (block $target-ready
-      ;; A variable plan commits only selection. Its ordinary effective
-      ;; adapter still interprets and validates the live descriptor.
-      (br_if $target-ready (local.get $variable))
-      (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 4)))
-      (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 15)))
-      (br_if $target-ready (i32.eq (local.get $target-mode) (i32.const 16)))
+      ;; The semantic row permits its public unary call. Only an independently
+      ;; verified method chain supplies the private context and native body.
+      (br_if $target-ready (ref.is_null (local.get $verified)))
       (local.set $function (struct.get $direct-function $slot (local.get $selected)))
-      (if (i32.ne (local.get $target-mode) (i32.const 19))
+      (if (i32.eq (local.get $target-mode) (i32.const 9))
         (then
-          (if (i32.eq (local.get $target-mode) (i32.const 9))
-            (then
-              ;; A private mode-9 descriptor contains exactly three cells.
-              ;; Speculative publication can decline a malformed descriptor.
-              (local.set $object (local.get $function))
-              ,@(loop for value in '($function $rest $next) collect
-                  `(block
-                     (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
-                     (local.set $key-cell (ref.cast (ref $cons) (local.get $object)))
-                     (local.set ,value (struct.get $cons $car (local.get $key-cell)))
-                     (local.set $object (struct.get $cons $cdr (local.get $key-cell)))))
-              (br_if $miss (i32.eqz (ref.is_null (local.get $object))))))
-          (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $function))))
-          (br_if $miss (i32.ne (call $tag (local.get $function)) (i32.const 23)))
-          (local.set $method (ref.cast (ref $obj) (local.get $function)))
-          (local.set $method-root (struct.get $obj $b (ref.as_non_null (local.get $method))))
-          (local.set $object (call $call-next-property-cell (local.get $method-root)
-            ,(clos-library-reference :function)))
-          (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
-          (local.set $method-cell (ref.cast (ref $cons) (local.get $object)))
-          (local.set $adapter (struct.get $cons $car (ref.as_non_null (local.get $method-cell))))
-          (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $adapter))))
-          (local.set $adapter-mode (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $adapter))))
-          (if (i32.ne (local.get $adapter-mode) (i32.const 18))
-            (then
-              ;; Promoted and original-argument adapters still enter the
-              ;; ordinary method invocation with its context.
-              (br_if $miss (i32.ne (local.get $target-mode) (i32.const 8)))
-              (br_if $miss (i32.eqz (i32.or
-                (i32.eq (local.get $adapter-mode) (i32.const 10))
-                (i32.eq (local.get $adapter-mode) (i32.const 17)))))
-              (br $target-ready)))
-          (local.set $function (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $adapter))))))
+          ;; These descriptors were constructed from the verified methods.
+          (local.set $rest (call $car (call $cdr (local.get $function))))
+          (local.set $next (call $car (call $cdr (call $cdr (local.get $function)))))
+          (local.set $function (call $car (local.get $function)))))
+      (local.set $method (ref.cast (ref $obj) (local.get $function)))
+      (local.set $method-root (struct.get $obj $b (ref.as_non_null (local.get $method))))
+      (local.set $object (call $call-next-property-cell (local.get $method-root) ,(clos-library-reference :function)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+      (local.set $method-cell (ref.cast (ref $cons) (local.get $object)))
+      (local.set $adapter (struct.get $cons $car (ref.as_non_null (local.get $method-cell))))
+      (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $adapter))))
+      (local.set $adapter-mode (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $adapter))))
+      (if (i32.ne (local.get $adapter-mode) (i32.const 18))
+        (then
+          (br_if $miss (i32.ne (local.get $target-mode) (i32.const 8)))
+          (br_if $miss (i32.eqz (i32.or (i32.eq (local.get $adapter-mode) (i32.const 10))
+            (i32.eq (local.get $adapter-mode) (i32.const 17)))))
+          (br $target-ready)))
+      (local.set $function (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $adapter))))
       (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $function))))
       (br_if $miss (ref.test (ref $native-debug-function) (local.get $function)))
       (local.set $body (ref.cast (ref $native-function) (local.get $function)))
       (br_if $miss (f64.ne (struct.get $obj $f (ref.as_non_null (local.get $body)))
-        (if (result f64) (i32.eq (local.get $target-mode) (i32.const 19))
-          (then (f64.const 3))
-          (else (f64.convert_i32_u (i32.add (local.get $count) (i32.const 3)))))))
+        (f64.convert_i32_u (i32.add (local.get $count) (i32.const 3)))))
       (br_if $miss (ref.is_null (struct.get $native-function $direct (ref.as_non_null (local.get $body))))))
     (return (struct.new $generic-fixed-plan (local.get $epoch) (local.get $slot-token)
       (i32.and (local.get $mode) (i32.const 4096)) (local.get $count) (local.get $selected)
       (local.get $class-a) (local.get $class-b) (local.get $class-c)
       (local.get $eql-a) (local.get $eql-b) (local.get $eql-c)
       (local.get $body) (local.get $method) (local.get $method-root)
-      (local.get $method-cell) (local.get $adapter) (local.get $rest) (local.get $next)
-      (local.get $variable) (local.get $row) (local.get $params))))
+      (local.get $method-cell) (local.get $adapter) (local.get $rest) (local.get $next))))
   #@(ref.null $generic-fixed-plan))
 
-(define-runtime-function $generic-fixed-positive-eql-p
-    (($specializer (ref $obj)) ($argument :nullable-object)) (i32)
-  (:locals ($cell :nullable-object))
-  #@(local.set $cell (call $call-next-property-cell (struct.get $obj $b (local.get $specializer))
-    ,(clos-library-reference :object)))
-  #@(i32.and (i32.eqz (ref.is_null (local.get $cell)))
-    (ref.eq (local.get $argument) (call $car (local.get $cell)))))
+;; A negative observation needs every current EQL specializer. Long scans
+;; use ordinary checkpoint credit. If a checkpoint might run Lisp, service
+;; it and abandon the current speculative selection immediately.
+(define-runtime-function $generic-index-continue-p () (i32)
+  (:locals ($ready i32))
+  #@(local.set $ready (i32.eq (call $native-work-limit (i32.const 2)) (i32.const 2)))
+  #@(call $thread-checkpoint)
+  #@(local.get $ready))
+
+(define-runtime-function $generic-specializer-eql
+    (($specializer :nullable-object) ($argument :nullable-object)) (i32)
+  (:locals ($cell :nullable-object) ($value :nullable-object) ($tag i32))
+  #@(block $unknown
+    (br_if $unknown (i32.eqz (ref.test (ref $obj) (local.get $specializer))))
+    (br_if $unknown (i32.ne (call $tag (local.get $specializer)) (i32.const 23)))
+    (local.set $cell (call $call-next-property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $specializer)))
+      ,(clos-library-reference :object)))
+    (br_if $unknown (ref.is_null (local.get $cell)))
+    (local.set $value (call $car (local.get $cell)))
+    (br_if $unknown (i32.eqz (call $lisp-value-p (local.get $value))))
+    (if (ref.eq (local.get $value) (local.get $argument)) (then (return (i32.const 1))))
+    (local.set $tag (call $tag (local.get $argument)))
+    (if (i32.ne (local.get $tag) (call $tag (local.get $value))) (then (return (i32.const 0))))
+    ;; Rationals/complex components and arbitrary-width magnitudes can
+    ;; require work outside the bounded, callback-free commit interval.
+    (br_if $unknown (i32.or (i32.eq (local.get $tag) (i32.const 2)) (i32.eq (local.get $tag) (i32.const 5))))
+    (if (i32.eq (local.get $tag) (i32.const 1))
+      (then (br_if $unknown (i32.eqz (i32.and (call $scalar-integer-p (local.get $argument))
+        (call $scalar-integer-p (local.get $value)))))))
+    (return (call $eql (local.get $value) (local.get $argument))))
+  #@(i32.const -1))
+
+(define-runtime-function $generic-eql-key-current-p
+    (($specializer :nullable-object) ($argument :nullable-object) ($profile :nullable-object)) (i32)
+  (:locals ($slow :nullable-object) ($index i32))
+  #@(if (i32.eqz (ref.is_null (local.get $specializer)))
+    (then (return (i32.eq (call $generic-specializer-eql (local.get $specializer) (local.get $argument)) (i32.const 1)))))
+  #@(local.set $slow (local.get $profile))
+  #@(block $unknown (loop $next
+    (if (ref.is_null (local.get $profile)) (then (return (i32.const 1))))
+    (br_if $unknown (i32.eqz (ref.test (ref $cons) (local.get $profile))))
+    (br_if $unknown (call $generic-specializer-eql (call $car (local.get $profile)) (local.get $argument)))
+    (local.set $profile (call $cdr (local.get $profile)))
+    (if (i32.and (local.get $index) (i32.const 1)) (then (local.set $slow (call $cdr (local.get $slow)))))
+    (br_if $unknown (i32.and (i32.eqz (ref.is_null (local.get $profile))) (ref.eq (local.get $profile) (local.get $slow))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (if (i32.eqz (i32.and (local.get $index) (i32.const 31)))
+      (then (br_if $unknown (i32.eqz (call $generic-index-continue-p)))))
+    (br $next)))
+  #@(i32.const 0))
 
 ;; Both the fixed selector and the ordinary publisher check the mutable
 ;; method and body edges before reusing a plan. The rest of the target
@@ -1342,21 +1510,716 @@
   #@(if (i32.eqz (ref.is_null (local.get $body)))
     (then (br_if ,miss (ref.is_null (struct.get $native-function $direct (ref.as_non_null (local.get $body))))))))
 
-;; Callers poll before capturing operands. Class and positive identity-EQL
-;; selection is nonpolling; execution can yield. A packet caller makes its
-;; first three operands available and needs a variable continuation.
+;; One constrained class is its own EQ key. Larger projections use EQUAL
+;; on private cons spines containing only class or interned EQL specializer
+;; objects, which compare by identity. No receiver object is retained.
+(define-runtime-function $generic-single-class-key-p (($mode i32)) (i32)
+  (:locals ($classes i32))
+  #@(local.set $classes (i32.and (local.get $mode) (i32.const 240)))
+  #@(i32.and (i32.ne (local.get $mode) (i32.const 0))
+    (i32.and (i32.eqz (i32.and (local.get $mode) (i32.const 3840)))
+      (i32.le_u (i32.popcnt (local.get $classes)) (i32.const 1)))))
+
+(define-runtime-function $generic-index-key
+    (($mode i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object) ($profile :nullable-object))
+    (:nullable-object i32)
+  (:locals ($position i32) ($bit i32) ($argument :nullable-object)
+           ($class :nullable-object) ($key :nullable-object) ($specializer :nullable-object))
+  #@(block $miss
+    (br_if $miss (i32.lt_u (local.get $count) (i32.and (local.get $mode) (i32.const 7))))
+    (if (call $generic-single-class-key-p (local.get $mode))
+      (then
+        (local.set $bit (i32.and (local.get $mode) (i32.const 240)))
+        (if (i32.eqz (local.get $bit)) (then (return (ref.null eq) (i32.const 1))))
+        (local.set $argument (select (result (ref null eq))
+          (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eq (local.get $bit) (i32.const 16)))
+          (select (result (ref null eq)) (local.get $c) (local.get $d) (i32.eq (local.get $bit) (i32.const 64)))
+          (i32.lt_u (local.get $bit) (i32.const 64))))
+        ;; Both the direct instance field and successful built-in class
+        ;; resolution are nonpolling. Status two retains that observation
+        ;; only if the following EQ lookup also completes without service.
+        (local.set $class (block $known (result (ref null eq))
+          (if (ref.test (ref $obj) (local.get $argument))
+            (then
+              (if (i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $argument))) (i32.const 63)) (i32.const 23))
+                (then (br $known (struct.get $obj $a (ref.cast (ref $obj) (local.get $argument))))))))
+          (call $dispatch-class-known (local.get $argument))))
+        (br_if $miss (ref.is_null (local.get $class)))
+        (return (local.get $class) (i32.const 2))))
+    (loop $position
+      (if (i32.eq (local.get $position) (i32.and (local.get $mode) (i32.const 7)))
+        (then (return (local.get $key) (i32.const 1))))
+      (local.set $bit (i32.shl (i32.const 16) (local.get $position)))
+      (if (i32.and (local.get $mode) (local.get $bit))
+        (then
+          (local.set $argument (select (result (ref null eq)) (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eqz (local.get $position)))
+            (select (result (ref null eq)) (local.get $c) (local.get $d) (i32.eq (local.get $position) (i32.const 2)))
+            (i32.lt_u (local.get $position) (i32.const 2))))
+          (local.set $class (call $dispatch-class-known (local.get $argument)))
+          (br_if $miss (ref.is_null (local.get $class)))
+          (local.set $key (call $cons (local.get $class) (local.get $key)))
+          (if (i32.and (local.get $mode) (i32.shl (local.get $bit) (i32.const 4)))
+            (then
+              (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $profile))))
+              (local.set $specializer (call $dispatch-eql-key (local.get $argument) (call $car (local.get $profile))))
+              (local.set $key (call $cons (local.get $specializer) (local.get $key)))))))
+      (if (ref.test (ref $cons) (local.get $profile))
+        (then (local.set $profile (call $cdr (local.get $profile)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br $position)))
+  #@(ref.null eq) #@(i32.const 0))
+
+;; Derive a private key from a backing entry independently of its caller.
+;; Positive EQL and class tokens are opaque metaobjects. A NIL EQL token
+;; denotes the unmatched branch and can occur only in its designated slot.
+(define-runtime-function $generic-history-key (($key :nullable-object) ($mode i32)) (:nullable-object i32)
+  (:locals ($position i32) ($eql i32) ($object :nullable-object)
+           ($copy :nullable-object) ($tail (ref null $cons)) ($cell (ref $cons)))
+  #@(block $miss
+    (if (i32.eqz (local.get $mode))
+      (then
+        ;; A wide key contains at most two opaque tokens per argument.
+        ;; CALL-ARGUMENTS-LIMIT bounds untrusted cyclic and oversized keys.
+        (loop $wide
+          (if (ref.is_null (local.get $key)) (then (return (local.get $copy) (i32.const 1))))
+          (br_if $miss (i32.ge_u (local.get $position) (i32.const 131072)))
+          (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
+          (local.set $object (call $car (local.get $key)))
+          (if (i32.eqz (ref.is_null (local.get $object)))
+            (then
+              (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $object))))
+              (br_if $miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))))
+          (local.set $cell (ref.cast (ref $cons) (call $cons (local.get $object) (ref.null eq))))
+          (if (ref.is_null (local.get $tail))
+            (then (local.set $copy (local.get $cell)))
+            (else (struct.set $cons $cdr (ref.as_non_null (local.get $tail)) (local.get $cell))))
+          (local.set $tail (local.get $cell))
+          (local.set $position (i32.add (local.get $position) (i32.const 1)))
+          (local.set $key (call $cdr (local.get $key))) (br $wide))))
+    (local.set $position (i32.and (local.get $mode) (i32.const 7)))
+    (br_if $miss (i32.gt_u (local.get $position) (i32.const 4)))
+    (block $done (loop $position
+      (br_if $done (i32.eqz (local.get $position)))
+      (local.set $position (i32.sub (local.get $position) (i32.const 1)))
+      (if (i32.and (local.get $mode) (i32.shl (i32.const 16) (local.get $position)))
+        (then
+          (local.set $eql (i32.and (local.get $mode) (i32.shl (i32.const 256) (local.get $position))))
+          (loop $component
+            (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
+            (local.set $object (call $car (local.get $key)))
+            (local.set $key (call $cdr (local.get $key)))
+            (if (ref.is_null (local.get $object))
+              (then (br_if $miss (i32.eqz (local.get $eql))))
+              (else
+                (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $object))))
+                (br_if $miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))))
+            (if (call $generic-single-class-key-p (local.get $mode))
+              (then (br_if $miss (i32.eqz (ref.is_null (local.get $key))))
+                (return (local.get $object) (i32.const 1))))
+            (local.set $cell (ref.cast (ref $cons) (call $cons (local.get $object) (ref.null eq))))
+            (if (ref.is_null (local.get $tail))
+              (then (local.set $copy (local.get $cell)))
+              (else (struct.set $cons $cdr (ref.as_non_null (local.get $tail)) (local.get $cell))))
+            (local.set $tail (local.get $cell))
+            (if (local.get $eql) (then (local.set $eql (i32.const 0)) (br $component))))))
+      (br $position)))
+    (br_if $miss (i32.eqz (ref.is_null (local.get $key))))
+    (return (local.get $copy) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
+;; Current checked metadata cells are read without a property-list search.
+;; The owning ordinary entry already observed each required property. A
+;; missing cache-protocol proof never enables an extensible discriminator.
+(define-runtime-function $generic-index-eligible-p
+    (($gf :nullable-object) ($recent (ref $objects)) ($version :nullable-object)) (i32)
+  (:locals ($object :nullable-object) ($cell (ref $cons)))
+  #@(block $miss
+    (local.set $object (array.get $objects (local.get $recent) (i32.const ,(1+ (position :discriminating-function *generic-property-cache-keys*)))))
+    (block $default
+      (br_if $default (ref.is_null (local.get $object)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+      (local.set $object (struct.get $cons $car (ref.cast (ref $cons) (local.get $object))))
+      (br_if $default (ref.is_null (local.get $object)))
+      (br_if $miss (i32.eqz (ref.test (ref $generic-discriminator) (local.get $object))))
+      (br_if $miss (i32.eqz (ref.eq (local.get $gf) (struct.get $generic-discriminator $owner
+        (ref.cast (ref $generic-discriminator) (local.get $object)))))))
+    (if (global.get $generic-protocol-dirty)
+      (then
+        (local.set $object (array.get $objects (local.get $recent) (i32.const ,(1+ (position :cache-protocol *generic-property-cache-keys*)))))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+        (local.set $object (struct.get $cons $car (ref.cast (ref $cons) (local.get $object))))
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+        (local.set $cell (ref.cast (ref $cons) (local.get $object)))
+        (br_if $miss (i32.eqz (ref.eq (local.get $version) (struct.get $cons $car (local.get $cell)))))
+        (br_if $miss (ref.is_null (struct.get $cons $cdr (local.get $cell))))))
+    (return (i32.const 1)))
+  #@(i32.const 0))
+
+(define-runtime-function $generic-index-current-p
+    (($gf :nullable-object) ($recent (ref $objects)) ($history :nullable-object) ($version :nullable-object)) (i32)
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.eq (local.get $recent)
+      (call $generic-checked-metadata-cache (call $funcallable-state (local.get $gf))))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $version) (global.get $generic-dispatch-version))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $history)
+      (call $car (array.get $objects (local.get $recent) (i32.const ,(1+ (position :cache *generic-property-cache-keys*))))))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $history)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
+    (return_call $generic-index-eligible-p (local.get $gf) (local.get $recent) (local.get $version)))
+  #@(i32.const 0))
+
+(define-runtime-function $bound-specialized-read
+    (($function (ref $direct-function)) ($object :nullable-object)) (:nullable-object i32)
+  (:locals ($plan (ref $objects)) ($locations (ref $objects)) ($position i32)
+           ($value :nullable-object) ($cell :nullable-object))
+  #@(block $miss
+    (local.set $value (struct.get $direct-function $slot (local.get $function)))
+    (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $value))))
+    (local.set $plan (ref.cast (ref $objects) (local.get $value)))
+    (br_if $miss (i32.ne (array.len (local.get $plan)) (i32.const 8)))
+    (br_if $miss (i32.eqz (ref.eq (global.get $slot-access-token) (array.get $objects (local.get $plan) (i32.const 0)))))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $object))))
+    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $object))) (i32.const 63)) (i32.const 23)))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))
+      (array.get $objects (local.get $plan) (i32.const 1)))))
+    (block $cell-ready
+      (local.set $cell (array.get $objects (local.get $plan) (i32.const 6)))
+      (br_if $cell-ready (i32.eqz (ref.is_null (local.get $cell))))
+      (local.set $value (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))))
+      (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $value))))
+      (local.set $locations (ref.cast (ref $objects) (local.get $value)))
+      (br_if $miss (i32.eqz (array.len (local.get $locations))))
+      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $locations) (i32.const 0))
+        (array.get $objects (local.get $plan) (i32.const 2)))))
+      (local.set $value (array.get $objects (local.get $plan) (i32.const 4)))
+      (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $value))))
+      (local.set $position (i31.get_u (ref.cast (ref i31) (local.get $value))))
+      (br_if $miss (i32.ge_u (local.get $position) (i32.const 4096)))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (br_if $miss (i32.ge_u (local.get $position) (array.len (local.get $locations))))
+      (local.set $cell (array.get $objects (local.get $locations) (local.get $position))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+    (local.set $value (struct.get $cons $car (ref.cast (ref $cons) (local.get $cell))))
+    (br_if $miss (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))
+    (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))
+    (return (local.get $value) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
+;; A GF retains the last physical key offset of its private EQ index. The
+;; hint conveys no authority. Resolve the live table, storage, key and row,
+;; including its current plan, irrespective of how the offset was supplied.
+(define-runtime-function $generic-index-hint
+    (($recent (ref $objects)) ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($search i32))
+    ((ref null $objects) :nullable-object)
+  (:locals ($mode i32) ($bit i32) ($offset i32) ($limit i32) ($remaining i32) ($mask i32) ($object :nullable-object)
+           ($class :nullable-object) ($table (ref $hash-table)) ($storage (ref $vector))
+           ($pairs (ref $vector)) ($row (ref $objects)) ($controls :nullable-object))
+  #@(block $miss
+    (br_if $miss (global.get $thread-active))
+    (local.set $object (array.get $objects (local.get $recent) (i32.const ,*generic-row-hint-index*)))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $object))))
+    (local.set $offset (i31.get_u (ref.cast (ref i31) (local.get $object))))
+    (br_if $miss (i32.and (local.get $offset) (i32.const 1)))
+    (local.set $object (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $object))))
+    (local.set $mode (i31.get_u (ref.cast (ref i31) (local.get $object))))
+    (br_if $miss (i32.ne (local.get $count) (i32.and (local.get $mode) (i32.const 7))))
+    (local.set $bit (i32.xor (local.get $mode) (local.get $count)))
+    (local.set $object (block $receiver (result (ref null eq))
+      (br_if $receiver (local.get $a) (i32.eq (local.get $bit) (i32.const 16))) (drop)
+      (br_if $receiver (local.get $b) (i32.eq (local.get $bit) (i32.const 32))) (drop)
+      (br_if $miss (i32.ne (local.get $bit) (i32.const 64))) (local.get $c)))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $object))))
+    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $object))) (i32.const 63)) (i32.const 23)))
+    (local.set $class (br_on_null $miss (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))))
+    (local.set $object (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))
+    (br_if $miss (i32.eqz (ref.test (ref $hash-table) (local.get $object))))
+    (local.set $table (ref.cast (ref $hash-table) (local.get $object)))
+    (br_if $miss (i32.ne (struct.get $hash-table $hash-test-kind (local.get $table)) (i32.const ,(runtime-symbol-id 'eq))))
+    (br_if $miss (i32.eqz (ref.is_null (struct.get $hash-table $hash-function (local.get $table)))))
+    (br_if $miss (i32.eqz (ref.is_null (struct.get $hash-table $hash-source (local.get $table)))))
+    (local.set $object (struct.get $obj $c (local.get $table)))
+    (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $object))))
+    (local.set $storage (ref.cast (ref $vector) (local.get $object)))
+    (br_if $miss (i32.ne (array.len (local.get $storage)) (i32.const 6)))
+    (local.set $object (array.get $vector (local.get $storage) (i32.const 2)))
+    (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $object))))
+    (local.set $pairs (ref.cast (ref $vector) (local.get $object)))
+    (br_if $miss (i32.ge_u (i32.add (local.get $offset) (i32.const 2)) (array.len (local.get $pairs))))
+    (local.set $controls (array.get $vector (local.get $storage) (i32.const 0)))
+    (block $found
+      (br_if $found (ref.eq (local.get $class) (array.get $vector (local.get $pairs) (local.get $offset))))
+      ;; Small EQ tables have eight physical slots. Flat tables use
+      ;; linear probing from the key's identity hash. Inspect at most
+      ;; four neighboring pairs before returning to ordinary lookup.
+      (br_if $miss (i32.eqz (local.get $search)))
+      (local.set $limit (array.len (local.get $pairs)))
+      ;; Exclude the sentinel and the value paired with each key.
+      (local.set $mask (i32.and (i32.sub (local.get $limit) (i32.const 3)) (i32.const -2)))
+      (if (call $scalar-integer-p (local.get $controls))
+        (then
+          (br_if $miss (i32.ne (local.get $limit) (i32.const 17)))
+          (local.set $offset (i32.const 0)) (local.set $remaining (i32.const 8)))
+        (else
+          (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $class))))
+          (local.set $offset (i32.and (local.get $mask)
+            (i32.shl (call $hash-avalanche32 (call $placement-identity-word (local.get $class))) (i32.const 1))))
+          (local.set $remaining (i32.const 4))))
+      (loop $next
+        (br_if $found (ref.eq (local.get $class) (array.get $vector (local.get $pairs) (local.get $offset))))
+        (local.set $offset (i32.and (i32.add (local.get $offset) (i32.const 2)) (local.get $mask)))
+        (br_if $next (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
+      (br $miss))
+    (if (call $scalar-integer-p (local.get $controls))
+      (then
+        (br_if $miss (i32.ge_u (local.get $offset) (i32.const 32)))
+        (br_if $miss (i32.eqz (i32.and (i32.wrap_i64 (call $scalar-integer-value (local.get $controls)))
+          (i32.shl (i32.const 1) (i32.shr_u (local.get $offset) (i32.const 1)))))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (local.get $controls))))
+        (local.set $limit (call $array-numeric-capacity (i32.const 6) (local.get $controls)))
+        (br_if $miss (i32.lt_s (local.get $limit) (i32.const 0)))
+        (br_if $miss (i32.ge_u (i32.shr_u (local.get $offset) (i32.const 1)) (local.get $limit)))
+        (br_if $miss (i32.eqz (call $strong-hash-live-p (local.get $controls) (i32.shr_u (local.get $offset) (i32.const 1)))))))
+    (local.set $object (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+    (local.set $object (struct.get $cons $car (ref.cast (ref $cons) (local.get $object))))
+    (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $object))))
+    (local.set $row (ref.cast (ref $objects) (local.get $object)))
+    (br_if $miss (i32.ne (array.len (local.get $row)) (i32.const ,*generic-cache-row-size*)))
+    (br_if $miss (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))
+    (return (local.get $row) (local.get $class)))
+  #@(ref.null $objects) #@(ref.null eq))
+
+(define-runtime-function $generic-hinted-plan
+    (($gf (ref $obj)) ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($search i32))
+    ((ref null $generic-fixed-plan))
+  (:locals ($state (ref $generic-state)) ($recent (ref $objects)) ($history :nullable-object)
+           ($row (ref $objects)) ($plan (ref $generic-fixed-plan)) ($mode i32)
+           ($object :nullable-object) ($method (ref null $obj)) ($body (ref null $native-function))
+           ($class :nullable-object))
+  #@(block $miss
+    (br_if $miss (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $gf)) (i32.const 63)) (i32.const 8)))
+    (br_if $miss (i32.ne (struct.get $obj $n (local.get $gf)) (i32.const 2147483645)))
+    (local.set $object (struct.get $obj $b (local.get $gf)))
+    (br_if $miss (i32.eqz (ref.test (ref $generic-state) (local.get $object))))
+    (local.set $state (ref.cast (ref $generic-state) (local.get $object)))
+    (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $state)) (i32.const 63)) (i32.const 23)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $gf) (struct.get $generic-state $owner (local.get $state)))))
+    (local.set $recent (br_on_null $miss (call $generic-checked-metadata-cache (local.get $state))))
+    (call $generic-index-hint (local.get $recent) (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $search))
+    (local.set $class) (local.set $row (br_on_null $miss))
+    (local.set $object (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)))
+    (br_if $miss (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $object))))
+    (local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $object)))
+    ;; The live table nominates a row. Its fixed plan must still describe the
+    ;; same single class and constrained operand; no EQL observations qualify.
+    (local.set $mode (i31.get_u (ref.cast (ref i31)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)))))
+    ,@(loop for key in '($class-a $class-b $class-c) for eql in '($eql-a $eql-b $eql-c)
+            for bit in '(16 32 64) append
+        (list `(br_if $miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan ,key (local.get $plan))
+                 (select (result (ref null eq)) (local.get $class) (ref.null eq)
+                   (i32.and (local.get $mode) (i32.const ,bit))))))
+              `(br_if $miss (i32.eqz (ref.is_null (struct.get $generic-fixed-plan ,eql (local.get $plan)))))))
+    (br_if $miss (i32.ne (local.get $count) (struct.get $generic-fixed-plan $count (local.get $plan))))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $epoch (local.get $plan)) (global.get $generic-dispatch-version))))
+    (if (struct.get $generic-fixed-plan $slot-sensitive (local.get $plan))
+      (then (br_if $miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $slot-token (local.get $plan)) (global.get $slot-access-token))))))
+    (local.set $history (br_on_null $miss (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*))))
+    (local.set $object (array.get $objects (local.get $recent) (i32.const ,(1+ (position :cache *generic-property-cache-keys*)))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $object))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $history) (struct.get $cons $car (ref.cast (ref $cons) (local.get $object))))))
+    (br_if $miss (i32.eqz (call $generic-index-eligible-p (local.get $gf) (local.get $recent)
+      (global.get $generic-dispatch-version))))
+    ,(generic-fixed-target-current-wat '$miss)
+    (return (local.get $plan)))
+  #@(ref.null $generic-fixed-plan))
+
+(define-runtime-function $generic-index-lookup
+    (($recent (ref $objects)) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object)) ((ref null $objects) :nullable-object)
+  (:locals ($table :nullable-object) ($row :nullable-object) ($key :nullable-object) ($ok i32))
+  #@(block $miss
+    (local.set $table (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))
+    (br_if $miss (ref.is_null (local.get $table)))
+    (br_if $miss (ref.eq (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)) (ref.i31 (i32.const 0))))
+    (call $generic-index-key
+      (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*))))
+      (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      (call $car (array.get $objects (local.get $recent)
+        (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*))))))
+    (local.set $ok) (local.set $key)
+    (br_if $miss (i32.eqz (local.get $ok)))
+    (call $strong-hash-read (local.get $key) (ref.cast (ref $hash-table) (local.get $table)) (ref.null eq)
+      (i32.eq (local.get $ok) (i32.const 2)))
+    (local.set $ok) (local.set $row)
+    (local.set $row (call $car (local.get $row)))
+    (br_if $miss (ref.is_null (local.get $row)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $table)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))))
+    (br_if $miss (ref.is_null (array.get $objects (ref.cast (ref $objects) (local.get $row))
+      (i32.const ,*generic-cache-row-entry-index*))))
+    (if (i32.ge_u (local.get $ok) (i32.const 2))
+      (then (array.set $objects (local.get $recent) (i32.const ,*generic-row-hint-index*)
+        (ref.i31 (i32.sub (local.get $ok) (i32.const 2))))))
+    (return (ref.cast (ref $objects) (local.get $row))
+      (select (result (ref null eq)) (local.get $key) (ref.null eq) (i32.ge_u (local.get $ok) (i32.const 2)))))
+  #@(ref.null $objects) #@(ref.null eq))
+
+;; Install an empty row ahead of the ordinary selector's final checks.
+;; Neither a yielded insertion nor an abandoned reservation grants authority.
+(define-runtime-function $generic-index-reserve
+    (($recent (ref $objects)) ($history :nullable-object) ($entry :nullable-object) ($mode i32))
+    ((ref null $objects))
+  (:locals ($table :nullable-object) ($key :nullable-object) ($ok i32) ($row (ref $objects)))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.eq (local.get $history)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
+    (br_if $miss (i32.gt_u (local.get $mode) (i32.const 8191)))
+    (local.set $mode (i32.and (local.get $mode) (i32.const 4095)))
+    (call $generic-history-key (call $car (call $cdr (local.get $entry))) (local.get $mode))
+    (local.set $ok) (local.set $key)
+    (br_if $miss (i32.eqz (local.get $ok)))
+    (local.set $table (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))
+    (if (ref.is_null (local.get $table))
+      (then
+        (local.set $table (call $make-scratch-hash-table (call $symbol
+          (select (i32.const ,(runtime-symbol-id 'eq)) (i32.const ,(runtime-symbol-id 'equal))
+            (call $generic-single-class-key-p (local.get $mode))))))
+        (array.set $objects (local.get $recent) (i32.const ,*generic-plan-index*) (local.get $table))
+        (array.set $objects (local.get $recent) (i32.const ,*generic-layout-index*) (ref.i31 (local.get $mode))))
+      (else (br_if $miss (i32.ne (local.get $mode) (i31.get_u (ref.cast (ref i31)
+        (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*))))))))
+    (local.set $row (array.new_default $objects (i32.const ,*generic-cache-row-size*)))
+    (if (i32.or (i32.eqz (local.get $mode)) (i32.ne (i32.and (local.get $mode) (i32.const 3840)) (i32.const 0)))
+      (then
+        (array.set $objects (local.get $row) (i32.const 1) (call $reverse-copy-onto (local.get $key) (ref.null eq)))
+        (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*) (local.get $table))))
+    (drop (call $strong-hash-put (local.get $key) (ref.cast (ref $hash-table) (local.get $table)) (call $cons (local.get $row) (ref.null eq))))
+    (return (local.get $row)))
+  #@(ref.null $objects))
+
+;; MODE zero is the ordinary library's full-width dispatch profile. It has
+;; one flag per required argument; its size is independent of the native
+;; fixed-call convention. Only the marked positions take part in the key.
+(define-runtime-function $generic-wide-projection
+    (($profile :nullable-object) ($eqls :nullable-object) ($args (ref $objects))
+     ($key :nullable-object) ($check i32)) (:nullable-object i32)
+  (:locals ($position i32) ($flags i32) ($argument :nullable-object) ($class :nullable-object)
+           ($specializer :nullable-object) ($item :nullable-object))
+  #@(block $miss
+    (loop $position
+      (if (ref.is_null (local.get $profile))
+        (then
+          (br_if $miss (i32.and (local.get $check) (i32.eqz (ref.is_null (local.get $key)))))
+          (return (local.get $key) (i32.const 1))))
+      (br_if $miss (i32.ge_u (local.get $position) (array.len (local.get $args))))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $profile))))
+      (local.set $item (call $car (local.get $profile)))
+      (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $item))))
+      (local.set $flags (i31.get_u (ref.cast (ref i31) (local.get $item))))
+      (br_if $miss (i32.and (i32.ne (local.get $flags) (i32.const 3)) (i32.gt_u (local.get $flags) (i32.const 1))))
+      (if (local.get $flags)
+        (then
+          (local.set $argument (array.get $objects (local.get $args) (local.get $position)))
+          (local.set $class (call $dispatch-class-known (local.get $argument)))
+          (br_if $miss (ref.is_null (local.get $class)))
+          (if (local.get $check)
+            (then
+              (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
+              (br_if $miss (i32.eqz (ref.eq (local.get $class) (call $car (local.get $key)))))
+              (local.set $key (call $cdr (local.get $key))))
+            (else (local.set $key (call $cons (local.get $class) (local.get $key)))))
+          (if (i32.eq (local.get $flags) (i32.const 3))
+            (then
+              (if (local.get $check)
+                (then
+                  (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
+                  (local.set $specializer (call $car (local.get $key)))
+                  (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $eqls))))
+                  (br_if $miss (i32.eqz (call $generic-eql-key-current-p
+                    (local.get $specializer) (local.get $argument) (call $car (local.get $eqls)))))
+                  (local.set $key (call $cdr (local.get $key))))
+                (else
+                  (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $eqls))))
+                  (local.set $specializer (call $dispatch-eql-key (local.get $argument) (call $car (local.get $eqls))))
+                  (local.set $key (call $cons (local.get $specializer) (local.get $key)))))))))
+      (local.set $profile (call $cdr (local.get $profile)))
+      (if (ref.test (ref $cons) (local.get $eqls)) (then (local.set $eqls (call $cdr (local.get $eqls)))))
+      (local.set $position (i32.add (local.get $position) (i32.const 1)))
+      (if (i32.eqz (i32.and (local.get $position) (i32.const 31)))
+        (then (if (local.get $check)
+          (then (br_if $miss (i32.eqz (call $generic-index-continue-p))))
+          (else (call $thread-checkpoint)))))
+      (br $position)))
+  #@(ref.null eq) #@(i32.const 0))
+
+(define-runtime-function $generic-wide-row
+    (($gf :nullable-object) ($recent (ref $objects)) ($args (ref $objects)) ($activation :nullable-object))
+    ((ref null $objects))
+  (:locals ($table :nullable-object) ($row (ref $objects)) ($item :nullable-object)
+           ($profile :nullable-object) ($eqls :nullable-object) ($mode i32) ($count i32) ($required i32) ($plan :nullable-object) ($params :nullable-object) ($history :nullable-object)
+           ($version :nullable-object) ($key :nullable-object) ($ok i32))
+  #@(block $miss
+    (local.set $table (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))
+    (br_if $miss (ref.is_null (local.get $table)))
+    (local.set $mode (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)))))
+    (br_if $miss (i32.and (i32.ne (local.get $mode) (i32.const 0)) (i32.eqz (i32.and (local.get $mode) (i32.const 3840)))))
+    (local.set $history (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))
+    (local.set $version (global.get $generic-dispatch-version))
+    (local.set $params ,(wat-generic-property '$gf :lambda-list))
+    (drop (call $check-generic-arity (local.get $params) (local.get $activation)))
+    (local.set $profile ,(wat-generic-property '$gf :dispatch-profile))
+    (local.set $eqls ,(wat-generic-property '$gf :eql-dispatch-profile))
+    (call $generic-wide-projection (local.get $profile) (local.get $eqls)
+      (local.get $args) (ref.null eq) (i32.const 0))
+    (local.set $ok) (local.set $key)
+    (br_if $miss (i32.eqz (local.get $ok)))
+    (call $strong-hash-lookup (local.get $key) (ref.cast (ref $hash-table) (local.get $table)) (ref.null eq))
+    (drop) (local.set $item)
+    (local.set $item (call $car (local.get $item)))
+    (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $item))))
+    (local.set $row (ref.cast (ref $objects) (local.get $item)))
+    (br_if $miss (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))
+    (br_if $miss (i32.eqz (call $generic-index-current-p (local.get $gf) (local.get $recent)
+      (local.get $history) (local.get $version))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $table) (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $params) (call $car (array.get $objects (local.get $recent)
+      (i32.const ,(1+ (position :lambda-list *generic-property-cache-keys*))))))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $profile) (call $car (array.get $objects (local.get $recent)
+      (i32.const ,(1+ (position :dispatch-profile *generic-property-cache-keys*))))))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $version) (array.get $objects (local.get $row) (i32.const 0)))))
+    (if (i32.and (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $row) (i32.const 3)))) (i32.const 4096))
+      (then (br_if $miss (i32.eqz (ref.eq (global.get $slot-access-token) (array.get $objects (local.get $row) (i32.const 5)))))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $eqls) (call $car (array.get $objects (local.get $recent)
+      (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*))))))))
+    (call $generic-wide-projection (local.get $profile) (local.get $eqls) (local.get $args)
+      (array.get $objects (local.get $row) (i32.const 1)) (i32.const 1))
+    (local.set $ok) (drop)
+    (br_if $miss (i32.eqz (local.get $ok)))
+    (if (i32.and (i32.ne (local.get $mode) (i32.const 0)) (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*))))
+      (then
+        (local.set $count (array.len (local.get $args)))
+        (local.set $required (i32.and (local.get $mode) (i32.const 7)))
+        (block $ordinary
+          (br_if $ordinary (i32.gt_u (local.get $required) (i32.const 3)))
+          (br_if $ordinary (i32.ne (local.get $required) (local.get $count)))
+          (br_if $ordinary (i32.eqz (call $generic-fixed-arity-p (local.get $params) (local.get $count))))
+          (local.set $plan (call $generic-fixed-plan (local.get $gf) (local.get $version)
+            (call $car (call $cdr (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))
+            (array.get $objects (local.get $row) (i32.const 2))
+            (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $row) (i32.const 3)))) (local.get $required)
+            (array.get $objects (local.get $row) (i32.const 5)) (local.get $args))))
+        (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)
+          (select (result (ref null eq)) (call $symbol (i32.const 1)) (local.get $plan) (ref.is_null (local.get $plan))))))
+    (return (local.get $row)))
+  #@(ref.null $objects))
+
+;; %DISPATCH-KEY reserves zero for a wide profile and eight for no
+;; required arguments. Validation and native method verification both
+;; reconstruct that encoding from independently observed specializers.
+(defun wat-generic-fixed-layout (count bits)
+  `(select (i32.const 8) (i32.or (local.get ,bits) (local.get ,count))
+           (i32.eqz (local.get ,count))))
+
+;; The metadata primitive is callable independently of the library
+;; publisher. Snapshot its three list spines before a hash operation can
+;; yield. Only Lisp functions, opaque dispatch tokens and method objects
+;; can enter the ordinary history through this interface.
+(define-runtime-function $generic-history-entry (($entry :nullable-object) ($profile :nullable-object) ($current i32)) (:nullable-object)
+  (:locals ($copy :nullable-object) ($key :nullable-object) ($mode i32) ($required i32)
+           ($object :nullable-object) ($cell :nullable-object) ($methods :nullable-object)
+           ($flags i32) ($count i32) ($bits i32) ($tokens i32))
+  #@(block $invalid
+    (br_if $invalid (i64.ne (call $scalar-integer-value (call $checked-list-length (local.get $entry) (i32.const 1))) (i64.const 6)))
+    (local.set $copy (call $copy-checked-spine (local.get $entry)))
+    (local.set $cell (call $cdr (local.get $copy)))
+    (local.set $key (call $car (local.get $cell)))
+    (local.set $object (call $checked-list-length (local.get $key) (i32.const 1)))
+    (br_if $invalid (i64.gt_u (call $scalar-integer-value (local.get $object)) (i64.const 131072)))
+    (local.set $key (call $copy-checked-spine (local.get $key)))
+    (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $key))
+    (local.set $cell (call $cdr (local.get $cell)))
+    (local.set $object (call $car (local.get $cell)))
+    (br_if $invalid (i32.ne (call $tag (local.get $object)) (i32.const 8)))
+    (local.set $cell (call $cdr (local.get $cell)))
+    (local.set $object (call $car (local.get $cell)))
+    (br_if $invalid (i32.eqz (call $scalar-integer-p (local.get $object))))
+    (br_if $invalid (i64.gt_u (call $scalar-integer-value (local.get $object)) (i64.const 8191)))
+    (local.set $mode (i32.and (i32.wrap_i64 (call $scalar-integer-value (local.get $object))) (i32.const 4095)))
+    (local.set $cell (call $cdr (local.get $cell)))
+    (local.set $methods (call $car (local.get $cell)))
+    (br_if $invalid (i64.le_s (call $scalar-integer-value (call $checked-list-length (local.get $methods) (i32.const 1))) (i64.const 0)))
+    (local.set $methods (call $copy-checked-spine (local.get $methods)))
+    (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $methods))
+    (block $methods-done (loop $method
+      (br_if $methods-done (ref.is_null (local.get $methods)))
+      (br_if $invalid (i32.ne (call $tag (call $car (local.get $methods))) (i32.const 23)))
+      (local.set $methods (call $cdr (local.get $methods))) (br $method)))
+    (if (i32.eqz (local.get $current)) (then (return (ref.null eq))))
+    (block $profile-done (loop $position
+      (br_if $profile-done (ref.is_null (local.get $profile)))
+      (br_if $invalid (i32.ge_u (local.get $count) (i32.const 65536)))
+      (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $profile))))
+      (local.set $object (call $car (local.get $profile)))
+      (br_if $invalid (i32.eqz (call $scalar-integer-p (local.get $object))))
+      (br_if $invalid (i64.gt_u (call $scalar-integer-value (local.get $object)) (i64.const 3)))
+      (local.set $flags (i32.wrap_i64 (call $scalar-integer-value (local.get $object))))
+      (br_if $invalid (i32.eq (local.get $flags) (i32.const 2)))
+      (if (local.get $flags)
+        (then
+          (local.set $tokens (i32.add (local.get $tokens) (i32.add (i32.const 1) (i32.eq (local.get $flags) (i32.const 3)))))
+          (if (i32.lt_u (local.get $count) (i32.const 4))
+            (then
+              (local.set $bits (i32.or (local.get $bits) (i32.shl (i32.const 16) (local.get $count))))
+              (if (i32.eq (local.get $flags) (i32.const 3))
+                (then (local.set $bits (i32.or (local.get $bits) (i32.shl (i32.const 256) (local.get $count))))))))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $profile (call $cdr (local.get $profile))) (br $position)))
+    (local.set $required (select (i32.const 0) ,(wat-generic-fixed-layout '$count '$bits)
+      (i32.gt_u (local.get $count) (i32.const 4))))
+    (br_if $invalid (i32.ne (local.get $mode) (local.get $required)))
+    (block $key-done (loop $component
+      (br_if $key-done (ref.is_null (local.get $key)))
+      (br_if $invalid (i32.eqz (local.get $tokens)))
+      (local.set $object (call $car (local.get $key)))
+      (if (i32.eqz (ref.is_null (local.get $object)))
+        (then (br_if $invalid (i32.ne (call $tag (local.get $object)) (i32.const 23)))))
+      (local.set $key (call $cdr (local.get $key)))
+      (local.set $tokens (i32.sub (local.get $tokens) (i32.const 1))) (br $component)))
+    (br_if $invalid (local.get $tokens))
+    (return (local.get $copy)))
+  #@(call $generic-dispatch-invalid (local.get $entry)
+    ,(wat-text-literal "Expected a six-field dispatch entry with a callable target, method list and key matching the generic function's current profile."))
+  #@(unreachable))
+
+;; The normal publisher requests a prepend; the runtime constructs the new
+;; cons on the live history. Other :CACHE writes clear the whole table.
+;; Remove the submitted key first, including on an independently requested
+;; duplicate prepend. An unrecognized projection discards the table.
+(define-runtime-function $generic-prepend-history (($gf :nullable-object) ($entry :nullable-object)) (:nullable-object)
+  (:locals ($info (ref $generic-state)) ($recent (ref null $objects)) ($history :nullable-object)
+           ($version :nullable-object) ($token :nullable-object) ($slot-token :nullable-object) ($table :nullable-object)
+           ($key :nullable-object) ($mode i32) ($slot-sensitive i32) ($ok i32) ($polled i32) ($cursor :nullable-object)
+           ($row (ref null $objects)) ($selected :nullable-object) ($root :nullable-object) ($expected-token :nullable-object))
+  #@(local.set $cursor (call $funcallable-state (local.get $gf)))
+  (wat-fail-when #@(ref.is_null (local.get $cursor)) :malformed-form)
+  #@(local.set $info (ref.cast (ref $generic-state) (local.get $cursor)))
+  #@(local.set $root (struct.get $obj $b (local.get $info)))
+  (wat-fail-when #@(i32.eqz (call $generic-property-topology-p (local.get $root))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $entry))) :malformed-form)
+  #@(local.set $expected-token (call $car (local.get $entry)))
+  #@(local.set $entry (call $cdr (local.get $entry)))
+  #@(local.set $history (call $call-next-property (local.get $root) ,(clos-library-reference :cache)))
+  #@(local.set $version (global.get $generic-dispatch-version))
+  #@(local.set $token (call $call-next-property (local.get $root) ,(clos-library-reference :cache-token)))
+  #@(local.set $slot-token (global.get $slot-access-token))
+  #@(local.set $entry (call $generic-history-entry (local.get $entry)
+    (call $call-next-property (local.get $root) ,(clos-library-reference :dispatch-profile))
+    (i32.and (ref.eq (local.get $expected-token) (local.get $token))
+      (ref.eq (local.get $version) (call $car (local.get $entry))))))
+  #@(if (ref.is_null (local.get $entry)) (then (return (ref.null eq))))
+  #@(if (i32.eqz (ref.eq (local.get $slot-token)
+    (call $car (call $cdr (call $cdr (call $cdr (call $cdr (call $cdr (local.get $entry)))))))))
+    (then (return (ref.null eq))))
+  #@(local.set $recent (call $generic-checked-metadata-cache (local.get $info)))
+  #@(block $reset
+    (br_if $reset (global.get $debug-evaluating))
+    (br_if $reset (ref.is_null (local.get $recent)))
+    (local.set $mode (call $natural-count (call $car (call $cdr (call $cdr (call $cdr (local.get $entry)))))))
+    (br_if $reset (i32.gt_u (local.get $mode) (i32.const 8191)))
+    (local.set $slot-sensitive (i32.and (local.get $mode) (i32.const 4096)))
+    (local.set $mode (i32.and (local.get $mode) (i32.const 4095)))
+    (local.set $table (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))
+    (if (ref.is_null (local.get $table))
+      (then
+        (br_if $reset (i32.and (i32.ne (local.get $mode) (i32.const 0)) (i32.eqz (i32.and (local.get $mode) (i32.const 3840)))))
+        (array.set $objects (local.get $recent) (i32.const ,*generic-history-index*) (local.get $history)))
+      (else
+        (br_if $reset (i32.eqz (ref.eq (local.get $history)
+          (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
+        (br_if $reset (i32.ne (local.get $mode)
+          (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*))))))))
+    (if (i32.or (i32.eqz (local.get $mode)) (i32.ne (i32.and (local.get $mode) (i32.const 3840)) (i32.const 0)))
+      (then
+        (local.set $selected (call $car (call $cdr (call $cdr (local.get $entry)))))
+        (br_if $reset (i32.eqz (ref.test (ref $obj) (local.get $selected))))
+        (br_if $reset (i32.ne (call $tag (local.get $selected)) (i32.const 8)))
+        (local.set $row (call $generic-index-reserve (ref.as_non_null (local.get $recent))
+          (local.get $history) (local.get $entry) (local.get $mode)))
+        (br_if $reset (ref.is_null (local.get $row)))
+        (local.set $table (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*))))
+      (else
+        (call $generic-history-key (call $car (call $cdr (local.get $entry))) (local.get $mode))
+        (local.set $ok) (local.set $key)
+        (br_if $reset (i32.eqz (local.get $ok)))
+        (drop (call $strong-hash-remove (local.get $key) (ref.cast (ref $hash-table) (local.get $table))))))
+    (local.set $polled (i32.const 1))
+    (if (i32.eqz (call $generic-index-current-p (local.get $gf) (ref.as_non_null (local.get $recent))
+      (local.get $history) (local.get $version))) (then (return (ref.null eq))))
+    (if (i32.eqz (ref.eq (local.get $root) (struct.get $obj $b (local.get $info)))) (then (return (ref.null eq))))
+    (if (i32.eqz (ref.eq (local.get $slot-token) (global.get $slot-access-token))) (then (return (ref.null eq))))
+    (if (i32.eqz (ref.eq (local.get $token) (call $car (array.get $objects (local.get $recent)
+      (i32.const ,(1+ (position :cache-token *generic-property-cache-keys*))))))) (then (return (ref.null eq))))
+    (br_if $reset (i32.eqz (ref.eq (local.get $table)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))))
+    (local.set $history (call $cons (local.get $entry) (local.get $history)))
+    (call $store-funcallable-property (local.get $info) ,(clos-library-reference :cache) (local.get $history))
+    (array.set $objects (local.get $recent) (i32.const ,*generic-history-index*) (local.get $history))
+    (if (i32.eqz (ref.is_null (local.get $row)))
+      (then
+        (array.set $objects (local.get $row) (i32.const 0) (local.get $version))
+        (array.set $objects (local.get $row) (i32.const 2) (local.get $selected))
+        (array.set $objects (local.get $row) (i32.const 3) (ref.i31 (i32.or (local.get $slot-sensitive) (local.get $mode))))
+        (array.set $objects (local.get $row) (i32.const 5) (call $car (call $cdr (call $cdr (call $cdr (call $cdr (call $cdr (local.get $entry))))))))
+        (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*) (ref.null eq))
+        (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*) (local.get $entry))))
+    (return (ref.null eq)))
+  #@(if (i32.eqz (ref.eq (call $car (call $car (local.get $history))) (local.get $version)))
+    (then (local.set $history (ref.null eq))))
+  #@(drop (call $put-funcallable-property (local.get $info) (local.get $gf) ,(clos-library-reference :cache)
+    (call $cons (local.get $entry) (local.get $history))))
+  #@(call $bool (i32.eqz (local.get $polled))))
+
+(define-runtime-function $generic-variable-effective
+    (($recent (ref $objects)) ($row (ref $objects)) ($version :nullable-object) ($count i32)
+     ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) (:nullable-object)
+  (:locals ($mode i32) ($entry :nullable-object) ($selected :nullable-object))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.eq (local.get $version)
+      (array.get $objects (local.get $row) (i32.const 0)))))
+    (local.set $mode (i31.get_u (ref.cast (ref i31) (array.get $objects (local.get $row) (i32.const 3)))))
+    (if (i32.and (local.get $mode) (i32.const 4096))
+      (then (br_if $miss (i32.eqz (ref.eq (global.get $slot-access-token)
+        (array.get $objects (local.get $row) (i32.const 5)))))))
+    (br_if $miss (i32.eqz (call $generic-variable-arity-ready-p
+      (call $car (array.get $objects (local.get $recent)
+        (i32.const ,(1+ (position :lambda-list *generic-property-cache-keys*)))))
+      (i32.and (local.get $mode) (i32.const 7)) (local.get $count))))
+    (local.set $entry (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*)))
+    (br_if $miss (i32.eqz (call $generic-recent-key-ready-p (call $car (call $cdr (local.get $entry)))
+      (local.get $mode) (ref.null $objects) (local.get $a) (local.get $b) (local.get $c))))
+    (local.set $selected (array.get $objects (local.get $row) (i32.const 2)))
+    (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $selected))))
+    (return (local.get $selected)))
+  #@(ref.null eq))
+
+;; The standard table nominates a row before the final nonpolling checks.
+;; Packet callers retain the complete owned packet for the effective call.
 (define-runtime-function $generic-recent-plan-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($validate i32) ($packet i32))
-    (:nullable-object :nullable-object :nullable-object :nullable-object :nullable-object)
+    (:nullable-object)
   (:locals ($recent (ref $objects)) ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
-           ($selected (ref $direct-function)) ($phase i32)
-           ($version :nullable-object) ($history :nullable-object) ($discriminator :nullable-object)
-           ($proof :nullable-object) ($object :nullable-object)
+           ($row (ref null $objects))
+           ($version :nullable-object) ($history :nullable-object)
            ($method (ref null $obj)) ($body (ref null $native-function))
-           ($expected :nullable-object) ($specializer (ref null $obj))
-           ($class-a :nullable-object) ($class-b :nullable-object) ($class-c :nullable-object)
-           ($class-observed i32) ($required i32) ($variable i32) ($params :nullable-object))
+           ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
+           ($required i32))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $recent (block $prepared (result (ref $objects))
@@ -1381,123 +2244,58 @@
     (br_if $miss (ref.is_null (local.get $history)))
     (br_if $miss (i32.eqz (ref.eq (local.get $history)
       (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
-    (local.set $discriminator (call $car (array.get $objects (local.get $recent)
-      (i32.const ,(1+ (position :discriminating-function *generic-property-cache-keys*))))))
-    (if (i32.eqz (ref.is_null (local.get $discriminator)))
-      (then
-        (br_if $miss (i32.eqz (ref.test (ref $generic-discriminator) (local.get $discriminator))))
-        (br_if $miss (i32.eqz (ref.eq (struct.get $generic-discriminator $owner
-          (ref.cast (ref $generic-discriminator) (local.get $discriminator))) (local.get $gf))))))
+    (call $generic-index-lookup (local.get $recent) (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (ref.null eq))
+    (local.set $observed-class) (local.set $row)
+    (br_if $miss (ref.is_null (local.get $row)))
     (local.set $version (global.get $generic-dispatch-version))
-    ;; Do not run a MOP eligibility callback on a speculative fast-path miss.
-    (if (ref.is_null (call $generic-protocol-pristine))
-      (then
-        (local.set $proof (call $car (array.get $objects (local.get $recent)
-          (i32.const ,(1+ (position :cache-protocol *generic-property-cache-keys*))))))
-        (br_if $miss (ref.is_null (local.get $proof)))
-        (br_if $miss (i32.eqz (ref.eq (call $car (local.get $proof)) (local.get $version))))
-        (br_if $miss (ref.is_null (call $cdr (local.get $proof))))))
-    (loop $rows
-      (br_if $miss (i32.ge_u (local.get $phase) (i32.const ,*generic-recent-count*)))
-      (block $row-miss
-        (local.set $plan-object (array.get $objects (local.get $recent)
-          (i32.add (i32.const ,*generic-fixed-recent-index*) (local.get $phase))))
-        (br_if $row-miss (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object))))
+    (br_if $miss (i32.eqz (if (result i32) (ref.is_null (local.get $observed-class))
+      (then (call $generic-index-current-p (local.get $gf) (local.get $recent)
+        (local.get $history) (local.get $version)))
+      (else (call $generic-index-eligible-p (local.get $gf) (local.get $recent) (local.get $version))))))
+    (block $row-miss
+        (local.set $plan-object (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)))
+        (if (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object)))
+          (then
+            (return_call $generic-variable-effective (local.get $recent) (ref.as_non_null (local.get $row))
+              (local.get $version) (local.get $count) (local.get $a) (local.get $b) (local.get $c))))
         (local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $plan-object)))
         (br_if $row-miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $epoch (local.get $plan))
           (local.get $version))))
         (local.set $required (struct.get $generic-fixed-plan $count (local.get $plan)))
-        (local.set $variable (struct.get $generic-fixed-plan $variable (local.get $plan)))
-        (if (local.get $variable)
-          (then (br_if $row-miss (i32.lt_u (local.get $count) (local.get $required))))
-          (else
-            (br_if $row-miss (local.get $packet))
-            (br_if $row-miss (i32.ne (local.get $required) (local.get $count)))))
+        (br_if $row-miss (i32.ne (local.get $required) (local.get $count)))
         (if (struct.get $generic-fixed-plan $slot-sensitive (local.get $plan))
           (then (br_if $row-miss (i32.eqz (ref.eq (global.get $slot-access-token)
             (struct.get $generic-fixed-plan $slot-token (local.get $plan)))))))
-        ,@(loop for (position operand class class-field eql-field)
-                  in '((2 $c $class-c $class-c $eql-c)
-                       (1 $b $class-b $class-b $eql-b)
-                       (0 $a $class-a $class-a $eql-a))
-                for seen = (ash 1 position)
+        ,@(loop for (operand class-field eql-field)
+                  in '(($c $class-c $eql-c) ($b $class-b $eql-b) ($a $class-a $eql-a))
                 collect
                 `(block $position-done
                    (local.set $expected (struct.get $generic-fixed-plan ,class-field (local.get $plan)))
                    (br_if $position-done (ref.is_null (local.get $expected)))
                    (local.set $specializer (struct.get $generic-fixed-plan ,eql-field (local.get $plan)))
                    (if (i32.eqz (ref.is_null (local.get $specializer)))
-                     (then (br_if $row-miss (i32.eqz (call $generic-fixed-positive-eql-p
-                       (ref.as_non_null (local.get $specializer)) (local.get ,operand))))))
-                   (if (i32.eqz (i32.and (local.get $class-observed) (i32.const ,seen)))
-                     (then
-                       (local.set ,class (call $dispatch-class-known (local.get ,operand)))
-                       (local.set $class-observed (i32.or (local.get $class-observed) (i32.const ,seen)))))
-                   (br_if $row-miss (i32.eqz (ref.eq (local.get $expected) (local.get ,class))))))
-        (if (local.get $variable)
-          (then
-            (br_if $row-miss (i32.eqz (ref.eq (struct.get $generic-fixed-plan $row (local.get $plan))
-              (array.get $objects (local.get $recent)
-                (i32.add (i32.const ,*generic-recent-index*) (local.get $phase))))))
-            (local.set $params (call $car (array.get $objects (local.get $recent)
-              (i32.const ,(1+ (position :lambda-list *generic-property-cache-keys*))))))
-            (br_if $row-miss (i32.eqz (ref.eq (local.get $params)
-              (struct.get $generic-fixed-plan $params (local.get $plan)))))
-            (br_if $row-miss (i32.eqz (call $generic-variable-arity-ready-p
-              (local.get $params) (local.get $required) (local.get $count))))))
+                     (then (br_if $row-miss (i32.eqz (i32.eq (call $generic-specializer-eql
+                       (ref.as_non_null (local.get $specializer)) (local.get ,operand)) (i32.const 1))))))
+                   (br_if $row-miss (i32.eqz (ref.eq (local.get $expected)
+                     (if (result (ref null eq)) (ref.is_null (local.get $observed-class))
+                       (then (call $dispatch-class-known (local.get ,operand)))
+                       (else (local.get $observed-class))))))))
         ,(generic-fixed-target-current-wat '$row-miss)
-        (local.set $selected (struct.get $generic-fixed-plan $selected (local.get $plan)))
-        (if (i32.eq (struct.get $direct-function $mode (local.get $selected)) (i32.const 4))
-          (then
-            (local.set $object (local.get $a))
-            (if (i32.eq (call $tag (local.get $object)) (i32.const 8))
-              (then (local.set $object (call $funcallable-state (local.get $object)))))
-            (br_if $row-miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))))
-        (return (local.get $selected) (local.get $body) (local.get $method)
-          (struct.get $generic-fixed-plan $rest (local.get $plan))
-          (struct.get $generic-fixed-plan $next (local.get $plan))))
-      (local.set $phase (i32.add (local.get $phase) (i32.const 1))) (br $rows)))
-  #@(ref.null eq) #@(ref.null eq) #@(ref.null eq) #@(ref.null eq) #@(ref.null eq))
-
-;; Fixed and tail calls share this executor for a committed scalar plan.
-;; The nonpolling selector checked shape, owner, arity, classes and epochs,
-;; including the metadata reader's object representation. The reader's
-;; receiver may be a different owner and gets its own checked property read.
-(define-runtime-function $generic-recent-scalar-call
-    (($selected (ref $direct-function)) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
-  (:locals ($mode i32) ($object :nullable-object))
-  #@(local.set $mode (struct.get $direct-function $mode (local.get $selected)))
-  #@(if (i32.eq (local.get $mode) (i32.const 4))
-    (then
-      (local.set $object (local.get $a))
-      (if (i32.eq (call $tag (local.get $object)) (i32.const 8))
-        (then
-          (call $clear-values)
-          (return (call $generic-property
-            (local.get $object)
-            (struct.get $direct-function $slot (local.get $selected))))))
-      (call $clear-values)
-      (return (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
-        (struct.get $direct-function $slot (local.get $selected)))))))
-  #@(if (i32.eq (local.get $mode) (i32.const 15))
-    (then (return_call $specialized-slot-operation (local.get $selected) (local.get $a) (local.get $a))))
-  ;; The only remaining selected scalar mode is the standard two-arg writer.
-  #@(return_call $specialized-slot-operation (local.get $selected) (local.get $b) (local.get $a)))
+        (if (ref.is_null (local.get $method))
+          (then (return (struct.get $generic-fixed-plan $selected (local.get $plan)))))
+        (return (local.get $plan))))
+  #@(ref.null eq))
 
 (define-runtime-function $generic-recent-call-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($validate i32)) (:nullable-object i32)
-  (:locals ($selected :nullable-object) ($function :nullable-object)
-           ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
-  #@(call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-    (local.get $a) (local.get $b) (local.get $c) (local.get $validate) (i32.const 0))
-  #@(local.set $next) #@(local.set $rest) #@(local.set $method)
-  #@(local.set $function) #@(local.set $selected)
+  (:locals ($selected :nullable-object))
+  #@(local.set $selected (call $generic-recent-plan-ready (local.get $gf) (local.get $count)
+    (local.get $a) (local.get $b) (local.get $c) (local.get $validate) (i32.const 0)))
   #@(if (ref.is_null (local.get $selected)) (then (return (ref.null eq) (i32.const 0))))
   #@(call $generic-recent-invoke-ready (local.get $gf) (local.get $count)
-    (local.get $a) (local.get $b) (local.get $c)
-    (ref.cast (ref $direct-function) (local.get $selected))
-    (local.get $function) (local.get $method) (local.get $rest) (local.get $next))
+    (local.get $a) (local.get $b) (local.get $c) (local.get $selected))
   #@(i32.const 1))
 
 (define-runtime-function $generic-recent-small-packet
@@ -1513,36 +2311,31 @@
 ;; Execute a committed plan without repeating the lookup or polling.
 (define-runtime-function $generic-recent-invoke-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($selected (ref $direct-function)) ($function :nullable-object)
-     ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)) (:nullable-object)
-  (:locals ($body (ref $native-function)) ($context :nullable-object) ($mode i32))
-  ;; A method without a direct native body uses ordinary method invocation.
-  ;; The bounded fixed operands form an owned packet before any callback.
-  #@(if (ref.is_null (local.get $function))
+     ($c :nullable-object) ($selected :nullable-object)) (:nullable-object)
+  (:locals ($plan (ref $generic-fixed-plan)) ($body (ref null $native-function)) ($context :nullable-object)
+           ($function (ref $direct-function)))
+  #@(if (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $selected)))
     (then
-      (if (i32.eqz (ref.is_null (local.get $method)))
-        (then (return_call $invoke-method (local.get $gf) (local.get $method) (local.get $rest)
-          (call $generic-recent-small-packet (local.get $count) (local.get $a) (local.get $b) (local.get $c))
-          (local.get $next) (i32.const 0))))
-      (local.set $mode (struct.get $direct-function $mode (local.get $selected)))
-      ;; The remaining non-scalar modes are variable continuations. Keep
-      ;; their effective adapter and pass every supplied operand unchanged.
-      (if (i32.or (i32.le_u (i32.sub (local.get $mode) (i32.const 8)) (i32.const 1))
-            (i32.or (i32.eq (local.get $mode) (i32.const 19)) (i32.eq (local.get $mode) (i32.const 21))))
-        (then (return_call $effective-apply (local.get $selected)
-          (call $generic-recent-small-packet (local.get $count) (local.get $a) (local.get $b) (local.get $c)))))
-      (return (call $generic-recent-scalar-call
-        (local.get $selected) (local.get $a) (local.get $b)))))
-  #@(local.set $body (ref.cast (ref $native-function) (local.get $function)))
-  #@(local.set $context (call $generic-recent-context (local.get $gf) (local.get $body)
-    (local.get $method) (local.get $rest) (local.get $next) (local.get $count)
+      (block $ordinary
+        (local.set $function (br_on_null $ordinary
+          (call $public-accessor-entry (local.get $selected) (local.get $count))))
+        (return_call $public-accessor-apply (local.get $function) (local.get $a) (local.get $b)))
+      (return_call $apply0-ready (local.get $selected)
+        (call $cons (call $native-tail-arguments (local.get $count)
+          (local.get $a) (local.get $b) (local.get $c) (ref.null eq)) (ref.null eq)))))
+  #@(local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $selected)))
+  #@(local.set $body (struct.get $generic-fixed-plan $body (local.get $plan)))
+  #@(if (ref.is_null (local.get $body))
+    (then
+      (return_call $invoke-method (local.get $gf) (struct.get $generic-fixed-plan $method (local.get $plan))
+        (struct.get $generic-fixed-plan $rest (local.get $plan))
+        (call $generic-recent-small-packet (local.get $count) (local.get $a) (local.get $b) (local.get $c))
+        (struct.get $generic-fixed-plan $next (local.get $plan)) (i32.const 0))))
+  #@(local.set $context (call $generic-recent-context (local.get $gf) (ref.as_non_null (local.get $body))
+    (local.get $plan) (local.get $count)
     (local.get $a) (local.get $b) (local.get $c)))
-  #@(if (i32.eq (struct.get $direct-function $mode (local.get $selected)) (i32.const 19))
-    (then (return (ref.cast (ref null eq) (any.convert_extern
-      (call $native-direct-apply-ready (local.get $body) (local.get $context)
-        (ref.null eq) (ref.null eq) (ref.null eq) (i32.const 0)))))))
   #@(ref.cast (ref null eq) (any.convert_extern
-    (call $native-direct-apply-ready (local.get $body) (local.get $context)
+    (call $native-direct-apply-ready (ref.as_non_null (local.get $body)) (local.get $context)
       (local.get $a) (local.get $b) (local.get $c) (i32.const 0)))))
 
 ;; This internal helper cannot call Lisp or poll. Retain original operands in
@@ -1550,7 +2343,7 @@
 ;; The public list view is materialized at its existing observation boundary.
 (define-runtime-function $generic-recent-context
     (($gf :nullable-object) ($body (ref $native-function))
-     ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
+     ($plan (ref $generic-fixed-plan))
      ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) (:nullable-object)
   (:locals ($index i32) ($position i32) ($args (ref null $objects)))
   #@(local.set $index (struct.get $obj $n
@@ -1569,8 +2362,9 @@
               (then (local.get $b)) (else (local.get $a))))))
         (br $argument)))
       (return (struct.new $method-context (call $allocate-object-tag (i32.const 53))
-        (i32.const 0) (f64.const 0) (ref.null $digits) (local.get $gf) (local.get $method)
-        (local.get $rest) (local.get $args) (local.get $next)))))
+        (i32.const 0) (f64.const 0) (ref.null $digits) (local.get $gf)
+        (struct.get $generic-fixed-plan $method (local.get $plan)) (struct.get $generic-fixed-plan $rest (local.get $plan))
+        (local.get $args) (struct.get $generic-fixed-plan $next (local.get $plan))))))
   #@(ref.null eq))
 
 ;; A projection is private to the applicability operation. Metadata bridge
@@ -1717,7 +2511,7 @@
 ;; applicable methods. No compilation, generated code, or retained selector
 ;; is required for an unobserved argument class.
 (define-runtime-function $generic-native-methods
-    (($gf :nullable-object) ($args :nullable-object)) (:nullable-object)
+    (($gf :nullable-object) ($args :nullable-object) ($verification i32)) (:nullable-object)
   (:locals ($info :nullable-object) ($root :nullable-object) ($discriminator :nullable-object)
            ($methods :nullable-object) ($method :nullable-object) ($specs :nullable-object)
            ($order :nullable-object) ($required :nullable-object) ($scan :nullable-object)
@@ -1725,7 +2519,7 @@
            ($tuple (ref $vector)) ($ranks (ref $objects)) ($hits i32)
            ($index i32) ($position i32) ($offset i32) ($rank i32) ($score i32)
            ($argument :nullable-object) ($cpl :nullable-object) ($result :nullable-object)
-           ($specializer :nullable-object) ($eql-key :nullable-object))
+           ($specializer :nullable-object) ($eql-key :nullable-object) ($layout i32) ($top :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $gf))))
@@ -1744,14 +2538,14 @@
     (local.set $scan (local.get $methods))
     (block $counted (loop $count-methods
       (br_if $counted (ref.is_null (local.get $scan)))
-      (br_if $miss (i32.eq (local.get $size) (i32.const 12)))
+      (br_if $miss (i32.eq (local.get $size) (select (i32.const 32) (i32.const 12) (local.get $verification))))
       (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
       (local.set $size (i32.add (local.get $size) (i32.const 1)))
       (local.set $scan (call $cdr (local.get $scan))) (br $count-methods)))
-    (br_if $miss (i32.lt_u (local.get $size) (i32.const 2)))
+    (br_if $miss (i32.lt_u (local.get $size) (select (i32.const 1) (i32.const 2) (local.get $verification))))
     (local.set $order (call $call-next-property (local.get $root) ,(clos-library-reference :argument-precedence-order)))
     (local.set $count (call $call-next-small-list-count (local.get $order)))
-    (br_if $miss (i32.gt_u (i32.sub (local.get $count) (i32.const 1)) (i32.const 3)))
+    (br_if $miss (i32.gt_u (local.get $count) (i32.const 4)))
     (local.set $required (call $call-next-property (local.get $root) ,(clos-library-reference :lambda-list)))
     ;; Map each required parameter to its lexicographic digit. Four
     ;; seven-bit ranks, including the leading EQL rank, fit in an i31.
@@ -1786,6 +2580,8 @@
       (array.set $vector (local.get $tuple) (i32.add (local.get $index) (local.get $count)) (local.get $cpl))
       (local.set $args (call $cdr (local.get $args)))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $project)))
+    (if (local.get $verification)
+      (then (local.set $top (call $named-class (call $symbol (i32.const 1))))))
     (local.set $ranks (array.new_default $objects (i32.mul (local.get $size) (i32.const 2))))
     (block $ranked (loop $each
       (br_if $ranked (ref.is_null (local.get $methods)))
@@ -1801,6 +2597,13 @@
       (block $scored (loop $specializers
         (br_if $scored (i32.eq (local.get $index) (local.get $count)))
         (local.set $specializer (call $car (local.get $specs)))
+        (if (i32.and (i32.ne (local.get $verification) (i32.const 0)) (i32.eqz (ref.eq (local.get $specializer) (local.get $top))))
+          (then
+            (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $specializer))))
+            (local.set $layout (i32.or (local.get $layout) (i32.shl (i32.const 16) (local.get $index))))
+            (if (ref.is_null (call $call-next-property (struct.get $obj $b (ref.cast (ref $obj) (local.get $specializer)))
+              ,(clos-library-reference :class-metaobject)))
+              (then (local.set $layout (i32.or (local.get $layout) (i32.shl (i32.const 256) (local.get $index))))))))
         (local.set $rank (call $generic-specializer-rank (local.get $specializer)
           (array.get $vector (local.get $tuple) (local.get $index))
           (array.get $vector (local.get $tuple) (i32.add (local.get $index) (local.get $count)))))
@@ -1840,6 +2643,8 @@
           (array.set $objects (local.get $ranks) (i32.add (local.get $index) (i32.const 1)) (local.get $method))
           (local.set $hits (i32.add (local.get $hits) (i32.const 2)))))
       (br $each)))
+    (if (local.get $verification)
+      (then (br_if $miss (i32.ne (local.get $verification) ,(wat-generic-fixed-layout '$count '$layout)))))
     (local.set $offset (i32.const 0))
     (block $assembled (loop $result-list
       (br_if $assembled (i32.eq (local.get $offset) (local.get $hits)))
@@ -1853,17 +2658,17 @@
   (:locals ($function :nullable-object) ($cache :nullable-object) ($entry :nullable-object)
            ($version :nullable-object) ($key :nullable-object) ($mode-object :nullable-object)
            ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
-           ($mode i32) ($computed i32) ($phase i32) ($key-ready i32) ($arity-ready i32)
+           ($mode i32) ($computed i32) ($index-attempted i32) ($key-ready i32) ($arity-ready i32)
            ($metadata :nullable-object) ($recent (ref null $objects))
-           ($row (ref null $objects)) ($current-row (ref $objects))
+           ($row (ref null $objects)) ($reserved (ref null $objects))
            ($selected :nullable-object) ($epoch :nullable-object) ($slot-token :nullable-object)
            ($scan :nullable-object) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)
            ($result :nullable-object) ($count i32) ($hit i32) ($activation :nullable-object)
            ($history :nullable-object) ($token :nullable-object) ($info :nullable-object)
            ($owned :nullable-object) ($params :nullable-object)
            ($root :nullable-object) ($protocol-token :nullable-object)
-           ($plan-object :nullable-object) ($plan (ref $generic-fixed-plan))
-           ($packet (ref $objects)) ($required i32) ($variable i32)
+           ($plan-object :nullable-object)
+           ($packet (ref $objects)) ($required i32)
            ($method (ref null $obj)) ($body (ref null $native-function)))
   ;; APPLY's internal packet callers already validated an owned snapshot and
   ;; ran the entry checkpoint. Only the required prefix participates in
@@ -1877,9 +2682,12 @@
       (call $native-packed-argument (local.get $packet) (i32.const 1))
       (call $native-packed-argument (local.get $packet) (i32.const 2))
       (i32.const 0) (i32.const 1))
-    (drop) (drop) (drop) (drop) (local.set $selected)
+    (local.set $selected)
     (br_if $packet-miss (ref.is_null (local.get $selected)))
-    (return_call $effective-apply (local.get $selected) (local.get $packet)))
+    (if (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $selected)))
+      (then (return_call $generic-public-effective (local.get $selected) (local.get $packet))))
+    (return_call $effective-apply (struct.get $generic-fixed-plan $selected
+      (ref.cast (ref $generic-fixed-plan) (local.get $selected))) (local.get $packet)))
   ;; Validate the metadata before any unchecked representation reads.
   #@(drop (call $generic-dispatch-metadata-value (call $int (i32.const 2))
     (local.get $gf) (ref.null eq)))
@@ -1911,7 +2719,7 @@
     (if (local.get $hit) (then (return (local.get $result)))))
   #@(local.set $activation (call $argument-context (local.get $args)))
   #@(local.set $args (call $argument-context-arguments (local.get $activation)))
-  #@(local.set $function (call $generic-property (local.get $gf) ,(clos-library-reference :discriminating-function)))
+  #@(local.set $function ,(wat-generic-property '$gf :discriminating-function))
   ;; Bootstrap generics use NIL for the same default dispatcher. Custom
   ;; discriminators and trace wrappers retain their own call path.
   #@(if (if (result i32) (ref.is_null (local.get $function)) (then (i32.const 1))
@@ -1922,9 +2730,9 @@
     (then
       (if (call $generic-cache-permitted-p (local.get $gf))
         (then
-          (local.set $cache (call $generic-property (local.get $gf) ,(clos-library-reference :cache)))
+          (local.set $cache ,(wat-generic-property '$gf :cache))
           (local.set $history (local.get $cache))
-          (local.set $token (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))
+          (local.set $token ,(wat-generic-property '$gf :cache-token))
           (local.set $info (call $funcallable-state (local.get $gf)))
           (local.set $owned (struct.get $obj $c (ref.cast (ref $obj) (local.get $info))))
           (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))))
@@ -1936,32 +2744,30 @@
             (if (i32.eqz (ref.eq (local.get $cache)
                   (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*))))
               (then
-                (array.fill $objects (local.get $recent) (i32.const ,*generic-recent-index*)
-                  (ref.null eq) (i32.const ,*generic-recent-count*))
-                (array.fill $objects (local.get $recent) (i32.const ,*generic-fixed-recent-index*)
-                  (ref.null eq) (i32.const ,*generic-recent-count*))
+                (array.set $objects (local.get $recent) (i32.const ,*generic-plan-index*) (ref.null eq))
                 (array.set $objects (local.get $recent) (i32.const ,*generic-history-index*) (local.get $cache)))))
           (block $miss
+            (if (i32.and (i32.eqz (ref.is_null (local.get $recent))) (ref.test (ref $objects) (local.get $args)))
+              (then
+                (local.set $row (call $generic-wide-row (local.get $gf) (ref.as_non_null (local.get $recent))
+                  (ref.cast (ref $objects) (local.get $args)) (local.get $activation)))
+                (if (i32.eqz (ref.is_null (local.get $row)))
+                  (then (return_call $generic-public-effective (array.get $objects (local.get $row) (i32.const 2)) (ref.cast (ref $objects) (local.get $args)))))))
             (loop $next
             (local.set $row (ref.null $objects))
-            (if (i32.lt_u (local.get $phase) (i32.const ,*generic-recent-count*))
+            (if (i32.eqz (local.get $index-attempted))
               (then
-                (if (i32.eqz (ref.is_null (local.get $recent)))
+                (local.set $index-attempted (i32.const 1))
+                (if (i32.and (i32.eqz (ref.is_null (local.get $recent))) (ref.test (ref $objects) (local.get $args)))
                   (then
-                    (local.set $metadata (array.get $objects (local.get $recent)
-                      (i32.add (i32.const ,*generic-recent-index*) (local.get $phase))))
-                    (if (ref.test (ref $objects) (local.get $metadata))
-                      (then
-                        (local.set $row (ref.cast (ref $objects) (local.get $metadata)))
-                        (if (i32.ne (array.len (local.get $row)) (i32.const ,*generic-cache-row-size*))
-                          (then (local.set $row (ref.null $objects))))))))
-                (if (ref.is_null (local.get $row))
-                  (then
-                    (local.set $phase (i32.add (local.get $phase) (i32.const 1)))
-                    (br $next)))
+                    (local.set $packet (ref.cast (ref $objects) (local.get $args)))
+                    (call $generic-index-lookup (ref.as_non_null (local.get $recent)) (array.len (local.get $packet))
+                      ,@(loop for index below 4 collect `(call $native-packed-argument (local.get $packet) (i32.const ,index))))
+                    (drop) (local.set $row)))
+                (if (ref.is_null (local.get $row)) (then (br $next)))
                 (local.set $entry (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*)))
                 (local.set $epoch (array.get $objects (local.get $row) (i32.const 0)))
-                (local.set $key (array.get $objects (local.get $row) (i32.const 1)))
+                (local.set $key (call $car (call $cdr (local.get $entry))))
                 (local.set $selected (array.get $objects (local.get $row) (i32.const 2)))
                 (local.set $mode-object (array.get $objects (local.get $row) (i32.const 3)))
                 (local.set $slot-token (array.get $objects (local.get $row) (i32.const 5))))
@@ -1983,8 +2789,7 @@
                     (local.get $slot-token))))))
                 (local.set $key-ready (i32.const 0))
                 (if (i32.and (i32.eqz (global.get $debug-evaluating))
-                      (i32.and (i32.eqz (ref.is_null (local.get $row)))
-                        (ref.test (ref $objects) (local.get $args))))
+                      (ref.test (ref $objects) (local.get $args)))
                   (then (local.set $key-ready (call $generic-recent-key-ready-p
                     (local.get $key) (local.get $mode) (ref.cast (ref $objects) (local.get $args))
                     (ref.null eq) (ref.null eq) (ref.null eq)))))
@@ -2005,7 +2810,7 @@
                         (call $generic-key-match (local.get $key) (local.get $gf) (local.get $activation)
                           (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd) (local.get $mode))))
                   (then
-                    (local.set $params (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))
+                    (local.set $params ,(wat-generic-property '$gf :lambda-list))
                     ;; Fixed packet admission is bounded and nonpolling. Other
                     ;; lambda lists retain their ordinary checked validator.
                     (local.set $arity-ready
@@ -2015,19 +2820,24 @@
                         (else (i32.const 0))))
                     (if (i32.eqz (local.get $arity-ready))
                       (then (drop (call $check-generic-arity (local.get $params) (local.get $activation)))))
+                    (local.set $reserved (ref.null $objects))
+                    (if (i32.and (local.get $key-ready)
+                          (i32.and (ref.is_null (local.get $row)) (i32.eqz (ref.is_null (local.get $recent)))))
+                      (then (local.set $reserved (call $generic-index-reserve (ref.as_non_null (local.get $recent))
+                        (local.get $history) (local.get $entry) (local.get $mode)))))
                     ;; Checked keys and arity can yield or call Lisp. Commit
                     ;; only a still-current owned cache and actual argument
                     ;; classes; borrowed metadata and changed roots reselect.
                     (br_if $miss (i32.eqz (ref.eq (local.get $version)
                       (global.get $generic-dispatch-version))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $token)
-                      (call $generic-property (local.get $gf) ,(clos-library-reference :cache-token)))))
+                      ,(wat-generic-property '$gf :cache-token))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $function)
-                      (call $generic-property (local.get $gf) ,(clos-library-reference :discriminating-function)))))
+                      ,(wat-generic-property '$gf :discriminating-function))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $history)
-                      (call $generic-property (local.get $gf) ,(clos-library-reference :cache)))))
+                      ,(wat-generic-property '$gf :cache))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $params)
-                      (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))))
+                      ,(wat-generic-property '$gf :lambda-list))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $info)
                       (call $funcallable-state (local.get $gf)))))
                     (br_if $miss (i32.eqz (ref.eq (local.get $owned)
@@ -2046,7 +2856,7 @@
                       (then
                         ;; Arity validation can yield. Confirm every depended-on
                         ;; class and positive key again against the owned packet.
-                        (if (i32.eqz (local.get $arity-ready))
+                        (if (i32.or (i32.eqz (local.get $arity-ready)) (i32.eqz (ref.is_null (local.get $reserved))))
                           (then (br_if $miss (i32.eqz (call $generic-recent-key-ready-p
                             (local.get $key) (local.get $mode) (ref.cast (ref $objects) (local.get $args))
                             (ref.null eq) (ref.null eq) (ref.null eq)))))))
@@ -2069,84 +2879,29 @@
                           (call $generic-checked-metadata-cache (local.get $info)))))
                         (br_if $miss (i32.eqz (ref.eq (local.get $history)
                           (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
-                        ;; A callback or poll can move or admit this entry
-                        ;; while leaving the owned cache and history current.
-                        (local.set $phase (i32.const 0))
-                        (block $found (loop $find-row
-                          (br_if $found (i32.ge_u (local.get $phase) (i32.const ,*generic-recent-count*)))
-                          (block $next-row
-                            (local.set $metadata (array.get $objects (local.get $recent)
-                              (i32.add (i32.const ,*generic-recent-index*) (local.get $phase))))
-                            (br_if $next-row (i32.eqz (ref.test (ref $objects) (local.get $metadata))))
-                            (local.set $current-row (ref.cast (ref $objects) (local.get $metadata)))
-                            (br_if $next-row (i32.ne (array.len (local.get $current-row)) (i32.const ,*generic-cache-row-size*)))
-                            (br_if $next-row (i32.eqz (ref.eq (local.get $entry)
-                              (array.get $objects (local.get $current-row) (i32.const ,*generic-cache-row-entry-index*)))))
-                            (local.set $row (local.get $current-row))
-                            (br $found))
-                          (local.set $phase (i32.add (local.get $phase) (i32.const 1)))
-                          (br $find-row)))
-                        (if (ref.is_null (local.get $row))
-                          (then (local.set $row (call $generic-cache-row (local.get $entry)))))
-                        (local.set $plan-object (block $fixed (result (ref null eq))
-                          (if (i32.eqz (ref.test (ref $objects) (local.get $args)))
-                            (then (br $fixed (ref.null eq))))
-                          (local.set $count (array.len (ref.cast (ref $objects) (local.get $args))))
-                          (local.set $required (i32.and (local.get $mode) (i32.const 7)))
-                          (local.set $variable (i32.eqz (local.get $arity-ready)))
-                          (if (i32.gt_u (local.get $required) (i32.const 3))
-                            (then (br $fixed (ref.null eq))))
-                          (if (local.get $variable)
-                            (then
-                              (if (i32.eqz (call $generic-variable-arity-ready-p
-                                  (local.get $params) (local.get $required) (local.get $count)))
-                                (then (br $fixed (ref.null eq)))))
-                            (else
-                              (if (i32.ne (local.get $required) (local.get $count))
-                                (then (br $fixed (ref.null eq))))))
-                          (block $new-plan
-                            (br_if $new-plan (i32.ge_u (local.get $phase) (i32.const ,*generic-recent-count*)))
-                            (local.set $plan-object (array.get $objects (local.get $recent)
-                              (i32.add (i32.const ,*generic-fixed-recent-index*) (local.get $phase))))
-                            (br_if $new-plan (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object))))
-                            (local.set $plan (ref.cast (ref $generic-fixed-plan) (local.get $plan-object)))
-                            (br_if $new-plan (i32.eqz (ref.eq (local.get $version)
-                              (struct.get $generic-fixed-plan $epoch (local.get $plan)))))
-                            (br_if $new-plan (i32.ne (local.get $variable)
-                              (struct.get $generic-fixed-plan $variable (local.get $plan))))
-                            (br_if $new-plan (i32.eqz (ref.eq (local.get $selected)
-                              (struct.get $generic-fixed-plan $selected (local.get $plan)))))
-                            (br_if $new-plan (i32.ne (local.get $required)
-                              (struct.get $generic-fixed-plan $count (local.get $plan))))
-                            (if (local.get $variable)
-                              (then
-                                (br_if $new-plan (i32.eqz (ref.eq (local.get $row)
-                                  (struct.get $generic-fixed-plan $row (local.get $plan)))))
-                                (br_if $new-plan (i32.eqz (ref.eq (local.get $params)
-                                  (struct.get $generic-fixed-plan $params (local.get $plan)))))))
-                            ,(generic-fixed-target-current-wat '$new-plan)
-                            (br $fixed (local.get $plan)))
-                          (call $generic-fixed-plan (local.get $gf) (local.get $version)
-                            (local.get $key) (local.get $selected) (local.get $mode) (local.get $required)
-                            (local.get $slot-token) (local.get $row) (local.get $params) (local.get $variable))))
-                        (if (i32.eq (local.get $phase) (i32.const ,*generic-recent-count*))
-                          (then (local.set $phase (i32.const ,(1- *generic-recent-count*)))))
-                        (if (local.get $phase)
+                        (if (i32.eqz (ref.is_null (local.get $reserved)))
                           (then
-                            (array.copy $objects $objects (local.get $recent) (i32.const ,(1+ *generic-recent-index*))
-                              (local.get $recent) (i32.const ,*generic-recent-index*) (local.get $phase))
-                            (array.copy $objects $objects (local.get $recent) (i32.const ,(1+ *generic-fixed-recent-index*))
-                              (local.get $recent) (i32.const ,*generic-fixed-recent-index*) (local.get $phase))
-                            (array.set $objects (local.get $recent) (i32.const ,*generic-recent-index*) (local.get $row))))
-                        ;; Both tiers describe the same current history. This
-                        ;; publisher runs after the ordinary selector's final
-                        ;; callback, epoch, cache, owner and operand checks.
-                        (array.set $objects (local.get $recent) (i32.const ,*generic-fixed-recent-index*)
-                          (local.get $plan-object))))
-                    (return (call $effective-apply (local.get $selected) (local.get $activation)))))))
-            (if (i32.lt_u (local.get $phase) (i32.const ,*generic-recent-count*))
-              (then (local.set $phase (i32.add (local.get $phase) (i32.const 1))))
-              (else (local.set $cache (call $cdr (local.get $cache)))))
+                            (local.set $row (local.get $reserved))
+                            (array.set $objects (local.get $row) (i32.const 0) (local.get $epoch))
+                            (array.set $objects (local.get $row) (i32.const 2) (local.get $selected))
+                            (array.set $objects (local.get $row) (i32.const 3) (local.get $mode-object))
+                            (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*) (local.get $entry))
+                            (array.set $objects (local.get $row) (i32.const 5) (local.get $slot-token))
+                            (local.set $plan-object (block $fixed (result (ref null eq))
+                              (if (i32.eqz (ref.test (ref $objects) (local.get $args)))
+                                (then (br $fixed (ref.null eq))))
+                              (local.set $count (array.len (ref.cast (ref $objects) (local.get $args))))
+                              (local.set $required (i32.and (local.get $mode) (i32.const 7)))
+                              (if (i32.gt_u (local.get $required) (i32.const 3)) (then (br $fixed (ref.null eq))))
+                              (if (i32.ne (local.get $required) (local.get $count)) (then (br $fixed (ref.null eq))))
+                              (if (i32.eqz (local.get $arity-ready)) (then (br $fixed (ref.null eq))))
+                              (call $generic-fixed-plan (local.get $gf) (local.get $version)
+                                (local.get $key) (local.get $selected) (local.get $mode) (local.get $required)
+                                (local.get $slot-token) (ref.cast (ref $objects) (local.get $args)))))
+                            (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)
+                              (local.get $plan-object))))))
+                    (return (call $generic-public-effective (local.get $selected) (ref.cast (ref $objects) (local.get $args))))))))
+            (if (ref.is_null (local.get $row)) (then (local.set $cache (call $cdr (local.get $cache)))))
             (br $next)))))))
   ;; A callback-sensitive miss can have installed a new discriminator. Enter
   ;; the live dispatcher after ordinary entry handling instead of invoking a
@@ -2156,19 +2911,22 @@
 
 (define-runtime-function $standard-property-generic-p
     (($function :nullable-object) ($method :nullable-object)) (i32)
-  (:locals ($methods :nullable-object) ($discriminator :nullable-object))
+  (:locals ($methods :nullable-object) ($discriminator :nullable-object)
+           ($info :nullable-object) ($cache (ref null $objects)))
   #@(if (i32.ne (call $tag (local.get $function)) (i32.const 8)) (then (return (i32.const 0))))
   #@(if (i32.ne (call $value-n (local.get $function)) (i32.const 2147483645)) (then (return (i32.const 0))))
   #@(if (i32.eqz (call $generic-cache-permitted-p (local.get $function)))
     (then (return (i32.const 0))))
-  #@(local.set $methods (call $generic-property (local.get $function) ,(clos-library-reference :method-combination-name)))
+  #@(local.set $info (call $funcallable-state (local.get $function)))
+  #@(local.set $cache (call $generic-property-read-cache (local.get $function) (local.get $info)))
+  #@(local.set $methods ,(wat-generic-property '$function :method-combination-name '$info '$cache))
   #@(if (i32.eqz (ref.eq (call $car (local.get $methods)) ,(clos-library-reference 'standard)))
     (then (return (i32.const 0))))
   #@(if (i32.eqz (ref.is_null (call $cdr (local.get $methods)))) (then (return (i32.const 0))))
-  #@(local.set $methods (call $generic-property (local.get $function) ,(clos-library-reference :methods)))
+  #@(local.set $methods ,(wat-generic-property '$function :methods '$info '$cache))
   #@(if (i32.eqz (ref.eq (call $car (local.get $methods)) (local.get $method))) (then (return (i32.const 0))))
   #@(if (i32.eqz (ref.is_null (call $cdr (local.get $methods)))) (then (return (i32.const 0))))
-  #@(local.set $discriminator (call $generic-property (local.get $function) ,(clos-library-reference :discriminating-function)))
+  #@(local.set $discriminator ,(wat-generic-property '$function :discriminating-function '$info '$cache))
   #@(if (ref.is_null (local.get $discriminator)) (then (return (i32.const 1))))
   #@(if (i32.eqz (ref.test (ref $generic-discriminator) (local.get $discriminator))) (then (return (i32.const 0))))
   #@(ref.eq (struct.get $generic-discriminator $owner (ref.cast (ref $generic-discriminator) (local.get $discriminator)))
@@ -2256,7 +3014,7 @@
     (local.set $next (call $car (call $cdr (call $cdr (local.get $form)))))
     (local.set $method (call $car (call $cdr (local.get $form))))
     (br_if $ordinary (i32.ne (call $tag (local.get $method)) (i32.const 23)))
-    (local.set $scan (call $generic-property (local.get $gf) ,(clos-library-reference :lambda-list)))
+    (local.set $scan ,(wat-generic-property '$gf :lambda-list))
     (block $checked (loop $parameter (br_if $checked (ref.is_null (local.get $scan)))
       (if (i32.or
         (ref.eq (call $car (local.get $scan)) (call $symbol (i32.const ,(runtime-symbol-id '&key))))
@@ -2368,8 +3126,7 @@
     (field $eql-a (ref null $obj)) (field $eql-b (ref null $obj)) (field $eql-c (ref null $obj))
     (field $body (ref null $native-function)) (field $method (ref null $obj))
     (field $method-root (ref null eq)) (field $method-cell (ref null $cons))
-    (field $adapter (ref null eq)) (field $rest (ref null eq)) (field $next (ref null eq))
-    (field $variable i32) (field $row (ref null eq)) (field $params (ref null eq)))))
+    (field $adapter (ref null eq)) (field $rest (ref null eq)) (field $next (ref null eq)))))
 
 (define-runtime-section generic-functions-runtime-wat ()
   #@(global $generic-dispatch-metadata-function (mut (ref null eq)) (ref.null eq))
@@ -2378,9 +3135,13 @@
   ;; image checks its current bindings before admitting any dispatch row.
   #@(global $generic-protocol-dirty (mut i32) (i32.const 0))
   #@(global $generic-dispatch-version (mut (ref null eq)) (ref.null eq))
+  ($generic-property-index) ($generic-property-read-cache) ($generic-property-at) ($generic-property-value)
   ($generic-property-topology-p) ($generic-checked-metadata-cache) ($generic-metadata-properties)
-  ($generic-fixed-plan) ($generic-fixed-positive-eql-p) ($generic-variable-arity-ready-p)
-  ($generic-recent-small-packet) ($generic-recent-invoke-ready)
+  ($generic-hinted-plan) ($bound-specialized-read) ($generic-index-hint)
+  ($generic-single-class-key-p) ($generic-index-eligible-p) ($generic-index-current-p) ($generic-history-key) ($generic-index-key) ($generic-index-lookup)
+  ($generic-index-reserve) ($generic-history-entry) ($generic-wide-projection) ($generic-wide-row) ($generic-prepend-history)
+  ($generic-verified-primary) ($public-accessor-entry) ($public-accessor-apply) ($generic-public-effective) ($generic-fixed-plan) ($generic-index-continue-p) ($generic-specializer-eql) ($generic-eql-key-current-p)
+  ($generic-variable-effective) ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($generic-selection-projection-count) ($generic-selection-operands-current-p) ($generic-selection-current-p)
   ($generic-selection-key-ready-p) ($generic-specializer-rank) ($generic-native-methods)
   ($generic-dispatch-metadata-function) ($generic-dispatch-metadata-call) ($generic-dispatch-metadata-value) ($generic-dispatch-invalid)
@@ -2397,5 +3158,5 @@
   ($make-funcallable) ($funcallable-state) ($live-dispatch-protocol-p) ($clos-protocol-changed)
   ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)
   ($generic-default-discriminator-p) ($change-funcallable-storage) ($snapshot-instance)
-  ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-recent-context) ($generic-recent-scalar-call) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-cache-row) ($generic-apply)
+  ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-variable-arity-ready-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-recent-context) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-apply)
   ($standard-property-generic-p) ($find-instance-slot) ($instance-slot-operation-general) ($restore-saved-slots) ($property-effective) ($ensure-instance-layout))

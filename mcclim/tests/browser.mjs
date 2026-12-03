@@ -195,12 +195,13 @@ try {
     await new Promise(resolve=>setTimeout(resolve,100));
   }
   const displayDeadline=Date.now()+30000;
-  const bluePixel = `(() => {
-    const canvas=document.querySelector('canvas');
+  const hasBluePixel = index => `(() => {
+    const canvas=document.querySelectorAll('.mcclim-window canvas')[${index}];
     if(!canvas || canvas.width<40 || canvas.height<40) return false;
     const pixel=canvas.getContext('2d').getImageData(30,30,1,1).data;
     return pixel[2]>200 && pixel[0]<50 && pixel[1]<50 && pixel[3]===255;
   })()`;
+  const bluePixel = hasBluePixel(0);
   const redPixel = `(() => {
     const c=document.querySelector('canvas'); if(!c) return false;
     const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
@@ -264,6 +265,39 @@ try {
   }
   await waitFor(`app.evaluate('(clim:gadget-value (clim:find-pane-named *browser-smoke-frame* (quote entry)))').output.trim() === ${JSON.stringify(JSON.stringify(keys.join('')))}`,
     'Immediate keys were lost or reordered during gadget focus transfer');
+  async function lisp(source) {
+    await js(`app.evaluateAsync(${JSON.stringify(source + ' (values)')}, {eof:true}).then(() => true)`);
+  }
+  await lisp(await fs.readFile(new URL('./repaint.lisp', import.meta.url), 'utf8'));
+  const checkRestored = async label => {
+    await waitFor(`(${bluePixel}) && (${redPixel})`, label);
+    console.log(`PASS ${label}`);
+  };
+  await lisp('(clim-backend:disable-mirror *test-port* *test-sheet*) (resize-test-mirror *test-sheet*)');
+  assert.equal(await js(bluePixel),false,'Hidden resize must actually clear visible drawing');
+  await lisp('(clim-backend:enable-mirror *test-port* *test-sheet*)');
+  await checkRestored('Direct show restores hidden-resize damage');
+  await lisp('(resize-test-mirror *test-sheet*)');
+  await checkRestored('Visible resize restores drawing');
+  await lisp('(setf (clim:sheet-enabled-p *test-sheet*) nil) (resize-test-mirror *test-sheet*)');
+  assert.equal(await js(bluePixel),false,'Partial paint control must start blank');
+  await lisp('(let ((*partial-damage* t)) (setf (clim:sheet-enabled-p *test-sheet*) t)) (assert *partial-dispatched*)');
+  await checkRestored('Incomplete synchronous repaint retains fallback');
+  await lisp('(setf (clim:sheet-enabled-p *test-sheet*) nil) (resize-test-mirror *test-sheet*)');
+  assert.equal(await js(bluePixel),false,'Nested exposure control must start blank');
+  await lisp('(let ((*nested-show* t)) (setf (clim:sheet-enabled-p *test-sheet*) t)) (assert *nested-show-issued*)');
+  await checkRestored('Direct show in completing paint restores newly resized mirror');
+
+  await lisp('(open-other-window)');
+  const otherBlue = hasBluePixel(1);
+  await waitFor(otherBlue,'A second window paints independently');
+  await lisp('(setf (clim:sheet-enabled-p *test-sheet*) nil) (clear-other-window)');
+  assert.equal(await js(otherBlue), false, 'The second hidden canvas must start blank');
+  await lisp('(let ((*show-other* t)) (setf (clim:sheet-enabled-p *test-sheet*) t)) (assert *other-issued*)');
+  await waitFor(otherBlue,'Showing the second window in a first-window repaint callback restores drawing');
+  await js("document.querySelectorAll('.mcclim-titlebar button')[1].click()");
+  await waitFor("document.querySelectorAll('.mcclim-window').length===1",'Second window closes independently');
+  console.log('PASS direct show of a second window during a repaint callback');
   const drag=async (selector,dx,dy) => {
     const start=await js(`(() => {
       const bounds=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();

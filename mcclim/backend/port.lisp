@@ -78,7 +78,10 @@
             (when (mirror-front-canvas mirror)
               (setf (js:property (mirror-front-canvas mirror) "width") width
                     (js:property (mirror-front-canvas mirror) "height") height))
-            (enqueue-browser-event port (list :repaint sheet width height)))))))
+            ;; Showing the mirror repaints a backing store resized while hidden.
+            ;; Direct ENABLE-MIRROR calls can show a logically disabled sheet.
+            (unless (string= "none" (js-field (js:property (mirror-element mirror) "style") "display"))
+              (enqueue-browser-event port (list :repaint sheet width height))))))))
   (bounding-rectangle* region))
 (defmethod set-mirror-geometry ((port browser-port) sheet region)
   (apply-mirror-geometry port sheet region))
@@ -91,12 +94,32 @@
 (defmethod destroy-mirror ((port browser-port) (sheet mirrored-sheet-mixin))
   (let ((mirror (sheet-direct-mirror sheet)))
     (when mirror (js:invoke (mirror-element mirror) "remove"))))
+(defvar *enable-exposure* nil)
+(defun request-mirror-repaint (port sheet mirror)
+  (enqueue-browser-event port (list :repaint sheet (mirror-width mirror) (mirror-height mirror))))
+(defmethod (setf sheet-enabled-p) :around (enabled (sheet mirrored-sheet-mixin))
+  ;; The ordinary sheet transition dispatches a repaint after showing its
+  ;; mirror. Keep the exposure owed until a complete repaint actually returns.
+  (let ((*enable-exposure* (when enabled (list sheet))))
+    (unwind-protect (call-next-method)
+      (let ((mirror (cdr *enable-exposure*)))
+        (when (and mirror (eq mirror (sheet-direct-mirror sheet)))
+          (request-mirror-repaint (port sheet) sheet mirror))))))
+(defmethod repaint-sheet :after ((sheet mirrored-sheet-mixin) region)
+  (when (and (eq sheet (car *enable-exposure*)) (cdr *enable-exposure*)
+             (eq (cdr *enable-exposure*) (sheet-direct-mirror sheet))
+             (region-contains-region-p region (climi::sheet-visible-region sheet)))
+    (setf *enable-exposure* nil)))
 (defmethod enable-mirror ((port browser-port) (sheet mirrored-sheet-mixin))
   (let ((mirror (sheet-direct-mirror sheet)))
     (when mirror
       (css (mirror-element mirror) "display" "block")
       (raise-mirror port sheet)
-      (enqueue-browser-event port (list :repaint sheet (mirror-width mirror) (mirror-height mirror))))))
+      ;; Defer only once. A later direct show, including one issued by a
+      ;; repaint hook after resizing, has its own independent exposure.
+      (if (and (eq sheet (car *enable-exposure*)) (null (cdr *enable-exposure*)))
+          (progn (setf (cdr *enable-exposure*) mirror) (values))
+          (request-mirror-repaint port sheet mirror)))))
 (defmethod disable-mirror ((port browser-port) (sheet mirrored-sheet-mixin))
   (let ((mirror (sheet-direct-mirror sheet)))
     (when mirror (css (mirror-element mirror) "display" "none"))))

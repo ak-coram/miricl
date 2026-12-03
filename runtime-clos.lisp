@@ -124,6 +124,8 @@
   '(%%hash-register-test %%hash-table-descriptor %%hash-table-load-shell %%hash-table-load-descriptor
     %%fasl-builtin-function-code %%fasl-builtin-function %%clos-list-snapshot)))
 
+(setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
+
 (assert (<= (length *clos-primitives*) (- 2147483640 +clos-primitive-base+)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
@@ -503,13 +505,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (select (i32.const 2) (i32.const 1) (i32.eq (local.get $mode) (i32.const 3))))
       (local.set $args (call $car (local.get $args)))
       (call $arity (local.get $args) (i32.const 1) (i32.const 1))
-      (local.set $object (call $car (local.get $args)))
-      (if (i32.eq (call $tag (local.get $object)) (i32.const 8))
-        (then (return (call $generic-property (local.get $object)
-          (struct.get $direct-function $slot (local.get $function))))))
-      ,(wat-fail-when #@(i32.ne (call $tag (local.get $object)) (i32.const 23)) :expected-designator)
-      (return (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
-        (struct.get $direct-function $slot (local.get $function)))))))
+      (return_call $method-property-read (local.get $function) (call $car (local.get $args)))))
   #@(if (i32.eq (local.get $mode) (i32.const 2))
     (then (return (call $structure-make (local.get $class)
       (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots)))
@@ -521,6 +517,15 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (else ,(wat-arity 1)
       (local.set $object (call $car (local.get $args)))))
   #@(return_call $structure-accessor-call (local.get $function) (local.get $object) (local.get $value)))
+
+(define-runtime-function $method-property-read
+    (($function (ref $direct-function)) ($object :nullable-object)) (:nullable-object)
+  #@(if (i32.eq (call $tag (local.get $object)) (i32.const 8))
+    (then (return_call $generic-property (local.get $object)
+      (struct.get $direct-function $slot (local.get $function)))))
+  (wat-fail-when #@(i32.ne (call $tag (local.get $object)) (i32.const 23)) :expected-designator)
+  #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
+    (struct.get $direct-function $slot (local.get $function)))))
 
 (define-runtime-function $structure-accessor-call
     (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object)) (:nullable-object)
@@ -1069,7 +1074,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $store-funcallable-property
     (($state (ref $generic-state)) ($key :nullable-object) ($value :nullable-object)) ()
   (:locals ($root :nullable-object) ($cell :nullable-object) ($cursor :nullable-object)
-           ($pair :nullable-object) ($remaining i32))
+           ($pair :nullable-object) ($remaining i32) ($cache (ref null $objects)) ($index i32))
   (wat-fail-when #@(i32.or (ref.is_null (local.get $key))
     (i32.eqz (call $symbolp (local.get $key)))) :malformed-form)
   #@(local.set $root (struct.get $obj $b (local.get $state)))
@@ -1091,11 +1096,25 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (ref.is_null (local.get $cell))
     (then
       (if (i32.eqz (local.get $remaining)) (then ,(wat-fail :malformed-form)))
-      (struct.set $obj $b (local.get $state)
-        (call $cons (local.get $key) (call $cons (local.get $value) (local.get $root)))))
+      (local.set $cell (call $cons (local.get $value) (local.get $root)))
+      (struct.set $obj $b (local.get $state) (call $cons (local.get $key) (local.get $cell)))
+      (local.set $cache (call $generic-checked-metadata-cache (local.get $state)))
+      (if (i32.eqz (ref.is_null (local.get $cache)))
+        (then (local.set $index (call $generic-property-index (local.get $key)))
+          (if (local.get $index) (then
+            (array.set $objects (local.get $cache) (local.get $index) (local.get $cell)))))))
     (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value)))))
 
+(define-runtime-function $clear-generic-index (($state (ref $generic-state))) ()
+  (:locals ($cache (ref null $objects)))
+  #@(local.set $cache (call $generic-checked-metadata-cache (local.get $state)))
+  #@(if (i32.eqz (ref.is_null (local.get $cache)))
+    (then
+      (array.set $objects (local.get $cache) (i32.const ,*generic-plan-index*) (ref.null eq))
+      (array.set $objects (local.get $cache) (i32.const ,*generic-history-index*) (ref.null eq)))))
+
 (define-runtime-function $clear-funcallable-history (($state (ref $generic-state))) ()
+  #@(call $clear-generic-index (local.get $state))
   (runtime-wat-forms
     (loop for key in '(:cache :applicable-cache :dispatch-profile :eql-dispatch-profile)
           collect `(call $store-funcallable-property (local.get $state)
@@ -1110,6 +1129,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
     ,@(loop for key in '(:methods :lambda-list :argument-precedence-order :method-combination-name
                         :method-combination :method-class :discriminating-function)
             collect `(br_if $ordinary (ref.eq (local.get $key) ,(clos-library-reference key))))
+    (if (ref.eq (local.get $key) ,(clos-library-reference :cache))
+      (then (call $clear-generic-index (local.get $state))))
     (call $store-funcallable-property (local.get $state) (local.get $key) (local.get $value))
     (return (local.get $value)))
   ;; Clear the dependent history at the actual semantic write. This path
@@ -1118,6 +1139,17 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $store-funcallable-property (local.get $state) (local.get $key) (local.get $value))
   #@(call $clos-protocol-owner-changed (ref.cast (ref $obj) (local.get $owner)))
   #@(local.get $value))
+
+(define-runtime-function $class-metaobject-flag (($object :nullable-object)) (:nullable-object)
+  ;; During bootstrap the class marker exists before the metaclass does.
+  #@(if (i32.ne (call $tag (local.get $object)) (i32.const 23)) (then (return (ref.null eq))))
+  #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
+    ,(clos-library-reference :class-metaobject))))
+
+(define-runtime-function $require-cpl-class (($object :nullable-object)) ()
+  #@(if (ref.is_null (call $class-metaobject-flag (local.get $object)))
+    (then (call $type-fail (local.get $object) ,(clos-library-reference 'class)
+      (i32.const ,(runtime-error-code :expected-designator))))))
 
 (define-runtime-function $clos-primitive (($op i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($cell :nullable-object) ($value :nullable-object)
@@ -1169,6 +1201,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (i32.const ,(- (clos-primitive-op (second (car (last *native-javascript-functions*))))
                       (clos-primitive-op '%%js-available))))
     (then (return_call $javascript-library-call (local.get $op) (local.get $args))))
+  #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-class-precedence-list)))
+    (then (call $check-apply-list (local.get $args)) ,(wat-arity 1)
+      (local.set $a (call $car (local.get $args)))
+      (call $require-cpl-class (local.get $a))
+      (local.set $a (call $clos-class-precedence-cl (local.get $a) (call $clos-method-metadata-function)))
+      (call $clear-values) (return (local.get $a))))
   #@(if (i32.or
         (i32.le_u (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%standard-allocate-instance)))
           (i32.const ,(- (clos-primitive-op '%%standard-check-initargs)
@@ -1267,10 +1305,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%cell)))
     (then ,(wat-arity 2) (return (call $property-cell (local.get $a) (local.get $b)))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%classp)))
-    (then ,(wat-arity 1)
-      (if (i32.ne (call $tag (local.get $a)) (i32.const 23)) (then (return (ref.null eq))))
-      (return (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $a)))
-        ,(clos-library-reference :class-metaobject))))))
+    (then ,(wat-arity 1) (return_call $class-metaobject-flag (local.get $a))))
   #@(if (i32.or (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%get))) (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%put))))
     (then
       (if (i32.eq (call $tag (local.get $a)) (i32.const 8))
@@ -1288,6 +1323,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b))))))
       ,(wat-arity 3)
       (local.set $value (call $car (call $cdr (call $cdr (local.get $args)))))
+      ;; A saved graph can contain the private state as a separate reference.
+      ;; All writes, including those through an alias, use its current owner.
+      (if (ref.test (ref $generic-state) (local.get $a))
+        (then
+          (local.set $owner (struct.get $generic-state $owner (ref.cast (ref $generic-state) (local.get $a))))
+          ,(wat-fail-when #@(i32.eqz (ref.eq (local.get $a) (call $funcallable-state (local.get $owner)))) :malformed-form)))
       (if (i32.eqz (ref.is_null (local.get $owner)))
         (then (return_call $put-funcallable-property (ref.cast (ref $generic-state) (local.get $a))
           (local.get $owner) (local.get $b) (local.get $value))))
@@ -1333,6 +1374,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 23))
     (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 17))
              (i32.ne (call $tag (local.get $a)) (i32.const 18))))) :expected-designator)
+  ;; Raw instance slots cannot expose or replace the canonical metadata spine.
+  (wat-fail-when #@(ref.test (ref $generic-state) (local.get $a)) :malformed-form)
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%raw-class)))
     (then ,(wat-arity 1) (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%raw-slots)))
@@ -1688,10 +1731,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
               collect `(i32.const ,(runtime-library-prefix-value (and entry (cons 0 entry)))))))
   #@(global $class-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   #@(global $clos-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
-  ($direct-function) ($direct-function-call) ($boa-binding-position) ($boa-plan-data) ($boa-constructor-call)
+  ($direct-function) ($direct-function-call) ($method-property-read) ($boa-binding-position) ($boa-plan-data) ($boa-constructor-call)
   ($structure-sequence-element) ($typed-predicate-metadata) ($typed-structure-p)
   ($typed-structure-marker-p) ($structure-class-matches) ($structure-predicate-call)
   ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-build)
-  ($put-funcallable-property) ($store-funcallable-property) ($clear-funcallable-history)
-  ($named-class) ($set-named-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
+  ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
+  ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

@@ -102,4 +102,22 @@
                 (and (eq (type-error-datum error) cyclic)
                      (eq (type-error-expected-type error) 'list)))))
     (assert (eq (first (first (second (miricl-mop:generic-function-lambda-list generic)))) :named))))
+(defclass soundness-superclass-reader () ())
+(defvar *soundness-superclass-result* nil)
+(defmethod miricl-mop:class-direct-superclasses :around
+    ((class (eql (find-class 'soundness-superclass-reader))))
+  (or *soundness-superclass-result* (call-next-method)))
+
+(let* ((class (find-class 'soundness-superclass-reader))
+       (parent (find-class 'standard-object))
+       (cyclic (list parent)))
+  (rplacd cyclic cyclic)
+  (dolist (operation (list #'miricl-mop:compute-class-precedence-list
+                           #'miricl-mop:finalize-inheritance))
+    (dolist (malformed (list cyclic (cons parent 42) (list 42)))
+      (let ((*soundness-superclass-result* malformed))
+        (assert (handler-case (progn (funcall operation class) nil)
+                  (type-error () t)))))
+    (funcall operation class)
+    (assert (member parent (miricl-mop:class-precedence-list class)))))
 (values)

@@ -184,9 +184,38 @@
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
   #@(local.get $hash) #@(local.get $budget))
 
+(define-runtime-function $placement-identity-prefix
+    (($key :nullable-object) ($hash i32) ($budget i32)) (:nullable-object i32 i32)
+  (:locals ($tag i32) ($cons (ref $cons)) ($item :nullable-object) ($word i32))
+  ;; Fold an EQUAL list of identity atoms directly into the normal walk.
+  ;; Each cons and its car consume one node apiece, including a NIL car.
+  #@(block $general
+    (loop $spine
+      (br_if $general (i32.lt_u (local.get $budget) (i32.const 2)))
+      (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $key))))
+      (local.set $cons (ref.cast (ref $cons) (local.get $key)))
+      (local.set $item (struct.get $cons $car (local.get $cons)))
+      (if (ref.test (ref $obj) (local.get $item))
+        (then
+          (local.set $tag (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $item))) (i32.const 63)))
+          (br_if $general (i32.and (i32.ne (local.get $tag) (i32.const 6)) (i32.ne (local.get $tag) (i32.const 23))))
+          (local.set $word (i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $item))) (i32.const 6))))
+        (else
+          (br_if $general (i32.eqz (ref.test (ref null i31) (local.get $item))))
+          (local.set $word (call $placement-identity-word (local.get $item)))))
+      (local.set $hash (call $placement-mix-atom (call $hash-mix (local.get $hash) (i32.const 0x434f4e53)) (local.get $word)))
+      (local.set $budget (i32.sub (local.get $budget) (i32.const 2)))
+      (local.set $key (struct.get $cons $cdr (local.get $cons)))
+      (br $spine)))
+  #@(local.get $key) #@(local.get $hash) #@(local.get $budget))
+
 (define-runtime-function $placement-walk
     (($key :nullable-object) ($fold i32) ($hash i32) ($budget i32)) (i32 i32)
   (:locals ($tag i32) ($cons (ref $cons)))
+  #@(if (i32.and (i32.eqz (local.get $fold)) (ref.test (ref $cons) (local.get $key)))
+    (then
+      (call $placement-identity-prefix (local.get $key) (local.get $hash) (local.get $budget))
+      (local.set $budget) (local.set $hash) (local.set $key)))
   #@(if (i32.eqz (local.get $budget))
     (then (return (call $hash-mix (local.get $hash) (i32.const 0x454e4442)) (i32.const 0))))
   #@(call $placement-check-key (local.get $key))
@@ -241,4 +270,4 @@
   ($next-identity-word) ($vector-identity-word) ($cons-identity-word) ($placement-identity-word)
   ($placement-scalar-integer-word) ($placement-character-word) ($placement-check-key)
   ($placement-atom-word) ($placement-number-part-word) ($placement-mix-atom) ($placement-array-walk)
-  ($placement-walk) ($strong-hash-placement-code))
+  ($placement-identity-prefix) ($placement-walk) ($strong-hash-placement-code))

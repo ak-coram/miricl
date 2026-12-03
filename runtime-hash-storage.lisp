@@ -140,6 +140,27 @@
     (br $scan)))
   #@(i32.xor (local.get $step) (i32.const -1)))
 
+;; Independent proper lists with identical elements compare EQUAL. A false
+;; result is inconclusive; the ordinary comparator receives the original keys.
+(define-runtime-function $strong-hash-identical-spines-p
+    (($left :nullable-object) ($right :nullable-object)) (i32)
+  (:locals ($item :nullable-object) ($steps i32))
+  #@(block $general (loop $spine
+    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $left))))
+    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $right))))
+    (local.set $item (struct.get $cons $car (ref.cast (ref $cons) (local.get $left))))
+    (br_if $general (i32.eqz (ref.eq (local.get $item)
+      (struct.get $cons $car (ref.cast (ref $cons) (local.get $right))))))
+    (br_if $general (i32.eqz (call $lisp-value-p (local.get $item))))
+    (local.set $left (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $left))))
+    (local.set $right (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $right))))
+    (if (i32.and (ref.is_null (local.get $left)) (ref.is_null (local.get $right)))
+      (then (return (i32.const 1))))
+    (local.set $steps (i32.add (local.get $steps) (i32.const 1)))
+    (br_if $general (i32.eq (local.get $steps) (i32.const 24)))
+    (br $spine)))
+  #@(i32.const 0))
+
 (define-runtime-function $strong-hash-match
     (($table (ref $hash-table)) ($test i32) ($key :nullable-object) ($candidate :nullable-object)) (i32)
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
@@ -153,6 +174,8 @@
   ;; EQUAL extends EQL for selected aggregates. A float takes the EQL result.
   #@(if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'equal)))
     (then
+      (if (call $strong-hash-identical-spines-p (local.get $key) (local.get $candidate))
+        (then (return (i32.const 1))))
       (if (i32.le_u (i32.sub (call $tag (local.get $key)) (i32.const 3)) (i32.const 1))
         (then (return_call $eql (local.get $key) (local.get $candidate))))))
   #@(return_call $hash-key-match (local.get $test) (local.get $key) (local.get $candidate)))
@@ -321,11 +344,72 @@
     (br $copy)))
   #@(local.get $destination))
 
-(define-runtime-function $strong-hash-lookup
-    (($key :nullable-object) ($table (ref $hash-table)) ($default :nullable-object))
+(define-runtime-function $strong-hash-read
+    (($key :nullable-object) ($table (ref $hash-table)) ($default :nullable-object) ($observe i32))
     (:nullable-object i32)
-  (:locals ($storage :nullable-object) ($slot i32))
+  (:locals ($storage :nullable-object) ($slot i32) ($controls :nullable-object)
+           ($descriptor (ref $vector)) ($pairs (ref $vector)) ($live i32) ($control i32) ($hit i32)
+           ($test i32) ($word i32) ($budget i32) ($tail :nullable-object) ($candidate :nullable-object))
+  ;; Mark a bounded read when the entry checkpoint has sufficient credit
+  ;; and no pending delivery. Always execute the checkpoint itself. Status
+  ;; 0 means absent, 1 means present, and 2 + physical key offset records
+  ;; a completed nonpolling hit when the caller requested the observation.
+  #@(local.set $hit (i32.const 1))
+  #@(if (local.get $observe)
+    (then (local.set $hit (i32.add (i32.const 1)
+      (i32.eq (call $native-work-limit (i32.const 2)) (i32.const 2))))))
   #@(call $thread-checkpoint)
+  ;; The bounded tiny scan and flat home probe read only live pairs.
+  ;; The EQUAL home probe admits a complete nonpolling placement walk.
+  #@(block $ordinary
+    (local.set $test (struct.get $hash-table $hash-test-kind (local.get $table)))
+    (if (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
+      (then
+        (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'equal))))
+        (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $key))))))
+    (br_if $ordinary (i32.eqz (ref.is_null (struct.get $hash-table $hash-function (local.get $table)))))
+    (br_if $ordinary (i32.eqz (ref.is_null (struct.get $hash-table $hash-source (local.get $table)))))
+    (local.set $storage (struct.get $obj $c (local.get $table)))
+    (br_if $ordinary (ref.is_null (local.get $storage)))
+    (local.set $descriptor (call $vector-data (local.get $storage)))
+    (local.set $controls (array.get $vector (local.get $descriptor) (i32.const 0)))
+    (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
+    (if (i32.eqz (call $scalar-integer-p (local.get $controls)))
+      (then
+        ;; Continue ordinary probing on an incomplete walk, tombstone or
+        ;; collision. A proven key match does not need the stored hash.
+        (if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
+          (then
+            (call $placement-check-key (local.get $key))
+            (local.set $word (call $placement-identity-word (local.get $key))))
+          (else
+            (call $placement-identity-prefix (local.get $key) (i32.const ,+placement-hash-offset+) (i32.const ,+placement-hash-budget+))
+            (local.set $budget) (local.set $word) (local.set $tail)
+            (br_if $ordinary (i32.or (i32.eqz (ref.is_null (local.get $tail))) (i32.eqz (local.get $budget))))
+            (local.set $word (call $placement-mix-atom (local.get $word) (i32.const 0)))))
+        (local.set $slot (i32.and (call $hash-avalanche32 (local.get $word))
+          (i32.sub (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)) (i32.const 1))))
+        (local.set $control (call $strong-hash-control (local.get $controls) (local.get $slot)))
+        (if (i32.eqz (local.get $control)) (then (return (local.get $default) (i32.const 0))))
+        (br_if $ordinary (i32.eq (local.get $control) (i32.const 1)))
+        (local.set $slot (i32.shl (local.get $slot) (i32.const 1)))
+        (local.set $candidate (array.get $vector (local.get $pairs) (local.get $slot)))
+        (if (i32.eqz (ref.eq (local.get $key) (local.get $candidate)))
+          (then
+            (br_if $ordinary (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq))))
+            (br_if $ordinary (i32.eqz (call $strong-hash-identical-spines-p (local.get $key) (local.get $candidate))))))
+        (return (array.get $vector (local.get $pairs) (i32.add (local.get $slot) (i32.const 1)))
+          (select (i32.add (local.get $slot) (i32.const 2)) (i32.const 1) (i32.eq (local.get $hit) (i32.const 2))))))
+    (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'eq))))
+    (local.set $live (i32.wrap_i64 (call $scalar-integer-value (local.get $controls))))
+    (loop $tiny
+      (if (i32.eqz (local.get $live)) (then (return (local.get $default) (i32.const 0))))
+      (local.set $slot (i32.shl (i32.ctz (local.get $live)) (i32.const 1)))
+      (if (ref.eq (local.get $key) (array.get $vector (local.get $pairs) (local.get $slot)))
+        (then (return (array.get $vector (local.get $pairs) (i32.add (local.get $slot) (i32.const 1)))
+          (select (i32.add (local.get $slot) (i32.const 2)) (i32.const 1) (i32.eq (local.get $hit) (i32.const 2))))))
+      (local.set $live (i32.and (local.get $live) (i32.sub (local.get $live) (i32.const 1))))
+      (br $tiny)))
   #@(call $strong-hash-observe (local.get $key) (local.get $table) (i32.const 0))
   #@(local.set $slot) #@(drop) #@(drop) #@(drop) #@(drop)
   #@(local.set $storage) #@(drop) #@(drop)
@@ -334,6 +418,11 @@
   #@(array.get $vector (call $strong-hash-pairs (local.get $storage))
     (i32.add (i32.shl (local.get $slot) (i32.const 1)) (i32.const 1)))
   #@(i32.const 1))
+
+(define-runtime-function $strong-hash-lookup
+    (($key :nullable-object) ($table (ref $hash-table)) ($default :nullable-object))
+    (:nullable-object i32)
+  #@(return_call $strong-hash-read (local.get $key) (local.get $table) (local.get $default) (i32.const 0)))
 
 (defconstant +strong-hash-migration-minimum+ 128)
 (defconstant +strong-hash-migration-budget+ 32)
@@ -608,7 +697,7 @@
     (field $version i64)
     (field $epoch (ref null eq))))
   ($strong-hash-flat-event)
-  ($strong-hash-match)
+  ($strong-hash-identical-spines-p) ($strong-hash-match)
   ($strong-hash-slot-install-cl) ($strong-hash-slot-replace-cl) ($strong-hash-slot-remove-cl)
   ($strong-hash-pairs) ($strong-hash-capacity)
   ($strong-hash-control) ($strong-hash-live-p) ($strong-hash-tiny-test-p)
@@ -616,5 +705,5 @@
   ($strong-hash-current-p) ($strong-hash-edited) ($strong-hash-layout-edited) ($strong-hash-checkpoint)
   ($strong-hash-probe-slot) ($strong-hash-observe) ($strong-hash-rebuild)
   ($strong-hash-live-count) ($strong-hash-reset-migration) ($strong-hash-migration-slice)
-  ($strong-hash-finish-migration) ($strong-hash-lookup) ($strong-hash-put) ($strong-hash-remove) ($strong-hash-clear)
+  ($strong-hash-finish-migration) ($strong-hash-read) ($strong-hash-lookup) ($strong-hash-put) ($strong-hash-remove) ($strong-hash-clear)
   ($strong-hash-snapshot) ($strong-hash-scan-current-p) ($strong-hash-snapshot-step))
