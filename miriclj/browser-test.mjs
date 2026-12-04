@@ -66,7 +66,11 @@ chromium.stdio[4].on('data', bytes => {
 function send(method, params = {}, sessionId) {
   return new Promise((resolve, reject) => {
     const id = ++nextId;
-    const timer = setTimeout(() => {pending.delete(id); reject(new Error(`Timed out: ${method}`));}, 15000);
+    const startup = method === 'Browser.getVersion' || method === 'Target.createTarget';
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Timed out: ${method}\n${diagnostics}`));
+    }, startup ? 45000 : 15000);
     pending.set(id, {resolve, reject, timer});
     chromium.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
   });

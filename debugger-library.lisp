@@ -175,7 +175,10 @@ Other threads may wait for terminal input; resolve this session to give them the
           (js:callback (lambda (text)
             (setf (car pending) (js:from-js text))
             (miricl-threads::%thread 6 thread) js:+undefined+)))
-        (loop until (car pending) do (miricl-threads::%thread 5))
+        ;; A host reply can arrive at any scheduler yield. Keep the pending
+        ;; check and park together so a reply cannot wake us before we park.
+        (miricl-threads::%critical
+          (loop until (car pending) do (miricl-threads::%thread 5)))
         (let ((text (car pending)))
           (setf (car pending) nil)
           (miricl::%%debugger 10 nil)
