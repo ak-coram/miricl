@@ -142,3 +142,6 @@
 [submodule "vendor/ironclad"]
 	path = vendor/ironclad
 	url = https://github.com/sharplispers/ironclad
+[submodule "miriclj/upstream"]
+	path = miriclj/upstream
+	url = https://github.com/jank-lang/clojure-test-suite.git

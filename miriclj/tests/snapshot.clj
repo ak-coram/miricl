@@ -1,0 +1,19 @@
+(ns snapshot-check)
+(def basket {[:pear] ^{:source "market"} #{:ripe}})
+(def held-var #'basket)
+(def held-key :pear)
+(def held-error (ex-info "market" {:fruit :pear}))
+(def ticket-matcher (re-matcher #"([A-Z]+)-([0-9]+)" "AX-1 BZ-22"))
+(defn saved-lookup [key] (get basket key))
+
+(defprotocol Stored (stored [this]))
+(deftype Saved [v] Stored (stored [_] v) clojure.lang.IFn (invoke [_] v))
+(def saved-object (->Saved 13))
+
+;; Only the guest function survives in a Var. Each invocation constructs fresh
+;; host objects, including after the image is restored in a fresh JS realm.
+(defn saved-callback [x & args] (+ x 2))
+(defn callback-check []
+  (let [callbacks (js/Set. #js [saved-callback saved-callback])]
+    (and (== 1 (.-size callbacks))
+         (== 42 (aget (.map #js [40] saved-callback) 0)))))

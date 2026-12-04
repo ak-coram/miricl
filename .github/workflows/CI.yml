@@ -243,7 +243,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [game-of-life, maxima, fricas, mcclim, lem, ironclad]
+        app: [game-of-life, miriclj, maxima, fricas, mcclim, lem, ironclad]
     env:
       LISP: sbcl-bin
       CHROMIUM: google-chrome
@@ -255,7 +255,9 @@ jobs:
           submodules: recursive
       - uses: ./.github/actions/setup-miricl
         with:
-          lisp: ${{ matrix.app == 'game-of-life' && 'true' || 'false' }}
+          lisp: ${{ (matrix.app == 'game-of-life' || matrix.app == 'miriclj') && 'true' || 'false' }}
+          c-api: ${{ matrix.app == 'miriclj' && 'true' || 'false' }}
+          cli: ${{ matrix.app == 'miriclj' && 'true' || 'false' }}
           native-tools: ${{ (matrix.app == 'maxima' || matrix.app == 'fricas' || matrix.app == 'lem' || matrix.app == 'ironclad') && 'true' || 'false' }}
           just: 'true'
       - uses: actions/download-artifact@v4
@@ -264,6 +266,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: build-support
+      - name: Package and test miriclj
+        if: matrix.app == 'miriclj'
+        run: |
+          ros -L sbcl-bin run -- --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
+          node scripts/build-miriclj.mjs
+          ros -L sbcl-bin run -- --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
+          just test-miriclj
+      - name: Save miriclj suite accounting
+        if: always() && matrix.app == 'miriclj'
+        uses: actions/upload-artifact@v4
+        with:
+          name: miriclj-conformance
+          path: |
+            build/miriclj/suite-report.json
+            build/miriclj/suite-report.jsonl
+          if-no-files-found: ignore
       - name: Build and test Game of Life
         if: matrix.app == 'game-of-life'
         run: |
@@ -387,6 +405,9 @@ jobs:
             fricas)
               node scripts/wasm-size.mjs --write-compressed build/fricas/site/filesystem.bin.gz
               ;;
+            miriclj)
+              node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
+              ;;
             mcclim|lem)
               node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
               ;;
@@ -426,6 +447,16 @@ jobs:
             build/${{ matrix.app }}/browser/
             build/${{ matrix.app }}/*.log
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: matrix.app == 'miriclj'
+        with:
+          name: miriclj-wasm
+          path: |
+            build/miriclj/miriclj.wasm
+            build/miriclj/miriclj-repl.wasm
+            build/miriclj/site/LICENSE
+            build/miriclj/site/DEPENDENCY-LICENSES.txt
+          if-no-files-found: error
       - name: Record reused compilation
         if: always() && matrix.app != 'lem'
         env:
@@ -786,6 +817,10 @@ jobs:
           path: build/coalton/site
       - uses: actions/download-artifact@v4
         with:
+          name: application-miriclj
+          path: build/miriclj/site
+      - uses: actions/download-artifact@v4
+        with:
           name: application-clysm
           path: build/clysm/site
       - uses: actions/download-artifact@v4
@@ -815,6 +850,7 @@ jobs:
           cp -R build/acl2/site public/acl2
           cp -R build/coalton/site public/coalton
           cp -R build/clysm/site public/clysm
+          cp -R build/miriclj/site public/miriclj
           cp -R build/mcclim/site public/mcclim
           cp -R build/lem/site public/lem
           cp -R build/ironclad/site public/ironclad

@@ -1,0 +1,164 @@
+(in-package :miriclj)
+
+(defun check-language (mode)
+  (labels ((evaluate (source) (eval-source source :mode mode :file "language-check"))
+           (check (source expected)
+             (let ((actual (pr-value (evaluate source))))
+               (unless (string= actual expected)
+                 (error "~A ~A expected ~S, got ~S" mode source expected actual))))
+           (reject (source)
+             (unless (handler-case (progn (evaluate source) nil) (error () t))
+               (error "~A accepted ~A" mode source))
+             (check "(inc 2)" "3")))
+    (check "(if false 1 (if nil 2 (if [] 3 4)))" "3")
+    (check "(let [a 2 f (fn [x] (+ a x)) a 10] (f 3))" "5")
+    (check "((fn [x x] (if (zero? x) x (recur 42 (dec x)))) 10 2)" "0")
+    (check "(let [forms '[k :k {x k :as m :pkg/syms [s] :or {x (:fallback m)}} {:fallback 9 'pkg/s 4}
+                           [head & tail :as all] [1 2 3]]]
+              (eval (list 'let* (destructure forms) '[x s head tail all])))"
+           "[9 4 1 (2 3) [1 2 3]]")
+    (check "((fn [{x k :or {x 42}} k [k]] [x k]) {:key nil} :key [7])" "[nil 7]")
+    (check "(= {:a 3 :b 4} ((fn [& {:as opts}] opts) :a 1 :a 2 {:a 3 :b 4}))" "true")
+    (check "(do (defmacro top-level-value [] 17) (top-level-value))" "17")
+    (evaluate "(defn f [x] (inc x)) (def old f) (defn caller [] (f 2))")
+    (check "(caller)" "3")
+    (evaluate "(defn f [x] x)")
+    (check "[(caller) (old 2)]" "[2 3]")
+    (check "(let [f (fn ([x] :fixed) ([x & xs] [x (first xs)]))]
+              [(f 9) (apply f [9]) (apply f 9 (range)) (apply f (range))])"
+           "[:fixed :fixed [9 0] [0 1]]")
+    (check "(apply (fn [& [x & xs]] [x (first xs)]) (range))" "[0 1]")
+    (check "(apply (fn [& xs] (first xs)) 7 (lazy-seq (throw (ex-info \"late\" {}))))" "7")
+    (check "(apply (fn [x & xs] (nil? xs)) [1])" "true")
+    (reject "(apply (fn [x] x) (range))")
+    (evaluate "(defn applied [x] x) (def held-applied #'applied) (defn applied [& xs] (first xs))")
+    (check "(apply held-applied (range))" "0")
+    (evaluate "(def ^:dynamic *live* :root) (def ^:dynamic *op* inc)
+               (def watched-live (fn [] *live*))
+               (def held-op #'*op*)")
+    (check "(let [saved (binding [*live* :saved] (bound-fn [] (watched-live)))]
+              (binding [*live* nil *op* dec]
+                [(watched-live) (held-op 4) (apply held-op [4]) (@held-op 4)
+                 (saved) (set! *live* :changed) (var-get #'*live*)
+                 (get (get-thread-bindings) #'*live*)]))"
+           "[nil 3 3 3 :saved :changed :changed :changed]")
+    (check "(binding [*live* :bound]
+              (with-redefs [*live* :temporary]
+                [(watched-live) (alter-var-root #'*live* identity)]))" "[:bound :temporary]")
+    (check "(try (binding [*live* :inside] (throw (ex-info \"unwind\" {})))
+              (catch Exception e *live*))" ":root")
+    (reject "(binding [watched-live nil] 0)")
+    (reject "(fn [] (binding [] (recur)))")
+    (reject "(var-set #'*live* :no-thread-binding)")
+    (check "(loop [i 10000 a 1 b 2] (if (= i 0) [a b] (recur (dec i) b a)))" "[1 2]")
+    (check "((fn [i] (if (= i 0) i (recur (dec i)))) 10000)" "0")
+    (check "(let [m {[1 2] nil}] [(get m '(1 2) :absent) (get m [] :absent)])" "[nil :absent]")
+    (check "(let [m {{:a 1 :b 2} :yes}] (get m {:b 2 :a 1}))" ":yes")
+    (evaluate "(defmacro twice [x] `(let [y# ~x] (+ y# y#)))")
+    (check "(let [y 5] (twice (inc y)))" "12")
+    (evaluate "(def eval-name :global)
+               (defmacro expansion-a [x] (list 'expansion-b x))
+               (defmacro expansion-b [x] (list 'quote x))")
+    (check "(let [eval-name :local sub '(expansion-a (inc 2)) ordinary '(inc 1)]
+              [(eval 'eval-name) (eval sub) (macroexpand-1 sub) (macroexpand sub)
+               (identical? ordinary (macroexpand ordinary))
+               (identical? sub (first (macroexpand [sub])))])"
+           "[:global (inc 2) (expansion-b (inc 2)) (quote (inc 2)) true true]")
+    (check "(eval '(do (defmacro nested-eval-macro [] :nested) (nested-eval-macro)))" ":nested")
+    (let* ((closure (evaluate "(eval '(fn [x] (inc x)))"))
+           (worker (cdr (assoc 1 (clj-function-fixed closure)))))
+      (assert (eql 42 (invoke-value closure 41)))
+      (assert (eq (eq mode :native) (plusp (or (miricl-compiler::compiler-primitive 26 worker) 0)))))
+    (check "(let [x 8 s (range)]
+              [(eval `(+ ~x 3)) (identical? s (eval (list 'quote s)))
+               (= (eval (first '[`(+ 4 5)])) '(clojure.core/+ 4 5))])"
+           "[11 true true]")
+    (check "(let [v #'eval-name ns (:ns (meta v))]
+              [(identical? v (resolve 'eval-name))
+               (nil? (resolve {'eval-name nil} 'eval-name))
+               (identical? ns (find-ns (ns-name ns)))
+               (identical? v (ns-resolve ns 'eval-name)) (:name (meta v))
+               (:macro (meta #'expansion-a))])" "[true true true true eval-name true]")
+    (check "(let [f (fn [x & xs] [x (first xs)]) g (with-meta f {:tag :test})]
+              [(nil? (meta f)) (:tag (meta g)) (apply g (range)) (fn? g)
+               ((with-meta inc {}) 2)])" "[true :test [0 1] true 3]")
+    (reject "(eval '(let [42 1] 0))")
+    (reject "(let [only-local 1] (eval 'only-local))")
+    (evaluate "(defmacro stable-expansion [] '(stable-expansion))
+               (defmacro expand-forever [] (list 'expand-forever))")
+    (check "(macroexpand '(stable-expansion))" "(stable-expansion)")
+    (reject "(macroexpand '(expand-forever))")
+    (evaluate "(defmacro bound-local? [x] (contains? &env x))")
+    (check "(let [n 1] (let [n 2 m 3] [(bound-local? n) (bound-local? m) (bound-local? z) n]))"
+           "[true true false 2]")
+    (let ((*current-namespace* *current-namespace*))
+      (check "(ns language.libspec (:require clojure.core [clojure.core :as c])) (c/inc 2)" "3")
+      (reject "(ns invalid (:require :clojure.core))"))
+    (check "(when true 1 2)" "2")
+    (check "(when-not true (throw (ex-info \"unreachable\" {})))" "nil")
+    (check "[#?(:other #foreign/tag #?(:default #cpp {:x 2}))
+             #?@(:other [#js []] :default [nil #?@(:miriclj [false 3])])
+             #_#_4 5 #?(:default :first :miriclj #js {})]"
+           "[nil false 3 :first]")
+    (check "[#?(:other #\"[\\d\\\"]+\" :default 1) #_#?@(:default [2 3]) 4]" "[1 3 4]")
+    (check "(let [p #\"a|ab\"] [(identical? p (re-pattern p)) (re-matches p \"ab\")
+               (vec (re-seq #\"\" \"😀\")) (re-matches #\".\" \"😀\")])"
+           "[true \"ab\" [\"\" \"\" \"\"] \"😀\"]")
+    (check "(clojure.string/replace \"😀\" #\"(.)\"
+              (clojure.string/re-quote-replacement \"$1\"))" "\"$1\"")
+    (check "(let [p #\"([A-Z]+)-([0-9]+)\" s \"xAB-12 ZZ-3!\" m (re-matcher p s)]
+              [(re-find m) (re-find m) (re-find m) (re-matches p \"xAB-12\")
+               (clojure.string/split s p) (clojure.string/replace s p \"$2:$1\")])"
+           "[[\"AB-12\" \"AB\" \"12\"] [\"ZZ-3\" \"ZZ\" \"3\"] nil nil [\"x\" \" \" \"!\"] \"x12:AB 3:ZZ!\"]")
+    (check "(let [s \"äÄaA\"]
+              [(vec (re-seq #\"(?i)ä|a\" s)) (re-matches #\"(a|ab)(b?)\" \"ab\")
+               (re-matches #\"(a|ab)\" \"ab\") (re-matches #\"[0-9]{2,3}?\" \"123\")])"
+           "[[\"ä\" \"a\" \"A\"] [\"ab\" \"a\" \"b\"] [\"ab\" \"ab\"] \"123\"]")
+    (reject "(re-find #\"(\" \"x\")")
+    (reject "(re-pattern \"[z-a]\")")
+    (reject "(re-find #\"a*a*a*a*a*a*a*b\" \"aaaaaaaaaaaaaaaaaaaa\")")
+    (reject "(clojure.string/replace \"a\" #\"a\" \"$9\")")
+    (reject "[#?(:other 1 :default #unknown/tag {})]")
+    (reject "[#_#unknown/tag {} 2]")
+    (reject "[#?(:default 1 :other #js {:a})]")
+    (reject "#?@(:default [])")
+    (reject "#?(:miriclj)")
+    (reject "#?(:none true :default 1)")
+    (check "[#?(:default :selected (unused) (tail) (extra)) 42]" "[:selected 42]")
+    (reject "#?((invalid-feature) 1 :default 2)")
+    (evaluate "(def err (ex-info \"fruit\" {:fruit :pear})) (def cleaned 0)")
+    (check "(try (throw err) (catch Exception e (ex-data e)) (finally (def cleaned (inc cleaned))))" "{:fruit :pear}")
+    (check "cleaned" "1")
+    (check "(try (try (throw err) (catch Exception e (throw e))) (catch Exception e (identical? err e)))" "true")
+    (check "(try (try 42 (finally (throw err))) (catch Exception e (identical? e err)))" "true")
+    (check "[('a {'a 3}) (apply 'b [{} :missing]) (#{:a} :a)]" "[3 :missing :a]")
+    (reject "(#{:a} :b :fallback)")
+    (reject "(inc 9223372036854775807)")
+    (reject "{:unterminated 2")
+    (reject "(let [x] x)")
+    (reject "(loop [i 0] (inc (recur i)))")
+    (reject "(loop [i 0] (recur))")
+    (reject "(f 1 2)")
+    (check "(let [s \"x😁y\" hi (nth s 1) lo (get s 2)]
+              [(count s) (char? hi) (int hi) (int lo) (= s (str \"x\" hi lo \"y\"))
+               (clojure.string/escape s {hi \"H\" lo \"L\"})
+               (clojure.string/starts-with? \"😁\" (str hi))
+               (clojure.string/ends-with? \"😁\" (str lo))
+               (= \"😁\" \"\\ud83d\\ude01\")])" "[4 true 55357 56833 true \"xHLy\" true true true]")
+    (check "(let [whole (keyword nil \"a/b\") qualified (keyword \"a/b\")]
+              [(name whole) (namespace whole) (name qualified) (namespace qualified)
+               (= whole qualified) (get {whole 1 qualified 2} whole)])"
+           "[\"a/b\" nil \"b\" \"a\" false 1]")
+    (check "[(clojure.string/upper-case \"Straße\") (clojure.string/lower-case \"ΟΣ\")
+             (clojure.string/capitalize \"𐐨Y\") (clojure.string/blank? false)]"
+           "[\"STRASSE\" \"ος\" \"𐐨y\" true]")
+    (check "(let [half (subs \"😁\" 0 1)]
+              (= half (with-out-str
+                (let [outer *out*]
+                  (with-out-str (binding [*out* outer] (print half)))))))" "true")
+    (check "(binding [*print-readably* false] (pr-str [\"a\"]))" "\"[a]\"")
+    (check "(format \"%2$s %1$04d %% %<x\" 31 \"pear\")" "\"pear 0031 % 1f\"")
+    (reject "(format \"%2$d\" 7)")
+    (check "(let [s (with-out-str (print \"a\") (print (with-out-str (print \"b\"))))]
+              (= s \"ab\"))" "true")
+    :language-passed))

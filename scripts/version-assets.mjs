@@ -8,7 +8,7 @@ export async function versionAssets(directory, filenames) {
   const hash = createHash('sha256');
   for (const [name, bytes] of files) hash.update(name).update('\0').update(bytes);
   const version = hash.digest('hex').slice(0, 16);
-  const names = filenames.filter(name => /\.(?:m?js|wasm|core|gz)$/.test(name)).map(name => name.replaceAll('.', '\\.'));
+  const names = filenames.filter(name => /\.(?:css|m?js|wasm|core|gz)$/.test(name)).map(name => name.replaceAll('.', '\\.'));
   const references = new RegExp(`(["'])((?:\\./)?(?:${names.join('|')}))\\1`, 'g');
   await Promise.all(files.map(async ([name, bytes]) => {
     // The adapter also serves as a Node CLI; its default disk paths stay literal.

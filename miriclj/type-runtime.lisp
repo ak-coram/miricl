@@ -1,0 +1,555 @@
+;;;; Receiver-specialized operations for Clojure protocols and host interfaces.
+(in-package :miriclj)
+
+(defstruct clj-protocol name doc methods metadata-p extensions interface)
+(defstruct protocol-interface name)
+(defvar *generated-class-names* (make-hash-table :test 'equal))
+(defun generated-class-name (qualified)
+  (substitute #\. #\/ (substitute #\_ #\- qualified)))
+(defstruct protocol-method name doc arities entries)
+(defstruct concrete-type fields owners kind hints mutable)
+(defvar *concrete-types* (make-hash-table :test 'eq))
+
+(defun find-protocol-method (protocol name)
+  (find name (clj-protocol-methods protocol) :key #'protocol-method-name :test #'equal))
+
+(defgeneric lookup-two (receiver key))
+(defgeneric lookup-three (receiver key default))
+(defmethod lookup-two (receiver key) (built-in-value-get receiver key))
+(defmethod lookup-three (receiver key default) (built-in-value-get receiver key default))
+
+(defvar *lookup-interface*
+  (make-clj-protocol :name "clojure.lang.ILookup"
+    :methods (list (make-protocol-method :name "valAt" :arities '(2 3)
+                     :entries (list (cons 2 #'lookup-two) (cons 3 #'lookup-three))))))
+(defvar *invocation-interface*
+  (make-clj-protocol :name "clojure.lang.IFn"
+    :methods (list (make-protocol-method :name "invoke" :arities (loop for i from 1 to 22 collect i))
+                   (make-protocol-method :name "applyTo" :arities '(2)))))
+(defvar *deref-interface*
+  (make-clj-protocol :name "clojure.lang.IDeref"
+    :methods (list (make-protocol-method :name "deref" :arities '(1)))))
+(defvar *blocking-deref-interface*
+  (make-clj-protocol :name "clojure.lang.IBlockingDeref"
+    :methods (list (make-protocol-method :name "deref" :arities '(3)))))
+(defvar *pending-interface*
+  (make-clj-protocol :name "clojure.lang.IPending"
+    :methods (list (make-protocol-method :name "isRealized" :arities '(1)))))
+(defvar *seqable-interface*
+  (make-clj-protocol :name "clojure.lang.Seqable"
+    :methods (list (make-protocol-method :name "seq" :arities '(1)))))
+(defvar *reversible-interface*
+  (make-clj-protocol :name "clojure.lang.Reversible"
+    :methods (list (make-protocol-method :name "rseq" :arities '(1)))))
+(defvar *kv-reduce-interface*
+  (make-clj-protocol :name "clojure.lang.IKVReduce"
+    :methods (list (make-protocol-method :name "kvreduce" :arities '(3)))))
+(defvar *comparator-interface*
+  (make-clj-protocol :name "java.util.Comparator"
+    :methods (list (make-protocol-method :name "compare" :arities '(3)))))
+(defvar *closeable-interface*
+  (make-clj-protocol :name "java.io.Closeable"
+    :methods (list (make-protocol-method :name "close" :arities '(1)))))
+(defvar *comparable-interface*
+  (make-clj-protocol :name "java.lang.Comparable"
+    :methods (list (make-protocol-method :name "compareTo" :arities '(2)))))
+(defvar *object-methods*
+  (make-clj-protocol :name "java.lang.Object"
+    :methods (list (make-protocol-method :name "toString" :arities '(1)))))
+
+(defun protocol-owner (owner)
+  (cond ((equal owner "clojure.lang.ILookup") *lookup-interface*)
+        ((equal owner "clojure.lang.IFn") *invocation-interface*)
+        ((equal owner "clojure.lang.IDeref") *deref-interface*)
+        ((equal owner "clojure.lang.IBlockingDeref") *blocking-deref-interface*)
+        ((equal owner "clojure.lang.IPending") *pending-interface*)
+        ((equal owner "clojure.lang.Seqable") *seqable-interface*)
+        ((equal owner "clojure.lang.Reversible") *reversible-interface*)
+        ((equal owner "clojure.lang.IKVReduce") *kv-reduce-interface*)
+        ((equal owner "java.util.Comparator") *comparator-interface*)
+        ((equal owner "java.io.Closeable") *closeable-interface*)
+        ((member owner '("Comparable" "java.lang.Comparable") :test #'equal) *comparable-interface*)
+        ((member owner '("Object" "java.lang.Object") :test #'equal) *object-methods*)
+        (t (let* ((var (gethash owner *vars*)) (root (and var (clj-var-root var))))
+             (when (clj-protocol-p root) root)))))
+
+(defun protocol-owner-p (owner) (not (null (protocol-owner owner))))
+
+(defun protocol-signature-p (owner name arity)
+  (let* ((protocol (protocol-owner owner))
+         (method (and protocol (find-protocol-method protocol name))))
+    (and method (member arity (protocol-method-arities method)))))
+
+(defun protocol-identity (protocol)
+  (or (clj-protocol-interface protocol) protocol))
+
+(defun directly-implements-p (type protocol)
+  (and type protocol
+       (member (protocol-identity protocol) (concrete-type-owners type) :key #'protocol-identity)))
+
+(defun implements-protocol-p (receiver protocol)
+  (directly-implements-p (gethash (class-of receiver) *concrete-types*) protocol))
+
+(defun implements-owner-p (receiver owner)
+  (implements-protocol-p receiver (protocol-owner owner)))
+
+(defun missing-method (protocol method arity)
+  (raise-clj (if (eq protocol *invocation-interface*) :arity :protocol)
+             "No implementation of ~A.~A with ~D argument~:P for this receiver"
+             (clj-protocol-name protocol) (protocol-method-name method) (1- arity)))
+
+(defun add-receiver-method (gf class function)
+  (let ((parameters (miricl-mop:generic-function-lambda-list gf)))
+    (add-method gf
+      (make-instance (miricl-mop:generic-function-method-class gf)
+        :qualifiers nil :lambda-list parameters
+        :specializers (cons class (make-list (1- (length parameters)) :initial-element (find-class t)))
+        :function (lambda (args next-methods)
+                    (declare (ignore next-methods))
+                    (values (apply function args)))))))
+
+(defun require-method-generic (protocol method arity)
+  (or (cdr (assoc arity (protocol-method-entries method)))
+      (let* ((parameters (loop repeat arity collect (gensym "ARG")))
+             (name (make-symbol (format nil "~A.~A/~D" (clj-protocol-name protocol)
+                                        (protocol-method-name method) arity)))
+             (gf (ensure-generic-function name :lambda-list parameters)))
+        (add-receiver-method gf (find-class t)
+          (lambda (&rest args) (declare (ignore args)) (missing-method protocol method arity)))
+        (push (cons arity gf) (protocol-method-entries method))
+        gf)))
+
+(defun dispatch-protocol (protocol method args)
+  (let ((arity (length args)))
+    (unless (member arity (protocol-method-arities method))
+      (raise-clj :arity "~A.~A called with ~D arguments" (clj-protocol-name protocol)
+                 (protocol-method-name method) arity))
+    (let ((receiver (car args)))
+      (unless (implements-protocol-p receiver protocol)
+        (let* ((meta (and (clj-protocol-metadata-p protocol) (value-meta receiver)))
+               (from-meta (and meta (value-get meta (%name :symbol
+                                           (qualified-name (definition-namespace (clj-protocol-name protocol))
+                                                           (protocol-method-name method))))))
+               (fn (if (truthy-p from-meta) from-meta
+                       (cdr (assoc (protocol-method-name method) (cdr (external-extension protocol receiver))
+                                   :test #'equal)))))
+          (when (truthy-p fn) (return-from dispatch-protocol (apply #'invoke-value fn args))))))
+    (let ((generic (cdr (assoc arity (protocol-method-entries method)))))
+      (unless generic (missing-method protocol method arity))
+      (values (apply generic args)))))
+
+(defun call-interface (owner method receiver &rest args)
+  (let* ((protocol (protocol-owner owner))
+         (descriptor (and protocol (find-protocol-method protocol method))))
+    (unless descriptor (raise-clj :protocol "Unknown operation ~A.~A" owner method))
+    (dispatch-protocol protocol descriptor (cons receiver args))))
+
+(defun descriptor-list-p (items)
+  (and (listp items) (handler-case (list-length items) (type-error () nil))))
+
+(defun local-name-p (name)
+  (and (stringp name) (plusp (length name)) (not (find #\/ name))))
+
+(defun definition-namespace (qualified)
+  (let ((slash (and (stringp qualified) (position #\/ qualified))))
+    (unless (and slash (plusp slash) (local-name-p (subseq qualified (1+ slash))))
+      (raise-clj :compile "Expected a namespace-qualified definition name"))
+    (subseq qualified 0 slash)))
+
+(defun validate-unique-items (items test label)
+  (unless (and (descriptor-list-p items)
+               (= (length items) (length (remove-duplicates items :test test))))
+    (raise-clj :compile "Expected a list of distinct ~A" label)))
+
+(defun protocol-dispatcher (protocol method)
+  (lambda (&rest args) (dispatch-protocol protocol method args)))
+
+(defun publish-documented-var (qualified value doc)
+  (let ((var (install-qualified-var qualified value)))
+    (setf (reference-state-meta (clj-var-state var))
+          (when doc (assoc-pair nil (keyword-value "doc") doc)))
+    var))
+
+(defun install-protocol (qualified methods &optional doc method-docs metadata-p)
+  (let* ((namespace (definition-namespace qualified))
+         (local (subseq qualified (1+ (length namespace))))
+         (descriptors nil))
+    (unless (and (descriptor-list-p methods) (or (null doc) (stringp doc))
+                 (descriptor-list-p method-docs)
+                 (every (lambda (pair) (and (consp pair) (local-name-p (car pair))
+                                            (stringp (cdr pair)))) method-docs))
+      (raise-clj :compile "Malformed protocol declaration for ~A" qualified))
+    (dolist (declaration methods)
+      (unless (and (descriptor-list-p declaration) (local-name-p (car declaration))
+                   (cdr declaration)
+                   (every (lambda (n) (typep n '(integer 1 20))) (cdr declaration)))
+        (raise-clj :compile "Invalid method declaration in protocol ~A" qualified))
+      (validate-unique-items (cdr declaration) #'eql "method arities")
+      (push (make-protocol-method :name (car declaration) :arities (copy-list (cdr declaration))
+                                  :doc (cdr (assoc (car declaration) method-docs :test #'equal)))
+            descriptors))
+    (validate-unique-items (mapcar #'protocol-method-name descriptors) #'equal "protocol method names")
+    (let* ((previous (protocol-owner qualified))
+           (protocol (make-clj-protocol :name qualified :doc doc :methods descriptors :metadata-p metadata-p
+                                        :extensions (when previous (clj-protocol-extensions previous)))))
+      (let* ((name (generated-class-name qualified)) (interface (make-protocol-interface :name name)))
+        (setf (clj-protocol-interface protocol) interface
+              (gethash name *generated-class-names*) interface))
+      (publish-documented-var qualified protocol doc)
+      (dolist (method descriptors)
+        (publish-documented-var (qualified-name namespace (protocol-method-name method))
+                                (protocol-dispatcher protocol method) (protocol-method-doc method)))
+      (%name :symbol local))))
+
+(defun type-field (receiver field-name)
+  (let* ((type (gethash (class-of receiver) *concrete-types*))
+         (slot (and type (cdr (assoc field-name (concrete-type-fields type) :test #'equal)))))
+    (unless slot (raise-clj :type "Unknown type field ~A" field-name))
+    (slot-value receiver slot)))
+
+(defun field-input (type name value)
+  (let ((hint (cdr (assoc name (concrete-type-hints type) :test #'equal))))
+    (cond ((equal hint "long") (checked-fixed-integer value -9223372036854775808 9223372036854775807 t))
+          ((equal hint "double") (number-double-value (checked-number value)))
+          (t value))))
+
+(defun construct-type (class type args &optional factory)
+  (let ((fields (concrete-type-fields type)))
+    (unless (or (= (length args) (length fields))
+                (and (not factory) (eq :record (concrete-type-kind type))
+                     (= (length args) (+ 2 (length fields)))))
+      (raise-clj :arity "Expected ~D constructor argument~:P, got ~D" (length fields) (length args)))
+    (let ((object (make-instance class)))
+      (loop for pair in fields for value in args do
+        (setf (slot-value object (cdr pair)) (field-input type (car pair) value)))
+      (when (eq :record (concrete-type-kind type))
+        (let ((tail (nthcdr (length fields) args)))
+          (unless (every (lambda (item) (or (null item) (map-value-p item))) tail)
+            (raise-clj :type "Record metadata and extension keys require maps or nil"))
+          (setf (object-meta object) (first tail) (record-extensions object) (second tail))))
+      (when (member *invocation-interface* (concrete-type-owners type))
+        (let ((method (find-protocol-method *invocation-interface* "invoke")))
+          (miricl-mop:set-funcallable-instance-function object
+            (lambda (&rest supplied)
+              ;; The last JVM overload receives twenty positional arguments and
+              ;; one Object[] containing the remaining arguments.
+              (let ((arguments
+                      (if (nthcdr 20 supplied)
+                          (append (subseq supplied 0 20) (list (coerce (nthcdr 20 supplied) 'vector)))
+                          supplied)))
+                (dispatch-protocol *invocation-interface* method (cons object arguments)))))))
+      object)))
+
+(defun make-language-class (name kind fields hints mutable owners signatures functions)
+  (let ()
+    (unless (and (descriptor-list-p fields) (every #'local-name-p fields)
+                 (descriptor-list-p owners) (every #'stringp owners) (every #'protocol-owner-p owners)
+                 (descriptor-list-p signatures) (= (length signatures) (length functions))
+                 (every #'functionp functions))
+      (raise-clj :compile "Invalid type declaration for ~A" name))
+    (validate-unique-items fields #'equal "field names")
+    (validate-unique-items owners #'equal "interface names")
+    (dolist (signature signatures)
+      (unless (and (descriptor-list-p signature) (= 3 (length signature))
+                   (member (first signature) owners :test #'equal)
+                   (apply #'protocol-signature-p signature))
+        (raise-clj :compile "Invalid method signature in ~A" name)))
+    ;; Aliased protocol Vars still identify the same method table.
+    (validate-unique-items
+     (mapcar (lambda (sig) (cons (protocol-owner (car sig)) (cdr sig))) signatures)
+     #'equal "method implementations")
+    (let* ((protocols (mapcar #'protocol-owner owners))
+           (slots (mapcar (lambda (name) (cons name (make-symbol name))) fields))
+           (type (make-concrete-type :fields slots :owners protocols :kind kind :hints hints :mutable mutable))
+           (callable (member *invocation-interface* protocols))
+           (base (case kind (:record (find-class 'clj-record)) (:reify (find-class 'clj-reified))))
+           (class (miricl-mop:ensure-class name
+                    :direct-superclasses (append (when base (list base))
+                                          (when callable (list (find-class 'miricl-mop:funcallable-standard-object))))
+                    :metaclass (if callable 'miricl-mop:funcallable-standard-class 'standard-class)
+                    :direct-slots (mapcar (lambda (pair) (list :name (cdr pair))) slots))))
+      ;; The fresh class and all its methods are unreachable from Clojure
+      ;; until installation succeeds. Existing factories retain their class.
+      (loop for signature in signatures for function in functions do
+        (destructuring-bind (owner name arity) signature
+          (let* ((protocol (protocol-owner owner)) (method (find-protocol-method protocol name)))
+            (add-receiver-method (require-method-generic protocol method arity) class function))))
+      ;; The catch-all lookup method handles built-in values. A declared
+      ;; ILookup must signal if this overload was omitted.
+      (when (member *lookup-interface* protocols)
+        (let ((method (find-protocol-method *lookup-interface* "valAt")))
+          (dolist (arity (protocol-method-arities method))
+            (unless (member (list "clojure.lang.ILookup" "valAt" arity) signatures :test #'equal)
+              (let ((n arity))
+                (add-receiver-method (require-method-generic *lookup-interface* method n) class
+                  (lambda (&rest args) (declare (ignore args)) (missing-method *lookup-interface* method n))))))))
+      (setf (gethash class *concrete-types*) type)
+      (values class type))))
+
+(defun install-language-type (qualified kind fields hints mutable owners signatures &rest functions)
+  (let* ((namespace (definition-namespace qualified)) (local (subseq qualified (1+ (length namespace)))))
+    (multiple-value-bind (class type)
+        (make-language-class (make-symbol qualified) kind fields hints mutable owners signatures functions)
+      (when (eq kind :record)
+        (install-var namespace (concatenate 'string "map->" local)
+          (lambda (&rest args)
+            (unless (= 1 (length args)) (raise-clj :arity "A map factory takes one argument"))
+            (record-from-map class type (first args)))))
+      (install-var namespace (concatenate 'string "->" local)
+                   (lambda (&rest args) (construct-type class type args t)))
+      (install-qualified-var qualified class)
+      (setf (gethash (generated-class-name qualified) *generated-class-names*) class)
+      class)))
+
+(defun record-fields (value)
+  (concrete-type-fields (gethash (class-of value) *concrete-types*)))
+
+(defun record-key-slot (value key)
+  (when (and (named-value-p key) (eq (named-value-kind key) :keyword) (null (named-value-separator key)))
+    (cdr (assoc (named-value-text key) (record-fields value) :test #'equal))))
+
+(defun record-lookup (value key)
+  (let ((slot (record-key-slot value key)))
+    (if slot (values (slot-value value slot) t key)
+        (value-lookup (record-extensions value) key))))
+
+(defun record-seq (value)
+  (labels ((entries (fields)
+             (if fields
+                 (let ((field (first fields)))
+                   (sequence-node (lambda () (entry-value (keyword-value (car field)) (slot-value value (cdr field))))
+                                  (lambda () (entries (rest fields)))))
+                 (seq-value (record-extensions value)))))
+    (entries (record-fields value))))
+
+(defun record-map (value)
+  (conj-one (%collection :map #()) value))
+
+(defun record-from-map (class type value)
+  (let* ((map (if (kindp value :map) value
+                  (reduce #'conj-one (data-items value) :initial-value (%collection :map #()))))
+         (args (loop for (name) in (concrete-type-fields type)
+                     for key = (keyword-value name)
+                     for value = (value-get map key)
+                     for hint = (cdr (assoc name (concrete-type-hints type) :test #'equal))
+                     do (when (or (and (equal hint "long") (not (typep value '(signed-byte 64))))
+                                  (and (equal hint "double") (not (typep value 'double-float))))
+                          (raise-clj :type "Map factory requires a ~A value for field ~A" hint name))
+                        (setf map (without-keys map (list key) :map))
+                     collect value)))
+    (construct-type class type (append args (list nil (and (plusp (value-count map)) map))))))
+
+(defun copy-object-with-meta (value meta)
+  (let* ((class (class-of value)) (type (gethash class *concrete-types*))
+         (args (loop for pair in (concrete-type-fields type) collect (slot-value value (cdr pair))))
+         (copy (construct-type class type args)))
+    (if (record-value-p value) (setf (record-extensions copy) (record-extensions value))
+        (setf (reified-workers copy) (reified-workers value)))
+    (setf (object-meta copy) meta)
+    copy))
+
+(defun record-assoc (value key element)
+  (let ((slot (record-key-slot value key)) (copy (copy-object-with-meta value (object-meta value))))
+    (if slot (setf (slot-value copy slot) (field-input (gethash (class-of value) *concrete-types*)
+                                                       (named-value-text key) element))
+        (setf (record-extensions copy) (assoc-pair (record-extensions value) key element)))
+    copy))
+
+(defun record-dissoc (value key)
+  (if (record-key-slot value key)
+      (with-value-meta (without-keys (record-map value) (list key) :map) (object-meta value))
+      (let ((copy (copy-object-with-meta value (object-meta value)))
+            (extensions (dissoc-key (record-extensions value) key)))
+        (setf (record-extensions copy) (and (plusp (value-count extensions)) extensions))
+        copy)))
+
+(defcore "satisfies?" (2 2) (protocol receiver)
+  (unless (clj-protocol-p protocol) (raise-clj :type "satisfies? requires a protocol"))
+  (clj-bool (or (implements-protocol-p receiver protocol) (external-extension protocol receiver))))
+
+(defcore "instance?" (2 2) (class receiver)
+  (unless (language-class-p class) (raise-clj :type "instance? requires a class or interface"))
+  (clj-bool (and (not (clj-nil-p receiver))
+                 (nominal-subclass-p (language-class receiver) class))))
+
+(defun write-type-field (value name input)
+  (let ((type (gethash (class-of value) *concrete-types*)))
+    (unless (and type (member name (concrete-type-mutable type) :test #'equal))
+      (raise-clj :type "Field ~A is immutable" name))
+    (setf (slot-value value (cdr (assoc name (concrete-type-fields type) :test #'equal)))
+          (field-input type name input))))
+
+(defun object-string-method-p (value)
+  (let* ((method (find-protocol-method *object-methods* "toString"))
+         (gf (cdr (assoc 1 (protocol-method-entries method)))))
+    (and gf (find-method gf nil (list (class-of value)) nil))))
+
+(defun reified-method-worker (index)
+  (lambda (receiver &rest args)
+    (apply (nth index (reified-workers receiver)) receiver args)))
+
+(defvar *reified-classes* (make-hash-table :test 'eq))
+
+(defun make-reified-object (site owners signatures meta &rest workers)
+  ;; A source occurrence retains its class across evaluations. Each value carries
+  ;; its own closures, including a with-meta copy created after the lexical call.
+  (let* ((class (gethash site *reified-classes*)) (type (gethash class *concrete-types*)))
+    (unless (and type (every (lambda (owner) (directly-implements-p type (protocol-owner owner))) owners))
+      (multiple-value-setq (class type)
+        (make-language-class (gensym "REIFY") :reify nil nil nil owners signatures
+                             (loop for index below (length workers) collect (reified-method-worker index))))
+      (setf (gethash site *reified-classes*) class))
+    (let ((object (construct-type class type nil)))
+      (setf (reified-workers object) workers (object-meta object) meta)
+      object)))
+
+(defparameter *builtin-type-names*
+  ;; Only the nominal relationships represented in this guest appear here.
+  ;; The names resolve to class values, never to Clojure keywords or Vars.
+  '(("Object" "java.lang.Object" :object-class)
+    ("Throwable" "java.lang.Throwable" :throwable-class :object-class)
+    ("Exception" "java.lang.Exception" :exception-class :throwable-class)
+    ("RuntimeException" "java.lang.RuntimeException" :runtime-exception-class :exception-class)
+    ("java.util.concurrent.ExecutionException" nil :execution-class :exception-class)
+    ("java.util.concurrent.CancellationException" nil :cancellation-class :runtime-exception-class)
+    ("InterruptedException" "java.lang.InterruptedException" :interrupted-class :exception-class)
+    ("clojure.lang.ExceptionInfo" nil :ex-info-class :runtime-exception-class)
+    ("Error" "java.lang.Error" :error-class :throwable-class)
+    ("AssertionError" "java.lang.AssertionError" :assertion-class :error-class)
+    ("LinkageError" "java.lang.LinkageError" :linkage-error-class :error-class)
+    ("IncompatibleClassChangeError" "java.lang.IncompatibleClassChangeError" :class-change-error-class :linkage-error-class)
+    ("IllegalAccessError" "java.lang.IllegalAccessError" :illegal-access-error-class :class-change-error-class)
+    ("Class" "java.lang.Class" :class-class :object-class)
+    ("java.util.Comparator" nil :comparator-interface)
+    ("java.io.Closeable" nil :closeable-interface)
+    ("Comparable" "java.lang.Comparable" :comparable-interface)
+    ("String" "java.lang.String" :string-class :object-class :comparable-interface)
+    ("Boolean" "java.lang.Boolean" :boolean-class :object-class :comparable-interface)
+    ("Character" "java.lang.Character" :character-class :object-class :comparable-interface)
+    ("Number" "java.lang.Number" :number-class :object-class)
+    ("Long" "java.lang.Long" :long-class :number-class :comparable-interface)
+    ("Double" "java.lang.Double" :double-class :number-class :comparable-interface)
+    ("java.math.BigDecimal" nil :decimal-class :number-class :comparable-interface)
+    ("java.util.UUID" nil :uuid-class :object-class :comparable-interface)
+    ("java.util.Date" nil :instant-class :object-class :comparable-interface)
+    ("clojure.lang.BigInt" nil :bigint-class :number-class)
+    ("clojure.lang.Ratio" nil :ratio-class :number-class :comparable-interface)
+    ("clojure.lang.IFn" nil :ifn-interface)
+    ("clojure.lang.ILookup" nil :lookup-interface)
+    ("clojure.lang.IEditableCollection" nil :editable-interface)
+    ("clojure.lang.ITransientCollection" nil :transient-interface)
+    ("clojure.lang.ITransientAssociative" nil :transient-associative-interface :transient-interface :lookup-interface)
+    ("clojure.lang.ITransientAssociative2" nil :transient-associative2-interface :transient-associative-interface)
+    ("clojure.lang.ITransientMap" nil :transient-map-interface :transient-associative-interface)
+    ("clojure.lang.ITransientVector" nil :transient-vector-interface :transient-associative-interface)
+    ("clojure.lang.ITransientSet" nil :transient-set-interface :transient-interface)
+    ("clojure.lang.IDeref" nil :deref-interface)
+    ("clojure.lang.IBlockingDeref" nil :blocking-deref-interface)
+    ("clojure.lang.IPending" nil :pending-interface)
+    ("java.util.concurrent.Future" nil :future-interface)
+    ("clojure.lang.Seqable" nil :seqable-interface)
+    ("clojure.lang.Reversible" nil :reversible-interface)
+    ("clojure.lang.IKVReduce" nil :kv-reduce-interface)
+    ("clojure.lang.IPersistentCollection" nil :collection-interface :seqable-interface)
+    ("clojure.lang.Associative" nil :associative-interface :collection-interface :lookup-interface)
+    ("clojure.lang.IPersistentVector" nil :vector-interface :associative-interface :reversible-interface)
+    ("clojure.lang.IPersistentMap" nil :map-interface :associative-interface)
+    ("clojure.lang.IPersistentSet" nil :set-interface :collection-interface)
+    ("clojure.lang.IRecord" nil :record-interface)
+    ("clojure.lang.ISeq" nil :seq-interface :collection-interface)
+    ("clojure.lang.Keyword" nil :keyword-class :object-class :ifn-interface :comparable-interface)
+    ("clojure.lang.Symbol" nil :symbol-class :object-class :ifn-interface :comparable-interface)
+    ("clojure.lang.PersistentVector" nil :vector-class :object-class :vector-interface :ifn-interface :comparable-interface :editable-interface :kv-reduce-interface)
+    ("clojure.lang.APersistentVector$SubVector" nil :subvector-class :object-class :vector-interface :ifn-interface :comparable-interface :kv-reduce-interface)
+    ("clojure.lang.PersistentVector$TransientVector" nil :transient-vector-class :object-class :transient-vector-interface :transient-associative2-interface :ifn-interface)
+    ("clojure.lang.PersistentArrayMap$TransientArrayMap" nil :transient-array-map-class :object-class :transient-map-interface :transient-associative2-interface :ifn-interface)
+    ("clojure.lang.PersistentHashMap$TransientHashMap" nil :transient-hash-map-class :object-class :transient-map-interface :transient-associative2-interface :ifn-interface)
+    ("clojure.lang.PersistentHashSet$TransientHashSet" nil :transient-set-class :object-class :transient-set-interface :ifn-interface)
+    ("clojure.lang.MapEntry" nil :entry-class :object-class :vector-interface :ifn-interface :comparable-interface)
+    ("clojure.lang.PersistentArrayMap" nil :array-map-class :object-class :map-interface :ifn-interface :editable-interface :kv-reduce-interface)
+    ("clojure.lang.PersistentHashMap" nil :hash-map-class :object-class :map-interface :ifn-interface :editable-interface :kv-reduce-interface)
+    ("clojure.lang.PersistentTreeMap" nil :tree-map-class :object-class :map-interface :ifn-interface :reversible-interface :kv-reduce-interface)
+    ("clojure.lang.APersistentSet" nil :set-class :object-class :set-interface :ifn-interface)
+    ("clojure.lang.PersistentHashSet" nil :hash-set-class :set-class :editable-interface)
+    ("clojure.lang.PersistentTreeSet" nil :tree-set-class :set-class :reversible-interface)
+    ("clojure.lang.PersistentList" nil :list-class :object-class :seq-interface)
+    ("clojure.lang.LazySeq" nil :lazy-class :object-class :seq-interface :pending-interface)
+    ("miriclj.Seq" nil :sequence-class :object-class :seq-interface)
+    ("miriclj.Function" nil :function-class :object-class :ifn-interface :comparator-interface)
+    ("clojure.lang.MultiFn" nil :multifn-class :object-class :ifn-interface)
+    ("clojure.lang.Var" nil :var-class :object-class :ifn-interface :deref-interface)
+    ("clojure.lang.Ref" nil :ref-class :object-class :deref-interface :ifn-interface)
+    ("clojure.lang.Agent" nil :agent-class :object-class :deref-interface)
+    ("clojure.lang.Delay" nil :delay-class :object-class :deref-interface :pending-interface)
+    ("miriclj.Promise" nil :promise-class :object-class :deref-interface :blocking-deref-interface :pending-interface :ifn-interface)
+    ("miriclj.Future" nil :future-class :object-class :deref-interface :blocking-deref-interface :pending-interface :future-interface)
+    ("clojure.lang.Atom" nil :atom-class :object-class :deref-interface)))
+
+(defun builtin-class-key (name)
+  (third (find-if (lambda (entry) (or (equal name (first entry)) (equal name (second entry))))
+                  *builtin-type-names*)))
+
+(defun builtin-instance-p (class value)
+  (and (not (clj-nil-p value)) (nominal-subclass-p (language-class value) class)))
+
+(defun external-extension (protocol value)
+  (let ((extensions (clj-protocol-extensions protocol)))
+    (when extensions
+      (if (clj-nil-p value) (assoc nil extensions)
+          (let ((class (language-class value)))
+            (or (assoc class extensions)
+                (loop for parent = (nominal-superclass class) then (nominal-superclass parent)
+                      while (and parent (not (eq parent :object-class)))
+                      for entry = (assoc parent extensions) when entry return entry)
+                (loop with best = nil for entry in extensions for target = (car entry)
+                      when (and target (not (eq target :object-class)) (nominal-subclass-p class target)
+                                (or (null best) (nominal-subclass-p target (car best))))
+                        do (setf best entry)
+                      finally (return best))
+                (assoc :object-class extensions)))))))
+
+(defun checked-protocol (protocol)
+  (unless (and (clj-protocol-p protocol) (find #\/ (clj-protocol-name protocol)))
+    (raise-clj :type "Expected a Clojure protocol"))
+  protocol)
+
+(defun extend-language-type (target &rest pairs)
+  (unless (and (evenp (length pairs))
+               (or (null target) (language-class-p target)))
+    (raise-clj :type "extend requires a type or nil and protocol/method map pairs"))
+  (let ((updates nil) (type (gethash target *concrete-types*)))
+    (loop for (protocol methods) on pairs by #'cddr do
+      (checked-protocol protocol)
+      (when (directly-implements-p type protocol)
+        (raise-clj :protocol "Type already directly implements ~A" (clj-protocol-name protocol)))
+      (unless (map-value-p methods) (raise-clj :type "Expected a protocol method map"))
+      (push (cons protocol
+              (loop for entry in (data-items methods) for key = (entry-part entry 0) for fn = (entry-part entry 1)
+                    do (unless (and (named-value-p key) (eq :keyword (named-value-kind key))
+                                    (find-protocol-method protocol (named-value-text key))
+                                    (truthy-p (funcall (core-function "ifn?") fn)))
+                         (raise-clj :protocol "Invalid protocol method or implementation"))
+                    collect (cons (named-value-text key) fn))) updates))
+    (dolist (update (nreverse updates))
+      (let* ((qualified (clj-protocol-name (car update)))
+             (protocol (copy-clj-protocol (checked-protocol (protocol-owner qualified))))
+             (extensions (clj-protocol-extensions protocol)))
+        (setf (clj-protocol-extensions protocol)
+              (acons target (cdr update) (remove target extensions :key #'car)))
+        ;; Captured functions retain the extension table from their definition.
+        ;; Calls through the method Var observe the replacement immediately.
+        (install-qualified-var qualified protocol)
+        (dolist (method (clj-protocol-methods protocol))
+          (install-var (definition-namespace qualified) (protocol-method-name method)
+                       (protocol-dispatcher protocol method))))))
+  nil)
+
+(defcore "extend" (1 nil) (type &rest pairs) (apply #'extend-language-type type pairs))
+(defcore "extends?" (2 2) (protocol type)
+  (checked-protocol protocol)
+  (let ((concrete (gethash type *concrete-types*)))
+    (clj-bool (or (directly-implements-p concrete protocol)
+                  (assoc type (clj-protocol-extensions protocol))))))
+(defcore "extenders" (1 1) (protocol)
+  (let ((entries (clj-protocol-extensions (checked-protocol protocol))))
+    (when entries (make-data :list (mapcar #'car entries)))))

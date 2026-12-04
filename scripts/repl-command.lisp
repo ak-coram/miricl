@@ -51,29 +51,64 @@
 (defun repl-command-wasm (interpreter)
   (component-with-core-module (wt:wat-to-wasm (repl-command-wat)) 1 interpreter))
 
+(defun wasm-section-bounds (bytes kind index)
+  (loop with position = 8 while (< position (length bytes))
+        for start = position for id = (aref bytes position)
+        do (multiple-value-bind (size payload) (miricl-compiler::native-read-uleb bytes (1+ position))
+             (setf position (+ payload size))
+             (when (> position (length bytes)) (error "Truncated WebAssembly section."))
+             (when (= id kind)
+               (when (zerop index) (return (values start payload position)))
+               (decf index)))
+        finally (error "Missing WebAssembly section of kind ~D." kind)))
+
+(defun wasm-with-section (bytes kind index replacement)
+  (multiple-value-bind (start payload end) (wasm-section-bounds bytes kind index)
+    (declare (ignore payload))
+    (miricl-compiler::with-wasm-bytes
+      (miricl-compiler::wasm-append bytes 0 start)
+      (miricl-compiler::wasm-section kind replacement)
+      (miricl-compiler::wasm-append bytes end))))
+
 (defun component-with-core-module (component index core)
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (position 8) (module-index 0) (replaced nil))
-    (labels ((copy-bytes (bytes start end)
-               (loop for i from start below end do (vector-push-extend (aref bytes i) out)))
-             (read-u32 ()
-               (loop with n = 0 for shift from 0 by 7 for b = (aref component position)
-                     do (incf position) (setf n (logior n (ash (logand b 127) shift)))
-                     when (< b 128) return n))
-             (write-u32 (n)
-               (loop (vector-push-extend (logior (logand n 127) (if (> n 127) 128 0)) out)
-                     (setf n (ash n -7)) (when (zerop n) (return)))))
-      (copy-bytes component 0 8)
-      (loop while (< position (length component))
-            for start = position for id = (aref component position)
-            for size = (progn (incf position) (read-u32)) for end = (+ position size)
-            do (if (and (= id 1) (= module-index index))
-                   (progn (vector-push-extend 1 out) (write-u32 (length core))
-                          (copy-bytes core 0 (length core)) (setf replaced t))
-                   (copy-bytes component start end))
-               (when (= id 1) (incf module-index)) (setf position end))
-      (unless replaced (error "Missing embedded interpreter module."))
-      out)))
+  (wasm-with-section component 1 index core))
+
+(defun repl-application-component-wat ()
+  ;; Applications share the terminal continuation, clocks and preopened files.
+  ;; The application defines the synchronous entry that runs on that continuation.
+  #@(component
+    (type $bytes (stream u8))
+    ,(repl-console-imports-wat) ,(repl-terminal-imports-wat) ,(repl-http-imports-wat)
+    (core module $storage
+      (memory (export "memory") 1)
+      ,(repl-terminal-facade-wat) ,(repl-filesystem-allocator-wat))
+    (core instance $storage (instantiate $storage))
+    (alias core export $storage "memory" (core memory $memory))
+    (alias core export $storage "realloc" (core func $realloc))
+    (core func $new-set (canon waitable-set.new)) (core func $join (canon waitable.join))
+    (core func $drop-task (canon subtask.drop))
+    (core module $interpreter)
+    (core module $application)
+    ,(repl-terminal-instance-wat
+       (wat-fragment (concatenate 'string
+         #@(core instance $application (instantiate $application
+             (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))))
+         #@(alias core export $application "start" (core func $native-start)))))
+    (type $exit (result))
+    (func $run async (result $exit)
+      (canon lift (core func $local-start) async (callback (core func $local-callback))))
+    (instance $cli (export "run" (func $run)))
+    (export "wasi:cli/run@0.3.0" (instance $cli))))
+
+(defun repl-application-component (command application)
+  (unless (and (>= (length command) 8) (equalp (subseq command 0 8) #(0 97 115 109 13 0 1 0)))
+    (error "Expected a MIRICL WASI command component."))
+  ;; Both command templates place the runtime immediately after the storage module.
+  (multiple-value-bind (start payload end) (wasm-section-bounds command 1 1)
+    (declare (ignore start))
+    (let ((component (wt:wat-to-wasm (repl-application-component-wat))))
+      (component-with-core-module
+        (component-with-core-module component 1 (subseq command payload end)) 2 application))))
 
 (defun repl-command-driver-wat ()
   (wat-fragment #@(core module $driver

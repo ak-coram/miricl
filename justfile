@@ -18,6 +18,25 @@ interpreter_only := build_dir / 'miricl-interpreter.wasm'
 default:
     @just --list
 
+# Package the browser and WASI Clojure REPLs using matching MIRICL artifacts.
+build-miriclj: setup-miriclj && build-miriclj-wasi
+    {{ quote(node) }} scripts/build-miriclj.mjs
+
+setup-miriclj: build asdf-init build-asdf
+    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("miriclj")) }} miriclj {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
+
+build-miriclj-wasi:
+    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script miriclj/build-wasi.lisp {{ quote(wasi_repl) }}
+
+miriclj-wasi:
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y build/miriclj/miriclj-repl.wasm
+
+test-miriclj:
+    {{ quote(node) }} miriclj/tests/run.mjs
+    {{ quote(node) }} miriclj/tests/snapshot.mjs
+    {{ quote(node) }} miriclj/tests/wasi.mjs
+    {{ quote(node) }} miriclj/browser-test.mjs
+
 # Initialize every submodule recursively at the revisions pinned by this repository.
 init-submodules:
     git submodule update --init --recursive

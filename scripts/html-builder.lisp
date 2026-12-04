@@ -79,6 +79,11 @@
         (let ((start (search (car replacement) template)))
           (unless (and start (not (search (car replacement) template :start2 (1+ start))))
             (error "Expected exactly one ~A marker in the HTML template." (car replacement)))))
+      (when (search "@@MIRICL_WORKSHEET_CSS@@" template)
+        (push (cons "@@MIRICL_WORKSHEET_CSS@@"
+                    (uiop:read-file-string (merge-pathnames "app-common/worksheet.css" root)
+                                           :external-format :utf-8))
+              replacements))
       (dolist (entry '(("@@MIRICL_SESSION_STORE@@" . "app-common/session-store.mjs")
                        ("@@MIRICL_REPL_EXAMPLES@@" . "scripts/repl-examples.mjs")
                        ("@@MIRICL_REPL_DEBUGGER@@" . "scripts/repl-debugger.mjs")

@@ -102,7 +102,12 @@ function renderEntry(entry, index) {
   const reuse = document.createElement('button'); reuse.type = 'button'; reuse.textContent = 'Edit'; reuse.setAttribute('aria-label', `Edit input ${index + 1}`);
   reuse.onclick = () => restoreInput(entry);
   heading.append(label, reuse); node.append(heading); history.append(node); append(entry.source, 'input', node);
-  for (const output of entry.outputs ?? []) append(output.text, output.className, node);
+  for (const output of entry.outputs ?? []) {
+    const prefix = config.storedResultPrefix;
+    const text = output.className === 'result' && prefix && output.text.startsWith(prefix)
+      ? output.text.slice(prefix.length) : output.text;
+    append(text, output.className, node);
+  }
   if (entry.state === 'cancelled') append(config.cancelledMessage ?? 'Calculation cancelled.', 'error', node);
   if (entry.milliseconds !== undefined) {const time = document.createElement('div'); time.className = 'entry-time'; time.textContent = `${entry.milliseconds} ms`; node.append(time);}
   return node;
@@ -157,7 +162,9 @@ function start(onReady) {
       }
       if (active) {
         if (data.output) recordOutput(data.output);
-        for (const result of data.results ?? []) recordOutput(`(${result.label.toLowerCase()}) ${result.text}`, 'result');
+        for (const result of data.results ?? []) {
+          recordOutput(result.label ? `(${result.label.toLowerCase()}) ${result.text}` : result.text, 'result');
+        }
         if (data.failed) recordOutput(data.errorMessage ?? config.rejectedMessage ?? 'Input failed.', 'error');
         if (data.notice) recordOutput(data.notice, 'notice');
         active.state = data.failed ? 'error' : 'complete'; active.milliseconds = data.milliseconds;

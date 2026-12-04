@@ -1,0 +1,85 @@
+;;;; Object HIR construction shared by the reader frontend and the standalone probe.
+(in-package :miriclj.hir)
+
+(defun function-body (parent name parameters emitter)
+  (let* ((*hir-function* (miricl-compiler::make-hir-function-record
+                           name parent parameters nil nil nil nil nil nil 0 0 *hir-debug-level*
+                           miricl-compiler::*hir-size-policy*))
+         (*hir-origin* nil)
+         (*hir-block* (hir-new-block))
+         (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
+    (setf (hir-function-entry *hir-function*) *hir-block*
+          (hir-block-environment *hir-block*) *hir-dynamic*
+          (hir-function-environment *hir-function*) *hir-dynamic*)
+    (push *hir-function* (hir-unit-functions *hir-unit*))
+    (let ((rest (position '&rest parameters)))
+      (hir-emit :check-arguments nil nil (list (or rest (length parameters))
+                                               (if rest -1 (length parameters))) :check))
+    (let ((value (funcall emitter)))
+      (unless (hir-block-terminator *hir-block*)
+        (hir-terminate :return (list (hir-multiple value)) nil)))
+    (dolist (block (hir-function-blocks *hir-function*))
+      (setf (hir-block-instructions block) (nreverse (hir-block-instructions block))))
+    (setf (hir-function-blocks *hir-function*) (nreverse (hir-function-blocks *hir-function*))
+          (hir-function-values *hir-function*) (nreverse (hir-function-values *hir-function*)))
+    (hir-refresh-predecessors *hir-function*)
+    *hir-function*))
+
+(defun payload (name parameters emitter &optional debug)
+  (let ((*hir-unit* (miricl-compiler::make-hir-unit-record)) (*hir-specials* nil)
+        (*hir-debug-sites* nil) (*hir-debug-info-enabled* debug)
+        (*hir-debug-level* (if debug 3 2))
+        (miricl-compiler::*hir-size-policy* (or (miricl-compiler::compiler-primitive 52 nil)
+                                               miricl-compiler::*hir-default-size-policy*))
+        (miricl-compiler::*hir-safety-level* (or (miricl-compiler::compiler-primitive 36 nil) 1))
+        (miricl-compiler::*hir-types* nil) (miricl-compiler::*hir-macro-context* nil)
+        (miricl-compiler::*hir-named-definition* nil) (miricl-compiler::*hir-inline-policy* nil))
+    (function-body nil name parameters emitter)
+    (setf (hir-unit-functions *hir-unit*) (nreverse (hir-unit-functions *hir-unit*)))
+    (miricl-compiler:emit-hir-code *hir-unit*)))
+
+(defun closure (name parameters emitter)
+  (let ((function (function-body *hir-function* name parameters emitter)))
+    (hir-emit :closure (mapcar #'hir-cell-for-binding (hir-function-captures function))
+              :single (list function) :allocation)))
+
+(defun invoke (operator arguments)
+  (hir-single (hir-emit :call (list* *hir-dynamic* operator arguments) :multiple nil :call)))
+
+(defun call-named (name arguments)
+  (invoke (hir-function-reference name nil) arguments))
+
+(defun conditional (test then else)
+  (let ((yes (hir-new-block)) (no (hir-new-block)) (join (hir-new-block :multiple))
+        (reachable nil))
+    (hir-terminate :branch (list test) (list yes no))
+    (flet ((arm (block emitter)
+             (setq *hir-block* block)
+             (let ((result (funcall emitter)))
+               (unless (hir-block-terminator *hir-block*)
+                 (setq reachable t)
+                 (hir-terminate :jump (list (hir-multiple result)) (list join))))))
+      (arm yes then)
+      (arm no else))
+    (setq *hir-block* join)
+    (if reachable (hir-single (car (hir-block-parameters join)))
+        (progn (hir-terminate :unreachable nil nil) nil))))
+
+(defun argument (index) (hir-emit :argument nil :single (list index)))
+(defun bind-value (name value environment) (hir-bind-value name value environment nil))
+
+(defun at-origin (description environment emitter)
+  (let* ((*hir-origin* (hir-debug-origin description environment nil nil))
+         (debug (and *hir-debug-info-enabled* (= *hir-debug-level* 3))))
+    (when debug (hir-emit :debug-step nil nil (list *hir-origin*) :debug))
+    (let ((result (funcall emitter)))
+      (when debug
+        (setf (hir-debug-site-value *hir-origin*) result)
+        (unless (hir-block-terminator *hir-block*)
+          (hir-emit :debug-resume nil nil (list (hir-debug-site-parent *hir-origin*)) :debug)))
+      result)))
+
+(defun control (mode body payload bindings)
+  (hir-single (hir-emit :control-call
+                (list* *hir-dynamic* body (hir-constant nil) (or payload (hir-constant nil)) bindings)
+                :multiple (list mode) :call)))

@@ -56,6 +56,10 @@ const coaltonImage = [
     kind: 'application', files: [...coaltonScripts, coaltonImageFile].map(file => `build/coalton/site/${file}`)},
   {file: `build/coalton/site/${coaltonImageFile}`, description: 'Coalton — compressed initialized compiler, standard library and runtime (included in total above)', kind: 'data'},
 ];
+const miricljImage = {file: 'build/miriclj/site/miriclj-image.wasm.gz', kind: 'wasm',
+  description: 'miriclj — initialized language, runtime and compiler (included in total above)'};
+const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
+  description: 'miriclj — standalone WASI Clojure REPL download'};
 const mcclimArtifacts = [
   {file: 'mcclim/', description: 'McCLIM — demonstrations page, scripts and reusable native Lisp image',
     kind: 'application', files: ['index.html', 'app.mjs', 'startup.lisp', 'miricl-loader.mjs', 'miricl-mcclim.wasm.gz']
@@ -76,7 +80,7 @@ const clysmArtifacts = [
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
 const artifactDefinitions = [...artifacts, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
+  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const number = value => value.toLocaleString('en-US');
@@ -139,10 +143,23 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       selectedCoalton = [application, {...archive, uncompressedBytes: snapshotBytes}];
     }
   }
+  let miricljArtifacts = [];
+  const miricljManifest = path.join(directory, 'build/miriclj/site/build.json');
+  if (selection !== 'lem' && fs.existsSync(miricljManifest)) {
+    const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
+    if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
+        assets.includes(path.basename(miricljWasi.file)) ||
+        !assets.every(name => typeof name === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(name)) ||
+        new Set(assets).size !== assets.length || assets.includes('build.json'))
+      throw new Error('Invalid miriclj site asset list.');
+    miricljArtifacts = [{file: 'miriclj/', kind: 'application',
+      description: 'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger',
+      files: [...assets, 'build.json'].map(name => 'build/miriclj/site/' + name)}, miricljImage, miricljWasi];
+  }
   const selected = selection === 'lem' ? [artifacts.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [...artifacts,
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
-      ...selectedCoalton,
+      ...selectedCoalton, ...miricljArtifacts,
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
@@ -186,13 +203,14 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   </tr>`;
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
   const rows = [
-    ['Runtime files', artifact => artifact.kind === 'wasm' && !/^(game-of-life|build\/(?:maxima|fricas|acl2|coalton|mcclim|lem))\//.test(artifact.file)],
+    ['Runtime files', artifact => artifact.kind === 'wasm' && !artifact.file.includes('/')],
     ['Standalone applications', artifact => artifact.kind === 'html'],
     ['Game of Life', artifact => artifact.file.startsWith('game-of-life/')],
     ['FriCAS', artifact => artifact.file === 'fricas/' || artifact.file.startsWith('build/fricas/')],
     ['Maxima', artifact => artifact.file === 'maxima/' || artifact.file.startsWith('build/maxima/')],
     [initializedAcl2 ? 'ACL2' : 'ACL2 (development preview)', artifact => artifact.file === 'acl2/' || artifact.file.startsWith('build/acl2/')],
     ['Coalton', artifact => artifact.file === 'coalton/' || artifact.file.startsWith('build/coalton/')],
+    ['miriclj', artifact => artifact.file === 'miriclj/' || artifact.file.startsWith('build/miriclj/')],
     ['Clysm', artifact => artifact.file === 'clysm/' || artifact.file.startsWith('build/clysm/')],
     ['LEM', artifact => artifact.file === 'lem/' || artifact.file.startsWith('build/lem/')],
     ['McCLIM', artifact => artifact.file === 'mcclim/' || artifact.file.startsWith('build/mcclim/')],
@@ -220,6 +238,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     '@@ACL2@@': report.artifacts.some(artifact => artifact.file === 'acl2/')
       ? `<a href="acl2/">${initializedAcl2 ? 'ACL2' : 'ACL2 preview'}</a>` : '',
     '@@COALTON@@': report.artifacts.some(artifact => artifact.file === 'coalton/') ? '<a href="coalton/">Lisp + Coalton REPL</a>' : '',
+    '@@MIRICLJ@@': report.artifacts.some(a => a.file === 'miriclj/') ? '<a href="miriclj/">miriclj Clojure REPL</a>' : '',
     '@@LEM@@': report.artifacts.some(artifact => artifact.file === 'lem/') ? '<a href="lem/">LEM Lisp editor</a>' : '',
     '@@MCCLIM@@': report.artifacts.some(artifact => artifact.file === 'mcclim/') ? '<a href="mcclim/">McCLIM</a>' : '',
     '@@REPL@@': escape(replPage), '@@JSON@@': escape(jsonPage)};

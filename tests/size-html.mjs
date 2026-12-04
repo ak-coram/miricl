@@ -144,10 +144,27 @@ try {
       fs.rmSync(file);
     }
   }
+  const miricljSite = path.join(directory, 'build/miriclj/site');
+  fs.mkdirSync(miricljSite, {recursive: true});
+  const languageAssets = ['index.html', 'miriclj-image.wasm.gz'];
+  fs.writeFileSync(path.join(miricljSite, 'index.html'), '<p>miriclj</p>');
+  for (const asset of languageAssets.slice(1))
+    fs.writeFileSync(path.join(miricljSite, asset), gzipSync(repeatedSections));
+  const wasiArtifact = 'build/miriclj/site/miriclj-repl.wasm';
+  const wasiCommand = path.join(directory, wasiArtifact);
+  fs.writeFileSync(wasiCommand, Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
+  fs.writeFileSync(path.join(miricljSite, 'build.json'), JSON.stringify({assets: languageAssets}));
   const hostile = '</dd><script>globalThis.injected=true</script><img src=x onerror="globalThis.injected=true"> & λ🙂';
   const report = collectImageSizes(directory, {generatedAt: '2026-11-05T12:00:00.000Z',
     commit: hostile, runURL: 'https://example.com/run?a=1&b=2'});
   checkMeasurements(report, directory);
+  const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
+  assert.deepEqual(new Set(miriclj.files.map(file => path.basename(file.file))),
+    new Set([...languageAssets, 'build.json']));
+  const wasi = report.artifacts.find(artifact => artifact.file === wasiArtifact);
+  assert.equal(wasi.kind, 'wasm');
+  assert.equal(wasi.rawBytes, fs.statSync(wasiCommand).size);
+  assert.match(renderImageSizes(report), /href="miriclj\/"/);
   const lem = report.artifacts.find(artifact => artifact.file === 'lem/');
   assert.ok(lem.files.some(file => file.file.endsWith('/miricl-lem.wasm.gz')));
   assert.ok(!lem.files.some(file => file.file.endsWith('/miricl.wasm.gz')), 'The embedded compiler is counted once');

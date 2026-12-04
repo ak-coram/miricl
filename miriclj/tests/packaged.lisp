@@ -1,0 +1,67 @@
+(in-package :miriclj)
+
+(defun check-packaged-fset-map ()
+  (let* ((map (fset2:with (empty-map-storage) 41 42))
+         (iterator (fset2:fun-iterator map)))
+    (assert (eql 42 (fset2:lookup map 41)))
+    (multiple-value-bind (key value) (fset2:at-index map 0)
+      (assert (and (eql key 41) (eql value 42))))
+    (multiple-value-bind (key value) (funcall iterator :first)
+      (assert (and (eql key 41) (eql value 42))))
+    ;; The generic entry dispatches through the runtime. Inspect its applicable
+    ;; method bodies and the actual closure returned by FSet for iteration.
+    (assert (plusp (or (miricl-compiler::compiler-primitive 26 iterator) 0)))
+    (dolist (generic (list #'fset2:lookup #'fset2:at-index))
+      (let ((methods (compute-applicable-methods generic (list map 0))))
+        (assert methods)
+        (dolist (method methods)
+          (assert (plusp (or (miricl-compiler::compiler-primitive
+                              26 (miricl-mop:method-function method)) 0))))))))
+
+(defun check-packaged-core-worker ()
+  ;; A Clojure function's Var holds a frontend dispatch wrapper. JUXT itself
+  ;; creates a Clojure closure. Observe the arity worker it gives the wrapper.
+  (let ((dispatch (symbol-function 'dispatch-function))
+        (workers nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'dispatch-function)
+                 (lambda (name &rest entries)
+                   (dolist (entry entries) (push (third entry) workers))
+                   (apply dispatch name entries)))
+           (let ((closure (invoke-value (read-var "clojure.core/juxt")
+                                        (read-var "clojure.core/inc"))))
+             (assert (equal "[42]" (pr-value (invoke-value closure 41))))))
+      (setf (symbol-function 'dispatch-function) dispatch))
+    (assert workers)
+    (dolist (worker workers)
+      (assert (plusp (or (miricl-compiler::compiler-primitive 26 worker) 0))))))
+
+(defun check-packaged-calls (mode)
+  (check-packaged-core-worker)
+  (check-packaged-fset-map)
+  ;; EVAL-SOURCE and READ-FORM come from different files in the implementation
+  ;; block. Exercise its installed caller with a different global binding.
+  (let ((reader (symbol-function 'read-form))
+        (replacement (lambda (stream) (declare (ignore stream)) nil)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'read-form) replacement)
+           (assert (null (funcall (symbol-function 'read-form) nil)))
+           (assert (eql 42 (eval-source "(inc 41)" :mode mode))))
+      (setf (symbol-function 'read-form) reader)))
+  ;; The packaged Clojure library calls through the current Var root, even
+  ;; from a closure created before rebinding it.
+  (let* ((var (var-at "miriclj.internal/invoke-row"))
+         (saved (clj-var-root var))
+         (closure (eval-source "(juxt inc)" :mode mode)))
+    (flet ((result () (pr-value (invoke-value closure 41))))
+      (assert (equal "[42]" (result)))
+      (unwind-protect
+           (progn
+             (setf (clj-var-root var)
+                   (lambda (function args) (declare (ignore function args)) 17))
+             (assert (equal "[17]" (result))))
+        (setf (clj-var-root var) saved))
+      (assert (equal "[42]" (result)))))
+  :packaged-calls-passed)

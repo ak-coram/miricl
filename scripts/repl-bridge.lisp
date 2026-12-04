@@ -2,6 +2,23 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+(defun repl-console-imports-wat ()
+  (let ((wat #@(imports
+    (import "wasi:cli/stdin@0.3.0" (instance $console-stdin
+      (type $error-def (enum "io" "illegal-byte-sequence" "pipe"))
+      (export "error-code" (type $error (eq $error-def)))
+      (type $result (result (error $error))) (type $status (future $result))
+      (type $bytes (stream u8)) (type $pair (tuple $bytes $status))
+      (export "read-via-stream" (func (result $pair)))))
+    (import "wasi:cli/stdout@0.3.0" (instance $console-stdout
+      (type $error-def (enum "io" "illegal-byte-sequence" "pipe"))
+      (export "error-code" (type $error (eq $error-def)))
+      (type $result (result (error $error))) (type $status (future $result)) (type $bytes (stream u8))
+      (export "write-via-stream" (func (param "data" $bytes) (result $status)))))
+    (import "wasi:cli/exit@0.3.0" (instance $cli-exit
+      (type $status (result)) (export "exit" (func (param "status" $status))))))))
+    (wat-fragment (subseq wat 9 (1- (length wat))))))
+
 (defun repl-bridge-wat (&key (tcp-port 4005) (websocket-port 4006) core-only)
   (dolist (port (list tcp-port websocket-port))
     (check-type port (integer 1 65535)))
@@ -56,19 +73,7 @@
     (type $io-result (result (error $error)))
     (type $status (future $io-result))
     ,(repl-http-imports-wat)
-    (import "wasi:cli/stdin@0.3.0" (instance $console-stdin
-      (type $error-def (enum "io" "illegal-byte-sequence" "pipe"))
-      (export "error-code" (type $error (eq $error-def)))
-      (type $result (result (error $error))) (type $status (future $result))
-      (type $bytes (stream u8)) (type $pair (tuple $bytes $status))
-      (export "read-via-stream" (func (result $pair)))))
-    (import "wasi:cli/stdout@0.3.0" (instance $console-stdout
-      (type $error-def (enum "io" "illegal-byte-sequence" "pipe"))
-      (export "error-code" (type $error (eq $error-def)))
-      (type $result (result (error $error))) (type $status (future $result)) (type $bytes (stream u8))
-      (export "write-via-stream" (func (param "data" $bytes) (result $status)))))
-    (import "wasi:cli/exit@0.3.0" (instance $cli-exit
-      (type $status (result)) (export "exit" (func (param "status" $status)))))
+    ,(repl-console-imports-wat)
     ;; Instantiate memory first, so canonical imports and the core share it.
     (core module $storage
       (memory (export "memory") 324)

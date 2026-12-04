@@ -1,0 +1,185 @@
+;;;; EDN reads data directly. Options belong to the individual source reader
+;;;; so a tag function can recursively read EDN or submit ordinary Clojure.
+(in-package #:miriclj)
+
+(defun parse-uuid-value (text)
+  (require-text text)
+  (when (and (stringp text) (= 36 (length text))
+             (loop for i below 36 for c = (char text i) always
+               (if (member i '(8 13 18 23)) (char= c #\-)
+                   (and (< (char-code c) 128) (digit-char-p c 16)))))
+    (make-clj-uuid (string-downcase text))))
+
+(defun uuid-order (a b)
+  ;; UUID.compareTo orders the two halves as signed 64-bit integers.
+  (loop for start in '(0 19) for end in '(18 36)
+        for negative-a = (>= (digit-char-p (char a start) 16) 8)
+        for negative-b = (>= (digit-char-p (char b start) 16) 8) do
+    (unless (eq negative-a negative-b) (return (if negative-a :less :greater)))
+    (loop for i from start below end
+          unless (char= (char a i) (char b i)) do
+            (return-from uuid-order (if (char< (char a i) (char b i)) :less :greater)))
+    finally (return :equal)))
+
+(defcore "parse-uuid" (1 1) (text) (parse-uuid-value text))
+(defcore "uuid?" (1 1) (x) (clj-bool (clj-uuid-p x)))
+(defcore "random-uuid" (0 0) ()
+  (let ((text (make-string 36)))
+    (dotimes (i 36)
+      (setf (char text i)
+            (cond ((member i '(8 13 18 23)) #\-)
+                  ((= i 14) #\4)
+                  ((= i 19) (char "89ab" (random 4)))
+                  (t (char "0123456789abcdef" (random 16))))))
+    (make-clj-uuid text)))
+
+(defun month-length (year month)
+  (case month
+    (2 (if (and (zerop (mod year 4)) (or (plusp (mod year 100)) (zerop (mod year 400)))) 29 28))
+    ((4 6 9 11) 30)
+    (t 31)))
+
+(defun instant-day (year month day)
+  ;; Number the days from March so February ends each leap-year cycle.
+  ;; java.util.Date's reader uses the Julian calendar before 1582-10-15.
+  (let ((y (if (< month 3) (1- year) year))
+        (m (mod (- month 3) 12)))
+    (+ (* 365 y) (floor y 4) (floor (+ (* 153 m) 2) 5) (1- day) -719468
+       (if (or (< year 1582) (and (= year 1582) (or (< month 10) (and (= month 10) (< day 15)))))
+           -2 (- (floor y 400) (floor y 100))))))
+
+(defun parse-instant-value (r text)
+  (unless (stringp text) (reader-issue r :reader "#inst requires a timestamp string"))
+  (let ((pos 0) (end (length text)) (month 1) (day 1) (hour 0) (minute 0) (second 0)
+        (fraction 0) (offset 0))
+    (labels ((invalid () (reader-issue r :reader "Invalid #inst timestamp ~S" text))
+             (digit-at () (and (< pos end) (<= 48 (char-code (char text pos)) 57)
+                               (- (char-code (char text pos)) 48)))
+             (digits (count)
+               (loop with n = 0 repeat count for digit = (digit-at) do
+                 (unless digit (invalid)) (incf pos) (setf n (+ (* n 10) digit))
+                 finally (return n)))
+             (take (c) (when (and (< pos end) (char= (char text pos) c)) (incf pos))))
+      (let ((year (digits 4)))
+        (when (take #\-)
+          (setf month (digits 2))
+          (when (take #\-)
+            (setf day (digits 2))
+            (when (take #\T)
+              (setf hour (digits 2))
+              (when (take #\:)
+                (setf minute (digits 2))
+                (when (take #\:)
+                  (setf second (digits 2))
+                  (when (take #\.)
+                    (unless (digit-at) (invalid))
+                    (loop for factor = 100 then (floor factor 10) for d = (digit-at) while d
+                          do (incf fraction (* factor d)) (incf pos))))))))
+        (unless (take #\Z)
+          (let ((sign (cond ((take #\+) 1) ((take #\-) -1))))
+            (when sign
+              (let ((hours (digits 2)))
+                (unless (take #\:) (invalid))
+                (let ((minutes (digits 2)))
+                  (unless (and (< hours 24) (< minutes 60)) (invalid))
+                  (setf offset (* sign (+ (* hours 60) minutes))))))))
+        (unless (and (= pos end) (<= 1 month 12) (<= 1 day (month-length year month))
+                     (< hour 24) (< minute 60) (<= second (if (= minute 59) 60 59)))
+          (invalid))
+        (make-clj-instant (+ (* (instant-day year month day) 86400000)
+                             (* (+ (* hour 60) minute (- offset)) 60000) (* second 1000) fraction))))))
+
+(defun write-instant (value stream tagged)
+  (multiple-value-bind (days time) (floor (clj-instant-millis value) 86400000)
+    ;; Offsets can carry a four-digit input year across either end of its range.
+    (let ((year (floor (* days 400) 146097)) (month 1))
+      (incf year 1970)
+      (loop while (> (instant-day year 1 1) days) do (decf year))
+      (loop while (<= (instant-day (1+ year) 1 1) days) do (incf year))
+      (loop while (and (< month 12) (<= (instant-day year (1+ month) 1) days)) do (incf month))
+      (let ((day (1+ (- days (instant-day year month 1))))
+            (hour (floor time 3600000)) (minute (mod (floor time 60000) 60))
+            (second (mod (floor time 1000) 60)))
+        (when (and (= year 1582) (= month 10) (>= day 5)) (incf day 10))
+        (when (<= year 0) (setf year (- 1 year)))
+        (if tagged
+            (format stream "#inst \"~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0D.~3,'0D-00:00\""
+                    year month day hour minute second (mod time 1000))
+            (format stream "~A ~A ~2,'0D ~2,'0D:~2,'0D:~2,'0D UTC ~D"
+                    (nth (mod (+ days 4) 7) '("Sun" "Mon" "Tue" "Wed" "Thu" "Fri" "Sat"))
+                    (nth (1- month) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
+                    day hour minute second year))))))
+
+(defcore "inst?" (1 1) (x) (clj-bool (clj-instant-p x)))
+(defcore "inst-ms" (1 1) (x)
+  (unless (clj-instant-p x) (raise-clj :type "Expected an instant"))
+  (clj-instant-millis x))
+
+(defun read-tagged-value (r name body)
+  (let* ((opts (source-reader-options r))
+         (tag (%name :symbol name))
+         (handler (value-get (value-get opts (keyword-value "readers")) tag)))
+    (cond (handler (invoke-value handler body))
+          ((string= name "uuid")
+           (or (and (stringp body) (parse-uuid-value body)) (reader-issue r :reader "Expected a UUID string")))
+          ((string= name "inst") (parse-instant-value r body))
+          ((value-get opts (keyword-value "default"))
+           (invoke-value (value-get opts (keyword-value "default")) tag body))
+          (t (reader-issue r :reader "No reader for tag ~A" name)))))
+
+(defun read-edn-meta (r)
+  (let* ((spec (quoted-value (required-form r)))
+         (meta (cond ((map-value-p spec) spec)
+                     ((and (named-value-p spec) (eq :keyword (named-value-kind spec))) (make-data :map (list spec t)))
+                     ((or (clj-string-p spec) (named-value-p spec)) (make-data :map (list (keyword-value "tag") spec)))
+                     (t (reader-issue r :reader "Expected metadata map, symbol, string or keyword"))))
+         (target (required-form r))
+         (value (quoted-value target))
+         (previous (value-meta value)))
+    (derived-form target :literal (with-value-meta value (if previous (conj-one previous meta) meta)))))
+
+(defun read-namespaced-map (r origin)
+  (let ((auto (eql (peek-source r) #\:)))
+    (when auto
+      (when (eq (source-reader-mode r) :edn) (reader-issue r :reader "Auto-resolved map namespace in EDN"))
+      (take-source r))
+    (skip-space r)
+    (let* ((name (token-text r (source-reader-index r)))
+           (owner (if auto
+                      (if (zerop (length name)) *current-namespace*
+                          (gethash (qualified-name *current-namespace* name) *namespace-aliases*))
+                      name)))
+      (unless (and owner (or (and auto (zerop (length name)))
+                             (and (valid-name-p name) (not (find #\/ name))
+                                  (eq (form-kind (parse-atom r origin name)) :symbol))))
+        (reader-issue r :reader "Invalid map namespace ~S" name))
+      (skip-space r)
+      (unless (eql (take-source r) #\{) (reader-issue r :reader "Namespaced map requires a map"))
+      (let ((items (read-delimited r #\})))
+        (when (oddp (length items)) (reader-issue r :reader "Map literal requires an even number of forms"))
+        (loop for pair on items by #'cddr for k = (car pair)
+              when (member (form-kind k) '(:symbol :keyword :literal)) do
+          (let ((id (quoted-value k)))
+            (when (named-value-p id)
+              (let* ((slash (named-value-separator id)) (text (named-value-text id))
+                     (new (cond ((null slash) (qualified-name owner text))
+                                ((and (= slash 1) (char= (char text 0) #\_)) (subseq text 2)))))
+                (when new (setf (car pair) (derived-form k (named-value-kind id) new (value-meta id))))))))
+        (derived-form origin :map items)))))
+
+(defun read-edn-string (text options explicit)
+  (when (clj-nil-p text) (return-from read-edn-string nil))
+  (unless (stringp text) (raise-clj :type "EDN input must be a string"))
+  (unless (or (null options) (map-value-p options)) (raise-clj :type "EDN options must be a map"))
+  (let* ((r (make-source-reader text "<edn>" :edn options)) (form (read-form r)))
+    (if form (quoted-value form)
+        (multiple-value-bind (eof present) (value-lookup options (keyword-value "eof"))
+          (when (and explicit (not present)) (reader-issue r :incomplete "End of EDN input"))
+          eof))))
+
+(install-var "clojure.edn" "read-string"
+  (lambda (&rest args)
+    (case (length args)
+      (1 (read-edn-string (first args) nil nil))
+      (2 (read-edn-string (second args) (first args) t))
+      (t (raise-clj :arity "read-string takes a string and an optional options map")))))

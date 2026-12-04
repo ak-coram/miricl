@@ -1,0 +1,63 @@
+(in-package :miriclj)
+
+(defun check-types (mode)
+  (labels ((evaluate (text) (eval-source text :mode mode :file "types.clj"))
+           (check (text expected)
+             (let ((actual (pr-value (evaluate text))))
+               (unless (equal actual expected) (error "~A returned ~A, expected ~A" text actual expected))))
+           (reject (text)
+             (unless (handler-case (progn (evaluate text) nil) (clj-error () t))
+               (error "~A should signal a miriclj condition" text))))
+    (evaluate "(def b (->Box 42)) (def holder b)")
+    (check "(let [cmp (reify java.util.Comparator (compare [_ a b] (compare b a)))
+                  s (sorted-set-by cmp 1 4 2)]
+              [(instance? java.util.Comparator cmp) (vec s) (vec (sort cmp [1 2 4]))])"
+           "[true [4 2 1] [4 2 1]]")
+    (evaluate "(deftype Ranked [n] Comparable (compareTo [_ other] (compare n (.-n other))))")
+    (check "(let [a (->Ranked 1) b (->Ranked 2)]
+              [(instance? Comparable a) (neg? (compare a b))
+               (identical? b (first (rseq (sorted-set a b))))])"
+           "[true true true]")
+    (check "[(holder :value) (apply #'holder [:value]) (ifn? holder) (fn? holder)]" "[42 42 true false]")
+    (evaluate "(deftype DistinctLookup [v] clojure.lang.ILookup (valAt [_ k] [:two k v]) (valAt [_ k d] [:three k d v]))")
+    (check "(let [x (->DistinctLookup 7)] [(get x :k) (get x :k nil) (:k x) (:k x nil) ('k x)])"
+           "[[:two :k 7] [:three :k nil 7] [:two :k 7] [:three :k nil 7] [:two k 7]]")
+    (evaluate "(defprotocol Measure (measure [x] [x factor]))")
+    (evaluate "(deftype Amount [n] Measure (measure [_] n) (measure [_ factor] (* n factor)))")
+    (check "(let [a (->Amount 5)] [(measure a) (measure a 3)])" "[5 15]")
+    (check "(def held-amount (->Amount 7))
+            (def old-factory ->Amount)
+            (deftype Amount [x y] Measure (measure [_] y))
+            [(measure held-amount) (measure (old-factory 8)) (measure (->Amount 1 9))]"
+           "[7 8 9]")
+    (check "(deftype Packed [] clojure.lang.IFn
+              (invoke [this a b c d e f g h i j k l m n o p q r s t tail]
+                [(first tail) (count tail)]))
+            ((->Packed) 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)"
+           "[21 2]")
+    (reject "(deftype Broken [x x])")
+    (reject "(deftype Broken [x] Measure (unknown-method [_] x))")
+    (reject "(measure held-amount 1 2)")
+    (reject "(b 1 2)")
+    (check "[(label b) (b :value)]" "[:box 42]")
+    (evaluate "(defprotocol Inspectable :extend-via-metadata true (inspect-item [x]))
+               (defrecord Parcel [x]) (def saved-parcel (->Parcel nil))
+               (extend-type Parcel Inspectable (inspect-item [_] :old))
+               (def retained-inspect inspect-item)")
+    (check "(let [copy (with-meta (map->Parcel {}) {`inspect-item (fn [_] :per-value)})
+                  index (hash-map saved-parcel :found)]
+              [(inspect-item saved-parcel) (inspect-item copy) (get index copy)
+               (contains? copy :x) (val (find copy :x)) (count (conj #{} copy saved-parcel))])"
+           "[:old :per-value :found true nil 1]")
+    (evaluate "(extend-type Parcel Inspectable (inspect-item [_] :new))")
+    (reject "(extend Parcel Inspectable {:inspect-item 42})")
+    (check "[(retained-inspect saved-parcel) (inspect-item saved-parcel) (satisfies? Inspectable saved-parcel)]"
+           "[:old :new true]")
+    (evaluate "(def make-inspector (fn [value] (reify Inspectable (inspect-item [_] value))))")
+    (check "(let [a (make-inspector :a) b (make-inspector :b)]
+              [(inspect-item a) (inspect-item b) (inspect-item (with-meta a {:copy true}))])"
+           "[:a :b :a]")
+    (evaluate "(defrecord Parcel [x])")
+    (check "[(instance? Parcel saved-parcel) (= saved-parcel (->Parcel nil)) (inspect-item saved-parcel)]"
+           "[false false :new]")
+    :types-passed))

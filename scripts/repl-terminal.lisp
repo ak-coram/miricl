@@ -35,7 +35,7 @@
       (call_indirect (type $fd) (local.get 0) (local.get 1) (local.get 2) (local.get 3) (i32.const 4))))))
     (wat-fragment (subseq wat 11 (1- (length wat))))))
 
-(defun repl-terminal-instance-wat ()
+(defun repl-terminal-instance-wat (&optional application)
   (let ((wat #@(component
     (alias core export $storage "fd_read" (core func $fd-read))
     (alias core export $storage "fd_write" (core func $fd-write))
@@ -48,7 +48,8 @@
         (export "random_get" (func $random-get)) (export "clock_time_get" (func $clock-time-get))
         (export "poll_oneoff" (func $poll-oneoff))))))
     (alias core export $interpreter "memory" (core memory $terminal-memory))
-    (alias core export $interpreter "_start" (core func $native-start))
+    ,(if application application
+       (wat-fragment #@(alias core export $interpreter "_start" (core func $native-start))))
     (alias core export $storage "terminal-functions" (core table $terminal-functions))
     (core func $terminal-stdin (canon lower (func $console-stdin "read-via-stream") (memory $memory)))
     (core func $terminal-stdout (canon lower (func $console-stdout "write-via-stream")))

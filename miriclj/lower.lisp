@@ -1,0 +1,833 @@
+;;;; Lower positioned Clojure forms directly into the guest compiler's object HIR.
+(in-package :miriclj)
+
+(defstruct unbound-root qualified-name)
+(defstruct clj-var qualified-name root macro-p dynamic-p (state (make-reference-state)))
+(defvar *var-bindings* nil)
+(defvar *conveyed-bindings* nil)
+(defstruct (clj-namespace (:constructor new-namespace (name))) name meta)
+(defvar *vars* (make-hash-table :test 'equal))
+(defvar *namespaces* (make-hash-table :test 'equal))
+(defvar *namespace-aliases* (make-hash-table :test 'equal))
+(defvar *namespace-refers* (make-hash-table :test 'equal))
+(defvar *current-namespace* "user")
+(defvar *expand-hook* nil)
+(defvar *pending-names* nil)
+(defvar *predeclared-vars* nil)
+(defvar *pending-protocols* nil)
+(defvar *pending-class-names* nil)
+(defvar *expansion-depth* 0)
+(defvar *macro-expansions-left* 4096)
+(defvar *recurrence* nil)
+(defvar *definition-name* nil)
+(defvar *evaluation-mode* nil)
+(defvar *evaluation-depth* 0)
+
+(defmacro with-evaluation-depth (&body body)
+  `(let ((*evaluation-depth* (1+ *evaluation-depth*)))
+     (when (> *evaluation-depth* 32)
+       (raise-clj :compile "Nested eval or macro expansion limit exceeded"))
+     ,@body))
+
+(defun intern-namespace (name)
+  (or (gethash name *namespaces*)
+      (setf (gethash name *namespaces*) (new-namespace (%name :symbol name)))))
+
+(intern-namespace "user")
+
+(defun qualified-name (namespace name) (concatenate 'string namespace "/" name))
+
+(defun predeclare-var (qualified)
+  (pushnew qualified *pending-names* :test #'equal)
+  (pushnew qualified *predeclared-vars* :test #'equal))
+
+(defun intern-var (qualified)
+  (or (gethash qualified *vars*)
+      (progn
+        (intern-namespace (subseq qualified 0 (position #\/ qualified)))
+        (setf (gethash qualified *vars*)
+              (make-clj-var :qualified-name qualified
+                            :root (make-unbound-root :qualified-name qualified))))))
+
+(defun install-qualified-var (qualified value &optional macro-p)
+  (bind-var-root (intern-var qualified) value macro-p))
+
+(defun install-var (namespace name value)
+  (install-qualified-var (qualified-name namespace name) value))
+
+(defun core-var (name)
+  (let ((qualified (qualified-name "clojure.core" name)))
+    (or (gethash qualified *vars*)
+        (let ((function (core-function name)))
+          (when function (install-qualified-var qualified function))))))
+
+(defun resolve-qualified (name &optional (namespace *current-namespace*))
+  (let ((slash (and (> (length name) 1) (position #\/ name))))
+    (if slash
+        (let ((prefix (subseq name 0 slash)) (tail (subseq name (1+ slash))))
+          (let ((owner (or (gethash (qualified-name namespace prefix) *namespace-aliases*) prefix)))
+            (when (string= owner "clojure.core") (core-var tail))
+            (qualified-name owner tail)))
+        (let ((local (qualified-name namespace name)))
+          (cond ((or (gethash local *vars*) (member local *pending-names* :test #'equal)) local)
+                ((gethash local *namespace-refers*))
+                ((core-var name) (qualified-name "clojure.core" name))
+                (t local))))))
+
+(defun var-at (qualified)
+  (or (gethash qualified *vars*) (raise-clj :resolution "Unbound Var ~A" qualified)))
+
+(defun require-var (value)
+  (unless (clj-var-p value) (raise-clj :type "Expected a Var"))
+  value)
+
+(defun var-value (var)
+  (let ((binding (and *var-bindings* (assoc var *var-bindings*))))
+    (if binding (cdr binding) (clj-var-root var))))
+
+(defun read-var (qualified) (var-value (var-at qualified)))
+
+(defun current-math-context ()
+  ;; The reader also accepts decimals while the core library is bootstrapping.
+  (let ((var (gethash "clojure.core/*math-context*" *vars*)))
+    (when var (var-value var))))
+
+(defun require-symbol-text (symbol)
+  (unless (and (named-value-p symbol) (eq :symbol (named-value-kind symbol)))
+    (raise-clj :type "Expected a symbol"))
+  (named-value-text symbol))
+
+(defun namespace-object (designator)
+  (if (clj-namespace-p designator) designator
+      (let ((name (require-symbol-text designator)))
+        (or (gethash name *namespaces*) (raise-clj :resolution "No such namespace ~A" name)))))
+
+(defcore "find-ns" (1 1) (name) (gethash (require-symbol-text name) *namespaces*))
+(defcore "create-ns" (1 1) (name) (intern-namespace (require-symbol-text name)))
+(defcore "the-ns" (1 1) (name) (namespace-object name))
+(defcore "ns-name" (1 1) (ns) (clj-namespace-name (namespace-object ns)))
+(defcore "var?" (1 1) (value) (clj-bool (clj-var-p value)))
+(defcore "var-get" (1 1) (var) (var-value (require-var var)))
+
+(defcore "intern" (2 3) (ns name &optional (value nil supplied))
+  (let* ((owner (clj-namespace-name (namespace-object ns))) (text (require-symbol-text name)))
+    (when (named-value-separator name) (raise-clj :argument "Cannot intern a namespace-qualified symbol"))
+    (let ((var (intern-var (qualified-name (named-value-text owner) text))))
+      (when supplied (bind-var-root var value nil))
+      (when (value-meta name) (setf (reference-state-meta (clj-var-state var)) (value-meta name)))
+      var)))
+
+(defun resolved-var (namespace env symbol)
+  (let ((name (require-symbol-text symbol)))
+    (unless (or (and env (nth-value 1 (value-lookup env symbol)))
+                (not (eql (named-value-separator symbol) (namespace-separator name))))
+      (gethash (resolve-qualified name namespace) *vars*))))
+
+(defcore "resolve" (1 2) (arg &optional (symbol nil supplied))
+  (resolved-var *current-namespace* (when supplied arg) (if supplied symbol arg)))
+
+(defcore "ns-resolve" (2 3) (ns arg &optional (symbol nil supplied))
+  (resolved-var (named-value-text (clj-namespace-name (namespace-object ns)))
+                (when supplied arg) (if supplied symbol arg)))
+
+(defun var-metadata (var)
+  (let* ((qualified (clj-var-qualified-name var)) (slash (position #\/ qualified))
+         (meta (assoc-pair (reference-state-meta (clj-var-state var)) (keyword-value "ns")
+                           (intern-namespace (subseq qualified 0 slash)))))
+    (setf meta (assoc-pair meta (keyword-value "name") (%name :symbol (subseq qualified (1+ slash)))))
+    (if (clj-var-macro-p var) (assoc-pair meta (keyword-value "macro") t) meta)))
+
+(defcore "bound?" (0 nil) (&rest vars)
+  (dolist (var vars t)
+    (require-var var)
+    (unless (or (not (unbound-root-p (clj-var-root var))) (assoc var *var-bindings*))
+      (return :false))))
+
+(defcore "thread-bound?" (0 nil) (&rest vars)
+  (clj-bool (every (lambda (var) (assoc (require-var var) *var-bindings*)) vars)))
+
+(defun set-bound-var (var value)
+  (require-var var)
+  (validate-reference (reference-state-validator (clj-var-state var)) value)
+  (let ((binding (assoc var *var-bindings*)))
+    (unless binding (raise-clj :state "No thread binding for ~A" (clj-var-qualified-name var)))
+    (when (member binding *conveyed-bindings* :test #'eq)
+      (raise-clj :state "Cannot set ~A from a different thread" (clj-var-qualified-name var)))
+    (setf (cdr binding) value)))
+
+(defcore "var-set" (2 2) (var value) (set-bound-var var value))
+
+(defun binding-pairs (map)
+  (unless (map-value-p map) (raise-clj :type "Expected a map of Vars to values"))
+  (loop for cursor = (seq-value map) then (seq-next cursor) while cursor
+        for entry = (seq-first cursor) collect (cons (require-var (entry-part entry 0)) (entry-part entry 1))))
+
+(defun call-with-var-bindings (pairs thunk)
+  ;; Each entry is a fresh mutable cell. Outer cells stay live through nested
+  ;; bindings of other Vars. Validators run in the calling environment.
+  (dolist (pair pairs)
+    (let ((var (car pair)))
+      (unless (clj-var-dynamic-p var)
+        (raise-clj :state "Cannot dynamically bind non-dynamic Var ~A" (clj-var-qualified-name var)))
+      (validate-reference (reference-state-validator (clj-var-state var)) (cdr pair))))
+  (let ((*var-bindings* (append pairs *var-bindings*))) (invoke-value thunk)))
+
+(defun invoke-with-bindings (map thunk)
+  (call-with-var-bindings (binding-pairs map) thunk))
+
+(defcore "get-thread-bindings" (0 0) ()
+  (loop with map = (%collection :map #()) for (var . value) in (reverse *var-bindings*)
+        do (setf map (assoc-pair map var value)) finally (return map)))
+
+(defcore "with-redefs-fn" (2 2) (map thunk)
+  (let* ((pairs (binding-pairs map))
+         (saved (loop for (var) in pairs collect (cons var (clj-var-root var)))))
+    (unwind-protect
+         (progn
+           (dolist (pair pairs) (bind-var-root (car pair) (cdr pair) nil))
+           (invoke-value thunk))
+      (dolist (pair saved) (bind-var-root (car pair) (cdr pair) nil)))))
+
+(defun compile-error-at (form message &rest arguments)
+  (raise-clj :compile "~A:~D:~D: ~A" (form-file form) (form-line form) (form-column form)
+             (apply #'format nil message arguments)))
+
+(defun token-is (form kind spelling)
+  (and form (eq (form-kind form) kind) (equal (form-value form) spelling)))
+
+(defun operator-name (form)
+  (when (and (eq (form-kind form) :list) (form-value form))
+    (let ((operator (first (form-value form))))
+      (when (eq (form-kind operator) :symbol) (form-value operator)))))
+
+(defun symbol-key (name) (intern name (find-package :miriclj.user)))
+
+(defun binding-name (form)
+  (unless (and (eq (form-kind form) :symbol) (not (find #\/ (form-value form))))
+    (compile-error-at form "Expected an unqualified binding name"))
+  (symbol-key (form-value form)))
+
+(defun check-arity (form args minimum &optional (maximum minimum))
+  (unless (and (>= (length args) minimum) (or (null maximum) (<= (length args) maximum)))
+    (compile-error-at form "Wrong number of operands for ~A" (operator-name form))))
+
+(defun check-var-access (var form)
+  (when var
+    (let* ((qualified (clj-var-qualified-name var))
+           (meta (reference-state-meta (clj-var-state var))))
+      (when (and meta (truthy-p (value-get meta (keyword-value "private")))
+                 (not (string= *current-namespace* qualified :end2 (position #\/ qualified))))
+        (compile-error-at form "Var ~A is private" qualified)))))
+
+(defun known-name (form &optional var-quote)
+  (unless (eq (form-kind form) :symbol) (compile-error-at form "Expected a Var name"))
+  (let ((qualified (resolve-qualified (form-value form))))
+    (unless (or (gethash qualified *vars*) (member qualified *pending-names* :test #'equal))
+      (compile-error-at form "Unable to resolve ~A" (form-value form)))
+    (unless var-quote (check-var-access (gethash qualified *vars*) form))
+    qualified))
+
+(defun constant-hir (value) (miriclj.hir::hir-constant value))
+(defun named-hir (name &rest args) (miriclj.hir::call-named name args))
+
+(defun exprs (forms environment)
+  (mapcar (lambda (form) (lower-expression form environment nil)) forms))
+
+(defun lower-body (forms environment tail)
+  (let ((result nil))
+    (loop for rest on forms do
+      (setq result (lower-expression (car rest) environment (and tail (null (cdr rest))))))
+    (if forms result (constant-hir nil))))
+
+(defun emit-data (kind values)
+  (named-hir 'make-data (constant-hir kind) (miriclj.hir::call-named 'list values)))
+
+(defcore "seq-to-map-for-destructuring" (1 1) (value)
+  (let* ((cursor (seq-value value)) (second (seq-next cursor)) (pairs nil))
+    (cond ((null cursor) (%collection :map #()))
+          ((null second) (seq-first cursor))
+          (t (loop while cursor do
+               (let ((key (seq-first cursor)))
+                 (if second
+                     (progn (push key pairs) (push (seq-first second) pairs))
+                     ;; A trailing map (or map entry) is conjoined after all
+                     ;; explicit pairs, so its values win on duplicate keys.
+                     (loop for entry in (data-items (conj-one (%collection :map #()) key)) do
+                       (push (entry-part entry 0) pairs) (push (entry-part entry 1) pairs))))
+               (setf cursor (seq-next second) second (seq-next cursor)))
+             (array-map-from-pairs (nreverse pairs))))))
+
+(defun binding-call (name &rest args)
+  (make-data :list (cons (%name :symbol name) args)))
+
+(defun binding-temp (prefix)
+  (%name :symbol (symbol-name (gensym prefix))))
+
+(defun binding-short-name (name)
+  (subseq (named-value-text name) (1+ (or (named-value-separator name) -1))))
+
+(defun binding-symbol-p (value)
+  (and (named-value-p value) (eq :symbol (named-value-kind value))))
+
+(defun map-binding-entries (pattern origin)
+  (let ((entries (without-keys pattern (list (keyword-value "as") (keyword-value "or")) :map)))
+    (dolist (entry (data-items pattern))
+      (let* ((key (entry-part entry 0))
+             (directive (and (named-value-p key) (eq :keyword (named-value-kind key))
+                             (binding-short-name key))))
+        (when (member directive '("keys" "syms" "strs") :test #'equal)
+          (let ((bindings (entry-part entry 1)))
+            (unless (kindp bindings :vector) (compile-error-at origin "Expected a binding vector after ~A" (pr-value key)))
+            (setf entries (dissoc-key entries key))
+            (dolist (binding (data-items bindings))
+              (unless (named-value-p binding) (compile-error-at origin "Expected a name in ~A" (pr-value key)))
+              (let* ((name (binding-short-name binding))
+                     (owner (if (named-value-separator key) key binding))
+                     (namespace (when (named-value-separator owner)
+                                  (subseq (named-value-text owner) 0 (named-value-separator owner))))
+                     (lookup (cond ((equal directive "keys") (construct-name :keyword namespace name t))
+                                   ((equal directive "syms") (binding-call "quote" (construct-name :symbol namespace name t)))
+                                   (t (pr-value binding)))))
+                (setf entries (assoc-pair entries binding lookup))))))))
+    entries))
+
+(defun expand-binding-pattern (pattern init emit origin)
+  ;; EMIT consumes ordinary Clojure symbol/expression pairs in let* order.
+  ;; The initial expression is opaque, including an already-evaluated HIR value.
+  (labels ((walk (binding value depth)
+             (when (> depth 128) (compile-error-at origin "Binding pattern nesting limit exceeded"))
+             (cond
+               ((binding-symbol-p binding) (funcall emit binding value))
+               ((kindp binding :vector)
+                (let* ((items (data-items binding)) (vec (binding-temp "vec__"))
+                       (amp (%name :symbol "&")) (as (keyword-value "as"))
+                       (cursor (when (member amp items :test #'value-equal) (binding-temp "seq__")))
+                       (head (when cursor (binding-temp "first__"))) (restp nil))
+                  (funcall emit vec value)
+                  (when cursor (funcall emit cursor (binding-call "clojure.core/seq" vec)))
+                  (loop for n from 0 while items for item = (pop items) do
+                    (cond ((value-equal item as)
+                           (unless (and items (null (cdr items)) (binding-symbol-p (car items))
+                                        (null (named-value-separator (car items))))
+                             (compile-error-at origin "Expected a final binding after :as"))
+                           (walk (pop items) vec (1+ depth)))
+                          (restp (compile-error-at origin "Only :as can follow a rest binding"))
+                          ((value-equal item amp)
+                           (unless (and items (not (value-equal (first items) amp)))
+                             (compile-error-at origin "Missing rest binding"))
+                           (walk (pop items) cursor (1+ depth))
+                           (setf restp t))
+                          (cursor
+                           (funcall emit head (binding-call "clojure.core/first" cursor))
+                           (funcall emit cursor (binding-call "clojure.core/next" cursor))
+                           (walk item head (1+ depth)))
+                          (t (walk item (binding-call "clojure.core/nth" vec n nil) (1+ depth)))))))
+               ((kindp binding :map)
+                (let ((map (binding-temp "map__")) (as (value-get binding (keyword-value "as")))
+                      (defaults (value-get binding (keyword-value "or"))))
+                  (when defaults
+                    (unless (kindp defaults :map) (compile-error-at origin "Expected map after :or"))
+                    (dolist (entry (data-items defaults))
+                      (let ((key (entry-part entry 0)))
+                        (unless (and (binding-symbol-p key) (null (named-value-separator key)))
+                          (compile-error-at origin "Expected a local name in :or defaults")))))
+                  (funcall emit map value)
+                  (funcall emit map (binding-call "if" (binding-call "clojure.core/seq?" map)
+                                      (binding-call "clojure.core/seq-to-map-for-destructuring" map) map))
+                  (when as
+                    (unless (and (binding-symbol-p as) (null (named-value-separator as)))
+                      (compile-error-at origin "Expected a local name after :as"))
+                    (funcall emit as map))
+                  (dolist (entry (data-items (map-binding-entries binding origin)))
+                    (let* ((b (entry-part entry 0)) (key (entry-part entry 1))
+                           (local (if (named-value-p b)
+                                      (%name :symbol (binding-short-name b) (value-meta b) nil) b)))
+                      (multiple-value-bind (default present) (value-lookup defaults local)
+                        (walk local (if present (binding-call "clojure.core/get" map key default)
+                                        (binding-call "clojure.core/get" map key))
+                              (1+ depth)))))))
+               (t (compile-error-at origin "Invalid binding pattern ~A" (pr-value binding))))))
+    (walk pattern init 0)))
+
+(defcore "destructure" (1 1) (bindings)
+  (let ((pairs (data-items bindings)) (flat nil)
+        (origin (make-form :file "destructure" :line 1 :column 1)))
+    (if (loop for (pattern . tail) on pairs by #'cddr while tail
+              always (binding-symbol-p pattern))
+        bindings
+        (progn
+          (loop for rest on pairs by #'cddr while (cdr rest) do
+            (expand-binding-pattern (first rest) (second rest)
+              (lambda (name expr) (push name flat) (push expr flat)) origin))
+          (vector-value (nreverse flat))))))
+
+(defun bind-pattern (pattern value environment)
+  (if (eq :symbol (form-kind pattern))
+      (miriclj.hir::bind-value (binding-name pattern) value environment)
+      (progn
+        (expand-binding-pattern (quoted-value pattern) value
+          (lambda (name expr)
+            (let ((binding (binding-name (value-form name pattern)))
+                  (init (if (eq expr value) value (lower-expression (value-form expr pattern) environment nil))))
+              (setf environment (miriclj.hir::bind-value binding init environment))))
+          pattern)
+        environment)))
+
+(defun jump-values (target values)
+  (miriclj.hir::hir-terminate :jump
+    (list (miriclj.hir::hir-emit :values values :multiple)) (list target)))
+
+(defun recurrent-body (patterns values environment emitter &optional loop-p)
+  (let* ((block (miriclj.hir::hir-new-block :multiple))
+         (*recurrence* (cons block (length patterns))))
+    (jump-values block values)
+    (setq miriclj.hir::*hir-block* block)
+    (miriclj.hir::hir-emit :poll nil nil nil :control)
+    ;; All raw arguments are in scope before parameter destructuring. A loop
+    ;; with patterns subsequently binds its inner let in source order.
+    (let ((arguments (loop for i below (length patterns) collect
+                       (miricl-compiler::hir-nth-value (first (miriclj.hir::hir-block-parameters block)) i)))
+          (mixed (some (lambda (p) (not (eq (form-kind p) :symbol))) patterns)))
+      (loop for p in patterns for v in arguments when (eq (form-kind p) :symbol) do
+        (setf environment (bind-pattern p v environment)))
+      (when mixed
+        (let ((raw environment))
+          (loop for p in patterns for v in arguments do
+            (cond ((not (eq (form-kind p) :symbol)) (setf environment (bind-pattern p v environment)))
+                  (loop-p (setf environment (bind-pattern p
+                           (miriclj.hir::hir-read-variable (binding-name p) raw) environment))))))))
+    (funcall emitter environment)))
+
+(defun lower-let (form args environment tail loop-p)
+  (check-arity form args 1 nil)
+  (let ((bindings (first args)) (values nil) (patterns nil) (outer environment))
+    (unless (and (eq (form-kind bindings) :vector) (evenp (length (form-value bindings))))
+      (compile-error-at bindings "Expected an even binding vector"))
+    (loop for (pattern init) on (form-value bindings) by #'cddr do
+      (let ((value (lower-expression init environment nil)))
+        (push pattern patterns) (push value values)
+        (setq environment (bind-pattern pattern value environment))))
+    (if loop-p
+        (let ((scope (if (some (lambda (p) (not (eq :symbol (form-kind p)))) patterns) environment outer)))
+          (recurrent-body (nreverse patterns) (nreverse values) scope
+            (lambda (env) (lower-body (rest args) env t)) t))
+        (lower-body (rest args) environment tail))))
+
+(defun parse-parameters (params)
+  (unless (eq (form-kind params) :vector) (compile-error-at params "Expected a parameter vector"))
+  (let* ((items (form-value params))
+         (rest (position-if (lambda (f) (token-is f :symbol "&")) items)))
+    (when (and rest (or (/= (length items) (+ rest 2))
+                        (token-is (car (last items)) :symbol "&")))
+      (compile-error-at params "Expected one binding after &"))
+    (let* ((patterns (if rest (append (subseq items 0 rest) (last items)) items))
+           (symbols (mapcar (lambda (f) (if (eq (form-kind f) :symbol) (binding-name f)
+                                           (gensym "ARG"))) patterns)))
+      ;; Clojure binds parameters in order. Preserve a distinct argument slot
+      ;; for a shadowed name, including when a RECUR supplies new values.
+      (values patterns
+              (loop for (name . later) on symbols
+                    collect (if (member name later) (gensym (symbol-name name)) name))
+              (or rest (length items)) rest))))
+
+(defun function-body-forms (params body)
+  (let* ((conditions (if (and (cdr body) (eq :map (form-kind (first body))))
+                         (pop body)
+                         (when (form-meta params) (value-form (form-meta params) params))))
+         (pre nil) (post nil))
+    (loop for (key tests) on (and conditions (form-value conditions)) by #'cddr
+          when (or (token-is key :keyword "pre") (token-is key :keyword "post")) do
+      (unless (member (form-kind tests) '(:list :vector))
+        (compile-error-at tests "Expected a sequence of function conditions"))
+      (let ((checks (loop for test in (form-value tests) collect
+                      (macro-call test "clojure.core/assert" test))))
+        (if (token-is key :keyword "pre") (setf pre checks)
+            (setf post (cons t checks)))))
+    (when post
+      (let* ((result (derived-form params :symbol "%"))
+             (bindings (derived-form params :vector (list result (apply #'macro-call params "do" body)))))
+        (setf body (list (apply #'macro-call params "let*" bindings (append (cdr post) (list result)))))))
+    (append pre body)))
+
+(defun lower-arity (name params body environment)
+  (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
+    (when (> count 20) (compile-error-at params "A function accepts at most 20 required parameters"))
+    (values
+      (miriclj.hir::closure name parameters
+        (lambda ()
+          (recurrent-body patterns
+            (loop for i below (length parameters) collect (miriclj.hir::argument i))
+            environment (lambda (env) (lower-body (function-body-forms params body) env t)))))
+      count rest)))
+
+(defun dispatch-function (name &rest entries)
+  ;; MIRICL assigns a native closure its function name on installation.
+  ;; The uninterned debug symbol belongs to this source function. Release its
+  ;; transient binding so closures with captured values can be collected.
+  (when name
+    (dolist (entry entries)
+      (unwind-protect (setf (fdefinition name) (third entry)) (fmakunbound name))))
+  (let ((fixed nil) (variadic nil) (limit 0))
+    (dolist (entry entries)
+      (destructuring-bind (count rest worker) entry
+        (setf limit (max limit count))
+        (if rest (setf variadic worker) (push (cons count worker) fixed))))
+    (make-clj-function name fixed variadic limit)))
+
+(defun lower-fn (form args environment)
+  (let* ((self (and args (eq (form-kind (first args)) :symbol) (binding-name (pop args))))
+         (name (or self *definition-name* (symbol-key "<fn>")))
+         (debug-name (constant-hir (make-symbol (symbol-name name))))
+         (*definition-name* nil)
+         (environment (if self (miriclj.hir::bind-value self (constant-hir nil) environment) environment))
+         (function
+           (cond ((null args) (compile-error-at form "Missing function signature"))
+                 ((eq (form-kind (first args)) :vector)
+                  (multiple-value-bind (worker count rest) (lower-arity name (car args) (cdr args) environment)
+                    (named-hir 'dispatch-function debug-name
+                      (named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker))))
+                 (t (let ((entries nil) (counts nil) (variadic nil))
+                      (dolist (signature args)
+                        (unless (and (eq (form-kind signature) :list) (form-value signature))
+                          (compile-error-at signature "Invalid function signature"))
+                        (let ((parts (form-value signature)))
+                          (multiple-value-bind (worker count rest)
+                              (lower-arity name (car parts) (cdr parts) environment)
+                            (when (or (and rest variadic) (and (not rest) (member count counts)))
+                              (compile-error-at signature "Duplicate function arity"))
+                            (if rest (setq variadic count) (push count counts))
+                            (push (named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker)
+                                  entries))))
+                      (when (and variadic (some (lambda (n) (> n variadic)) counts))
+                        (compile-error-at form "Fixed arity exceeds variadic required arity"))
+                      (apply #'named-hir 'dispatch-function debug-name (nreverse entries)))))))
+    (when self (miricl-compiler::hir-write-variable self function environment))
+    function))
+
+(defun lower-letfn (form args environment tail)
+  (check-arity form args 1 nil)
+  (let ((bindings (first args)) (names nil))
+    (unless (and (eq (form-kind bindings) :vector) (evenp (length (form-value bindings))))
+      (compile-error-at bindings "letfn* requires a vector of name/function pairs"))
+    (loop for (name init) on (form-value bindings) by #'cddr for symbol = (binding-name name) do
+      (when (member symbol names) (compile-error-at name "Duplicate letfn binding"))
+      (unless (member (operator-name init) '("fn*" "fn" "clojure.core/fn") :test #'equal)
+        (compile-error-at init "letfn* requires a function initializer"))
+      (push symbol names)
+      (setf environment (miriclj.hir::bind-value symbol (constant-hir nil) environment)))
+    (loop for (name init) on (form-value bindings) by #'cddr do
+      (let ((*definition-name* (binding-name name)))
+        (miricl-compiler::hir-write-variable *definition-name* (lower-expression init environment nil)
+                                            environment)))
+    (lower-body (rest args) environment tail)))
+
+(defun invoke-catches (body &rest clauses)
+  ;; Decline unmatched conditions while their original signaling frames are live.
+  ;; Run a matching handler after unwinding the body and its handler binding.
+  (let ((tag (gensym)) (value nil))
+    (let ((exit (catch tag
+                  (handler-bind
+                      ((clj-error (lambda (condition)
+                                    (loop for (type handler) on clauses by #'cddr
+                                          when (exception-matches-p condition type) do
+                                            (throw tag (cons handler condition))))))
+                    (setq value (funcall body))
+                    nil))))
+      (if exit (funcall (car exit) (cdr exit)) value))))
+
+(defun lower-try (form args environment)
+  (declare (ignore form))
+  (let ((body nil) (catches nil) (cleanup nil) (*recurrence* nil))
+    (dolist (item args)
+      (let ((op (operator-name item)))
+        (cond (cleanup (compile-error-at item "finally must be last"))
+              ((equal op "catch")
+               (check-arity item (rest (form-value item)) 2 nil)
+               (push item catches))
+              ((equal op "finally") (setq cleanup item))
+              (catches (compile-error-at item "Expected catch or finally"))
+              (t (push item body)))))
+    (setq body (nreverse body) catches (nreverse catches))
+    (labels ((protected-body ()
+               (lower-body body environment nil))
+             (with-catches ()
+               (if (null catches) (protected-body)
+                   (let ((thunk (miriclj.hir::closure nil nil #'protected-body)) (clauses nil))
+                     (dolist (clause catches)
+                       (let* ((parts (cdr (form-value clause))) (type (first parts))
+                              (binding (binding-name (second parts))))
+                         (unless (or (eq (form-kind type) :symbol) (token-is type :keyword "default"))
+                           (compile-error-at type "Expected an exception type or :default"))
+                         (push (constant-hir (form-value type)) clauses)
+                         (push (miriclj.hir::closure nil (list binding)
+                                 (lambda ()
+                                   (lower-body (cddr parts) (miriclj.hir::bind-value binding
+                                                 (miriclj.hir::argument 0) environment) nil))) clauses)))
+                     (apply #'named-hir 'invoke-catches thunk (nreverse clauses))))))
+      (if cleanup
+          (miriclj.hir::control 3 (miriclj.hir::closure nil nil #'with-catches)
+            (miriclj.hir::closure nil nil (lambda () (lower-body (cdr (form-value cleanup)) environment nil))) nil)
+          (with-catches)))))
+
+(defun enter-namespace (namespace aliases refers meta)
+  (let ((owner (intern-namespace namespace)))
+    (when meta (setf (clj-namespace-meta owner) meta)))
+  (dolist (pair aliases)
+    (setf (gethash (qualified-name namespace (car pair)) *namespace-aliases*) (cdr pair)))
+  (dolist (pair refers)
+    (setf (gethash (qualified-name namespace (car pair)) *namespace-refers*) (cdr pair)))
+  (setq *current-namespace* namespace)
+  nil)
+
+(defun lower-ns (form args)
+  (check-arity form args 1 nil)
+  (let* ((namespace (pop args)) (meta (form-meta namespace)) (aliases nil) (refers nil))
+    (unless (eq (form-kind namespace) :symbol) (compile-error-at namespace "Expected namespace name"))
+    (when (docstring-form-p (first args))
+      (setf meta (assoc-pair meta (keyword-value "doc") (form-value (pop args)))))
+    (when (and args (eq :map (form-kind (first args))))
+      (setf meta (conj-one (or meta (%collection :map #())) (quoted-value (pop args)))))
+    (dolist (clause args)
+      (unless (and (eq (form-kind clause) :list) (token-is (first (form-value clause)) :keyword "require"))
+        (compile-error-at clause "Expected :require clause"))
+      (dolist (spec (cdr (form-value clause)))
+        (let ((parts (case (form-kind spec)
+                       (:symbol (list spec))
+                       (:vector (form-value spec)))))
+          (unless (and (consp parts) (eq (form-kind (car parts)) :symbol)
+                       (evenp (length (cdr parts))))
+            (compile-error-at spec "Malformed namespace require"))
+          (let ((owner (form-value (car parts))))
+            (loop for (option operand) on (cdr parts) by #'cddr do
+              (cond ((and (token-is option :keyword "as") (eq (form-kind operand) :symbol))
+                     (push (cons (form-value operand) owner) aliases))
+                    ((and (token-is option :keyword "refer") (eq (form-kind operand) :vector))
+                     (dolist (item (form-value operand))
+                       (unless (eq (form-kind item) :symbol) (compile-error-at item "Expected referred name"))
+                       (push (cons (form-value item) (qualified-name owner (form-value item))) refers)))
+                    (t (compile-error-at option "Unsupported :require option"))))))))
+    (named-hir 'enter-namespace (constant-hir (form-value namespace))
+               (constant-hir aliases) (constant-hir refers) (constant-hir meta))))
+
+(defun function-declaration (form name body)
+  (let* ((meta (form-meta name))
+         (doc (when (docstring-form-p (first body)) (form-value (pop body)))))
+    (when doc (setf meta (assoc-pair meta (keyword-value "doc") doc)))
+    (when (and body (eq (form-kind (first body)) :map))
+      (setf meta (conj-one (or meta (%collection :map #())) (quoted-value (pop body)))))
+    (when (and body (eq :list (form-kind (first body))) (eq :map (form-kind (car (last body)))))
+      (setf meta (conj-one (or meta (%collection :map #())) (quoted-value (car (last body))))
+            body (butlast body)))
+    (unless body (compile-error-at form "Missing function signature"))
+    (let ((params (if (eq :vector (form-kind (first body))) (list (first body))
+                      (loop for clause in body collect
+                        (if (and (eq (form-kind clause) :list) (form-value clause))
+                            (first (form-value clause)) (compile-error-at clause "Invalid function signature"))))))
+      (values body (assoc-pair meta (keyword-value "arglists")
+                               (make-data :list (mapcar #'quoted-value params)))))))
+
+(defun lower-def (form args environment functionp)
+  (check-arity form args (if functionp 2 1) (unless functionp 3))
+  (let* ((name (first args)) (symbol (binding-name name))
+         (qualified (qualified-name *current-namespace* (form-value name)))
+         (*definition-name* symbol) (meta (form-meta name)))
+    (predeclare-var qualified)
+    (when (and (not functionp) (= 3 (length args)))
+      (unless (and (eq (form-kind (second args)) :literal) (stringp (form-value (second args))))
+        (compile-error-at (second args) "Expected a def docstring"))
+      (setf meta (assoc-pair meta (keyword-value "doc") (form-value (second args)))
+            args (list name (third args))))
+    (unless (cdr args)
+      (return-from lower-def (named-hir 'define-var (constant-hir qualified) (constant-hir meta))))
+    (let ((value (if functionp
+                     (multiple-value-bind (body attributes) (function-declaration form name (rest args))
+                       (setf meta attributes)
+                       (lower-fn form body environment))
+                     (lower-expression (second args) environment nil))))
+      (named-hir 'define-var (constant-hir qualified) (constant-hir meta) value))))
+
+(defun lower-call (form environment tail)
+  (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
+    (cond
+      ((null items) (emit-data :list nil))
+      ((equal op "quote") (check-arity form args 1) (lower-quotation (car args) environment))
+      ((equal op "if")
+       (check-arity form args 2 3)
+       (miriclj.hir::conditional (named-hir 'truthy-p (lower-expression (first args) environment nil))
+         (lambda () (lower-expression (second args) environment tail))
+         (lambda () (if (third args) (lower-expression (third args) environment tail) (constant-hir nil)))))
+      ((equal op "do") (lower-body args environment tail))
+      ((equal op "let*") (lower-let form args environment tail nil))
+      ((equal op "letfn*") (lower-letfn form args environment tail))
+      ((equal op "loop*") (lower-let form args environment tail t))
+      ((equal op "recur")
+       (unless (and tail *recurrence*) (compile-error-at form "recur requires an enclosing tail position"))
+       (unless (= (cdr *recurrence*) (length args)) (compile-error-at form "Wrong recur arity"))
+       (jump-values (car *recurrence*) (exprs args environment))
+       nil)
+      ((equal op "fn*") (lower-fn form args environment))
+      ((equal op "def") (lower-def form args environment nil))
+      ((equal op "miriclj.internal/defn") (lower-def form args environment t))
+      ((equal op "miriclj.internal/defmacro") (lower-language-macro form environment))
+      ((equal op "miriclj.internal/defprotocol") (lower-protocol form args))
+      ((equal op "miriclj.internal/deftype") (lower-type form args :type))
+      ((equal op "miriclj.internal/defrecord") (lower-type form args :record))
+      ((equal op "miriclj.internal/reify") (lower-reify form args environment))
+      ((equal op "miriclj.internal/extend-type") (lower-extend-type form args environment))
+      ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
+      ((equal op "var") (check-arity form args 1) (named-hir 'var-at (constant-hir (known-name (first args) t))))
+      ((equal op "miriclj.internal/ns") (lower-ns form args))
+      ((equal op "throw") (check-arity form args 1) (named-hir 'throw-value (lower-expression (first args) environment nil)))
+      ((equal op "try") (lower-try form args environment))
+      ((dot-name-p op) (lower-dot form environment))
+      ((or (equal op "new") (constructor-name-p op)) (lower-construction form args environment))
+      ((equal op "set!")
+       (let* ((place (first args)) (binding (mutable-field-place place environment)))
+         (cond (binding
+                (check-arity form args 2)
+                (named-hir 'write-type-field (lower-field-receiver binding environment)
+                           (constant-hir (form-value place)) (lower-expression (second args) environment nil)))
+               ((and (= 2 (length args)) (eq :symbol (form-kind place)) (not (js-name-p (form-value place))))
+                (when (assoc (symbol-key (form-value place)) environment)
+                  (compile-error-at place "Cannot assign to a local binding"))
+                (named-hir 'set-bound-var (named-hir 'var-at (constant-hir (known-name place)))
+                           (lower-expression (second args) environment nil)))
+               (t (lower-foreign-set form args environment)))))
+      ((js-name-p op) (lower-foreign-global-call form op args environment))
+      ((direct-index-chain-p op args environment) (lower-index-chain form op args environment))
+      (t (apply #'named-hir 'invoke-value (lower-expression (car items) environment nil)
+                (exprs args environment))))))
+
+(defun expanded-expression (form environment)
+  (handler-case
+      (language-expand form (mapcar (lambda (pair) (symbol-name (car pair))) environment))
+    (clj-error (condition)
+      (if (eq (clj-error-category condition) :compile) (error condition)
+          (compile-error-at form "Macro expansion failed: ~A" condition)))))
+
+(defun lower-expression (form environment tail &optional (expanded nil))
+  (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
+  (let* ((*expansion-depth* (1+ *expansion-depth*))
+         (expanded (or expanded (expanded-expression form environment)))
+         (kind (form-kind expanded)) (value (form-value expanded))
+         (origin (make-symbol (format nil "~A:~D:~D ~A" (form-file form) (form-line form) (form-column form)
+                                      (or (operator-name form) (operator-name expanded)
+                                          (if (eq kind :symbol) value kind))))))
+    (miriclj.hir::at-origin (list origin) environment
+      (lambda ()
+        (case kind
+          (:literal (constant-hir value))
+          (:keyword (named-hir 'keyword-value (constant-hir value)))
+          (:symbol (if (js-name-p value) (lower-foreign-path (js-path expanded value))
+                   (let ((name (symbol-key value)))
+                     (cond ((mutable-field-place expanded environment)
+                            (named-hir 'type-field (lower-field-receiver (mutable-field-place expanded environment) environment)
+                                       (constant-hir value)))
+                           ((assoc name environment) (miriclj.hir::hir-read-variable name environment))
+                           ((and (find #\. value)
+                                 (or (gethash value *generated-class-names*)
+                                     (member value *pending-class-names* :test #'equal)))
+                            (named-hir 'lookup-generated-class (constant-hir value)))
+                           ((and (builtin-class-key value)
+                                 (not (gethash (resolve-qualified value) *vars*))
+                                 (not (member (resolve-qualified value) *pending-names* :test #'equal)))
+                            (constant-hir (builtin-class-key value)))
+                           (t
+                         (let* ((qualified (known-name expanded)) (var (gethash qualified *vars*)))
+                           (when (and var (clj-var-macro-p var)
+                                      (not (member qualified *pending-names* :test #'equal)))
+                             (compile-error-at expanded "Cannot take the value of macro ~A" qualified))
+                           (named-hir 'read-var (constant-hir qualified))))))))
+          (:list (lower-call expanded environment tail))
+          ((:js-array :js-object) (lower-js-literal expanded environment nil))
+          ((:vector :map :set)
+           (let ((collection (emit-data kind (exprs value environment))))
+             (if (form-meta expanded) (named-hir 'with-value-meta collection (constant-hir (form-meta expanded)))
+                 collection)))
+          (otherwise (compile-error-at expanded "Unsupported form ~S" kind)))))))
+
+(defun form-payload (form expanded debug)
+  (let ((*recurrence* nil) (*definition-name* nil) (*pending-names* nil)
+        (*predeclared-vars* nil) (*pending-protocols* nil) (*pending-class-names* nil)
+        (*expansion-depth* 0) (*macro-expansions-left* 4096))
+    (values (miriclj.hir::payload 'submission nil (lambda () (lower-expression form nil t expanded)) debug)
+            *predeclared-vars*)))
+
+(defun process-top-level (source action)
+  ;; At file or REPL top level, complete each child of DO before expanding its
+  ;; successor. Macros, namespace changes and compiler switches are then live.
+  (let ((*macro-expansions-left* 4096) (remaining 65536))
+    (labels ((visit (form depth)
+               (when (or (> depth 128) (minusp (decf remaining)))
+                 (compile-error-at form "Top-level form expansion limit exceeded"))
+               (let ((expanded (expanded-expression form nil)))
+                 (if (equal (operator-name expanded) "do")
+                     (loop with result = nil for child in (cdr (form-value expanded))
+                           do (setf result (visit child (1+ depth))) finally (return result))
+                     (funcall action form expanded)))))
+      (visit source 0))))
+
+(defun eval-expanded-form (form expanded)
+  (multiple-value-bind (function declarations)
+      (handler-case
+          (multiple-value-bind (wire declarations) (form-payload form expanded t)
+            (values (ecase *evaluation-mode*
+                      (:hir (miricl-compiler:load-hir-code wire))
+                      (:native (miricl-compiler::compile-native-hir wire :name 'submission)))
+                    declarations))
+        (program-error (condition) (compile-error-at form "~A" condition)))
+    ;; Compilation declares Vars even in untaken branches. Commit declarations
+    ;; only once the checked payload has produced an executable function.
+    (mapc #'intern-var declarations)
+    (funcall function)))
+
+(defun eval-form (form *evaluation-mode*)
+  (process-top-level form #'eval-expanded-form))
+
+(defun default-evaluation-mode ()
+  ;; The runtime advertises its native module loader through compiler service 21.
+  (if (miricl-compiler::compiler-primitive 21 nil) :native :hir))
+
+(defun eval-code-value (value)
+  (with-evaluation-depth
+    (let ((code (expand-code-value value nil)))
+      (cond
+        ((or (kindp code :list) (kindp code :seq))
+         (let* ((cursor (seq-value code)) (operator (seq-first cursor)))
+           (cond ((null cursor) code)
+                 ;; Top-level do reads definitions and changes of namespace from
+                 ;; preceding evaluations, including macros defined in the do.
+                 ((and (named-value-p operator) (eq (named-value-kind operator) :symbol)
+                       (equal "do" (named-value-text operator)))
+                  (loop with result = nil
+                        for item = (seq-next cursor) then (seq-next item) while item
+                        for count from 0 do
+                          (when (>= count 65536) (raise-clj :compile "Too many forms in eval do"))
+                          (setf result (eval-code-value (seq-first item)))
+                        finally (return result)))
+                 (t (eval-code-form code)))))
+        ((or (collection-p code) (js-literal-code-p code)
+             (and (named-value-p code) (eq (named-value-kind code) :symbol)))
+         (eval-code-form code))
+        (t code)))))
+
+(defun eval-code-form (code)
+  (eval-form (value-form code (make-form :file "<eval>" :line 1 :column 1))
+             (or *evaluation-mode* (default-evaluation-mode))))
+
+(defcore "eval" (1 1) (value) (eval-code-value value))
+
+(defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>"))
+  (unless (and (stringp source) (stringp file))
+    (raise-clj :reader "eval-source requires source text and a file name string"))
+  (unless (member mode '(:hir :native)) (raise-clj :compile "Unknown evaluation mode"))
+  (let* ((reader (make-source-reader source file)) (result nil)
+         ;; A submission, like clojure.main, binds the compiler switch around
+         ;; reading and evaluating successive forms. Nested eval sees its cell.
+         (assert-var (gethash "clojure.core/*assert*" *vars*))
+         (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
+                             (acons assert-var (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
+    (loop for form = (read-form reader) while form do (setq result (eval-form form mode)))
+    result))
+
+(export 'eval-source)

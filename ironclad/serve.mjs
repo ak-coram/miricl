@@ -5,7 +5,8 @@ import path from 'node:path';
 const [directory = 'build/ironclad/site', port = '8000'] = process.argv.slice(2);
 const root = path.resolve(directory);
 const types = new Map([['.html', 'text/html; charset=utf-8'], ['.mjs', 'text/javascript; charset=utf-8'],
-  ['.json', 'application/json'], ['.gz', 'application/gzip'], ['.lisp', 'text/plain; charset=utf-8']]);
+  ['.css', 'text/css'], ['.json', 'application/json'], ['.wasm', 'application/wasm'],
+  ['.gz', 'application/gzip'], ['.lisp', 'text/plain; charset=utf-8']]);
 await readFile(path.join(root, 'index.html'));
 const server = http.createServer(async (request, response) => {
   const name = request.url.split('?', 1)[0].slice(1) || 'index.html';
