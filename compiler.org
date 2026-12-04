@@ -2440,14 +2440,24 @@ browser image has a raw budget of 1,474,560 bytes, including its adapter.
 
 Saved images retain reachable state, native code and captures. The loader
 validates field layouts, reference bounds and graphs against exported
-runtime descriptors. The codec shares layout descriptors, omits default
-fields and uses short scalar prefixes and packed byte-valued arrays.
-Root references use absolute object IDs. Struct references are relative to the
-owning object. In a reference array, each heap reference is relative to the
-previous heap reference, starting with the array's own ID. Nulls and immediate
-integers preserve the current base. The codec encodes each SIMD block as two
-i64 words and validates packed descriptor shape, character and float payloads,
-and block ownership before publishing roots. During the initial scan the loader
+runtime descriptors. A header stream identifies each object's layout, present
+fields and short scalar prefix. Length-delimited columns group values from
+the same field and descriptor. Scalar words use successive differences.
+Each 64-bit field keeps its exact bits in two 32-bit halves. Its width gives
+the number of byte positions needed by either half, and each byte column
+stores the corresponding bytes from both halves together. Byte-valued arrays
+can use packed storage.
+
+The writer assigns an ID to each distinct heap object at first discovery.
+Roots carry absolute IDs. Within a field column a marker introduces a new
+object, and a repeated reference records its distance from the previous heap
+target in that column, initially the owning object. Nulls and immediate
+integers preserve this base. Both sides use a depth-first work stack and
+visit newly discovered children of a reference array in element order.
+The loader consumes each column to its declared end and indexes decoded
+records by ID so it can revisit references in dependency order. It validates
+packed descriptor shape, character and float payloads, and block ownership
+before publishing roots. During the initial scan the loader
 allocates arrays and structs with no immutable fields. Other constructors run
 after their immutable dependencies are available. The loader then installs
 mutable references, preserving cycles and sharing. For a layout whose mutable

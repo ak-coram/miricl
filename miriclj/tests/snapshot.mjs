@@ -1,12 +1,17 @@
 // Load the native overlay on a fresh compiler image, then restore its live Vars.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {openNodeSession} from '../node.mjs';
 
-const site = new URL('../../build/miriclj/site/', import.meta.url);
+const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
+  : new URL('../../build/miriclj/site/', import.meta.url);
+const {size} = await fs.stat(new URL('miriclj-image.wasm.gz', site));
+assert.ok(size < 2 ** 21, `Packaged worksheet is ${size} gzip bytes and must fit below 2 MiB.`);
 const bundle = await fs.readFile(new URL('../miriclj.wasm', site));
-const image = await fs.readFile(new URL('../miricl.wasm', import.meta.url));
+const image = await fs.readFile(process.argv[2] ?? new URL('../miricl.wasm', import.meta.url));
 const source = name => fs.readFile(new URL(name, import.meta.url), 'utf8');
 const evaluate = async (vm, file, mode) => {
   const text = (await source(file)).replace(/["\\]/gu, '\\$&');
@@ -33,7 +38,16 @@ try {
   const result = await first.evaluate('(ns snapshot-isolation) (def session-only 17) session-only');
   assert.equal(result.namespace, 'snapshot-isolation');
   assert.equal(result.value, '17');
+  await first.evaluate('(def session-only 42)', {mode: 'native'});
+  bytes = first.vm.saveImage();
 } finally {first.close();}
+const edited = await loadMiricl(bytes);
+try {
+  for (const mode of ['hir', 'native']) {
+    const result = await edited.evaluateAsync(`(miriclj:pr-value (miriclj:eval-source "snapshot-isolation/session-only" :mode :${mode}))`);
+    assert.equal(result.output.trim(), '"42"');
+  }
+} finally {edited.close();}
 const next = await openNodeSession({site});
 try {
   assert.equal(next.namespace, 'user');
