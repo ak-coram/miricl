@@ -68,6 +68,23 @@
         (equivalent 'eql (ash 1 181) (* (ash 1 90) (ash 1 91)))
         (equivalent 'equal shared (copy-tree shared))
         (equivalent 'equal "ABC" string-view)
+        ;; The two flat keys have different unused tail lanes. The displaced
+        ;; key has the same active text at an unaligned offset beyond the
+        ;; backing vector's fill pointer.
+        (let* ((size 69)
+               (a (make-string size :initial-element #\x))
+               (b (make-string size :initial-element #\y))
+               (backing (make-array (+ size 5) :element-type 'character
+                                    :fill-pointer 0 :initial-element #\z))
+               (view (make-array (+ size 1) :element-type 'character
+                                 :displaced-to backing :displaced-index-offset 3
+                                 :fill-pointer size)))
+          (dotimes (i size)
+            (setf (char a i) (code-char (if (oddp i) #x1f642 (+ 65 (mod i 26))))
+                  (char b i) (char a i)
+                  (char view i) (char a i)))
+          (equivalent 'equal a b)
+          (equivalent 'equal a view))
         (equivalent 'equalp (vector #\a #\b #\c) string-view)
         (equivalent 'equalp (vector 1.0d0 0 1) bit-view)
         (equivalent 'equalp "" (make-array 0 :element-type 'fixnum))

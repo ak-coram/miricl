@@ -69,10 +69,27 @@
 (define-runtime-function $slice
     (($a :digits) ($start i32) ($length i32))
     (:object)
-  (:locals ($b :digits))
-  #@(local.set $b (array.new_default $digits (local.get $length)))
-  #@(array.copy $digits $digits (local.get $b) (i32.const 0) (local.get $a) (local.get $start) (local.get $length))
-  #@(call $text (local.get $b)))
+  (:locals ($result :object) ($blocks (ref $array-blocks)) ($i i32) ($block v128))
+  (wat-fail-when #@(i32.or (i32.gt_u (local.get $start) (array.len (local.get $a)))
+    (i32.gt_u (local.get $length) (i32.sub (array.len (local.get $a)) (local.get $start)))) :malformed-form)
+  #@(local.set $result (call $simple-string-new (local.get $length) (i32.const 0) (i32.const 0)))
+  #@(local.set $blocks (call $packed-blocks (local.get $result)))
+  ;; Assemble whole destination blocks, then copy only the active tail lanes.
+  #@(block $tail (loop $groups
+    (br_if $tail (i32.lt_u (i32.sub (local.get $length) (local.get $i)) (i32.const 4)))
+    ,@(loop for lane below 4 collect
+        `(local.set $block (i32x4.replace_lane ,lane (local.get $block)
+          (call $array-checked-character-code (array.get $digits (local.get $a)
+            (i32.add (local.get $start) (i32.const ,lane)))))))
+    (array.set $array-blocks (local.get $blocks) (i32.shr_u (local.get $i) (i32.const 2)) (local.get $block))
+    (local.set $start (i32.add (local.get $start) (i32.const 4)))
+    (local.set $i (i32.add (local.get $i) (i32.const 4))) (br $groups)))
+  #@(block $done (loop $last (br_if $done (i32.eq (local.get $i) (local.get $length)))
+    (call $packed-word32-set (local.get $blocks) (local.get $i)
+      (call $array-checked-character-code (array.get $digits (local.get $a) (local.get $start))))
+    (local.set $start (i32.add (local.get $start) (i32.const 1)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $last)))
+  #@(local.get $result))
 
 (define-runtime-function $decode-text
     (($start i32) ($length i32))

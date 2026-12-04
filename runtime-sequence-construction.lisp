@@ -72,13 +72,43 @@
   (runtime-function-definition '$copy-sequence-region-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-sequence-region-cl 'miricl-runtime:copy-sequence-values))))
 
-(define-runtime-function $try-array-copy-region
+;; A unit is an element visit. Copying reserves two visits per element
+;; (validation and movement). A denied grant can deliver an interrupt, so
+;; callers resolve all live storage only after this function returns.
+(define-runtime-function $sequence-strip-limit (($count i32) ($cost i32)) (i32)
+  (:locals ($units i32))
+  #@(if (global.get $debug-evaluating) (then (return (i32.const 0))))
+  #@(if (call $packed-bulk-inert-p) (then (return (local.get $count))))
+  #@(local.set $units (call $native-work-limit (i32.const 2048)))
+  #@(if (i32.lt_u (local.get $units) (local.get $cost))
+    (then (call $thread-checkpoint)
+      (if (global.get $debug-evaluating) (then (return (i32.const 0))))
+      (local.set $units (call $native-work-limit (i32.const 2048)))))
+  #@(local.set $units (i32.div_u (local.get $units) (local.get $cost)))
+  #@(select (local.get $count) (local.get $units) (i32.lt_u (local.get $count) (local.get $units))))
+
+(define-runtime-function $sequence-strip-complete (($count i32) ($cost i32)) ()
+  ;; A probe may reach EOF before consuming any work. The native boundary
+  ;; accepts positive debits only.
+  #@(if (i32.eqz (local.get $count)) (then (return)))
+  ;; Inert execution can consume a whole region in one step. Test before
+  ;; multiplying so even a maximum-size region cannot wrap the unit count.
+  #@(if (i32.le_u (local.get $count) (i32.div_u (i32.const 2048) (local.get $cost)))
+    (then (call $native-work-complete (i32.mul (local.get $count) (local.get $cost))))))
+
+;; A caller with a checked scalar step can keep progressing under DEBUG.
+(define-runtime-function $unit-strip-limit (($count i32)) (i32)
+  (:locals ($grant i32))
+  #@(local.set $grant (call $sequence-strip-limit (local.get $count) (i32.const 1)))
+  #@(if (i32.eqz (local.get $grant)) (then (call $thread-checkpoint) (return (i32.const 1))))
+  #@(local.get $grant))
+
+(define-runtime-function $copy-array-strip
     (($target :nullable-object) ($source :nullable-object) ($first i32) ($from i32)
      ($count i32) ($active i32)) (i32)
   (:locals ($target-data :nullable-object) ($source-data :nullable-object)
            ($kind i32) ($source-kind i32) ($shift i32))
   #@(block $miss
-    (br_if $miss (i32.eqz (call $packed-bulk-inert-p)))
     (call $array-region (local.get $target) (local.get $first) (local.get $count) (local.get $active))
     (local.set $kind) (local.set $first) (local.set $target-data)
     (br_if $miss (ref.is_null (local.get $target-data)))
@@ -100,6 +130,80 @@
       (local.get $first) (local.get $from) (local.get $count) (local.get $shift))
     (return (i32.const 1)))
   #@(i32.const 0))
+
+;; Only a private source or destination may be passed here. The completed
+;; prefix is authoritative if subsequent servicing changes a view or enables
+;; debugging. Neither a backing pointer nor a checked offset crosses service.
+(define-runtime-function $copy-array-strips
+    (($target :nullable-object) ($source :nullable-object) ($first i32) ($from i32)
+     ($count i32) ($active i32)) (i32)
+  (:locals ($done i32) ($strip i32))
+  #@(block $stop (loop $next
+    (br_if $stop (i32.eq (local.get $done) (local.get $count)))
+    (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $count) (local.get $done)) (i32.const 2)))
+    (br_if $stop (i32.eqz (local.get $strip)))
+    (br_if $stop (i32.eqz (call $copy-array-strip (local.get $target) (local.get $source)
+      (i32.add (local.get $first) (local.get $done)) (i32.add (local.get $from) (local.get $done))
+      (local.get $strip) (local.get $active))))
+    (local.set $done (i32.add (local.get $done) (local.get $strip)))
+    (call $sequence-strip-complete (local.get $strip) (i32.const 2))
+    (br $next)))
+  #@(local.get $done))
+
+(define-runtime-function $try-array-slice
+    (($source :nullable-object) ($from i32) ($count i32) ($active i32)) (:nullable-object)
+  (:locals ($storage :nullable-object) ($kind i32) ($result :object))
+  #@(if (global.get $debug-evaluating) (then (return (ref.null eq))))
+  #@(call $thread-checkpoint)
+  #@(call $array-region (local.get $source) (local.get $from) (local.get $count) (local.get $active))
+  #@(local.set $kind) #@(drop) #@(local.set $storage)
+  #@(if (ref.is_null (local.get $storage)) (then (return (ref.null eq))))
+  #@(local.set $result (if (result (ref eq)) (local.get $kind)
+    (then (call $packed-new (local.get $kind) (local.get $count) (i64x2.splat (i64.const 0))))
+    (else (call $vector-allocate (local.get $count)))))
+  #@(if (i32.ne (local.get $count) (call $copy-array-strips (local.get $result) (local.get $source)
+      (i32.const 0) (local.get $from) (local.get $count) (local.get $active)))
+    (then (return (ref.null eq))))
+  #@(local.get $result))
+
+(define-runtime-function $try-array-copy-region
+    (($target :nullable-object) ($source :nullable-object) ($first i32) ($from i32)
+     ($count i32) ($active i32)) (i32)
+  (:locals ($strip i32) ($kind i32) ($storage :nullable-object) ($snapshot :nullable-object)
+           ($value :nullable-object))
+  #@(if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+  #@(local.set $strip (call $sequence-strip-limit (local.get $count) (i32.const 2)))
+  #@(if (i32.eqz (local.get $strip)) (then (return (i32.const 0))))
+  #@(if (i32.eq (local.get $strip) (local.get $count))
+    (then
+      (if (i32.eqz (call $copy-array-strip (local.get $target) (local.get $source) (local.get $first)
+          (local.get $from) (local.get $count) (local.get $active))) (then (return (i32.const 0))))
+      (call $sequence-strip-complete (local.get $count) (i32.const 2))
+      (return (i32.const 1))))
+  ;; Validate and gather the whole source before exposing any destination
+  ;; writes. A compact snapshot also preserves overlap across strip boundaries.
+  #@(call $array-region (local.get $target) (local.get $first) (local.get $count) (local.get $active))
+  #@(local.set $kind) #@(drop) #@(local.set $storage)
+  #@(if (i32.or (ref.is_null (local.get $storage))
+    (i32.ne (local.get $kind) (call $array-kind (local.get $source)))) (then (return (i32.const 0))))
+  #@(local.set $snapshot (call $try-array-slice (local.get $source) (local.get $from) (local.get $count) (local.get $active)))
+  #@(if (ref.is_null (local.get $snapshot)) (then (return (i32.const 0))))
+  #@(local.set $strip (call $copy-array-strips (local.get $target) (local.get $snapshot)
+    (local.get $first) (i32.const 0) (local.get $count) (local.get $active)))
+  ;; A live target may now require the deep displacement resolver. Finish
+  ;; from the snapshot at the next unwritten position, checking each store.
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $strip) (local.get $count)))
+    (call $thread-checkpoint)
+    (local.set $value (call $array-raw-element (local.get $snapshot) (local.get $strip) (ref.null eq) (i32.const 0)))
+    (if (local.get $active)
+      (then (drop (call $elt-element (local.get $target) (call $int (i32.add (local.get $first) (local.get $strip)))
+        (local.get $value) (i32.const 1))))
+      (else (drop (call $array-raw-element (local.get $target) (i32.add (local.get $first) (local.get $strip))
+        (local.get $value) (i32.const 1)))))
+    (local.set $strip (i32.add (local.get $strip) (i32.const 1)))
+    (br $next)))
+  #@(i32.const 1))
 
 ;; Sealed CONCATENATE/COERCE kernels offer one segment at a time. A miss
 ;; retains their scalar conversion and checked source traversal.
@@ -133,9 +237,10 @@
   #@(local.set $size (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end)) (then (local.get $size)) (else (call $bounded-index (local.get $end) (local.get $size)))))
   #@(local.set $first (call $bounded-index (local.get $start) (local.get $stop)))
-  #@(local.set $count (i32.sub (local.get $stop) (local.get $first)))
-  #@(block $scalar
-    (br_if $scalar (i32.or (i32.eqz (local.get $count)) (i32.eqz (call $packed-bulk-inert-p))))
+  #@(block $scalar (loop $next
+    (br_if $scalar (i32.eq (local.get $first) (local.get $stop)))
+    (local.set $count (call $sequence-strip-limit (i32.sub (local.get $stop) (local.get $first)) (i32.const 1)))
+    (br_if $scalar (i32.eqz (local.get $count)))
     (call $array-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
     (local.set $kind) (local.set $offset) (local.set $storage)
     (br_if $scalar (ref.is_null (local.get $storage)))
@@ -143,9 +248,12 @@
       (then (array.fill $vector (ref.cast (ref $vector) (local.get $storage)) (local.get $offset)
         (call $checked-vector-value (local.get $value)) (local.get $count)))
       (else (call $packed-fill-region (ref.cast (ref $array-blocks) (local.get $storage)) (local.get $offset) (local.get $count)
-      (call $array-kind-scale (local.get $kind)) (call $array-pack-value (local.get $kind) (local.get $value)))))
+        (call $array-kind-scale (local.get $kind)) (call $array-pack-value (local.get $kind) (local.get $value)))))
+    (local.set $first (i32.add (local.get $first) (local.get $count)))
+    (call $sequence-strip-complete (local.get $count) (i32.const 1))
+    (br_if $next (i32.lt_u (local.get $first) (local.get $stop)))
     (call $clear-values)
-    (return (local.get $sequence)))
+    (return (local.get $sequence))))
   #@(call $fill-sequence-native-cl (local.get $sequence) (local.get $value) (call $int (local.get $first)) (call $int (local.get $stop))))
 
 (define-runtime-function $replace-sequence-native
@@ -173,7 +281,6 @@
 
 (define-runtime-function $subsequence-native (($sequence :nullable-object) ($start :nullable-object) ($end :nullable-object) ($new :nullable-object) ($write i32)) (:nullable-object)
   (:locals ($size i32) ($first i32) ($stop i32) ($count i32) ($new-length i32)
-           ($storage :nullable-object) ($offset i32) ($kind i32) ($scale i32) ($shift i32)
            ($result :nullable-object))
   #@(local.set $size (call $proper-sequence-length (local.get $sequence)))
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end)) (then (local.get $size)) (else (call $bounded-index (local.get $end) (local.get $size)))))
@@ -184,24 +291,8 @@
       (if (i32.lt_u (local.get $new-length) (local.get $count)) (then (local.set $count (local.get $new-length))))
       (call $copy-sequence-region (local.get $sequence) (local.get $new) (local.get $first) (i32.const 0) (local.get $count))
       (return (local.get $new))))
-  #@(block $scalar
-    (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
-    (call $array-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
-    (local.set $kind) (local.set $offset) (local.set $storage)
-    (br_if $scalar (ref.is_null (local.get $storage)))
-    (if (i32.eqz (local.get $kind))
-      (then (return (call $reference-slice (ref.cast (ref $vector) (local.get $storage))
-        (local.get $offset) (local.get $count)))))
-    (local.set $scale (call $array-kind-scale (local.get $kind)))
-    (local.set $shift (i32.sub (i32.const 7) (local.get $scale)))
-    (br_if $scalar (i32.eqz (call $packed-payload-valid-p (ref.cast (ref $array-blocks) (local.get $storage))
-      (local.get $offset) (local.get $count) (local.get $kind) (local.get $shift))))
-    ;; Fresh owned storage is private until the copy finishes.
-    (local.set $result (call $packed-new (local.get $kind) (local.get $count) (i64x2.splat (i64.const 0))))
-    (call $packed-copy-region (call $packed-blocks (local.get $result)) (ref.cast (ref $array-blocks) (local.get $storage))
-      (i32.const 0) (local.get $offset) (local.get $count) (local.get $shift))
-    (call $clear-values)
-    (return (local.get $result)))
+  #@(local.set $result (call $try-array-slice (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1)))
+  #@(if (i32.eqz (ref.is_null (local.get $result))) (then (call $clear-values) (return (local.get $result))))
   #@(call $subsequence-native-cl (local.get $sequence) (call $int (local.get $first)) (call $int (local.get $stop))))
 
 (defun $case-string-region-cl ()
@@ -220,58 +311,64 @@
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'alphanumericp))) (ref.null eq) (ref.null eq) (ref.null eq))
         (call $node (i32.const 8) (i32.const ,(1+ (runtime-symbol-id 'subseq))) (ref.null eq) (ref.null eq) (ref.null eq)) (ref.null eq))))))
 
-;; Return the next logical position and the possibly copied string. Each
-;; completed block held only selected ASCII lanes and is final. A mixed
-;; block resumes with the checked character worker at its first selected lane.
+;; On a changed block in a read-only scan, stop before committing it and
+;; request a private copy. The caller settles this strip before copying.
 (define-runtime-function $packed-ascii-case-prefix
-    (($string :nullable-object) ($first i32) ($stop i32) ($write i32) ($mode i32))
-    (:nullable-object i32 i32)
+    (($string :nullable-object) ($first i32) ($stop i32) ($write i32) ($mode i32) ($word i32))
+    (i32 i32 i32)
   (:locals ($blocks (ref null $array-blocks)) ($offset i32) ($kind i32)
            ($slot i32) ($chunk i32) ($available i32) ($value v128) ($mapped v128)
-           ($flip v128) ($mask v128))
+           ($flip v128) ($mask v128) ($alnum v128) ($prior v128) ($upper v128) ($copy i32))
   #@(block $done
-    ;; XOR 32 on both sides of uppercasing exchanges the two ASCII letter
-    ;; ranges. Other ASCII characters round-trip without modification.
+    (call $packed-region (local.get $string) (local.get $first)
+      (i32.sub (local.get $stop) (local.get $first)) (i32.const 1))
+    (local.set $kind) (local.set $offset) (local.set $blocks)
+    (br_if $done (i32.ne (local.get $kind) (i32.const 1)))
     (local.set $flip (i32x4.splat (i32.shl (i32.and (local.get $mode) (i32.const 1)) (i32.const 5))))
-    (loop $resolve
-      (br_if $done (i32.eq (local.get $first) (local.get $stop)))
-      (call $packed-region (local.get $string) (local.get $first)
-        (i32.sub (local.get $stop) (local.get $first)) (i32.const 1))
-      (local.set $kind) (local.set $offset) (local.set $blocks)
-      (br_if $done (i32.ne (local.get $kind) (i32.const 1)))
-      (loop $next
-        (local.set $slot (i32.shr_u (local.get $offset) (i32.const 2)))
-        (local.set $available (i32.sub (i32.const 4) (i32.and (local.get $offset) (i32.const 3))))
-        (local.set $chunk ,(wat-unsigned-min '(local.get $available) '(i32.sub (local.get $stop) (local.get $first))))
-        (local.set $mask (if (result v128) (i32.eq (local.get $chunk) (i32.const 4))
-          (then (i32x4.splat (i32.const -1)))
-          (else (call $packed-fringe-mask (local.get $offset) (local.get $chunk) (i32.const 2)))))
-        (local.set $value (array.get $array-blocks (local.get $blocks) (local.get $slot)))
-        (br_if $done (v128.any_true (v128.and (local.get $mask)
-          (i32x4.gt_u (local.get $value) (i32x4.splat (i32.const 127))))))
-        (local.set $mapped (v128.xor (local.get $flip)
-          (call $packed-ascii-uppercase (v128.xor (local.get $value) (local.get $flip)))))
-        (local.set $mapped (v128.bitselect (local.get $mapped) (local.get $value) (local.get $mask)))
-        (if (v128.any_true (v128.xor (local.get $mapped) (local.get $value)))
-          (then
-            (if (i32.eqz (local.get $write))
-              (then
-                ;; Validate and copy the whole active result, including its
-                ;; unchanged prefix and suffix. Reacquire the new backing.
-                (local.set $string (call $subsequence-native (local.get $string) (call $int (i32.const 0))
-                  (ref.null eq) (ref.null eq) (i32.const 0)))
-                (local.set $write (i32.const 1))
-                (br_if $done (i32.eqz (call $packed-bulk-inert-p)))
-                (br $resolve)))
-            (array.set $array-blocks (local.get $blocks) (local.get $slot) (local.get $mapped))))
-        (local.set $offset (i32.add (local.get $offset) (local.get $chunk)))
-        (local.set $first (i32.add (local.get $first) (local.get $chunk)))
-        (br_if $next (i32.lt_u (local.get $first) (local.get $stop))))))
-  #@(local.get $string) #@(local.get $first) #@(local.get $write))
+    (loop $next
+      (local.set $slot (i32.shr_u (local.get $offset) (i32.const 2)))
+      (local.set $available (i32.sub (i32.const 4) (i32.and (local.get $offset) (i32.const 3))))
+      (local.set $chunk ,(wat-unsigned-min '(local.get $available) '(i32.sub (local.get $stop) (local.get $first))))
+      (local.set $mask (if (result v128) (i32.eq (local.get $chunk) (i32.const 4))
+        (then (i32x4.splat (i32.const -1)))
+        (else (call $packed-fringe-mask (local.get $offset) (local.get $chunk) (i32.const 2)))))
+      (local.set $value (array.get $array-blocks (local.get $blocks) (local.get $slot)))
+      (br_if $done (v128.any_true (v128.and (local.get $mask)
+        (i32x4.gt_u (local.get $value) (i32x4.splat (i32.const 127))))))
+      (if (i32.and (local.get $mode) (i32.const 2))
+        (then
+          (local.set $upper (call $packed-ascii-uppercase (local.get $value)))
+          (local.set $alnum (v128.or
+            (i32x4.lt_u (i32x4.sub (local.get $upper) (i32x4.splat (i32.const 65))) (i32x4.splat (i32.const 26)))
+            (i32x4.lt_u (i32x4.sub (local.get $value) (i32x4.splat (i32.const 48))) (i32x4.splat (i32.const 10)))))
+          ;; A lane starts a word exactly when its previous character was
+          ;; not alphanumeric. The first selected lane inherits WORD.
+          (local.set $prior (v128.bitselect (i32x4.splat (i32.sub (i32.const 0) (local.get $word)))
+            (i8x16.shuffle 0 1 2 3 0 1 2 3 4 5 6 7 8 9 10 11 (local.get $alnum) (local.get $alnum))
+            (call $packed-fringe-mask (local.get $offset) (i32.const 1) (i32.const 2))))
+          (local.set $mapped (v128.bitselect
+            (v128.xor (i32x4.splat (i32.const 32))
+              (call $packed-ascii-uppercase (v128.xor (i32x4.splat (i32.const 32)) (local.get $value))))
+            (local.get $upper) (local.get $prior))))
+        (else (local.set $mapped (v128.xor (local.get $flip)
+          (call $packed-ascii-uppercase (v128.xor (local.get $value) (local.get $flip)))))))
+      (local.set $mapped (v128.bitselect (local.get $mapped) (local.get $value) (local.get $mask)))
+      (if (v128.any_true (v128.xor (local.get $mapped) (local.get $value)))
+        (then
+          (if (i32.eqz (local.get $write)) (then (local.set $copy (i32.const 1)) (br $done)))
+          (array.set $array-blocks (local.get $blocks) (local.get $slot) (local.get $mapped))))
+      (local.set $offset (i32.add (local.get $offset) (local.get $chunk)))
+      (local.set $first (i32.add (local.get $first) (local.get $chunk)))
+      (if (i32.and (local.get $mode) (i32.const 2))
+        (then (local.set $word (i32.and (i32.const 1) (i32.shr_u (i32x4.bitmask (local.get $alnum))
+          (i32.and (i32.sub (local.get $offset) (i32.const 1)) (i32.const 3)))))))
+      (br_if $next (i32.lt_u (local.get $first) (local.get $stop)))))
+  #@(local.get $first) #@(local.get $word) #@(local.get $copy))
 
 (define-runtime-function $string-case-native
     (($string :nullable-object) ($start :nullable-object) ($end :nullable-object) ($write i32) ($mode i32)) (:nullable-object)
-  (:locals ($first i32) ($stop i32) ($length i32) ($offset i32) ($functions (ref $vector)))
+  (:locals ($first i32) ($stop i32) ($length i32) ($offset i32) ($functions (ref $vector))
+           ($word i32) ($limit i32) ($start-index i32) ($copy i32))
   #@(if (local.get $write)
     (then (if (i32.eqz (call $stringp-native (local.get $string)))
       (then (call $type-fail (local.get $string) (call $symbol (i32.const ,(runtime-symbol-id 'string)))
@@ -281,17 +378,30 @@
   #@(local.set $stop (if (result i32) (ref.is_null (local.get $end))
     (then (local.get $length)) (else (call $bounded-index (local.get $end) (local.get $length)))))
   #@(local.set $first (call $bounded-index (local.get $start) (local.get $stop)))
-  #@(if (i32.and (i32.eqz (i32.and (local.get $mode) (i32.const 2))) (call $packed-bulk-inert-p))
-    (then
-      (call $packed-ascii-case-prefix (local.get $string) (local.get $first) (local.get $stop) (local.get $write) (local.get $mode))
-      (local.set $write) (local.set $first) (local.set $string)
-      (if (i32.eq (local.get $first) (local.get $stop)) (then (call $clear-values) (return (local.get $string))))))
+  #@(block $scalar (loop $strip
+    (if (i32.eq (local.get $first) (local.get $stop)) (then (call $clear-values) (return (local.get $string))))
+    (local.set $limit (call $sequence-strip-limit (i32.sub (local.get $stop) (local.get $first)) (i32.const 1)))
+    (br_if $scalar (i32.eqz (local.get $limit)))
+    (local.set $start-index (local.get $first))
+    (local.set $limit (i32.add (local.get $first) (local.get $limit)))
+    (call $packed-ascii-case-prefix (local.get $string) (local.get $first) (local.get $limit)
+      (local.get $write) (local.get $mode) (local.get $word))
+    (local.set $copy) (local.set $word) (local.set $first)
+    (if (i32.ne (local.get $first) (local.get $start-index))
+      (then (call $sequence-strip-complete (i32.sub (local.get $first) (local.get $start-index)) (i32.const 1))))
+    (if (local.get $copy)
+      (then
+        (local.set $string (call $subsequence-native (local.get $string) (call $int (i32.const 0))
+          (ref.null eq) (ref.null eq) (i32.const 0)))
+        (local.set $write (i32.const 1))
+        (br $strip)))
+    (br_if $strip (i32.eq (local.get $first) (local.get $limit)))))
   #@(call $initialize-case-string-functions)
   #@(local.set $functions (call $vector-data (global.get $case-string-functions)))
   #@(local.set $offset (i32.shr_u (i32.and (local.get $mode) (i32.const 4)) (i32.const 1)))
   #@(call $case-string-region-cl (local.get $string) (call $int (local.get $first)) (call $int (local.get $stop))
     (array.new_fixed $vector 6
-      (call $int (i32.or (local.get $write)
+      (call $int (i32.or (i32.or (local.get $write) (i32.shl (local.get $word) (i32.const 3)))
         (i32.or (i32.shl (i32.and (local.get $mode) (i32.const 1)) (i32.const 1))
           (i32.shl (i32.eq (i32.and (local.get $mode) (i32.const 3)) (i32.const 2)) (i32.const 2)))))
       (array.get $vector (local.get $functions) (local.get $offset))
@@ -435,6 +545,7 @@
 (define-runtime-section sequence-construction-runtime-wat ()
   #@(global $case-string-functions (mut (ref null eq)) (ref.null eq))
   ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($list-cursor-buffer) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl) ($concatenate-native)
-  ($copy-sequence-region-cl) ($try-array-copy-region) ($copy-packed-segment) ($copy-sequence-region)
+  ($copy-sequence-region-cl) ($sequence-strip-limit) ($sequence-strip-complete) ($unit-strip-limit) ($copy-array-strip)
+  ($copy-array-strips) ($try-array-slice) ($try-array-copy-region) ($copy-packed-segment) ($copy-sequence-region)
   ($fill-sequence-native-cl) ($fill-sequence-native) ($replace-sequence-native)
   ($subsequence-native-cl) ($subsequence-native) ($case-string-region-cl) ($initialize-case-string-functions) ($packed-ascii-case-prefix) ($string-case-native) ($concatenate-apply) ($coerce-native) ($sequence-construction-primitive))

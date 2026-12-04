@@ -383,6 +383,32 @@
         (return_call $body (local.get $args) (local.get $env) (struct.get $obj $c (ref.cast (ref $obj) (local.get $name))))
   ))
 
+;; APPLY has snapshotted a foreign packet and installed its frame before
+;; reaching the resolved builtin. Inspect the live slots after the checkpoint.
+(define-runtime-function $array-packet-result
+    (($name :nullable-object) ($code i32) ($packet (ref $objects))) (:nullable-object i32)
+  (:locals ($write i32) ($id i32) ($rank i32) ($k :nullable-object) ($value :nullable-object))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (local.set $write (i32.lt_s (local.get $code) (i32.const 0)))
+    (local.set $rank (i32.sub (array.len (local.get $packet)) (i32.add (local.get $write) (i32.const 1))))
+    (br_if $miss (i32.gt_u (i32.sub (local.get $rank) (i32.const 2)) (i32.const 1)))
+    (local.set $id (i32.sub (select (i32.sub (i32.const 0) (local.get $code)) (local.get $code)
+      (local.get $write)) (i32.const 1)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects (global.get $canonical-builtin-functions)
+      (i32.add (i32.shl (local.get $id) (i32.const 1)) (local.get $write))))))
+    (call $native-validate-packet (local.get $packet))
+    (if (local.get $write)
+      (then (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))))
+    (if (i32.eq (local.get $rank) (i32.const 3))
+      (then (local.set $k (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 3))))))
+    (return_call $native-fixed-array-result (local.get $id)
+      (array.get $objects (local.get $packet) (local.get $write))
+      (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 1)))
+      (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 2)))
+      (local.get $k) (local.get $rank) (local.get $value) (local.get $write)))
+  #@(ref.null eq) #@(i32.const 0))
+
 (define-runtime-function $apply1
     (($name :nullable-object) ($args :nullable-object))
     (:nullable-object)
@@ -437,6 +463,14 @@
       (return_call $hir-apply (local.get $name) (local.get $args))))
   #@(if (ref.test (ref $objects) (local.get $args))
     (then
+      ,(wat-integer-branch '(local.get $code)
+        (append (mapcar (lambda (name) (1+ (runtime-symbol-id name))) (fixed-array-operations nil))
+                (mapcar (lambda (name) (- -1 (runtime-symbol-id name))) (fixed-array-operations t)))
+        (wat-fragment #@(block $array-miss
+          (call $array-packet-result (local.get $name) (local.get $code)
+            (ref.cast (ref $objects) (local.get $args)))
+          (i32.eqz) (br_if $array-miss)
+          (return))))
       (block $bit-packet-miss
         ;; APPLY0 admitted the owned slots before its checkpoint. Match the
         ;; actual resolved function after that checkpoint and frame setup.
@@ -771,4 +805,4 @@
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
-  ($apply1))
+  ($array-packet-result) ($apply1))

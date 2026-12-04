@@ -176,13 +176,7 @@
   #@(local.get $digits))
 
 (define-runtime-function $text (($characters :digits)) (:object)
-  (:locals ($index i32) ($length i32) ($text :object))
-  #@(local.set $length (array.len (local.get $characters)))
-  #@(local.set $text (call $simple-string-new (local.get $length) (i32.const 0) (i32.const 0)))
-  #@(block $done (loop $copy (br_if $done (i32.eq (local.get $index) (local.get $length)))
-    (call $simple-string-set-code (local.get $text) (local.get $index) (array.get $digits (local.get $characters) (local.get $index)))
-    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
-  #@(local.get $text))
+  #@(return_call $slice (local.get $characters) (i32.const 0) (array.len (local.get $characters))))
 
 ;; Bootstrap and ordinary flat-string equality make no Lisp calls.
 (define-runtime-function $bootstrap-string-equal (($a :nullable-object) ($b :nullable-object)) (i32)
@@ -220,24 +214,17 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$string-fold-equal-cl 'miricl-runtime:text-fold-equal-p :result :truth))))
 
 (define-runtime-function $string-fold-equal (($a :nullable-object) ($b :nullable-object)) (i32)
-  (:locals ($length i32) ($difference i32))
+  (:locals ($length i32))
   #@(if (i32.ne (call $tag (local.get $a)) (i32.const 10))
     (then (call $list-type-error (local.get $a) (i32.const ,(runtime-symbol-id 'string)))))
   #@(if (i32.ne (call $tag (local.get $b)) (i32.const 10))
     (then (call $list-type-error (local.get $b) (i32.const ,(runtime-symbol-id 'string)))))
   #@(if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
-  #@(if (call $packed-bulk-inert-p)
-    (then
-      (local.set $length (call $simple-string-length (local.get $a)))
-      (if (i32.ne (local.get $length) (call $simple-string-length (local.get $b)))
-        (then (return (i32.const 0))))
-      (if (i32.ge_u (local.get $length) (i32.const 8))
-        (then
-          (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
-            (i32.const 0) (i32.const 0) (local.get $length) (i32.const 1)
-            (i32.const ,+packed-scan-invert+) (i32.const 1) (i32.const 1)))
-          (if (i32.ne (local.get $difference) (i32.const -2))
-            (then (return (i32.eq (local.get $difference) (i32.const -1)))))))))
+  #@(local.set $length (call $simple-string-length (local.get $a)))
+  #@(if (i32.ne (local.get $length) (call $simple-string-length (local.get $b)))
+    (then (return (i32.const 0))))
+  #@(if (i32.ge_u (local.get $length) (i32.const 8))
+    (then (return_call $array-equal-native (local.get $a) (local.get $b) (i32.const 1))))
   #@(call $string-fold-equal-cl (local.get $a) (local.get $b)))
 
 (defun $string-designator-cl ()
@@ -283,7 +270,7 @@
            ($start2 :nullable-object) ($end2 :nullable-object)
            ($seen i32) ($bit i32) ($key-index i32) ($unknown i32) ($allow i32)
            ($i i32) ($j i32) ($stop1 i32) ($stop2 i32) ($length1 i32) ($length2 i32)
-           ($c1 i32) ($c2 i32) ($fold i32) ($cmp i32) ($difference i32) ($common i32)
+           ($fold i32) ($cmp i32) ($difference i32) ($common i32)
            ($saved-extra :nullable-object) ($saved-count i32) ($result :nullable-object))
   ;; Bind keywords directly: no rest closure, environment, or per-character
   ;; Lisp calls. SEEN preserves the leftmost occurrence, including NIL bounds
@@ -344,8 +331,8 @@
         (i32.and (i32.eq (local.get $stop1) (local.get $length1))
                  (i32.eq (local.get $stop2) (local.get $length2)))))
     (then (return (call $bool (call $string-equal (local.get $a) (local.get $b))))))
-  #@(if (call $packed-bulk-inert-p)
-    (then
+  #@(block $scalar
+      (br_if $scalar (global.get $debug-evaluating))
       (local.set $length1 (i32.sub (local.get $stop1) (local.get $i)))
       (local.set $length2 (i32.sub (local.get $stop2) (local.get $j)))
       (local.set $common (select (local.get $length1) (local.get $length2)
@@ -353,27 +340,20 @@
       (local.set $difference (i32.const -1))
       (if (i32.eqz (i32.and (ref.eq (local.get $a) (local.get $b))
            (i32.and (i32.eq (local.get $i) (local.get $j)) (i32.eq (local.get $stop1) (local.get $stop2)))))
-        (then (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
+        (then (call $packed-compare-strips (local.get $a) (local.get $b)
           (local.get $i) (local.get $j) (local.get $common) (i32.const 1)
-          (i32.const ,+packed-scan-invert+) (local.get $fold) (i32.const 1)))))
-      (if (i32.ne (local.get $difference) (i32.const -2))
-        (then
+          (i32.const ,+packed-scan-invert+) (local.get $fold) (i32.const 1) (i32.const 1))
+          (local.set $difference) (local.set $cmp)))
+      (if (i32.eq (local.get $difference) (i32.const -2))
+        (then (local.set $i (i32.add (local.get $i) (local.get $cmp)))
+              (local.set $j (i32.add (local.get $j) (local.get $cmp)))
+              (br $scalar)))
           (if (i32.ge_s (local.get $difference) (i32.const 0))
-            (then
-              (local.set $i (i32.add (local.get $i) (local.get $difference)))
-              (local.set $j (i32.add (local.get $j) (local.get $difference)))
-              (local.set $c1 (call $simple-string-code (local.get $a) (local.get $i)))
-              (local.set $c2 (call $simple-string-code (local.get $b) (local.get $j)))
-              (if (local.get $fold)
-                (then
-                  (local.set $c1 (call $string-upcase-code (local.get $c1)))
-                  (local.set $c2 (call $string-upcase-code (local.get $c2))))))
+            (then (local.set $i (i32.add (local.get $i) (local.get $difference))))
             (else
               (local.set $i (i32.add (local.get $i) (local.get $common)))
-              (local.set $c1 (local.get $length1))
-              (local.set $c2 (local.get $length2))))
-          (local.set $cmp (i32.sub (i32.gt_u (local.get $c1) (local.get $c2))
-            (i32.lt_u (local.get $c1) (local.get $c2))))
+              (local.set $cmp (i32.sub (i32.gt_u (local.get $length1) (local.get $length2))
+                                      (i32.lt_u (local.get $length1) (local.get $length2))))))
           (if (i32.eqz (local.get $op))
             (then (return (call $bool (i32.eqz (local.get $cmp))))))
           (if (i32.eq (local.get $op) (i32.const 1))
@@ -384,7 +364,7 @@
             (i32.gt_s (local.get $cmp) (i32.sub (i32.const 0) (i32.shr_u (local.get $op) (i32.const 2))))
             (i32.eqz (i32.and (local.get $op) (i32.const 1))))
             (then (return (call $int (local.get $i)))))
-          (return (ref.null eq))))))
+          (return (ref.null eq)))
   #@(local.set $saved-extra (call $extra-value-list))
   #@(local.set $saved-count (global.get $value-count))
   #@(local.set $result (call $compare-character-regions-cl (local.get $a) (local.get $b)
@@ -412,39 +392,70 @@
   (runtime-function-definition '$string-trim-native-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$string-trim-native-cl 'miricl-runtime:trim-text-value))))
 
+;; Return the first surviving index on the left or its exclusive upper bound
+;; on the right. A changed bag or unsupported view continues at the live end.
+(define-runtime-function $trim-singleton-end
+    (($bag :nullable-object) ($string :nullable-object) ($first i32) ($stop i32) ($right i32)) (i32)
+  (:locals ($strip i32) ($at i32) ($hit i32) ($item :nullable-object) ($flags i32))
+  #@(local.set $flags (i32.or (i32.const ,+packed-scan-invert+)
+    (select (i32.const ,+packed-scan-reverse+) (i32.const 0) (local.get $right))))
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $first) (local.get $stop)))
+    (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $stop) (local.get $first)) (i32.const 1)))
+    (block $checked
+      (br_if $checked (i32.eqz (local.get $strip)))
+      (if (ref.test (ref $cons) (local.get $bag))
+        (then
+          (br_if $checked (i32.eqz (ref.is_null (call $cdr (local.get $bag)))))
+          (local.set $item (call $car (local.get $bag))))
+        (else
+          (br_if $checked (i32.ne (call $array-sequence-length (local.get $bag)) (i32.const 1)))
+          (call $array-region (local.get $bag) (i32.const 0) (i32.const 1) (i32.const 1))
+          (drop) (drop) (br_if $checked (ref.is_null))
+          (local.set $item (call $array-raw-element (local.get $bag) (i32.const 0) (ref.null eq) (i32.const 0)))))
+      (local.set $at (select (i32.sub (local.get $stop) (local.get $strip)) (local.get $first) (local.get $right)))
+      (local.set $hit (call $packed-item-strip (local.get $item) (local.get $string)
+        (local.get $at) (i32.add (local.get $at) (local.get $strip)) (local.get $flags) (i32.const 1)))
+      (br_if $checked (i32.eq (local.get $hit) (i32.const -2)))
+      (if (i32.ge_s (local.get $hit) (i32.const 0))
+        (then
+          (call $sequence-strip-complete (select (i32.sub (local.get $stop) (local.get $hit))
+            (i32.add (i32.sub (local.get $hit) (local.get $first)) (i32.const 1)) (local.get $right)) (i32.const 1))
+          (return (i32.add (local.get $hit) (local.get $right)))))
+      (call $sequence-strip-complete (local.get $strip) (i32.const 1))
+      (if (local.get $right) (then (local.set $stop (local.get $at)))
+        (else (local.set $first (i32.add (local.get $first) (local.get $strip)))))
+      (br $next))
+    (call $thread-checkpoint)
+    (local.set $at (select (i32.sub (local.get $stop) (i32.const 1)) (local.get $first) (local.get $right)))
+    (br_if $done (i32.eqz (call $character-bag-contains-cl (local.get $bag)
+      (call $elt-element (local.get $string) (call $int (local.get $at)) (ref.null eq) (i32.const 0)))))
+    (if (local.get $right) (then (local.set $stop (local.get $at)))
+      (else (local.set $first (i32.add (local.get $first) (i32.const 1)))))
+    (br $next)))
+  #@(select (local.get $stop) (local.get $first) (local.get $right)))
+
 (define-runtime-function $string-trim-native (($bag :nullable-object) ($string :nullable-object) ($mode i32)) (:nullable-object)
-  (:locals ($result :nullable-object) ($item :nullable-object) ($bag-length i32)
-           ($length i32) ($first i32) ($stop i32) ($hit i32))
+  (:locals ($result :nullable-object) ($length i32) ($first i32) ($stop i32))
   #@(local.set $string (call $string-designator (local.get $string)))
-  #@(local.set $bag-length (call $proper-sequence-length (local.get $bag)))
-  #@(block $done (block $scalar
-    (br_if $scalar (i32.ne (local.get $bag-length) (i32.const 1)))
-    (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
-    (local.set $item (call $elt-element (local.get $bag) (call $int (i32.const 0)) (ref.null eq) (i32.const 0)))
-    (local.set $length (call $array-sequence-length (local.get $string)))
-    (local.set $stop (local.get $length))
-    ;; Even an empty input must validate the singleton bag. The first
-    ;; character-only probe checks the needle before scanning any lanes.
-    (if (i32.ne (local.get $mode) (i32.const 2))
-      (then
-        (local.set $hit (call $try-packed-item-scan (local.get $item) (local.get $string)
-          (i32.const 0) (local.get $stop) (i32.const ,+packed-scan-invert+) (i32.const 1)))
-        (br_if $scalar (i32.eq (local.get $hit) (i32.const -2)))
-        (local.set $first (select (local.get $stop) (local.get $hit) (i32.lt_s (local.get $hit) (i32.const 0))))))
-    (if (i32.or (i32.eq (local.get $mode) (i32.const 2))
-          (i32.and (i32.eqz (local.get $mode)) (i32.lt_u (local.get $first) (local.get $stop))))
-      (then
-        (local.set $hit (call $try-packed-item-scan (local.get $item) (local.get $string)
-          (local.get $first) (local.get $stop) (i32.const ,(logior +packed-scan-invert+ +packed-scan-reverse+)) (i32.const 1)))
-        (br_if $scalar (i32.eq (local.get $hit) (i32.const -2)))
-        (local.set $stop (i32.add (local.get $hit) (i32.const 1)))))
-    (local.set $result (local.get $string))
-    (if (i32.or (local.get $first) (i32.ne (local.get $stop) (local.get $length)))
-      (then (local.set $result (call $subsequence-native (local.get $string) (call $int (local.get $first))
-        (call $int (local.get $stop)) (ref.null eq) (i32.const 0)))))
-    (call $clear-values)
-    (br $done))
-    (local.set $result (call $string-trim-native-cl (local.get $bag) (local.get $string) (call $int (local.get $mode)))))
+  #@(if (i32.eq (call $proper-sequence-length (local.get $bag)) (i32.const 1))
+    (then
+      ;; Validate the sole bag element even when the input string is empty.
+      (drop (call $character-code (call $elt-element (local.get $bag) (call $int (i32.const 0)) (ref.null eq) (i32.const 0))))
+      (local.set $length (call $array-sequence-length (local.get $string)))
+      (local.set $stop (local.get $length))
+      (if (i32.ne (local.get $mode) (i32.const 2))
+        (then (local.set $first (call $trim-singleton-end (local.get $bag) (local.get $string)
+          (local.get $first) (local.get $stop) (i32.const 0)))))
+      (if (i32.ne (local.get $mode) (i32.const 1))
+        (then (local.set $stop (call $trim-singleton-end (local.get $bag) (local.get $string)
+          (local.get $first) (local.get $stop) (i32.const 1)))))
+      (local.set $result (local.get $string))
+      (if (i32.or (local.get $first) (i32.ne (local.get $stop) (local.get $length)))
+        (then (local.set $result (call $subsequence-native (local.get $string) (call $int (local.get $first))
+          (call $int (local.get $stop)) (ref.null eq) (i32.const 0)))))
+      (call $clear-values))
+    (else (local.set $result (call $string-trim-native-cl (local.get $bag) (local.get $string) (call $int (local.get $mode))))))
   ;; The target accepts empty NIL-element vectors as string designators.
   ;; TRIM may return a fresh string: supply an ordinary character-string view
   ;; rather than leaking the impossible element type through an unchanged tail.
@@ -468,4 +479,4 @@
   ($simple-string-new) ($simple-string-slice) ($copy-string-digits) ($simple-string-digits) ($text)
   ($string-equal)
   ($string-designator-cl) ($string-designator) ($string-element) ($compare-character-regions-cl) ($string-comparison)
-  ($character-bag-contains-cl) ($character-bag-contains) ($string-trim-native-cl) ($string-trim-native))
+  ($character-bag-contains-cl) ($character-bag-contains) ($string-trim-native-cl) ($trim-singleton-end) ($string-trim-native))

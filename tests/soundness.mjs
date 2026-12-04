@@ -8,6 +8,7 @@ import {Miricl, MiriclError} from '../scripts/miricl.mjs';
 import {checkCountedResults} from './soundness-counted-results.mjs';
 import {checkPollImports} from './soundness-poll-imports.mjs';
 import {checkScalarTransport} from './soundness-scalar-transport.mjs';
+import {checkFixedRankLayouts} from './soundness-array-layout.mjs';
 import {genericMetadataFixture} from './generic-metadata-fixture.mjs';
 
 function lispFunction(instance, expression) {
@@ -29,6 +30,11 @@ const evaluate = source => vm.evaluate(source, {eof: true}).output;
 const check = source => assert.equal(evaluate(source), 'T\n', source);
 const recover = () => assert.equal(evaluate("(funcall (compile-native '(lambda (x) (+ x 1))) 41)"), '42\n');
 try {
+  await vm.mountFile('/soundness-constructor-callback.lisp',
+    await fs.readFile(new URL('./soundness-constructor-callback.lisp', import.meta.url), 'utf8'));
+  check('(load "/soundness-constructor-callback.lisp")');
+  check('(soundness-constructor-callback::check-writer)');
+  check('(soundness-constructor-callback::check-initfunction)');
   evaluate('(in-package :miricl-compiler) (setq *compile-evaluations* nil) (ensure-compiler) (values)');
   check(await fs.readFile(new URL('./soundness-outlining.lisp', import.meta.url), 'utf8'));
   await checkPollImports(image);
@@ -1586,6 +1592,7 @@ try {
   }
   const rank1BackingSlot = vm.vm[rank1Reader](rank1View).indexOf(rank1Base);
   assert.notEqual(rank1BackingSlot, -1, 'The displaced view stores its immediate target.');
+  checkFixedRankLayouts(vm, rank1Value, rank1Clone, rank1BackingSlot, rejectPacketOperation);
   const rawHashGet = vm.vm['native-gethash-inline'];
   const rawHashPrimary = vm.vm['native-gethash-primary-inline'];
   const rawHashSet = vm.vm['native-puthash-inline'];
@@ -1897,6 +1904,23 @@ try {
     rank1Equal(rank1ReadRaw(target, BigInt(lane)), rank1Value(sentinel));
     rejectPacketOperation(() => vm.vm['native-call2'](bulkMismatch, target, source));
     if (kind === 'character') {
+      const output = rank1Value('(make-string-output-stream)');
+      const write = packetFunction("#'write-sequence");
+      const extract = packetFunction("#'get-output-stream-string");
+      const append = (text, sink) => vm.vm['native-call2'](write, text, sink);
+      assert.equal(append(validView, output), validView);
+      // The selected invalid character must not publish the speculative tail.
+      rejectPacketOperation(() => append(source, output));
+      const expected = vm.vm['native-call1'](bulkCopy, validView);
+      const extractEquals = () => vm.vm['native-call2'](packetFunction("#'string="),
+        vm.vm['native-call1'](extract, output), expected);
+      assert.notEqual(extractEquals(), null);
+      const falseStream = rank1Clone(rank1Value('(make-pathname :name "stream")'), fields => {
+        fields[0] = (fields[0] & ~63) | 22;
+      });
+      rejectPacketOperation(() => append(validView, falseStream));
+      assert.equal(append(expected, output), expected);
+      assert.notEqual(extractEquals(), null);
       // Move the decisive comparison just ahead of the invalid lane, within
       // the same SIMD block. Without it, traversal must reject that lane.
       for (const [name, predicate, seeksEqual, expected] of [
@@ -1922,6 +1946,27 @@ try {
       rejectPacketOperation(() => rank1ReadRaw(source, BigInt(lane)));
     }
   }
+  // Async REPLACE must check even the last source strip before publishing
+  // any writes. A successful early SEARCH need not inspect that suffix.
+  const sourceSize = 8194;
+  const malformedSource = rank1Value(`(progn
+    (defparameter *strip-source* (make-string ${sourceSize} :initial-element #\\a))
+    (defparameter *strip-target* (make-string ${sourceSize} :initial-element #\\x))
+    *strip-source*)`);
+  const storage = packedBlocks(malformedSource), storageType = vm.vm['core-object-type'](storage);
+  const slot = Math.floor((sourceSize - 2) / 2);
+  const savedWord = vm.vm[`core-read:${storageType}`](storage, slot);
+  const writeWord = vm.vm[`core-set:${storageType}`];
+  writeWord(storage, slot, (savedWord & ~0xffffffffn) | 0xd800n);
+  try {
+    assert.equal((await vm.evaluateAsync(`(and
+      (handler-case (progn (replace *strip-target* *strip-source*) nil)
+        (error (c) (plusp (length (princ-to-string c)))))
+      (every (lambda (c) (char= c #\\x)) *strip-target*)
+      (eql 0 (search "aaaa" *strip-source*)))`, {eof: true})).output, 'T\n');
+  } finally {writeWord(storage, slot, savedWord);}
+  assert.equal((await vm.evaluateAsync('(eq *strip-target* (replace *strip-target* *strip-source*))',
+    {eof: true})).output, 'T\n');
   console.log('Soundness: packed bulk operations reject malformed layouts and lanes and recover on valid regions.');
   const rank1Snapshot = vm.vm['native-aref-snapshot'];
   const rank1WideSnapshot = vm.vm['native-aref-snapshot64'];
@@ -4977,6 +5022,8 @@ try {
   const predicateCheckpoints = await fs.readFile(new URL('./soundness-predicate-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(predicateCheckpoints, {eof: true})).output, 'T\n', 'predicate checkpoints');
   const bitwiseCheckpoints = await fs.readFile(new URL('./soundness-bitwise-checkpoints.lisp', import.meta.url), 'utf8');
+  const arrayCheckpoints = await fs.readFile(new URL('./soundness-array-checkpoints.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(arrayCheckpoints, {eof: true})).output, 'T\n', 'array access checkpoints');
   assert.equal((await vm.evaluateAsync(bitwiseCheckpoints, {eof: true})).output, 'T\n', 'typed bitwise checkpoints');
   const consMutationCheckpoints = await fs.readFile(new URL('./soundness-cons-mutation-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(consMutationCheckpoints, {eof: true})).output, 'T\n', 'cons mutation checkpoints');

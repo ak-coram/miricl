@@ -129,7 +129,7 @@
 
 (define-runtime-function $placement-array-walk
     (($array :nullable-object) ($tag i32) ($fold i32) ($hash i32) ($budget i32)) (i32 i32)
-  (:locals ($rank i32) ($length i32) ($kind i32) ($index i32) ($sample i32) ($code i32)
+  (:locals ($rank i32) ($length i32) ($kind i32) ($index i32) ($sample i32) ($middle i32) ($code i32)
            ($value :nullable-object) ($data :nullable-object))
   #@(call $array-check-raw-read-miss (local.get $array))
   #@(local.set $rank (call $array-rank-value (local.get $array)))
@@ -161,16 +161,23 @@
   #@(if (i32.eq (local.get $tag) (i32.const 10))
     (then (local.set $data (local.get $array))
       ,(wat-fail-when #@(ref.is_null (local.get $data)) :malformed-form)))
-  ;; Hash the whole short vector. For a long vector, visit both ends
-  ;; first so common prefixes do not consume the entire sample.
+  ;; In each half visit its outer and inner edges alternately: 0, last,
+  ;; middle-1, middle, then one further in from each edge. Giving the lower
+  ;; half the extra element makes this a permutation even for odd lengths.
+  #@(local.set $middle (i32.shr_u (i32.add (local.get $length) (i32.const 1)) (i32.const 1)))
   #@(block $done (loop $next
     (br_if $done (i32.or (i32.eq (local.get $index) (local.get $length)) (i32.eqz (local.get $budget))))
     (local.set $sample (local.get $index))
     (if (i32.gt_u (local.get $length) (i32.const 24))
       (then
-        (local.set $sample (i32.shr_u (local.get $index) (i32.const 1)))
-        (if (i32.and (local.get $index) (i32.const 1))
-          (then (local.set $sample (i32.sub (i32.sub (local.get $length) (i32.const 1)) (local.get $sample)))))))
+        (local.set $sample (i32.shr_u (local.get $index) (i32.const 2)))
+        (if (i32.and (local.get $index) (i32.const 2))
+          (then (local.set $sample (select
+            (i32.add (local.get $middle) (local.get $sample))
+            (i32.sub (i32.sub (local.get $middle) (i32.const 1)) (local.get $sample))
+            (i32.and (local.get $index) (i32.const 1)))))
+          (else (if (i32.and (local.get $index) (i32.const 1))
+            (then (local.set $sample (i32.sub (i32.sub (local.get $length) (i32.const 1)) (local.get $sample)))))))))
     (if (i32.eq (local.get $tag) (i32.const 10))
       (then
         (local.set $code (call $simple-string-code (local.get $data) (local.get $sample)))
@@ -245,6 +252,45 @@
     (call $placement-atom-word (local.get $key) (local.get $tag) (local.get $fold)))
   #@(local.get $budget))
 
+(define-runtime-function $placement-string-word (($key :nullable-object)) (i32)
+  (:locals ($length i32) ($hash i32) ($seed i32) ($width i32) ($span i32)
+           ($step i32) ($offset i32) ($i i32) ($first-word i32) ($word i32) ($different i32))
+  #@(if (ref.test (ref $packed-vector) (local.get $key))
+    (then (local.set $length (call $simple-string-length (local.get $key))))
+    (else
+      (call $array-check-raw-read-miss (local.get $key))
+      (local.set $length (call $array-sequence-length (local.get $key)))))
+  #@(local.set $seed (call $hash-mix (i32.const ,+placement-hash-offset+) (local.get $length)))
+  #@(if (i32.le_u (local.get $length) (i32.const 1024))
+    (then (return_call $hash-character-region (local.get $key) (i32.const 0)
+      (local.get $length) (local.get $seed))))
+  ;; Equal-width window digests can be compared independent of their position.
+  ;; Uniform samples often mean that all distinguishing characters lie in a gap.
+  #@(local.set $width (select (i32.const 16) (i32.const 256)
+    (i32.le_u (local.get $length) (i32.const 16384))))
+  #@(local.set $span (i32.sub (local.get $length) (local.get $width)))
+  #@(local.set $step (i32.shr_u (local.get $span) (i32.const 3)))
+  #@(local.set $first-word (call $hash-character-region (local.get $key)
+    (i32.const 0) (local.get $width) (i32.const 0)))
+  #@(local.set $hash (call $hash-mix (local.get $seed) (local.get $first-word)))
+  #@(local.set $i (i32.const 1))
+  #@(loop $windows
+    (local.set $offset (select (local.get $span) (i32.mul (local.get $i) (local.get $step))
+      (i32.eq (local.get $i) (i32.const 8))))
+    (local.set $word (call $hash-character-region (local.get $key)
+      (local.get $offset) (local.get $width) (i32.const 0)))
+    (local.set $different (i32.or (local.get $different)
+      (i32.xor (local.get $first-word) (local.get $word))))
+    (local.set $hash (call $hash-mix (local.get $hash) (local.get $word)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br_if $windows (i32.le_u (local.get $i) (i32.const 8))))
+  ;; Cap the uniform-sample fallback to bound uninterrupted placement work.
+  #@(if (i32.and (i32.eqz (local.get $different))
+                 (i32.le_u (local.get $length) (i32.const 16384)))
+    (then (return_call $hash-character-region (local.get $key)
+      (i32.const 0) (local.get $length) (local.get $seed))))
+  #@(local.get $hash))
+
 (define-runtime-function $strong-hash-placement-code (($test i32) ($key :nullable-object)) (i32)
   (:locals ($tag i32) ($word i32) ($fold i32))
   #@(call $placement-check-key (local.get $key))
@@ -261,6 +307,13 @@
                          (i32.gt_u (i32.sub (local.get $tag) (i32.const 34)) (i32.const 2))))))))
     (then (return_call $hash-avalanche32
       (call $placement-atom-word (local.get $key) (local.get $tag) (local.get $fold)))))
+  #@(if (i32.eqz (local.get $fold))
+    (then
+      (if (i32.eq (local.get $tag) (i32.const 10))
+        (then (return_call $hash-avalanche32 (call $placement-string-word (local.get $key)))))
+      (if (i32.eq (local.get $tag) (i32.const 35))
+        (then (if (call $stringp-native (local.get $key))
+          (then (return_call $hash-avalanche32 (call $placement-string-word (local.get $key)))))))))
   #@(call $placement-walk (local.get $key) (local.get $fold)
     (i32.const ,+placement-hash-offset+) (i32.const ,+placement-hash-budget+))
   #@(drop) #@(local.set $word)
@@ -270,4 +323,4 @@
   ($next-identity-word) ($vector-identity-word) ($cons-identity-word) ($placement-identity-word)
   ($placement-scalar-integer-word) ($placement-character-word) ($placement-check-key)
   ($placement-atom-word) ($placement-number-part-word) ($placement-mix-atom) ($placement-array-walk)
-  ($placement-identity-prefix) ($placement-walk) ($strong-hash-placement-code))
+  ($placement-identity-prefix) ($placement-walk) ($placement-string-word) ($strong-hash-placement-code))

@@ -27,11 +27,11 @@
     (($a :nullable-object) ($b :nullable-object) ($first1 i32) ($stop1 i32) ($first2 i32) ($stop2 i32)
      ($key :nullable-object) ($function :nullable-object) ($negate i32) ($reverse i32)) (:nullable-object)
   (:locals ($fast i32) ($count1 i32) ($count2 i32) ($common i32)
-           ($i i32) ($j i32) ($difference i32))
+           ($i i32) ($j i32) ($difference i32) ($done i32))
   #@(if (ref.is_null (local.get $key))
     (then
       (local.set $fast (call $sequence-character-kind (local.get $function)))
-      (if (i32.and (i32.ne (local.get $fast) (i32.const 0)) (call $packed-bulk-inert-p))
+      (if (local.get $fast)
         (then
           (local.set $count1 (i32.sub (local.get $stop1) (local.get $first1)))
           (local.set $count2 (i32.sub (local.get $stop2) (local.get $first2)))
@@ -41,10 +41,11 @@
             (local.get $first1) (local.get $reverse)))
           (local.set $j (select (i32.sub (local.get $stop2) (local.get $common))
             (local.get $first2) (local.get $reverse)))
-          (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
+          (call $packed-compare-strips (local.get $a) (local.get $b)
             (local.get $i) (local.get $j) (local.get $common) (i32.const 1)
             ,(wat-packed-scan-flags :invert '(i32.eqz (local.get $negate)) :reverse '(local.get $reverse))
-            (i32.eq (local.get $fast) (i32.const 3)) (i32.ne (local.get $fast) (i32.const 1))))
+            (i32.eq (local.get $fast) (i32.const 3)) (i32.ne (local.get $fast) (i32.const 1)) (i32.const 0))
+          (local.set $difference) (local.set $done)
           (if (i32.ne (local.get $difference) (i32.const -2))
             (then
               (call $clear-values)
@@ -53,7 +54,12 @@
                   (i32.add (local.get $difference) (local.get $reverse)))))))
               (if (i32.eq (local.get $count1) (local.get $count2)) (then (return (ref.null eq))))
               (return (call $int (select (local.get $i) (i32.add (local.get $i) (local.get $common))
-                (local.get $reverse))))))))
+                (local.get $reverse))))))
+          (if (local.get $reverse)
+            (then (local.set $stop1 (i32.sub (local.get $stop1) (local.get $done)))
+                  (local.set $stop2 (i32.sub (local.get $stop2) (local.get $done))))
+            (else (local.set $first1 (i32.add (local.get $first1) (local.get $done)))
+                  (local.set $first2 (i32.add (local.get $first2) (local.get $done)))))))
       (if (i32.and (i32.ne (local.get $fast) (i32.const 0))
           (i32.and (i32.eq (call $tag (local.get $a)) (i32.const 10))
                    (i32.eq (call $tag (local.get $b)) (i32.const 10))))
@@ -90,8 +96,8 @@
 (define-runtime-function $search-sequence-native
     (($a :nullable-object) ($b :nullable-object) ($first1 i32) ($stop1 i32) ($first2 i32) ($stop2 i32)
      ($key :nullable-object) ($function :nullable-object) ($negate i32) ($reverse i32)) (:nullable-object)
-  (:locals ($length i32) ($fast i32) ($flags i32) ($found i32) ($character-path i32)
-           ($needle :nullable-object))
+  (:locals ($length i32) ($fast i32) ($flags i32) ($found i32) ($character-path i32) ($anchor i32)
+           ($needle :nullable-object) ($saved :nullable-object))
   #@(call $clear-values)
   #@(local.set $length (i32.sub (local.get $stop1) (local.get $first1)))
   #@(if (i32.eqz (local.get $length))
@@ -104,25 +110,55 @@
       (local.set $character-path (i32.and (i32.eqz (local.get $negate))
         (i32.and (i32.eq (call $tag (local.get $a)) (i32.const 10))
                  (i32.eq (call $tag (local.get $b)) (i32.const 10)))))
-      (if (i32.and (i32.eq (local.get $length) (i32.const 1))
-          (i32.and (i32.or (i32.eq (local.get $fast) (i32.const 1))
-                           (i32.and (local.get $character-path) (i32.eq (local.get $fast) (i32.const 2))))
-            (i32.and (call $arrayp-native (local.get $a))
-              (i32.and (call $arrayp-native (local.get $b)) (call $packed-bulk-inert-p)))))
-        (then
-          (local.set $needle (call $array-raw-element (local.get $a) (local.get $first1) (ref.null eq) (i32.const 0)))
-          ;; The generic worker visits candidates in forward order, including
-          ;; when FROM-END asks it to retain the latest one.
-          (local.set $flags (i32.or (local.get $negate) (select
-            (select (i32.const ,+packed-scan-reverse+) (i32.const ,+packed-scan-last+) (local.get $character-path))
-            (i32.const 0) (local.get $reverse))))
-          (local.set $found (call $try-packed-item-scan (local.get $needle)
-            (local.get $b) (local.get $first2) (local.get $stop2) (local.get $flags)
-            (i32.eq (local.get $fast) (i32.const 2))))
-          (if (i32.ne (local.get $found) (i32.const -2))
-            (then
-              (if (i32.lt_s (local.get $found) (i32.const 0)) (then (return (ref.null eq))))
-              (return (call $int (local.get $found)))))))
+      (block $ordinary
+        (br_if $ordinary (global.get $debug-evaluating))
+        (br_if $ordinary (i32.eqz (local.get $fast)))
+        (br_if $ordinary (i32.and (i32.ne (local.get $fast) (i32.const 1)) (i32.eqz (local.get $character-path))))
+        (br_if $ordinary (i32.eqz (i32.and (call $arrayp-native (local.get $a)) (call $arrayp-native (local.get $b)))))
+        ;; The character KMP snapshots all pattern codes before inspecting
+        ;; the source. Keep a checked private pattern when pruning its input.
+        (if (i32.and (local.get $character-path) (i32.gt_u (local.get $length) (i32.const 1)))
+          (then
+            (local.set $saved (call $try-array-slice (local.get $a) (local.get $first1) (local.get $length) (i32.const 1)))
+            (br_if $ordinary (ref.is_null (local.get $saved)))
+            (local.set $a (local.get $saved))
+            (local.set $first1 (i32.const 0))
+            (local.set $stop1 (local.get $length))))
+        ;; Service before acquiring the first live element, including a
+        ;; one-element pattern. The grant itself does not consume any work.
+        (br_if $ordinary (i32.eqz (call $sequence-strip-limit (i32.const 1) (i32.const 1))))
+        (local.set $flags (local.get $negate))
+        (local.set $anchor (local.get $first1))
+        (if (local.get $character-path)
+          (then
+            (if (local.get $reverse)
+              (then (local.set $flags (i32.const ,+packed-scan-reverse+))
+                (local.set $anchor (i32.sub (local.get $stop1) (i32.const 1)))))
+            (if (i32.eq (local.get $fast) (i32.const 3))
+              (then (local.set $flags (i32.or (local.get $flags) (i32.const ,+packed-scan-fold+))))))
+          (else
+            ;; Generic SEARCH walks candidate starts from left to right.
+            (if (i32.and (local.get $reverse) (i32.eq (local.get $length) (i32.const 1)))
+              (then (local.set $flags (i32.or (local.get $flags) (i32.const ,+packed-scan-last+)))))))
+        (if (local.get $character-path)
+          (then (local.set $needle (call $array-raw-element (local.get $a) (local.get $anchor) (ref.null eq) (i32.const 0)))))
+        (call $packed-item-scan-strips (local.get $needle) (local.get $b) (local.get $first2)
+          (select (local.get $stop2) (i32.add (i32.sub (local.get $stop2) (local.get $length)) (i32.const 1))
+            (local.get $character-path))
+          (local.get $flags) (i32.ne (local.get $fast) (i32.const 1)) (i32.const 0)
+          (if (result (ref null eq)) (local.get $character-path) (then (ref.null eq)) (else (local.get $a))) (local.get $anchor))
+        (local.set $found) (drop)
+        (br_if $ordinary (i32.eq (local.get $found) (i32.const -2)))
+        (if (i32.lt_s (local.get $found) (i32.const 0)) (then (call $clear-values) (return (ref.null eq))))
+        (if (i32.eq (local.get $length) (i32.const 1)) (then (call $clear-values) (return (call $int (local.get $found)))))
+        ;; First possible candidate: hand the whole remaining interval to
+        ;; the original worker once. Matches can straddle any strip boundary,
+        ;; and long repeated prefixes never cause repeated KMP construction.
+        (if (i32.and (local.get $character-path) (local.get $reverse))
+          (then (if (i32.ge_u (i32.sub (i32.add (local.get $found) (i32.const 1)) (local.get $first2)) (local.get $length))
+            (then (local.set $stop2 (i32.add (local.get $found) (i32.const 1))))))
+          (else (if (i32.ge_u (i32.sub (local.get $stop2) (local.get $found)) (local.get $length))
+            (then (local.set $first2 (local.get $found)))))))
       (if (i32.and (local.get $character-path) (i32.ne (local.get $fast) (i32.const 0)))
         (then (return (call $search-characters
           (local.get $a)

@@ -328,9 +328,80 @@
   (wat-fail-when #@(ref.is_null (local.get $function)) :malformed-form)
   #@(local.get $function))
 
+(defconstant +string-hash-prime+ 16777619)
+
+(defun wat-string-hash-step (hash code)
+  `(i32.add (i32.mul ,hash (i32.const ,+string-hash-prime+)) ,code))
+
+(define-runtime-function $hash-packed-characters
+    (($blocks (ref $array-blocks)) ($first i32) ($count i32) ($hash i32)) (i32)
+  (:locals ($end i32) ($block i32) ($limit i32) ($start i32)
+           ($lanes v128) ($bits v128) ($codes v128))
+  #@(local.set $end (i32.add (local.get $first) (local.get $count)))
+  ;; Only the selected characters at either edge belong to the key.
+  #@(block $aligned (loop $head
+    (br_if $aligned (i32.eqz (i32.and (local.get $first) (i32.const 3))))
+    (if (i32.eq (local.get $first) (local.get $end)) (then (return (local.get $hash))))
+    (local.set $hash ,(wat-string-hash-step '(local.get $hash)
+      '(call $array-checked-character-code (call $packed-word32-get (local.get $blocks) (local.get $first)))))
+    (local.set $first (i32.add (local.get $first) (i32.const 1))) (br $head)))
+  #@(local.set $block (i32.shr_u (local.get $first) (i32.const 2)))
+  #@(local.set $limit (i32.shr_u (local.get $end) (i32.const 2)))
+  #@(if (i32.lt_u (local.get $block) (local.get $limit))
+    (then
+      ;; Every lane advances four polynomial powers per block. The incoming
+      ;; hash occupies the units lane so alignment cannot affect the digest.
+      (local.set $lanes (i32x4.replace_lane 3 (v128.const i32x4 0 0 0 0) (local.get $hash)))
+      (local.set $start (local.get $first))
+      (loop $next
+        (local.set $codes (array.get $array-blocks (local.get $blocks) (local.get $block)))
+        (local.set $bits (v128.or (local.get $bits) (local.get $codes)))
+        (local.set $lanes (i32x4.add (i32x4.mul (local.get $lanes)
+          (i32x4.splat (i32.const ,(ldb (byte 32 0) (expt +string-hash-prime+ 4))))) (local.get $codes)))
+        (local.set $block (i32.add (local.get $block) (i32.const 1)))
+        (br_if $next (i32.lt_u (local.get $block) (local.get $limit))))
+      (local.set $first (i32.shl (local.get $limit) (i32.const 2)))
+      ;; Below U+8000 every lane is a Unicode scalar. A high bit requires
+      ;; checking the original lanes for surrogates and out-of-range values.
+      (if (v128.any_true (v128.and (local.get $bits) (i32x4.splat (i32.const -32768))))
+        (then ,(wat-fail-when #@(i32.eqz (call $packed-payload-valid-p (local.get $blocks)
+          (local.get $start) (i32.sub (local.get $first) (local.get $start)) (i32.const 1) (i32.const 2)))
+          :malformed-form)))
+      (local.set $hash ,(reduce #'wat-string-hash-step
+        (loop for i below 4 collect `(i32x4.extract_lane ,i (local.get $lanes)))))))
+  #@(block $done (loop $tail (br_if $done (i32.eq (local.get $first) (local.get $end)))
+    (local.set $hash ,(wat-string-hash-step '(local.get $hash)
+      '(call $array-checked-character-code (call $packed-word32-get (local.get $blocks) (local.get $first)))))
+    (local.set $first (i32.add (local.get $first) (i32.const 1))) (br $tail)))
+  #@(local.get $hash))
+
+;; The caller validates the string and its active interval. A missed packed
+;; region (for example a deep displacement) reads the same polynomial in
+;; logical character order using the general checked resolver.
+(define-runtime-function $hash-character-region
+    (($string :nullable-object) ($first i32) ($count i32) ($hash i32)) (i32)
+  (:locals ($blocks (ref null $array-blocks)) ($offset i32) ($end i32))
+  #@(if (ref.test (ref $packed-vector) (local.get $string))
+    (then (return_call $hash-packed-characters (call $packed-blocks (local.get $string))
+      (local.get $first) (local.get $count) (local.get $hash))))
+  #@(call $packed-region (local.get $string) (local.get $first) (local.get $count) (i32.const 1))
+  #@(drop) #@(local.set $offset) #@(local.set $blocks)
+  #@(if (ref.test (ref $array-blocks) (local.get $blocks))
+    (then (return_call $hash-packed-characters (ref.as_non_null (local.get $blocks))
+      (local.get $offset) (local.get $count) (local.get $hash))))
+  #@(local.set $end (i32.add (local.get $first) (local.get $count)))
+  #@(block $done (loop $next (br_if $done (i32.eq (local.get $first) (local.get $end)))
+    (local.set $hash ,(wat-string-hash-step '(local.get $hash)
+      '(call $value-n (call $array-raw-element (local.get $string) (local.get $first) (ref.null eq) (i32.const 0)))))
+    (local.set $first (i32.add (local.get $first) (i32.const 1))) (br $next)))
+  #@(local.get $hash))
+
 (define-runtime-function $hash-string-code (($x :nullable-object) ($hash i32) ($fold i32)) (i32)
   (:locals ($data :nullable-object) ($i i32) ($code i32))
   #@(local.set $data (local.get $x))
+  #@(if (i32.eqz (local.get $fold))
+    (then (return_call $hash-avalanche32 (call $hash-character-region (local.get $x) (i32.const 0)
+      (call $simple-string-length (local.get $x)) (local.get $hash)))))
   #@(block $done (loop $next (br_if $done (i32.eq (local.get $i) (call $simple-string-length (local.get $data))))
     (local.set $code (call $simple-string-code (local.get $data) (local.get $i)))
     (if (local.get $fold) (then (local.set $code (call $string-upcase-code (local.get $code)))))
@@ -879,7 +950,7 @@
   ($hash-iterator-state) ($hash-iterator-next)
   ($hash-mix) ($hash-avalanche32) ($hash-callback-primary) ($hash-callback-code)
   ($hash-test-function-id) ($fasl-canonical-builtin) ($fasl-builtin-function-code) ($fasl-builtin-function)
-  ($hash-string-code) ($hash-float-code) ($hash-code)
+  ($hash-packed-characters) ($hash-character-region) ($hash-string-code) ($hash-float-code) ($hash-code)
   ($strong-placement-hash) ($require-hash-table)
   ($hash-lookup) ($hash-lookup-value) ($hash-key-present)
   ($puthash-native) ($remhash-native) ($clear-hash-native)

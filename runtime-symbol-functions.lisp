@@ -189,8 +189,40 @@
 
 (define-runtime-function $getf-native
     (($plist :nullable-object) ($indicator :nullable-object) ($default :nullable-object)) (:nullable-object)
-  #@(call $check-apply-list (local.get $plist))
-  #@(call $property-value (local.get $plist) (local.get $indicator) (local.get $default)))
+  (:locals ($cursor :nullable-object) ($anchor :nullable-object) ($value :nullable-object)
+           ($found i32) ($limit i32) ($done i32) ($span i64) ($power i64))
+  #@(local.set $cursor (local.get $plist))
+  #@(local.set $anchor (local.get $cursor))
+  #@(local.set $power (i64.const 1))
+  ;; Check the whole spine, retaining the first matching value. A single
+  ;; traversal also avoids trusting an earlier properness check after service.
+  #@(block $end (loop $strip
+    (br_if $end (ref.is_null (local.get $cursor)))
+    (local.set $limit (call $unit-strip-limit (i32.const 2048)))
+    (local.set $done (i32.const 0))
+    (block $finish (loop $pair
+      (br_if $finish (ref.is_null (local.get $cursor)))
+      (local.set $value (call $cdr (local.get $cursor)))
+      (if (ref.is_null (local.get $value))
+        (then
+          (if (i32.eqz (local.get $found))
+            (then (call $list-type-error (local.get $value) (i32.const ,(runtime-symbol-id 'cons)))))
+          (local.set $cursor (ref.null eq)) (br $finish)))
+      (if (i32.and (i32.eqz (local.get $found)) (ref.eq (call $car (local.get $cursor)) (local.get $indicator)))
+        (then (local.set $default (call $car (local.get $value))) (local.set $found (i32.const 1))))
+      (local.set $cursor (call $cdr (local.get $value)))
+      (local.set $done (i32.add (local.get $done) (i32.const 1)))
+      (if (ref.eq (local.get $cursor) (local.get $anchor))
+        (then (call $type-fail (local.get $plist) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+          (i32.const ,(runtime-error-code :expected-designator)))))
+      (local.set $span (i64.add (local.get $span) (i64.const 1)))
+      (if (i64.eq (local.get $span) (local.get $power))
+        (then (local.set $span (i64.const 0)) (local.set $anchor (local.get $cursor))
+          (local.set $power (i64.shl (local.get $power) (i64.const 1)))))
+      (br_if $pair (i32.lt_u (local.get $done) (local.get $limit)))))
+    (if (local.get $done) (then (call $sequence-strip-complete (local.get $done) (i32.const 1))))
+    (br $strip)))
+  #@(local.get $default))
 
 (defun $property-link-cell ()
   (runtime-function-definition '$property-link-cell

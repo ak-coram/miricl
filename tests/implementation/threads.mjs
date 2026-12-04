@@ -322,13 +322,28 @@ clockAdvance += 1000;
 assert.deepEqual(await vm.readFile(transferPath), transferBytes);
 console.log('PASS file transfers after async evaluation and background work');
 
-// Native installation reenters Wasm synchronously to transfer computed integer
-// bytes. Force cooperative slices to expire, including the rejection path,
-// then check that ordinary scheduling and multiple values still work.
+await vm.mountFile('/sequence-checkpoints.lisp',
+  await fs.readFile(new URL('./sequence-checkpoints.lisp', import.meta.url)));
+await vm.mountFile('/kernel-checkpoints.txt', new TextEncoder().encode('a'.repeat(262144) + 'END\n'));
+assert.equal((await vm.evaluateAsync('(load "/sequence-checkpoints.lisp")', {eof: true})).output, 'T\n');
 const transferHostService = vm.hostService;
 vm.hostService = (operation, argument) => originalHostService(operation, argument)
   + (operation === 1 ? (clockAdvance += 1000) : 0);
 try {
+  // Advancing the clock on each sample makes the peer runnable throughout
+  // a long operation regardless of the host's actual execution speed.
+  for (const operation of ['fill', 'replace', 'search', 'search-pattern', 'mismatch', 'equalp', 'nstring-upcase',
+    'string-left-trim', 'reverse', 'list-length', 'member', 'getf']) {
+    assert.equal((await vm.evaluateAsync(`(cl-user::check-sequence-checkpoints :${operation})`,
+      {eof: true})).output, 'T\n', `Peer interrupt inside ${operation}`);
+  }
+  for (const operation of ['wide-product', 'bit-and', 'read-line']) {
+    assert.equal((await vm.evaluateAsync(`(cl-user::check-runtime-kernel-checkpoints :${operation})`,
+      {eof: true})).output, 'T\n', `Peer progress inside ${operation}`);
+  }
+  // Native installation reenters Wasm synchronously to transfer computed
+  // integer bytes. Check successful installation, rejection and recovery
+  // while cooperative slices expire.
   assert.equal((await vm.evaluateAsync(`(let ((miricl-compiler:*compile-evaluations* nil))
     (let* ((unit (miricl-compiler:compile-to-hir '(lambda (x) (values (+ x 2) nil :compiled))))
            (worker (miricl-threads:make-thread (lambda () (miricl-threads:thread-yield) :ran))))

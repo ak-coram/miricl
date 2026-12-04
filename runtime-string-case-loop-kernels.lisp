@@ -7,7 +7,7 @@
 (defun case-string-region-value (string first stop state)
   "Convert a validated region, copying only upon the first changed character.
 STATE is #(flags uppercase lowercase alphanumeric copy-region). Flag bit 0 permits mutation;
-bit 1 selects downcase, bit 2 selects capitalization. Character callbacks are
+bit 1 selects downcase, bit 2 selects capitalization, bit 3 continues a word. Character callbacks are
 canonical checked target operations, not user callbacks. Bounds refer to the
 initial logical string region; CHAR continues to resolve live displacement."
   (declare (type string string) (type (integer 0 #x7fffffff) first stop)
@@ -20,8 +20,8 @@ initial logical string region; CHAR continues to resolve live displacement."
           (write (not (zerop (logand flags 1))))
           (down (not (zerop (logand flags 2))))
           (capitalize (not (zerop (logand flags 4))))
-          (word nil) (index first))
-     (declare (type (integer 0 7) flags)
+          (word (not (zerop (logand flags 8)))) (index first))
+     (declare (type (integer 0 15) flags)
               (type function upper lower alphanumeric copy-region)
               (type (integer 0 #x7fffffff) index))
      (block result

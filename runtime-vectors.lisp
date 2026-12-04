@@ -62,23 +62,12 @@
   #@(array.copy $vector $vector (local.get $target) (local.get $first)
     (local.get $source) (local.get $from) (local.get $count)))
 
-(define-runtime-function $reference-slice (($source (ref $vector)) ($first i32) ($count i32)) (:object)
-  (:locals ($result (ref $vector)))
-  #@(local.set $result (call $vector-allocate (local.get $count)))
-  #@(call $copy-reference-region (local.get $result) (local.get $source) (i32.const 0)
-    (local.get $first) (local.get $count))
-  #@(call $clear-values)
-  #@(local.get $result))
-
 (define-runtime-function $vector-slice (($vector :nullable-object) ($first i32) ($count i32)) (:object)
-  (:locals ($data (ref $vector)) ($length i32))
-  #@(if (call $packed-bulk-inert-p)
-    (then
-      (local.set $data (call $vector-data (local.get $vector)))
-      (local.set $length (call $vector-length (local.get $data)))
-      (if (i32.and (i32.le_u (local.get $first) (local.get $length))
-        (i32.le_u (local.get $count) (i32.sub (local.get $length) (local.get $first))))
-        (then (return_call $reference-slice (local.get $data) (local.get $first) (local.get $count))))))
+  (:locals ($result :nullable-object))
+  #@(local.set $result (call $try-array-slice (call $vector-data (local.get $vector))
+    (local.get $first) (local.get $count) (i32.const 0)))
+  #@(if (i32.eqz (ref.is_null (local.get $result)))
+    (then (call $clear-values) (return (ref.as_non_null (local.get $result)))))
   #@(ref.as_non_null (call $vector-slice-cl (local.get $vector) (call $int (local.get $first)) (call $int (local.get $count)))))
 
 (define-runtime-function $vector-reverse (($vector :nullable-object) ($write i32)) (:nullable-object)
@@ -240,7 +229,7 @@
   #@(call $emit-char (i32.const 41)))
 
 (define-runtime-section vector-runtime-wat ()
-  ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($copy-reference-region) ($reference-slice) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
+  ($vector-length) ($vector-data) ($vector-allocate) ($vector-filled) ($make-vector-native) ($fill-vector-from-list) ($vector-from-list) ($vector-list) ($vector-slice-cl) ($copy-reference-region) ($vector-slice) ($vector-reverse-in-place) ($vector-reverse)
   ($vector-checked-data-length) ($vector-index-error) ($vector-index-in-range) ($vector-checked-index) ($vector-constant-data)
   ($checked-vector-value) ($vector-slot) ($vector-ref) ($vector-ref-constant) ($vector-set) ($vector-set-constant)
   ($vector-equalp-cl) ($vector-equalp)

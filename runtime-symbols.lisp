@@ -103,6 +103,58 @@
     (wat-fragment #@(i32.and (ref.test (ref i31) ,(operand left))
                             (ref.test (ref i31) ,(operand right))))))
 
+;; EQL is also used while native lookups hold an observation. Compare one
+;; radix-2^15 digit of a rational cross product without a scheduler call.
+;; The validated limb bound is floor((2^32-1)/15), so even a full diagonal
+;; plus its incoming carry fits in i64.
+(define-runtime-function $ratio-product-digit (($a :object) ($b :object) ($k i32) ($sum i64)) (i64)
+  (:locals ($i i32) ($end i32) ($n i32))
+  #@(local.set $n (call $integer-length (local.get $b)))
+  #@(local.set $i (select (i32.sub (i32.add (local.get $k) (i32.const 1)) (local.get $n)) (i32.const 0)
+    (i32.ge_u (local.get $k) (local.get $n))))
+  #@(local.set $end ,(wat-unsigned-min '(i32.add (local.get $k) (i32.const 1)) '(call $integer-length (local.get $a))))
+  #@(block $done (loop $term
+    (br_if $done (i32.ge_u (local.get $i) (local.get $end)))
+    (local.set $sum (i64.add (local.get $sum) (i64.extend_i32_u (i32.mul (call $digit (local.get $a) (local.get $i))
+      (call $digit (local.get $b) (i32.sub (local.get $k) (local.get $i)))))))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $term)))
+  #@(local.get $sum))
+
+(define-runtime-function $eql-ratio (($a (ref $obj)) ($b (ref $obj))) (i32)
+  (:locals ($an :nullable-object) ($ad :nullable-object) ($bn :nullable-object) ($bd :nullable-object)
+           ($left i64) ($right i64) ($i i32) ($stop i32))
+  #@(local.set $an (struct.get $obj $a (local.get $a))) #@(local.set $ad (struct.get $obj $b (local.get $a)))
+  #@(local.set $bn (struct.get $obj $a (local.get $b))) #@(local.set $bd (struct.get $obj $b (local.get $b)))
+  (runtime-wat-forms
+    (loop for component in '($an $ad $bn $bd) append
+      (list `(call $validate-bit-integer-layout (local.get ,component))
+            (wat-fail-when #@(i32.ne (call $tag (local.get ,component)) (i32.const 1)) :malformed-form))))
+  (wat-fail-when #@(i32.or (i32.le_s (call $value-n (local.get $ad)) (i32.const 0))
+                          (i32.le_s (call $value-n (local.get $bd)) (i32.const 0))) :malformed-form)
+  #@(if (i32.ne (call $value-n (local.get $an)) (call $value-n (local.get $bn))) (then (return (i32.const 0))))
+  #@(if (i32.eqz (call $cmpabs (ref.as_non_null (local.get $ad)) (ref.as_non_null (local.get $bd))))
+    (then (return (i32.eqz (call $cmpabs (ref.as_non_null (local.get $an)) (ref.as_non_null (local.get $bn)))))))
+  ;; Serialized objects can have valid integer components without carrying
+  ;; a proof that the fraction is reduced. Unequal denominators can still
+  ;; denote the same rational. Compare exactly and stop at the first differing digit.
+  #@(local.set $stop (i32.add (call $integer-length (ref.as_non_null (local.get $an)))
+    (call $integer-length (ref.as_non_null (local.get $bd)))))
+  #@(local.set $i (i32.add (call $integer-length (ref.as_non_null (local.get $bn)))
+    (call $integer-length (ref.as_non_null (local.get $ad)))))
+  #@(local.set $stop (select (local.get $stop) (local.get $i) (i32.gt_u (local.get $stop) (local.get $i))))
+  #@(local.set $i (i32.const 0))
+  #@(loop $next
+    (local.set $left (call $ratio-product-digit (ref.as_non_null (local.get $an)) (ref.as_non_null (local.get $bd))
+      (local.get $i) (local.get $left)))
+    (local.set $right (call $ratio-product-digit (ref.as_non_null (local.get $bn)) (ref.as_non_null (local.get $ad))
+      (local.get $i) (local.get $right)))
+    (if (i64.ne (i64.and (i64.xor (local.get $left) (local.get $right)) (i64.const 32767)) (i64.const 0))
+      (then (return (i32.const 0))))
+    (local.set $left (i64.shr_u (local.get $left) (i64.const 15)))
+    (local.set $right (i64.shr_u (local.get $right) (i64.const 15)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $next (i32.lt_u (local.get $i) (local.get $stop))))
+  #@(i32.const 1))
+
 (define-runtime-function $eql-same-tag
     (($a :nullable-object) ($b :nullable-object) ($kind i32))
     (i32)
@@ -110,15 +162,19 @@
   #@(if (i32.eq (local.get $kind) (i32.const 1))
     (then (return (i32.and (i32.eq (call $value-n (local.get $a)) (call $value-n (local.get $b)))
       (i32.eqz (call $cmpabs (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))))
-  #@(if (i32.eq (local.get $kind) (i32.const 2))
-    (then (return (call $numeric-equal-tagged
-      (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $kind) (local.get $kind)))))
   #@(if (i32.le_u (i32.sub (local.get $kind) (i32.const 3)) (i32.const 1))
       (then (return (i64.eq (i64.reinterpret_f64 (struct.get $obj $f (ref.cast (ref $obj) (local.get $a))))
                            (i64.reinterpret_f64 (struct.get $obj $f (ref.cast (ref $obj) (local.get $b))))))))
+  #@(if (i32.eq (local.get $kind) (i32.const 2))
+    (then (return_call $eql-ratio (ref.cast (ref $obj) (local.get $a)) (ref.cast (ref $obj) (local.get $b)))))
   #@(if (i32.eq (local.get $kind) (i32.const 5))
-      (then (return (i32.and (call $eql (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))) (struct.get $obj $a (ref.cast (ref $obj) (local.get $b))))
-                             (call $eql (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (struct.get $obj $b (ref.cast (ref $obj) (local.get $b))))))))
+    (then
+      ,@(loop for operand in '($a $b) append
+        (loop for component in '($a $b) collect
+          (wat-fail-when #@(i32.gt_u (i32.sub (call $tag (struct.get $obj ,component (ref.cast (ref $obj) (local.get ,operand))))
+            (i32.const 1)) (i32.const 3)) :malformed-form)))
+      (return (i32.and (call $eql (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))) (struct.get $obj $a (ref.cast (ref $obj) (local.get $b))))
+                       (call $eql (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (struct.get $obj $b (ref.cast (ref $obj) (local.get $b))))))))
   #@(if (i32.eq (local.get $kind) (i32.const 16))
       (then (return (i32.eq (call $value-n (local.get $a)) (call $value-n (local.get $b))))))
   #@(i32.const 0))
@@ -314,7 +370,7 @@
   #@(unreachable))
 
 (define-runtime-section equality-runtime-wat ()
-  ($eql-same-tag)
+  ($ratio-product-digit) ($eql-ratio) ($eql-same-tag)
   ($eql)
   ($equal-pathnames)
   ($object-equal)

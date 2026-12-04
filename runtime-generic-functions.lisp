@@ -38,7 +38,8 @@
   '(compute-applicable-methods compute-effective-method compute-discriminating-function))
 (defparameter *slot-protocol-binding-names*
   '(class-slots class-finalized-p slot-definition-name slot-definition-allocation
-    slot-definition-type slot-value-using-class method-lambda-list))
+    slot-definition-type slot-definition-initargs slot-definition-initfunction
+    slot-boundp-using-class slot-value-using-class method-lambda-list class-default-initargs allocate-instance))
 (defparameter *setf-slot-protocol-binding-names* '(slot-value-using-class))
 
 (define-runtime-function $live-dispatch-protocol-p (($owner :nullable-object)) (i32)

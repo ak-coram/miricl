@@ -250,6 +250,71 @@
       (call $bit-write-word (local.get $data-result) (i32.add (local.get $offset-result) (local.get $i)) (local.get $word) (local.get $bits))
       (local.set $i (i32.add (local.get $i) (local.get $bits))) (br $next))))
 
+;; For flat bit vectors, extent, kind and backing pointer are immutable
+;; WasmGC fields. Reuse those checked identities and load live lane values
+;; at each strip. One aligned vector operation reads at most two blocks and
+;; stores one result block. The last grant also masks the partial final block.
+(define-runtime-function $flat-bit-array-strips
+    (($op i32) ($a (ref $array-blocks)) ($b (ref $array-blocks)) ($result (ref $array-blocks)) ($length i32)) ()
+  (:locals ($pos i32) ($remaining i32) ($blocks i32) ($bits i32))
+  #@(local.set $remaining (local.get $length))
+  #@(block $end (loop $next
+    (br_if $end (i32.eqz (local.get $remaining)))
+    (local.set $blocks (call $sequence-strip-limit (i32.shr_u (i32.add (local.get $remaining) (i32.const 127)) (i32.const 7)) (i32.const 1)))
+    (if (i32.eqz (local.get $blocks)) (then (call $thread-checkpoint) (local.set $blocks (i32.const 1))))
+    (local.set $bits ,(wat-unsigned-min '(i32.shl (local.get $blocks) (i32.const 7)) '(local.get $remaining)))
+    (call $bit-array-aligned (local.get $op) (local.get $a) (local.get $b) (local.get $result)
+      (local.get $pos) (local.get $pos) (local.get $pos) (local.get $bits))
+    (local.set $pos (i32.add (local.get $pos) (local.get $bits)))
+    (local.set $remaining (i32.sub (local.get $remaining) (local.get $bits)))
+    (call $sequence-strip-complete (local.get $blocks) (i32.const 1)) (br $next))))
+
+(defun wat-check-bit-operation-shape ()
+  (wat-fail-when #@(i32.or (i32.ne (call $bit-array-extent (local.get $a)) (local.get $length))
+      (i32.or (i32.eqz (call $bit-array-same-shape (local.get $a) (local.get $b) (local.get $length)))
+        (i32.eqz (call $bit-array-same-shape (local.get $a) (local.get $result) (local.get $length))))) :malformed-form))
+
+;; A unit covers at most one 32-bit part of a potentially unaligned range.
+;; A user-supplied displaced destination is written only after all inputs
+;; have been sampled, so changing aliases cannot overwrite future operands.
+(define-runtime-function $bit-array-strips
+    (($op i32) ($a :nullable-object) ($b :nullable-object) ($result :nullable-object) ($target :nullable-object) ($length i32) ($copy :nullable-object)) ()
+  (:locals ($done i32) ($words i32) ($bits i32) ($remaining i32) ($x i32) ($y i32) ($z i32)
+           ($left (ref null $array-blocks)) ($right (ref null $array-blocks)) ($out (ref null $array-blocks)))
+  #@(block $end (loop $next
+    (br_if $end (i32.eq (local.get $done) (local.get $length)))
+    (local.set $remaining (i32.sub (local.get $length) (local.get $done)))
+    (local.set $words (call $sequence-strip-limit (i32.shr_u (i32.add (local.get $remaining) (i32.const 31)) (i32.const 5)) (i32.const 3)))
+    ,(wat-check-bit-operation-shape)
+    (block $checked
+      (br_if $checked (i32.eqz (local.get $words)))
+      (local.set $bits ,(wat-unsigned-min '(i32.shl (local.get $words) (i32.const 5)) '(local.get $remaining)))
+      (if (i32.eqz (ref.is_null (local.get $copy)))
+        (then
+          (br_if $checked (i32.eqz (call $copy-array-strip (local.get $result) (local.get $copy)
+            (local.get $done) (local.get $done) (local.get $bits) (i32.const 0))))
+          (local.set $done (i32.add (local.get $done) (local.get $bits)))
+          (call $sequence-strip-complete (local.get $words) (i32.const 3)) (br $next)))
+      ,@(loop for owner in '($a $b $target) for offset in '($x $y $z) for data in '($left $right $out) append
+        `((call $packed-region (local.get ,owner) (local.get $done) (local.get $bits) (i32.const 0))
+          (drop) (local.set ,offset) (local.set ,data) (br_if $checked (ref.is_null (local.get ,data)))))
+      (call $bit-array-transform (local.get $op) (ref.as_non_null (local.get $left)) (ref.as_non_null (local.get $right))
+        (ref.as_non_null (local.get $out)) (local.get $x) (local.get $y) (local.get $z) (local.get $bits))
+      (local.set $done (i32.add (local.get $done) (local.get $bits)))
+      (call $sequence-strip-complete (local.get $words) (i32.const 3)) (br $next))
+    ;; Deep displacement walks use the ordinary checked element path.
+    (call $thread-checkpoint)
+    ,(wat-check-bit-operation-shape)
+    (if (i32.eqz (ref.is_null (local.get $copy)))
+      (then (drop (call $array-raw-element (local.get $result) (local.get $done)
+        (call $array-raw-element (local.get $copy) (local.get $done) (ref.null eq) (i32.const 0)) (i32.const 1)))
+        (local.set $done (i32.add (local.get $done) (i32.const 1))) (br $next)))
+    (local.set $x (call $value-n (call $array-raw-element (local.get $a) (local.get $done) (ref.null eq) (i32.const 0))))
+    (local.set $y (call $value-n (call $array-raw-element (local.get $b) (local.get $done) (ref.null eq) (i32.const 0))))
+    (drop (call $array-raw-element (local.get $target) (local.get $done)
+      (call $int (i32.and (i32.const 1) (call $boole-word (local.get $op) (local.get $x) (local.get $y)))) (i32.const 1)))
+    (local.set $done (i32.add (local.get $done) (i32.const 1))) (br $next))))
+
 (define-runtime-function $bit-array-apply (($op i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($result :nullable-object) ($storage :nullable-object)
            ($data-a (ref $array-blocks)) ($data-b (ref $array-blocks)) ($data-result (ref $array-blocks))
@@ -284,6 +349,24 @@
       (call $packed-blocks (local.get $storage)) (i32.const 0))
     (else (call $bit-array-location (local.get $result) (local.get $length))))
   #@(local.set $offset-result) #@(local.set $data-result)
+  #@(if (i32.and (i32.gt_u (local.get $length) (i32.const 2048)) (i32.eqz (call $packed-bulk-inert-p)))
+    (then
+      (if (i32.and (ref.test (ref $packed-vector) (local.get $result))
+            (i32.and (ref.test (ref $packed-vector) (local.get $a)) (ref.test (ref $packed-vector) (local.get $b))))
+        (then
+          (call $flat-bit-array-strips (local.get $op) (local.get $data-a) (local.get $data-b) (local.get $data-result) (local.get $length))
+          (call $clear-values) (return (local.get $result))))
+      ;; A fresh destination cannot acquire an alias from a mutable input.
+      (if (i32.eqz (ref.is_null (local.get $storage)))
+        (then (call $bit-array-strips (local.get $op) (local.get $a) (local.get $b) (local.get $result)
+          (local.get $result) (local.get $length) (ref.null eq)))
+        (else
+          (local.set $storage (call $array-numeric-new (i32.const 2) (local.get $length) (i64.const 0)))
+          (call $bit-array-strips (local.get $op) (local.get $a) (local.get $b) (local.get $result)
+            (local.get $storage) (local.get $length) (ref.null eq))
+          (call $bit-array-strips (local.get $op) (local.get $a) (local.get $b) (local.get $result)
+            (local.get $result) (local.get $length) (local.get $storage))))
+      (call $clear-values) (return (local.get $result))))
   ;; Capture only partially overlapping views. Identical operands/results
   ;; operate in place, and ordinary calls allocate just the requested result.
   #@(if (call $bit-region-overlap (local.get $data-a) (local.get $data-result)
@@ -308,4 +391,4 @@
   ($packed-word32-get) ($packed-word32-set)
   ($bit-array-extent) ($bit-array-same-shape) ($bit-array-location)
   ($bit-read-word) ($bit-write-word) ($bit-region-overlap) ($bit-region-snapshot)
-  ($boole-block) ($bit-array-fringe) ($bit-array-aligned) ($bit-array-word-aligned) ($bit-array-transform) ($bit-array-apply))
+  ($boole-block) ($bit-array-fringe) ($bit-array-aligned) ($bit-array-word-aligned) ($bit-array-transform) ($flat-bit-array-strips) ($bit-array-strips) ($bit-array-apply))

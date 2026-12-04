@@ -998,22 +998,23 @@ builtin can return one integer directly while scheduling and debugger
 evaluation are inactive. Failed probes use ordinary application so errors
 retain their call frame.
 
-Fixed calls to rank-two AREF, BIT and SBIT and their setters check both
-subscripts against the current dimensions. The same logical position serves
-ARRAY-ROW-MAJOR-INDEX and ARRAY-IN-BOUNDS-P. When both subscripts are
-validated scalar integers, an axis outside its bound proves a false result
-for ARRAY-IN-BOUNDS-P. Accessors
-resolve current storage separately, with bit element and simplicity checks
-where required. Standard and computed calls select the actual builtin after
-operand admission. While scheduling and debugger evaluation are inactive,
-a three-argument standard read or shape query can admit an array header and
-two immediate integers directly. Its positive operation code selects a live
-standard binding whose identity, function tag and payload must match the
-canonical builtin. Other inputs use the general checked entry. An active
-checkpoint revalidates the operands before the fixed dispatcher. Cases
-requiring an application or debugger entry retain that path. List calls also
-use the two-axis check after arity and operation admission. Other ranks and unsupported integer representations use the
-general subscript worker.
+Fixed calls to AREF, BIT, SBIT and their setters check two or three
+subscripts against the current array dimensions. ARRAY-ROW-MAJOR-INDEX
+and ARRAY-IN-BOUNDS-P share the logical position calculation. The bounds
+predicate checks every subscript's integer representation before answering
+false for an out-of-range axis. List calls use the same calculation after
+checking arity and the subscript list. Other ranks and non-scalar integers
+use the general subscript worker.
+
+After the operation's entry checkpoint, the fixed dispatcher checks the
+actual callable against the canonical builtin. Packet calls inspect the
+validated snapshot in the application frame. Owned arrays use their checked
+logical extent to validate the current, kind-matched backing. Bit operations
+also check the element kind and SBIT requires a simple array. The access
+reserves bounded scheduler work before using the backing and retains the
+ordinary application path when a checkpoint is due or a debugger is active.
+Displaced accesses resolve their current target chain. Each shape query
+uses only the dimensions of the queried array.
 
 Fixed integer AREF and its setter share the live rank-one probe with the
 checked snapshot reader. The snapshot reader also admits each packed float
@@ -1042,17 +1043,22 @@ immediately for the selected read or write. Bare vectors reach the same
 element operation after their own capacity check. General-vector access
 validates the selected Lisp object on read and the supplied object before
 store. Packed access uses the validated element kind for conversion.
-Sequence paths that bypass scalar checkpoints require inert scheduling and
-inactive debugger evaluation.
+Sequence workers retain scalar traversal during debugger evaluation.
+FILL, sequence copying and packed item scans can also run under cooperative
+scheduling. They bound each strip by the thread's current work allowance,
+report completed work and resolve the next logical region after service.
+Inert scheduling permits a whole region in one step.
 
-General-vector FILL checks the stored reference once, then fills the selected
-region with that object. COPY-SEQ, SUBSEQ and its setter, REPLACE,
-CONCATENATE segments and array adjustment rows validate the selected source
-references before issuing a WasmGC array copy. This preserves reference
-identity, handles physical overlap and leaves every destination slot intact
-if a source slot fails validation. Fresh slices allocate a simple vector
-with independent storage. List operands and mixed storage kinds use the
-ordinary element-by-element conversions.
+General-vector FILL checks the stored reference and repeats that object
+through each selected strip. COPY-SEQ and SUBSEQ gather checked source
+elements directly into fresh storage. REPLACE, the SUBSEQ setter,
+CONCATENATE segments and array adjustment rows validate the source before
+writing the destination. A copy that fits one allowance moves directly.
+A longer copy first gathers a private snapshot with the same element
+representation, then writes it back in strips. This preserves reference
+identity and handles overlap even across a suspension. If a target view
+changes, copying resumes at the next unwritten position using its current
+backing. List operands and mixed storage kinds use the ordinary conversions.
 
 SORT and STABLE-SORT use bottom-up stable merges. The work buffers hold
 vector elements or, for lists, the conses to relink after sorting. When
@@ -1069,7 +1075,7 @@ even for unsorted inputs. Other nonempty inputs use the ordinary merge.
 The run-copy paths check scheduling and debugger state after key and
 predicate calls. Disjoint list inputs can be spliced for a LIST result.
 
-Packed FILL packs the item once for a nonempty region. It shares full-block
+Packed FILL packs the item once per nonempty strip. It shares full-block
 initialization with packed vector adjustment. With matching element kinds,
 REPLACE, SUBSEQ, its setter, COPY-SEQ and eligible CONCATENATE segments
 use the same packed move. Equal phases move complete blocks with WasmGC
@@ -1086,8 +1092,8 @@ block of lanes fits. Mixed kinds and failed probes use scalar workers.
 Operations that need flat string contents, including PARSE-INTEGER and
 aesthetic printing, reuse simple strings directly. For other strings
 they allocate a fresh simple string of the active length and use the
-same checked packed move. Unsupported displacement chains or active
-scheduling or debugging use the ordinary element traversal.
+same checked packed move. Unsupported displacement chains and debugger
+evaluation use the ordinary element traversal.
 
 REVERSE allocates fresh packed storage of the original kind and active
 length. NREVERSE exchanges opposite portions of the active region in place.
@@ -1119,71 +1125,90 @@ Two-input traversal clips each chunk to both block edges and aligns
 the loaded lanes when phases differ. Integer comparisons ignore
 physical padding, including narrow and sub-byte slots. EQL observes
 the float format and zero sign, while EQUALP compares corresponding
-float elements numerically. FIND boxes the matching element.
+float elements numerically. COUNT, FIND and POSITION use the bounded scan
+under cooperative scheduling, including ASCII-folded character comparisons.
+FIND captures the matching element before reporting the strip's work.
 MISMATCH searches the common prefix or suffix and returns the original
 sequence bounding index.
 
-READ-LINE on a built-in string input stream searches its remaining
-character range for a newline and copies only the line into fresh
-storage. The stream retains its original end index. The packed scan
-resolves the current backing storage and checks character lanes through
-the first match. Unsupported views and active scheduling or debugging
-use checked character traversal.
+For SEARCH with a canonical test and no key, a packed scan can also rule
+out candidate starts for a multi-element pattern. Character searches keep
+a checked private copy of the pattern. They look for its first character
+in forward searches and its last character in reverse searches. At the
+first possible occurrence, Knuth-Morris-Pratt searches the remaining
+interval, including elements beyond the current strip. The prefix filter
+and KMP together take linear time even on repeated near-matches. Unequal
+non-ASCII characters in a folded comparison resume checked Unicode
+traversal. Other packed EQL searches inspect legal candidate starts in
+forward order and read the live pattern anchor after each scheduler grant.
+Their first possible candidate resumes ordinary comparison with the
+original bounds on the pattern. User keys and tests use callback traversal.
+
+READ-LINE retains a string input stream's construction-time end index.
+Without scheduling, the packed character scan checks lanes through the
+first newline and copies the line directly into fresh storage. With
+scheduling, string and materialized character-file streams append to a
+private buffer in bounded steps. Each completed character advances the
+live stream position. The file decoder validates one Unicode scalar at a
+time. A Gray stream or composite stream uses its character protocol.
+
+READ-SEQUENCE on string input tracks the original limit and rechecks the
+current position and destination backing before each strip. A forward
+overlap with the source preserves the read/store order of successive
+characters. For a materialized binary file and a vector with matching
+signedness and width, READ-SEQUENCE and WRITE-SEQUENCE transfer complete
+elements and charge their physical byte count. Other element types,
+materialization and file growth use the ordinary stream operations.
+
+WRITE-SEQUENCE, WRITE-STRING and WRITE-LINE append a checked character
+range directly to an open string output stream's owned buffer. A range
+that fits both the current buffer and the work allowance can be checked
+and committed together. Longer writes validate the selected characters
+before publishing the first strip. Each subsequent append reads the live
+position and capacity, checks the source again and updates the column
+through any newlines. WRITE-LINE then emits its terminating newline.
+Gray streams receive the original arguments through their protocol, and
+explicit fill-pointer targets keep their live append semantics.
+GET-OUTPUT-STREAM-STRING returns fresh storage and clears the stream.
 
 STRING-TRIM, STRING-LEFT-TRIM and STRING-RIGHT-TRIM use the inverted
 item scan when the validated bag has one active character and the
 string has packed character storage. Each requested end stops at the
 first different character within the active bounds. A changed result
-uses the ordinary subsequence copy. Larger bags and active scheduling
-or debugger evaluation use checked traversal.
+uses the ordinary subsequence copy. After service the scan rechecks
+the bag and the current string backing. Larger bags and debugger
+evaluation use checked traversal.
 
-SUBSTITUTE and NSUBSTITUTE use the packed item scan with EQL, or with
-CHAR= on character storage, when called without a key. The scan locates
-the first match in traversal order before converting the replacement.
-It can return the original sequence when no element matches. For a
-changed result, SUBSTITUTE validates and copies the full active vector
-with its original element kind. NSUBSTITUTE updates the original backing.
-Both operations mask stores to matching lanes within the bounds and
-honor TEST-NOT, COUNT and FROM-END. If bulk validation fails, checked
-traversal observes elements in the order required by the call.
+SUBSTITUTE and NSUBSTITUTE use a direct packed item scan for an inert
+scheduler, canonical EQL or CHAR= and no key. A first match establishes
+the need to convert the replacement. With scheduling active, they share
+the bounded mark phase with REMOVE and DELETE. It retains the bitmap,
+remaining COUNT and traversal direction. A failed initial probe selects
+ordinary marking. A later failed probe handles the next element with the
+checked test and keeps the marks already made. User tests, predicates and
+keys run through the ordinary marker.
 
-REMOVE and DELETE build a private removal bitmap for the selected range.
-With canonical EQL, or CHAR= on character storage, and no key, a packed
-worker resolves the active view and checks the selected payload before
-writing any marks. It compacts matching lanes into bitmap words and keeps
-the first COUNT matches in traversal order, including for TEST-NOT and
-FROM-END. An invalid payload replays ordinary traversal with a pristine
-bitmap. A pending interrupt, insufficient work budget or debugger
-evaluation also selects ordinary traversal. User tests, keys and predicates
-use the ordinary marker and the same survivor copier.
+A changed vector result from SUBSTITUTE copies the complete active
+sequence in its original element representation. NSUBSTITUTE updates the
+original backing. Bounded fills write the selected runs. REMOVE, DELETE
+and their duplicate-removal variants copy the surviving runs from the
+current source into a fresh vector. The bitmap walk and the copy each
+charge their own work. List edits use the ordinary spine operations.
 
-After marking, REMOVE, DELETE and their duplicate-removal variants resolve
-the current packed storage for the original range. They scan the private
-bitmap by runs, carry surviving runs across word boundaries and copy each
-run into a fresh vector of the original element kind. Under cooperative
-scheduling, the copier bounds the number of runs from the smaller of the
-marked and unmarked counts in the selected range. It also accounts for
-bitmap words, physical copy and allocation blocks, and payload validation.
-If the work exceeds available credit, the debugger is evaluating, or the
-source fails validation, the ordinary copier reads survivors in order.
+The pair worker serves packed MISMATCH, EQUAL and EQUALP and the exact
+and ASCII-folded string relations. It validates observed character and
+float lanes before returning a comparison. It carries the first
+decisive values across service. A lane requiring Unicode folding or
+scalar validation resumes checked traversal at the unresolved position.
+Whole flat exact string equality retains its direct block comparison.
 
-The pair worker also serves packed EQUAL and EQUALP and the exact and
-ASCII-folded string relations. It validates observed character and
-float lanes before selecting a hit and replays checked traversal when
-an invalid lane could affect match or error order. Unequal non-ASCII
-lanes use the Unicode folding path when case is ignored. Flat string
-equality can use the WAT worker during bootstrap. Mixed kinds, callbacks
-and active scheduling or debugger evaluation in checkpointed paths
-use checked scalar traversal.
-
-STRING-UPCASE, STRING-DOWNCASE and their destructive variants map packed
-ASCII characters four at a time when scheduling and debugger state permit
-bulk traversal. Boundary masks restrict inspection and writes to the
-requested interval. The nondestructive operations copy the active string
-on the first change. At the first block containing a selected non-ASCII
-character, the checked character worker resumes at the start of that
-block's selected region. Capitalization uses the character worker
-throughout to track word boundaries.
+STRING-UPCASE, STRING-DOWNCASE, STRING-CAPITALIZE and their destructive
+variants map packed ASCII characters over bounded regions. Boundary
+masks restrict inspection and writes to the requested interval.
+Nondestructive operations copy the active string on the first change.
+Capitalization carries the word state through strip boundaries. The
+first selected non-ASCII lane sends the remaining region and current
+word state to the checked character worker.
 
 A rank-one AREF followed by a single use through a bounded LOGAND mask
 can retain the low word of the checked read or its original Lisp result.
@@ -1296,12 +1321,12 @@ bounds traversal by the shortest initial length. For the unary list mappers
 =MAPCON=), a singleton argument spine selects a dedicated loop. The adapter
 resolves the function designator and rechecks the spine before reading the
 input list. A proper-list length check supplies the loop's countdown.
-The shared =LIST-LENGTH= kernel checks every link before reading its CDR.
-It detects cycles by comparing every fourth cursor with an anchor at
-exponentially increasing distances. When the window reaches its finite
-arithmetic limit, a two-cursor scan continues from the same suffix and
-retains the accumulated count. Circular input returns NIL. Callers that
-require a proper list translate NIL into their own condition.
+Public =LIST-LENGTH= retains its count, cursor and cycle-detection
+state across bounded cons spans. Circular input returns NIL. The
+private proper-list validator for an existing call or compiler
+observation retains its synchronous cycle detection. Callers that
+require a proper list translate a circular result into a condition.
+
 The loop passes successive elements or tails, collects primary values in fresh
 conses when required, and reads the live CDR after the call and collection.
 After function resolution, an argument spine containing exactly two inputs
@@ -1340,9 +1365,10 @@ bit-array operations.
 
 Unary =LOGAND=, =LOGIOR=, =LOGXOR= and =LOGEQV= copy the integer elements.
 =IDENTITY= also uses the checked copy paths for matching reference,
-character and float vectors. An incompatible callback, arity, storage
-kind or extent selects ordinary mapping, as does observable scheduling
-or debugger evaluation.
+character and float vectors. Under cooperative scheduling, each transform
+or copy resolves the current input regions after service. A failed strip
+reads and maps the next element through ordinary Lisp. Incompatible
+callbacks, arities and representations use ordinary mapping.
 
 For binary bitwise =MAP= with a literal rank-one byte-array result type
 and a direct standard function reference, the native compiler can call a
@@ -1353,19 +1379,19 @@ upgrades to that representation. Any explicit result length must equal
 the shorter input length. Width, rank and extent checks use the integer
 value for both immediate and boxed fixnums. A match allocates fresh
 storage for that prefix.
-When scheduling work is charged, the worker reserves credit for entry,
-initialization and transformation before allocation. A pending interrupt
-or insufficient credit then selects ordinary =MAP=. Debugger evaluation
-and other valid operand combinations also use ordinary =MAP=.
+The compiled worker can charge entry, allocation and transformation
+together when they fit the current allowance. A pending interrupt or
+larger input enters the public =MAP= implementation, whose compatible
+fixed-width operations run in strips. Debugger evaluation and other
+valid input combinations also enter the public implementation.
 
-With two packed vectors of the same element representation, =EVERY= and
-=SOME= can scan the common active prefix with the canonical =EQL= function.
-Packed strings also admit =CHAR== and =CHAR-EQUAL=. The first decisive
-pair ends the scan. A chunk requiring scalar validation or Unicode case
-conversion returns control to the ordinary mapper, which observes only
-the elements reached before termination. The ordinary mapper also runs
-when scheduling checkpoints or debug evaluation are active. =NOTEVERY=
-and =NOTANY= use the same paths through =EVERY= and =SOME=.
+Two-input =EVERY= and =SOME= with canonical =EQL= compare the common
+prefix of compatible packed vectors. Packed strings also admit =CHAR==
+and =CHAR-EQUAL=. The bounded comparison captures the first decisive
+pair before service. Its checked continuation observes only elements
+reached before termination, including when a lane requires Unicode
+folding. =NOTEVERY= and =NOTANY= negate the corresponding result.
+Other callbacks retain their ordinary invocation and primary value.
 
 *** Scheduler work in native code
 
@@ -1386,10 +1412,61 @@ Both imports validate their raw counts. A caller must establish that its
 chunk can run without an intervening required observation, then recheck
 mutable facts after any service that can change them.
 
-The bounded internal list comparison charges matched pairs. It keeps checked
-cons access and reuses the advanced cursors across handoffs, checking each
-next cell before use. Pending work keeps an ordinary backedge observation.
-Early exits report the completed pairs and retain the original error order.
+Sequence workers retain logical indices, direction, quota and result state
+across a service. Each strip resolves the current array backing and active
+extent before reading or writing. Packed comparisons capture the decisive
+values and index before servicing an early exit. Case conversion carries
+capitalization state and allocates a private result on its first change.
+Packed editing records selections in a private bitmap and traverses marked
+or surviving runs. Reversal carries the remaining interval. Ordinary Lisp
+workers handle user predicates, keys, Unicode folding and unsupported views.
+
+Bit-array Boolean operations use an aligned SIMD block as a unit for flat
+vectors. Their dimensions and backing references are immutable WasmGC
+fields. A displaced operand requires new physical offsets after a service.
+A caller-supplied result that can become partially aliased receives the
+completed private result in a separate pass. Canonical fixed-width MAP
+operations use the same packed transform for compatible integer lanes.
+The checked bit-array resolver follows a displacement chain synchronously
+to validate all offsets and detect cycles. A cooperative resolver for
+arbitrarily deep chains would need to revalidate the path traversed
+before a suspension, including ancestors whose backing changed.
+
+List traversal charges checked cons hops and retains the advanced cursor.
+Length and end-relative operations retain cycle or lead/lag state. A
+callback or a comparison of arbitrary numeric contents runs outside the
+fixed-hop scan. Private validators used under a live compiler or dispatch
+observation keep their synchronous entries.
+
+Integer workers keep immutable operands, private magnitudes and carry or
+borrow state across a grant. Counted phases cover packing, shifting, Boolean
+operations, normalization, multiplication terms and long-division subtract
+or add-back terms. An inner term counts individually even when many terms
+contribute to one quotient or product digit. Public numeric validation can
+service while inspecting a long magnitude. Validation beneath an existing
+array-layout observation and EQL comparisons beneath a lookup remain
+synchronous. Exact ratio EQL validates its components and can compare
+cross-product digits for fractions with unequal denominators. A normalized
+integer with more than 69 radix-32768 digits overflows binary64 regardless
+of its lower digits. The raw floating conversion checks the high digit and
+sign and returns the signed overflow immediately.
+
+Buffered character input commits consumed characters and the last readable
+position before service. UTF-8 input consumes at most four octets per scalar.
+Matching binary file and vector transfers charge physical octets and transfer
+complete elements. String writes validate their selected payload before
+publishing multiple strips. Each transfer observes the current stream
+position and backing when it resumes. Gray methods, host adapters and file
+materialization use the ordinary stream protocol. Growing a published
+stream buffer can copy its old contents outside a transfer strip. Splitting
+that copy across service requires detecting intervening writes to the
+same backing. Binary file elements wider than the largest packed lane
+need arbitrary-precision element assembly before the stream commits its
+next position.
+
+SXHASH on bit vectors reuses the bounded EQUAL placement sample. It uses
+the active length and logical bit values at both ends and around the middle,
+so displaced views and their equal flat copies agree independently of padding.
 
 ** Low-level Wasm optimization
 
@@ -1661,6 +1738,23 @@ magnitude remainder for other integer pairs. A nonzero MOD remainder
 has the divisor's sign, and a nonzero REM remainder has the dividend's
 sign. Other reals use the ordinary rounding and contagion paths. The
 zero-divisor condition retains the original operands.
+
+*** Exact rational arithmetic
+
+Ratio numerators and positive denominators are coprime. Multiplication
+cancels common factors between each numerator and the opposite
+denominator before forming the products. Division by a nonzero rational
+uses the reciprocal's magnitudes with the same cancellation rule. An
+integer operand contributes a unit denominator. Squaring a ratio
+preserves coprimality, so its numerator and denominator can be squared
+directly. The result carries the sign in the numerator and reduces to
+an integer when the denominator is one.
+
+Addition and subtraction with an integer keep the ratio's denominator.
+For two ratios, only factors in the GCD of their denominators can cancel
+from the numerator of the sum or difference. The binary form reader
+checks integer signs and magnitude limbs, requires integer components
+for a ratio and normalizes their quotient before exposing it to Lisp.
 
 *** Simple vectors
 
@@ -2014,11 +2108,43 @@ Owned metadata can also cache normalized method keyword lists. Queries preserve 
 and other MOP callbacks, return independent keyword spines, and recheck
 ownership before consuming descriptors. Mutation, borrowing and
 replacement can revoke ownership. Restored descriptors must reestablish
-transient proofs. A bounded private constructor plan covers simple
-finalized standard classes with canonical initialization methods and
-matching initargs. Each hit rechecks method, class and protocol identities
-and allocates fresh instance storage. Custom methods, defaults and more
-general layouts use ordinary construction.
+transient proofs.
+
+The standard MAKE-INSTANCE primary caches allocation plans by finalized
+standard class and ordered initarg keys. A plan maps each instance slot to
+its leftmost supplied initarg, including aliases and duplicates. The
+bounded lookup admits keys accepted by the effective slots and
+:ALLOW-OTHER-KEYS. Method-specific keywords, class default initargs and
+larger argument lists use ordinary construction. Each hit checks the
+current layout and allocates fresh slot cells and a location index.
+Inherited initialization methods and class-allocated slots can share
+this allocation path. They retain live initialization dispatch or the
+standard shared initializer, respectively.
+
+When INITIALIZE-INSTANCE and SHARED-INITIALIZE select only their standard
+primaries, the constructor can fill fresh instance slots directly.
+DEFCLASS represents literal defaults with CONSTANTLY and retains lexical
+thunks for other initforms. The constructor reads a constant function's
+actual captured value and checks supplied and default values against the
+effective slot types. If any slot requires a callback or a general type
+check, the standard initializer starts with the instance slots unbound.
+It preserves slot order, effects, and conditions. The standard shared
+initializer also checks individual metadata readers and slot operations,
+so accesses before and after a user initfunction use the current protocol.
+
+These shortcuts depend on the live generic functions, their
+discriminators, method combinations, and executable method bodies.
+When an additional method is present, complete bounded class precedence
+lists can exclude it for a particular receiver. An unknown writer value
+cannot by itself exclude an EQL-specialized method. Runtime-owned caches
+track the dispatch and slot protocol versions and backing roots. Restored
+images establish these permissions from the restored definitions.
+
+Construction still uses the general Lisp call convention and maintains
+both the name-based slot cells and their location index. Removing this
+work would require a different instance representation or a compiler
+call-site constructor that can reestablish its assumptions when the class
+or initialization protocol changes.
 
 *** Hash tables
 
@@ -2077,7 +2203,9 @@ Weak-table discovery checks the physical table type before interpreting
 its fields.
 
 Structural hashing visits cons cells and vector elements in a deterministic
-order under a shared work budget. A shared subtree contributes the same
+order under a shared work budget. On long rank-one inputs its array walk
+draws elements from both ends and around the middle, so an exhausted
+budget can still reflect interior differences. A shared subtree contributes the same
 digest as equivalent copies in those positions. For EQUAL, a list prefix
 of symbols, instances, NIL and immediate integers can fold directly into
 the same traversal, spending one unit each for the cons and its car.
@@ -2089,8 +2217,22 @@ treats NaNs as unordered and distinguishes infinities by sign. Hashing
 those values uses fixed words, and an existing key remains reachable
 through object identity. Pathnames use a type marker. EQUALP uses
 coarse markers for structures and nested tables and samples the shape of
-higher-rank arrays. SXHASH retains its image-independent symbol hashing
-and bounded hashing of circular structures.
+higher-rank arrays.
+
+Top-level EQUAL string keys use a polynomial over the active character
+codes. Four SIMD lanes accumulate complete aligned blocks. Combining the
+lanes by their polynomial weights gives the same digest as reading each
+character in order, including for displaced strings, fill pointers and
+partial blocks. The runtime validates the selected characters before
+using the digest. Through 1,024 characters it hashes the entire string.
+Longer keys contribute windows at both ends, around the middle and at
+intermediate positions. Through 16,384 characters, matching window
+digests trigger a full scan to distinguish keys with uniform sampled
+regions. Longer strings use wider windows with bounded total work.
+Keys that differ only between windows can still collide. Strong and weak
+tables use the same placement rule. SXHASH hashes the full string with
+the same character worker, derives symbol hashes from their names
+independently of the image, and bounds its traversal of circular structures.
 
 MIRICL extends MAKE-HASH-TABLE with a custom binary :TEST and unary
 :HASH-FUNCTION. The constructor resolves function and symbol designators

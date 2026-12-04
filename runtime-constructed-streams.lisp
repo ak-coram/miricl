@@ -73,7 +73,7 @@
     (then (return (i32.eqz (ref.is_null (call $gray-call (i32.const 3) (local.get $stream) (ref.null eq) (ref.null eq)))))))
   #@(call $require-stream (local.get $stream))
   #@(if (i32.eq (call $tag (local.get $stream)) (i32.const 22))
-    (then (return (i32.eqz (struct.get $text-stream $closed (ref.cast (ref $text-stream) (local.get $stream)))))))
+    (then (return (i32.eqz (struct.get $text-stream $closed (call $require-output-stream (local.get $stream)))))))
   #@(ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $stream)))))
 
 (define-runtime-function $require-stream-direction (($stream :nullable-object) ($input i32)) ()
@@ -99,7 +99,7 @@
       (then
         (if (if (result i32) (local.get $input)
               (then (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $stream))))))
-              (else (struct.get $text-stream $closed (ref.cast (ref $text-stream) (local.get $stream)))))
+              (else (struct.get $text-stream $closed (call $require-output-stream (local.get $stream)))))
           (then (call $input-stream-error (local.get $stream) (i32.const ,(runtime-symbol-id 'stream-error)))))
         (return (ref.as_non_null (local.get $stream)))))
     (if (i32.and (i32.eq (local.get $tag) (i32.const 46)) (i32.eqz (local.get $input)))

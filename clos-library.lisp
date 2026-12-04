@@ -752,7 +752,13 @@
             ((eq key :writer) (push value writers))
             ((eq key :accessor) (push value readers) (push (list 'setf value) writers))
             ((eq key :initform)
-             (setq result (append result (list :initform (%quote value) :initfunction (list 'lambda nil value)))))
+             ;; A constant function retains the literal itself, including shared
+             ;; quoted data. Other forms run in the defining lexical environment.
+             (setq result
+               (append result (list :initform (%quote value) :initfunction
+                 (if (and (or (atom value) (eq (car value) 'quote)) (constantp value))
+                     (list 'constantly value)
+                     (list 'lambda nil value))))))
             (t (setq result (append result (list (if (keywordp key) key (%quote key)) (%quote value)))))))))
     (cons 'list (append result (list :initargs (%quote (reverse initargs))
       :readers (%quote (reverse readers)) :writers (%quote (reverse writers)))))))
@@ -765,7 +771,11 @@
         (when (%member key seen) (error 'program-error))
         (push key seen)
         (let ((value (pop options)))
-          (push (list 'list (%quote key) (%quote value) (list 'lambda nil value)) forms))))
+          (push (list 'list (%quote key) (%quote value)
+                      (if (and (or (atom value) (eq (car value) 'quote)) (constantp value))
+                          (list 'constantly value)
+                          (list 'lambda nil value)))
+                forms))))
     (cons 'list (reverse forms))))
 (defun %expand-class (args)
   (%proper-list-length args "class definition")

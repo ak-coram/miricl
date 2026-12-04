@@ -1,0 +1,76 @@
+;;;; Individual operations reached by cl-bench's BENCH-STRINGS and two controls.
+(in-package #:cl-user)
+
+(defun strings-alloc-driver (sources destinations size)
+  (declare (fixnum size))
+  (dotimes (i (length sources))
+    (setf (svref sources i) (make-string size :initial-element #\z)
+          (svref destinations i) (make-string size))))
+
+(defmacro define-strings-driver (name expression)
+  `(defun ,name (sources destinations results)
+     (dotimes (i (length destinations))
+       (let ((src (the (simple-array character (*)) (svref sources i)))
+             (dst (the (simple-array character (*)) (svref destinations i))))
+         (declare (ignorable src dst))
+         (setf (svref results i) ,expression)))))
+
+(define-strings-driver strings-floor-driver dst)
+(define-strings-driver strings-fill-driver (fill dst #\x))
+(define-strings-driver strings-copy-driver (replace dst src))
+(define-strings-driver strings-miss-driver (search "xxxd" dst))
+(define-strings-driver strings-hit-driver (search "xxxd" dst))
+(define-strings-driver strings-upcase-driver (nstring-upcase dst))
+
+(defun strings-sample (phase size n)
+  (let* ((sources (make-array n))
+         (destinations (make-array n))
+         (results (make-array n))
+         (initial-char (if (eq phase :copy) #\x #\z))
+         (final-char (case phase (:fill #\x) (:upcase #\Z) (otherwise #\z)))
+         (z (make-string size :initial-element #\z))
+         (expected (make-string size :initial-element final-char))
+         (hit (- size 4))
+         (driver (ecase phase
+                   (:floor #'strings-floor-driver) (:alloc nil)
+                   (:fill #'strings-fill-driver) (:copy #'strings-copy-driver)
+                   (:miss #'strings-miss-driver) (:hit #'strings-hit-driver)
+                   (:upcase #'strings-upcase-driver))))
+    ;; Give every call its own fresh pair in the same state as the benchmark.
+    (when driver
+      (strings-alloc-driver sources destinations size)
+      (dotimes (i n)
+        (let ((dst (svref destinations i)))
+          (fill dst initial-char)
+          (when (eq phase :hit) (replace dst "xxxd" :start1 hit)))))
+    (when (eq phase :hit) (replace expected "xxxd" :start1 hit))
+    (let ((start (get-internal-real-time)) (ticks 0))
+      (if driver
+          (funcall driver sources destinations results)
+          (strings-alloc-driver sources destinations size))
+      (setf ticks (- (get-internal-real-time) start))
+      (dotimes (i n)
+        (let ((src (svref sources i)) (dst (svref destinations i))
+              (result (svref results i)))
+          (assert (and (string= z src) (= (length dst) size) (not (eq src dst))))
+          ;; An uninitialized MAKE-STRING has unspecified initial contents.
+          (unless (eq phase :alloc)
+            (assert (string= expected dst))
+            (assert (ecase phase
+                      (:miss (null result)) (:hit (eql hit result))
+                      ((:floor :fill :copy :upcase) (eq result dst)))))))
+      (format t "PHASE|~a|~d|~d|~d|~d~%" phase size n ticks internal-time-units-per-second))))
+
+(defun run-string-phases ()
+  ;; Each row records phase, string length, number of independent pairs,
+  ;; elapsed real-time ticks for the entire bank, and clock ticks per second.
+  (let ((phases '(:floor :alloc :fill :copy :miss :hit :upcase)))
+    (dolist (phase phases)
+      (dolist (sizes '((4096 12) (1000000 1)))
+        (format t "~&WARM ")
+        (strings-sample phase (first sizes) (second sizes))))
+    (dotimes (round 3)
+      (dolist (phase (if (= round 1) (reverse phases) phases))
+        (format t "~&SAMPLE ~d " round)
+        (strings-sample phase 1000000 4))))
+  t)

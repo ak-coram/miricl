@@ -71,6 +71,8 @@
   #@(if (i32.eq (local.get $first) (local.get $stop))
     (then (return (call $two-values (call $input-eof (local.get $stream) (local.get $error) (local.get $value))
       (call $symbol (i32.const 1))))))
+  #@(if (i32.eqz (call $packed-bulk-inert-p))
+    (then (return_call $generic-input-line (local.get $stream) (local.get $error) (local.get $value))))
   #@(block $found
     (block $scalar
       (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
@@ -251,21 +253,113 @@
   #@(if (ref.eq (local.get $stream) (global.get $reader-stream))
     (then (global.set $source-position (i32.sub (global.get $source-position) (i32.const 1))))))
 
+;; A full private line buffer may grow independently of the stream. Its old
+;; contents and the new result stay private while copying across checkpoints.
+(define-runtime-function $grow-line-buffer (($old :digits)) (:digits)
+  (:locals ($size i32) ($new :digits))
+  #@(local.set $size (array.len (local.get $old)))
+  (wat-fail-when #@(i32.ge_u (local.get $size) (i32.const 536870910)) :allocation)
+  #@(local.set $new (array.new_default $digits ,(wat-unsigned-min '(i32.const 536870910)
+    '(i32.shl (local.get $size) (i32.const 1)))))
+  #@(call $copy-private-digits (local.get $new) (local.get $old) (local.get $size))
+  #@(local.get $new))
+
+(define-runtime-function $line-string (($data :digits) ($length i32)) (:object)
+  (:locals ($result :object) ($blocks (ref $array-blocks)) ($i i32) ($strip i32) ($stop i32))
+  #@(local.set $result (call $simple-string-new (local.get $length) (i32.const 0) (i32.const 0)))
+  #@(local.set $blocks (call $packed-blocks (local.get $result)))
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $i) (local.get $length)))
+    (local.set $strip (call $unit-strip-limit (i32.sub (local.get $length) (local.get $i))))
+    (local.set $stop (i32.add (local.get $i) (local.get $strip)))
+    (loop $copy
+      (call $packed-word32-set (local.get $blocks) (local.get $i) (array.get $digits (local.get $data) (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $copy (i32.lt_u (local.get $i) (local.get $stop))))
+    (call $sequence-strip-complete (local.get $strip) (i32.const 1)) (br $next)))
+  #@(local.get $result))
+
+;; Read one grant from a concrete file or string. Both the line and the
+;; stream's byte/character cursor are committed before service. -2 means
+;; continue through the ordinary protocol (including materialization).
+(define-runtime-function $buffered-line-strip
+    (($stream :object) ($data :digits) ($length i32) ($limit i32) ($file i32)) (i32 i32)
+  (:locals ($position i32) ($last i32) ($end i32) ($code i32) ($done i32) ($source :nullable-object)
+           ($buffer (ref null $text-stream)) ($bytes (ref null $digits)) ($bounds (ref null $digits))
+           ($blocks (ref null $array-blocks)) ($offset i32) ($kind i32))
+  #@(local.set $position (struct.get $obj $n (ref.cast (ref $obj) (local.get $stream))))
+  #@(local.set $bounds (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $stream))))))
+    (if (local.get $file)
+      (then
+        (br_if $miss (i32.eqz (i32.and (array.get $digits (local.get $bounds) (i32.const 0)) (i32.const 1))))
+        (br_if $miss (array.get $digits (local.get $bounds) (i32.const 1)))
+        (local.set $buffer (ref.cast (ref null $text-stream) (struct.get $source-entry $buffer (ref.cast (ref $source-entry)
+          (struct.get $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream)))))))))
+        (br_if $miss (ref.is_null (local.get $buffer)))
+        (local.set $end (struct.get $text-stream $length (local.get $buffer)))
+        (local.set $bytes (struct.get $text-stream $data (local.get $buffer)))
+        ,(wat-fail-when #@(i32.gt_u (local.get $end) (array.len (local.get $bytes))) :malformed-form))
+      (else
+        (local.set $end (array.get $digits (local.get $bounds) (i32.const 1)))
+        (br_if $miss (i32.gt_u (local.get $position) (local.get $end)))
+        (local.set $limit ,(wat-unsigned-min '(local.get $limit) '(i32.sub (local.get $end) (local.get $position))))
+        (local.set $source (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream))))
+        (call $packed-region (local.get $source) (local.get $position) (local.get $limit) (i32.const 0))
+        (local.set $kind) (local.set $offset) (local.set $blocks)
+        (br_if $miss (i32.ne (local.get $kind) (i32.const 1)))))
+    (block $finish (loop $next
+      (if (i32.ge_u (local.get $position) (local.get $end)) (then (local.set $code (i32.const -1)) (br $finish)))
+      (local.set $last (local.get $position))
+      (if (local.get $file)
+        (then
+          (call $file-decode-scalar (ref.as_non_null (local.get $bytes)) (local.get $position) (local.get $end))
+          (local.set $position) (local.set $code)
+          (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (local.get $position))
+          (array.set $digits (local.get $bounds) (i32.const 3) (local.get $last))
+          (if (ref.eq (local.get $stream) (global.get $reader-stream))
+            (then (global.set $source-position (i32.add (global.get $source-position) (i32.const 1))))))
+        (else
+          (local.set $code (call $array-checked-character-code
+            (call $packed-word32-get (ref.as_non_null (local.get $blocks)) (i32.add (local.get $offset) (local.get $done)))))
+          (local.set $position (i32.add (local.get $position) (i32.const 1)))
+          (call $commit-input-position (local.get $stream) (local.get $position) (local.get $last))))
+      (local.set $done (i32.add (local.get $done) (i32.const 1)))
+      (br_if $finish (i32.eq (local.get $code) (i32.const 10)))
+      (array.set $digits (local.get $data) (local.get $length) (local.get $code))
+      (local.set $length (i32.add (local.get $length) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $done) (local.get $limit)))))
+    (call $sequence-strip-complete (local.get $done) (i32.const 4))
+    (return (local.get $length) (local.get $code)))
+  #@(local.get $length) #@(i32.const -2))
+
 (define-runtime-function $generic-input-line
     (($stream :nullable-object) ($error :nullable-object) ($value :nullable-object)) (:nullable-object)
-  (:locals ($data :digits) ($length i32) ($code i32))
+  (:locals ($data :digits) ($length i32) ($code i32) ($file i32) ($built-in i32) ($limit i32))
+  #@(local.set $file (i32.eq (call $tag (local.get $stream)) (i32.const 44)))
+  #@(local.set $built-in (i32.or (local.get $file) (i32.eq (call $tag (local.get $stream)) (i32.const 39))))
   #@(local.set $data (call $reader-buffer (i32.const 32)))
   #@(block $done (loop $next
+    (block $scalar
+      (br_if $scalar (i32.or (i32.eqz (local.get $built-in)) (i32.eq (local.get $length) (array.len (local.get $data)))))
+      (local.set $limit (call $sequence-strip-limit (i32.sub (array.len (local.get $data)) (local.get $length)) (i32.const 4)))
+      (br_if $scalar (i32.eqz (local.get $limit)))
+      (call $buffered-line-strip (ref.as_non_null (local.get $stream)) (local.get $data) (local.get $length) (local.get $limit) (local.get $file))
+      (local.set $code) (local.set $length)
+      (br_if $scalar (i32.eq (local.get $code) (i32.const -2)))
+      (br_if $done (i32.or (i32.eq (local.get $code) (i32.const -1)) (i32.eq (local.get $code) (i32.const 10))))
+      (br $next))
+    (call $thread-checkpoint)
     (local.set $code (call $stream-character (local.get $stream) (i32.const 0) (i32.const 1)))
     (br_if $done (i32.or (i32.eq (local.get $code) (i32.const -1)) (i32.eq (local.get $code) (i32.const 10))))
     (if (i32.eq (local.get $length) (array.len (local.get $data)))
-      (then (local.set $data (call $grow-reader-buffer (local.get $data)))))
+      (then (local.set $data (call $grow-line-buffer (local.get $data)))))
     (array.set $digits (local.get $data) (local.get $length) (local.get $code))
     (local.set $length (i32.add (local.get $length) (i32.const 1))) (br $next)))
   #@(call $two-values
     (if (result (ref null eq)) (i32.and (i32.eqz (local.get $length)) (i32.eq (local.get $code) (i32.const -1)))
       (then (call $input-eof (local.get $stream) (local.get $error) (local.get $value)))
-      (else (call $slice (local.get $data) (i32.const 0) (local.get $length))))
+      (else (call $line-string (local.get $data) (local.get $length))))
     (call $bool (i32.eq (local.get $code) (i32.const -1)))))
 
 (define-runtime-function $generic-input-character
@@ -512,5 +606,5 @@
 
 (define-runtime-section input-stream-runtime-wat ()
   ($commit-input-position) ($read-input-object) ($read-input-action) ($input-stream-error) ($input-stream-designator) ($make-input-stream)
-  ($stream-binary-p) ($stream-ready) ($stream-character-raw) ($stream-character) ($stream-unread) ($stream-byte) ($file-unread) ($generic-input-line) ($generic-input-character)
+  ($stream-binary-p) ($stream-ready) ($stream-character-raw) ($stream-character) ($stream-unread) ($stream-byte) ($file-unread) ($grow-line-buffer) ($line-string) ($buffered-line-strip) ($generic-input-line) ($generic-input-character)
   ($input-character-code) ($input-eof) ($input-line) ($input-stream-apply))

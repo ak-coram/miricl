@@ -35,7 +35,8 @@
   #@(ref.as_non_null (local.get $x)))
 
 (define-runtime-function $ash-integer-digits (($value :object) ($amount :object)) (:nullable-object)
-  (:locals ($digits :digits) ($result :object)
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($digits :digits) ($result :object)
            ($sign i32) ($right i32) ($bits i32) ($offset i32) ($shift i32)
            ($length i32) ($n i32) ($i i32) ($v i32) ($carry i32) ($discarded i32))
   #@(local.set $sign (call $value-n (local.get $value)))
@@ -57,20 +58,20 @@
         (then (return (call $int (select (i32.const -1) (i32.const 0) (i32.lt_s (local.get $sign) (i32.const 0)))))))
       (local.set $n (i32.sub (local.get $length) (local.get $offset)))
       (local.set $digits (array.new_default $digits (local.get $n)))
-      (block $copied (loop $copy (br_if $copied (i32.eq (local.get $i) (local.get $n)))
+      (block $copied ,(wat-limb-loop #@(local.get $n) #@(block
         (array.set $digits (local.get $digits) (local.get $i)
           (i32.and (i32.or
             (i32.shr_u (call $digit (local.get $value) (i32.add (local.get $i) (local.get $offset))) (local.get $shift))
             (i32.shl (call $digit (local.get $value) (i32.add (i32.add (local.get $i) (local.get $offset)) (i32.const 1)))
               (i32.sub (i32.const 15) (local.get $shift)))) (i32.const 32767)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))))))
       (local.set $result (call $integer (local.get $sign) (local.get $digits)))
       (if (i32.lt_s (local.get $sign) (i32.const 0))
         (then
           (local.set $i (i32.const 0))
-          (block $scanned (loop $scan (br_if $scanned (i32.eq (local.get $i) (local.get $offset)))
+          (block $scanned ,(wat-limb-loop #@(local.get $offset) #@(block
             (local.set $discarded (i32.or (local.get $discarded) (call $digit (local.get $value) (local.get $i))))
-            (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $scan)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1))))))
           (local.set $discarded (i32.or (local.get $discarded)
             (i32.and (call $digit (local.get $value) (local.get $offset))
               (i32.sub (i32.shl (i32.const 1) (local.get $shift)) (i32.const 1)))))
@@ -82,16 +83,17 @@
     (i64.extend_i32_u (call $bitlength (local.get $value)))) (i64.const 536870910)) :allocation)
   #@(local.set $n (i32.add (i32.add (local.get $length) (local.get $offset)) (i32.ne (local.get $shift) (i32.const 0))))
   #@(local.set $digits (array.new_default $digits (local.get $n)))
-  #@(block $done (loop $next (br_if $done (i32.eq (local.get $i) (local.get $length)))
+  #@(block $done ,(wat-limb-loop #@(local.get $length) #@(block
     (local.set $v (i32.or (i32.shl (call $digit (local.get $value) (local.get $i)) (local.get $shift)) (local.get $carry)))
     (array.set $digits (local.get $digits) (i32.add (local.get $i) (local.get $offset)) (i32.and (local.get $v) (i32.const 32767)))
     (local.set $carry (i32.shr_u (local.get $v) (i32.const 15)))
-    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))))))
   #@(if (local.get $shift) (then (array.set $digits (local.get $digits) (i32.sub (local.get $n) (i32.const 1)) (local.get $carry))))
   #@(call $integer (local.get $sign) (local.get $digits)))
 
-(define-runtime-function $validate-bit-integer-layout (($operand (ref null any))) ()
-  (:locals ($object (ref $obj)) ($digits (ref null $digits)) ($length i32)
+(define-runtime-function $check-integer-layout (($operand (ref null any)) ($service i32)) ()
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($object (ref $obj)) ($digits (ref null $digits)) ($length i32)
            ($tag i32) ($sign i32) ($scalar i64))
   ;; A decoder miss can include a private GC value or a foreign host reference.
   (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $operand))) :malformed-form)
@@ -123,6 +125,13 @@
                 (i32.sub (array.get $digits (local.get $digits)
                   (i32.sub (local.get $length) (i32.const 1))) (i32.const 1))
                 (i32.const 32767)) :malformed-form)
+              (if (i32.and (local.get $service) (i32.gt_u (local.get $length) (i32.const 32)))
+                (then
+                  ,(wat-limb-loop #@(i32.sub (local.get $length) (i32.const 1)) #@(block
+                    (local.set $length (i32.sub (local.get $length) (i32.const 1)))
+                    ,(wat-fail-when #@(i32.gt_u (array.get $digits (local.get $digits)
+                      (i32.sub (local.get $length) (i32.const 1))) (i32.const 32767)) :malformed-form)))
+                  (return)))
               (block $valid
                 (loop $lower-limb
                   (local.set $length (i32.sub (local.get $length) (i32.const 1)))
@@ -131,8 +140,12 @@
                     (i32.sub (local.get $length) (i32.const 1))) (i32.const 32767)) :malformed-form)
                   (br $lower-limb))))))))))
 
+;; Validator used under a live array-layout observation.
+(define-runtime-function $validate-bit-integer-layout (($operand (ref null any))) ()
+  #@(call $check-integer-layout (local.get $operand) (i32.const 0)))
+
 (define-runtime-function $require-bit-integer (($operand (ref null any))) (:object)
-  #@(call $validate-bit-integer-layout (local.get $operand))
+  #@(call $check-integer-layout (local.get $operand) (i32.const 1))
   #@(return_call $require-integer (ref.cast (ref null eq) (local.get $operand))))
 
 (defun wat-checked-scalar-shift (value shift result overflow)
@@ -166,8 +179,8 @@
         ,(wat-checked-scalar-shift '$scalar '$shift '$shifted '$overflow)
         (return_call $int64 (local.get $shifted)))
       ;; The digit path reads the stored integer signs after scalar overflow.
-      (call $validate-bit-integer-layout (local.get $value))
-      (call $validate-bit-integer-layout (local.get $amount))
+      (call $check-integer-layout (local.get $value) (i32.const 1))
+      (call $check-integer-layout (local.get $amount) (i32.const 1))
       (return_call $ash-integer-digits
         (ref.as_non_null (local.get $value)) (ref.as_non_null (local.get $amount))))
     (drop))
@@ -176,7 +189,8 @@
     (call $require-bit-integer (local.get $x)) (call $require-bit-integer (local.get $count))))
 
 (define-runtime-function $integer-bit-measure (($x :nullable-object) ($lengthp i32)) (:nullable-object)
-  (:locals ($value :object) ($i i32) ($v i32) ($digit i32) ($borrow i32) ($result i32) ($scalar i64))
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($value :object) ($i i32) ($v i32) ($digit i32) ($borrow i32) ($result i32) ($scalar i64))
   #@(local.set $value (call $require-integer (local.get $x)))
   #@(if (call $scalar-integer-p (local.get $value))
     (then
@@ -188,8 +202,7 @@
         (else (i64.popcnt (local.get $scalar)))))))))
   ;; For negative X, measure its complement: ABS(X)-1, without an allocation.
   #@(local.set $borrow (i32.lt_s (call $value-n (local.get $value)) (i32.const 0)))
-  #@(block $done (loop $next
-    (br_if $done (i32.eq (local.get $i) (call $integer-length (ref.as_non_null (local.get $value)))))
+  #@(block $done ,(wat-limb-loop #@(call $integer-length (ref.as_non_null (local.get $value))) #@(block
     (local.set $digit (call $digit (local.get $value) (local.get $i)))
     (local.set $v (i32.and (i32.sub (local.get $digit) (local.get $borrow)) (i32.const 32767)))
     (local.set $borrow (i32.and (local.get $borrow) (i32.eqz (local.get $digit))))
@@ -197,7 +210,7 @@
       (then (if (local.get $v) (then (local.set $result (i32.add (i32.mul (local.get $i) (i32.const 15))
         (i32.sub (i32.const 32) (i32.clz (local.get $v))))))))
       (else (local.set $result (i32.add (local.get $result) (i32.popcnt (local.get $v))))))
-    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))))))
   #@(call $int (local.get $result)))
 
 (defun $logbitp-native-cl ()
@@ -257,7 +270,8 @@
 
 (define-runtime-function $boole-native
     (($op i32) ($x :nullable-object) ($y :nullable-object) ($predicate i32)) (:nullable-object)
-  (:locals ($a :object) ($b :object) ($digits (ref null $digits))
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($a :object) ($b :object) ($digits (ref null $digits))
            ($na i32) ($nb i32) ($negative-a i32) ($negative-b i32) ($carry-a i32) ($carry-b i32)
            ($n i32) ($i i32) ($av i32) ($bv i32) ($v i32) ($negative i32) ($carry i32) ($scalar i64))
   #@(local.set $a (call $require-bit-integer (local.get $x)))
@@ -289,7 +303,7 @@
       (i32.lt_u (local.get $na) (local.get $nb))))))
   #@(local.set $carry-a (local.get $negative-a))
   #@(local.set $carry-b (local.get $negative-b))
-  #@(block $done (loop $next (br_if $done (i32.eq (local.get $i) (local.get $n)))
+  #@(block $done ,(wat-limb-loop #@(local.get $n) #@(block
     (local.set $av (call $digit (local.get $a) (local.get $i)))
     (local.set $bv (call $digit (local.get $b) (local.get $i)))
     (if (local.get $negative-a)
@@ -300,19 +314,19 @@
         (local.set $carry-b (i32.shr_u (local.get $bv) (i32.const 15)))))
     (local.set $v (i32.and (call $boole-word (local.get $op) (local.get $av) (local.get $bv)) (i32.const 32767)))
     (if (local.get $predicate)
-      (then (if (local.get $v) (then (return (call $symbol (i32.const 1))))))
+      (then (if (local.get $v) (then (call $sequence-strip-complete (i32.add (i32.sub (local.get $limb-strip) (local.get $limb-left)) (i32.const 1)) (i32.const 1)) (return (call $symbol (i32.const 1))))))
       (else (array.set $digits (local.get $digits) (local.get $i) (local.get $v))))
-    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))))))
   #@(if (local.get $predicate) (then (return (ref.null eq))))
   #@(local.set $negative (i32.ne (local.get $v) (i32.const 0)))
   #@(if (local.get $negative)
     (then
       (local.set $carry (i32.const 1)) (local.set $i (i32.const 0))
-      (block $done (loop $next (br_if $done (i32.eq (local.get $i) (local.get $n)))
+      (block $done ,(wat-limb-loop #@(local.get $n) #@(block
         (local.set $v (i32.add (i32.xor (array.get $digits (local.get $digits) (local.get $i)) (i32.const 32767)) (local.get $carry)))
         (array.set $digits (local.get $digits) (local.get $i) (i32.and (local.get $v) (i32.const 32767)))
         (local.set $carry (i32.shr_u (local.get $v) (i32.const 15)))
-        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))))))))
   #@(call $integer (select (i32.const -1) (i32.const 1) (local.get $negative)) (ref.as_non_null (local.get $digits))))
 
 (define-runtime-function $fixed-scalar-integer-bits
@@ -420,6 +434,6 @@
 
 (define-runtime-section integer-bits-runtime-wat ()
   ($require-integer-cl) ($require-integer) ($ash-integer-digits)
-  ($validate-bit-integer-layout) ($require-bit-integer) ($ash-native)
+  ($check-integer-layout) ($validate-bit-integer-layout) ($require-bit-integer) ($ash-native)
   ($integer-bit-measure) ($logbitp-native-cl) ($logbitp-native)
   ($boole-word) ($boole-i31) ($boole64-word) ($boole-native) ($binary-byte-operation) ($integer-bits-apply) ($fixed-scalar-integer-bits))

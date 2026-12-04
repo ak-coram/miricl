@@ -262,7 +262,13 @@
 (define-runtime-function $array-pack-value (($kind i32) ($value :nullable-object)) (v128)
   (:locals ($tag i32) ($float f64))
   #@(if (i32.eq (local.get $kind) (i32.const 1))
-    (then (return (i32x4.splat (call $array-checked-character-code (call $character-code (local.get $value)))))))
+    (then
+      ;; The caller already resolved live storage. Admit the character here
+      ;; so a successful store cannot poll between resolution and mutation.
+      (if (i32.ne (call $tag (local.get $value)) (i32.const 16))
+        (then (call $type-fail (local.get $value) (call $symbol (i32.const ,(runtime-symbol-id 'character)))
+          (i32.const ,(runtime-error-code :expected-designator)))))
+      (return (i32x4.splat (call $array-checked-character-code (call $value-n (local.get $value)))))))
   #@(if (i32.and (i32.ne (local.get $kind) (i32.const 5)) (i32.ne (local.get $kind) (i32.const 7)))
     (then (return_call $array-pack-integer (local.get $kind) (local.get $value))))
   #@(local.set $tag (select (i32.const 3) (i32.const 4) (i32.eq (local.get $kind) (i32.const 7))))
@@ -662,6 +668,13 @@
   (wat-fail-when #@(local.get $signal) :malformed-form)
   #@(i32.const -1))
 
+(define-runtime-function $array-storage-capacity (($kind i32) ($storage :nullable-object)) (i32)
+  #@(if (local.get $kind)
+    (then (return_call $array-numeric-capacity (local.get $kind) (local.get $storage))))
+  #@(if (ref.test (ref $vector) (local.get $storage))
+    (then (return_call $vector-shape-length (ref.cast (ref $vector) (local.get $storage)))))
+  #@(i32.const -1))
+
 ;; Check the entire logical extent of an owned header at raw AREF ingress.
 ;; A view's target is live. Validate each target when the resolver reaches it,
 ;; without requiring the entire view to fit a target that has since shrunk.
@@ -686,13 +699,8 @@
     (then
       ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $storage))) :malformed-form)
       (return (local.get $extent))))
-  #@(if (i32.eqz (local.get $kind))
-    (then
-      (local.set $capacity (call $vector-length (call $vector-data (local.get $storage)))))
-    (else
-      (local.set $capacity (call $array-numeric-capacity (local.get $kind) (local.get $storage)))
-      ,(wat-fail-when #@(i32.lt_s (local.get $capacity) (i32.const 0)) :malformed-form)))
-  (wat-fail-when #@(i32.gt_u (local.get $extent) (local.get $capacity)) :malformed-form)
+  #@(local.set $capacity (call $array-storage-capacity (local.get $kind) (local.get $storage)))
+  (wat-fail-when #@(i32.lt_s (local.get $capacity) (local.get $extent)) :malformed-form)
   #@(local.get $extent))
 
 ;; A hit certifies the logical interval and its physical storage, including
@@ -1169,10 +1177,16 @@
 (define-runtime-function $try-packed-item-scan
     (($item :nullable-object) ($sequence :nullable-object) ($first i32) ($stop i32)
      ($flags i32) ($character-only i32)) (i32)
+  #@(if (i32.eqz (call $packed-bulk-inert-p)) (then (return (i32.const -2))))
+  #@(return_call $packed-item-strip (local.get $item) (local.get $sequence) (local.get $first)
+    (local.get $stop) (local.get $flags) (local.get $character-only)))
+
+(define-runtime-function $packed-item-strip
+    (($item :nullable-object) ($sequence :nullable-object) ($first i32) ($stop i32)
+     ($flags i32) ($character-only i32)) (i32)
   (:locals ($blocks (ref null $array-blocks)) ($start i32) ($kind i32)
            ($status i32) ($result i32) ($needle v128) ($count i32))
   #@(block $miss
-    (br_if $miss (i32.eqz (call $packed-bulk-inert-p)))
     (local.set $count (i32.sub (local.get $stop) (local.get $first)))
     (call $packed-region (local.get $sequence) (local.get $first) (local.get $count) (i32.const 1))
     (local.set $kind) (local.set $start) (local.set $blocks)
@@ -1193,6 +1207,56 @@
       (i32.and (i32.ge_s (local.get $result) (i32.const 0))
         (i32.eqz (i32.and (local.get $flags) (i32.const ,+packed-scan-count+)))))))
   #@(i32.const -2))
+
+;; Scan in the caller's direction. LAST inspects every candidate in forward
+;; order and retains the latest one. A failed strip returns to checked Lisp,
+;; which distinguishes a decisive earlier match from a malformed later lane.
+(define-runtime-function $packed-item-scan-strips
+    (($item :nullable-object) ($sequence :nullable-object) ($first i32) ($stop i32)
+     ($flags i32) ($character-only i32) ($capture i32) ($pattern :nullable-object) ($anchor i32))
+    (:nullable-object i32)
+  (:locals ($strip i32) ($start i32) ($end i32) ($hit i32) ($result i32) ($reverse i32) ($count i32) ($value :nullable-object))
+  #@(local.set $reverse (i32.and (local.get $flags) (i32.const ,+packed-scan-reverse+)))
+  #@(local.set $count (i32.and (local.get $flags) (i32.const ,+packed-scan-count+)))
+  #@(local.set $result (select (i32.const 0) (i32.const -1) (local.get $count)))
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $first) (local.get $stop)))
+    (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $stop) (local.get $first)) (i32.const 1)))
+    (if (i32.eqz (local.get $strip)) (then (return (ref.null eq) (i32.const -2))))
+    ;; Generic SEARCH observes a live pattern. Its bounding indices remain
+    ;; logical across service, while its storage and anchor value may change.
+    (if (i32.eqz (ref.is_null (local.get $pattern)))
+      (then
+        (call $array-region (local.get $pattern) (local.get $anchor) (i32.const 1) (i32.const 1))
+        (drop) (drop)
+        (if (ref.is_null) (then (return (ref.null eq) (i32.const -2))))
+        (local.set $item (call $array-raw-element (local.get $pattern) (local.get $anchor)
+          (ref.null eq) (i32.const 0)))))
+    (local.set $start (select (i32.sub (local.get $stop) (local.get $strip)) (local.get $first) (local.get $reverse)))
+    (local.set $end (i32.add (local.get $start) (local.get $strip)))
+    (local.set $hit (call $packed-item-strip (local.get $item) (local.get $sequence)
+      (local.get $start) (local.get $end) (local.get $flags) (local.get $character-only)))
+    (if (i32.eq (local.get $hit) (i32.const -2)) (then (return (ref.null eq) (local.get $hit))))
+    (block $advance
+      (if (local.get $count)
+        (then (local.set $result (i32.add (local.get $result) (local.get $hit))) (br $advance)))
+      (br_if $advance (i32.lt_s (local.get $hit) (i32.const 0)))
+      (local.set $result (local.get $hit))
+      (br_if $advance (i32.and (local.get $flags) (i32.const ,+packed-scan-last+)))
+      ;; FIND captures the element before completion can service a peer
+      ;; that writes to this slot.
+      (if (local.get $capture)
+        (then (local.set $value (call $array-raw-element (local.get $sequence) (local.get $hit)
+          (ref.null eq) (i32.const 0)))))
+      (call $sequence-strip-complete
+        (select (i32.sub (local.get $end) (local.get $hit))
+          (i32.add (i32.sub (local.get $hit) (local.get $start)) (i32.const 1)) (local.get $reverse))
+        (i32.const 1))
+      (return (local.get $value) (local.get $hit)))
+    (call $sequence-strip-complete (local.get $strip) (i32.const 1))
+    (if (local.get $reverse) (then (local.set $stop (local.get $start))) (else (local.set $first (local.get $end))))
+    (br $next)))
+  #@(ref.null eq) #@(local.get $result))
 
 (define-runtime-function $try-packed-compare
     (($a :nullable-object) ($b :nullable-object) ($first i32) ($other-first i32)
@@ -1218,6 +1282,47 @@
       (local.get $a-start) (local.get $count) (local.get $kind) (local.get $b-blocks)
       (local.get $b-start) (i64x2.splat (i64.const 0)) (local.get $flags)))
   #@(i32.const -2))
+
+;; Separate the logical cursor from each pair of physical views. Return
+;; (completed, -2) for checked continuation or (ordering, hit-offset/-1).
+;; ORDER is requested only for flat string relations, where the actual
+;; decisive character codes must be captured before a peer can write.
+(define-runtime-function $packed-compare-strips
+    (($a :nullable-object) ($b :nullable-object) ($first i32) ($other-first i32)
+     ($count i32) ($active i32) ($flags i32) ($fold i32) ($character-only i32) ($order i32)) (i32 i32)
+  (:locals ($done i32) ($strip i32) ($offset i32) ($hit i32) ($reverse i32)
+           ($left i32) ($right i32) ($comparison i32))
+  #@(local.set $reverse (i32.and (local.get $flags) (i32.const ,+packed-scan-reverse+)))
+  #@(block $end (loop $next
+    (br_if $end (i32.eq (local.get $done) (local.get $count)))
+    (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $count) (local.get $done)) (i32.const 2)))
+    (if (i32.eqz (local.get $strip)) (then (return (local.get $done) (i32.const -2))))
+    (local.set $offset (select (i32.sub (i32.sub (local.get $count) (local.get $done)) (local.get $strip))
+      (local.get $done) (local.get $reverse)))
+    (local.set $hit (call $try-packed-compare (local.get $a) (local.get $b)
+      (i32.add (local.get $first) (local.get $offset)) (i32.add (local.get $other-first) (local.get $offset))
+      (local.get $strip) (local.get $active) (local.get $flags) (local.get $fold) (local.get $character-only)))
+    (if (i32.eq (local.get $hit) (i32.const -2)) (then (return (local.get $done) (local.get $hit))))
+    (if (i32.ge_s (local.get $hit) (i32.const 0))
+      (then
+        (local.set $offset (i32.add (local.get $offset) (local.get $hit)))
+        (if (local.get $order)
+          (then
+            (local.set $left (call $simple-string-code (local.get $a) (i32.add (local.get $first) (local.get $offset))))
+            (local.set $right (call $simple-string-code (local.get $b) (i32.add (local.get $other-first) (local.get $offset))))
+            (if (local.get $fold)
+              (then (local.set $left (call $string-upcase-code (local.get $left)))
+                    (local.set $right (call $string-upcase-code (local.get $right)))))
+            (local.set $comparison (i32.sub (i32.gt_u (local.get $left) (local.get $right))
+                                           (i32.lt_u (local.get $left) (local.get $right))))))
+        (call $sequence-strip-complete
+          (select (i32.sub (local.get $strip) (local.get $hit)) (i32.add (local.get $hit) (i32.const 1))
+            (local.get $reverse)) (i32.const 2))
+        (return (local.get $comparison) (local.get $offset))))
+    (local.set $done (i32.add (local.get $done) (local.get $strip)))
+    (call $sequence-strip-complete (local.get $strip) (i32.const 2))
+    (br $next)))
+  #@(i32.const 0) #@(i32.const -1))
 
 (define-runtime-function $packed-payload-valid-p
     (($blocks (ref $array-blocks)) ($first i32) ($count i32) ($kind i32) ($shift i32)) (i32)
@@ -1383,41 +1488,60 @@
   #@(if (i32.eq (local.get $tag) (i32.const 34))
     (then ,(wat-fail-when #@(i32.eqz (ref.test (ref $vector) (local.get $array))) :malformed-form))))
 
-;; Compute a logical position on the live header. Storage validation belongs
-;; to the element resolver. -2 means both integer subscripts were decoded
-;; and at least one is outside its axis. -1 leaves the result unknown.
-(define-runtime-function $array-rank2-index
-    (($array :nullable-object) ($i :nullable-object) ($j :nullable-object)) (i32)
+;; Return the logical extent alongside the position. A -2 position
+;; proves at least one axis outside its bound with all subscripts integers.
+;; A -1 position leaves classification to ordinary Lisp subscript processing.
+(define-runtime-function $array-fixed-position
+    (($array :nullable-object) ($i :nullable-object) ($j :nullable-object)
+     ($k :nullable-object) ($rank i32)) (i32 i32)
   (:locals ($header (ref $array)) ($shape :digits) ($rows i32) ($columns i32)
-           ($row i64) ($column i64))
+           ($depth i32) ($row i64) ($column i64) ($plane i64) ($total i64) ($position i32))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $array))))
     (local.set $header (ref.cast (ref $array) (local.get $array)))
     (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63))
       (i32.const 35)))
     (local.set $shape (struct.get $array $shape (local.get $header)))
-    (br_if $miss (i32.ne (array.len (local.get $shape)) (i32.const 2)))
+    (br_if $miss (i32.ne (array.len (local.get $shape)) (local.get $rank)))
     (local.set $rows (array.get $digits (local.get $shape) (i32.const 0)))
     (local.set $columns (array.get $digits (local.get $shape) (i32.const 1)))
     ,(wat-fail-when #@(i32.or
       (i32.or (i32.ne (struct.get $array $fill (local.get $header)) (i32.const -1))
         (i32.gt_u (call $array-flags-kind (struct.get $obj $n (local.get $header))) (i32.const 38)))
-      (i32.or (i32.or (i32.gt_u (local.get $rows) (i32.const 536870910))
-                      (i32.gt_u (local.get $columns) (i32.const 536870910)))
-        (i64.gt_u (i64.mul (i64.extend_i32_u (local.get $rows))
-                           (i64.extend_i32_u (local.get $columns))) (i64.const 536870910)))) :malformed-form)
+      (i32.or (i32.gt_u (local.get $rows) (i32.const 536870910))
+        (i32.gt_u (local.get $columns) (i32.const 536870910)))) :malformed-form)
+    (local.set $total (i64.mul (i64.extend_i32_u (local.get $rows))
+                              (i64.extend_i32_u (local.get $columns))))
+    (if (i32.eq (local.get $rank) (i32.const 3))
+      (then
+        (local.set $depth (array.get $digits (local.get $shape) (i32.const 2)))
+        ,(wat-fail-when #@(i32.gt_u (local.get $depth) (i32.const 536870910)) :malformed-form)
+        ;; Saturate before multiplying; a final zero axis still gives extent zero.
+        (local.set $total (i64.mul (i64.extend_i32_u (local.get $depth))
+          (select (i64.const 536870911) (local.get $total)
+            (i64.gt_u (local.get $total) (i64.const 536870910)))))))
+    ,(wat-fail-when #@(i64.gt_u (local.get $total) (i64.const 536870910)) :malformed-form)
     ,(wat-decode-scalar-integer '$i '$row '$miss)
     ,(wat-decode-scalar-integer '$j '$column '$miss)
+    (if (i32.eq (local.get $rank) (i32.const 3))
+      (then
+        ,(wat-decode-scalar-integer '$k '$plane '$miss)
+        (if (i64.ge_u (local.get $plane) (i64.extend_i32_u (local.get $depth)))
+          (then (return (i32.const -2) (i32.const 0))))))
     (if (i32.or (i64.ge_u (local.get $row) (i64.extend_i32_u (local.get $rows)))
                 (i64.ge_u (local.get $column) (i64.extend_i32_u (local.get $columns))))
-      (then (return (i32.const -2))))
-    ;; The product and both axis bounds above also bound this multiply/add.
-    (return (i32.add (i32.mul (i32.wrap_i64 (local.get $row)) (local.get $columns))
-                     (i32.wrap_i64 (local.get $column)))))
-  ;; Generic subscript processing can inspect any integer, including bignums.
+      (then (return (i32.const -2) (i32.const 0))))
+    (local.set $position (i32.add (i32.mul (i32.wrap_i64 (local.get $row)) (local.get $columns))
+                                  (i32.wrap_i64 (local.get $column))))
+    (if (i32.eq (local.get $rank) (i32.const 3))
+      (then (local.set $position (i32.add (i32.mul (local.get $position) (local.get $depth))
+                                          (i32.wrap_i64 (local.get $plane))))))
+    (return (local.get $position) (i32.wrap_i64 (local.get $total))))
   #@(call $validate-bit-integer-layout (local.get $i))
   #@(call $validate-bit-integer-layout (local.get $j))
-  #@(i32.const -1))
+  #@(if (i32.eq (local.get $rank) (i32.const 3))
+    (then (call $validate-bit-integer-layout (local.get $k))))
+  #@(i32.const -1) #@(i32.const 0))
 
 (define-runtime-function $array-checked-character-code (($code i32)) (i32)
   ;; Character interning indexes the Unicode page table with this value.
@@ -1469,6 +1593,13 @@
       (then (local.set $anchor (local.get $storage)) (local.set $distance (i64.const 0))
         (local.set $power (i64.shl (local.get $power) (i64.const 1)))))
     (local.set $array (local.get $storage)) (br $resolve)))
+  #@(return_call $array-storage-element (local.get $kind) (local.get $storage) (local.get $index)
+    (local.get $value) (local.get $write)))
+
+;; The resolver has admitted a kind-matched backing and a physical index.
+(define-runtime-function $array-storage-element
+    (($kind i32) ($storage :nullable-object) ($index i32) ($value :nullable-object) ($write i32))
+    (:nullable-object)
   #@(if (local.get $kind)
     (then (return_call $array-packed-element (local.get $kind) (local.get $storage) (local.get $index)
       (local.get $value) (local.get $write))))
@@ -1502,23 +1633,33 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$array-subscript-index-cl 'miricl-runtime:array-subscript-value))))
 
 (define-runtime-function $array-subscript-index (($array :nullable-object) ($subscripts :nullable-object) ($query i32)) (i32)
-  (:locals ($rest :nullable-object) ($index i32))
+  (:locals ($rest :nullable-object) ($tail :nullable-object) ($k :nullable-object) ($rank i32) ($index i32))
   #@(call $check-apply-list (local.get $subscripts))
-  ;; Keep the Lisp subscript worker's application/debug entry on active paths.
-  #@(block $general
-    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $subscripts))))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $subscripts))))
     (local.set $rest (call $cdr (local.get $subscripts)))
-    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $rest))))
-    (br_if $general (i32.eqz (ref.is_null (call $cdr (local.get $rest)))))
-    (if (i32.or (global.get $thread-active) (global.get $debug-evaluating))
-      (then (call $validate-bit-integer-layout (call $car (local.get $subscripts)))
-            (call $validate-bit-integer-layout (call $car (local.get $rest)))
-            (br $general)))
-    (local.set $index (call $array-rank2-index (local.get $array)
-      (call $car (local.get $subscripts)) (call $car (local.get $rest))))
-    (if (i32.and (local.get $query) (i32.eq (local.get $index) (i32.const -2)))
-      (then (return (i32.const -1))))
-    (if (i32.ge_s (local.get $index) (i32.const 0)) (then (return (local.get $index)))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $rest))))
+    (local.set $tail (call $cdr (local.get $rest)))
+    (local.set $rank (i32.const 2))
+    (if (i32.eqz (ref.is_null (local.get $tail)))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+        (br_if $miss (i32.eqz (ref.is_null (call $cdr (local.get $tail)))))
+        (local.set $k (call $car (local.get $tail)))
+        (local.set $rank (i32.const 3))))
+    (if (global.get $debug-evaluating)
+      (then
+        (call $validate-bit-integer-layout (call $car (local.get $subscripts)))
+        (call $validate-bit-integer-layout (call $car (local.get $rest)))
+        (call $validate-bit-integer-layout (local.get $k))
+        (br $miss)))
+    (call $array-fixed-position (local.get $array) (call $car (local.get $subscripts))
+      (call $car (local.get $rest)) (local.get $k) (local.get $rank))
+    (drop) (local.set $index)
+    (br_if $miss (i32.and (i32.lt_s (local.get $index) (i32.const 0))
+      (i32.eqz (i32.and (local.get $query) (i32.eq (local.get $index) (i32.const -2))))))
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    (return (select (i32.const -1) (local.get $index) (i32.lt_s (local.get $index) (i32.const 0)))))
   #@(i32.wrap_i64 (call $scalar-integer-value (call $array-subscript-index-cl (local.get $array) (local.get $subscripts) (call $bool (local.get $query))))))
 
 (define-runtime-function $array-new
@@ -1980,11 +2121,15 @@
     (local.set $value (call $packed-reverse-block
       (array.get $array-blocks (local.get $source) (local.get $right-block))
       (local.get $scale) (local.get $distance)))
-    ;; One masked update reverses the remaining interval inside a shared block.
+    ;; A partial grant can stop within the central block. Write only the
+    ;; selected pair of fringes, using the original reflected block for both.
     (if (i32.and (local.get $write) (i32.eq (local.get $left-block) (local.get $right-block)))
-      (then (return_call $packed-reverse-store (local.get $target) (local.get $left)
-        (i32.add (i32.sub (local.get $right) (local.get $left)) (i32.const 1))
-        (local.get $shift) (local.get $value))))
+      (then
+        (call $packed-reverse-store (local.get $target) (local.get $left) (local.get $count)
+          (local.get $shift) (local.get $value))
+        (return_call $packed-reverse-store (local.get $source)
+          (i32.sub (i32.add (local.get $right) (i32.const 1)) (local.get $count))
+          (local.get $count) (local.get $shift) (local.get $value))))
     (local.set $chunk (i32.add (i32.const 1)
       ,(wat-unsigned-min '(i32.sub (local.get $mask) (local.get $left-lane)) '(local.get $right-lane))))
     (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $count)))
@@ -2006,30 +2151,78 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$reverse-array-sequence-cl 'miricl-runtime:reverse-vector-value))))
 
 (define-runtime-function $reverse-array-sequence (($source :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($count i32) ($offset i32) ($scale i32) ($kind i32) ($left i32)
-           ($blocks (ref null $array-blocks)) ($target (ref null $array-blocks)) ($result :nullable-object))
-  #@(local.set $count (call $array-sequence-length (local.get $source)))
-  #@(block $scalar
-    (br_if $scalar (i32.eqz (call $packed-bulk-inert-p)))
-    (call $packed-region (local.get $source) (i32.const 0) (local.get $count) (i32.const 1))
-    (local.set $kind) (local.set $offset) (local.set $blocks)
-    (br_if $scalar (ref.is_null (local.get $blocks)))
-    (local.set $scale (call $array-kind-scale (local.get $kind)))
-    (br_if $scalar (i32.eqz (call $packed-payload-valid-p (ref.as_non_null (local.get $blocks))
-      (local.get $offset) (local.get $count) (local.get $kind) (i32.sub (i32.const 7) (local.get $scale)))))
+  (:locals ($size i32) ($pairs i32) ($done i32) ($strip i32) ($low i32) ($high i32)
+           ($left i32) ($right i32) ($kind i32) ($other-kind i32) ($scale i32) ($shift i32)
+           ($from :nullable-object) ($to :nullable-object) ($value :nullable-object) ($other-value :nullable-object) ($result :nullable-object))
+  #@(local.set $size (call $array-sequence-length (local.get $source)))
+  #@(if (global.get $debug-evaluating)
+    (then (return_call $reverse-array-sequence-cl (local.get $source) (call $bool (local.get $write)))))
+  #@(local.set $pairs (select (i32.shr_u (local.get $size) (i32.const 1)) (local.get $size) (local.get $write)))
+  #@(local.set $result (if (result (ref null eq)) (local.get $write)
+    (then (local.get $source))
+    (else (call $sequence-allocate-like (local.get $source) (local.get $size)))))
+  #@(block $end (loop $next
+    (br_if $end (i32.eq (local.get $done) (local.get $pairs)))
+    (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $pairs) (local.get $done)) (i32.const 4)))
+    (block $scalar
+      (br_if $scalar (i32.eqz (local.get $strip)))
+      ;; Use the same logical read order as the scalar reverse: copy from
+      ;; the low source end into the high destination end, or swap both.
+      (local.set $high (i32.sub (i32.sub (local.get $size) (local.get $done)) (local.get $strip)))
+      (call $array-region (local.get $source) (local.get $done) (local.get $strip) (i32.const 1))
+      (local.set $kind) (local.set $left) (local.set $from)
+      (call $array-region (local.get $result) (local.get $high) (local.get $strip) (i32.const 1))
+      (local.set $other-kind) (local.set $right) (local.set $to)
+      (br_if $scalar (i32.or (ref.is_null (local.get $from)) (i32.or (ref.is_null (local.get $to))
+        (i32.ne (local.get $kind) (local.get $other-kind)))))
+      (if (i32.eqz (local.get $kind))
+        (then
+          (local.set $low (i32.const 0))
+          (loop $refs
+            (local.set $value (array.get $vector (ref.cast (ref $vector) (local.get $from)) (local.get $left)))
+            ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
+            (local.set $high (i32.sub (i32.add (local.get $right) (local.get $strip)) (i32.add (local.get $low) (i32.const 1))))
+            (if (local.get $write)
+              (then
+                (local.set $other-value (array.get $vector (ref.cast (ref $vector) (local.get $to)) (local.get $high)))
+                ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $other-value))) :malformed-form)
+                (array.set $vector (ref.cast (ref $vector) (local.get $from)) (local.get $left) (local.get $other-value))))
+            (array.set $vector (ref.cast (ref $vector) (local.get $to)) (local.get $high) (local.get $value))
+            (local.set $left (i32.add (local.get $left) (i32.const 1)))
+            (local.set $low (i32.add (local.get $low) (i32.const 1)))
+            (br_if $refs (i32.lt_u (local.get $low) (local.get $strip)))))
+        (else
+          (local.set $scale (call $array-kind-scale (local.get $kind)))
+          (local.set $shift (i32.sub (i32.const 7) (local.get $scale)))
+          (br_if $scalar (i32.eqz (call $packed-payload-valid-p (ref.cast (ref $array-blocks) (local.get $from))
+            (local.get $left) (local.get $strip) (local.get $kind) (local.get $shift))))
+          (if (local.get $write)
+            (then
+              (br_if $scalar (i32.eqz (call $packed-payload-valid-p (ref.cast (ref $array-blocks) (local.get $to))
+                (local.get $right) (local.get $strip) (local.get $kind) (local.get $shift))))
+              (call $packed-reverse-region (ref.cast (ref $array-blocks) (local.get $from))
+                (ref.cast (ref $array-blocks) (local.get $to)) (local.get $left)
+                (i32.sub (i32.add (local.get $right) (local.get $strip)) (i32.const 1))
+                (local.get $strip) (local.get $scale) (i32.const 1)))
+            (else
+              (call $packed-reverse-region (ref.cast (ref $array-blocks) (local.get $to))
+                (ref.cast (ref $array-blocks) (local.get $from)) (local.get $right)
+                (i32.sub (i32.add (local.get $left) (local.get $strip)) (i32.const 1))
+                (local.get $strip) (local.get $scale) (i32.const 0))))))
+      (local.set $done (i32.add (local.get $done) (local.get $strip)))
+      (call $sequence-strip-complete (local.get $strip) (i32.const 4))
+      (br $next))
+    ;; Only the unprocessed pair is retried when a live view becomes deep or
+    ;; a packed block contains a bad lane. Prior swaps are never repeated.
+    (call $thread-checkpoint)
+    (local.set $high (i32.sub (local.get $size) (i32.add (local.get $done) (i32.const 1))))
+    (local.set $value (call $elt-element (local.get $source) (call $int (local.get $done)) (ref.null eq) (i32.const 0)))
     (if (local.get $write)
-      (then (local.set $result (local.get $source))
-        (local.set $target (ref.as_non_null (local.get $blocks)))
-        (local.set $left (local.get $offset)))
-      (else (local.set $result (call $packed-new (local.get $kind) (local.get $count) (i64x2.splat (i64.const 0))))
-        (local.set $target (call $packed-blocks (local.get $result)))))
-    (call $packed-reverse-region (ref.as_non_null (local.get $target)) (ref.as_non_null (local.get $blocks))
-      (local.get $left) (i32.sub (i32.add (local.get $offset) (local.get $count)) (i32.const 1))
-      (select (i32.shr_u (local.get $count) (i32.const 1)) (local.get $count) (local.get $write))
-      (local.get $scale) (local.get $write))
-    (call $clear-values)
-    (return (local.get $result)))
-  #@(call $reverse-array-sequence-cl (local.get $source) (call $bool (local.get $write))))
+      (then (drop (call $elt-element (local.get $result) (call $int (local.get $done))
+        (call $elt-element (local.get $source) (call $int (local.get $high)) (ref.null eq) (i32.const 0)) (i32.const 1)))))
+    (drop (call $elt-element (local.get $result) (call $int (local.get $high)) (local.get $value) (i32.const 1)))
+    (local.set $done (i32.add (local.get $done) (i32.const 1))) (br $next)))
+  #@(call $clear-values) #@(local.get $result))
 
 (defun $fill-array-region-cl ()
   (runtime-function-definition '$fill-array-region-cl
@@ -2119,15 +2312,19 @@
                      (call $array-dimension-value (local.get $b) (local.get $i))) (then (return (i32.const 0))))
         (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $shape)))
       (local.set $length (call $array-length (local.get $a)))))
-  #@(if (i32.and (i32.ne (local.get $length) (i32.const 0)) (call $packed-bulk-inert-p))
+  #@(local.set $i (i32.const 0))
+  #@(if (local.get $length)
     (then
-      (local.set $difference (call $try-packed-compare (local.get $a) (local.get $b)
+      (call $packed-compare-strips (local.get $a) (local.get $b)
         (i32.const 0) (i32.const 0) (local.get $length) (i32.eq (local.get $rank) (i32.const 1))
-        (i32.const ,+packed-scan-invert+) (local.get $fold) (i32.const 0)))
+        (i32.const ,+packed-scan-invert+) (local.get $fold) (i32.const 0) (i32.const 0))
+      (local.set $difference) (local.set $i)
       (if (i32.ne (local.get $difference) (i32.const -2))
         (then (return (i32.eq (local.get $difference) (i32.const -1)))))))
-  #@(local.set $i (i32.const 0))
   #@(block $done (loop $next (br_if $done (i32.eq (local.get $i) (local.get $length)))
+    ;; A Unicode or layout miss can leave the entire remaining input to
+    ;; this loop. Each pair can recursively compare arbitrarily large objects.
+    (call $thread-checkpoint)
     (if (i32.eqz (if (result i32) (local.get $fold)
       (then (call $object-equalp
         (call $array-raw-element (local.get $a) (local.get $i) (ref.null eq) (i32.const 0))
@@ -2144,6 +2341,12 @@
   #@(local.set $fold (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'equalp))))
   #@(local.set $rank (call $array-rank-value (local.get $array)))
   #@(local.set $kind (call $array-kind (local.get $array)))
+  ;; Public SXHASH must agree for equal bit vectors, including differently
+  ;; displaced ones. The bounded placement sampler hashes logical bit values
+  ;; and the active length, independently of padding, backing and identity.
+  #@(if (i32.and (i32.eqz (local.get $test))
+        (i32.and (i32.eq (local.get $rank) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2))))
+    (then (return_call $strong-hash-placement-code (i32.const ,(runtime-symbol-id 'equal)) (local.get $array))))
   #@(if (i32.and (i32.eq (local.get $rank) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 3)))
     (then (local.set $kind (i32.const 1))))
   #@(if (i32.eqz (local.get $fold))
@@ -2165,7 +2368,12 @@
               (then (local.set $characters (i32.const 0)) (br $checked)))
             (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $check)))))
       (local.set $hash (call $hash-mix (i32.const -2128831035)
-        (select (i32.const 10) (select (i32.const 34) (i32.const 36) (local.get $fold)) (local.get $characters)))))
+        (select (i32.const 10) (select (i32.const 34) (i32.const 36) (local.get $fold)) (local.get $characters))))
+      (if (i32.and (local.get $characters) (i32.eqz (local.get $fold)))
+        (then
+          (call $array-check-raw-read-miss (local.get $array))
+          (return_call $hash-avalanche32 (call $hash-character-region (local.get $array)
+            (i32.const 0) (local.get $length) (local.get $hash))))))
     (else
       (local.set $hash (call $hash-mix (i32.const -2128831035) (i32.const 35)))
       (local.set $hash (call $hash-mix (local.get $hash) (local.get $rank)))
@@ -2286,14 +2494,14 @@
   ($array-rank1-integer-element) ($array-rank1-integer-element64) ($array-numeric-request-p)
   ($array-rank1-header-dimension) ($array-rank1-numeric-backing)
   ($array-rank1-dimension) ($array-rank1-index) ($array-rank1-index64)
-  ($array-check-raw-read-miss) ($array-shape-query) ($array-header-extent) ($array-check-header-layout)
+  ($array-check-raw-read-miss) ($array-shape-query) ($array-header-extent) ($array-storage-capacity) ($array-check-header-layout)
   ($array-region) ($packed-region) ($packed-bulk-inert-p) ($packed-region-parts)
   ($packed-low-word-mask) ($packed-block-mask) ($packed-fringe-mask) ($packed-write-fringe)
   ($packed-fill-region) ($packed-invalid-lanes) ($packed-payload-valid-p)
   ($packed-match-lanes) ($packed-align-block) ($packed-logical-lanes) ($packed-eql-needle)
-  ($packed-ascii-uppercase) ($packed-character-item-scan) ($packed-match-scan) ($try-packed-item-scan) ($try-packed-compare)
+  ($packed-ascii-uppercase) ($packed-character-item-scan) ($packed-match-scan) ($packed-item-strip) ($try-packed-item-scan) ($packed-item-scan-strips) ($try-packed-compare) ($packed-compare-strips)
   ($packed-copy-fringe) ($packed-copy-shifted-region) ($packed-copy-region) ($packed-same-phase-p)
-  ($array-rank2-index) ($array-raw-element) ($array-checked-character-code) ($array-element) ($sequence-value)
+  ($array-fixed-position) ($array-raw-element) ($array-storage-element) ($array-checked-character-code) ($array-element) ($sequence-value)
   ($array-construction-apply) ($array-subscript-index-cl) ($array-subscript-index) ($array-new) ($array-contents-length-cl) ($array-contents-length) ($array-initialize-contents) ($make-array-native)
   ($index-error) ($elt-element) ($character-element) ($array-bit-check-cl) ($array-bit-check) ($array-kind-type)
   ($array-equal-native) ($hash-array-code) ($string-contents)
