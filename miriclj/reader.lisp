@@ -5,9 +5,18 @@
 (defstruct (source-reader (:constructor make-source-reader (text &optional (file "<repl>") (mode :code) options)))
   text file mode options (index 0) (line 1) (column 1) (depth 0) anonymous-p)
 
+(defvar *debug-source-text* nil)
+(defvar *debug-source-ranges* nil)
+
 (defun derived-form (origin kind value &optional meta)
-  (make-form :kind kind :value value :meta meta :file (form-file origin)
-             :line (form-line origin) :column (form-column origin)))
+  (let ((form (make-form :kind kind :value value :meta meta :file (form-file origin)
+                         :line (form-line origin) :column (form-column origin))))
+    ;; Generated forms inherit the range of the source macro call, just as
+    ;; they inherit its file and coordinates. Existing operands keep theirs.
+    (when *debug-source-ranges*
+      (let ((range (gethash origin *debug-source-ranges*)))
+        (when range (setf (gethash form *debug-source-ranges*) range))))
+    form))
 
 (defun quoted-value (form)
   (let ((value (form-value form)))
@@ -283,14 +292,18 @@
         (when end (reader-issue r :incomplete "Expected closing ~A" end))
         (return nil))
       (when (eql c end) (take-source r) (return nil)))
-    (multiple-value-bind (node splice) (read-source-node r)
-      (cond (splice
-             (when (eq *pending-reader-forms* :toplevel)
-               (reader-issue r :reader "Splicing requires a collection context"))
-             (setf *pending-reader-forms* (form-value node)))
-            (node (return (if (and (eq (source-reader-mode r) :edn) (not (eq (form-kind node) :literal)))
-                              (derived-form node :literal (quoted-value node))
-                              node)))))))
+    (let ((start (source-reader-index r)))
+      (multiple-value-bind (node splice) (read-source-node r)
+        (when (and node *debug-source-ranges* (eq *debug-source-text* (source-reader-text r))
+                   (not (gethash node *debug-source-ranges*)))
+          (setf (gethash node *debug-source-ranges*) (cons start (source-reader-index r))))
+        (cond (splice
+               (when (eq *pending-reader-forms* :toplevel)
+                 (reader-issue r :reader "Splicing requires a collection context"))
+               (setf *pending-reader-forms* (form-value node)))
+              (node (return (if (and (eq (source-reader-mode r) :edn) (not (eq (form-kind node) :literal)))
+                                (derived-form node :literal (quoted-value node))
+                                node))))))))
 
 (defun required-form (r)
   (or (next-reader-form r) (reader-issue r :incomplete "Expected a form")))
@@ -498,13 +511,22 @@
              (dotimes (i (- point)) (write-char #\0 s))
              (write-string digits s)))))
 
-(defun write-clj-value (value s &optional (readably t))
+(defun write-clj-value (value s &optional (readably t) preview (depth 0))
+  ;; A debugger preview shares a node budget across the whole value. Its
+  ;; cdr permits sequence realization only for an explicit evaluation.
+  (when (and preview (minusp (decf (car preview))))
+    (return-from write-clj-value (write-string "..." s)))
   (cond ((null value) (write-string "nil" s))
         ((eq :js-undefined value) (write-string "#js/undefined" s))
         ((eq t value) (write-string "true" s))
         ((eq :false value) (write-string "false" s))
         ((clj-string-p value)
-         (if readably (write-clj-string value s) (write-output-text value s)))
+         (let* ((text (if (unit-string-p value) (unit-string-units value) value))
+                (truncated (and preview (> (length text) 256))))
+           (when truncated
+             (setf value (if (unit-string-p value) (make-unit-string (subseq text 0 256)) (subseq text 0 256))))
+           (if readably (write-clj-string value s) (write-output-text value s))
+           (when truncated (write-string "..." s))))
         ((clj-pattern-p value) (print-regex value s))
         ((clj-uuid-p value) (format s "#uuid \"~A\"" (clj-uuid-text value)))
         ((clj-instant-p value) (write-instant value s t))
@@ -533,12 +555,18 @@
          (let* ((kind (if (record-value-p value) :map (collection-kind value)))
                 (map-p (eq kind :map)))
            (write-string (case kind (:map "{") (:set "#{") (:vector "[") (t "(")) s)
-           (loop for cur = (seq-value value) then (seq-next cur) while cur
-                 for first = t then nil for item = (seq-first cur) do
-             (unless first (write-char #\Space s))
-             (if map-p (progn (write-clj-value (value-get item 0) s readably) (write-char #\Space s)
-                              (write-clj-value (value-get item 1) s readably))
-                 (write-clj-value item s readably)))
+           (if (and preview (or (>= depth 4) (and (eq kind :seq) (not (cdr preview)))))
+               (write-string "..." s)
+               (loop for cur = (seq-value value) then (seq-next cur) while cur for index from 0 do
+                 (unless (zerop index) (write-char #\Space s))
+                 (when (and preview (or (>= index 12) (not (plusp (car preview)))))
+                   (write-string "..." s) (return))
+                 (let ((item (seq-first cur)))
+                   (if map-p
+                       (progn (write-clj-value (value-get item 0) s readably preview (1+ depth))
+                              (write-char #\Space s)
+                              (write-clj-value (value-get item 1) s readably preview (1+ depth)))
+                       (write-clj-value item s readably preview (1+ depth))))))
            (write-char (case kind ((:map :set) #\}) (:vector #\]) (t #\))) s)))
         ((typep value 'clj-error) (format s "#error[~A]" (clj-error-message value)))
         ((or (functionp value) (clj-function-p value)) (write-string "#<function>" s))

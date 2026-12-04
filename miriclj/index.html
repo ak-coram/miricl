@@ -26,7 +26,7 @@
       <div id="resume-bar" hidden><p>This is a saved transcript. Resume re-runs completed inputs and their recorded answers to restore your definitions.</p><button id="resume" type="button" disabled>Resume session</button><button id="remove" type="button">Delete saved session</button></div>
       <form id="form"><div class="editor-label"><span><label for="source">Clojure source</label> · <output id="namespace" aria-label="Namespace">…</output></span><small>Ctrl / ⌘ + Enter · Alt + ↑ / ↓ history</small></div>
         <textarea id="source" rows="8" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-        <div class="actions"><label>Mode <select id="mode"><option value="native">Native</option><option value="hir">Debug (HIR)</option></select></label><button id="evaluate" disabled>Evaluate</button><button id="stop" type="button" disabled title="Cancel evaluation and start a fresh Clojure session">Stop</button><button id="restart" type="button" title="Start a fresh Clojure session">Restart</button><span id="status" role="status" aria-live="polite">Loading assets…</span></div>
+        <div class="actions"><button id="evaluate" disabled>Evaluate</button><button id="stop" type="button" disabled title="Cancel evaluation and start a fresh Clojure session">Stop</button><button id="restart" type="button" title="Start a fresh Clojure session">Restart</button><span id="status" role="status" aria-live="polite">Loading assets…</span></div>
         <textarea id="answers" hidden aria-label="Answers"></textarea>
         <p id="example-note" hidden></p>
       </form>
@@ -51,15 +51,15 @@
         <button data-debug="into">Step into</button><button data-debug="over">Step over</button>
         <button data-debug="out">Step out</button><button data-debug="resume">Resume</button>
       </div>
-      <label for="debug-arguments">Restart arguments (optional Common Lisp list expression)</label>
-      <input id="debug-arguments" value="" placeholder="(list replacement-value)" aria-describedby="debug-command-error">
+      <label for="debug-arguments">Restart arguments (optional Clojure vector)</label>
+      <input id="debug-arguments" value="" placeholder="[replacement-value]" aria-describedby="debug-command-error">
       <p id="debug-command-error" class="error" role="alert" hidden></p>
       <div class="debug-actions" id="debug-restarts"></div>
-      <label for="debug-expression">Common Lisp expression in the selected frame</label>
-      <textarea id="debug-expression" rows="2" spellcheck="false"></textarea>
+      <label for="debug-expression">Clojure expression in the selected frame</label>
+      <textarea id="debug-expression" rows="2" spellcheck="false" autocapitalize="off" aria-keyshortcuts="Control+Enter Meta+Enter"></textarea>
       <button id="debug-evaluate">Evaluate in frame</button>
       <div id="debug-result" role="log" aria-label="Frame evaluation history"></div>
-      <details id="debug-stack-details" open><summary>Stack trace</summary><pre id="debug-stack"></pre></details>
+      <details id="debug-stack-details"><summary>Full stack trace</summary><pre id="debug-stack"></pre></details>
     </div>
   </dialog>
 </main>

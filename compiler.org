@@ -2427,6 +2427,15 @@ only the general lowering.
 
 ** Source map and debugging interfaces
 
+The Clojure frontend reads boolean =:miriclj/debug= metadata from
+namespaces, definitions and expressions. It retains executable HIR for
+the top-level compilation unit containing a debug region. Source sites
+within that region carry the defining namespace and a source description.
+On an error stop, the frontend formats the visible bindings as Clojure
+values. Frame evaluation lowers a Clojure expression with those lexical
+names bound to the stopped thread's objects. Frame input and display
+use the frontend associated with the selected site.
+
 | Mechanism | Main sources |
 |-----------+--------------|
 | Frontend, boundary validation and retained HIR | =compiler-input.lisp=, =hir.lisp=, =hir-code.lisp=, =hir-interpreter.lisp=, =hir-reconstruction.lisp= |

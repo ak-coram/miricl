@@ -122,6 +122,7 @@ try {
   assert.equal((await fetch(download, {method: 'HEAD'})).status, 200);
   console.log(`${product}, miriclj startup ${startupMilliseconds} ms`);
   assert.equal(await js(byId('source') + '.value'), '');
+  assert.equal(await js("document.querySelector('#mode') === null"), true, 'Clojure uses a single evaluation action');
   await selectExample('ledger');
   const ledger = await js(byId('source') + '.value');
   assert.equal(await submit(), '[[100 72 27 37] [100 100 100 100]]');
@@ -146,9 +147,10 @@ try {
     assert.equal(await submit(), value, id);
   }
   await selectExample('invoice');
-  assert.equal(await js(byId('mode') + '.value'), 'hir');
   await click('evaluate');
   await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);
+  assert.match(await js(`${byId('debug-frame')}.selectedOptions[0].textContent`), /user\/price-line/u);
+  assert.match(await content('debug-locals'), /sku = :cable/u);
   for (const [name, local] of [['price-line', /quantity.* = 3/iu], ['subtotal', /paid.* = 36/iu], ['invoice', /order/iu]]) {
     await js(`{
       const select = document.getElementById('debug-frame');
@@ -157,6 +159,11 @@ try {
     }`);
     assert.match(await content('debug-form'), /examples\/invoice\.clj:\d+:\d+/u);
     assert.match(await content('debug-locals'), local);
+    if (name === 'price-line') {
+      await js(`${byId('debug-expression')}.value = '[sku (get prices sku)]'`);
+      await click('debug-evaluate');
+      await until(`${byId('debug-result')}.textContent.includes('[:cable nil]')`, true);
+    }
   }
   await abortToRepl();
   await submit('(def cleanup-count 0)');
@@ -166,12 +173,14 @@ try {
   await abortToRepl();
   assert.equal(await submit('cleanup-count'), '1');
   assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
-  // Sessions saved by the first worksheet included the label in the stored text.
+  // Replay an older worksheet transcript containing explicit backend choices and labeled results.
   const {identifier} = await run('Page.addScriptToEvaluateOnNewDocument', {source: `(() => {
     const key = 'miricl.miriclj.sessions.v1';
     const saved = JSON.parse(localStorage.getItem(key));
     const session = saved.sessions.find(item => item.id === saved.active);
+    session.entries.find(entry => entry.source.includes('(defn refund')).mode = 'hir';
     const result = session.entries.at(-1).outputs.find(output => output.className === 'result');
+    session.entries.at(-1).mode = 'native';
     result.text = '(value) ' + result.text;
     localStorage.setItem(key, JSON.stringify(saved));
   })()`});

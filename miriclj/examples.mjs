@@ -1,6 +1,7 @@
 export const config = {
   name: 'miriclj', storageKey: 'miricl.miriclj.sessions.v1', draftKey: 'miricl.miriclj.draft.v1',
-  modes: ['native', 'hir'], defaultMode: 'native', modeLabels: {native: 'Native', hir: 'Debug'},
+  // Previously recorded worksheets can still replay their selected mode.
+  modes: ['native', 'hir'],
   allowSelection: true, inputHistory: true,
   storedResultPrefix: '(value) ',
   busyStatus: 'Evaluating…', rejectedMessage: 'Evaluation failed.', cancelledMessage: 'Evaluation cancelled.',
@@ -26,6 +27,6 @@ export const examples = [
     note: 'Two futures wait for the same promise. Edit the delivered batch and compare the minimum, maximum and spread.'},
   {id: 'query', file: 'examples/query.clj', category: 'JavaScript interop', title: 'Edit a map link with the host URL API', manual: 'java_interop',
     note: 'Add a third tag. The JavaScript iterator calls a Clojure function for each query parameter.'},
-  {id: 'invoice', file: 'examples/invoice.clj', mode: 'hir', category: 'Debugger', title: 'Find a missing invoice price', manual: 'special_forms#throw',
-    note: 'Inspect sku and quantity in price-line, then paid in subtotal and the order in invoice. Return to the REPL, add :cable 4 to the price list, and rerun.'},
+  {id: 'invoice', file: 'examples/invoice.clj', category: 'Debugger', title: 'Find a missing invoice price', manual: 'special_forms#throw',
+    note: 'At the error, evaluate (get prices sku) in price-line. Select subtotal and inspect paid. Return to the REPL, add :cable 4 to the price list, and rerun.'},
 ];

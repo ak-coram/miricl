@@ -76,6 +76,14 @@ The =miriclj-wasm= application artifact from the same CI run includes the
 Clojure overlay for =miricl.wasm= and the standalone =miriclj-repl.wasm=
 WASI command.
 
+In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
+and re-evaluate its definition to inspect it if an error reaches the
+debugger. You can also mark a single expression, or use =(ns ^:miriclj/debug billing.core)=
+to enable it for subsequent definitions in that namespace. Set
+=^{:miriclj/debug false}= on a definition or expression to opt out.
+At a stop, select a Clojure frame and enter an expression such as
+=(get prices sku)= to evaluate it with that frame's locals and namespace.
+
 Each runtime image contains its matching gzip-compressed JavaScript adapter,
 including compiler-free and saved images. A host extracts that adapter and
 instantiates the image. The examples below include the small loader inline, so

@@ -1,11 +1,13 @@
 ;;;; Object HIR construction shared by the reader frontend and the standalone probe.
 (in-package :miriclj.hir)
 
+(defvar *inactive-site* nil)
+
 (defun function-body (parent name parameters emitter)
   (let* ((*hir-function* (miricl-compiler::make-hir-function-record
                            name parent parameters nil nil nil nil nil nil 0 0 *hir-debug-level*
                            miricl-compiler::*hir-size-policy*))
-         (*hir-origin* nil)
+         (*hir-origin* nil) (*inactive-site* nil)
          (*hir-block* (hir-new-block))
          (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
     (setf (hir-function-entry *hir-function*) *hir-block*
@@ -68,15 +70,28 @@
 (defun argument (index) (hir-emit :argument nil :single (list index)))
 (defun bind-value (name value environment) (hir-bind-value name value environment nil))
 
+(defun resume-site (site)
+  ;; A zero site index only restores the HIR interpreter's stepping depth.
+  ;; Install an empty scope when control leaves a marked expression, so the
+  ;; next error cannot expose locals or source from a completed expression.
+  (let ((site (or site *inactive-site*
+                  (let ((*hir-origin* nil) (*hir-debug-level* 3) (*hir-debug-info-enabled* t))
+                    (setf *inactive-site* (hir-debug-origin nil nil nil nil))))))
+    (hir-emit :debug-resume nil nil (list site) :debug)))
+
 (defun at-origin (description environment emitter)
-  (let* ((*hir-origin* (hir-debug-origin description environment nil nil))
-         (debug (and *hir-debug-info-enabled* (= *hir-debug-level* 3))))
-    (when debug (hir-emit :debug-step nil nil (list *hir-origin*) :debug))
+  (let* ((outer *hir-origin*)
+         (*hir-debug-info-enabled* (and description t))
+         (*hir-debug-level* (if description 3 2))
+         (*hir-origin* (when description (hir-debug-origin description environment nil nil))))
+    (cond (description
+           (setf (miricl-compiler::hir-function-debug-level *hir-function*) 3)
+           (hir-emit :debug-step nil nil (list *hir-origin*) :debug))
+          (outer (resume-site nil)))
     (let ((result (funcall emitter)))
-      (when debug
-        (setf (hir-debug-site-value *hir-origin*) result)
-        (unless (hir-block-terminator *hir-block*)
-          (hir-emit :debug-resume nil nil (list (hir-debug-site-parent *hir-origin*)) :debug)))
+      (when description (setf (hir-debug-site-value *hir-origin*) result))
+      (when (and (or outer description) (not (hir-block-terminator *hir-block*)))
+        (resume-site outer))
       result)))
 
 (defun control (mode body payload bindings)

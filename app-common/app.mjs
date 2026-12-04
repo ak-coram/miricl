@@ -4,7 +4,10 @@ const $ = selector => document.querySelector(selector);
 const source = $('#source'), answers = $('#answers'), status = $('#status'), evaluate = $('#evaluate');
 const mode = $('#mode');
 const defaultMode = config.defaultMode ?? 'lisp';
-function inputMode(entry) {return mode ? {mode: entry.mode ?? defaultMode} : {};}
+function inputMode(entry) {
+  if (mode) return {mode: entry.mode ?? defaultMode};
+  return config.modes?.includes(entry.mode) ? {mode: entry.mode} : {};
+}
 function restoreInput(entry) {
   source.value = entry.source; answers.value = entry.answers ?? '';
   if (mode) mode.value = entry.mode ?? defaultMode;

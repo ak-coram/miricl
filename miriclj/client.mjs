@@ -2,7 +2,22 @@ import {config, examples} from './examples.mjs';
 import {createReplDebugger} from './repl-debugger.mjs';
 
 const namespace = document.getElementById('namespace');
-config.createDebugger = createReplDebugger;
+config.createDebugger = options => createReplDebugger({...options, preferredLanguage: 'clojure',
+  onFrame(frame) {
+    const clojure = !frame || frame.language === 'clojure';
+    document.querySelector('label[for="debug-expression"]').textContent =
+      `${clojure ? 'Clojure' : 'Common Lisp'} expression in the selected frame`;
+    document.querySelector('label[for="debug-arguments"]').textContent = clojure
+      ? 'Restart arguments (optional Clojure vector)' : 'Restart arguments (optional Common Lisp list expression)';
+    document.getElementById('debug-arguments').placeholder = clojure ? '[replacement-value]' : '(list replacement-value)';
+  },
+});
+document.getElementById('debug-expression').onkeydown = event => {
+  if (!event.isComposing && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    document.getElementById('debug-evaluate').click();
+  }
+};
 config.createWorker = () => {
   namespace.textContent = '…';
   const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'});

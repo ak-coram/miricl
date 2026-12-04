@@ -1,5 +1,5 @@
-// Debugger dialog shared by the standalone and Coalton REPLs.
-export function createReplDebugger({send, onStatus, isBusy}) {
+// Debugger dialog shared by the REPLs.
+export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, onFrame}) {
   let debuggerState;
   const debuggerSessions = new Map();
   const debuggerPane = document.getElementById('debugger');
@@ -19,6 +19,7 @@ export function createReplDebugger({send, onStatus, isBusy}) {
   }
   function showDebugFrame() {
     const frame = debuggerState?.frames.find(frame => frame.id === Number(debugFrame.value));
+    onFrame?.(frame);
     document.getElementById('debug-form').textContent = frame?.form ?? '';
     document.getElementById('debug-locals').textContent = frame
       ? frame.locals.map(({name, value}) => `  ${name} = ${value}`).join('\n') : '';
@@ -111,6 +112,10 @@ export function createReplDebugger({send, onStatus, isBusy}) {
       option.value = String(id); option.textContent = `${String(id).padStart(2, ' ')}: ${name}`; return option;
     }));
     if (inspectable.some(frame => String(frame.id) === view.frame)) debugFrame.value = view.frame;
+    else if (preferredLanguage) {
+      const frame = inspectable.find(frame => frame.language === preferredLanguage);
+      if (frame) debugFrame.value = String(frame.id);
+    }
     document.getElementById('debug-unavailable').hidden = inspectable.length > 0;
     document.getElementById('debug-steps').hidden = !state.canStep;
     document.getElementById('debug-expression').value = view.expression;
@@ -120,11 +125,14 @@ export function createReplDebugger({send, onStatus, isBusy}) {
     document.getElementById('debug-restarts').replaceChildren(...state.restarts.map(({id, name, description}) => {
       const button = document.createElement('button');
       button.textContent = `${String(id).padStart(2, ' ')}: ${name} — ${description}`;
-      button.onclick = () => debugCommand({op: 'restart', frame: id, source: document.getElementById('debug-arguments').value});
+      button.onclick = () => debugCommand({op: 'restart', frame: id, source: document.getElementById('debug-arguments').value,
+        ...(preferredLanguage && debugFrame.value !== '' ? {frameId: Number(debugFrame.value)} : {})});
       return button;
     }));
     showDebugFrame();
     updateDebugControls();
+    if (!wasPaused && preferredLanguage && inspectable.length)
+      document.getElementById('debug-expression').focus();
     onStatus(`Paused · ${state.threadName} · debugger level ${state.level}`);
   }
   function debuggerEvent(event) {

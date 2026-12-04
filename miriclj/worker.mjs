@@ -23,8 +23,8 @@ onmessage = async ({data}) => {
     try {
       const stop = stops.get(data.sessionId);
       if (!stop || stop.stopId !== data.stopId) throw new Error('This debugger stop has expired.');
-      const {op, frame, source} = data.command;
-      if (op === 'restart') await stop.invokeRestart(frame, {argumentsSource: source});
+      const {op, frame, source, frameId} = data.command;
+      if (op === 'restart') await stop.invokeRestart(frame, {argumentsSource: source, frameId});
       else if (op === 'eval') await stop.evaluate(frame, source);
       else if (op === 'abort') await stop.abort();
       else if (op === 'resume') await stop.resume();

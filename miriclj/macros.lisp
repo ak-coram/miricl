@@ -139,19 +139,22 @@
     (unless (and name (eq (form-kind name) :symbol) (not (find #\/ (form-value name))))
       (compile-error-at form "Expected an unqualified macro name"))
     (multiple-value-bind (body meta) (function-declaration form name (rest spec))
-    (let* ((qualified (qualified-name *current-namespace* (form-value name)))
-           (*definition-name* (binding-name name))
-           (cases
-             (if (eq :vector (form-kind (first body)))
-                 (cons (macro-parameters (first body)) (rest body))
-                 (loop for clause in body collect
-                   (let ((parts (form-value clause)))
-                     (unless (and (eq (form-kind clause) :list) parts)
-                       (compile-error-at clause "Expected macro arity"))
-                     (derived-form clause :list (cons (macro-parameters (first parts)) (rest parts)))))))
-           (callable (lower-fn form cases environment)))
-      (predeclare-var qualified)
-      (named-hir 'define-var (constant-hir qualified) (constant-hir meta) callable (constant-hir t))))))
+      (let* ((qualified (qualified-name *current-namespace* (form-value name)))
+             (*debug-region* (debug-region name meta *debug-region*))
+             (*definition-name* (binding-name name))
+             (cases
+               (if (eq :vector (form-kind (first body)))
+                   (cons (macro-parameters (first body)) (rest body))
+                   (loop for clause in body collect
+                     (let ((parts (form-value clause)))
+                       (unless (and (eq (form-kind clause) :list) parts)
+                         (compile-error-at clause "Expected macro arity"))
+                       (derived-form clause :list (cons (macro-parameters (first parts)) (rest parts))))))))
+        (at-expression form form environment
+          (lambda ()
+            (let ((callable (lower-fn form cases environment)))
+              (predeclare-var qualified)
+              (named-hir 'define-var (constant-hir qualified) (constant-hir meta) callable (constant-hir t)))))))))
 
 (defun install-frontend-macro (name operator)
   (install-qualified-var (qualified-name "clojure.core" name)

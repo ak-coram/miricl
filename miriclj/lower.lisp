@@ -19,9 +19,12 @@
 (defvar *expansion-depth* 0)
 (defvar *macro-expansions-left* 4096)
 (defvar *recurrence* nil)
+(defvar *recurrence-site* nil)
 (defvar *definition-name* nil)
 (defvar *evaluation-mode* nil)
 (defvar *evaluation-depth* 0)
+(defvar *debug-region* nil)
+(defvar *debug-requested* nil)
 
 (defmacro with-evaluation-depth (&body body)
   `(let ((*evaluation-depth* (1+ *evaluation-depth*)))
@@ -191,6 +194,24 @@
 (defun compile-error-at (form message &rest arguments)
   (raise-clj :compile "~A:~D:~D: ~A" (form-file form) (form-line form) (form-column form)
              (apply #'format nil message arguments)))
+
+(defun debug-region (form meta inherited)
+  (when meta
+    (multiple-value-bind (value present) (value-lookup meta (keyword-value "miriclj/debug"))
+      (when present
+        (unless (member value '(t :false))
+          (compile-error-at (or form (make-form :file "<eval>" :line 1 :column 1))
+                            ":miriclj/debug requires true or false"))
+        (return-from debug-region (eq value t)))))
+  inherited)
+
+(defun expression-debug-region (form expanded)
+  (let ((policy (debug-region form (form-meta form) *debug-region*)))
+    (if (eq expanded form) policy (debug-region expanded (form-meta expanded) policy))))
+
+(defun namespace-debug-region (form)
+  (let ((namespace (gethash *current-namespace* *namespaces*)))
+    (when namespace (debug-region form (clj-namespace-meta namespace) nil))))
 
 (defun token-is (form kind spelling)
   (and form (eq (form-kind form) kind) (equal (form-value form) spelling)))
@@ -379,6 +400,7 @@
 
 (defun recurrent-body (patterns values environment emitter &optional loop-p)
   (let* ((block (miriclj.hir::hir-new-block :multiple))
+         (*recurrence-site* miriclj.hir::*hir-origin*)
          (*recurrence* (cons block (length patterns))))
     (jump-values block values)
     (setq miriclj.hir::*hir-block* block)
@@ -587,6 +609,7 @@
       (setf meta (assoc-pair meta (keyword-value "doc") (form-value (pop args)))))
     (when (and args (eq :map (form-kind (first args))))
       (setf meta (conj-one (or meta (%collection :map #())) (quoted-value (pop args)))))
+    (debug-region namespace meta nil)
     (dolist (clause args)
       (unless (and (eq (form-kind clause) :list) (token-is (first (form-value clause)) :keyword "require"))
         (compile-error-at clause "Expected :require clause"))
@@ -637,14 +660,16 @@
         (compile-error-at (second args) "Expected a def docstring"))
       (setf meta (assoc-pair meta (keyword-value "doc") (form-value (second args)))
             args (list name (third args))))
-    (unless (cdr args)
-      (return-from lower-def (named-hir 'define-var (constant-hir qualified) (constant-hir meta))))
-    (let ((value (if functionp
-                     (multiple-value-bind (body attributes) (function-declaration form name (rest args))
-                       (setf meta attributes)
-                       (lower-fn form body environment))
-                     (lower-expression (second args) environment nil))))
-      (named-hir 'define-var (constant-hir qualified) (constant-hir meta) value))))
+    (multiple-value-bind (body attributes)
+        (if functionp (function-declaration form name (rest args)) (values (rest args) meta))
+      (let ((*debug-region* (debug-region name attributes *debug-region*)))
+        (at-expression form form environment
+          (lambda ()
+            (let ((var (constant-hir qualified)) (meta (constant-hir attributes)))
+              (if body
+                  (named-hir 'define-var var meta (if functionp (lower-fn form body environment)
+                                                      (lower-expression (first body) environment nil)))
+                  (named-hir 'define-var var meta)))))))))
 
 (defun arithmetic-call-entry (operator environment arguments)
   ;; Mutable fields and ordinary locals both have entries in the lexical
@@ -708,7 +733,10 @@
       ((equal op "recur")
        (unless (and tail *recurrence*) (compile-error-at form "recur requires an enclosing tail position"))
        (unless (= (cdr *recurrence*) (length args)) (compile-error-at form "Wrong recur arity"))
-       (jump-values (car *recurrence*) (exprs args environment))
+       (let ((values (exprs args environment)))
+         (unless (eq *recurrence-site* miriclj.hir::*hir-origin*)
+           (miriclj.hir::resume-site *recurrence-site*))
+         (jump-values (car *recurrence*) values))
        nil)
       ((equal op "fn*") (lower-fn form args environment))
       ((equal op "def") (lower-def form args environment nil))
@@ -749,15 +777,35 @@
       (if (eq (clj-error-category condition) :compile) (error condition)
           (compile-error-at form "Macro expansion failed: ~A" condition)))))
 
+(defun debug-site-description (form expanded)
+  (let* ((range (and *debug-source-ranges* (gethash form *debug-source-ranges*)))
+         (source (if range
+                     (let ((limit (min (cdr range) (+ (car range) 256))))
+                       (concatenate 'string (subseq *debug-source-text* (car range) limit)
+                                    (if (< limit (cdr range)) "..." "")))
+                     (or (operator-name form) (operator-name expanded)
+                         (if (eq :symbol (form-kind expanded)) (form-value expanded) (form-kind expanded))))))
+    (list 'debug-site *current-namespace*
+          (format nil "~A:~D:~D ~A" (form-file form) (form-line form) (form-column form) source))))
+
+(defun at-expression (form expanded environment emitter)
+  (let ((description (when *debug-region*
+                       (setf *debug-requested* t)
+                       (debug-site-description form expanded))))
+    (miriclj.hir::at-origin description environment emitter)))
+
 (defun lower-expression (form environment tail &optional (expanded nil))
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (expanded (or expanded (expanded-expression form environment)))
-         (kind (form-kind expanded)) (value (form-value expanded))
-         (origin (make-symbol (format nil "~A:~D:~D ~A" (form-file form) (form-line form) (form-column form)
-                                      (or (operator-name form) (operator-name expanded)
-                                          (if (eq kind :symbol) value kind))))))
-    (miriclj.hir::at-origin (list origin) environment
+         (*debug-region* (expression-debug-region form expanded))
+         (kind (form-kind expanded)) (value (form-value expanded)))
+    ;; Definitions apply the merged name/attribute-map policy to their own
+    ;; entry as well as their body. A false override can stay entirely native.
+    (when (member (operator-name expanded) '("def" "miriclj.internal/defn" "miriclj.internal/defmacro")
+                  :test #'equal)
+      (return-from lower-expression (lower-call expanded environment tail)))
+    (at-expression form expanded environment
       (lambda ()
         (case kind
           (:literal (constant-hir value))
@@ -790,12 +838,21 @@
                  collection)))
           (otherwise (compile-error-at expanded "Unsupported form ~S" kind)))))))
 
-(defun form-payload (form expanded debug)
+(defun form-payload (form expanded debug &optional local-names)
   (let ((*recurrence* nil) (*definition-name* nil) (*pending-names* nil)
         (*predeclared-vars* nil) (*pending-protocols* nil) (*pending-class-names* nil)
-        (*expansion-depth* 0) (*macro-expansions-left* 4096))
-    (values (miriclj.hir::payload 'submission nil (lambda () (lower-expression form nil t expanded)) debug)
-            *predeclared-vars*)))
+        (*expansion-depth* 0) (*macro-expansions-left* 4096)
+        (*debug-region* debug) (*debug-requested* nil))
+    (values (miriclj.hir::payload 'submission (when local-names '(locals))
+              (lambda ()
+                (let ((environment nil))
+                  (when local-names
+                    (let ((locals (miriclj.hir::argument 0)))
+                      (loop for name in local-names for index from 0 do
+                        (setf environment (miriclj.hir::bind-value name
+                                           (named-hir 'svref locals (constant-hir index)) environment)))))
+                  (lower-expression form environment t expanded))))
+            *predeclared-vars* *debug-requested*)))
 
 (defun process-top-level (source action)
   ;; At file or REPL top level, complete each child of DO before expanding its
@@ -806,18 +863,21 @@
                  (compile-error-at form "Top-level form expansion limit exceeded"))
                (let ((expanded (expanded-expression form nil)))
                  (if (equal (operator-name expanded) "do")
-                     (loop with result = nil for child in (cdr (form-value expanded))
-                           do (setf result (visit child (1+ depth))) finally (return result))
+                     (let ((*debug-region* (expression-debug-region form expanded)))
+                       (loop with result = nil for child in (cdr (form-value expanded))
+                             do (setf result (visit child (1+ depth))) finally (return result)))
                      (funcall action form expanded)))))
       (visit source 0))))
 
 (defun eval-expanded-form (form expanded)
   (multiple-value-bind (function declarations)
       (handler-case
-          (multiple-value-bind (wire declarations) (form-payload form expanded t)
-            (values (ecase *evaluation-mode*
-                      (:hir (miricl-compiler:load-hir-code wire))
-                      (:native (miricl-compiler::compile-native-hir wire :name 'submission)))
+          (multiple-value-bind (wire declarations debug)
+              (form-payload form expanded (if (eq *debug-region* :namespace)
+                                              (namespace-debug-region form) *debug-region*))
+            (values (if (or debug (eq *evaluation-mode* :hir))
+                        (miricl-compiler:load-hir-code wire)
+                        (miricl-compiler::compile-native-hir wire :name 'submission))
                     declarations))
         (program-error (condition) (compile-error-at form "~A" condition)))
     ;; Compilation declares Vars even in untaken branches. Commit declarations
@@ -825,19 +885,22 @@
     (mapc #'intern-var declarations)
     (funcall function)))
 
-(defun eval-form (form *evaluation-mode*)
+(defun eval-form (form *evaluation-mode* &optional (*debug-region* (if (eq *evaluation-mode* :hir) t :namespace)))
   (process-top-level form #'eval-expanded-form))
 
 (defun default-evaluation-mode ()
   ;; The runtime advertises its native module loader through compiler service 21.
   (if (miricl-compiler::compiler-primitive 21 nil) :native :hir))
 
-(defun eval-code-value (value)
+(defun eval-code-value (value &optional (debug (if (eq (or *evaluation-mode* (default-evaluation-mode)) :hir)
+                                                  t :namespace)))
   (with-evaluation-depth
     (let ((code (expand-code-value value nil)))
       (cond
         ((or (kindp code :list) (kindp code :seq))
-         (let* ((cursor (seq-value code)) (operator (seq-first cursor)))
+         (let* ((cursor (seq-value code)) (operator (seq-first cursor))
+                (debug (debug-region nil (value-meta value) debug))
+                (debug (if (eq value code) debug (debug-region nil (value-meta code) debug))))
            (cond ((null cursor) code)
                  ;; Top-level do reads definitions and changes of namespace from
                  ;; preceding evaluations, including macros defined in the do.
@@ -847,17 +910,17 @@
                         for item = (seq-next cursor) then (seq-next item) while item
                         for count from 0 do
                           (when (>= count 65536) (raise-clj :compile "Too many forms in eval do"))
-                          (setf result (eval-code-value (seq-first item)))
+                          (setf result (eval-code-value (seq-first item) debug))
                         finally (return result)))
-                 (t (eval-code-form code)))))
+                 (t (eval-code-form code debug)))))
         ((or (collection-p code) (js-literal-code-p code)
              (and (named-value-p code) (eq (named-value-kind code) :symbol)))
-         (eval-code-form code))
+         (eval-code-form code debug))
         (t code)))))
 
-(defun eval-code-form (code)
+(defun eval-code-form (code debug)
   (eval-form (value-form code (make-form :file "<eval>" :line 1 :column 1))
-             (or *evaluation-mode* (default-evaluation-mode))))
+             (or *evaluation-mode* (default-evaluation-mode)) debug))
 
 (defcore "eval" (1 1) (value) (eval-code-value value))
 
@@ -866,12 +929,15 @@
     (raise-clj :reader "eval-source requires source text and a file name string"))
   (unless (member mode '(:hir :native)) (raise-clj :compile "Unknown evaluation mode"))
   (let* ((reader (make-source-reader source file)) (result nil)
+         (*debug-source-text* source) (*debug-source-ranges* (make-hash-table :test 'eq))
          ;; A submission, like clojure.main, binds the compiler switch around
          ;; reading and evaluating successive forms. Nested eval sees its cell.
          (assert-var (gethash "clojure.core/*assert*" *vars*))
          (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
                              (acons assert-var (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
-    (loop for form = (read-form reader) while form do (setq result (eval-form form mode)))
+    (loop for form = (read-form reader) while form do
+      (setq result (eval-form form mode))
+      (clrhash *debug-source-ranges*))
     result))
 
 (export 'eval-source)

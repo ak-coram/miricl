@@ -9,6 +9,9 @@
 (defvar %active-session nil)
 (defvar %debugger-level 0)
 (defvar %terminal-lock nil)
+;; A language frontend can recognize its own source sites. It returns a
+;; command handler for those frames and NIL for ordinary Common Lisp frames.
+(defvar *frame-frontend* nil)
 (js:define-import %host-stop ("miriclDebugger" "stop") (:value :value) :void)
 (js:define-import %host-close ("miriclDebugger" "close") (:number) :void)
 
@@ -52,11 +55,26 @@
            (%text arguments)))
   arguments)
 
+(defun %frame-details (frame)
+  (let ((handler (and *frame-frontend* (funcall *frame-frontend* frame))))
+    (if handler (funcall handler :describe frame nil)
+        (values (%text (frame-name frame)) (%text (frame-form frame))
+                (mapcar (lambda (binding) (cons (%text (car binding)) (%text (cdr binding))))
+                        (frame-locals frame))
+                nil))))
+
+(defun %frame-input (frame source operation)
+  (let ((handler (and frame *frame-frontend* (funcall *frame-frontend* frame))))
+    (if handler (funcall handler operation frame source)
+        (let ((form (read-from-string source)))
+          (ecase operation
+            (:eval (mapcar #'%text (multiple-value-list (eval-in-frame form frame))))
+            (:restart (%restart-arguments (if frame (eval-in-frame form frame) (eval form)))))))))
+
 (defun %frame-description (frame depth)
-  (js:array (- depth (svref frame 5))
-    (%text (frame-name frame)) (%text (frame-form frame))
-    (apply #'js:array (mapcar (lambda (binding)
-      (js:array (%text (car binding)) (%text (cdr binding)))) (frame-locals frame)))))
+  (multiple-value-bind (name form bindings language) (%frame-details frame)
+    (js:array (- depth (svref frame 5)) name form
+      (apply #'js:array (mapcar (lambda (pair) (js:array (car pair) (cdr pair))) bindings)) language)))
 
 (defun %terminal (condition hook)
   (declare (ignore hook))
@@ -172,14 +190,17 @@ Other threads may wait for terminal input; resolve this session to give them the
                    (unless frame (error 'control-error))
                    (setq result-output
                      (with-output-to-string (*standard-output*)
-                       (setq result-values (mapcar #'%text
-                         (multiple-value-list (eval-in-frame (read-from-string source) frame)))))))
+                       (setq result-values (%frame-input frame source :eval)))))
                   (:restart
                    (unless (and (integerp index) (<= 0 index) (< index (length restarts))) (error 'control-error))
-                   (let ((arguments (if (and source (plusp (length source)))
-                       (if (frames) (eval-in-frame (read-from-string source) (first (frames)))
-                           (eval (read-from-string source))) nil)))
-                     (apply #'invoke-restart (nth index restarts) (%restart-arguments arguments))))
+                   (let* ((selection (fourth command))
+                          (selected (if selection
+                                        (or (and (typep selection 'unsigned-byte) (nth selection (frames)))
+                                            (error 'control-error))
+                                        (first (frames))))
+                          (arguments (when (and source (plusp (length source)))
+                                       (%frame-input selected source :restart))))
+                     (apply #'invoke-restart (nth index restarts) arguments)))
                   ((:into :over :out :resume)
                    (unless (typep condition 'step-condition) (error 'control-error))
                    (miricl::%%debugger 4

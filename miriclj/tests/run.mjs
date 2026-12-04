@@ -69,31 +69,97 @@ function checkInstalledModule(vm) {
   }
 }
 
-async function checkHirDebugger(session, events) {
+async function checkClojureDebugger(session, events) {
   const stops = on(events, 'stopped', {signal: AbortSignal.timeout(60000)});
   function nextStop(running) {
     return Promise.race([stops.next().then(({value}) => value[0]), running.then(result => {
       assert.fail('Expected a debugger stop before evaluation finished: ' + JSON.stringify(result));
     })]);
   }
+  async function uninterrupted(source, options) {
+    let rejectStop;
+    const unexpected = new Promise((_, reject) => {
+      rejectStop = stop => reject(new Error('Unexpected debugger stop: ' + stop.condition.message));
+    });
+    events.once('stopped', rejectStop);
+    try {return await Promise.race([session.evaluate(source, options), unexpected]);}
+    finally {events.off('stopped', rejectStop);}
+  }
+  async function returnToRepl(stop, running, options) {
+    const restart = stop.restarts.find(restart => restart.description.includes('Return to the Clojure REPL'));
+    assert.ok(restart);
+    await stop.invokeRestart(restart.id, options);
+    assert.ok((await running).aborted);
+  }
   try {
     const example = await fs.readFile(new URL('examples/invoice.clj', site), 'utf8');
-    let running = session.evaluate(example, {mode: 'hir', file: 'examples/invoice.clj'});
+    let running = session.evaluate(example, {file: 'examples/invoice.clj'});
     let stop = await nextStop(running);
     assert.match(stop.condition.message, /Missing unit price/u);
     const frame = name => stop.frames.find(f => f.inspectable && f.name.includes(name));
     const line = frame('price-line');
-    assert.match(line.form, /examples\/invoice\.clj:\d+:\d+ throw/iu);
-    assert.ok(line.locals.some(({name, value}) => name.includes('quantity') && value === '3'));
-    assert.ok(frame('subtotal').locals.some(({name, value}) => name.includes('paid') && value === '36'));
-    assert.ok(frame('invoice').locals.some(({name}) => name.includes('order')));
-    const result = await stop.evaluate(line.id, '(miriclj:pr-value miriclj.user::|sku|)');
-    assert.deepEqual(result.values, ['":cable"']);
+    assert.match(line.form, /examples\/invoice\.clj:\d+:\d+/u);
+    assert.match(line.form, /throw/iu);
+    assert.ok(line.locals.some(({name, value}) => name === 'sku' && value === ':cable'));
+    assert.ok(frame('subtotal').locals.some(({name, value}) => name === 'paid' && value === '36'));
+    assert.ok(frame('invoice').locals.some(({name}) => name === 'order'));
+    await assert.rejects(stop.evaluate(line.id, '['), /<debugger>/u);
     stop = await nextStop(running);
-    const restart = stop.restarts.find(restart => restart.description.includes('Return to the Clojure REPL'));
-    assert.ok(restart);
-    await stop.invokeRestart(restart.id);
-    assert.ok((await running).aborted);
+    assert.deepEqual((await stop.evaluate(line.id, "[sku quantity (contains? prices sku) 'price-line]")).values,
+      ['[:cable 3 false price-line]']);
+    stop = await nextStop(running);
+    assert.deepEqual((await stop.evaluate(frame('subtotal').id, '[paid (:id order)]')).values,
+      ['[36 "A-17"]']);
+    await returnToRepl(await nextStop(running), running);
+    assert.equal((await uninterrupted('(price-line :cable 3 {:cable 4})')).value, '12');
+    assert.equal((await uninterrupted('(try (price-line :cable 3 {}) (catch Exception e (:sku (ex-data e))))')).value,
+      ':cable');
+
+    const file = 'debug-scope.clj';
+    await uninterrupted((await fixture(file)).toString('utf8'), {file});
+    running = session.evaluate('(debug-scope/inspect-price {:missing true} 3)');
+    stop = await nextStop(running);
+    assert.match(stop.condition.message, /Inside the debug expression/u);
+    const scope = stop.frames.find(f => f.inspectable && f.form?.includes(file));
+    assert.ok(scope, stop.backtrace);
+    assert.ok(scope.locals.some(({name}) => name === 'deferred'), 'Displayed the lazy local');
+    assert.deepEqual((await stop.evaluate(scope.id, '[(c/get item :quantity) (:missing item) left]')).values,
+      ['[3 true 3]']);
+    await returnToRepl(await nextStop(running), running, {
+      frameId: scope.id, argumentsSource: '(do (swap! observations conj (c/get item :quantity)) [])',
+    });
+    assert.equal((await uninterrupted('@debug-scope/observations')).value, '[3]',
+      'Displaying locals preserved laziness and the restart used the selected frame');
+
+    // A tail recur leaves the annotated expression before reaching the other throw.
+    running = session.evaluate('(debug-scope/inspect-price {} 2)');
+    stop = await nextStop(running);
+    assert.match(stop.condition.message, /Outside the debug expression/u);
+    assert.ok(!stop.frames.some(f => f.inspectable && f.form?.includes(file)), 'Stale debug expression');
+    await returnToRepl(stop, running);
+
+    // Namespace policy survives later REPL submissions and stays with the definition.
+    await uninterrupted('(ns ^:miriclj/debug debug-defaults)');
+    await uninterrupted('(defn fail-in-namespace [detail] (throw (ex-info "Namespace error" detail)))');
+    await uninterrupted('(defn ^{:miriclj/debug false} disable-debug [item] (fail-in-namespace item))');
+    await uninterrupted('(ns user)');
+    await uninterrupted('(defn ordinary-caller [order] (debug-defaults/disable-debug order))');
+    running = session.evaluate('(ordinary-caller {:sku :cable})');
+    stop = await nextStop(running);
+    assert.match(stop.condition.message, /Namespace error/u);
+    const active = frame('fail-in-namespace');
+    assert.ok(active?.locals.some(({name, value}) => name === 'detail' && value === '{:sku :cable}'));
+    for (const name of ['disable-debug', 'ordinary-caller'])
+      assert.ok(!stop.frames.some(f => f.language === 'clojure' && f.name.includes(name)), name);
+    await returnToRepl(stop, running);
+
+    await uninterrupted('(defn price-line [sku quantity prices] (throw (ex-info "New price-line" {})))');
+    running = session.evaluate('(invoice {:id 1 :lines [[:cable 3]]} {})');
+    stop = await nextStop(running);
+    assert.match(stop.condition.message, /New price-line/u);
+    assert.ok(!frame('price-line')?.locals.some(({name}) => name === 'unit-price'));
+    assert.ok(frame('subtotal'));
+    await returnToRepl(stop, running);
 
     await session.evaluate('(defn one-more [x] (inc x))', {mode: 'hir'});
     running = session.evaluate('(one-more 4)', {mode: 'hir', step: true});
@@ -102,7 +168,8 @@ async function checkHirDebugger(session, events) {
       assert.ok(stop.canStep, stop.condition.message);
       const frame = stop.frames.find(frame => frame.inspectable && /one-more/iu.test(frame.name));
       if (frame) {
-        assert.match(frame.form, /repl\.clj:\d+:\d+ inc/iu);
+        assert.match(frame.form, /repl\.clj:\d+:\d+/u);
+        assert.match(frame.form, /inc/iu);
         assert.ok(frame.locals.some(({name, value}) => /\bx\|?$/iu.test(name) && value === '4'));
         break;
       }
@@ -123,7 +190,7 @@ async function checkPackaged(mode) {
   try {
     console.log(`${mode} session ready in ${Math.round(performance.now() - started)} ms`);
     if (mode === 'native') checkInstalledModule(session.vm);
-    if (mode === 'hir') await checkHirDebugger(session, events);
+    if (mode === 'hir') await checkClojureDebugger(session, events);
     // Measure the default and an explicit HIR control on the same form.
     // The session has already loaded the compiler and disables compilation of the Lisp bridge.
     enableCompilationStatistics(session.vm);
