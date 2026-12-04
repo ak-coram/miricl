@@ -126,15 +126,7 @@
 
 (defun reachability-case-clauses (form)
   (declare (optimize (safety 3)))
-  ;; Validate only the syntax spines: objects inside clause keys are literal
-  ;; data, including shared or cyclic objects, rather than executable forms.
-  (unless (>= (compiler-list-length form "reachability CASE form") 3)
-    (compiler-input-fail "reachability CASE form" form "expected a mode and key form"))
-  (unless (and (integerp (second form)) (<= 0 (second form) 5))
-    (compiler-input-fail "reachability CASE form" form "expected a mode from 0 through 5"))
-  (dolist (clause (cdddr form))
-    (when (zerop (compiler-list-length clause "reachability CASE clause"))
-      (compiler-input-fail "reachability CASE clause" clause "expected a key and optional body")))
+  (compiler-source-form form)
   (cdddr form))
 
 (defun form-written-variables (form)
@@ -920,6 +912,17 @@
         (write-report program stream before after output-records)))
     (values (pathname output) program)))
 
+(defun write-compact-file (path roots records)
+  (when (ensure-compiler) (compile-linker))
+  (validate-fasl-graph roots records)
+  (call-with-program-output path
+    (lambda (stream)
+      (when roots
+        (multiple-value-bind (compacted-roots compacted-records)
+            (compact-unit (make-ir-unit :roots roots :records records
+                            :nodes (list (make-ir-node :roots roots :retained-p t))))
+          (write-unit stream compacted-roots compacted-records))))))
+
 (defun shake-file (input output &key entry-points keep report index-definitions (strip t))
   "Retain ENTRY-POINTS, KEEP and observable initialization, without running INPUT.
 Unbounded reflection or units without analysis conservatively retain the whole input.
@@ -1024,10 +1027,38 @@ With STRIP NIL, retain every definition and compact only the representation."
               (setf (gethash call targets) (cons (second (hir-instruction-inputs call)) (cdr target))))))
         (setf (gethash (svref initializer 2) installed) (cons name child))))))
 
+(defun constant-initializer-function (hir)
+  ;; HIR is the verified, reconstructed unit. The eager caller supplies no
+  ;; arguments. Keep its actual application checkpoint even for zero values.
+  (let* ((functions (hir-unit-functions hir)) (root (first functions))
+         (block (hir-function-entry root)) (body (hir-block-instructions block))
+         (check (first body)) (end (hir-block-terminator block)))
+    (when (and (null (cdr functions)) (< (hir-function-debug-level root) 2)
+               (null (hir-function-captures root)) (null (hir-function-parent root))
+               (null (cdr (hir-function-blocks root))) (null (hir-block-parameters block))
+               check (eq :check-arguments (hir-instruction-opcode check))
+               (equal '(0 0) (hir-instruction-attributes check))
+               (eq :return (hir-instruction-opcode end)))
+      (let ((group (hir-value-producer (first (hir-instruction-inputs end)))))
+        (when (and (%hir-instruction-p group) (eq :values (hir-instruction-opcode group))
+                   (null (cdr (hir-instruction-inputs group)))
+                   ;; Admit extra dead constants. All other work, including
+                   ;; executable type checks and polls, stays on the native path.
+                   (loop for instruction in (cdr body) for index from 0
+                         always (and (< index 64)
+                                     (or (eq instruction group)
+                                         (eq :constant (hir-instruction-opcode instruction))))))
+          (let ((input (first (hir-instruction-inputs group))))
+            (if input
+                (let ((producer (hir-value-producer input)))
+                  (when (and (%hir-instruction-p producer) (eq :constant (hir-instruction-opcode producer)))
+                    (constantly (first (hir-instruction-attributes producer)))))
+                #'values)))))))
+
 (defun prepare-native-unit (unit count progress load)
   (declare (type ir-unit unit) (type (unsigned-byte 32) count))
   (let ((functions nil) (entries nil) (recipes nil) (initializer-count 0)
-        (ordinary (make-hash-table :test 'eq)) (seen (make-hash-table :test 'eq))
+        (ordinary nil) (seen nil)
         (installed (make-hash-table)) (targets (make-hash-table :test 'eq))
         (*hir-load-time-recipes* (make-hash-table :test 'eq)))
     (declare (type list functions entries recipes) (type (unsigned-byte 32) initializer-count)
@@ -1050,19 +1081,23 @@ With STRIP NIL, retain every definition and compact only the representation."
             (push (first (hir-unit-functions hir)) entries)
             (push (hir-unit-functions hir) functions)
             (when load
-              ;; Execute native initializers in order, retaining TCO for deep
-              ;; calls, using the same optimization pipeline as the shared output.
-              (multiple-value-bind (bytes literals debug)
-                  (emit-native-module-checked hir nil)
-                (declare (ignore debug))
-                (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
-                  (unless native (error "This host cannot execute native bundle initializers."))
-                  (funcall function)))))))
+              (funcall
+                (or (and (eq :hir (svref form 0)) (compiler-primitive 21 nil)
+                         (constant-initializer-function hir))
+                    (multiple-value-bind (bytes literals) (emit-native-module-checked hir nil)
+                      (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
+                        (unless native (error "This host cannot execute native bundle initializers."))
+                        function))))))))
       ;; A LOAD-TIME-VALUE can create objects that cannot be dumped,
       ;; including closures or instances containing functions. Retain its
       ;; creation recipe instead of imposing MAKE-LOAD-FORM on the result.
       ;; Ordinary literal records take precedence when an LTV aliases one.
-      (progn
+      ;; The dynamic table can gain recipes at a checkpoint during the tag
+      ;; scan. If it is still empty at the end, discovery is complete. Only
+      ;; consume recipes when their ordinary identities have been indexed.
+      (when (or (loop for record across miricl::%fasl-records thereis (= (car record) 10))
+                (plusp (hash-table-count *hir-load-time-recipes*)))
+        (setq ordinary (make-hash-table :test 'eq) seen (make-hash-table :test 'eq))
         (dotimes (index (length miricl::%fasl-records))
           (when (and (= (aref miricl::%fasl-states index) 4)
                      (/= (car (aref miricl::%fasl-records index)) 10))
@@ -1079,24 +1114,24 @@ With STRIP NIL, retain every definition and compact only the representation."
               (setf (gethash value seen) t)
               (push (list value (miricl::%fasl-object (cadr record)) t) recipes))))))
     (setq initializer-count (length entries))
-    (let ((pending (nreverse recipes)) (compiled nil))
-      (loop
-        (maphash (lambda (value form)
-                   (unless (or (gethash value seen) (gethash value ordinary))
-                     (setf (gethash value seen) t)
-                     (push (list value form nil) pending))) *hir-load-time-recipes*)
-        (unless pending (return))
-        (let* ((recipe (pop pending))
-               (hir (if (third recipe) (initializer-hir-unit (second recipe))
-                        (compile-to-hir (list 'lambda nil (second recipe))))))
-          (push recipe compiled)
-          (push (first (hir-unit-functions hir)) entries)
-          (push (hir-unit-functions hir) functions)))
-      (setq recipes (nreverse compiled)))
-    ;; These identity sets cover the decoded input graph. They are no
-    ;; longer needed once every creation recipe has been compiled.
-    (clrhash ordinary)
-    (clrhash seen)
+    (when ordinary
+      (let ((pending (nreverse recipes)) (compiled nil))
+        (loop
+          (maphash (lambda (value form)
+                     (unless (or (gethash value seen) (gethash value ordinary))
+                       (setf (gethash value seen) t)
+                       (push (list value form nil) pending))) *hir-load-time-recipes*)
+          (unless pending (return))
+          (let* ((recipe (pop pending))
+                 (hir (if (third recipe) (initializer-hir-unit (second recipe))
+                          (compile-to-hir (list 'lambda nil (second recipe))))))
+            (push recipe compiled)
+            (push (first (hir-unit-functions hir)) entries)
+            (push (hir-unit-functions hir) functions)))
+        (setq recipes (nreverse compiled)))
+      ;; Release the decoded graph once every creation recipe has been compiled.
+      (clrhash ordinary)
+      (clrhash seen))
     (clrhash *hir-load-time-recipes*)
     (setq ordinary nil seen nil *hir-load-time-recipes* nil)
     (setq entries (nreverse entries))

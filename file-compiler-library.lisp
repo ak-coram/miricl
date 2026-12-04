@@ -379,6 +379,15 @@
         ;; output retain its creation recipe. Emit it before the owning form.
         (let ((%file-definition nil)) (%file-emit-body (list 'quote marker) t))))
     (push root %fasl-roots)
+    (when (eq %file-ir :compact)
+      ;; Raw and partially prepared syntax can contain forms skipped by HIR
+      ;; after a terminator. Keep the ordinary source checks in that case.
+      (when (or source-p (not complete))
+        (miricl-compiler::form-references body %file-load-values))
+      ;; Anonymous roots still consume an ID. Later DEFUN initializers use
+      ;; that same sequence to identify earlier definitions in this file.
+      (unless %file-definition (incf %file-definition-id))
+      (return-from %file-emit-body nil))
     (when (fboundp 'miricl-compiler::form-references)
       (multiple-value-bind (references barriers)
           (miricl-compiler::form-references body %file-load-values)
@@ -638,9 +647,11 @@
         default)))
 
 (defun compile-file (input-file &key (output-file nil outputp) (verbose *compile-verbose*) (print *compile-print*) (external-format :default)
-                                   (block-compile miricl-compiler:*block-compile-default*) entry-points)
+                                   (block-compile miricl-compiler:*block-compile-default*) entry-points compact)
   (let ((miricl-compiler::*compiling-evaluation* t))
   (when (fboundp 'miricl-compiler::ensure-compiler) (miricl-compiler::ensure-compiler))
+  (when (and compact (not (fboundp 'miricl-compiler::write-compact-file)))
+    (error "Compact file output requires the whole-program compiler."))
   (unless (member block-compile '(nil :specified t))
     (miricl-compiler::compiler-input-fail "block compilation mode" block-compile "expected NIL, :SPECIFIED or T"))
   (%file-block-names entry-points)
@@ -658,7 +669,9 @@
          (%file-lexical-names (make-array 16 :adjustable t :fill-pointer 0))
          (%fasl-records (make-array 32 :adjustable t :fill-pointer 0))
          (%fasl-seen (make-hash-table :test 'eq)) (%fasl-roots nil) (%file-top-declarations nil)
-         (%file-definition nil) (%file-definition-id 0) (%file-ir nil)
+         (%file-definition nil) (%file-definition-id 0) (%file-ir (when compact :compact))
+         ;; Object recipes from MAKE-LOAD-FORM and LOAD-TIME-VALUE can
+         ;; supply their own syntax independently of the enclosing body.
          (%file-collect-object-references t)
          (%file-block-mode block-compile) (%file-block-active (eq block-compile t))
          (%file-block-entries (and (eq block-compile t) (copy-list entry-points))) (%file-block-definitions nil)
@@ -679,7 +692,12 @@
                 (when print (format t "~&; ~S~%" (if (consp form) (car form) form)))
                 (%compile-top-level form nil nil))))))
       (%file-block-flush)
-      (%fasl-write target (nreverse %fasl-roots) %fasl-records
-        (when (fboundp 'miricl-compiler::definition-info)
-          (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir)))))
+      (if compact
+          (let ((records (coerce %fasl-records 'simple-vector)))
+            (setq %fasl-records nil %fasl-seen nil %file-load-values nil
+                  %file-lexical-names nil miricl-compiler::*hir-source-environments* nil)
+            (miricl-compiler::write-compact-file target (nreverse %fasl-roots) records))
+          (%fasl-write target (nreverse %fasl-roots) %fasl-records
+            (when (fboundp 'miricl-compiler::definition-info)
+              (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir))))))
     (values (truename target) warnings failure))))

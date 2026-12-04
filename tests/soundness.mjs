@@ -2974,6 +2974,15 @@ try {
   const boxedMaskCell = vm.vm['native-cons'](boxedOne, null);
   assert.equal(vm.javascript.integer(vm.vm['native-call1'](checkedMask, boxedMaskCell)), 2n);
   const eqlCode = canonicalCode('eql');
+  const structuralCodes = ['equal', 'equalp'].map(canonicalCode);
+  for (const code of structuralCodes) {
+    for (const invalid of [foreign, privateArray]) {
+      rejectPacketOperation(() => callStandard2(code, invalid, invalid));
+      rejectPacketOperation(() => callStandard2(code, invalid, pair));
+      rejectPacketOperation(() => callStandard2(code, pair, invalid));
+    }
+    assert.notEqual(callStandard2(code, pair, pair), null);
+  }
   const rawEql = vm.vm['native-eql-test'];
   const equal = packetFunction("#'equal");
   const equalp = packetFunction("#'equalp");
@@ -2990,6 +2999,8 @@ try {
   ]) {
     assert.equal(rawEql(left, right) !== 0, expected);
     assert.equal(callStandard2(eqlCode, left, right) !== null, expected);
+    for (const code of structuralCodes)
+      assert.equal(callStandard2(code, left, right) !== null, expected);
     assert.equal(call2(equal, left, right) !== null, expected);
     assert.equal(call2(equalp, left, right) !== null, expected);
   }
@@ -3350,6 +3361,8 @@ try {
     `(let ((form (list '+ 1))) (setf (cddr form) form) (form-references form))`,
     `(form-references (list ${caseOperator} 0 nil
        '(multiple-value-bind . 42)))`,
+    `(let ((keys (list :key))) (setf (cdr keys) keys)
+       (form-references (list ${caseOperator} 0 nil (list keys 42))))`,
     `(let ((clause (list 'multiple-value-bind))) (setf (cdr clause) clause)
        (form-references (list ${caseOperator} 0 nil clause)))`,
   ]) reject(source, /dotted tail|circular list/);
@@ -3379,6 +3392,19 @@ try {
     (defun soundness-file-mvb ()
       (multiple-value-bind (x y) (values 42) (values x y)))`);
   check(`(and (pathnamep (compile-file "/soundness-mvb.lisp" :verbose nil))
+    (load "/soundness-mvb.wasm")
+    (equal (multiple-value-list (soundness-file-mvb)) '(42 nil)))`);
+  // Dead code in a raw debugging form is still compiler input. Exercise
+  // both immediate emission and the delayed block flush before publication.
+  await vm.mountFile('/soundness-dead-binding.lisp',
+    await fs.readFile(new URL('./fixtures/dead-file-binding.lisp', import.meta.url), 'utf8'));
+  const publishedMvb = await vm.readFile('/soundness-mvb.wasm');
+  for (const block of ['nil', 't']) {
+    reject(`(compile-file "/soundness-dead-binding.lisp" :output-file "/soundness-mvb.wasm"
+      :compact t :verbose nil :block-compile ${block})`, /duplicate variable/);
+    assert.deepEqual(await vm.readFile('/soundness-mvb.wasm'), publishedMvb);
+  }
+  check(`(and (pathnamep (compile-file "/soundness-mvb.lisp" :compact t :verbose nil))
     (load "/soundness-mvb.wasm")
     (equal (multiple-value-list (soundness-file-mvb)) '(42 nil)))`);
   vm.mountFile('/soundness-case.lisp', `(in-package :miricl-compiler)

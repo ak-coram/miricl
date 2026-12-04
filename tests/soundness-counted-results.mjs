@@ -129,12 +129,13 @@ export async function checkCountedResults(image) {
     assert.equal(evaluate('(multiple-value-list (values 1 nil 3 4 5 6 7 8))'), '(1 NIL 3 4 5 6 7 8)\n');
     // Keep normal dispatch polls inactive. The worker enables scheduling
     // after publishing the carrier and at the exact observation under test.
-    evaluate(`(defparameter *carrier-ambient-mark* nil)
+    const queueMarker = (defer = false) => evaluate(`(defparameter *carrier-ambient-mark* nil)
       (let* ((primitive (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%THREAD")))
              (thread (funcall primitive 0 nil nil)))
         (funcall primitive 16 nil nil)
         (funcall primitive 12 thread
           (lambda () (setq *carrier-ambient-mark* :ran) (values :clobber :second :third)))
+        ${defer ? '(funcall primitive 12 thread (lambda ()))' : ''}
         (funcall primitive 13 0 nil)) (values)`);
     const name = value => [value.length, ...new TextEncoder().encode(value)];
     const imported = (id, type) => [...name('m'), ...name(id), ...type];
@@ -144,32 +145,52 @@ export async function checkCountedResults(image) {
       ...section(1, [3,
         0x60, 9, ...Array(8).fill(0x6f), 0x7f, 1, 0x6f,
         0x60, 0, 0, 0x60, 2, 0x6f, 0x6f, 1, 0x6f]),
-      ...section(2, [3, ...imported('return8', [0, 0]), ...imported('poll', [0, 1]),
+      ...section(2, [3, ...imported('return8', [0, 0]), ...imported('observe', [0, 1]),
         ...imported('active', [3, 0x7f, 1])]),
       ...section(3, [1, 2]),
       ...section(7, [1, ...name('entry'), 0, 2]),
       ...section(10, [1, ...content([
         ...[11, 12, 13, 14, 15, 16, 17, 18].flatMap(integer),
         0x41, 8, 0x10, 0,                 // Publish the eight values.
-        0x41, 1, 0x24, 0, 0x10, 1,       // Enable scheduling and service the interrupt.
+        0x41, 1, 0x24, 0, 0x10, 1,       // Enable scheduling only for the observed operation.
         0x41, 0, 0x24, 0, 0x0b,          // Leave the original primary on the stack.
       ])]),
     ]);
-    const active = vm.vm['thread-active'], poll = vm.vm['native-poll'];
-    const {entry} = new WebAssembly.Instance(new WebAssembly.Module(bytes),
-      {m: {return8, poll, active}}).exports;
-    const worker = vm.vm['native-function'](entry, null, null, bytes.length);
-    vm.vm['thread-enter'](0); vm.vm['thread-main-state'](0);
-    try {
-      const [primary, second, third, storage, count] = vm.vm['native-call-captured1'](worker, null);
-      assert.deepEqual([primary, second, third, count], [11, 12, 13, 8]);
-      assert.deepEqual([3, 4, 5, 6, 7].map(index => project(storage, index, count)), [14, 15, 16, 17, 18]);
-    } finally {
-      active.value = 0;
-      vm.vm['thread-save']();
-      vm.vm['thread-main-state'](1);
-    }
+    const active = vm.vm['thread-active'], module = new WebAssembly.Module(bytes);
+    const captureAfterPublishing = observe => {
+      const {entry} = new WebAssembly.Instance(module, {m: {return8, observe, active}}).exports;
+      const worker = vm.vm['native-function'](entry, null, null, bytes.length);
+      vm.vm['thread-enter'](0); vm.vm['thread-main-state'](0);
+      try { return vm.vm['native-call-captured1'](worker, null); }
+      finally {
+        active.value = 0;
+        vm.vm['thread-save']();
+        vm.vm['thread-main-state'](1);
+      }
+    };
+    queueMarker();
+    const [primary, second, third, storage, count] = captureAfterPublishing(vm.vm['native-poll']);
+    assert.deepEqual([primary, second, third, count], [11, 12, 13, 8]);
+    assert.deepEqual([3, 4, 5, 6, 7].map(index => project(storage, index, count)), [14, 15, 16, 17, 18]);
     assert.equal(evaluate('*carrier-ambient-mark*'), ':RAN\n');
+
+    // The worker keeps its own primary on the stack. Observe the predicate's
+    // primary at its return and capture the rest of the live group immediately.
+    const callStandard2 = vm.vm['native-standard-call2'];
+    const immediate = n => vm.vm['native-integer-flow-box'](n, 1, null);
+    const cases = [[token, token, vm.javascript.true], [immediate(1n), immediate(2n), null]];
+    for (const predicate of ['equal', 'equalp']) {
+      const code = Number(evaluate(`(miricl-compiler::native-canonical-builtin-code '${predicate})`).trim());
+      for (const [left, right, expected] of cases) {
+        for (const pending of [false, true]) {
+          if (pending) queueMarker(true); // The marker is due at the second entry checkpoint.
+          let result;
+          const [, ...rest] = captureAfterPublishing(() => { result = callStandard2(code, left, right); });
+          assert.deepEqual([result, ...rest], [expected, null, null, null, 1], `${predicate} returns one value.`);
+          if (pending) assert.equal(evaluate('*carrier-ambient-mark*'), ':RAN\n');
+        }
+      }
+    }
     console.log('Soundness: raw captured results reject malformed references and retain values across interrupt delivery.');
   } finally {
     vm.close();

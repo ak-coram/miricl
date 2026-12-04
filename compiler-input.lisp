@@ -317,6 +317,17 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
       (unless (or (symbolp operator) (consp operator))
         (compiler-input-fail "operator" operator "expected a function name or lambda expression"))
       (case operator
+        (miricl::%%case-form
+         (unless (>= size 3)
+           (compiler-input-fail "CASE form" form "expected a mode and key form"))
+         (unless (typep (second form) '(integer 0 5))
+           (compiler-input-fail "CASE form" form "expected a mode from 0 through 5"))
+         (dolist (clause (cdddr form))
+           (when (zerop (compiler-list-length clause "CASE clause"))
+             (compiler-input-fail "CASE clause" clause "expected a key and optional body"))
+           ;; CASE, ECASE and CCASE allow a list of keys. Each key is data.
+           (when (and (member (second form) '(0 2 4)) (consp (first clause)))
+             (compiler-list-length (first clause) "CASE keys"))))
         ((quote function go)
          (unless (= size 2) (compiler-input-fail "source form" form "expected exactly one argument")))
         (if (unless (<= 3 size 4) (compiler-input-fail "IF form" form "expected a test, consequent and optional alternative")))

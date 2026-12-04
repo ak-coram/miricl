@@ -4225,7 +4225,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-standard-call2
     (($code i32) ($left externref) ($right externref)) (externref)
   (:export-raw "native-standard-call2")
-  (:locals ($a :nullable-object) ($b :nullable-object))
+  (:locals ($a :nullable-object) ($b :nullable-object) ($same i32))
   ;; The fixed standard identity and actual immediate operands establish both
   ;; the operation and valid Lisp input without repeating callable ingress.
   ;; Keep the ordinary checkpoint before arithmetic and preserve promotion.
@@ -4282,6 +4282,19 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (any.convert_extern (local.get $right)))))))))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
+  ;; Both structural predicates accept identity. Distinct immediates are
+  ;; distinct integers, while a boxed integer can equal an immediate one.
+  ;; Commit only when neither the CALL2 nor the APPLY checkpoint can service
+  ;; work. Otherwise ordinary dispatch owns both observations and the frame.
+  (wat-integer-branch '(local.get $code)
+    (loop for name in '(equal equalp) collect (1+ (runtime-symbol-id name)))
+    (wat-fragment #@(block $miss
+      (br_if $miss (global.get $debug-evaluating))
+      (br_if $miss (i32.eqz (i32.or
+        (local.tee $same (ref.eq (local.get $a) (local.get $b))) ,(wat-i31-pair-p '$a '$b))))
+      ,(native-bounded-work-debit-wat '(i32.const 2))
+      (call $clear-values)
+      (return (extern.convert_any (call $bool (local.get $same)))))))
   ;; Lookup validates the signed identity. The selected slot still needs
   ;; the same Lisp-value shape check as a raw callable argument.
   #@(return_call $native-call2-checked

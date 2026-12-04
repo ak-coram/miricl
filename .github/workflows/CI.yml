@@ -77,8 +77,8 @@ jobs:
       MIRICL_STATISTICS_JOB: runtime
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      - name: Checkout ASDF
+        run: git submodule update --init --depth 1 -- vendor/asdf
       - uses: ./.github/actions/setup-miricl
         with:
           lisp: 'true'
@@ -251,8 +251,34 @@ jobs:
       MIRICL_STATISTICS_JOB: application-${{ matrix.app }}
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout pinned application sources
+        env:
+          APPLICATION: ${{ matrix.app }}
+        run: |
+          checkout_sources() { git submodule update --init --depth 1 "$@"; }
+          case "$APPLICATION" in
+            game-of-life) checkout_sources -- vendor/asdf ;;
+            miriclj) checkout_sources -- vendor/asdf miriclj/upstream ;;
+            maxima|fricas|ironclad) checkout_sources --recursive -- "vendor/$APPLICATION" ;;
+            mcclim) checkout_sources --recursive -- mcclim/deps ;;
+            lem)
+              checkout_sources --recursive -- vendor/lem lem/deps mcclim/deps/alexandria
+              checkout_sources -- vendor/asdf
+              git -C vendor/asdf submodule update --init --depth 1 -- ext/cl-ppcre
+              ;;
+            *) echo "Unknown application: $APPLICATION" >&2; exit 1 ;;
+          esac
+      - name: Check out McCLIM from Codeberg
+        if: matrix.app == 'mcclim'
+        uses: ./.github/actions/checkout-codeberg
         with:
-          submodules: recursive
+          path: mcclim/upstream
+      - name: Check out Closer MOP from Codeberg
+        if: matrix.app == 'lem'
+        uses: ./.github/actions/checkout-codeberg
+        with:
+          parent: vendor/asdf
+          path: ext/closer-closer-mop
       - uses: ./.github/actions/setup-miricl
         with:
           lisp: ${{ (matrix.app == 'game-of-life' || matrix.app == 'miriclj') && 'true' || 'false' }}
@@ -480,8 +506,8 @@ jobs:
       MIRICL_STATISTICS_JOB: application-acl2
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      - name: Checkout ACL2 and its books
+        run: git submodule update --init --depth 1 -- vendor/acl2
       - uses: ./.github/actions/setup-miricl
       - uses: actions/download-artifact@v4
         with:
@@ -503,13 +529,10 @@ jobs:
             build/acl2/optimization.json
             build/acl2/retention.txt
           key: acl2-native-v2-${{ runner.os }}-${{ steps.source.outputs.revision }}-${{ hashFiles('miricl.wasm', '*.lisp', '*.asd', 'scripts/*.mjs', 'acl2/*.mjs', 'acl2/*.lisp', 'tests/acl2-native.mjs') }}
-      - name: Compile portable ACL2 core (without world initialization)
+      - name: Compile portable and native ACL2 cores on the default stack
         if: steps.core.outputs.cache-hit != 'true'
         timeout-minutes: 360
-        run: node scripts/probe-acl2.mjs miricl.wasm build/acl2/fasl.json fasl build/acl2/acl2.wasm
-      - name: Compile native ACL2 core on the default stack
-        if: steps.core.outputs.cache-hit != 'true'
-        run: node scripts/optimize-acl2.mjs
+        run: node scripts/probe-acl2.mjs miricl.wasm build/acl2/fasl.json fasl build/acl2/acl2.wasm build/acl2/acl2-native.wasm
       - name: Initialize the logical world and verify proofs after restoring it
         if: steps.core.outputs.cache-hit != 'true'
         run: node tests/acl2-native.mjs miricl.wasm build/acl2/acl2-native.wasm build/acl2/native-tests.json build/acl2/acl2-image.wasm
@@ -588,8 +611,8 @@ jobs:
       MIRICL_STATISTICS_JOB: application-coalton
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      - name: Checkout Coalton
+        run: git submodule update --init --depth 1 -- vendor/coalton
       - uses: ./.github/actions/setup-miricl
       - uses: actions/download-artifact@v4
         with:
@@ -700,8 +723,8 @@ jobs:
           - {mode: compiler, report: ansi-compiler-results, page: ansi-compiler-results}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      - name: Checkout the upstream ANSI suite
+        run: git submodule update --init --depth 1 -- tests/ansi-test
       - uses: ./.github/actions/setup-miricl
         with:
           native-tools: 'true'

@@ -44,6 +44,6 @@ const assetVersion = await versionAssets(output, ['index.html', 'app.mjs', 'exam
   'worker.mjs', 'miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'miricl.wasm.gz', 'fricas.wasm.gz', 'filesystem.bin.gz']);
 await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision: fricasRevision(), assetVersion,
   imageSha256: createHash('sha256').update(image).digest('hex'), coreSha256: createHash('sha256').update(core).digest('hex'),
-  algebraFiles: libraries.length, algebraFormat: 'native-wasm', algebraOptimizer: 'shake-file :strip nil + compile-native-bundle',
+  algebraFiles: libraries.length, algebraFormat: 'native-wasm', algebraOptimizer: 'compile-file :compact t + compile-native-bundle',
 }, null, 2) + '\n');
 console.log(`Built FriCAS browser distribution in ${output}`);

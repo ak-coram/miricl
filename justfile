@@ -231,8 +231,8 @@ test-acl2-host: build
     {{ quote(node) }} tests/acl2-session.mjs {{ quote(precompiled) }}
 
 # Compile the complete dynamic prover to native Wasm on the default stack.
-compile-acl2-native: compile-acl2
-    {{ quote(node) }} scripts/optimize-acl2.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/acl2.wasm') }} {{ quote(build_dir / 'build/acl2/acl2-native.wasm') }}
+compile-acl2-native: build
+    {{ quote(node) }} scripts/probe-acl2.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/fasl.json') }} fasl {{ quote(build_dir / 'build/acl2/acl2.wasm') }} {{ quote(build_dir / 'build/acl2/acl2-native.wasm') }}
 
 # Initialize and verify the native prover before packaging it for the browser.
 build-acl2: compile-acl2-native build-acl2-books

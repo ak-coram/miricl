@@ -1,0 +1,73 @@
+name: Check out a pinned Codeberg repository
+description: Restore the Git objects for one gitlink or fetch its pinned commit from Codeberg
+inputs:
+  parent:
+    description: Working tree containing the gitlink
+    default: '.'
+  path:
+    description: Submodule path relative to the parent
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Read the repository and revision from the parent commit
+      id: pin
+      shell: bash
+      env:
+        PARENT: ${{ inputs.parent }}
+        SUBMODULE: ${{ inputs.path }}
+      run: |
+        cd "$PARENT"
+        read -r mode type revision path < <(git ls-tree HEAD -- "$SUBMODULE")
+        [[ "$mode" == 160000 && "$type" == commit && "$path" == "$SUBMODULE" ]]
+        url=$(git config --blob HEAD:.gitmodules --get "submodule.$SUBMODULE.url")
+        [[ "$url" == https://codeberg.org/* ]]
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+        echo "pack=$RUNNER_TEMP/codeberg-$revision.pack" >> "$GITHUB_OUTPUT"
+        echo "key=codeberg-pack-v1-${url#https://codeberg.org/}-$revision" >> "$GITHUB_OUTPUT"
+    - name: Restore pinned Git objects
+      uses: actions/cache/restore@v4
+      id: cache
+      with:
+        path: ${{ steps.pin.outputs.pack }}
+        key: ${{ steps.pin.outputs.key }}
+    - name: Check out the pinned commit
+      shell: bash
+      env:
+        PARENT: ${{ inputs.parent }}
+        SUBMODULE: ${{ inputs.path }}
+        URL: ${{ steps.pin.outputs.url }}
+        REVISION: ${{ steps.pin.outputs.revision }}
+        PACK: ${{ steps.pin.outputs.pack }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        cd "$PARENT"
+        git init --quiet "$SUBMODULE"
+        (
+          cd "$SUBMODULE"
+          git remote add origin "$URL"
+          if [[ "$CACHE_HIT" == true ]]; then
+            # The pack contains one commit and its complete tree.
+            echo "$REVISION" > .git/shallow
+            git index-pack --stdin < "$PACK"
+          else
+            for attempt in 1 2 3; do
+              if timeout 3m git fetch --no-tags --depth=1 origin "$REVISION"; then
+                break
+              fi
+              if [[ "$attempt" == 3 ]]; then exit 1; fi
+              sleep "$((5 * attempt))"
+            done
+            echo "$REVISION" | git pack-objects --revs --stdout > "$PACK"
+          fi
+          git checkout --quiet --detach "$REVISION"
+        )
+        # Keep Git metadata outside source globs, as for the other gitlinks.
+        git submodule absorbgitdirs -- "$SUBMODULE"
+    - name: Save pinned Git objects
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.pin.outputs.pack }}
+        key: ${{ steps.pin.outputs.key }}

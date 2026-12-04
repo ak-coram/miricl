@@ -1,5 +1,6 @@
 // Compare the real algebra packaging pipeline, excluding startup and caches.
-// Usage: node scripts/benchmark-fricas-compiler.mjs IMAGE [COMPARISON_IMAGE ...]
+// Usage: node scripts/benchmark-fricas-compiler.mjs [--indexed] IMAGE [COMPARISON_IMAGE ...]
+// --indexed measures the ordinary COMPILE-FILE and separate SHAKE-FILE control.
 // MIRICL_FRICAS_NATIVE and MIRICL_FRICAS_CORE override the prepared inputs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -13,10 +14,14 @@ const {files} = fricasFiles(path.resolve(process.env.MIRICL_FRICAS_NATIVE ?? 'bu
 const core = await fs.readFile(process.env.MIRICL_FRICAS_CORE ?? 'build/fricas/fricas-optimized.wasm');
 // Small, medium and large generated sources, all using the ordinary compiler.
 const libraries = ['A1AGG-', 'SMP', 'RDEEFX'];
+const args = process.argv.slice(2);
+const indexed = args[0] === '--indexed';
+if (indexed) args.shift();
 const variants = [];
-for (const file of process.argv.slice(2).length ? process.argv.slice(2) : ['miricl.wasm']) {
+for (const file of args.length ? args : ['miricl.wasm']) {
   const image = await fs.readFile(file);
-  variants.push({file, image, imageSha256: createHash('sha256').update(image).digest('hex'), imageBytes: image.length,
+  variants.push({file, image, portablePipeline: indexed ? 'compile + shake' : 'compact compile',
+    imageSha256: createHash('sha256').update(image).digest('hex'), imageBytes: image.length,
     imageGzipBytes: gzipSync(image, {level: 9}).length,
     imageBrotliBytes: brotliCompressSync(image).length, measurements: []});
 }
@@ -31,9 +36,14 @@ for (let round = 0; round < 3; round++) {
       for (const name of libraries) {
         const measurements = {round, name};
         const source = lispString(`/fricas/algebra/${name}.lsp`);
-        for (const [stage, form] of [
+        const portableStages = indexed ? [
           ['compile', `(compile-file ${source} :output-file "/benchmark.wasm")`],
           ['shake', '(miricl-compiler:shake-file "/benchmark.wasm" "/benchmark.wasm" :strip nil)'],
+        ] : [
+          ['compact', `(compile-file ${source} :output-file "/benchmark.wasm" :compact t)`],
+        ];
+        for (const [stage, form] of [
+          ...portableStages,
           ['load', '(load "/benchmark.wasm")'],
           ['native', '(miricl-compiler:compile-native-bundle "/benchmark.wasm" "/benchmark.wasm")'],
         ]) {

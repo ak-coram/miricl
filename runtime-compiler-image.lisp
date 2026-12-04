@@ -16,6 +16,9 @@
 (defun compiler-image-library-forms ()
   (if (null *native-compiler-image*)
       (append *clos-library*
+        (when *include-compiler*
+          (list (lower-runtime-library
+                  `(setq miricl-compiler::*image-kernel-ranges* ',*compiler-image-kernel-ranges*))))
         ;; Cold compiler images exercise the HIR interpreter. Lightweight
         ;; scripting keeps source evaluation; explicit :INTERPRETED remains
         ;; available without making every definition pay frontend costs.

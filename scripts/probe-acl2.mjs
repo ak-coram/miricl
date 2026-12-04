@@ -9,13 +9,25 @@ import {gzipSync, brotliCompressSync} from 'node:zlib';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
 import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
+import {checkBuildPaths, checkWritableFile, unitDirectory} from '../acl2/build-paths.mjs';
+import {createAcl2NativeBuild, mountPortableInput} from './optimize-acl2.mjs';
 import {startWasmProfile} from './wasm-profile.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const upstream = path.join(root, 'vendor/acl2');
 
 if (!isMainThread) {
-  let vm, stage, definition;
+  const image = fs.readFileSync(workerData.image);
+  let vm, stage, definition, nativeInput;
+  let detachRequired = false;
+  async function detachProbe() {
+    await vm.evaluateAsync(fs.readFileSync(path.join(root, 'acl2/detach-probe.lisp'), 'utf8'), {eof: true});
+    detachRequired = false;
+  }
+  const nativeBuild = workerData.nativeFiles && createAcl2NativeBuild(name => {
+    stage = name;
+    parentPort.postMessage({stage});
+  });
   const port = workerData.mode !== 'upstream';
   const stages = [];
   const files = [];
@@ -26,7 +38,7 @@ if (!isMainThread) {
     const start = performance.now();
     const profile = process.env.MIRICL_ACL2_PROFILE_DIRECTORY
       && new RegExp(process.env.MIRICL_ACL2_PROFILE_PHASE ?? 'load system').test(name)
-      ? await startWasmProfile(vm, fs.readFileSync(workerData.image),
+      ? await startWasmProfile(vm, image,
         path.join(process.env.MIRICL_ACL2_PROFILE_DIRECTORY, name.replaceAll(/[^a-z0-9-]+/gi, '-'))) : null;
     let result, milliseconds;
     try {result = await vm.evaluateAsync(source, {eof: true}); milliseconds = Math.round(performance.now() - start);}
@@ -36,7 +48,9 @@ if (!isMainThread) {
     return result;
   };
   try {
-    vm = await loadMiricl(fs.readFileSync(workerData.image), {imports: {acl2Probe: {
+    if (createHash('sha256').update(image).digest('hex') !== workerData.imageSha256)
+      throw new Error('The ACL2 build image changed after the probe started.');
+    vm = await loadMiricl(image, {imports: {...nativeBuild?.imports, acl2Probe: {
       file(kind, name) {
         const file = {kind, name}; files.push(file);
         parentPort.postMessage({file});
@@ -59,6 +73,10 @@ if (!isMainThread) {
     if (port)
       vm.mountFile('/acl2/miricl-host.lisp', fs.readFileSync(path.join(root, 'acl2/miricl-host.lisp')));
     await evaluate('runtime', '(list (lisp-implementation-type) (lisp-implementation-version) *features* most-positive-fixnum)');
+    if (nativeBuild) {
+      detachRequired = true;
+      await vm.evaluateAsync(fs.readFileSync(path.join(root, 'acl2/save-probe.lisp'), 'utf8'), {eof: true});
+    }
     await evaluate('file diagnostics', `
       (js:define-import cl-user::acl2-probe-file ("acl2Probe" "file") (:string :string) :void)
       (js:define-import cl-user::acl2-probe-definition ("acl2Probe" "definition") (:string) :void)
@@ -103,8 +121,10 @@ if (!isMainThread) {
         (values)`);
       const sources = files.slice(start).filter(file => file.kind === 'portable-source').map(file => file.name);
       const compiled = new Map();
-      const unitDirectory = workerData.bundle.replace(/\.wasm$/, '') + '.units';
-      fs.mkdirSync(unitDirectory, {recursive: true});
+      const directory = unitDirectory(workerData.bundle);
+      fs.mkdirSync(directory, {recursive: true});
+      for (const source of sources)
+        checkWritableFile(path.join(directory, path.posix.basename(source, '.lisp') + '.wasm'));
       for (const source of sources) {
         const name = path.posix.basename(source, '.lisp') + '.wasm';
         const target = `/acl2/${name}`;
@@ -115,8 +135,8 @@ if (!isMainThread) {
               (declare (ignore file warnings))
               (when failure (error "ACL2 portable compilation failed."))))
           (values)`);
-        const bytes = Buffer.from(await vm.readFile(target));
-        const file = path.join(unitDirectory, name);
+        const bytes = await vm.readFile(target);
+        const file = path.join(directory, name);
         fs.writeFileSync(file, bytes);
         const unit = {source, file, bytes: bytes.length};
         units.push(unit); parentPort.postMessage({unit});
@@ -129,19 +149,30 @@ if (!isMainThread) {
         throw new Error('ACL2 compilation units do not match its system load order.');
       const parts = order.map(name => compiled.get(name));
       const bundle = Buffer.concat([Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
-        ...parts.map(part => Buffer.from(part).subarray(8))]);
+        ...parts.map(part => part.subarray(8))]);
       const module = new WebAssembly.Module(bundle);
       if (!parts.length || WebAssembly.Module.imports(module).length || WebAssembly.Module.exports(module).length
           || WebAssembly.Module.customSections(module, 'miricl.fasl').length !== parts.length)
         throw new Error('Invalid portable ACL2 FASL bundle.');
       fs.mkdirSync(path.dirname(workerData.bundle), {recursive: true});
       fs.writeFileSync(workerData.bundle, bundle);
-      parentPort.postMessage({report: {passed: true, stages, sourceBytes, files, definition,
+      const portableReport = {passed: true, stages, sourceBytes, files, definition,
         validation: 'portable-unit-structure-only', initialized: false, units,
         bundle: {file: workerData.bundle, units: order, rawBytes: bundle.length,
           gzipBytes: gzipSync(bundle, {level: 9}).length,
           brotliBytes: brotliCompressSync(bundle).length,
-          sha256: createHash('sha256').update(bundle).digest('hex')}}});
+          sha256: createHash('sha256').update(bundle).digest('hex')}};
+      if (nativeBuild) {
+        parentPort.postMessage({portableReport});
+        stage = 'detach portable build diagnostics';
+        parentPort.postMessage({stage});
+        nativeInput = mountPortableInput(vm, bundle);
+        const generated = units.map(unit => JSON.stringify('/acl2/' + path.basename(unit.file)));
+        await detachProbe();
+        await vm.evaluateAsync(`(dolist (file '(${generated.join(' ')})) (delete-file file)) (values)`, {eof: true});
+      } else {
+        parentPort.postMessage({report: portableReport});
+      }
     } else {
       await evaluate('initialize logical world', `
         (unless (acl2::initialize-acl2) (error "ACL2 world initialization did not complete."))
@@ -164,6 +195,11 @@ if (!isMainThread) {
         (values)`);
       parentPort.postMessage({report: {passed: true, stages, sourceBytes, files, definition}});
     }
+    if (nativeBuild) {
+      await nativeBuild.compile(vm, {image, revision: workerData.revision,
+        input: nativeInput, files: workerData.nativeFiles, sourceLoaded: true});
+      parentPort.postMessage({nativeComplete: true});
+    }
   } catch (error) {
     // Keep the compiler input when a host stack trap bypasses Lisp handlers.
     // Diagnostic printing is best effort: the original failure stays primary.
@@ -171,25 +207,31 @@ if (!isMainThread) {
     try {
       // Interpret the diagnostic so automatic compilation cannot replace the
       // saved failing input with this printer's own lambda expression.
-      compilerInput = vm?.evaluate(`(locally (declare (optimize (debug 3)))
+      if (!nativeBuild || detachRequired) compilerInput = vm?.evaluate(`(locally (declare (optimize (debug 3)))
         (let ((*print-readably* t) (*print-circle* t) (*print-pretty* nil))
           (write cl-user::*acl2-probe-form*) (values)))`, {eof: true}).output;
     } catch {}
     parentPort.postMessage({report: {passed: false, stage, stages, files, definition, units,
       compilerInput,
       failure: {message: error.message, output: error.output, backtrace: error.backtrace}}});
-  } finally {vm?.close();}
+  } finally {
+    try {if (vm && detachRequired) await detachProbe();}
+    finally {vm?.close();}
+  }
 } else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const image = path.resolve(process.argv[2] ?? path.join(root, 'miricl.wasm'));
   const output = path.resolve(process.argv[3] ?? path.join(root, 'build/acl2/probe.json'));
   const mode = process.argv[4] ?? 'upstream';
   if (!['upstream', 'port', 'fasl'].includes(mode)) throw new Error(`Unknown ACL2 probe mode: ${mode}`);
   const bundle = path.resolve(process.argv[5] ?? path.join(path.dirname(output), 'acl2.wasm'));
+  const nativeOutput = process.argv[6] && path.resolve(process.argv[6]);
+  if (nativeOutput && mode !== 'fasl') throw new Error('Native ACL2 output requires fasl mode.');
+  const nativeFiles = checkBuildPaths({image, report: output, portable: mode === 'fasl' && bundle, native: nativeOutput});
   const revision = execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
   const imageSha256 = createHash('sha256').update(fs.readFileSync(image)).digest('hex');
   const timeout = Number(process.env.MIRICL_ACL2_TIMEOUT_MS ?? (mode === 'upstream' ? 300000 : 3600000));
   if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('Expected a positive ACL2 timeout.');
-  const worker = new Worker(new URL(import.meta.url), {workerData: {image, mode, revision, bundle}});
+  const worker = new Worker(new URL(import.meta.url), {workerData: {image, imageSha256, mode, revision, bundle, nativeFiles}});
   const node = {version: process.version, v8: process.versions.v8, execArgv: process.execArgv,
     workerResourceLimits: worker.resourceLimits};
   console.log(`ACL2 Node configuration: ${JSON.stringify(node)}`);
@@ -204,9 +246,22 @@ if (!isMainThread) {
   const heartbeat = setInterval(() => {
     persist(); console.log(`ACL2: still working on ${stage}${definition ? ` (${definition})` : ''}`);
   }, 30000);
+  const adaptations = mode === 'upstream' ? [] : acl2Adaptations;
+  function saveReport(report) {
+    fs.writeFileSync(output, JSON.stringify({...report, revision, image, imageSha256, mode, adaptations, node}, null, 2) + '\n');
+    console.log(`${report.passed ? 'PASS' : 'FAIL'} ACL2 ${mode === 'fasl' ? 'portable FASL build' : 'bootstrap'}. Report: ${output}`);
+    if (report.bundle) console.log(JSON.stringify(report.bundle));
+  }
+  let portableComplete = false, nativeComplete = false;
   const report = await new Promise(resolve => {
     worker.on('message', message => {
-      if (message.report) resolve(message.report);
+      if (message.portableReport) {
+        saveReport(message.portableReport);
+        portableComplete = true;
+        definition = undefined;
+        clearTimeout(timer);
+      } else if (message.nativeComplete) nativeComplete = true;
+      else if (message.report) resolve(message.report);
       else if (message.completed) {stages.push(message.completed); persist();}
       else if (message.unit) {units.push(message.unit); persist(); console.log(`ACL2 FASL: ${message.unit.source}: ${message.unit.bytes} bytes`);}
       else if (message.definition) definition = message.definition;
@@ -214,14 +269,14 @@ if (!isMainThread) {
       else {stage = message.stage; console.log(`ACL2: ${stage}`);}
     });
     worker.on('error', error => resolve({passed: false, stage, stages, files, definition, units, failure: {message: error.message}}));
-    worker.on('exit', code => resolve({passed: false, stage, stages, files, definition, units,
-      failure: {message: `Worker exited (${code}); time limit ${timeout} ms.`}}));
+    worker.on('exit', code => {
+      if (code === 0 && portableComplete && nativeComplete) resolve({passed: true});
+      else resolve({passed: false, stage, stages, files, definition, units,
+        failure: {message: portableComplete ? `Native worker exited (${code}).` : `Worker exited (${code}); time limit ${timeout} ms.`}});
+    });
   }).finally(() => {clearTimeout(timer); clearInterval(heartbeat);});
-  fs.mkdirSync(path.dirname(output), {recursive: true});
-  const adaptations = mode === 'upstream' ? [] : acl2Adaptations;
-  fs.writeFileSync(output, JSON.stringify({...report, revision, image, imageSha256, mode, adaptations, node}, null, 2) + '\n');
-  console.log(`${report.passed ? 'PASS' : 'FAIL'} ACL2 ${mode === 'fasl' ? 'portable FASL build' : 'bootstrap'}. Report: ${output}`);
-  if (report.bundle) console.log(JSON.stringify(report.bundle));
+  if (!portableComplete) saveReport(report);
+  else if (!report.passed) console.error(`ACL2 native failed during ${report.stage}`);
   if (report.failure) console.error(report.failure);
   process.exitCode = report.passed ? 0 : 1;
 }

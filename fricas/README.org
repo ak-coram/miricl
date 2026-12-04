@@ -25,11 +25,10 @@ The native FriCAS build is only a bootstrap: upstream =configure=, =make= and
 =make dist-lisp= generate portable Common Lisp and four algebra databases.
 MIRICL compiles the interpreter into =build/fricas/fricas.wasm=. The generic
 optimizer preserves its dynamic interface and compiles its retained functions
-and initializers to WASM. All 1,423 portable algebra libraries are compiled
-during packaging, compacted with =shake-file :strip nil=, compiled to native
-WASM functions with =compile-native-bundle=, and loaded on demand
-from the guest filesystem. Compaction retains every algebra definition. First use
-therefore loads compiled libraries without compiling their source.
+and initializers to WASM. During packaging, =compile-file :compact t= writes
+all 1,423 portable algebra libraries with every definition. The packager loads
+each library and compiles it to native WASM with =compile-native-bundle=.
+First use loads the compiled library from the guest filesystem.
 The browser ships compiled algebra, command help and databases in
 =filesystem.bin.gz=. Algebra source files, SBCL and native FriCAS are not needed
 by the browser. Build artifacts are cached under a fingerprint of the runtime,

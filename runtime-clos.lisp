@@ -168,6 +168,31 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (or private (eq (symbol-package symbol) (find-package :miricl-compiler))
           (member name *compiler-shared-runtime-functions* :test #'equal)))))
 
+(defun compiler-image-kernel-ranges (seeds groups)
+  ;; Prioritize the frontend, its analyses and the emitter for self-compilation.
+  ;; Mixed runtime files contribute only normalization and manifest writers.
+  ;; Record intervals in the complete seed list so private and SETF names are
+  ;; recovered from that same list in the guest.
+  (let ((ranges nil))
+    (dolist (selection '(("fasl-utilities.lisp")
+                         ("clos-library.lisp" %keyword %required %normalize-lambda %normalize-lambda-1)
+                         ("development-library.lisp")
+                         ("compiler-input.lisp") ("compiler-statistics.lisp") ("standard-contracts.lisp")
+                         ("hir-optimize.lisp") ("hir-types.lisp") ("hir.lisp")
+                         ("wasm-compiler.lisp") ("wasm-optimizer.lisp")
+                         ("file-compiler-library.lisp" %fasl-reference %fasl-hash-table-forms
+                          %fasl-saved-slots %fasl-function-record %fasl-hir-initializer %fasl-dump)))
+      (let ((group (cdr (assoc (car selection) groups :test #'equal))))
+        (unless group (error "Missing compiler source group ~S." (car selection)))
+        (dolist (name (or (cdr selection) group))
+          (unless (member name group :test #'equal)
+            (error "Missing compiler kernel ~S in ~S." name (car selection)))
+          (let ((index (position name seeds :test #'equal)))
+            (if (and ranges (= index (cdar ranges)))
+                (incf (cdar ranges))
+                (push (cons index (1+ index)) ranges))))))
+    (nreverse ranges)))
+
 (defun read-clos-library (&optional (compiler t))
   ;; Record-macro expansion creates fresh lexical symbols. Keep their names
   ;; compact and independent of how much ASDF compiled before loading us.
@@ -175,7 +200,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ;; The shared HIR frontend also serves the compiler-free image, where
   ;; diagnostic forms must lower away with their omitted statistics library.
   (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
-        (compiler-names nil) (private-names nil))
+        (compiler-names nil) (private-names nil) (groups nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
                                   "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
     unless (and (not compiler)
@@ -277,11 +302,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
         ;; symbols themselves so the packed source and factories share identity.
         (when compiler
           (let ((private (member file '("compiler-library.lisp" "file-compiler-library.lisp"
-                                        "evaluation-library.lisp" "interpreter-library.lisp") :test #'equal)))
+                                        "evaluation-library.lisp" "interpreter-library.lisp") :test #'equal))
+                (group nil))
             (dolist (form forms)
               (when (compiler-library-definition-p form private)
+                (push (second form) group)
                 (if private (push (second form) private-names)
-                    (push (second form) compiler-names))))))
+                    (push (second form) compiler-names))))
+            (when group (push (cons file (nreverse group)) groups))))
         ;; Establish the native package and symbol identities before DEFSTRUCT
         ;; generates accessors. Public exports are declared in PACKAGE.LISP.
         (when (member file '("thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
@@ -313,12 +341,17 @@ Generate only source forms here; the compiler-free guest needs no contract table
         forms)) into library
     finally (return
               (if compiler
-                  (append library
-                    (list (lower-runtime-library
-                            `(setq miricl-compiler::*native-compiler-seeds*
-                                   ',(append (nreverse compiler-names) (nreverse private-names))))))
+                  (let ((seeds (append (nreverse compiler-names) (nreverse private-names))))
+                    (values
+                      (append library
+                        (list (lower-runtime-library `(setq miricl-compiler::*native-compiler-seeds* ',seeds))))
+                      (compiler-image-kernel-ranges seeds groups)))
                   library)))))
-(defparameter *clos-library* (read-clos-library))
+(defvar *compiler-image-kernel-ranges*)
+(defparameter *clos-library*
+  (multiple-value-bind (library ranges) (read-clos-library)
+    (setq *compiler-image-kernel-ranges* ranges)
+    library))
 (defparameter *interpreter-library* (read-clos-library nil))
 (defun clos-library-symbols (forms)
   ;; UNION may share its tail with the primitive list, whose order defines IDs.

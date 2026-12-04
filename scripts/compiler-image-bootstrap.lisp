@@ -1,39 +1,50 @@
 ;;;; Shared guest compiler bootstrap, run by the CL or Node Wasm host.
 (in-package #:miricl-compiler)
 
+(defvar *image-sources* nil)
+(defvar *image-runtime-sources* nil)
+
 (defun bootstrap-compiler-native-functions ()
-  (setq *compiler-bootstrapping* t)
-    (defparameter *image-sources* (mapcar (lambda (name)
-      (list name (compiler-source-policy (compiler-function-source name)))) *native-compiler-seeds*))
-    ;; Capture the same original runtime corpus before compiler preparation.
-    ;; Runtime functions retain their declarations, including SAFETY and DEBUG.
-    (defparameter *image-runtime-sources*
+  ;; Keep the original sources across a retry, including functions already
+  ;; installed by a partially successful run.
+  (unless *image-sources*
+    (setq *image-sources*
       (mapcar (lambda (name)
-        (multiple-value-bind (source captured) (function-lambda-expression (fdefinition name))
-          (unless (and source (not captured))
-            (error "Native runtime image function has no closed source: ~S" name))
-          (list name source))) *native-runtime-image-functions*))
-    ;; The first native compiler is disposable. Favor its execution speed,
-    ;; then restore the original policy before emitting the saved source corpus
-    ;; for shipping. SAFETY, DEBUG and COMPILATION-SPEED keep their contracts.
-    (let ((policy (compiler-primitive 52 nil)))
-      (unwind-protect
-          (progn
-            (proclaim '(optimize (speed 3) (space 1)))
-            (multiple-value-bind (installed unsupported) (compile-compiler)
-              (unless (and (= (length installed) (length *native-compiler-seeds*)) (null unsupported))
-                (error "Compiler bootstrap failed: ~S" unsupported))))
-        (proclaim (list 'optimize (list 'speed (logand policy 3))
-                                  (list 'space (logand 3 (ash policy -2))))))
-      (unless (= policy (compiler-primitive 52 nil))
-        (error "Compiler bootstrap changed the final optimization policy.")))
-    (values)
-)
+                (let ((source (compiler-function-source name)))
+                  (unless source (error "Missing original compiler source for ~S." name))
+                  (list name (compiler-source-policy source))))
+              *native-compiler-seeds*)))
+  (unless *image-runtime-sources*
+    (setq *image-runtime-sources*
+      (mapcar (lambda (name)
+                (multiple-value-bind (source captured) (function-lambda-expression (fdefinition name))
+                  (unless (and source (not captured))
+                    (error "Native runtime image function has no closed source: ~S" name))
+                  (list name source)))
+              *native-runtime-image-functions*)))
+  ;; The same seed identities serve the kernel installer and the full ordered
+  ;; shipping corpus. Only the disposable modules use this speed policy.
+  (let* ((seeds (coerce *native-compiler-seeds* 'vector))
+         (kernels (remove-duplicates
+                    (append (loop for block in *native-compiler-blocks* append block)
+                            (loop for range in *image-kernel-ranges* append
+                              (loop for i from (car range) below (cdr range) collect (aref seeds i))))
+                    :from-end t :test #'equal))
+         (*compiler-bootstrapping* :image-kernels))
+    (progv (list (compiler-primitive 10 1 "%SIZE-DEFAULT-POLICY"))
+        (list (native-size-policy '((declare (optimize (speed 3) (space 1)))) (compiler-primitive 52 nil)))
+      (multiple-value-bind (installed unsupported) (install-compiler-kernels kernels)
+        (unless (and (null unsupported) (equal installed kernels)
+                     (every (lambda (name) (and (gethash name *native-compiler-functions*)
+                                                (compiled-function-p (fdefinition name)))) kernels))
+          (error "Compiler kernel installation failed: ~S" unsupported)))))
+  (values))
 
 (defun bootstrap-compiler-image (&optional (output "/compiler-image.lisp"))
   ;; Use the package's compact SPACE default while emitting shipped sources.
   ;; Source declarations and the guest's other policy qualities still apply.
-  (progv (mapcar (lambda (name) (compiler-primitive 10 1 name))
+  (let ((*compiler-bootstrapping* t))
+    (progv (mapcar (lambda (name) (compiler-primitive 10 1 name))
         '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-LOAD-VALUES" "%SIZE-DEFAULT-POLICY"))
       (list (make-array 32 :adjustable t :fill-pointer 0) (make-hash-table :test 'eq) nil
             (native-size-policy '((declare (optimize (space 3)))) (compiler-primitive 52 nil)))
@@ -61,10 +72,13 @@
                 ;; Instantiate without installing another compiler generation.
                 (unless (every (lambda (entry) (compiled-function-p (cdr entry))) entries)
                   (error "Module compiler output contains an uncompiled entry"))
-                (when (eq sources *image-sources*)
-                  (let ((entry-names (mapcar #'car entries)))
-                    (unless (equal entry-names (mapcar #'first *image-sources*))
-                      (error "Compiler factory entries differ from the ordered source names"))
+                (let ((entry-names (mapcar #'car entries)))
+                  (unless (equal entry-names (mapcar #'first sources))
+                    (error "Factory entries differ from the ordered source names."))
+                  (when (eq sources *image-sources*)
+                    (let ((compile-entry (cdr (assoc 'compile-native entries))))
+                      (unless (= 42 (funcall (funcall compile-entry '(lambda (x) (+ x 2))) 40))
+                        (error "Module-compiled compiler failed its compilation check.")))
                     ;; Record the actual installed identities using the same
                     ;; symbol domains as the factory's FASL literals.
                     (setf names
@@ -76,13 +90,10 @@
                                         (if (consp name) (list :setf text) text)
                                         (if package 0 (compiler-primitive 9 symbol)))))
                               entry-names)))))
-              (unless (= 42 (funcall (compile-native '(lambda (x) (+ x 2))) 40))
-                (error "Module-compiled compiler failed its compilation check"))
               (push (coerce code 'list) codes)
               (push (funcall dump (list :module literals)) roots))))
         (with-open-file (out output :direction :output :if-exists :supersede)
           (let ((*print-readably* t) (*print-pretty* nil) (*print-circle* t) (*print-base* 10) (*print-radix* nil))
             (write (list names (nreverse codes) (nreverse roots)
               (coerce (symbol-value (compiler-primitive 10 1 "%FASL-RECORDS")) 'list)) :stream out)))))
-    (values)
-)
+    (values)))

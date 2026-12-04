@@ -378,7 +378,7 @@
            (when (consp effect)
              (return-from native-op-stack (values (car effect) (if (= code #x10) (cdr effect) 0))))
            (return-from native-op-stack (values (ash effect -1) (if (= code #x10) (logand effect 1) 0)))))
-       (let ((import (nth (native-op-argument op) *native-imports*)))
+       (let ((import (native-import-at (native-op-argument op))))
                (if import
                    (values (length (second import))
                      (if (= code #x10)
@@ -416,14 +416,8 @@
                     when (member (native-op-code op) '(#x20 #x21 #x22))
                       maximize (1+ (native-op-argument op)) into count
                     finally (return (or count 0)))))
-    (unless (or *native-call-stack-effects*
-                (and *native-import-stack-effects* (eq (car *native-import-stack-effects*) *native-imports*)))
-      (setq *native-import-stack-effects*
-        (cons *native-imports*
-          (map 'simple-vector (lambda (import)
-            (native-signature-stack-effect (cdr import))) *native-imports*))))
     (let ((effects (native-scalar-call-effects ops
-                     (or *native-call-stack-effects* (cdr *native-import-stack-effects*)))))
+                     (or *native-call-stack-effects* (svref (native-import-layout) 2)))))
       (when (and effects (compiler-primitive 39 ops (vector exceptions effects) total))
         (return-from native-stackify-ops ops))))
   (native-stackify-ops-lisp ops exceptions types total))
@@ -1126,24 +1120,13 @@
       (incf cursor 2))
     (and (= (1+ cursor) size) (= (aref helper cursor) #x0b))))
 
-(defun native-outline-region (body ops types start end stack &optional discovery bucket)
+(defun native-outline-region (body ops types start end stack discovery bucket)
   ;; Alpha-renaming respects aliases. A local read before its first write is
   ;; an input; other locals begin with a dominating write inside the helper.
-  (let ((locals nil) (inputs nil) (written nil) (output nil))
-    (if discovery
-        ;; Discovery extends these sets as END advances. Copy the lists into
-        ;; encounter order; retained sites must not share its evolving state.
-        (setq locals (reverse (first discovery)) inputs (reverse (second discovery))
-              written (third discovery))
-        (progn
-          (loop for i from start below end for op = (aref ops i)
-                for code = (native-op-code op) for index = (native-op-argument op)
-                when (member code '(#x20 #x21 #x22)) do
-                  (pushnew index locals)
-                  (if (= code #x20)
-                      (unless (member index written) (pushnew index inputs))
-                      (pushnew index written)))
-          (setq locals (nreverse locals) inputs (nreverse inputs))))
+  ;; Discovery extends these sets as END advances. Copy the lists into
+  ;; encounter order; retained sites must not share its evolving state.
+  (let ((locals (reverse (first discovery))) (inputs (reverse (second discovery)))
+        (written (third discovery)) (output nil))
     ;; Every write remains visible in the caller, including uses reached through
     ;; a backedge before this region in textual order. Omitting a write would
     ;; require control-flow liveness, not its last textual occurrence.
@@ -1195,11 +1178,37 @@
       (list (list (map 'string #'code-char helper) parameters results)
             helper parameters results inputs output)))))
 
-(defun native-outline-site (region index)
-  (with-wasm-bytes
-    (dolist (local (fifth region)) (wasm-byte #x20) (wasm-u32 local))
-    (wasm-byte #x10) (wasm-u32 index)
-    (dolist (local (reverse (sixth region))) (wasm-byte #x21) (wasm-u32 local))))
+(defun native-outline-helper-cost (region)
+  (let ((helper (second region)) (parameters (third region)) (results (fourth region)))
+    (+ (length helper) (wasm-u32-width (length helper))
+       (loop for type in parameters sum (length type))
+       (loop for type in results sum (length type))
+       (wasm-u32-width (length parameters)) (wasm-u32-width (length results)) 16)))
+
+(defun native-outline-site-gain (region span call-width)
+  ;; Each GET and SET has a one-byte opcode and an unsigned local index.
+  ;; The same local can contribute once to each sum.
+  (- span call-width
+     (loop for local in (fifth region) sum (1+ (wasm-u32-width local)))
+     (loop for local in (sixth region) sum (1+ (wasm-u32-width local)))))
+
+(defun native-write-outline-site (region index)
+  (dolist (local (fifth region)) (wasm-byte #x20) (wasm-u32 local))
+  (wasm-byte #x10) (wasm-u32 index)
+  (dolist (local (reverse (sixth region))) (wasm-byte #x21) (wasm-u32 local)))
+
+(defun native-outline-local-roles (ops cursor end discovery)
+  ;; Only describe locals for a prefix that passed the endpoint filters.
+  ;; Successive endpoints for this start extend the same encounter order.
+  (unless discovery (setq discovery (list nil nil nil)))
+  (loop for i from cursor to end for op = (aref ops i) for code = (native-op-code op) do
+    (when (<= #x20 code #x22)
+      (let ((index (native-op-argument op)))
+        (pushnew index (first discovery))
+        (if (= code #x20)
+            (unless (member index (third discovery)) (pushnew index (second discovery)))
+            (pushnew index (third discovery))))))
+  discovery)
 
 (defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*))
   "Share repeated regions in checked private body records.
@@ -1209,7 +1218,8 @@ ELIGIBLE contains each body's packed SPACE/SPEED/COMPILATION-SPEED policy.
 Return replacement bodies and (body parameters results) helper records."
   (let ((groups (make-hash-table :test 'equal)) (group-count 0)
         (fingerprints (make-hash-table :test 'eql)) (occurrences 0)
-        (candidates nil) (selected nil) (helpers nil)
+        (candidates nil) (helpers nil)
+        (base-call-width (1+ (wasm-u32-width (length signatures))))
         (helper-limit *native-outlining-helper-limit*)
         (frequencies (make-hash-table :test 'eql)))
     ;; Preserve large-region discovery, then count and discover short regions
@@ -1217,12 +1227,13 @@ Return replacement bodies and (body parameters results) helper records."
     ;; bounds, so short candidates neither evict large groups nor spend their
     ;; scan budget. Frequency is only a discovery filter, never a match proof.
     (dolist (phase '(nil :count :short))
-      (let ((work budget) (short phase))
+      (let ((work budget) (short phase) (counting (eq phase :count)))
         (clrhash groups) (clrhash fingerprints) (setq group-count 0 occurrences 0)
         (dotimes (ordinal (length records))
+          (unless (plusp work) (return))
           (let* ((function (if short (- (length records) ordinal 1) ordinal))
                  (record (aref records function)))
-            (when (and record (aref eligible function) (plusp work)
+            (when (and record (aref eligible function)
                        (= 3 (logand 3 (ash (aref eligible function) -2)))
                        (<= (logand 3 (aref eligible function)) (logand 3 (ash (aref eligible function) -2))))
               (let* ((body (first record)) (ops (second record)) (types (third record))
@@ -1237,9 +1248,11 @@ Return replacement bodies and (body parameters results) helper records."
                 ;; handler-free regions; a smaller proof can relax this later.
                 (unless (find #x1f ops :key (lambda (op) (native-op-code op)))
                   (dotimes (start (length ops))
-                    (when (and (plusp work) (plusp function-work) (member (native-op-code (aref ops start)) '(#x20 #x41 #x42 #xd0)))
-                      (let ((stack nil) (depth 0) (fingerprint 0) (core-fingerprint 0)
-                            (discovery (list nil nil nil)))
+                    (unless (and (plusp work) (plusp function-work)) (return))
+                    (when (member (native-op-code (aref ops start)) '(#x20 #x41 #x42 #xd0))
+                      (let ((bottom nil) (depth 0) (result-type nil) (fingerprint 0) (core-fingerprint 0)
+                            (start-byte (native-op-start (aref ops start)))
+                            (cursor start) (discovery nil))
                         (declare (type (unsigned-byte 24) fingerprint core-fingerprint))
                         (loop for end from start below (min (length ops) (+ start (if short 16 128)))
                               for op = (aref ops end) for code = (native-op-code op) do
@@ -1261,23 +1274,14 @@ Return replacement bodies and (body parameters results) helper records."
                               (when (> pushes 1)
                                 (decf work (1- pushes)) (decf function-work (1- pushes))
                                 (unless (and (plusp work) (plusp function-work)) (return)))
-                              (dotimes (i pops) (pop stack)) (decf depth pops)
-                              (when (plusp pushes)
-                                ;; Wasm places the last result on top. The existing
-                                ;; region boundary still allows at most one result
-                                ;; on the operand stack when it leaves the helper.
-                                (if signature
-                                    (dolist (type (second signature)) (push type stack))
-                                    (push (native-outline-result op body types signatures) stack))
-                                (incf depth pushes))))
-                          (when (member code '(#x20 #x21 #x22))
-                            (let ((index (native-op-argument op)))
-                              (pushnew index (first discovery))
-                              (if (= code #x20)
-                                  (unless (member index (third discovery)) (pushnew index (second discovery)))
-                                  (pushnew index (third discovery)))))
+                              ;; A partial pop preserves the bottom. When the old
+                              ;; stack is consumed, the first new result becomes
+                              ;; the bottom. Only singleton endpoints need its type.
+                              (decf depth pops)
+                              (when (and (zerop depth) (plusp pushes)) (setq bottom op))
+                              (incf depth pushes)))
                           (setq fingerprint (logand #xffffff (+ (* fingerprint 33) code)))
-                          (unless (member code '(#x20 #x21 #x22))
+                          (unless (<= #x20 code #x22)
                             (loop for offset from (1+ (native-op-start op)) below (native-op-end op) do
                               (setq fingerprint (logand #xffffff (+ (* fingerprint 33) (aref body offset))))))
                           (unless (= code #x20) (setq core-fingerprint fingerprint))
@@ -1292,85 +1296,82 @@ Return replacement bodies and (body parameters results) helper records."
                           ;; unique literal combinations would otherwise consume
                           ;; the group cap before common small helpers are found.
                           (when (and (>= (- end start) (if short 2 15)) (<= depth 1)
-                                     (every #'identity stack)
-                                     (>= (- (native-op-end op) (native-op-start (aref ops start))) minimum)
-                                     (or (eq phase :count)
+                                     (>= (- (native-op-end op) start-byte) minimum)
+                                     (or counting
                                          (and (or (null short)
                                                   (>= (* (gethash core-fingerprint frequencies 0)
-                                                         (- (native-op-end op) (native-op-start (aref ops start))))
+                                                         (- (native-op-end op) start-byte))
                                                       *native-outlining-minimum-saving*))
-                                              (or (< group-count 4096) (gethash core-fingerprint fingerprints)))))
-                            (if (eq phase :count)
+                                              (or (< group-count 4096) (gethash core-fingerprint fingerprints))))
+                                     (or (zerop depth)
+                                         (setq result-type (native-outline-result bottom body types signatures))))
+                            (if counting
                                 (incf (gethash core-fingerprint frequencies 0))
                                 (multiple-value-bind (region matched)
-                                    (native-outline-region body ops types start (1+ end) stack
-                                                           discovery (gethash core-fingerprint fingerprints))
+                                    (native-outline-region body ops types start (1+ end)
+                                      (when (plusp depth) (list result-type))
+                                      (setq discovery (native-outline-local-roles ops cursor end discovery))
+                                      (gethash core-fingerprint fingerprints))
+                                  (setq cursor (1+ end))
                                   ;; Even the smallest possible helper index cannot
                                   ;; make a nonshrinking site worth retaining. Final
                                   ;; selection still prices the actual helper index.
-                                  (when (and region
-                                             (> (- (native-op-end op) (native-op-start (aref ops start)))
-                                                (+ 1 (wasm-u32-width (length signatures))
-                                                   (loop for local in (append (fifth region) (sixth region))
-                                                         sum (+ 1 (wasm-u32-width local))))))
-                                    (let* ((key (first region)) (group (or matched (gethash key groups))))
-                                      (when (and (null group) (< group-count 4096))
-                                        ;; Group: representative region and occurrences.
-                                        (setq group (list region nil)) (setf (gethash key groups) group)
-                                        (incf group-count) (push group candidates)
-                                        ;; Bound collision comparisons. Further exact
-                                        ;; groups retain the ordinary full-key lookup.
-                                        (when (< (length (gethash core-fingerprint fingerprints)) 8)
-                                          (push group (gethash core-fingerprint fingerprints))))
-                                      (when (and group (< occurrences 32768))
-                                        ;; A site owns its local numbering, even when
-                                        ;; all normalized bytes match another function.
-                                        (push (list function (native-op-start (aref ops start))
-                                                    (native-op-end op) region) (second group))
-                                        (incf occurrences))))))))))))))))))
-    (let ((occupied (make-array (length records) :initial-element nil)))
-      ;; Larger total byte savings first. Price the actual parameter traffic,
-      ;; helper, signature, body/function counts and bounded section growth.
-      (labels ((saving (group sites index)
-                 (let* ((region (first group)) (helper (second region))
-                        (parameters (third region)) (results (fourth region)))
-                   (- (loop for site in sites sum
-                        (- (- (third site) (second site)) (length (native-outline-site (fourth site) index))))
-                      (length helper) (wasm-u32-width (length helper))
-                      (loop for type in (append parameters results) sum (length type))
-                      (wasm-u32-width (length parameters)) (wasm-u32-width (length results)) 16)))
-               (available (site)
-                 (not (some (lambda (other) (and (< (second site) (third other))
-                                                 (< (second other) (third site))))
-                            (aref occupied (first site))))))
-        (setq candidates (stable-sort candidates #'>
-          :key (lambda (group) (saving group (second group) (length signatures)))))
-        (dolist (group candidates)
-          (when (< (length helpers) helper-limit)
-            (let ((sites nil) (index (+ (length signatures) (length helpers))))
-              (dolist (site (reverse (second group)))
-                (when (and (available site)
-                           (not (some (lambda (other) (and (= (first other) (first site))
-                                                          (< (second site) (third other))
-                                                          (< (second other) (third site)))) sites)))
-                  (push site sites)))
-              (when (and (cdr sites) (>= (saving group sites index) *native-outlining-minimum-saving*))
-                (let ((region (first group)))
-                  (push (list (second region) (third region) (fourth region)) helpers))
-                (dolist (site sites)
-                  (push site (aref occupied (first site)))
-                  (push (list site (native-outline-site (fourth site) index)) selected))))))
-        (values
-          (loop for record across records for i from 0 collect
-            (let ((body (and record (first record)))
-                  (sites (sort (remove-if-not (lambda (entry) (= (first (first entry)) i)) selected)
-                               #'< :key (lambda (entry) (second (first entry))))))
-              (if sites
-                  (with-wasm-bytes
-                    (let ((cursor 0))
-                      (dolist (entry sites)
-                        (wasm-append body cursor (second (first entry))) (wasm-append (second entry))
-                        (setq cursor (third (first entry))))
-                      (wasm-append body cursor)))
-                  body)))
-          (nreverse helpers))))))
+                                  (let ((gain (and region (native-outline-site-gain region
+                                                           (- (native-op-end op) start-byte) base-call-width))))
+                                    (when (and gain (plusp gain))
+                                      (let* ((key (first region)) (group (or matched (gethash key groups))))
+                                        (when (and (null group) (< group-count 4096))
+                                          ;; Representative, sites, fixed helper cost and net base-index saving.
+                                          (let ((cost (native-outline-helper-cost region)))
+                                            (setq group (list region nil cost (- cost))))
+                                          (setf (gethash key groups) group)
+                                          (incf group-count) (push group candidates)
+                                          ;; Bound collision comparisons. Further exact
+                                          ;; groups retain the ordinary full-key lookup.
+                                          (when (< (length (gethash core-fingerprint fingerprints)) 8)
+                                            (push group (gethash core-fingerprint fingerprints))))
+                                        (when (and group (< occurrences 32768))
+                                          ;; A site owns its local numbering, even when
+                                          ;; all normalized bytes match another function.
+                                          (push (list function start-byte (native-op-end op) region gain) (second group))
+                                          (incf (fourth group) gain)
+                                          (incf occurrences)))))))))))))))))))
+    (let ((edits (make-array (length records) :initial-element nil))
+          (index (length signatures)) (helper-count 0))
+      ;; Every retained base gain is positive. Dropping overlapping sites or
+      ;; increasing the helper index can only lower this upper bound.
+      (dolist (group (stable-sort candidates #'> :key #'fourth))
+        (when (or (>= helper-count helper-limit)
+                  (< (fourth group) *native-outlining-minimum-saving*))
+          (return))
+        (let ((sites nil) (saving (- (third group)))
+              (extra-width (- (1+ (wasm-u32-width index)) base-call-width))
+              (last-function -1) (last-end 0))
+          ;; Each group belongs to one discovery phase. That phase visits each
+          ;; function once and visits its start positions in ascending order.
+          (dolist (site (nreverse (second group)))
+            (let ((function (first site)) (start (second site)) (end (third site)))
+              (when (and (or (/= function last-function) (>= start last-end))
+                         (not (some (lambda (edit) (and (< start (second edit)) (< (first edit) end)))
+                                    (aref edits function))))
+                (push site sites)
+                (incf saving (- (fifth site) extra-width))
+                (setq last-function function last-end end))))
+          (when (and (cdr sites) (>= saving *native-outlining-minimum-saving*))
+            (let ((region (first group)))
+              (push (list (second region) (third region) (fourth region)) helpers))
+            (dolist (site sites)
+              (push (list (second site) (third site) (fourth site) index) (aref edits (first site))))
+            (incf index) (incf helper-count))))
+      (values
+        (loop for record across records for sites across edits for body = (first record) collect
+          (if sites
+              (with-wasm-bytes
+                (let ((cursor 0))
+                  (dolist (edit (sort sites #'< :key #'first))
+                    (wasm-append body cursor (first edit))
+                    (native-write-outline-site (third edit) (fourth edit))
+                    (setq cursor (second edit)))
+                  (wasm-append body cursor)))
+              body))
+        (nreverse helpers)))))

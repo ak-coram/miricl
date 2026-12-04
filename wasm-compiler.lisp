@@ -56,7 +56,6 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 ;; guest emission leaves this NIL; declarations never establish its identity.
 (defvar *wasm-fixed-call-emitter* nil)
 (defvar *native-call-stack-effects* nil)
-(defvar *native-import-stack-effects* nil)
 (defvar *native-scalar-stack-effects* nil)
 (defvar *wasm-worker-origins* nil)
 (defvar *wasm-snapshot-mask-functions* nil)
@@ -71,7 +70,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-bootstrap-direct-workers* nil)
 (defvar *wasm-import-counts* nil)
 (defvar *wasm-map-call-vetoes* nil)
-(defvar *native-import-indices* nil)
+(defvar *native-import-layout* nil)
 (defvar *wasm-referenced-functions*)
 (defvar *wasm-local-cells*)
 (defvar *wasm-live-values*)
@@ -356,6 +355,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-i31-bit-mask" (:object :i32 :i32) (:object :i32))
     ))
 
+;; Only this quoted ABI is shared across emissions. Reloading the source
+;; gives the new ABI its own cache, including in the packed guest compiler.
+(defparameter *native-default-import-layout* (list *native-imports*))
+
 (defun wasm-byte (byte)
   (declare (type (unsigned-byte 8) byte))
   ;; VECTOR-PUSH-EXTEND returns exactly one index. Keep the byte writer on
@@ -413,29 +416,58 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (list* 'let (list (list '*wasm-bytes*
     '(make-array 128 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (append body (list '*wasm-bytes*))))
-(defun wasm-call (name)
-  (declare (type string name) (type list *native-imports*))
-  ;; Imports keep their order throughout body emission. Rebuild when a caller
-  ;; supplies another ABI list, including after reachability compacts it.
-  (unless (and *native-import-indices* (eq (car *native-import-indices*) *native-imports*))
-    (let ((indices (make-hash-table :test 'equal)))
-      (loop for import in *native-imports* for index from 0 do
-        (unless (gethash (first import) indices)
-          (setf (gethash (first import) indices) index)))
-      (setq *native-import-indices* (cons *native-imports* indices))))
-  ;; Counts guide import ordering and shared-helper fusion. Reachability is
-  ;; derived from decoded bodies rather than a separately retained use list.
-  (when *wasm-import-counts*
-    (incf (gethash name *wasm-import-counts* 0)))
-  (let ((index (gethash name (cdr *native-import-indices*))))
-    (unless index (error "Unknown native ABI operation ~S." name))
-    (wasm-byte #x10) (wasm-u32 index)))
 (defun native-signature-stack-effect (signature)
   ;; The kernel's compact effect keeps its scalar ABI. Multi-result signatures
   ;; use the general pair, including mixed reference/integer result tuples.
   (let* ((result (second signature)) (count (if (listp result) (length result) 1))
          (arguments (length (first signature))))
     (if (<= count 1) (+ (* 2 arguments) count) (cons arguments count))))
+
+(defun native-import-signature-count (imports)
+  (length (remove-duplicates (mapcar #'cdr imports) :test #'equal)))
+
+(defun native-import-layout ()
+  ;; Publish the completed default layout at once. A dynamically supplied
+  ;; list may change between compilations, so its layout belongs to one unit.
+  (let* ((imports *native-imports*) (cache *native-default-import-layout*)
+         (default (eq imports (car cache))))
+    (or (and default (cdr cache))
+        (let* ((rows (coerce imports 'simple-vector))
+               (indices (make-hash-table :test 'equal))
+               (effects (make-array (length rows))))
+          (loop for import across rows for index from 0 do
+            (unless (gethash (first import) indices)
+              (setf (gethash (first import) indices) index))
+            (setf (svref effects index) (native-signature-stack-effect (cdr import))))
+          (let ((layout (vector rows indices effects
+                                (and default (native-import-signature-count imports)))))
+            (when default (setf (cdr cache) layout))
+            layout)))))
+
+(defun native-import-position (name)
+  (if *native-import-layout*
+      (gethash name (svref *native-import-layout* 1))
+      (position name *native-imports* :test #'equal :key #'first)))
+
+(defun native-import-at (index)
+  ;; Local function indices share the same operand space as imports.
+  (if *native-import-layout*
+      (let ((rows (svref *native-import-layout* 0)))
+        (and (< index (length rows)) (svref rows index)))
+      (nth index *native-imports*)))
+
+(defun native-import-count ()
+  (length (if *native-import-layout* (svref *native-import-layout* 0) *native-imports*)))
+
+(defun wasm-call (name)
+  (declare (type string name))
+  ;; Counts guide import ordering and shared-helper fusion. Reachability is
+  ;; derived from decoded bodies rather than a separately retained use list.
+  (when *wasm-import-counts*
+    (incf (gethash name *wasm-import-counts* 0)))
+  (let ((index (native-import-position name)))
+    (unless index (error "Unknown native ABI operation ~S." name))
+    (wasm-byte #x10) (wasm-u32 index)))
 
 (defun wasm-remember-local (index start kind)
   (declare (type (unsigned-byte 32) index start) (type (unsigned-byte 8) kind))
@@ -1231,19 +1263,23 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (declare (type simple-vector function) (type list blocks))
   ;; Literal lookup is pure and always returns the same object. A single use
   ;; needs no temporary local; NIL is cheaper to recreate at any number of uses.
-  (let ((uses (native-value-table function 0)) (constants (native-value-table function)))
+  (let ((uses (native-value-table function 0)) (constants (native-value-table function))
+        (cell-write-p nil))
     (dolist (block blocks)
       (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-        (dolist (input (hir-instruction-inputs instruction))
-          ;; Direct cell writes can read their value twice in the emitter.
-          (incf (native-value-slot uses input) (if (eq (hir-instruction-opcode instruction) :cell-write) 2 1)))))
+        ;; Direct cell writes can read their value twice in the emitter.
+        (let ((weight (if (eq (hir-instruction-opcode instruction) :cell-write)
+                          (progn (setq cell-write-p t) 2)
+                          1)))
+          (dolist (input (hir-instruction-inputs instruction))
+            (incf (native-value-slot uses input) weight)))))
     (dolist (block blocks)
       (dolist (instruction (hir-block-instructions block))
         (when (and (eq (hir-instruction-opcode instruction) :constant)
                    (or (null (first (hir-instruction-attributes instruction)))
                        (= (native-value-slot uses (hir-instruction-output instruction)) 1)))
           (setf (native-value-slot constants (hir-instruction-output instruction)) t))))
-    constants))
+    (values constants cell-write-p)))
 
 (defun native-single-calls (function scalar)
   (declare (type simple-vector function scalar))
@@ -2320,7 +2356,7 @@ exhausted work budgets keep every incoming value group."
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
             (gethash *wasm-current-function* *wasm-function-relocations*))
-      (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+      (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
       (cond ((native-value-slot *wasm-scalar-groups* output)
              (dotimes (i (1- count)) (wasm-byte #x1a))
              (wasm-call "native-return1"))
@@ -2347,7 +2383,7 @@ exhausted work budgets keep every incoming value group."
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
         (gethash *wasm-current-function* *wasm-function-relocations*))
-      (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+      (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
       (unless (eq mode :single) (wasm-call "native-return1"))
       t)))
 
@@ -2423,7 +2459,7 @@ exhausted work budgets keep every incoming value group."
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
         (gethash *wasm-current-function* *wasm-function-relocations*))
-      (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+      (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
       (emit-native-call-frame-leave nil)
       t)))
 
@@ -4174,7 +4210,7 @@ exhausted work budgets keep every incoming value group."
         (when *wasm-function-relocations*
           (push (list (length *wasm-bytes*) entry)
                 (gethash *wasm-current-function* *wasm-function-relocations*)))
-        (wasm-u32 (+ (length *native-imports*) (gethash entry *native-function-indices*))))
+        (wasm-u32 (+ (native-import-count) (gethash entry *native-function-indices*))))
       (when *native-tail-decisions*
         (setf (gethash instruction *native-tail-decisions*)
               (cond (*wasm-debug* :applied/guarded-direct) (named :applied/named-direct) (t :applied/direct))))
@@ -5082,7 +5118,7 @@ exhausted work budgets keep every incoming value group."
        (when *wasm-function-relocations*
          (push (list (length *wasm-bytes*) (first attributes))
                (gethash *wasm-current-function* *wasm-function-relocations*)))
-       (wasm-u32 (+ (length *native-imports*) (gethash (first attributes) *native-function-indices*)))
+       (wasm-u32 (+ (native-import-count) (gethash (first attributes) *native-function-indices*)))
        (wasm-local 0) (wasm-list inputs nil)
        (let ((arity (native-fixed-arity (first attributes))))
          (if (and *wasm-static-closures*
@@ -5105,7 +5141,7 @@ exhausted work budgets keep every incoming value group."
            (pushnew worker *wasm-referenced-functions*)
            (wasm-byte #xd2)
            (push (list (length *wasm-bytes*) worker) (gethash *wasm-current-function* *wasm-function-relocations*))
-           (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+           (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
            (let ((usage (native-argument-usage (first attributes))))
              (cond (usage (wasm-integer usage) (wasm-call "native-attach-direct-usage"))
                    (t (wasm-call "native-attach-direct"))))))
@@ -5551,21 +5587,28 @@ exhausted work budgets keep every incoming value group."
                        (unless (or (eq target next) (eq no next))
                          (wasm-byte #x0c) (wasm-u32 (native-structured-target-depth no))))))))))))))
 
-(defun emit-native-function (function)
+(defun native-optimize-packet-body (body mode)
+  (ecase mode
+    (:typed (native-optimize-typed-body body 2))
+    (:ordinary (native-optimize-body body))))
+
+(defun emit-native-function (function defer-optimization)
   (let ((*wasm-current-function* function) (*wasm-captured-result-p* nil)
         (*wasm-call-frame-locals* nil))
     (let* ((body (emit-native-function-body function))
-           (plan (and *wasm-function-plans* (gethash function *wasm-function-plans*))))
+           (plan (and *wasm-function-plans* (gethash function *wasm-function-plans*)))
+           ;; Capture the local layout while this emission's bindings are live.
+           ;; Disposable kernels and acyclic single-use entries can keep their
+           ;; original bytes. Mixed local types require typed allocation.
+           (mode (cond ((eq *compiler-bootstrapping* :image-kernels) nil)
+                       ((or *wasm-captured-result-p* *wasm-call-frame-locals*
+                            (and plan (or (plusp (svref plan 26)) (svref plan 27)))) :typed)
+                       ((not (and *wasm-single-use-entry* (eq function (first *native-functions*))
+                                  plan (svref plan 1))) :ordinary))))
       (when *wasm-direct-raw-bodies* (setf (gethash function *wasm-direct-raw-bodies*) body))
-      ;; Acyclic evaluation entries execute their instructions at most once.
-      ;; Their local/stack sizing work cannot pay back during execution. Keep
-      ;; optimizing every persistent child and any entry containing a loop.
-      (cond ((or *wasm-captured-result-p* *wasm-call-frame-locals*
-                 (and plan (or (plusp (svref plan 26)) (svref plan 27))))
-             (native-optimize-typed-body body 2))
-            ((not (and *wasm-single-use-entry* (eq function (first *native-functions*))
-                         plan (svref plan 1))) (native-optimize-body body))
-            (t body)))))
+      (cond ((null mode) body)
+            (defer-optimization mode)
+            (t (native-optimize-packet-body body mode))))))
 
 (defun native-loop-literals (blocks forward &optional (local-start 0) checked-entry)
   ;; Literal identity is stable for the lifetime of this function object.
@@ -7774,7 +7817,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (blocks (or forward (native-reachable-blocks function targets)))
         (structured (unless (or forward targets) (native-loop-plan function blocks)))
         (direct (or forward structured))
-        (*wasm-inline-constants* (native-inline-constants function blocks))
+        (*wasm-inline-constants* nil)
+        (cell-write-p (multiple-value-bind (constants writes) (native-inline-constants function blocks)
+                        (setq *wasm-inline-constants* constants)
+                        writes))
         (*wasm-local-cells* (native-direct-cells function))
         (*wasm-dynamic-bindings*
           (or targets (some (lambda (block)
@@ -7839,8 +7885,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (setf (gethash record shifted) t)
             (incf (svref record 0) statuses)))
         (incf raw-count statuses)))
-    (let ((*wasm-float-pairs* float-pairs))
-      (setq tiered (native-plan-tiered-counters function blocks unboxed structured)))
+    ;; Every selected tiered cell requires a counted write in an emitted block.
+    (when cell-write-p
+      (let ((*wasm-float-pairs* float-pairs))
+        (setq tiered (native-plan-tiered-counters function blocks unboxed structured))))
     (setq tiered-comparisons (native-plan-tiered-comparisons blocks tiered))
     (when (eq tiered-comparisons :exhausted) (setq tiered nil tiered-comparisons nil))
     (multiple-value-setq (unboxed wide-count)
@@ -8273,43 +8321,45 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   ;; Rewrite the compiler's own checked parameter reads into Wasm parameters.
   ;; Unknown shapes keep a general entry rather than guessing about stack use.
   (let* ((ops (native-read-ops body)) (arity (native-fixed-arity function))
-         (argument (position "native-argument" *native-imports* :key #'first :test #'equal))
-         (check (position "native-check-arguments" *native-imports* :key #'first :test #'equal))
-         (ingress (position "native-ingress-arguments" *native-imports* :key #'first :test #'equal))
-         (size (length ops)) (parameters (1+ (native-worker-width arity))))
+         (argument (native-import-position "native-argument"))
+         (check (native-import-position "native-check-arguments"))
+         (ingress (native-import-position "native-ingress-arguments"))
+         (size (length ops)) (parameters (1+ (native-worker-width arity)))
+         (cursor (native-op-start (aref ops 0))))
     (labels ((op (index code &optional value (valuep nil))
                (and (< index size) (= (native-op-code (aref ops index)) code)
                     (or (not valuep) (eql (native-op-argument (aref ops index)) value)))))
       (with-wasm-bytes
-        (wasm-append body 0 (native-op-start (aref ops 0)))
+        (wasm-append body 0 cursor)
         ;; This fixed body is also reachable through a raw exported entry.
         ;; Validate every actual before its caller can use a reference proof.
         (when (and *wasm-reference-sites* (gethash function *wasm-reference-sites*))
           (dotimes (index arity)
             (wasm-local (1+ index)) (wasm-call "native-vector-value") (wasm-byte #x1a)))
-        (loop for i from 0 below size for record = (aref ops i) for code = (native-op-code record) do
-          (cond
-            ((op i #x20 1 t)
-             (cond
-               ((and (zerop i) (op (1+ i) #x10 ingress t) (op (+ i 2) #x21 1 t))
-                (incf i 2))
-               ((and (op (1+ i) #x41) (op (+ i 2) #x10 argument t)
-                     (<= 0 (native-op-argument (aref ops (1+ i))))
-                     (< (native-op-argument (aref ops (1+ i))) arity))
-                (let ((index (native-op-argument (aref ops (1+ i)))))
-
-                  (wasm-local (1+ index)))
-                (incf i 2))
-               ((and (op (1+ i) #x41 arity t) (op (+ i 2) #x41 arity t)
-                     (op (+ i 3) #x10 check t)) (incf i 3))
-               (t (return-from native-direct-worker-body nil))))
-            ((member code '(#x20 #x21 #x22))
-             (let ((index (native-op-argument record)))
-               (when (= index 1) (return-from native-direct-worker-body nil))
-               (wasm-byte code)
-               (wasm-u32 (if (>= index 2) (+ index (- parameters 2)) index))))
-            (t (wasm-append body (native-op-start record) (native-op-end record)))))
-        ))))
+        ;; Only local operands change. Copy the intervening instructions together,
+        ;; including canonical accesses to the unchanged closure parameter.
+        (loop for i from 0 below size for record = (aref ops i) for code = (native-op-code record)
+              when (member code '(#x20 #x21 #x22)) do
+          (let ((index (native-op-argument record)) (start (native-op-start record)))
+            (unless (and (zerop index) (= (native-op-end record) (+ start 2)))
+              (when (< cursor start) (wasm-append body cursor start))
+              (cond
+                ((/= index 1)
+                 (wasm-byte code)
+                 (wasm-u32 (if (zerop index) 0 (+ index (- parameters 2)))))
+                ((/= code #x20) (return-from native-direct-worker-body nil))
+                ((and (zerop i) (op (1+ i) #x10 ingress t) (op (+ i 2) #x21 1 t))
+                 (incf i 2))
+                ((and (op (1+ i) #x41) (op (+ i 2) #x10 argument t)
+                      (<= 0 (native-op-argument (aref ops (1+ i))))
+                      (< (native-op-argument (aref ops (1+ i))) arity))
+                 (wasm-local (1+ (native-op-argument (aref ops (1+ i)))))
+                 (incf i 2))
+                ((and (op (1+ i) #x41 arity t) (op (+ i 2) #x41 arity t)
+                      (op (+ i 3) #x10 check t)) (incf i 3))
+                (t (return-from native-direct-worker-body nil)))
+              (setq cursor (native-op-end (aref ops i))))))
+        (when (< cursor (length body)) (wasm-append body cursor))))))
 
 (defun native-reference-value-p (value &optional (depth 4))
   ;; :ARGUMENT reads a validated packet or a fixed parameter checked on
@@ -8337,7 +8387,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (when public-reference (pushnew worker *wasm-referenced-functions*))
   (wasm-byte (if public-reference #xd2 #x10))
   (push (list (length *wasm-bytes*) worker) (gethash *wasm-current-function* *wasm-function-relocations*))
-  (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*))))
+  (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*))))
 
 (defun native-reference-expression (ops arity)
   ;; Encode the complete operand expression using symbolic import operands so
@@ -8349,7 +8399,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (= #x0b (native-op-code (aref ops (1- count))))
                  (let ((ret (aref ops (- count 2))))
                    (and (member (native-op-code ret) '(#x10 #x12))
-                        (equal (first (nth (native-op-argument ret) *native-imports*)) "native-return1"))))
+                        (equal (first (native-import-at (native-op-argument ret))) "native-return1"))))
       (return-from native-reference-expression nil))
     (dotimes (i (- count 2))
       (let* ((op (aref ops i)) (code (native-op-code op)) (operand (native-op-argument op)))
@@ -8363,7 +8413,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                 (incf depth))
           (#x0b (when (minusp (decf depth)) (return-from native-reference-expression nil)))
           ((#x0c #x0d) (unless (< operand depth) (return-from native-reference-expression nil)))
-          (#x10 (setq operand (first (nth operand *native-imports*)))
+          (#x10 (setq operand (first (native-import-at operand)))
                 (when (member operand '("native-eq-inline" "native-eql-inline") :test #'equal)
                   (setq binary-only t))
                 (unless (member operand '("native-ordered-compare-inline" "native-aref-i31-index"
@@ -8396,9 +8446,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (= (native-op-code (aref ops (1- size))) #x0b))
         (let* ((ret (aref ops (- size 2))) (extra (and (= size 4) (aref ops 1)))
                (helper (and extra (= (native-op-code extra) #x10)
-                            (first (nth (native-op-argument extra) *native-imports*)))))
+                            (first (native-import-at (native-op-argument extra))))))
           (when (and (member (native-op-code ret) '(#x10 #x12))
-                     (equal (first (nth (native-op-argument ret) *native-imports*)) "native-return1")
+                     (equal (first (native-import-at (native-op-argument ret))) "native-return1")
                      (or (null extra) (member helper '("native-primary" "native-cdr-inline-checked") :test #'equal)))
             (return-from native-reference-leaf
               (list (copy-seq source) (list (1- (native-op-argument (aref ops 0)))) helper)))))
@@ -8617,7 +8667,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       ;; accumulates an adapter frame even when its own call is RETURN_CALL.
       (wasm-byte #x12)
       (push (list (length *wasm-bytes*) worker) (gethash function *wasm-function-relocations*))
-      (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+      (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
       (wasm-byte #x0b))))
 
 (defun native-boxed-result-worker (function)
@@ -8628,7 +8678,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (wasm-u32 0)
       (dotimes (i (1+ (native-worker-width (native-fixed-arity function)))) (wasm-local i))
       (wasm-byte #x10)
-      (wasm-u32 (+ (length *native-imports*) (gethash worker *native-function-indices*)))
+      (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
       (case count
         (2 (wasm-call "native-return2"))
         (3 (wasm-call "native-return3"))
@@ -8645,14 +8695,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (wasm-null)
     (dotimes (i (native-fixed-arity function)) (wasm-call "native-cons"))
     (wasm-byte #x12)
-    (wasm-u32 (+ (length *native-imports*) (gethash function *native-function-indices*)))
+    (wasm-u32 (+ (native-import-count) (gethash function *native-function-indices*)))
     (wasm-byte #x0b)))
 
 (defun native-direct-relocations (body functions)
   (declare (type vector body) (type simple-vector functions))
   ;; Parameter rewriting changes byte offsets. Rebuild references against the
   ;; original function numbering before sharing/pruning relocates the module.
-  (let ((result nil) (imports (length *native-imports*)))
+  (let ((result nil) (imports (native-import-count)))
     (loop for op across (native-read-ops body t)
           when (and (member (native-op-code op) '(#x10 #x12 #xd2))
                     (>= (native-op-argument op) imports))
@@ -8696,7 +8746,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (setq cursor (first entry))
         ;; Skip the original unsigned LEB; its replacement may be shorter.
         (loop for byte = (aref body cursor) do (incf cursor) until (< byte 128))
-        (wasm-u32 (+ (length *native-imports*) (gethash (second entry) *native-function-indices*))))
+        (wasm-u32 (+ (native-import-count) (gethash (second entry) *native-function-indices*))))
       (wasm-append body cursor))))
 
 (defun emit-native-bodies (entries)
@@ -8714,7 +8764,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (progn
              (dolist (function *native-functions*)
                (unless (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))
-                 (setf (gethash function full) (emit-native-function function))))
+                 (setf (gethash function full)
+                       (emit-native-function function (gethash function *wasm-direct-workers*)))))
              (when *wasm-reference-candidates*
                (let* ((callers (native-plan-reference-calls (cdr *wasm-reference-candidates*)))
                       (*wasm-reference-candidates* nil))
@@ -8722,7 +8773,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (setq relocation-functions (coerce *native-functions* 'simple-vector))
                    (dolist (caller callers)
                      (remhash caller *wasm-function-plans*)
-                     (setf (gethash caller full) (emit-native-function caller))))))
+                     (setf (gethash caller full)
+                           (emit-native-function caller (gethash caller *wasm-direct-workers*)))))))
              (dolist (function *native-functions*)
                (let ((source (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))))
                  (when source
@@ -8755,7 +8807,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                          (when (svref plan 12)
                            (decf (svref plan 10) (length (svref plan 12)))
                            (clrhash (svref plan 11)) (setf (svref plan 12) nil)
-                           (setf (gethash source full) (emit-native-function source)))))
+                           (setf (gethash source full) (emit-native-function source nil)))))
                      ;; Remap arguments before register allocation can reuse
                      ;; the old argument-packet parameter as an ordinary local.
                      (when body
@@ -8771,7 +8823,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                (or (gethash source *wasm-boxed-result-workers*) function))))
                      (setf (gethash function *wasm-function-relocations*)
                        (native-direct-relocations (gethash function workers) relocation-functions))))))
-             (mapcar (lambda (function) (or (gethash function workers) (gethash function full))) *native-functions*)))
+             (mapcar (lambda (function)
+                       (or (gethash function workers)
+                           (let ((packet (gethash function full)))
+                             ;; A successful public wrapper replaced its pending mode.
+                             ;; A surviving packet still owns the latest raw relocations.
+                             (if (symbolp packet)
+                                 (let ((*wasm-current-function* function))
+                                   (native-optimize-packet-body
+                                     (gethash function *wasm-direct-raw-bodies*) packet))
+                                 packet))))
+                     *native-functions*)))
         (signatures (mapcar (lambda (function)
                               (if (gethash function *wasm-worker-origins*)
                                   (native-result-signature function)
@@ -8794,7 +8856,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 (defun native-order-bodies (entries original original-indices unique)
   ;; Compact frequently referenced function indices after body sharing reaches
   ;; a fixed point. Relocate from the original bodies, whose offsets are known.
-  (when (<= (+ (length *native-imports*) (length unique)) 128)
+  (when (<= (+ (native-import-count) (length unique)) 128)
     (return-from native-order-bodies unique))
   (let* ((size (length unique)) (representatives (make-array size :initial-element nil))
          (counts (make-array size :initial-element 0))
@@ -8836,14 +8898,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                                            *wasm-fixed-call-emitter*))))
   ;; Work on emitted instructions after local optimization and liveness.
   ;; Host kernel linking translates the unfused application ABI itself.
-  (let* ((imports (coerce *native-imports* 'vector)) (size (length imports))
-         (literal (position "native-literal" imports :key #'first :test #'equal))
-         (reference (position "native-function-reference" imports :key #'first :test #'equal))
-         (fused (position "native-literal-function" imports :key #'first :test #'equal))
-         (call1 (position "native-call1" imports :key #'first :test #'equal))
-         (box (position "native-integer-flow-box" imports :key #'first :test #'equal))
+  (let* ((imports (svref *native-import-layout* 0)) (size (length imports))
+         (literal (native-import-position "native-literal"))
+         (reference (native-import-position "native-function-reference"))
+         (fused (native-import-position "native-literal-function"))
+         (call1 (native-import-position "native-call1"))
+         (box (native-import-position "native-integer-flow-box"))
          (unary (and unary-enabled call1 box (aref used call1) (aref used box)
-                     (position "native-literal-call1-int64" imports :key #'first :test #'equal)))
+                     (native-import-position "native-literal-call1-int64")))
          (counts (make-array size :initial-element 0))
          (actual (make-array size :initial-element 0))
          (replacements (make-hash-table :test 'eq)) (removed (make-hash-table :test 'eq))
@@ -8855,11 +8917,6 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (unless (and fused (or (and literal reference (aref used literal) (aref used reference))
                            (and unary (aref used fused))))
       (return-from native-fuse-literal-functions nil))
-    ;; Leave room for local signatures when pricing reordered one-byte type
-    ;; indices. The unary helper's separate type is priced below.
-    (when (>= (length (remove-duplicates (mapcar #'cdr *native-imports*) :test #'equal)) 120)
-      (return-from native-fuse-literal-functions nil))
-    (dotimes (i size) (setf (aref counts i) (gethash (first (aref imports i)) *wasm-import-counts* 0)))
     (flet ((calls (op target)
              (and op (eql (native-op-code op) #x10) (eql (native-op-argument op) target))))
       (loop for body in bodies for ops across decoded for i from 0 when (aref live i) do
@@ -8887,6 +8944,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (setf (gethash op replacements) fused (gethash reference-op removed) 0)
                      (incf pairs))))))))
     (when (and (zerop pairs) (zerop unaries)) (return-from native-fuse-literal-functions nil))
+    ;; Leave room for local signatures when pricing one-byte type indices.
+    ;; Custom linker ABIs need this traversal only for actual fusion sites.
+    (when (and (>= size 120)
+               (>= (or (svref *native-import-layout* 3)
+                       (native-import-signature-count *native-imports*)) 120))
+      (return-from native-fuse-literal-functions nil))
+    (dotimes (i size) (setf (aref counts i) (gethash (first (aref imports i)) *wasm-import-counts* 0)))
     (let ((next-used (copy-seq used)) (next-counts (copy-seq counts)))
       (flet ((consume (op)
                (let ((index (native-op-argument op)))
@@ -9015,7 +9079,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 (defun native-mask-checkpoint-bodies (bodies)
   (unless (gethash "native-i31-bit-mask" *wasm-import-counts*)
     (return-from native-mask-checkpoint-bodies bodies))
-  (let* ((mask (position "native-i31-bit-mask" *native-imports* :test #'equal :key #'first))
+  (let* ((mask (native-import-position "native-i31-bit-mask"))
          (signature (with-wasm-bytes (wasm-byte #x10) (wasm-u32 mask)))
          (residuals (loop for (name) in *native-imports* for i from 0
                           when (member name '("native-apply-checkpoints" "native-bit-checkpoints")
@@ -9092,7 +9156,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                        (when (rassoc arg locals) (return-from native-vector-map-prefix nil))
                        (push (cons name arg) locals)))))
              (call (name)
-               (unless (equal (first (nth (take #x10) *native-imports*)) name)
+               (unless (equal (first (native-import-at (take #x10))) name)
                  (return-from native-vector-map-prefix nil))))
       (take #x03 #x40) (var #x20 :raw) (var #x20 :limit) (take #x4e) (take #x0d 1)
       (when (>= i (length ops)) (return-from native-vector-map-prefix nil))
@@ -9231,9 +9295,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (not (gethash "native-poll" *wasm-import-counts*)))
     (return-from native-epoch-poll-bodies bodies))
   (let ((candidates (make-array (length bodies) :initial-element nil))
-        (poll (position "native-poll" *native-imports* :key #'first :test #'equal))
-        (read (position "native-svref" *native-imports* :key #'first :test #'equal))
-        (write (position "native-set-svref" *native-imports* :key #'first :test #'equal))
+        (poll (native-import-position "native-poll"))
+        (read (native-import-position "native-svref"))
+        (write (native-import-position "native-set-svref"))
         (fuel 8192))
     (dolist (function *native-functions*)
       (let* ((source (or (gethash function *wasm-worker-origins*) function))
@@ -9261,7 +9325,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 (defun native-prune-module (bodies entries &optional (prune-functions t))
   ;; RemoveUnusedModuleElements after branch/DCE cleanup. No calls or closure
   ;; entries are renumbered until body sharing and function layout are final.
-  (let* ((old-count (length *native-imports*)) (used (make-array old-count :initial-element nil))
+  (let* ((old-count (native-import-count)) (used (make-array old-count :initial-element nil))
          (mapping (make-array old-count))
          (decoded (coerce (mapcar (lambda (body) (native-read-ops body t)) bodies) 'vector))
          (live (make-array (length bodies) :initial-element nil))
@@ -9294,7 +9358,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; from the actual surviving instructions. Frequency order keeps common
     ;; calls within the one-byte LEB tier, including in large application units.
     (let ((order (loop for i below old-count when (aref used i) collect i))
-          (all-imports (coerce *native-imports* 'vector)))
+          (all-imports (svref *native-import-layout* 0)))
       (setq order (stable-sort order #'>
                     :key (lambda (i) (gethash (first (aref all-imports i)) *wasm-import-counts* 0))))
       (dolist (i order)
@@ -9306,7 +9370,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (when (and (not fused-p) (= next old-count) (= function-count (length bodies))
                (loop for i below old-count always (= i (aref mapping i))))
       (return-from native-prune-module bodies))
-    (setq *native-imports* (nreverse imports))
+    ;; The final import list is small and may have a different order. Final
+    ;; checks and wrappers resolve their names and indices against this list.
+    (setq *native-imports* (nreverse imports) *native-import-layout* nil)
     (dolist (function *native-functions*)
       (let ((old (gethash function *native-function-indices*)))
         (setf (gethash function *native-function-indices*) (and (aref live old) (aref functions old)))))
@@ -9383,7 +9449,7 @@ the named-entry format for hosts that translate individual Wasm workers."
 (defun native-entry-sections (entries direct-exports argument-usages entry-tables imported-globals)
   ;; Physical entry layout never changes the definitions or their order.
   ;; Named factories and small bundles use the same current entry convention.
-  (let* ((offset (length *native-imports*))
+  (let* ((offset (native-import-count))
          (references (remove-duplicates
                        (mapcar (lambda (function) (+ offset (gethash function *native-function-indices*)))
                                *wasm-referenced-functions*)))
@@ -9600,7 +9666,7 @@ the named-entry format for hosts that translate individual Wasm workers."
       (and (not (some #'private-p (or entries (list (first *native-functions*)))))
            (not (some (lambda (export) (private-p (second export))) direct-exports))
            (not (some #'private-p *wasm-referenced-functions*))
-           (loop with imports = (length *native-imports*) for body across code for caller from 0 always
+           (loop with imports = (native-import-count) for body across code for caller from 0 always
              (loop for op across (native-read-ops body t)
                    for target = (- (native-op-argument op) imports)
                    always (or (not (gethash target private))
@@ -9610,9 +9676,9 @@ the named-entry format for hosts that translate individual Wasm workers."
   ;; The existing optimizer preserves structured scopes and effects. Also
   ;; audit the resolved call and transfer protocol for every admitted edge.
   (let ((tail 0) (state nil) (previous nil)
-        (enter (position "native-frame-enter" *native-imports* :key #'first :test #'equal))
-        (leave (position "native-frame-leave" *native-imports* :key #'first :test #'equal))
-        (replace-frame (position "native-tail-enter" *native-imports* :key #'first :test #'equal)))
+        (enter (native-import-position "native-frame-enter"))
+        (leave (native-import-position "native-frame-leave"))
+        (replace-frame (native-import-position "native-tail-enter")))
     (when sites
       (maphash (lambda (reference site)
                  (declare (ignore reference))
@@ -9663,7 +9729,7 @@ the named-entry format for hosts that translate individual Wasm workers."
            (index (gethash worker *native-function-indices*))
            (arity (gethash function *wasm-scoped-call-functions*))
            (descriptor (first direct-exports))
-           (imports (length *native-imports*))
+           (imports (native-import-count))
            (*wasm-shared-entries* (> (hash-table-count *wasm-direct-workers*) 1))
            (fuel 65536))
       (unless (and (null entries) (eq function (first *native-functions*))
@@ -9750,17 +9816,17 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-direct-workers* (first direct)) (*wasm-worker-origins* (second direct))
          (*native-functions* (append *native-functions* (third direct)))
          (*native-function-indices* (native-function-indices *native-functions*))
+         (*native-imports* *native-imports*)
+         (*native-import-layout* (native-import-layout))
          (*native-call-stack-effects*
            (concatenate 'simple-vector
-             (mapcar (lambda (import) (native-signature-stack-effect (cdr import))) *native-imports*)
+             (svref *native-import-layout* 2)
              (mapcar (lambda (function)
                        (let ((source (gethash function *wasm-worker-origins*)))
                          (if source (+ 3 (* 2 (native-worker-width (native-fixed-arity source)))) 5)))
                      *native-functions*)))
          (*wasm-function-relocations* (make-hash-table :test 'eq))
          (*wasm-import-counts* (make-hash-table :test 'equal))
-         (*native-import-indices* nil)
-         (*native-import-stack-effects* nil)
          (*native-scalar-stack-effects* nil)
          (*wasm-referenced-functions* nil)
          (*wasm-object-types* nil) (*wasm-exceptions* nil))
@@ -9808,7 +9874,7 @@ the named-entry format for hosts that translate individual Wasm workers."
         (let ((count (gethash function *wasm-multiple-result-functions*)))
           (when count
             (setf (svref *native-call-stack-effects*
-                    (+ (length *native-imports*)
+                    (+ (native-import-count)
                        (gethash (gethash function *wasm-direct-workers*) *native-function-indices*)))
                   (cons (1+ (native-worker-width (native-fixed-arity function))) count))
             (let ((adapter (copy-seq function)))
@@ -9833,8 +9899,7 @@ the named-entry format for hosts that translate individual Wasm workers."
     ;; Local sizing, body sharing and import relocation operate on the first
     ;; emitted bodies. Discovering imports no longer requires a throwaway
     ;; emission of every instruction and literal in the application.
-    (let* ((*native-imports* *native-imports*)
-         ;; Record only actually emitted primary calls. Keep speculative
+    (let* (;; Record only actually emitted primary calls. Keep speculative
          ;; planning bounded and independent of incompatible worker protocols.
          (*wasm-reference-candidates*
            (and *wasm-reference-enabled*
@@ -9909,7 +9974,7 @@ the named-entry format for hosts that translate individual Wasm workers."
                      (progn (wasm-u32 (length results)) (dolist (type results) (wasm-type type)))
                      (progn (wasm-u32 1) (wasm-type results)))))))
            (wasm-section 2 (with-wasm-bytes
-             (wasm-u32 (+ (length *native-imports*) (if *wasm-exceptions* 1 0) imported-globals))
+             (wasm-u32 (+ (native-import-count) (if *wasm-exceptions* 1 0) imported-globals))
              (dolist (import *native-imports*)
                (wasm-name "m")
                ;; Runtime helper names have the ASCII prefix NATIVE-. Skip
@@ -9952,7 +10017,7 @@ the named-entry format for hosts that translate individual Wasm workers."
                      (coerce (loop for function in *native-functions*
                                    for index = (gethash function *native-function-indices*)
                                    collect (and index (>= (hir-function-debug-level function) 2)
-                                                (+ (length *native-imports*) index))) 'simple-vector)
+                                                (+ (native-import-count) index))) 'simple-vector)
                      (coerce (mapcar (lambda (entry) (position entry *native-functions* :test #'eq)) entries) 'simple-vector)))))
       (when *native-decision-statistics*
         (maphash (lambda (site outcome)
@@ -10037,12 +10102,14 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
 
 (defvar *native-compiler-seeds* nil
   "Ordered names of compiler definitions selected when packing the guest library.")
+(defvar *image-kernel-ranges*)
 (defvar *native-compiler-functions* (make-hash-table :test 'equal))
 (defparameter *native-compiler-blocks*
   ;; Each block starts at its first seed. Only its own definitions are sealed;
   ;; calls into later bootstrap stages retain their global bindings. The
   ;; interpreter still installs and executes ordinary global definitions.
-  '((wasm-byte wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section wasm-call)
+  '((wasm-byte wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section
+     native-import-position native-import-at native-import-count wasm-call)
     (hir-new-value hir-new-block hir-emit hir-terminate hir-single hir-multiple hir-nth-value hir-constant hir-clear-source)
     (hir-value-type-at hir-type-equal-p hir-integer-interval hir-integer-bounds hir-nominal-type-mask hir-disjoint-type-mask hir-type-proves-p hir-type-join hir-widen-integer-interval hir-type-restrict hir-constant-type hir-type-cell hir-literal-list-cells)
     (hir-forward-blocks hir-optimization-barriers hir-private-cells hir-copy-instruction hir-forward-private-cells)
@@ -10088,16 +10155,9 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
 (defun compiler-function-source (name)
   (function-lambda-expression (fdefinition name)))
 
-(defun compile-compiler ()
-  "Bootstrap supported compiler kernels; return installed names and unsupported sources.
-This does not change the policy for compiling application bodies."
-  ;; Bootstrap uses the ordinary optimization policy. Only recursion into
-  ;; ENSURE-COMPILER is suppressed while its own kernels are being compiled.
-  (let ((*compiler-bootstrapping* t) (installed nil) (unsupported nil))
-    ;; Compile the small bootstrap blocks first so the first members can use
-    ;; their module path independently of the order of the library files.
-    (dolist (name (remove-duplicates (append (mapcar #'car *native-compiler-blocks*) *native-compiler-seeds*)
-                                     :from-end t :test #'equal))
+(defun install-compiler-kernels (names)
+  (let ((installed nil) (unsupported nil))
+    (dolist (name names)
       (unless (gethash name *native-compiler-functions*)
         (handler-case
             (let* ((block (assoc name *native-compiler-blocks* :test #'equal))
@@ -10126,14 +10186,26 @@ This does not change the policy for compiling application bodies."
                     (setf (fdefinition name) function (gethash name *native-compiler-functions*) t))))
           (error (condition) (push (list name (princ-to-string condition)) unsupported))))
       (when (gethash name *native-compiler-functions*) (push name installed)))
-    (unless unsupported
-      (unless (eq *compiler-state* :ready)
-        ;; Boot-time effective methods were built before native compilation
-        ;; became available. Rebuild those plans through the ready compiler.
-        (miricl::%invalidate-all-dispatch))
-      (setq *compiler-state* :ready)
-      (unless (eq *compiler-origin* :image) (setq *compiler-origin* :first-use)))
     (values (nreverse installed) (nreverse unsupported))))
+
+(defun compile-compiler ()
+  "Bootstrap supported compiler kernels; return installed names and unsupported sources.
+This does not change the policy for compiling application bodies."
+  ;; The public first-use path installs all definitions. Start with the small
+  ;; sealed blocks independently of the order of the library files.
+  (let ((*compiler-bootstrapping* t))
+    (multiple-value-bind (installed unsupported)
+        (install-compiler-kernels
+          (remove-duplicates (append (mapcar #'car *native-compiler-blocks*) *native-compiler-seeds*)
+                             :from-end t :test #'equal))
+      (unless unsupported
+        (unless (eq *compiler-state* :ready)
+          ;; Boot-time effective methods were built before native compilation
+          ;; became available. Rebuild those plans through the ready compiler.
+          (miricl::%invalidate-all-dispatch))
+        (setq *compiler-state* :ready)
+        (unless (eq *compiler-origin* :image) (setq *compiler-origin* :first-use)))
+      (values installed unsupported))))
 
 (defvar *native-linker* nil)
 (defun compile-linker ()

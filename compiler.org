@@ -44,11 +44,20 @@ native modules without the optimizing compiler. ASDF is loaded separately.
 Node and browser adapters instantiate generated modules. WASI supports linked
 code and portable FASLs, with dynamic native-code loading unavailable.
 
-Bootstrap starts the compiler interpreted inside Wasm. It compiles its
-kernels and definitions to obtain a disposable native compiler, using a
-speed-oriented policy for that stage. After restoring the original policy,
-the native compiler emits a sealed shipping payload from the saved source
-corpus. The image builder derives =*native-compiler-seeds*= from the ordinary
+Bootstrap starts the compiler interpreted inside Wasm. The image builder
+captures all shipping sources before installing any native kernels. The cold
+image records ranges of compiler definitions by source file, in the order
+needed for self-compilation. The interpreted compiler installs the small
+sealed bootstrap blocks, frontend, analysis, emitter and manifest-writing
+kernels, while the other definitions remain callable in the interpreter.
+These disposable packet entries retain their original local declarations and
+relocations. A dynamically scoped speed policy applies during their construction.
+The native compiler then emits the full sealed shipping payload from the saved
+source corpus, with the ordinary Wasm body optimizer and image policy.
+Public first-use compilation in a cold image installs all compiler definitions
+before marking the compiler ready.
+
+The image builder derives =*native-compiler-seeds*= from the ordinary
 DEFUNs in the packaged compiler sources. The corpus includes the shared Lisp
 entry points for evaluation, file compilation and disassembly. Runtime-provided
 definitions keep their native implementations, and generated structure
@@ -145,7 +154,7 @@ also omit its own frame at DEBUG 1.
 
 ** Whole-program optimization and file artifacts
 
-COMPILE-FILE records =:miricl-ir= definitions, references, effects and
+By default, COMPILE-FILE records =:miricl-ir= definitions, references, effects and
 reflection barriers. =analyze-file= reconstructs definition IR without
 loading the application. Explicit entries and retention directives root
 reachability. Dependency edges include calls, designators, globals,
@@ -154,6 +163,15 @@ ordered. Missing metadata, unknown effects or unbounded reflection retain
 the affected definitions. =shake-file= and =optimize-system= combine
 reachability with graph compaction. =:strip nil= retains supplied
 definitions and still permits representation compaction.
+
+With =:compact t=, COMPILE-FILE emits a portable FASL directly from the
+in-memory graph. It retains every initializer in source order and omits the
+optional definition directory and reachability metadata. Source preparation
+checks executable syntax, including raw debugger forms, delayed block bodies
+and object creation recipes. After block compilation finishes, the compiler
+validates the full record graph, compacts it and publishes the completed
+file. This option requires the whole-program compiler. Both the compiler
+image and the compiler-free interpreter can load the result.
 
 The graph compactor coalesces eligible similar constants and immutable
 resolved code by comparing record kinds and canonical child identities.
@@ -177,7 +195,14 @@ unit can share one Wasm module while retaining distinct function instances
 and their literal graphs. =compile-native-bundle= emits initializer closures.
 Loading executes each initializer before decoding the next dependent unit.
 Reconstruction keeps each unit's dynamic context through nested LOAD and
-preserves initialization order and traversal checkpoints.
+preserves initialization order and traversal checkpoints. During an eager
+build, a verified nullary initializer below DEBUG 2 can use the native
+runtime's =values= or =constantly= function for its build-time call when
+its sole block only loads literals and returns zero values or one literal.
+The call retains its entry checkpoint and the materialized literal's
+identity. The output module contains the original initializer. Units
+with stored or newly discovered load-time recipes index ordinary literal
+identities so that a recipe alias preserves the ordinary object's sharing.
 
 Bootstrap source and symbol-name tables use a separate bounded LZ
 encoding. The host searches a bounded hash chain for nearby one-byte
@@ -854,7 +879,9 @@ floating-point representation.
 At either space or speed policy, a private cell in a structured loop can
 carry the scalar snapshot of a canonical binary addition or subtraction
 back to the next iteration. The planner discovers candidate updates
-using single-value SSA copies and integer type facts, then audits the
+only in functions whose reachable code writes a cell. The existing
+operand-use scan records that prerequisite. The planner follows
+single-value SSA copies and integer type facts, then audits the
 cell's uses across the function. The snapshot has separate raw bits,
 representation status and an ordinary Lisp value for the miss arm. Reads have independent
 snapshots, so a later write leaves earlier observations intact. A checked
@@ -1548,6 +1575,14 @@ support the same logical passes. =optimize-wasm-module= applies these
 passes before component packaging, keeps only smaller encodings, and
 leaves unsupported bodies intact. It preserves the module ABI.
 
+When a function has a planned fixed-arity worker, the emitter retains
+the raw packet body and its relocation information until it knows which
+entry will survive. It derives the worker by rewriting argument accesses
+and copying contiguous spans of unchanged instructions. A successful
+conversion installs a checked packet wrapper. If conversion fails, the
+original packet entry receives its selected local and stack optimizations
+before relocation.
+
 Opt-in size statistics count each body that reaches re-encoding and sum
 the lengths of its incoming and resulting byte vectors. Both sizes cover
 local declarations and instructions within the body. The shared output
@@ -1579,6 +1614,11 @@ and literal identities.
 Generated modules assign short function and import indices to heavily
 referenced entries. Relocation follows body sharing and the final import
 selection, keeping references bound to the same targets.
+The emitter indexes the default runtime ABI once for name and index lookup
+and reuses its signature stack effects. Each module owns its call counts
+and the extended effects table for its local functions. A custom ABI is
+indexed for that emission. Final wrapper and edge checks resolve the
+compacted imports in their relocated order.
 
 When packaging the browser image with the precompiled compiler, the host
 lays out live function definitions to fit the most referenced functions
@@ -1594,11 +1634,17 @@ matching their normalized instructions, local aliases and signatures.
 Live-ins become arguments and written locals are returned, including
 writes observed through backedges. Regions cannot cross transfers or
 consume an inherited operand stack. Bounded discovery considers multiple
-region lengths, tracking all direct-call results in signature order and
-charging extra results to its work budgets. At most one operand stack
-value may leave the region, in addition to the written locals returned
-by the helper. Discovery chooses nonoverlapping sites only when helper,
-call, argument/result and section costs fit size policy. Exact comparison
+region lengths. It tracks stack depth and the instruction that produced
+the bottom value, charging every extra direct-call result to its work
+budgets. At most one stack value may leave a region. A singleton must
+have a known type. For each start position, discovery classifies local
+reads and writes in encounter order as prefixes pass the endpoint filters.
+Each group accumulates its potential byte saving from the
+encoded widths of the original locals and the first possible helper index.
+Selection ranks groups stably by this upper bound, removes overlapping
+sites and prices the surviving calls at their assigned helper index. Each
+body receives its accepted edits in byte order. Helper, signature and
+section costs count toward the minimum saving. Exact comparison
 establishes matches. Unknown types, unsupported control and exhausted
 work leave ordinary code.
 
@@ -1696,6 +1742,13 @@ checked tags to select the comparison, including numeric comparison when
 an immediate integer has the same value as a boxed integer. EQL and EQUAL
 share the handler for values of the same kind. EQUAL also compares
 compatible strings and bit vectors across storage layouts.
+
+For named binary calls to EQUAL and EQUALP, the shared standard-function
+entry validates both operands. Identical references return true, and two
+distinct physical i31 integers return false. The entry returns exactly
+one value directly when both call checkpoints can pass without servicing
+work. Debugger evaluation, checkpoints that require service and all other
+operand pairs use ordinary dispatch.
 
 Numeric comparison workers carry checked kinds through fixed binary calls,
 variadic comparison and compatible EQUALP comparisons. The ordered

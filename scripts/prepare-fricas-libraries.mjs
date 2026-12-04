@@ -29,8 +29,7 @@ export async function prepareFriCASLibraries(image, core, native, output) {
         if (index % 25 === 0) console.log(`FriCAS algebra: ${index + 1}/${sources.length} (${name})`);
         try {
           await session.vm.evaluateAsync(`
-            (compile-file ${lispString(source)} :output-file ${lispString(target)})
-            (miricl-compiler:shake-file ${lispString(target)} ${lispString(target)} :strip nil)
+            (compile-file ${lispString(source)} :output-file ${lispString(target)} :compact t)
             (load ${lispString(target)})
             (miricl-compiler:compile-native-bundle ${lispString(target)} ${lispString(target)})
             (values)`, {eof: true});
