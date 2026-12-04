@@ -45,7 +45,9 @@ ADAPTERS explicitly implements the target primitives used by the constructor."
                      ,@(cddr form) (go ,next) ,done))))
             (dolist (adapter adapters)
               (setf (fdefinition (translate (car adapter) forward t)) (cdr adapter)))
-            (dolist (form source) (eval (translate form forward t))))
+            ;; Resolve forward calls across all the definitions in this constructor.
+            (with-compilation-unit ()
+              (dolist (form source) (eval (translate form forward t)))))
           (let ((function (fdefinition (translate entry forward t))))
             (lambda (&rest arguments)
               (translate (apply function arguments) backward))))))

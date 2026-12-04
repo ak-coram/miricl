@@ -13,6 +13,7 @@
 ;; Only the guest function survives in a Var. Each invocation constructs fresh
 ;; host objects, including after the image is restored in a fresh JS realm.
 (defn saved-callback [x & args] (+ x 2))
+(def saved-add +)
 (defn callback-check []
   (let [callbacks (js/Set. #js [saved-callback saved-callback])]
     (and (== 1 (.-size callbacks))

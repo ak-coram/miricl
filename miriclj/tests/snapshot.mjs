@@ -18,12 +18,12 @@ try {
   original.mountFile('/miriclj.wasm', bundle);
   await original.evaluateAsync('(load "/miriclj.wasm")');
   await evaluate(original, 'snapshot.clj', 'native');
-  assert.equal(await evaluate(original, 'snapshot-check.clj', 'hir'), '"[true true true true true :ok 13 13 true 1]"');
+  assert.equal(await evaluate(original, 'snapshot-check.clj', 'hir'), '"[true true true true true :ok 13 13 true true 1]"');
   bytes = original.saveImage();
 } finally {original.close();}
 const restored = await loadMiricl(bytes);
 try {
-  assert.equal(await evaluate(restored, 'snapshot-check.clj', 'native'), '"[true true true true true :ok 13 13 true 22]"');
+  assert.equal(await evaluate(restored, 'snapshot-check.clj', 'native'), '"[true true true true true :ok 13 13 true true 22]"');
   console.log('Standalone overlay and saved image restored with live Vars, functions, macros, exceptions, collections and a callable protocol implementation.');
 } finally {restored.close();}
 

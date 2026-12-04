@@ -202,23 +202,41 @@ function inventoryForms(roots, file, auditAssertions) {
 // already supplied by its author. The ordinary reader and primary run always
 // use :miriclj / :default. Only a separate comparison reads this source view.
 const referenceCases = {
-  'clojure/core_test/abs.cljc': [
-    [23, 8, ':default', '[r/min-int r/min-int]', 'Signed 64-bit minimum absolute value and checked multiplication.'],
+  'clojure/core_test/inc.cljc': [
+    [28, 7, ':default', ':phel', '(is (not (= (inc max-int) (+ 2 max-int))))', 'Promote the maximum integer on increment.'],
+  ],
+  'clojure/core_test/dec.cljc': [
+    [27, 7, ':default', ':phel', '(is (= (dec min-int) (dec min-int)))', 'Promote the minimum integer on decrement.'],
+  ],
+  'clojure/core_test/plus.cljc': [
+    [92, 12, ':default', ':lpy', '[]', 'Unbounded integer addition omits the two expected overflow exceptions.'],
+  ],
+  'clojure/core_test/minus.cljc': [
+    [82, 7, ':default', ':lpy',
+      '[(is (p/thrown? (- nil 1))) (is (p/thrown? (- 1 nil))) (is (p/thrown? (- nil 1N))) (is (p/thrown? (- 1N nil))) ' +
+      '(is (p/thrown? (- nil 1.0))) (is (p/thrown? (- 1.0 nil))) (is (p/thrown? (- nil 1.0M))) (is (p/thrown? (- 1.0M nil))) ' +
+      '(is (- r/min-int 1)) (is (- r/max-int -1))]', 'Reject nonnumbers and allow unbounded integer subtraction.'],
+  ],
+  'clojure/core_test/star.cljc': [
+    [81, 7, ':default', ':lpy',
+      '[(is (big-int? (* 0 1N))) (is (big-int? (* 0N 1))) (is (big-int? (* 0N 1N))) (is (big-int? (* 1N 1))) ' +
+      '(is (big-int? (* 1 1N))) (is (big-int? (* 1N 1N))) (is (big-int? (* 1 5N))) (is (big-int? (* 1N 5))) ' +
+      '(is (big-int? (* 1N 5N)))]', 'Retain the BigInt product assertions and omit the four expected overflow exceptions.'],
   ],
   'clojure/core_test/repeat.cljc': [
-    [40, 15, ':default', '(p/thrown? (repeat true :a))', 'Boolean repetition counts are rejected.'],
-    [42, 15, ':default', '(p/thrown? (repeat false :a))', 'Boolean repetition counts are rejected.'],
+    [40, 15, ':default', ':clj', '(p/thrown? (repeat true :a))', 'Boolean repetition counts are rejected.'],
+    [42, 15, ':default', ':clj', '(p/thrown? (repeat false :a))', 'Boolean repetition counts are rejected.'],
   ],
   'clojure/core_test/add_watch.cljc': [
-    [20, 50, null, 'clojure.lang.ExceptionInfo', 'Catch type for the atom watch.'],
-    [93, 55, null, 'clojure.lang.ExceptionInfo', 'Catch type for the Var watch.'],
-    [173, 35, null, 'clojure.lang.ExceptionInfo', 'Catch type for the Ref watch.'],
+    [20, 50, null, ':clj', 'clojure.lang.ExceptionInfo', 'Catch type for the atom watch.'],
+    [93, 55, null, ':clj', 'clojure.lang.ExceptionInfo', 'Catch type for the Var watch.'],
+    [173, 35, null, ':clj', 'clojure.lang.ExceptionInfo', 'Catch type for the Ref watch.'],
   ],
   'clojure/core_test/ex_info.cljc': [
-    [56, 23, null, 'Exception', 'Catch type for the thrown ExceptionInfo.'],
+    [56, 23, null, ':clj', 'Exception', 'Catch type for the thrown ExceptionInfo.'],
   ],
   'clojure/core_test/with_open.cljc': [
-    [21, 5, null, '(reify java.io.Closeable (close [_] (swap! log conj id)))', 'The resource helper has only CLR and JVM implementations.'],
+    [21, 5, null, ':clj', '(reify java.io.Closeable (close [_] (swap! log conj id)))', 'The resource helper has only CLR and JVM implementations.'],
   ],
 };
 
@@ -231,9 +249,9 @@ export function referenceProjection(source, file) {
     if (node.kind === 'conditional') {
       const rule = cases.find(([line, column]) => node.line === line && node.column === column);
       if (rule) {
-        const [line, column, selected, expected, reason] = rule;
+        const [line, column, selected, feature, expected, reason] = rule;
         const ordinary = node.branches[node.selected];
-        const branch = node.branches.find(b => b.feature === ':clj');
+        const branch = node.branches.find(b => b.feature === feature);
         const raw = branch && source.slice(branch.body.start, branch.body.end);
         if ((ordinary?.feature ?? null) !== selected || raw?.replace(/\s+/gu, ' ') !== expected)
           throw new Error(`${file}:${line}:${column} changed reference branch`);
@@ -260,8 +278,12 @@ export async function discoverSuite(directory) {
     return found;
   }
   const result = [];
-  for (const file of (await files(directory)).sort())
-    result.push(namespaceInventory(await fs.readFile(new URL(file, directory), 'utf8'), file));
+  for (const file of (await files(directory)).sort()) {
+    // ABS exercises promotion in its ordinary branch too, including the
+    // signed minimum row. Require its full straight-line assertion inventory.
+    const auditAssertions = file === 'clojure/core_test/abs.cljc';
+    result.push(namespaceInventory(await fs.readFile(new URL(file, directory), 'utf8'), file, auditAssertions));
+  }
   if (!result.length || new Set(result.map(x => x.namespace)).size !== result.length)
     throw new Error('Empty test discovery or duplicate suite namespace');
   return result;

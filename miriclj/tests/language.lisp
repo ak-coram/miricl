@@ -133,7 +133,7 @@
     (check "(try (try 42 (finally (throw err))) (catch Exception e (identical? e err)))" "true")
     (check "[('a {'a 3}) (apply 'b [{} :missing]) (#{:a} :a)]" "[3 :missing :a]")
     (reject "(#{:a} :b :fallback)")
-    (reject "(inc 9223372036854775807)")
+    (check "(inc 9223372036854775807)" "9223372036854775808N")
     (reject "{:unterminated 2")
     (reject "(let [x] x)")
     (reject "(loop [i 0] (inc (recur i)))")

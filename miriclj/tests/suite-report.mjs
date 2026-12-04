@@ -150,6 +150,7 @@ export function account(entry, events, referenceSites = []) {
   }
   for (const site of referenceSites) if (!selections.includes(site))
     problems.push({type: 'unobserved-reference-site', line: site.line, column: site.column, feature: site.feature});
+  if (entry.assertionSites) problems.push(...assertionCoverage(entry, events, entry.assertionSites));
   const skips = [];
   for (const guard of guards) {
     if (!guard.active) continue;
@@ -214,7 +215,11 @@ function summary(results) {
 const closeError = {category: 'TYPE', reason: /no close method/iu};
 const repeatCountError = {category: 'TYPE', reason: /expected a number/iu};
 const ordinaryOutcomes = {
-  'clojure/core_test/abs.cljc': {errors: {'26:22': {category: 'ARITHMETIC', reason: /integer overflow/iu}}},
+  'clojure/core_test/inc.cljc': {promoted: ['32:19']},
+  'clojure/core_test/dec.cljc': {promoted: ['30:19']},
+  'clojure/core_test/plus.cljc': {promoted: ['94:17', '95:17']},
+  'clojure/core_test/minus.cljc': {promoted: ['115:12', '116:12']},
+  'clojure/core_test/star.cljc': {promoted: ['106:12', '107:12', '108:12', '109:12']},
   'clojure/core_test/repeat.cljc': {errors: {'40:11': repeatCountError, '42:11': repeatCountError}},
   'clojure/core_test/ex_info.cljc': {missingCatch: ['60:18']},
   'clojure/core_test/add_watch.cljc': {missingCatch: ['25:45', '97:50', '176:30']},
@@ -235,7 +240,8 @@ function assertionCoverage(entry, events, expected) {
 }
 
 export function primaryReferenceProblems(entry, events, result) {
-  const {errors = {}, failures = [], missingCatch, stopBefore} = ordinaryOutcomes[entry.file];
+  const {errors = {}, failures = [], promoted = [], missingCatch, stopBefore} = ordinaryOutcomes[entry.file];
+  const remaining = new Set(promoted);
   const catchError = result.problems.find(p => p.type === 'load-error' && p.category === 'COMPILE' &&
     missingCatch?.some(site => p.detail.startsWith(`/${entry.file}:${site}:`)) &&
     /unqualified binding name/iu.test(p.detail));
@@ -251,11 +257,15 @@ export function primaryReferenceProblems(entry, events, result) {
   }
   for (const d of result.diagnostics) {
     const site = `${d.line}:${d.column}`;
+    // At these sites (p/thrown? ...) must finish normally with false.
+    // A passing assertion would mean the arithmetic threw an exception.
+    if (d.type === 'failure' && d.detail === 'false' && remaining.delete(site)) continue;
     const error = errors[site];
     if (d.type === 'assertion-error' && error && error.category === d.category && error.reason.test(d.detail)) continue;
     if (d.type === 'failure' && failures.includes(site)) continue;
     problems.push({type: 'unexpected-primary-diagnostic', observed: d});
   }
+  for (const site of remaining) problems.push({type: 'missing-promotion-failure', site});
   return problems;
 }
 
@@ -328,8 +338,7 @@ export async function runUpstream(site, selected = []) {
             const comparison = await observeFile(child, reference.inventory, dependencies, definitions, reference.sites);
             if (comparison.restart) child = undefined;
             const compared = account(reference.inventory, comparison.events, reference.sites);
-            const checks = [...primaryReferenceProblems(reference.primary, observed.events, result),
-              ...assertionCoverage(reference.inventory, comparison.events, reference.inventory.assertionSites)];
+            const checks = primaryReferenceProblems(reference.primary, observed.events, result);
             result.sourceReference = {sites: reference.sites, selections: compared.selections, tests: compared.tests, guards: compared.guards,
               diagnostics: compared.diagnostics, problems: [...compared.problems, ...checks],
               status: compared.status === 'passed' && !checks.length ? 'verified-reference' : 'deferred-reference'};

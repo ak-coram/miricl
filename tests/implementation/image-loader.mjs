@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 0;
+const coreImageVersion = 1;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -24,13 +24,16 @@ const section = (bytes, name, payload) => {
   output.set(bytes); output.set(prefix, bytes.length); output.set(body, bytes.length + prefix.length);
   return output;
 };
-const singleObjectImage = (vm, bytes, type, fields) => {
+const graphImage = (vm, bytes, records) => {
   const roots = Object.keys(vm.vm).find(name => name.startsWith('core-roots:')).split(':')[1];
+  const count = new Uint8Array(4);
+  new DataView(count.buffer).setUint32(0, records.length, true);
   return section(bytes, 'miricl.core', Uint8Array.from([
-    ...word(coreImageVersion), ...Array.from(roots, () => 0), 1, 0, 0, 0,
-    ...word(0), ...word(type), ...fields,
+    ...word(coreImageVersion), ...Array.from(roots, () => 0), ...count, ...records.flat(),
   ]));
 };
+const singleObjectImage = (vm, bytes, type, fields) =>
+  graphImage(vm, bytes, [[0, ...word(type), ...fields]]);
 // Exercise the current image graph boundary independently of the outer Wasm
 // validator. A runtime-owned layout supplies an immutable reference field.
 const malformedImmutableImage = (vm, bytes, reference) => {
@@ -43,6 +46,25 @@ const malformedImmutableImage = (vm, bytes, reference) => {
   return singleObjectImage(vm, bytes, Number(type[1]), [...word(2 ** slot), ...word(reference)]);
 };
 const checkBindings = vm => assert.equal(vm.evaluate('(check-image-function-bindings)', {eof: true}).output, 'T\n');
+
+async function rejectMalformedReferenceArrays(vm, original) {
+  const [, slotsType, pagesType] = vm.vm['core-function-binding-layout']();
+  await assert.rejects(loadMiricl(singleObjectImage(vm, original, slotsType, [3, 0])),
+    /Invalid array length/u);
+  // From owner 1, the first +1 edge selects object 2. Null and the
+  // immediate leave 2 as the base, so the second +1 exceeds the graph.
+  await assert.rejects(loadMiricl(graphImage(vm, original, [
+    [0, ...word(slotsType), 4, 6, 0, 1, 6],
+    [1, 0],
+  ])), /Invalid object reference/u);
+  // The typed directory pass must independently reject the same bad edge
+  // before the runtime's typed page setter sees it.
+  await assert.rejects(loadMiricl(graphImage(vm, original, [
+    [0, ...word(pagesType), 3, 6, 0, 6],
+    [0, ...word(slotsType), 0],
+  ])), /Invalid symbol index page/u);
+  checkBindings(vm);
+}
 
 async function rejectMalformedFunctionIndexes(vm, original) {
   const core = vm.vm;
@@ -263,9 +285,11 @@ for (const filename of [image, scripting]) {
     vm.evaluate(`(progn (defparameter *embedded-image-value* 42)
       (defparameter *embedded-image-key* (list :retained-key))
       (defparameter *embedded-image-graph*
-        (let ((shared (list :shared)))
-          (setf (cdr shared) shared)
-          (vector shared shared *embedded-image-key*)))
+        (let* ((shared (list :shared))
+               (graph (vector shared shared *embedded-image-key* nil)))
+          (setf (cdr shared) shared
+                (svref graph 3) (vector graph nil -17 graph shared 23 nil graph))
+          graph))
       (defparameter *embedded-vector-keys*
         (let ((a (vector :same)) (b (vector :same))
               (eq-table (make-hash-table :test 'eq)) (eql-table (make-hash-table :test 'eql)))
@@ -303,6 +327,7 @@ for (const filename of [image, scripting]) {
         /Invalid immutable reference/u);
       assert.equal(vm.evaluate('(+ 19 23)').output, '42\n', 'A malformed image leaves the current worker usable.');
     }
+    await rejectMalformedReferenceArrays(vm, original);
     const saved = vm.saveImage();
     assert.deepEqual(WebAssembly.Module.customSections(await WebAssembly.compile(saved), sectionName), sections,
       'Saving retains the matching adapter without duplicating it.');
@@ -337,6 +362,13 @@ for (const filename of [image, scripting]) {
         (eq (gethash graph *embedded-image-strong*) *embedded-image-strong*)
         (equal '(nil t) (multiple-value-list (gethash nil *embedded-image-strong* :missing)))))`, {eof: true}).output,
       'T\n', 'Restoration preserves strong and weak tables, sharing and mutable cycles.');
+    assert.equal(vm.evaluate(`(let* ((graph *embedded-image-graph*) (nested (svref graph 3)))
+      (and (eq (svref nested 0) graph) (null (svref nested 1)) (= (svref nested 2) -17)
+           (eq (svref nested 3) graph) (eq (svref nested 4) (svref graph 0))
+           (= (svref nested 5) 23) (null (svref nested 6)) (eq (svref nested 7) graph)
+           (progn (setf (svref (svref nested 3) 1) :changed)
+                  (eq (svref graph 1) :changed))))`).output, 'T\n',
+      'References across NIL and signed immediates preserve mutable aliases between nested vectors.');
   } finally {vm?.close();}
 }
 

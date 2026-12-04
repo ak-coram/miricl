@@ -154,6 +154,9 @@ async function checkPackaged(mode) {
     assert.match(await run(`(miriclj::check-hir-language :${mode})`), /:HIR-LANGUAGE-PASSED$/);
     assert.match(await run(`(miriclj::check-language :${mode})`), /:LANGUAGE-PASSED$/);
     await checkJavaScript(session, mode);
+    const arithmetic = 'arithmetic.clj';
+    const result = await session.evaluate((await fixture(arithmetic)).toString('utf8'), {file: arithmetic, mode});
+    assert.equal(result.value, ':arithmetic-passed', mode + ' arithmetic');
   } finally {session.close();}
 }
 

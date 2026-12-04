@@ -2209,11 +2209,18 @@ browser image has a raw budget of 1,474,560 bytes, including its adapter.
 Saved images retain reachable state, native code and captures. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. The codec shares layout descriptors, omits default
-fields and uses short scalar prefixes, compact references and packed
-byte-valued arrays. It encodes each SIMD block as two i64 words and validates
-packed descriptor shape, character and float payloads, and block ownership
-before publishing roots. It reconstructs immutable references before dependent
-objects and fills mutable references while preserving cycles and sharing.
+fields and uses short scalar prefixes and packed byte-valued arrays.
+Root references use absolute object IDs. Struct references are relative to the
+owning object. In a reference array, each heap reference is relative to the
+previous heap reference, starting with the array's own ID. Nulls and immediate
+integers preserve the current base. The codec encodes each SIMD block as two
+i64 words and validates packed descriptor shape, character and float payloads,
+and block ownership before publishing roots. During the initial scan the loader
+allocates arrays and structs with no immutable fields. Other constructors run
+after their immutable dependencies are available. The loader then installs
+mutable references, preserving cycles and sharing. For a layout whose mutable
+fields all have omitted defaults, it validates those defaults through the
+runtime setter before reusing the constructor defaults on later instances.
 Transient scheduler, decoder and executable-permission state is rebuilt
 or falls back after restoration.
 

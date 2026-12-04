@@ -646,6 +646,51 @@
                      (lower-expression (second args) environment nil))))
       (named-hir 'define-var (constant-hir qualified) (constant-hir meta) value))))
 
+(defun arithmetic-call-entry (operator environment arguments)
+  ;; Mutable fields and ordinary locals both have entries in the lexical
+  ;; environment. Only a free symbol can designate a core Var here.
+  (when (and operator (not (assoc (symbol-key operator) environment)))
+    (let* ((qualified (resolve-qualified operator))
+           (row (assoc qualified
+                     '(("clojure.core/+"   0 clj-numeric-identity clj-add core-add)
+                       ("clojure.core/+'"  0 clj-numeric-identity clj-add core-add-prime)
+                       ("clojure.core/*"   1 clj-numeric-identity clj-multiply core-multiply)
+                       ("clojure.core/*'"  1 clj-numeric-identity clj-multiply core-multiply-prime)
+                       ("clojure.core/-"   nil clj-negate clj-subtract core-subtract)
+                       ("clojure.core/-'"  nil clj-negate clj-subtract core-subtract-prime)
+                       ("clojure.core//"   nil clj-reciprocal clj-divide core-divide)
+                       ("clojure.core/inc" nil clj-increment)
+                       ("clojure.core/inc'" nil clj-increment)
+                       ("clojure.core/dec" nil clj-decrement)
+                       ("clojure.core/dec'" nil clj-decrement)
+                       ("clojure.core/abs" nil clj-abs)
+                       ("clojure.core/quot" nil nil clj-quotient)
+                       ("clojure.core/rem" nil nil clj-remainder)
+                       ("clojure.core/mod" nil nil clj-modulo))
+                     :test #'equal)))
+      (when row
+        ;; Rows hold the zero-, one-, two- and variadic implementations.
+        (let ((entry (nth (min 3 (length arguments)) (cdr row))))
+          (when entry (values entry (subseq qualified (1+ (position #\/ qualified))))))))))
+
+(defun original-core-function-p (callable name)
+  (and callable (eq callable (core-function name))))
+
+(defun lower-invocation (items op environment)
+  (let ((callable (lower-expression (car items) environment nil)))
+    (multiple-value-bind (entry name) (arithmetic-call-entry op environment (cdr items))
+      ;; Capture the function first. Every argument is evaluated once, even
+      ;; when an early operand is invalid or a later one changes the Var.
+      (let ((arguments (exprs (cdr items) environment)))
+        (flet ((ordinary () (apply #'named-hir 'invoke-value callable arguments)))
+          (if entry
+              (miriclj.hir::conditional
+               (named-hir 'original-core-function-p callable (constant-hir name))
+               (lambda () (if (integerp entry) (constant-hir entry)
+                              (miriclj.hir::call-named entry arguments)))
+               #'ordinary)
+              (ordinary)))))))
+
 (defun lower-call (form environment tail)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
@@ -695,8 +740,7 @@
                (t (lower-foreign-set form args environment)))))
       ((js-name-p op) (lower-foreign-global-call form op args environment))
       ((direct-index-chain-p op args environment) (lower-index-chain form op args environment))
-      (t (apply #'named-hir 'invoke-value (lower-expression (car items) environment nil)
-                (exprs args environment))))))
+      (t (lower-invocation items op environment)))))
 
 (defun expanded-expression (form environment)
   (handler-case
