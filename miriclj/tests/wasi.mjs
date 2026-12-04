@@ -5,9 +5,9 @@ import {closeSync, openSync, readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
 const image = fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
-const example = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
+const example = name => readFileSync(new URL('../examples/' + name, import.meta.url), 'utf8');
 const input = [
-  example('tally.clj'), example('box.clj'),
+  example('ledger.clj'), example('interval.clj'),
   '(def visits 0)',
   '(def visits (inc visits)) (+',
   '  40 visits)',
@@ -16,7 +16,7 @@ const input = [
   '(missing-call 10)',
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
-  '(tally {:recovered 8} :recovered)',
+  '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(inc',
 ].join('\n');
 async function runTerminal(stdin, text) {
@@ -34,21 +34,21 @@ async function runTerminal(stdin, text) {
 
 const output = await runTerminal('pipe', input);
 assert.match(output, /user=>/u);
-assert.match(output, /\[2 3\]/u);
-assert.match(output, /\[:box 42 :missing 42 42 42\]/u);
+assert.match(output, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);
+assert.match(output, /\[8 \[8 12 15\]\]/u);
 assert.match(output, /\.\.\. 41\r?\n/u);
 assert.match(output, /"árvíz"/u);
 assert.ok(output.includes('["AZ-24" "AZ" "24"]'));
 assert.match(output, /Error:[^\n]*missing-call/iu);
 assert.match(output, /user=> :standalone-wasi/u);
 assert.match(output, /user=> :caught-unavailable-js/u);
-assert.match(output, /\{:recovered 9\}/u);
+assert.match(output, /\{:cash 17 :rail 4\}/u);
 assert.match(output, /Error:[^\n]*closing \)\s*$/iu);
 
-const file = openSync(new URL('../tally.clj', import.meta.url), 'r');
+const file = openSync(new URL('../examples/ledger.clj', import.meta.url), 'r');
 try {
   const redirected = await runTerminal(file);
-  assert.match(redirected, /\[2 3\]/u);
+  assert.match(redirected, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);
   assert.doesNotMatch(redirected, /Error:/u);
 } finally {
   closeSync(file);

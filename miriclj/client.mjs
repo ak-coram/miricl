@@ -11,6 +11,15 @@ config.createWorker = () => {
   });
   const post = worker.postMessage.bind(worker);
   worker.postMessage = data => {
+    if (data.type === 'start') {
+      const port = new URLSearchParams(location.search).get('dev');
+      if (port !== null && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+        const websocketPort = port || '4006';
+        if (!/^\d{1,5}$/u.test(websocketPort) || Number(websocketPort) < 1 || Number(websocketPort) > 65535)
+          throw new Error('Expected a local WebSocket port for dev.');
+        return post({...data, development: {url: `ws://127.0.0.1:${websocketPort}/repl`}});
+      }
+    }
     const example = data.type === 'evaluate' && examples.find(item => item.code === data.source);
     post(example ? {...data, file: example.file} : data);
   };
@@ -33,5 +42,4 @@ for (const result of loaded) {
     document.getElementById('examples').append(message);
   }
 }
-document.getElementById('source').value = examples[0]?.code ?? '';
 await import('./app.mjs');

@@ -31,6 +31,11 @@ build-miriclj-wasi:
 miriclj-wasi:
     {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y build/miriclj/miriclj-repl.wasm
 
+# Serve the worksheet and relay Clojure terminal and TCP input to its browser VM.
+miriclj-dev:
+    @echo 'Open http://127.0.0.1:8000/index.html?dev to connect the Clojure worksheet.'
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y --dir build/miriclj/site::. build/miriclj/miriclj-repl.wasm --dev-server --repl-bridge
+
 test-miriclj:
     {{ quote(node) }} miriclj/tests/run.mjs
     {{ quote(node) }} miriclj/tests/snapshot.mjs

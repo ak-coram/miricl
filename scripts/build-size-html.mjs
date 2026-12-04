@@ -149,7 +149,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
     const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
     if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
         assets.includes(path.basename(miricljWasi.file)) ||
-        !assets.every(name => typeof name === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(name)) ||
+        !assets.every(name => typeof name === 'string' && /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.clj)$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
       throw new Error('Invalid miriclj site asset list.');
     miricljArtifacts = [{file: 'miriclj/', kind: 'application',

@@ -2,8 +2,8 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-(defun repl-command-wat ()
-  (let* ((relay (repl-bridge-wat))
+(defun repl-command-wat (&key application (prompt "miricl> "))
+  (let* ((relay (repl-bridge-wat :prompt prompt))
          (imports (subseq relay (length "(component ") (search "(core module $storage" relay))))
     #@(component
       ,(wat-fragment imports)
@@ -24,7 +24,13 @@
       (core func $drop-task (canon subtask.drop)) (core func $return (canon task.return (result $exit)))
       ;; The same native interpreter supplies the default local terminal REPL.
       (core module $interpreter)
-      ,(repl-terminal-instance-wat)
+      ,@(when application (list (wat-fragment #@(core module $application))))
+      ,(repl-terminal-instance-wat
+        (when application
+          (wat-fragment (concatenate 'string
+            #@(core instance $application (instantiate $application
+                (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))))
+            #@(alias core export $application "start" (core func $native-start))))))
       (instance $relay (instantiate $relay
         (with "wasi:sockets/types@0.3.0" (instance $sockets))
         (with "wasi:filesystem/types@0.3.0" (instance $filesystem))
@@ -73,40 +79,13 @@
 (defun component-with-core-module (component index core)
   (wasm-with-section component 1 index core))
 
-(defun repl-application-component-wat ()
-  ;; Applications share the terminal continuation, clocks and preopened files.
-  ;; The application defines the synchronous entry that runs on that continuation.
-  #@(component
-    (type $bytes (stream u8))
-    ,(repl-console-imports-wat) ,(repl-terminal-imports-wat) ,(repl-http-imports-wat)
-    (core module $storage
-      (memory (export "memory") 1)
-      ,(repl-terminal-facade-wat) ,(repl-filesystem-allocator-wat))
-    (core instance $storage (instantiate $storage))
-    (alias core export $storage "memory" (core memory $memory))
-    (alias core export $storage "realloc" (core func $realloc))
-    (core func $new-set (canon waitable-set.new)) (core func $join (canon waitable.join))
-    (core func $drop-task (canon subtask.drop))
-    (core module $interpreter)
-    (core module $application)
-    ,(repl-terminal-instance-wat
-       (wat-fragment (concatenate 'string
-         #@(core instance $application (instantiate $application
-             (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))))
-         #@(alias core export $application "start" (core func $native-start)))))
-    (type $exit (result))
-    (func $run async (result $exit)
-      (canon lift (core func $local-start) async (callback (core func $local-callback))))
-    (instance $cli (export "run" (func $run)))
-    (export "wasi:cli/run@0.3.0" (instance $cli))))
-
-(defun repl-application-component (command application)
+(defun repl-application-component (command application &key (prompt "miricl> "))
   (unless (and (>= (length command) 8) (equalp (subseq command 0 8) #(0 97 115 109 13 0 1 0)))
     (error "Expected a MIRICL WASI command component."))
   ;; Both command templates place the runtime immediately after the storage module.
   (multiple-value-bind (start payload end) (wasm-section-bounds command 1 1)
     (declare (ignore start))
-    (let ((component (wt:wat-to-wasm (repl-application-component-wat))))
+    (let ((component (wt:wat-to-wasm (repl-command-wat :application t :prompt prompt))))
       (component-with-core-module
         (component-with-core-module component 1 (subseq command payload end)) 2 application))))
 

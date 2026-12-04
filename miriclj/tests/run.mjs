@@ -77,16 +77,18 @@ async function checkHirDebugger(session, events) {
     })]);
   }
   try {
-    const example = await fs.readFile(new URL('debug.clj', site), 'utf8');
-    let running = session.evaluate(example, {mode: 'hir', file: 'debug.clj'});
+    const example = await fs.readFile(new URL('examples/invoice.clj', site), 'utf8');
+    let running = session.evaluate(example, {mode: 'hir', file: 'examples/invoice.clj'});
     let stop = await nextStop(running);
-    assert.match(stop.condition.message, /Unknown fruit/u);
-    const fruit = stop.frames.find(frame => frame.inspectable && /inspect-fruit/iu.test(frame.name));
-    assert.ok(fruit, stop.backtrace);
-    assert.match(fruit.form, /debug\.clj:\d+:\d+ throw/iu);
-    assert.ok(fruit.locals.some(({name, value}) => /fruit/iu.test(name) && /plum/iu.test(value)));
-    const result = await stop.evaluate(fruit.id, '(miriclj::pr-value miriclj.user::|fruit|)');
-    assert.deepEqual(result.values, ['":plum"']);
+    assert.match(stop.condition.message, /Missing unit price/u);
+    const frame = name => stop.frames.find(f => f.inspectable && f.name.includes(name));
+    const line = frame('price-line');
+    assert.match(line.form, /examples\/invoice\.clj:\d+:\d+ throw/iu);
+    assert.ok(line.locals.some(({name, value}) => name.includes('quantity') && value === '3'));
+    assert.ok(frame('subtotal').locals.some(({name, value}) => name.includes('paid') && value === '36'));
+    assert.ok(frame('invoice').locals.some(({name}) => name.includes('order')));
+    const result = await stop.evaluate(line.id, '(miriclj:pr-value miriclj.user::|sku|)');
+    assert.deepEqual(result.values, ['":cable"']);
     stop = await nextStop(running);
     const restart = stop.restarts.find(restart => restart.description.includes('Return to the Clojure REPL'));
     assert.ok(restart);
@@ -141,10 +143,10 @@ async function checkPackaged(mode) {
     }
     assert.equal(await run('(miriclj.hir::check-probe)'), '((42 7) (42 7))');
     assert.equal(await run(`(miriclj::check-packaged-calls :${mode})`), ':PACKAGED-CALLS-PASSED');
-    const example = await session.evaluate(await fs.readFile(new URL('tally.clj', site), 'utf8'), {mode, file: 'tally.clj'});
-    assert.equal(example.value, '[2 3]');
-    assert.equal((await session.evaluate('(tally {} :plum)', {mode})).value, '{:plum 1}');
-    const box = await session.evaluate(await fs.readFile(new URL('box.clj', site), 'utf8'), {mode, file: 'box.clj'});
+    const ledger = 'examples/ledger.clj';
+    const example = await session.evaluate(await fs.readFile(new URL(ledger, site), 'utf8'), {mode, file: ledger});
+    assert.equal(example.value, '[[100 72 27 37] [100 100 100 100]]');
+    const box = await session.evaluate((await fixture('box.clj')).toString('utf8'), {mode, file: 'box.clj'});
     assert.equal(box.value, '[:box 42 :missing 42 42 42]');
     assert.match(await run(`(miriclj::check-sequence-library :${mode})`), /:SEQUENCE-PASSED$/);
     assert.match(await run(`(miriclj::check-types :${mode})`), /:TYPES-PASSED$/);

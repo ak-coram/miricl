@@ -77,7 +77,8 @@ await buildOverlays(await prepareDependencies());
 const imageName = 'miriclj-image.wasm.gz';
 const image = await initializeMiriclj(runtime, await fs.readFile(output));
 const site = await fs.mkdtemp(path.join(directory, 'site-'));
-const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs', 'session.mjs', 'session.lisp',
+await fs.mkdir(path.join(site, 'examples'));
+const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs', 'session.mjs', 'session.lisp', 'wasi-repl.lisp',
   ...new Set(examples.map(example => example.file))];
 const shared = ['repl-debugger.mjs', 'miricl-loader.mjs'];
 const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];

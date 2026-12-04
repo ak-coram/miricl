@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
+import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-bridge-fixture.mjs';
 
 const target = process.argv[2] ?? 'build/miriclj/site';
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'miriclj-chromium-'));
@@ -120,43 +121,51 @@ try {
   assert.equal(new URL(download).pathname, new URL('miriclj-repl.wasm', url).pathname);
   assert.equal((await fetch(download, {method: 'HEAD'})).status, 200);
   console.log(`${product}, miriclj startup ${startupMilliseconds} ms`);
-  const initial = await js(byId('source') + '.value');
-  assert.match(initial, /\(defn tally/u);
-  await selectExample('tally');
-  assert.equal(await submit(), '[2 3]');
-  assert.equal(await submit(initial.replace(':pear 2', ':pear 8')), '[8 9]');
-  assert.equal(await submit('(tally {} :plum)'), '{:plum 1}');
-  await submit('(defn call-tally [] (tally {} :plum))');
-  await submit('(defn tally [m k] (assoc m k 17))');
-  assert.equal(await submit('(call-tally)'), '{:plum 17}');
+  assert.equal(await js(byId('source') + '.value'), '');
+  await selectExample('ledger');
+  const ledger = await js(byId('source') + '.value');
+  assert.equal(await submit(), '[[100 72 27 37] [100 100 100 100]]');
+  assert.equal(await submit(ledger.replace(':hotel :cash 10', ':hotel :cash 16')), '[[100 72 27 43] [100 100 100 100]]');
+  await submit('(defn refund [] (post-transfer {:cash 0 :hotel 8} [:hotel :cash 3]))');
+  assert.equal(await submit('(refund)'), '{:cash 3 :hotel 5}');
+  await submit('(defn post-transfer [books _] (assoc books :audit :frozen))');
+  assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
   assert.equal(await submit('(try (throw (ex-info "Caught" {:count 4})) (catch Exception e (get (ex-data e) :count)))'), '4');
-  await selectExample('trail');
-  assert.equal(await submit(), '[[0 0] [2 0] [2 1] [1 1]]');
-  await selectExample('readings');
-  assert.equal(await submit(), '[[4 7] 11]');
-  const readings = await js(byId('source') + '.value');
-  assert.equal(await submit(readings.replace(':checked? false', ':checked? true')), '[[4 90 7] 101]');
-  await selectExample('seats');
-  assert.equal(await submit(), '[:reserved :already-taken {:A1 "Ada"}]');
-  assert.equal(await submit('(reserve-seat :A2 "Grace")'), ':reserved');
-  await selectExample('alerts');
-  assert.equal(await submit(), '[:check-forecast :cover-plants :log]');
-  await selectExample('observe');
-  assert.equal(await submit(), '[[(swap! counter inc) 7] 7]');
-  assert.equal(await submit('(observe (* 6 7))'), '[(* 6 7) 42]');
-  await selectExample('box');
-  assert.equal(await submit(), '[:box 42 :missing 42 42 42]');
-  await selectExample('debug'); await click('evaluate');
-  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Unknown fruit')`, true);
-  assert.match(await content('debug-stack'), /inspect-fruit/iu);
+  const expected = {
+    dispatch: '[[:night "N7" ["Bath" "Cardiff" 2] ["Asha" ["Ren" "Sol"]]] [:shuttle "standby" ["York" "Leeds" 1] ["Kit" []]]]',
+    edges: '[[10 12 11] 22]',
+    transfer: '[{:moved 4 :waiting 0} {:moved 3 :waiting 2} [3 12]]',
+    collision: '[:raise-shields :sample-dust :coast]',
+    probe: '{:price 14 :stock 2 :steps [[(swap! stock dec) 2] [(* left 7) 14]]}',
+    interval: '[8 [8 12 15]]',
+    greenhouse: '{:low 15 :high 22 :swing 7}',
+    query: '[["ice" "night sky"] "/track" "?tag=ice&tag=night+sky&count=2" "#north"]',
+  };
+  for (const [id, value] of Object.entries(expected)) {
+    await selectExample(id);
+    assert.equal(await submit(), value, id);
+  }
+  await selectExample('invoice');
+  assert.equal(await js(byId('mode') + '.value'), 'hir');
+  await click('evaluate');
+  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);
+  for (const [name, local] of [['price-line', /quantity.* = 3/iu], ['subtotal', /paid.* = 36/iu], ['invoice', /order/iu]]) {
+    await js(`{
+      const select = document.getElementById('debug-frame');
+      select.value = [...select.options].find(o => o.textContent.includes(${JSON.stringify(name)})).value;
+      select.dispatchEvent(new Event('change'));
+    }`);
+    assert.match(await content('debug-form'), /examples\/invoice\.clj:\d+:\d+/u);
+    assert.match(await content('debug-locals'), local);
+  }
   await abortToRepl();
   await submit('(def cleanup-count 0)');
-  await setSource('(try (inspect-fruit :pear) (finally (def cleanup-count (inc cleanup-count))))');
+  await setSource('(try (invoice {:id 1 :lines [[:cable 3]]} {}) (finally (def cleanup-count (inc cleanup-count))))');
   await click('evaluate');
-  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Unknown fruit')`, true);
+  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);
   await abortToRepl();
   assert.equal(await submit('cleanup-count'), '1');
-  assert.equal(await submit('(call-tally)'), '{:plum 17}');
+  assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
   // Sessions saved by the first worksheet included the label in the stored text.
   const {identifier} = await run('Page.addScriptToEvaluateOnNewDocument', {source: `(() => {
     const key = 'miricl.miriclj.sessions.v1';
@@ -169,14 +178,34 @@ try {
   await run('Page.reload', {ignoreCache: true});
   await until("document.querySelector('#resume')?.disabled === false");
   await run('Page.removeScriptToEvaluateOnNewDocument', {identifier});
-  assert.match(await content('history'), /call-tally/u);
-  assert.equal(await lastEntry('.result'), '{:plum 17}');
+  assert.match(await content('history'), /refund/u);
+  assert.equal(await lastEntry('.result'), '{:cash 0 :hotel 8 :audit :frozen}');
   await click('resume');
   await until("document.querySelector('#evaluate')?.disabled === false");
-  assert.equal(await submit('(call-tally)'), '{:plum 17}');
+  assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
   await run('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, mobile: true, deviceScaleFactor: 1});
   assert.equal(await submit('(.get (.-searchParams (js/URL. "https://example.test/?fruit=pear")) "fruit")'), '"pear"');
   assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true);
+  if (server) {
+    // Serve the packaged worksheet directly from its Clojure WASI component.
+    const host = await startHost('wasmtime', path.resolve(target, 'miriclj-repl.wasm'), 'dev-server+repl-bridge', path.resolve(target));
+    let terminal;
+    try {
+      await run('Page.navigate', {url: `http://127.0.0.1:${testPorts.http}/index.html?dev=${testPorts.websocket}`});
+      await until('document.querySelector("#evaluate")?.disabled === false');
+      terminal = await connectTerminal();
+      await waitFor(() => terminal.output.endsWith('user=> '), 'Clojure bridge prompt');
+      assert.match(await terminal.send('(def n (atom 0)) (swap! n inc) (mapv', '... '), /1\r?\n/u);
+      assert.match(await terminal.send(' inc [8 9])', 'user=> '), /\[9 10\]/u);
+      assert.equal(await submit('@n'), '1');
+      assert.match(await terminal.send('(missing-bridge-var)', 'user=> '), /Error:.*missing-bridge-var/u);
+      await terminal.send('(ns bridge-demo)', 'bridge-demo=> ');
+      await until('document.querySelector("#namespace").textContent === "bridge-demo"');
+      await submit('(def labels ["ice" "fog"])');
+      assert.match(await terminal.send('{:labels labels}', 'bridge-demo=> '), /\{:labels \["ice" "fog"\]\}/u);
+      console.log('Clojure WASI bridge passed shared Vars, namespace, multiline forms, printing and recovery.');
+    } finally {terminal?.socket.destroy(); await host.close();}
+  }
   assert.deepEqual(failedAssets, []); assert.deepEqual(exceptions, []);
   console.log('Native worksheet, editable examples, live Vars, debugger recovery, session replay and mobile layout passed.');
 } finally {

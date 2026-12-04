@@ -122,7 +122,7 @@
        (bundle (alexandria:read-file-into-byte-vector (merge-pathnames "build/miriclj/miriclj-portable.wasm" root)))
        (source (alexandria:read-file-into-byte-vector (merge-pathnames "miriclj/wasi-repl.lisp" root)))
        (bytes (repl-application-component (alexandria:read-file-into-byte-vector command)
-                                          (miriclj-wasi-program bundle source)))
+                                          (miriclj-wasi-program bundle source) :prompt "user=> "))
        (output (merge-pathnames "build/miriclj/miriclj-repl.wasm" root))
        (download (merge-pathnames "build/miriclj/site/miriclj-repl.wasm" root)))
   (with-open-file (stream output :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))

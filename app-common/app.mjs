@@ -63,7 +63,7 @@ function controls() {
   $('#resume').disabled = !ready || busy;
   $('#resume-bar').hidden = !viewing;
   $('#entry-count').textContent = `${current.entries.length} input${current.entries.length === 1 ? '' : 's'}`;
-  $('#empty').hidden = current.entries.length > 0;
+  if ($('#empty')) $('#empty').hidden = current.entries.length > 0;
   if ($('#stop')) $('#stop').disabled = !busy;
   if ($('#clear')) $('#clear').disabled = busy;
 }

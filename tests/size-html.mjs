@@ -146,10 +146,11 @@ try {
   }
   const miricljSite = path.join(directory, 'build/miriclj/site');
   fs.mkdirSync(miricljSite, {recursive: true});
-  const languageAssets = ['index.html', 'miriclj-image.wasm.gz'];
+  const languageAssets = ['index.html', 'examples/dispatch.clj', 'miriclj-image.wasm.gz'];
+  fs.mkdirSync(path.join(miricljSite, 'examples'));
+  fs.writeFileSync(path.join(miricljSite, 'examples/dispatch.clj'), '(inc 41)');
   fs.writeFileSync(path.join(miricljSite, 'index.html'), '<p>miriclj</p>');
-  for (const asset of languageAssets.slice(1))
-    fs.writeFileSync(path.join(miricljSite, asset), gzipSync(repeatedSections));
+  fs.writeFileSync(path.join(miricljSite, 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));
   const wasiArtifact = 'build/miriclj/site/miriclj-repl.wasm';
   const wasiCommand = path.join(directory, wasiArtifact);
   fs.writeFileSync(wasiCommand, Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
@@ -159,7 +160,7 @@ try {
     commit: hostile, runURL: 'https://example.com/run?a=1&b=2'});
   checkMeasurements(report, directory);
   const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
-  assert.deepEqual(new Set(miriclj.files.map(file => path.basename(file.file))),
+  assert.deepEqual(new Set(miriclj.files.map(file => path.relative('build/miriclj/site', file.file))),
     new Set([...languageAssets, 'build.json']));
   const wasi = report.artifacts.find(artifact => artifact.file === wasiArtifact);
   assert.equal(wasi.kind, 'wasm');
