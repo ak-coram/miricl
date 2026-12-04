@@ -17,16 +17,25 @@
   #@(call $symbol-index-set (global.get $value-bindings)
     (call $value-n (local.get $binding)) (local.get $binding)))
 
+(defun symbol-global-constant-wat (constant)
+  ;; Callers establish SYMBOLP. A checked writer can immediately reuse
+  ;; this global location after resolving the nearest dynamic override.
+  (runtime-wat-sequence
+    #@(if (ref.is_null (local.get $x)) (then ,constant))
+    #@(local.set $symbol (ref.cast (ref $obj) (local.get $x)))
+    #@(local.set $id (struct.get $obj $n (local.get $symbol)))
+    #@(if (i32.or (i32.le_u (local.get $id) (i32.const 1))
+                  (ref.eq (struct.get $obj $b (local.get $symbol)) (global.get $keyword-package)))
+      (then ,constant))
+    #@(local.set $global-binding (call $global-binding (local.get $id)))
+    #@(if (i32.eqz (ref.is_null (local.get $global-binding)))
+      (then (if (i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $global-binding)))) (i32.const 3))
+        (then ,constant))))))
+
 (define-runtime-function $constant-symbol-p (($x :nullable-object)) (i32)
-  (:locals ($binding :nullable-object) ($id i32))
-  ;; Callers establish SYMBOLP. Return for NIL/T before reading a symbol's home.
-  #@(if (i32.le_u (local.tee $id (call $id (local.get $x))) (i32.const 1))
-    (then (return (i32.const 1))))
-  #@(if (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (local.get $x))) (global.get $keyword-package))
-    (then (return (i32.const 1))))
-  #@(local.set $binding (call $global-binding (local.get $id)))
-  #@(if (ref.is_null (local.get $binding)) (then (return (i32.const 0))))
-  #@(i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 3)))
+  (:locals ($id i32) ($symbol (ref $obj)) ($global-binding :nullable-object))
+  (symbol-global-constant-wat '(return (i32.const 1)))
+  #@(i32.const 0))
 
 (define-runtime-function $define-constant (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   #@(call $require-symbol (local.get $name))
@@ -35,7 +44,7 @@
       ,(wat-fail-when #@(i32.eqz (call $eql (call $symbol-value (local.get $name)) (local.get $value))) :malformed-form))
     (else
       (drop (call $set-symbol-value (local.get $name) (local.get $value)))
-      (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (call $value-binding (local.get $name)))) (i32.const 3))))
+      (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (call $value-binding (call $id (local.get $name))))) (i32.const 3))))
   #@(call $clear-values)
   #@(local.get $name))
 
@@ -51,96 +60,107 @@
   #@(array.fill $objects (global.get $binding-cache-cells) (i32.const 0) (ref.null eq) (i32.const 32)))
 
 ;; A binding's cell n=1 means unbound; NIL is an ordinary bound value.
-(define-runtime-function $value-binding (($x :nullable-object)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($id i32) ($slot i32))
+(defun value-binding-lookup-wat (global-binding)
+  (runtime-wat-sequence
+    ;; Binding spines are immutable. Cache cells, including absent dynamic
+    ;; bindings, while the environment or a validated extension remains active.
+    ;; Writes and MAKUNBOUND inspect the cell; global bindings are never cached.
+    #@(if (ref.is_null (global.get $dynamic-variables))
+      (then (return ,global-binding)))
+    ;; The newest binding is already a constant-time lookup. In particular,
+    ;; reading a freshly rebound special need not evict the caller's cache.
+    #@(local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (global.get $dynamic-variables))))
+    #@(if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
+      (then (return (local.get $binding))))
+    ;; A single extension preserves every cached lookup except its new head,
+    ;; which was handled above. Method contexts can then reuse the caller's
+    ;; cache without flushing it on entry and again on return.
+    #@(if (i32.eqz (ref.eq (global.get $dynamic-variables) (global.get $binding-cache-environment)))
+      (then
+        (if (i32.eqz (ref.eq (struct.get $cons $cdr (ref.cast (ref $cons) (global.get $dynamic-variables)))
+              (global.get $binding-cache-environment)))
+          (then
+            (array.fill $digits (global.get $binding-cache-ids) (i32.const 0) (i32.const -1) (i32.const 32))
+            (array.fill $objects (global.get $binding-cache-cells) (i32.const 0) (ref.null eq) (i32.const 32))
+            (global.set $binding-cache-environment (global.get $dynamic-variables))))))
+    #@(local.set $slot (i32.and (local.get $id) (i32.const 31)))
+    #@(if (i32.eq (array.get $digits (global.get $binding-cache-ids) (local.get $slot)) (local.get $id))
+      (then (local.set $binding (array.get $objects (global.get $binding-cache-cells) (local.get $slot))))
+      (else
+        (local.set $binding (call $find (global.get $dynamic-variables) (local.get $id)))
+        (array.set $digits (global.get $binding-cache-ids) (local.get $slot) (local.get $id))
+        (array.set $objects (global.get $binding-cache-cells) (local.get $slot) (local.get $binding))))
+    #@(if (ref.is_null (local.get $binding))
+        (then (local.set $binding ,global-binding)))
+    #@(local.get $binding)))
+
+(define-runtime-function $value-binding (($id i32)) (:nullable-object)
+  (:locals ($binding :nullable-object) ($slot i32))
+  (value-binding-lookup-wat '(call $global-binding (local.get $id))))
+
+(define-runtime-function $checked-write-binding (($x :nullable-object)) (:nullable-object)
+  (:locals ($id i32) ($symbol (ref $obj)) ($binding :nullable-object) ($slot i32) ($global-binding :nullable-object))
   #@(call $require-symbol (local.get $x))
-  #@(local.set $id (call $id (local.get $x)))
-  ;; Binding spines are immutable. Cache cells, including absent dynamic
-  ;; bindings, while the environment or a validated extension remains active.
-  ;; Writes and MAKUNBOUND inspect the cell; global bindings are never cached.
-  #@(if (ref.is_null (global.get $dynamic-variables))
-    (then (return (call $global-binding (local.get $id)))))
-  ;; The newest binding is already a constant-time lookup. In particular,
-  ;; reading a freshly rebound special need not evict the caller's cache.
-  #@(local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (global.get $dynamic-variables))))
-  #@(if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
-    (then (return (local.get $binding))))
-  ;; A single extension preserves every cached lookup except its new head,
-  ;; which was handled above. Method contexts can then reuse the caller's
-  ;; cache without flushing it on entry and again on return.
-  #@(if (i32.eqz (ref.eq (global.get $dynamic-variables) (global.get $binding-cache-environment)))
-    (then
-      (if (i32.eqz (ref.eq (struct.get $cons $cdr (ref.cast (ref $cons) (global.get $dynamic-variables)))
-            (global.get $binding-cache-environment)))
-        (then
-          (array.fill $digits (global.get $binding-cache-ids) (i32.const 0) (i32.const -1) (i32.const 32))
-          (array.fill $objects (global.get $binding-cache-cells) (i32.const 0) (ref.null eq) (i32.const 32))
-          (global.set $binding-cache-environment (global.get $dynamic-variables))))))
-  #@(local.set $slot (i32.and (local.get $id) (i32.const 31)))
-  #@(if (i32.eq (array.get $digits (global.get $binding-cache-ids) (local.get $slot)) (local.get $id))
-    (then (local.set $binding (array.get $objects (global.get $binding-cache-cells) (local.get $slot))))
-    (else
-      (local.set $binding (call $find (global.get $dynamic-variables) (local.get $id)))
-      (array.set $digits (global.get $binding-cache-ids) (local.get $slot) (local.get $id))
-      (array.set $objects (global.get $binding-cache-cells) (local.get $slot) (local.get $binding))))
-  #@(if (ref.is_null (local.get $binding))
-      (then (local.set $binding (call $global-binding (local.get $id)))))
-  #@(local.get $binding))
+  (symbol-global-constant-wat (wat-fail :malformed-form))
+  ;; *PACKAGE* has a separate current binding. The writer handles it below.
+  #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '*package*)))
+    (then (return (ref.null eq))))
+  (value-binding-lookup-wat '(local.get $global-binding)))
+
+(defun symbol-read-binding-wat (self package)
+  ;; Testing NIL first leaves a real symbol header on the ordinary path.
+  ;; The symbol ID and home are valid for this single lookup.
+  (runtime-wat-sequence
+    #@(if (ref.is_null (local.get $x)) (then (return ,self)))
+    #@(call $require-symbol (local.get $x))
+    #@(local.set $symbol (ref.cast (ref $obj) (local.get $x)))
+    #@(local.set $id (struct.get $obj $n (local.get $symbol)))
+    #@(if (i32.or (i32.le_u (local.get $id) (i32.const 1))
+                  (ref.eq (struct.get $obj $b (local.get $symbol)) (global.get $keyword-package)))
+        (then (return ,self)))
+    #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '*package*)))
+        (then (return ,package)))
+    #@(local.set $binding (call $value-binding (local.get $id)))))
 
 (define-runtime-function $boundp (($x :nullable-object)) (i32)
-  (:locals ($binding :nullable-object))
-  #@(call $require-symbol (local.get $x))
-  #@(if (i32.or (i32.le_u (call $id (local.get $x)) (i32.const 1)) (call $keywordp (local.get $x)))
-      (then (return (i32.const 1))))
-  #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
-      (then (return (if (result i32) (ref.is_null (global.get $dynamic-package))
+  (:locals ($symbol (ref $obj)) ($id i32) ($binding :nullable-object))
+  (symbol-read-binding-wat '(i32.const 1)
+    '(if (result i32) (ref.is_null (global.get $dynamic-package))
         (then (global.get $package-bound))
-        (else (i32.eqz (call $cell-state (call $car (global.get $dynamic-package)))))))))
-  #@(local.set $binding (call $value-binding (local.get $x)))
+        (else (i32.eqz (call $cell-state (call $car (global.get $dynamic-package)))))))
   #@(if (ref.is_null (local.get $binding)) (then (return (i32.const 0))))
   #@(i32.ne (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 1)))
 
 (define-runtime-function $symbol-value (($x :nullable-object)) (:nullable-object)
-  (:locals ($binding :nullable-object))
-  #@(call $require-symbol (local.get $x))
-  #@(if (i32.or (i32.le_u (call $id (local.get $x)) (i32.const 1)) (call $keywordp (local.get $x)))
-      (then (return (local.get $x))))
-  #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
-      (then (return (call $active-package))))
-  ;; Find the dynamic/global cell once; BOUNDP followed by VALUE-BINDING
-  ;; repeated the same environment traversal for every special-variable read.
-  #@(local.set $binding (call $value-binding (local.get $x)))
-  #@(if (ref.is_null (local.get $binding))
-    (then (return (call $unbound-value (local.get $x)))))
-  #@(if (i32.eq (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 1))
-    (then (return (call $unbound-value (local.get $x)))))
-  #@(call $binding-value (local.get $binding)))
+  (:locals ($symbol (ref $obj)) ($id i32) ($binding :nullable-object) ($cell (ref $vector)))
+  (symbol-read-binding-wat '(local.get $x) '(call $active-package))
+  #@(if (ref.is_null (local.get $binding)) (then (return (call $unbound-value (local.get $x)))))
+  #@(local.set $cell (call $vector-data (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
+  #@(if (i32.eq (call $cell-header-state (array.get $vector (local.get $cell) (i32.const 0))) (i32.const 1))
+      (then (return (call $unbound-value (local.get $x)))))
+  #@(array.get $vector (local.get $cell) (i32.const 1)))
 
 (define-runtime-function $set-symbol-value (($x :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object))
-  #@(call $check-variable (local.get $x))
-  #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
+  #@(local.set $binding (call $checked-write-binding (local.get $x)))
+  #@(if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $x))) (i32.const ,(runtime-symbol-id '*package*)))
       (then (call $set-current-package (call $require-package (local.get $value))) (return (local.get $value))))
-  #@(local.set $binding (call $value-binding (local.get $x)))
   #@(if (ref.is_null (local.get $binding))
       (then (global.set $variables (call $bind (global.get $variables) (local.get $x) (local.get $value)))
             (call $register-global-binding (call $car (global.get $variables))))
       (else (call $check-type (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
-            (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0))
-            (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (local.get $value))))
+            (call $store-cell (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0) (local.get $value))))
   #@(local.get $value))
 
 (define-runtime-function $makunbound (($x :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object))
-  #@(call $check-variable (local.get $x))
-  #@(if (i32.eq (call $id (local.get $x)) (i32.const ,(runtime-symbol-id '*package*)))
+  #@(local.set $binding (call $checked-write-binding (local.get $x)))
+  #@(if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $x))) (i32.const ,(runtime-symbol-id '*package*)))
       (then (if (ref.is_null (global.get $dynamic-package)) (then (global.set $package-bound (i32.const 0)))
                 (else (call $set-cell-state (call $car (global.get $dynamic-package)) (i32.const 1))))
             (return (local.get $x))))
-  #@(local.set $binding (call $value-binding (local.get $x)))
   #@(if (i32.eqz (ref.is_null (local.get $binding)))
-      (then (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 1))
-            (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (ref.null eq))))
+      (then (call $store-cell (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 1) (ref.null eq))))
   #@(local.get $x))
 
 (define-runtime-function $symbol-plist (($x :nullable-object)) (:nullable-object)
@@ -858,7 +878,7 @@
   #@(global $binding-cache-cells (ref $objects) (array.new_default $objects (i32.const 32)))
   #@(global $unbound-symbol (mut i32) (i32.const 0))
   #@(func (export "unbound-symbol") (result i32) (global.get $unbound-symbol))
-  ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($value-binding) ($boundp) ($symbol-value)
+  ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($checked-write-binding) ($value-binding) ($boundp) ($symbol-value)
   ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)

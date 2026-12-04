@@ -2657,8 +2657,8 @@ try {
   evaluate(`(js:define-import soundness-next-packet-mutate ("soundness-next-packet" "mutate") () :void)
     (values)`);
   const threads = vm.vm;
-  for (const call of nativePacketCalls) {
-    interruptedPacket = packets.wide(...originalOperands);
+  const callAcrossPacketInterrupt = (call, function_, packet) => {
+    interruptedPacket = packet;
     const before = interruptCount;
     evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
                      (thread (funcall primitive 0 nil nil)))
@@ -2670,8 +2670,8 @@ try {
     threads['thread-enter'](0);
     threads['thread-main-state'](0);
     threads['thread-active'].value = 1;
-    let escaped;
-    try { escaped = call(nextGeneric, interruptedPacket); }
+    let result;
+    try { result = call(function_, interruptedPacket); }
     finally {
       threads['thread-active'].value = 0;
       threads['thread-save']();
@@ -2679,10 +2679,27 @@ try {
     }
     assert.equal(interruptCount, before + 1, 'Packet application services the pending interrupt.');
     assert.equal(vm.vm['native-argument'](interruptedPacket, 0), changedClass);
+    return result;
+  };
+  for (const call of nativePacketCalls) {
+    const escaped = callAcrossPacketInterrupt(call, nextGeneric, packets.wide(...originalOperands));
     const values = vm.vm['native-call'](null, escaped, packets.empty());
     assert.deepEqual(vm.javascript.list(values, value => value),
       [originalFirst, null, ...originalOperands.slice(2, 5), null],
       'Live dispatch and escaped CALL-NEXT-METHOD read the admitted snapshot across the entry interrupt.');
+  }
+  // Ranked setters may consume a small packet directly. An entry interrupt
+  // can replace both value and array slots before the store commits.
+  const rankSetter = packetFunction("#'(setf aref)");
+  const rankReader = packetFunction("#'aref");
+  const rankArray = rank1Value("(make-array '(2 3 4) :initial-element :unchanged)");
+  for (const [index, call] of nativePacketCalls.entries()) {
+    const stored = vm.vm['native-int64'](BigInt(17 + index));
+    const operands = [stored, rankArray, 1, 2, 3];
+    const packet = vm.vm['native-arguments'](operands.length);
+    operands.forEach((value, i) => packets.set(packet, i, value));
+    assert.equal(callAcrossPacketInterrupt(call, rankSetter, packet), stored);
+    assert.equal(vm.vm['native-call4'](rankReader, rankArray, 1, 2, 3), stored);
   }
   console.log('Soundness: native ingress snapshots foreign raw slots before retaining escaped next-method calls.');
 

@@ -97,6 +97,13 @@
   #@(array.set $vector (call $vector-data (local.get $cell)) (i32.const 0)
     (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state)))))
 
+(define-runtime-function $store-cell (($cell :nullable-object) ($state i32) ($value :nullable-object)) ()
+  (:locals ($data (ref $vector)))
+  #@(local.set $data (call $vector-data (local.get $cell)))
+  #@(array.set $vector (local.get $data) (i32.const 0)
+    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))))
+  #@(array.set $vector (local.get $data) (i32.const 1) (local.get $value)))
+
 (define-runtime-function $bind
     (($env :nullable-object) ($name :nullable-object) ($value :nullable-object))
     (:object)
@@ -144,8 +151,7 @@
       (then (call $check-type (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
             (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
                 (then
-                      (call $set-cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (local.get $value))
-                      (call $set-cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0)) (return)))))
+                      (call $store-cell (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))) (i32.const 0) (local.get $value)) (return)))))
   #@(drop (call $set-symbol-value (local.get $name) (local.get $value))))
 
 (define-runtime-function $declare-special
@@ -269,7 +275,7 @@
   #@(global $variables (mut (ref null eq)) (ref.null eq))
   ($find)
   ($environment-binding)
-  ($make-cell) ($cell-header-state) ($cell-state) ($cell-record-state) ($cell-p) ($require-cell) ($write-bound-cell) ($cell-value) ($set-cell-value) ($set-cell-state)
+  ($make-cell) ($cell-header-state) ($cell-state) ($cell-record-state) ($cell-p) ($require-cell) ($write-bound-cell) ($cell-value) ($set-cell-value) ($set-cell-state) ($store-cell)
   ($bind)
   ($binding-value)
   ($lookup)

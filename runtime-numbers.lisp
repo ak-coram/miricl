@@ -770,6 +770,52 @@
   #@(ref.i31 (i32.const 0))
   #@(call $radix30-box (local.get $u) (local.get $nb) (i32.const 1) (i32.const 0)))
 
+(define-runtime-function $division-head (($digits :digits) ($end i32) ($start i32)) (i64)
+  (:locals ($head i64))
+  ;; Three or four aligned, validated limbs. The largest head fits u64.
+  #@(loop $next
+    (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+    (local.set $head (i64.or (i64.shl (local.get $head) (i64.const 15))
+      (i64.extend_i32_u (array.get $digits (local.get $digits) (local.get $end)))))
+    (br_if $next (i32.gt_u (local.get $end) (local.get $start))))
+  #@(local.get $head))
+
+(define-runtime-function $single-limb-quotient
+    (($a :digits) ($b :digits) ($na i32) ($nb i32)) (i32)
+  (:locals ($start i32) ($x i64) ($y i64) ($q i64))
+  #@(if (i32.or (i32.lt_u (local.get $na) (i32.const 4))
+                (i32.gt_u (i32.sub (local.get $na) (local.get $nb)) (i32.const 1)))
+    (then (return (i32.const 0))))
+  #@(local.set $start (i32.sub (local.get $na) (i32.const 4)))
+  #@(local.set $x (call $division-head (local.get $a) (local.get $na) (local.get $start)))
+  #@(local.set $y (call $division-head (local.get $b) (local.get $nb) (local.get $start)))
+  ;; In units of the common discarded suffix, A is in [X,X+1) and B
+  ;; in [Y,Y+1). For Q=floor(X/Y), A < X+1 <= (Q+1)Y. If X-QY >= Q,
+  ;; then QB <= A also. Ambiguous estimates return to ordinary division.
+  #@(local.set $q (i64.div_u (local.get $x) (local.get $y)))
+  #@(if (i32.or (i64.gt_u (local.get $q) (i64.const 32767))
+                (i64.lt_u (i64.sub (local.get $x) (i64.mul (local.get $q) (local.get $y)))
+                          (local.get $q)))
+    (then (return (i32.const 0))))
+  #@(i32.wrap_i64 (local.get $q)))
+
+(define-runtime-function $single-limb-remainder (($a :digits) ($b :digits) ($q i32)) (:object)
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($digits :digits) ($i i32) ($carry i32) ($difference i32))
+  ;; The exact remainder is below B, so the low NB limbs suffice even
+  ;; when A has an extra high limb. The signed difference fits i32:
+  ;; its carry is in [-Q,0], and Q and each input limb are at most 32767.
+  #@(local.set $digits (array.new_default $digits (array.len (local.get $b))))
+  (wat-limb-loop #@(array.len (local.get $b)) #@(block
+    (local.set $difference (i32.sub
+      (i32.add (local.get $carry) (array.get $digits (local.get $a) (local.get $i)))
+      (i32.mul (local.get $q) (array.get $digits (local.get $b) (local.get $i)))))
+    (array.set $digits (local.get $digits) (local.get $i)
+      (i32.and (local.get $difference) (i32.const 32767)))
+    (local.set $carry (i32.shr_s (local.get $difference) (i32.const 15)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+  #@(return_call $integer (i32.const 1) (local.get $digits)))
+
 (define-runtime-function $idiv-magnitudes
     (($a :object) ($b :object) ($quotient i32))
     (:object :object)
@@ -790,11 +836,18 @@
                 (else (ref.i31 (i32.const 0))))
               (call $uint64 (i64.rem_u (local.get $av) (local.get $bv))))))
   #@(block $narrow-remainder
-    (br_if $narrow-remainder (local.get $quotient))
     (br_if $narrow-remainder (i32.or (call $scalar-integer-p (local.get $a))
                                    (call $scalar-integer-p (local.get $b))))
     (local.set $i (call $radix30-bignum-length (local.get $a)))
     (local.set $n (call $radix30-bignum-length (local.get $b)))
+    (local.set $u (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $a)))))
+    (local.set $v (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $b)))))
+    (local.set $trial (call $single-limb-quotient (local.get $u) (local.get $v) (local.get $i) (local.get $n)))
+    (if (local.get $trial)
+      (then (return
+        (ref.i31 (select (local.get $trial) (i32.const 0) (local.get $quotient)))
+        (call $single-limb-remainder (local.get $u) (local.get $v) (local.get $trial)))))
+    (br_if $narrow-remainder (local.get $quotient))
     ;; A greater canonical limb count proves a greater magnitude. The
     ;; divisor limit and 2:1 ratio bound scratch and long-division work.
     (br_if $narrow-remainder
@@ -969,6 +1022,7 @@
   ($radix30-bignum-length) ($radix30-pack) ($radix30-box) ($radix28-pack) ($radix28-multiply) ($radix30-multiply)
   ($radix30-normalize) ($radix30-remainder)
   ($imul)
+  ($division-head) ($single-limb-quotient) ($single-limb-remainder)
   ($idiv-magnitudes) ($idiv) ($irem-magnitude)
   ($quotient)
   ($gcd))

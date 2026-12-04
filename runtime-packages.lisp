@@ -20,8 +20,7 @@
     (($p :nullable-object))
     ()
   #@(if (ref.is_null (global.get $dynamic-package)) (then (global.set $current-package (local.get $p)) (global.set $package-bound (i32.const 1)))
-      (else (call $set-cell-state (call $car (global.get $dynamic-package)) (i32.const 0))
-            (call $set-cell-value (call $car (global.get $dynamic-package)) (local.get $p)))))
+      (else (call $store-cell (call $car (global.get $dynamic-package)) (i32.const 0) (local.get $p)))))
 
 (define-runtime-function $activate-bindings
     (($env :nullable-object) ($stop :nullable-object))

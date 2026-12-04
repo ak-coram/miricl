@@ -383,11 +383,18 @@
         (return_call $body (local.get $args) (local.get $env) (struct.get $obj $c (ref.cast (ref $obj) (local.get $name))))
   ))
 
-;; APPLY has snapshotted a foreign packet and installed its frame before
-;; reaching the resolved builtin. Inspect the live slots after the checkpoint.
+(defun array-packet-access-wat ()
+  '(call $native-fixed-array-result (local.get $id) (local.get $array) (local.get $i) (local.get $j)
+    (local.get $k) (local.get $rank) (local.get $value) (local.get $write)))
+
 (define-runtime-function $array-packet-result
-    (($name :nullable-object) ($code i32) ($packet (ref $objects))) (:nullable-object i32)
-  (:locals ($write i32) ($id i32) ($rank i32) ($k :nullable-object) ($value :nullable-object))
+    (($name :nullable-object) ($code i32) ($packet (ref $objects)) ($raw i32)) (:nullable-object i32)
+  (:locals ($write i32) ($id i32) ($rank i32) ($array :nullable-object) ($i :nullable-object)
+           ($j :nullable-object) ($k :nullable-object) ($value :nullable-object)
+           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
+           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
+           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32) ($backtrace-depth i32)
+           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $write (i32.lt_s (local.get $code) (i32.const 0)))
@@ -397,16 +404,29 @@
       (local.get $write)) (i32.const 1)))
     (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects (global.get $canonical-builtin-functions)
       (i32.add (i32.shl (local.get $id) (i32.const 1)) (local.get $write))))))
-    (call $native-validate-packet (local.get $packet))
-    (if (local.get $write)
-      (then (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))))
-    (if (i32.eq (local.get $rank) (i32.const 3))
-      (then (local.set $k (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 3))))))
-    (return_call $native-fixed-array-result (local.get $id)
-      (array.get $objects (local.get $packet) (local.get $write))
-      (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 1)))
-      (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 2)))
-      (local.get $k) (local.get $rank) (local.get $value) (local.get $write)))
+    (if (local.get $write) (then (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))))
+    (local.set $array (array.get $objects (local.get $packet) (local.get $write)))
+    (local.set $i (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 1))))
+    (local.set $j (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 2))))
+    (local.set $k (if (result (ref null eq)) (i32.eq (local.get $rank) (i32.const 3))
+      (then (array.get $objects (local.get $packet) (i32.add (local.get $write) (i32.const 3))))
+      (else (ref.i31 (i32.const 0)))))
+    (if (i32.eqz (call $native-ranked-arguments-p (local.get $array) (local.get $i) (local.get $j)
+          (local.get $k) (local.get $value)))
+      (then (br_if $miss (local.get $raw)) (call $native-validate-packet (local.get $packet))))
+    (if (i32.eqz (local.get $raw)) (then (return ,(array-packet-access-wat))))
+    ;; These slots are admitted and live in locals. Debit the raw application's
+    ;; entry only when it cannot service. The ordinary frame owns any errors.
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    (return ,(wat-apply-frame
+      #@(block $done (result (ref null eq))
+        ,(array-packet-access-wat)
+        (br_if $done) (drop)
+        ;; On a miss no callback or service has occurred. Snapshot before
+        ;; entering the general dispatcher, which may retain slots or yield.
+        (call $apply1 (local.get $name) ,(native-object
+          '(call $native-ingress-arguments (extern.convert_any (local.get $packet)))))))
+      (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
 (define-runtime-function $apply1
@@ -464,11 +484,10 @@
   #@(if (ref.test (ref $objects) (local.get $args))
     (then
       ,(wat-integer-branch '(local.get $code)
-        (append (mapcar (lambda (name) (1+ (runtime-symbol-id name))) (fixed-array-operations nil))
-                (mapcar (lambda (name) (- -1 (runtime-symbol-id name))) (fixed-array-operations t)))
+        (append (fixed-array-codes nil) (fixed-array-codes t))
         (wat-fragment #@(block $array-miss
           (call $array-packet-result (local.get $name) (local.get $code)
-            (ref.cast (ref $objects) (local.get $args)))
+            (ref.cast (ref $objects) (local.get $args)) (i32.const 0))
           (i32.eqz) (br_if $array-miss)
           (return))))
       (block $bit-packet-miss

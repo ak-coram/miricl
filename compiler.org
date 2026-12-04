@@ -1006,9 +1006,19 @@ false for an out-of-range axis. List calls use the same calculation after
 checking arity and the subscript list. Other ranks and non-scalar integers
 use the general subscript worker.
 
-After the operation's entry checkpoint, the fixed dispatcher checks the
-actual callable against the canonical builtin. Packet calls inspect the
-validated snapshot in the application frame. Owned arrays use their checked
+For fixed calls, a physical array header and immediate or boxed scalar
+integer subscripts establish the operand representation checks. Position
+calculation checks each boxed integer's layout before using its value.
+Setters also validate the new value. This path requires the actual
+canonical builtin. A standard
+call debits its entry checkpoint directly when service cannot run. A
+call through an evaluated function checks the callable after its entry
+checkpoint. A small argument packet can supply admitted slots directly
+to the same worker inside the ordinary application frame. When service
+is due, packet calls snapshot the validated slots before polling. A
+layout miss resumes ordinary dispatch with an owned snapshot.
+
+Owned arrays use their checked
 logical extent to validate the current, kind-matched backing. Bit operations
 also check the element kind and SBIT requires a simple array. The access
 reserves bounded scheduler work before using the backing and retains the
@@ -1161,7 +1171,11 @@ elements and charge their physical byte count. Other element types,
 materialization and file growth use the ordinary stream operations.
 
 WRITE-SEQUENCE, WRITE-STRING and WRITE-LINE append a checked character
-range directly to an open string output stream's owned buffer. A range
+range directly to an open string output stream's owned buffer. A compiled
+two-argument call can pass its sequence and explicit stream directly to
+this writer. The runtime verifies the captured standard function and
+preserves the call and application checkpoints, backtrace frame and
+dynamic cleanup. A range
 that fits both the current buffer and the work allowance can be checked
 and committed together. Longer writes validate the selected characters
 before publishing the first strip. Each subsequent append reads the live
@@ -1723,6 +1737,14 @@ only when requested. Long division still estimates and corrects trial
 digits to compute the remainder. GCD requests only the remainder for
 each Euclidean step.
 
+For bignums of equal or adjacent widths, the worker can prove that the
+quotient fits one base-2^15 digit. It validates both magnitudes and
+uses aligned leading digits to bound the quotient for every possible
+value of the discarded suffixes. When those bounds establish an exact
+positive quotient, a single scheduled pass subtracts its product with
+the divisor from the dividend and normalizes the remainder. Both result
+demands use this path. An inconclusive estimate uses ordinary division.
+
 When only the remainder is needed and both bignums meet the width
 bounds, the worker uses the same checked base-2^30 packing as integer
 multiplication. It applies normalized long division with i64 trial
@@ -1830,10 +1852,25 @@ Unresolved recursive groups and exhausted analysis keep their own workers.
 
 Static runtime output text can share UTF-8 data and write it directly.
 Eligible string construction can use those bytes while returning a fresh
-Lisp string. Dynamic binding lookup caches cells and absent dynamic names
-for the active persistent binding spine. It checks the newest binding
-independently and returns a live cell. A dynamic miss consults the current
-global binding.
+Lisp string.
+
+Compiled special-variable reads, =SYMBOL-VALUE= and =BOUNDP= resolve a
+symbol's current binding by ID after validating the symbol once. Dynamic
+lookup checks the newest binding and caches cells and absent names for the
+active persistent binding spine. A dynamic miss consults the current
+global binding. A value read checks the state and reads the value from
+the same cell vector. For an absent binding or unbound cell, =BOUNDP=
+returns false and a value read invokes the unbound-variable protocol
+with the original symbol.
+
+Special-variable assignment and =MAKUNBOUND= check the symbol's global
+binding for constant status. A dynamic binding takes precedence. On a
+dynamic miss, the writer uses the global binding it just checked. This
+lookup does not invoke Lisp or service a thread. Assignment checks the
+value against the binding's type before loading the destination cell, since a
+type predicate can run Lisp. The writer stores the cell state and value
+together. Interpreted lexical assignment and assignment to a dynamically
+bound =*PACKAGE*= use the same paired store.
 
 Linked scalar integer extraction shares its null check at the private
 helper entry before dispatching on the WasmGC integer representation.

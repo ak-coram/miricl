@@ -544,6 +544,38 @@
   #@(local.get $sequence))
 
 
+;; The two operands have passed CALL2 ingress and the call checkpoint.
+;; Select the ordinary APPLY envelope there, then use its checkpoint and
+;; protected frame around stream work, including any subsequent callbacks.
+(define-runtime-function $fixed-stream-write
+    (($name :nullable-object) ($id i32) ($sequence :nullable-object) ($stream :nullable-object)) (externref)
+  (:locals ($mode i32) ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
+           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
+           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32)
+           ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
+           ($result :nullable-object))
+  #@(if (global.get $thread-active)
+    (then (call $thread-checkpoint)
+      (if (i32.or (i32.ne (call $native-builtin-id (local.get $name)) (local.get $id))
+            (i32.eqz (ref.eq (local.get $name)
+              (array.get $objects (global.get $canonical-builtin-functions)
+                (i32.shl (local.get $id) (i32.const 1))))))
+        (then (local.set $result (call $apply0-ready (local.get $name)
+                (call $cons2 (local.get $sequence) (local.get $stream) (ref.null eq))))
+              (call $clear-values) (return (extern.convert_any (local.get $result)))))))
+  #@(local.set $mode
+    (if (result i32) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'write-sequence)))
+      (then (i32.const 1)) (else (select (i32.const 2) (i32.const 3)
+        (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'write-string)))))))
+  #@(drop ,(wat-apply-frame
+    #@(if (result (ref null eq)) (call $try-buffered-string-write
+          (local.get $sequence) (local.get $stream) (i32.const 0) (i32.const -1) (local.get $mode))
+        (then (local.get $sequence))
+        (else (call $stream-sequence-apply
+          (call $cons2 (local.get $sequence) (local.get $stream) (ref.null eq)) (local.get $mode))))))
+  #@(call $clear-values)
+  #@(extern.convert_any (local.get $result)))
+
 (define-runtime-section stream-sequence-runtime-wat ()
   #@(global $stream-sequence-functions (mut (ref null eq)) (ref.null eq))
   ($stream-sequence-function) ($stream-sequence-control-cl) ($stream-sequence-text-cl)
@@ -552,4 +584,4 @@
   ($stream-sequence-text-body) ($stream-sequence-text) ($stream-sequence-transfer)
   ($file-sequence) ($check-output-string) ($try-buffered-string-write) ($write-stream-sequence-leaf) ($stream-sequence-metadata)
   ($stream-sequence-metadata-primitive) ($stream-sequence-metadata-value)
-  ($write-stream-sequence) ($stream-sequence-apply))
+  ($write-stream-sequence) ($stream-sequence-apply) ($fixed-stream-write))
