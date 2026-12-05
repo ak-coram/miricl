@@ -846,6 +846,11 @@ if (mode === 'prepare') {
       (local $saved i32)
       local.get 0 local.get 1 local.set $saved
       i32.const 2 i32.add
+      local.get $saved)
+    (func (export "vector-inherited") (param i32 i32) (result i32 i32)
+      (local $saved i32)
+      local.get 0 local.get 1 local.set $saved
+      i32x4.splat i32x4.neg i32x4.extract_lane 1
       local.get $saved))`);
 } else if (mode === 'verify-linked-storage') {
   for (const path of [pathname, optimizedPath]) {
@@ -859,8 +864,24 @@ if (mode === 'prepare') {
     assert.deepEqual(entries.retain(1, value), [null, value]);
     assert.equal(entries.overwrite(19, 91), 91);
     assert.deepEqual(entries['consumes-inherited'](19, 91), [21, 91]);
+    assert.deepEqual(entries['vector-inherited'](19, 91), [-19, 91]);
   }
   console.log('Native module optimizer: linked storage preserves global identity, operand order, and exception-visible locals.');
+} else if (mode === 'prepare-linked-table') {
+  await fs.writeFile(pathname, `(module
+    (table (export "table") 1 funcref)
+    (global (mut i32) (i32.const 7))
+    (func $read (export "read") (result i32) global.get 0)
+    (func (export "set") (param i32) local.get 0 global.set 0)
+    (elem (i32.const 0) func $read))`);
+} else if (mode === 'verify-linked-table') {
+  for (const path of [pathname, optimizedPath]) {
+    const entries = new WebAssembly.Instance(new WebAssembly.Module(await fs.readFile(path))).exports;
+    assert.equal(entries.table.get(0), entries.read);
+    assert.equal(entries.read(), 7);
+    entries.set(53);
+    assert.equal(entries.table.get(0)(), 53);
+  }
 } else if (mode === 'prepare-linked-constants') {
   const constants = [
     ['integer', 'i32', 'i32.const 2147483647'],
@@ -978,7 +999,7 @@ if (mode === 'prepare') {
   for (const module of [original, compact]) {
     const entries = new WebAssembly.Instance(module).exports;
     for (const input of [-7, 0, 19, 2147483647]) {
-      assert.equal(entries.call(input), (input + 20) | 0);
+      assert.equal(entries.call(input), (input + 11 + 3 + 17) | 0);
       assert.equal(entries.tail(input), (input + 3) | 0);
     }
     assert.equal(entries.table.get(0)(), 77);

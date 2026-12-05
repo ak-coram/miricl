@@ -25,7 +25,9 @@ const core = browser + adapter;
 if (!terminal) {
   if (/\bimport\s*(?:\(\s*['"]\.{1,2}\/|[^;\n]*\bfrom\s*['"]\.{1,2}\/|['"]\.{1,2}\/)/u.test(core))
     throw new Error('The embedded adapter has an unbundled relative import.');
-  return core;
+  // Reserve full lines starting with //~ for developer notes in bundled sources.
+  // Leave their line terminators in place for diagnostics.
+  return core.replace(/^[ \t]*\/\/~ .*/gm, '');
 }
 let cli = (await read('repl.mjs')).replace(/^#!.*\n/, '').replace(/^import .*;\n/gm, '')
   .replace("const {startReplBridge} = await import('./repl-bridge.mjs');", '')

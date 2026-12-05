@@ -4,7 +4,7 @@ s.lines = s.lines.slice(i + 1);
 if (line.length + s.source.length > 1048576) throw new Error("REPL input exceeds 1 MiB.");
 try {
   if (this.readLine) {
-    // The guest language owns incomplete forms and prints its namespace prompt.
+    //~ The guest language owns incomplete forms and prints its namespace prompt.
     const result = await this.readLine(line.replace(/\r?\n$/u, ""), s.firstLine);
     s.firstLine = false;
     this.send(result.output, e);

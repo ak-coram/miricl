@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 2;
+const coreImageVersion = 13;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -24,43 +24,309 @@ const section = (bytes, name, payload) => {
   output.set(bytes); output.set(prefix, bytes.length); output.set(body, bytes.length + prefix.length);
   return output;
 };
-const graphImage = (vm, bytes, count, headers, columns) => {
+const graphWire = (vm, bytes, count, streams) => {
   const roots = Object.keys(vm.vm).find(name => name.startsWith('core-roots:')).split(':')[1];
   // Root the first object so malformed fields reach graph and storage validation.
   const values = Array.from(roots, (_, slot) => slot === roots.indexOf('r') ? 2 : 0);
-  const streams = [headers, ...columns].flatMap(data => [...word(data.length), ...data]);
   return section(bytes, 'miricl.core', Uint8Array.from([coreImageVersion, ...values, ...word(count), ...streams]));
+};
+const graphImage = (vm, bytes, count, headers, columns) => {
+  // Use small groups in reverse physical order to exercise group transitions
+  // and ensure restoration follows logical ordinals even for empty columns.
+  const logical = [headers, ...columns], wire = [];
+  for (let i = 0; i < logical.length; i += 3) {
+    const physical = logical.slice(i, i + 3).map((data, index) => ({data, index})).reverse();
+    wire.push(...word(physical.length));
+    for (const {data, index} of physical) wire.push(...word(index), ...word(data.length));
+    for (const {data} of physical) wire.push(...data);
+  }
+  return graphWire(vm, bytes, count, wire);
 };
 // Exercise the current image graph boundary independently of the outer Wasm
 // validator. A runtime-owned layout supplies an immutable reference field.
-const malformedImmutableImage = (vm, bytes, reference) => {
+const malformedImmutableImage = (vm, bytes, columns) => {
   const [indexType] = vm.vm['core-function-binding-layout']();
   const type = Object.keys(vm.vm).map(name => name.split(':')).find(([kind, id, signature]) =>
     kind === 'core-read' && Number(id) !== indexType && signature?.includes('r') && !signature.includes('e'));
   assert.ok(type, 'The runtime exposes an immutable reference layout.');
   const slot = type[2].indexOf('r');
-  // A repeat of the field's initial base selects object 1. Discovery selects object 2.
-  return graphImage(vm, bytes, 1, [0, ...word(Number(type[1])), ...word(2 ** slot)], [[reference]]);
+  // A first miss of +1 selects object 1. Discovery selects object 2.
+  return graphImage(vm, bytes, 1, [0, ...word(Number(type[1])), ...word(2 ** slot)], columns);
 };
 const checkBindings = vm => assert.equal(vm.evaluate('(check-image-function-bindings)', {eof: true}).output, 'T\n');
 
 async function rejectMalformedColumns(vm, original) {
-  const [, slotsType, pagesType] = vm.vm['core-function-binding-layout']();
+  const [indexType, slotsType, pagesType] = vm.vm['core-function-binding-layout']();
   const wideType = vm.vm['core-blocks-type'].value;
   const array = (type, columns) => graphImage(vm, original, 1, [0, ...word(type)], columns);
-  await assert.rejects(loadMiricl(array(slotsType, [[3], []])), /Invalid array length/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[17], []])), /Invalid array length/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[2], [0], []])), /Truncated Miricl image/u);
   // Two discoveries exceed the graph. The intervening NIL and immediate
   // consume slots without discovering objects.
   await assert.rejects(loadMiricl(graphImage(vm, original, 2, [0, ...word(slotsType), 1],
-    [[4, 0], [2, 0, 1, 2]])), /Invalid object reference/u);
+    [[4, 0], [1], [0], [2], [0], [1]])), /Invalid object reference/u);
   // A reference to the directory itself is in range but has the wrong type.
-  await assert.rejects(loadMiricl(array(pagesType, [[1], [4]])), /Invalid symbol index page/u);
-  await assert.rejects(loadMiricl(array(slotsType, [[1], [128]])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(pagesType, [[1], [3], [0, 2]])), /Invalid symbol index page/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[1], [3], [0, 128]])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[1], [2], word(0x80000000)])), /Invalid immediate/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[1], [3], [0, ...word(0x7ffffffe)]])), /Invalid object reference delta/u);
+  // From the initial zero base, +2 selects an undiscovered target.
+  await assert.rejects(loadMiricl(array(slotsType, [[1], [3], [0, 4]])), /undiscovered object reference/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[1], [4], [0]])), /Missing or undiscovered object reference/u);
+  // The miss stores owner 1 in slot 1. Slot 0 remains empty inside the allocated range.
+  const sharedTags = (first, second) => [first, second, ...Array(15).fill(0)];
+  await assert.rejects(loadMiricl(array(slotsType, [[17], sharedTags(3, 4), [0, 2]])), /Missing or undiscovered object reference/u);
+  await assert.rejects(loadMiricl(array(slotsType, [[17], sharedTags(3, 3), [0, 2, 0]])), /Duplicate reference cache miss/u);
+  // Slot 1 is populated in the first position's cache alone.
+  await assert.rejects(loadMiricl(array(slotsType, [[2], [3], [0, 2], [5], [0]])), /Missing or undiscovered object reference/u);
+  // Two struct fields discover separate arrays of the same layout. A miss
+  // in the first array visited cannot populate a cache slot in the other.
+  await assert.rejects(loadMiricl(graphImage(vm, original, 3,
+    [0, ...word(indexType), 3, 0, ...word(slotsType), 2],
+    [[1], [1], [1, 1], [3], [0, 2], [5], [0]])), /Missing or undiscovered object reference/u);
   await assert.rejects(loadMiricl(array(slotsType, [[0], [1]])), /Unexpected data after Miricl image/u);
   await assert.rejects(loadMiricl(array(wideType, [[1], [0]])), /Invalid array length/u);
-  await assert.rejects(loadMiricl(array(wideType, [[2], [5, 0]])), /Invalid numeric field/u);
-  // One occupied byte position needs a byte from each half of the 64-bit word.
-  await assert.rejects(loadMiricl(array(wideType, [[2], [1, 0], [31]])), /Truncated Miricl image/u);
+  // Both words use the high-byte plane. The second word still needs its own byte.
+  await assert.rejects(loadMiricl(array(wideType, [[2], [0], [129, 128], [31], [42]])), /Truncated Miricl image/u);
+  // The first mask opens two planes. Its low-byte plane must end after one byte.
+  await assert.rejects(loadMiricl(array(wideType, [[2], [0], [129, 0], [31, 32], [42]])), /Unexpected data after Miricl image/u);
+  await assert.rejects(loadMiricl(array(wideType, [[0], [2]])), /Invalid wide array encoding/u);
+  await assert.rejects(loadMiricl(array(wideType, [[2], [5]])), /Invalid wide array encoding/u);
+  await assert.rejects(loadMiricl(array(wideType, [[2], [2], [0, 65, 66]])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(wideType, [[2], [4], [0, 65, 66]])), /Unexpected data after Miricl image/u);
+  // Long narrow storage opens an opaque frame; validate both the frame and
+  // the byte count implied by the wide array length and trailing padding.
+  await assert.rejects(loadMiricl(array(wideType, [[24], [1], [0, ...Array(47).fill(65)]])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(wideType, [[24], [2], [0, ...Array(48).fill(65)]])), /Unexpected data after Miricl image/u);
+  await assert.rejects(loadMiricl(array(wideType, [[24], [5]])), /Invalid wide array encoding/u);
+  // Wide arrays under a common parent reuse their descriptor's history.
+  const wideChildren = (lengths, modes, suffixes) => graphImage(vm, original, 1 + lengths.length,
+    [0, ...word(slotsType), 0, ...word(wideType), ...lengths.slice(1).map(() => 2)],
+    [[lengths.length], ...lengths.map(() => [1]), lengths, modes, [0, ...suffixes]]);
+  // The requested prefix is respectively longer than the previous array,
+  // longer than this array, and taken after an empty array reset the history.
+  for (const [lengths, modes, suffixes] of [
+    [[2, 4], [1, 21], [11, 12, 13, 14]],
+    [[4, 2], [1, 21], [11, 12, 13, 14, 15, 16, 17, 18]],
+    [[2, 0, 2], [1, 1, 5], [11, 12, 13, 14]],
+  ]) await assert.rejects(loadMiricl(wideChildren(lengths, modes, suffixes)), /Invalid wide array encoding/u);
+  // The short-array column frames name IDs separately from literal suffixes.
+  for (const [mode, bytes, error] of [
+    [245, [0], /Truncated Miricl image/u],
+    [245, [1, 128], /Truncated Miricl image/u],
+    [245, [2, 128, 0], /Noncanonical bootstrap name word/u],
+    [245, [5, ...word(0xffffffff)], /Invalid bootstrap name reference/u],
+    [1, [128, 0, 65, 66, 67, 68], /Noncanonical bootstrap name word/u],
+    [1, [1, 0, 65, 66, 67, 68], /Unexpected data after Miricl image/u],
+  ]) await assert.rejects(loadMiricl(array(wideType, [[2], [mode], bytes])), error);
+  await assert.rejects(loadMiricl(array(wideType, [[24], [245]])), /Invalid wide array encoding/u);
+  // Distinct descriptors have separate byte columns but share the previous
+  // high word. The first descriptor establishes the largest valid high word.
+  const scalar = Object.keys(vm.vm).map(name => name.split(':')).find(([kind, , signature]) =>
+    kind === 'core-read' && signature?.[0]?.toLowerCase() === 'i' && !signature.includes('e'));
+  assert.ok(scalar);
+  const scalarHeader = [0, ...word(Number(scalar[1])), 1];
+  await assert.rejects(loadMiricl(graphImage(vm, original, 3,
+    [0, ...word(slotsType), ...scalarHeader, 1, ...scalarHeader, 2],
+    [[2], [1], [1], word(0x3fffffe), [2]])), /Invalid scalar field/u);
+  // An initial difference of -1 gives a negative high word.
+  await assert.rejects(loadMiricl(graphImage(vm, original, 1, [...scalarHeader, 1], [[1]])), /Invalid scalar field/u);
+  // All three objects use the same scalar descriptor. The first stream
+  // reaches highs 1, 0x1ffffff, then predicts one beyond the maximum.
+  // The second reaches highs 2, 1, then predicts zero and subtracts one.
+  const headers = [0, ...word(slotsType), ...scalarHeader, 1, 2, 2];
+  for (const residuals of [[2, ...word(2 * (0x1ffffff - 2)), 0], [4, 5, 1]]) {
+    await assert.rejects(loadMiricl(graphImage(vm, original, 4, headers,
+      [[3], [1], [1], [1], residuals])), /Invalid scalar field/u);
+  }
+  checkBindings(vm);
+}
+
+async function checkReferenceRows(vm, original) {
+  const [, slotsType, pagesType] = vm.vm['core-function-binding-layout']();
+  const length = 17;
+  const first = Array(length).fill(0);
+  const rows = (...columns) => graphImage(vm, original, 3,
+    [0, ...word(slotsType), 0, ...word(pagesType), 2],
+    [[2], [1], [1], [length, length], ...columns]);
+  const reject = (columns, error) => assert.rejects(loadMiricl(rows(...columns)), error);
+  await reject([first, [2]], /Invalid reference row mode/u);
+  await reject([first, [1, 0, 0]], /Truncated Miricl image/u);
+  await reject([first, [1, 0, 0, 2]], /Invalid reference row padding/u);
+  await reject([first, [1, 3, 0, 0]], /Invalid reference row change count/u);
+  await reject([first, [1, 1, 0, 0], []], /Invalid array length/u);
+  await reject([first, [1, 1, 0, 0], [1]], /Invalid object reference/u);
+  await reject([first, [1, 0, 0, 0, 0]], /Unexpected data after Miricl image/u);
+  // The root discovers a parent (ID 2) and a row (ID 3). Visiting the
+  // parent introduces row 4, whose self-edge is copied when row 3 is
+  // visited. Validation in ID order must find the copied edge first.
+  await assert.rejects(loadMiricl(graphImage(vm, original, 4,
+    [0, ...word(slotsType), 1, 0, ...word(pagesType), 2],
+    [[2, 1], [1, 1], [1], [length, length], [3, ...first.slice(1)], [0, 8], [1, 0, 0, 0]])),
+    /Invalid symbol index page 0 at object 3/u);
+  checkBindings(vm);
+}
+
+async function checkReferenceDictionaries(vm, original) {
+  const [, , pagesType] = vm.vm['core-function-binding-layout']();
+  // Every child is an empty page directory. Valid reference streams reach
+  // typed page validation, which rejects a directory used as one of its pages.
+  const check = (count, tags, delta, error) => {
+    const headers = [0, ...word(pagesType), ...Array(count - 1).fill(1)];
+    const lengths = [...word(tags.length), ...Array(count - 1).fill(0)];
+    return assert.rejects(loadMiricl(graphImage(vm, original, count, headers, [lengths, tags, delta])), error);
+  };
+  const pageError = /Invalid symbol index page/u;
+  const lengthError = /Invalid .*dictionary length/u, entryError = /Invalid .*dictionary entry/u;
+  const rankError = /Invalid .*reference rank/u, undiscovered = /undiscovered object reference/u;
+  const trailing = /Unexpected data after Miricl image/u;
+  await check(1, [4], [2, 1, 1], lengthError);
+  await check(2, [4], [2, 1], lengthError);
+  await check(4097, [4], [...word(4097), ...Array(4097).fill(1)], lengthError);
+  await check(1, [4], [1, 0, 0], entryError);
+  await check(1, [4], [1, 2, 0], entryError);
+  await check(2, [4], [1, 2, 0], undiscovered);
+  await check(1, [5], [1, 1, 0], rankError);
+  await check(1, [3], [1, 1, 0, 2], /Duplicate reference dictionary miss/u);
+  await check(1, [4], [1, 1, 1], /Truncated Miricl image/u);
+  await check(1, [4], [1, 1, 1, 0], trailing);
+  await check(1, [4], [1, 1, 0, 0], trailing);
+  await check(1, [4], [1, 1, 0], pageError);
+
+  // A dictionary hit between misses leaves the miss predictor at ID 1.
+  // Incorrectly updating it to the hit (ID 2) selects undiscovered ID 4.
+  const padding = Array(17).fill(0);
+  await check(3, [1, 1, 3, 4, 3, ...padding], [1, 2, 0, 2, 4], pageError);
+  // A direct-cache hit for ID 1 must likewise preserve the last miss (ID 2).
+  await check(3, [1, 1, 3, 3, 5, 3, ...padding], [0, 2, 2, 2], pageError);
+
+  // Direct ranks identify IDs 3..238. The two populated rank banks hold
+  // IDs 1, 2 and 239..494. Cross the bank boundary in both directions.
+  const n = 494, direct = [3, ...Array(235).fill(1)];
+  const table = [...word(n), ...direct, 1, 1, ...word(237), ...Array(255).fill(1)];
+  const edges = Array(n - 1).fill(1);
+  const lane = (...lowBytes) => [...table, ...word(lowBytes.length), ...lowBytes];
+  await check(n, [...edges, 239, 240, 241, 4, 240], lane(255, 0, 0), pageError);
+  await check(n, [...edges, 241], lane(2), rankError);
+  await check(n, [...edges, 255], lane(255), rankError);
+  await check(n, [...edges, 240], lane(), /Truncated Miricl image/u);
+  await check(n, [...edges, 240], lane(0, 0), trailing);
+  await check(n, [...edges, 4], [...word(n), ...direct, 3, ...Array(n - direct.length - 1).fill(1), 0], entryError);
+  await check(n, [...edges, 3], [...lane(), 2], /Duplicate reference dictionary miss/u);
+  await check(n, [241, ...edges], lane(0), undiscovered);
+  checkBindings(vm);
+}
+
+async function rejectMalformedDirectories(vm, original) {
+  const reject = (wire, error) => assert.rejects(loadMiricl(graphWire(vm, original, 1, wire)), error);
+  await reject([0], /Invalid column count/u);
+  await reject([...word(1025), ...Array(2 * 1025).fill(0)], /Invalid column count/u);
+  await reject([2, 0, 0], /Invalid column count/u);
+  await reject([2, 1, 0, 1, 0], /Invalid column index/u);
+  await reject([1, 1, 0], /Invalid column index/u);
+  await reject([2, 0, 2, 1, 1, 0, 0], /Truncated Miricl image/u);
+  const [, type] = vm.vm['core-function-binding-layout']();
+  const header = [0, ...word(type)];
+  const valid = [2, 1, 1, 0, ...word(header.length), 0, ...header];
+  // An unused empty column inside the final group or following it is trailing data.
+  await reject([3, 2, 0, ...valid.slice(1)], /Unexpected data after Miricl image/u);
+  await reject([...valid, 1, 0, 0], /Unexpected data after Miricl image/u);
+  checkBindings(vm);
+}
+
+async function checkBytePackets(vm, original) {
+  const layouts = Object.keys(vm.vm).map(name => name.split(':'));
+  const [, byteType] = layouts.find(([kind, , signature]) => kind === 'core-array' && signature === 'i');
+  const [, nativeType, signature] = layouts.find(([kind, , signature]) =>
+    kind === 'core-read' && signature?.includes('e') && signature[3] === 'r');
+  const packet = (size, literals, runs, lengths, first, ...higher) => {
+    const planes = Array.from({length: 4}, (_, i) => higher[i] ?? []);
+    return [...word(size), ...[literals, runs, lengths, first, ...planes].flatMap(data => [...word(data.length), ...data])];
+  };
+  const array = (size, frame, mode = 1) => graphImage(vm, original, 1, [0, ...word(Number(byteType))],
+    [word(size), [mode], frame]);
+  const invalid = /Invalid byte array compression|Truncated Miricl image/u;
+  for (const frame of [
+    [17, 1, 33, 2, 1], // truncated subcolumn
+    packet(17, [33], [1, 0], [0], [3]), // unused cache rank
+    packet(17, [33], [1, 0], [0], [4]), // zero miss distance
+    packet(17, [33], [1, 0], [0], [6]), // before beginning of output
+    packet(17, [33], [1, 0], [1], [5]), // match exceeds remaining output
+    packet(5597, Array(1500).fill(33), [...word(1500), 0], word(4097 - 16), [5]),
+    packet(17, [33], [2, 0], [0], [5]), // literal run exceeds input
+    packet(20, [33, 34, 35, 36], [4], [0], [5]), // missing final literal run
+    packet(17, [33], [1, 0, 0], [0], [5]), // unused run
+    packet(17, [33], [1, 0], [0], [5], [1]), // unused higher plane
+    packet(17, [33], [1, 0], [0], [133]), // missing second plane byte
+    packet(17, [33], [1, 0], [0], [133], [128], [128], [128]), // missing fifth byte
+    packet(17, [33], [1, 0], [0], [133], [128], [128], [128], [16]), // exceeds u32
+    packet(17, [33], [1, 0], [0], [133], [0]), // redundant continuation
+    packet(17, [33, 34], [1, 0], [0], [5]), // unused literal
+    packet(18, [33], [1, 0], [0], [5]), // incomplete output
+    packet(0xffffffff, [33], [1, 0], [0], [5]), // expansion limit
+    [...packet(17, [33], [1, 0], [0], [5]), 0], // trailing frame data
+  ]) await assert.rejects(loadMiricl(array(17, frame)), invalid);
+  await assert.rejects(loadMiricl(array(2, [0, 33])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(1, [0, 33, 34])), /Unexpected data after Miricl image/u);
+  await assert.rejects(loadMiricl(array(1, [0, 1, 2, 3], 2)), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(1, [0, 1, 2, 3, 4, 5], 2)), /Unexpected data after Miricl image/u);
+  await assert.rejects(loadMiricl(array(1, [0], 3)), /Invalid array encoding/u);
+
+  // Include a maximum-length overlapping copy in a custom section. The type
+  // section uses a two-byte miss distance and three rank-one hits.
+  const pad = 1500, max = 4096, parameters = 4 * 16;
+  // The distant bytes alternate between valid parameter types and zeros.
+  // Taking the far distance on the second copy selects invalid zero bytes.
+  const lookup = Array.from({length: 128}, (_, i) => (i & 16) ? 0 : 0x7f);
+  const prefix = [...header, 0, ...word(1 + pad + max + lookup.length), 0, ...Array(pad).fill(0)];
+  const type = [1, 0x60, ...word(parameters)];
+  const middle = [...lookup, 1, ...word(type.length + parameters + 1), ...type];
+  const bytes = [...prefix, ...Array(max).fill(0), ...middle, ...Array(64).fill(0x7f), 0];
+  const mask = 8 + 2 ** signature.indexOf('e');
+  const native = (mode, frame, size = bytes.length) => graphImage(vm, original, 2,
+    [0, ...word(Number(nativeType)), ...word(mask), 0, ...word(Number(byteType))],
+    [[1], [0], word(size), [mode], frame]);
+  const far = word(middle.length + 4);
+  const compressed = source => packet(bytes.length, [...prefix, ...source, 0],
+    [...word(prefix.length), ...word(middle.length), 0, 0, 0, 1],
+    [...word(max - 16), 0, 0, 0, 0], [5, far[0], 1, 1, 1], [far[1]]);
+  // The missing export is diagnosed only after decoding the overlapping copies
+  // and validating the reconstructed Wasm, including every parameter type.
+  for (const frame of [[0, ...bytes], compressed(middle)])
+    await assert.rejects(loadMiricl(native(1, frame)), /no export section/u);
+  // The third copy requires the previous hit to have promoted distance one.
+  // Its distant source now starts with an invalid Wasm parameter type.
+  const badType = middle.slice();
+  badType[32] = 0;
+  await assert.rejects(loadMiricl(native(1, compressed(badType))), WebAssembly.CompileError);
+  const fixedWords = bytes.flatMap(byte => [byte, 0, 0, 0]);
+  await assert.rejects(loadMiricl(native(2, [0, ...fixedWords])), /Native code must use packed byte storage/u);
+
+  const framedLanes = (...lanes) => lanes.flatMap(lane => [...word(lane.length), ...lane]);
+  const filtered = lanes => [1, ...packet(lanes.length, lanes, word(lanes.length), [], [])];
+  // Marker bytes occur as type arities, arbitrary data and operand bytes.
+  // A fourth high byte starts a new marker position. The final operand
+  // ends at EOF with its continuation bit set.
+  const arities = [16, 65, 32, 33, 34];
+  const types = arities.flatMap(n => [0x60, n, ...Array(n - 1).fill(127), 0]);
+  const sectionSize = types.length + arities.length + 1;
+  const plain = [...header, 1, ...word(sectionSize), arities.length, ...types,
+    0, 13, 0, 65, 32, 16, 255, 34];
+  const call = [127, 128, 129, 130], constant = [127, 16], local = [127, 127, 127, 65, 128, 255];
+  const outputSize = plain.length + call.length + constant.length + local.length;
+  const nativeFilter = localBytes => native(1, filtered(framedLanes(plain, call, constant, localBytes)), outputSize);
+  await assert.rejects(loadMiricl(nativeFilter(local)), /no export section/u);
+  await assert.rejects(loadMiricl(nativeFilter([0, ...local.slice(1)])), WebAssembly.CompileError);
+
+  const filterError = /Invalid .*byte|Truncated Miricl image/u;
+  for (const frame of [
+    [1, 0], [1, 1], // no raw or nested filtered inner frame
+    [1, ...packet(0xffffffff, [], [0], [], [])], // inner expansion limit
+    filtered([0xff, 0xff, 0xff, 0xff, 15]), // lane exceeds inner payload
+    filtered([...framedLanes([16], [], [], []), 0]), // trailing data after four lanes
+    filtered(framedLanes([65, 0], [9], [], [])), // operand in the wrong lane
+    filtered(framedLanes([16], [1, 2], [], [])), // unused operand after terminator
+  ]) await assert.rejects(loadMiricl(array(3, frame)), filterError);
   checkBindings(vm);
 }
 
@@ -69,7 +335,7 @@ async function rejectMalformedFunctionIndexes(vm, original) {
   const [indexType, slotsType, pagesType, ordinary, setter] =
     core['core-function-binding-layout']();
   // A non-NIL immediate is not typed index storage or a typed directory page.
-  await assert.rejects(loadMiricl(graphImage(vm, original, 1, [0, ...word(indexType), 3], [[1], [1]])),
+  await assert.rejects(loadMiricl(graphImage(vm, original, 1, [0, ...word(indexType), 3], [[2], [0], [2], [0]])),
     /Invalid symbol index storage/u);
   const readRoots = core[Object.keys(core).find(name => name.startsWith('core-roots:'))];
   const readIndex = core[Object.keys(core).find(name => name.startsWith(`core-read:${indexType}:`))];
@@ -77,7 +343,7 @@ async function rejectMalformedFunctionIndexes(vm, original) {
   const roots = readRoots();
   const [dense, pages] = readIndex(roots[setter]);
   for (const type of new Set([pagesType, core['core-object-type'](pages)])) {
-    await assert.rejects(loadMiricl(graphImage(vm, original, 1, [0, ...word(type)], [[1], [1]])),
+    await assert.rejects(loadMiricl(graphImage(vm, original, 1, [0, ...word(type)], [[1], [2], [0]])),
       /Invalid symbol index page/u);
   }
   const [ordinaryDense, ordinaryPages] = readIndex(roots[ordinary]);
@@ -146,6 +412,38 @@ async function rejectMalformedFunctionIndexes(vm, original) {
     checkBindings(vm);
   }
 }
+function fixtureValue(vm, variable) {
+  let lookup;
+  const callback = vm.javascript.callback;
+  vm.javascript.callback = function (value) {
+    lookup = value;
+    return callback.call(this, value);
+  };
+  try {
+    vm.evaluate(`(progn (js:callback (lambda () ${variable})) (values))`, {eof: true});
+  } finally {vm.javascript.callback = callback;}
+  assert.ok(lookup, 'The callback supplied the fixture lookup.');
+  return vm.javascript.link(3, lookup);
+}
+
+function checkScalarWords(vm, assign = false) {
+  // The cyclic graph's conses expose mutable 32-bit hashes. Set exact
+  // signed endpoints without allocating enough objects to wrap a serial.
+  const core = vm.vm;
+  const graph = fixtureValue(vm, '*image-reference-graph*');
+  const read = core[`core-read:${core['core-object-type'](graph)}`];
+  const expected = [1, -1, 2147483647, -2147483648, 63, 64, -64, -65];
+  for (const [index, hash] of expected.entries()) {
+    const pair = read(graph, index);
+    const type = core['core-object-type'](pair);
+    const name = Object.keys(core).find(name => name.startsWith(`core-read:${type}:`));
+    const [, car, cdr] = core[name](pair);
+    if (assign) core[`core-set:${type}`](pair, hash, car, cdr);
+    assert.equal(core[name](pair)[0], hash);
+    assert.equal(cdr, graph);
+  }
+}
+
 async function rejectAliasedHashImages(vm) {
   vm.evaluate(`(progn
     (defparameter *hash-image-alias-fixture*
@@ -157,17 +455,6 @@ async function rejectAliasedHashImages(vm) {
     (dotimes (index 2)
       (setf (gethash :key (svref *hash-image-alias-fixture* index)) :value))
     (values))`, {eof: true});
-  let lookup;
-  const callback = vm.javascript.callback;
-  vm.javascript.callback = function (value) {
-    lookup = value;
-    return callback.call(this, value);
-  };
-  try {
-    vm.evaluate('(progn (js:callback (lambda () *hash-image-alias-fixture*)) (values))', {eof: true});
-  } finally {vm.javascript.callback = callback;}
-  assert.ok(lookup, 'The callback supplied the fixture lookup.');
-
   const core = vm.vm;
   const type = value => core['core-object-type'](value);
   const fields = value => {
@@ -176,8 +463,7 @@ async function rejectAliasedHashImages(vm) {
     return {values: core[name](value), mutable: index => /[A-Z]/u.test(signature[index])};
   };
   const setSlot = (array, index, value) => core[`core-set:${type(array)}`](array, index, value);
-  const fixture = vm.javascript.link(3, lookup);
-  const fixtureData = fixture;
+  const fixtureData = fixtureValue(vm, '*hash-image-alias-fixture*');
   const read = core[`core-read:${type(fixtureData)}`];
   const left = read(fixtureData, 0), right = read(fixtureData, 1);
   const numerics = read(fixtureData, 3);
@@ -287,7 +573,7 @@ for (const filename of [image, scripting]) {
         (let* ((shared (list :shared))
                (graph (vector shared shared *embedded-image-key* nil)))
           (setf (cdr shared) shared
-                (svref graph 3) (vector graph nil -17 graph shared 23 nil graph))
+                (svref graph 3) (vector graph nil -17 graph shared 23 nil graph -1073741824 1073741823))
           graph))
       (defparameter *embedded-vector-keys*
         (let ((a (vector :same)) (b (vector :same))
@@ -321,20 +607,39 @@ for (const filename of [image, scripting]) {
       await rejectMalformedFunctionIndexes(vm, original);
       await rejectAliasedHashImages(vm);
     }
-    for (const [reference, reason] of [[4, /Invalid immutable reference/u], [2, /Invalid object reference/u]]) {
-      await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, reference)),
-        reason);
-      assert.equal(vm.evaluate('(+ 19 23)').output, '42\n', 'A malformed image leaves the current worker usable.');
-    }
+    await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, [[3], [0, 2]])), /Invalid immutable reference/u);
+    await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, [[1]])), /Invalid object reference/u);
+    assert.equal(vm.evaluate('(+ 19 23)').output, '42\n', 'A malformed image leaves the current worker usable.');
     await rejectMalformedColumns(vm, original);
+    if (filename === scripting) {
+      await rejectMalformedDirectories(vm, original);
+      await checkReferenceDictionaries(vm, original);
+      await checkReferenceRows(vm, original);
+    }
+    if (filename === image) await checkBytePackets(vm, original);
     await vm.evaluateAsync(wideValues, {eof: true});
+    checkScalarWords(vm, true);
     const saved = vm.saveImage();
-    assert.deepEqual(WebAssembly.Module.customSections(await WebAssembly.compile(saved), sectionName), sections,
+    const savedModule = await WebAssembly.compile(saved);
+    assert.deepEqual(WebAssembly.Module.customSections(savedModule, sectionName), sections,
       'Saving retains the matching adapter without duplicating it.');
+    const Adapter = vm.adapter.Miricl;
     vm.close(); vm = null;
+    const moduleVM = await Adapter.instantiate(savedModule);
+    try {
+      assert.equal(moduleVM.evaluate('(check-image-short-strings)').output, 'T\n');
+      moduleVM.evaluate('(setf (char (svref *image-short-strings* 1) 0) #\\!)');
+    } finally {moduleVM.close();}
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    checkScalarWords(vm);
+    assert.equal(vm.evaluate('(check-image-short-strings)').output, 'T\n',
+      'Independent restores retain ordinary strings and their mutable aliases.');
     assert.equal(vm.evaluate('(check-image-wide-values)').output, 'T\n',
-      'Double-float bit patterns and packed unsigned elements survive restoration.');
+      'Double-float bits, packed unsigned elements and random-state words survive restoration.');
+    assert.equal(vm.evaluate('(check-image-reference-graph)').output, 'T\n',
+      'Wide arrays preserve independent children, sharing and mutable backedges.');
+    assert.equal(vm.evaluate('(check-image-reference-rows)').output, 'T\n',
+      'Similar reference arrays retain their own storage, cycles and shared values.');
     checkBindings(vm);
     if (filename === image)
       assert.equal(vm.evaluate(`(let ((pair (svref *hash-image-alias-fixture* 4)))
@@ -368,6 +673,7 @@ for (const filename of [image, scripting]) {
       (and (eq (svref nested 0) graph) (null (svref nested 1)) (= (svref nested 2) -17)
            (eq (svref nested 3) graph) (eq (svref nested 4) (svref graph 0))
            (= (svref nested 5) 23) (null (svref nested 6)) (eq (svref nested 7) graph)
+           (= (svref nested 8) -1073741824) (= (svref nested 9) 1073741823)
            (progn (setf (svref (svref nested 3) 1) :changed)
                   (eq (svref graph 1) :changed))))`).output, 'T\n',
       'References across NIL and signed immediates preserve mutable aliases between nested vectors.');

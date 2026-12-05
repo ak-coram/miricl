@@ -170,7 +170,7 @@
                             "verify-call-pairs" (namestring plain) (namestring shared))
                       :output *standard-output* :error-output *error-output*))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage"
-                     "linked-constants" "linked-gc-reads"))
+                     "linked-constants" "linked-gc-reads" "linked-table"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
           (optimized (merge-pathnames (format nil "~A-optimized.wasm" fixture) directory)))
@@ -187,7 +187,7 @@
                                           bytes #'miricl-compiler::module-retain-local-values)))
                            (miricl::native-link-validate engine candidate)
                            (assert (< (length candidate) (length bytes)))))
-                       (if (member fixture '("linked-storage" "linked-constants" "linked-gc-reads")
+                       (if (member fixture '("linked-storage" "linked-constants" "linked-gc-reads" "linked-table")
                                    :test #'string=)
                            (progn
                              (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
@@ -232,7 +232,14 @@
                   (func (export \"call\") (param i32) (result i32)"
                   (1+ (length padding)) padding)
                 (dotimes (i 8) (write-string " local.get 0 call $helper drop" out))
-                (write-string " local.get 0 call $helper call $cold i32.add)
+                ;; Both vectors carry opcode-looking bytes. Their shuffled
+                ;; first lane contributes to the input of the relocated call.
+                (write-string " local.get 0
+                   v128.const i8x16 1 16 210 35 36 11 12 13 32 33 34 251 253 127 128 255
+                   v128.const i8x16 11 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                   i8x16.shuffle 16 13 12 11 10 9 8 7 6 5 4 3 2 1 0 31
+                   i8x16.extract_lane_u 0 i32.add
+                   call $helper call $cold i32.add)
                    (func (export \"tail\") (param i32) (result i32) local.get 0 return_call $helper)" out)
                 (dolist (name padding) (format out " (func ~A)" name))
                 (write-string "

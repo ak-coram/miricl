@@ -1679,6 +1679,12 @@ frequently accessed private globals in import-free cores. It moves
 complete definitions and relocates all reads and writes while keeping
 exported global slots fixed. The layout requires independent initializers
 and a complete scan of sections and instructions that can reference globals.
+If the scan cannot establish which slots are observable, those indices
+stay fixed. In validated bodies, the structural scanner can step over
+register-only SIMD instructions, including vector literals and shuffle
+and lane operands. This keeps later calls, global accesses and branches
+visible to relocation and control-flow analysis. Passes that need stack
+effects leave a body alone when it contains an unmodeled instruction.
 
 Before layout changes function indices, a straight-line pass keeps a
 saved local value on the stack
@@ -2432,7 +2438,10 @@ from =miricl-loader.mjs= accepts image bytes and host source types, handles
 outer download compression, and instantiates with the embedded adapter.
 =getMiriclAdapter= exposes the checked bytes and adapter module.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
-the same adapter. The WASI terminal component provides its executable relay
+the same adapter. The external Node launcher includes the browser core and
+terminal support. When packaging the embedded core, the builder removes
+explicitly marked source comments and preserves their line breaks.
+The WASI terminal component provides its executable relay
 to Wasmtime and carries the Node compiler image and relay core in separate
 top-level custom sections. The Node launcher validates the enclosing section
 bounds and extracts the core for the selected operation. The complete default
@@ -2441,19 +2450,124 @@ browser image has a raw budget of 1,474,560 bytes, including its adapter.
 Saved images retain reachable state, native code and captures. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. A header stream identifies each object's layout, present
-fields and short scalar prefix. Length-delimited columns group values from
-the same field and descriptor. Scalar words use successive differences.
-Each 64-bit field keeps its exact bits in two 32-bit halves. Its width gives
-the number of byte positions needed by either half, and each byte column
-stores the corresponding bytes from both halves together. Byte-valued arrays
-can use packed storage.
+fields and short scalar prefix. Columns group values from the same field
+and descriptor. The writer collects successive columns, starting with the
+header, in groups of up to 1024. To improve outer compression, the writer
+can choose the next column by comparing the byte distribution at the end
+of the preceding column with distributions at the start of candidate
+columns. It samples at most 8 KiB at each end and bounds the number of
+candidates examined.
+A directory lists the logical column ordinal and byte length of each
+payload in physical order. The loader checks the group size, ordinal
+uniqueness and range, and payload extents. It opens columns in their
+original logical order and requires every directory entry to be used.
+32-bit scalar words use successive differences. When the first field of
+a struct carries a nonzero 32-bit integer, the descriptor supplies the
+low seven bits of its zigzag encoding. The field column stores a signed
+residual from the preceding high part in graph visit order plus a predicted
+change. Each column remembers small signed changes in sixteen slots, selected
+by the preceding high-part column's first-visit ordinal modulo sixteen.
+A change with magnitude below 256 updates the selected slot. Larger changes
+advance the preceding high part while retaining the small-change history.
+Both histories start at zero for each graph. The loader checks that the
+reconstructed high part fits in 25 unsigned bits before combining it with
+the prefix. Each 64-bit field or
+array element encoded individually carries a one-byte mask indicating its
+nonzero bytes in little-endian order. Each occupied position has its own
+column, and the loader fills omitted bytes with zero to restore the exact
+bits. An integer array
+whose elements fit in unsigned bytes uses one byte per element. Other
+32-bit integer arrays use little-endian words when the scalar differences
+would occupy at least four bytes per element on average. Only arrays
+encoded as individual bytes can supply native module bytes.
+When every 32-bit half of a wide array fits in one
+byte, the writer stores those bytes in element order and elides up to
+three trailing zero halves. For arrays shorter than 24 physical words,
+the writer can copy an initial byte prefix from the previous short narrow
+array of the same descriptor and store its remaining bytes literally.
+An exact match for a name in the base runtime can instead store a name
+index in a separately framed stream. Either encoding updates the prefix
+history. Long arrays and arrays with wider halves leave that history intact.
+
+Before initialization drops the passive bootstrap segments, the adapter
+copies the available public, LOOP and CLOS name records and restores the
+scratch memory used for the copies. Each save or restore expands records
+on demand and numbers distinct names in first-occurrence order. The
+loader bounds literal prefixes against both unpadded lengths, checks each
+name index and its decoded length, and requires complete consumption of
+the index stream. Both encodings reconstruct the original array storage
+and preserve sharing through the ordinary graph references.
+
+Packed bytes and fixed-width words share a byte stream per integer array
+layout. Longer 64-bit arrays whose halves fit in bytes have their own
+byte stream. Each stream can store raw bytes or literal runs interleaved
+with backward copies of 16 to 4096 bytes. For large streams the writer
+samples pairs of adjacent bytes. When the sample contains enough short
+operands following common Wasm instruction bytes, it tries separating
+the operands before encoding the literal runs and copies. One substream
+retains the marker bytes and all other unclassified bytes. Three more
+hold the bytes following call, =i32.const= and local access markers.
+Each operand ends after a byte with its high bit clear, after three bytes
+or at the end of the stream. These rules apply to arbitrary bytes,
+including markers inside ordinary data. The loader restores the original
+order from the four length-framed substreams, checking their extents and
+consumption. This transformation can occur once per compressed stream.
+If the filtered stream fails the size or expansion checks, the writer
+tries ordinary compression and can retain the original bytes verbatim.
+
+The writer indexes each possible match start in a hash table. A ring
+retains links between recent candidates in the same bucket. The writer
+compares the input bytes at each candidate it visits, bounds the number
+of probes and can start a longer match one byte later. A backward distance
+names one of the four most recently used distances by rank or gives its
+value explicitly. Variable-length distance codes group the first byte of
+each code in one column, the second bytes in another, and so on. The loader
+checks the expansion limit, each run's extent, populated cache ranks and
+the distance against the bytes already produced. It verifies exact
+input and output coverage before allocating the decoded stream. Overlapping
+copies read the newly produced bytes in order. Each array retains its own length and
+identity, and decoded native modules go through normal entry validation.
 
 The writer assigns an ID to each distinct heap object at first discovery.
-Roots carry absolute IDs. Within a field column a marker introduces a new
-object, and a repeated reference records its distance from the previous heap
-target in that column, initially the owning object. Nulls and immediate
-integers preserve this base. Both sides use a depth-first work stack and
-visit newly discovered children of a reference array in element order.
+Roots carry absolute IDs. Each reference field column carries one tag byte
+per value. Reference arrays of the same layout group their element columns
+by the edge that first discovered the array. Roots and array elements
+use group zero. A struct field selects one of sixteen groups from its
+layout type and slot. Later references to the same array preserve its
+first group. Array lengths and vector metadata remain shared by layout.
+Within each group, short arrays have a column per position and longer
+arrays share a single sequence. For reference arrays of 8 to 512 elements,
+the writer keeps at most 32 previous rows, indexed by length and discovery
+group. A row can predict the next array only when the payload column and
+length match. When at least 90% of positions match, a bitmap identifies
+changed positions and a separate reference column carries their values.
+The loader checks the selector, bitmap length, padding, change count and
+available tags. It copies unchanged absolute references into the new
+array's record, preserving edge validation, identity and sharing.
+Both writer and
+loader visit first discoveries with two depth-first work stacks. Children
+discovered in a nonpositional reference array go on the lower-priority
+stack in reverse element order, so its first new child is visited first
+once higher-priority work drains. Shared objects enter the worklist once.
+
+The writer records repeated target IDs temporarily per column, then uses
+a bounded Misra–Gries frequency estimate to select up to 4096 targets.
+Each of two tiers lists its IDs in increasing order as positive gaps.
+The first 236 ranks each have an inline tag. Each remaining tag selects
+a bank of 256 ranks in the second tier, and one side-stream byte selects
+the target within that bank. A dictionary miss stores a wrapped difference
+from the previous miss in that column, starting from zero.
+When the dictionary is empty, the column uses a direct-mapped cache of
+252 targets. A cache hit names its slot and a miss replaces the slot
+selected by the target ID modulo the cache size. Its misses use the same
+difference coding. Only misses change the predictor. Immediate integers
+use a separate payload column.
+
+The loader bounds the dictionary against the object count, format limit
+and remaining bytes before allocating it. It rejects duplicate or out-of-range
+IDs, invalid ranks, redundant misses and unpopulated cache slots.
+Each repeat must name an already-discovered object. The framed rank
+payload and remaining delta bytes must both be consumed exactly.
 The loader consumes each column to its declared end and indexes decoded
 records by ID so it can revisit references in dependency order. It validates
 packed descriptor shape, character and float payloads, and block ownership

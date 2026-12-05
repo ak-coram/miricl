@@ -1,8 +1,8 @@
-const coreImageVersion = 2;
+const coreImageVersion = 13;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
-  // EQUALP can descend into an ordinary table and invoke its callbacks.
-  // A comparison is usable only while the same weak backing is current.
+  //~ EQUALP can descend into an ordinary table and invoke its callbacks.
+  //~ A comparison is usable only while the same weak backing is current.
   retry: for (;;) {
     const state = this.state(table);
     const bucket = state.buckets.get(hash);
@@ -31,7 +31,7 @@ class C {
   reserve(length) {
     const end = this.position + length;
     if (end <= this.bytes.length) return;
-    // Wire lengths and the offsets used to revisit decoded records are u32.
+    //~ Wire lengths and the offsets used to revisit decoded records are u32.
     if (end > 0xffffffff) throw new Error('Miricl image buffer exceeds the 32-bit size limit.');
     const capacity = Math.min(0xffffffff, Math.max(end, this.bytes.length * 2));
     const grown = new Uint8Array(capacity);
@@ -71,9 +71,106 @@ class C {
   result() { return this.bytes.subarray(0, this.position); }
 }
 class ${static{S(this,"CoreReader")}constructor(t){this.bytes=t,this.view=new DataView(t.buffer,t.byteOffset,t.byteLength),this.position=0}byte(){if(this.position===this.bytes.length)throw new Error("Truncated Miricl image.");return this.bytes[this.position++]}take(t){const e=this.position+t;if(e>this.bytes.length)throw new Error("Truncated Miricl image.");const s=this.bytes.subarray(this.position,e);return this.position=e,s}word(){const t=this.bytes[this.position++];if(t<128)return t;if(t===void 0)throw new Error("Truncated Miricl image.");let e=t&127;for(let s=7;s<=28;s+=7){const r=this.bytes[this.position++];if(r===void 0)throw new Error("Truncated Miricl image.");if(s===28&&r>15)throw new Error("Invalid integer in Miricl image.");if(e|=(r&127)<<s,r<128)return e>>>0}throw new Error("Invalid integer in Miricl image.")}wide(){const t=this.word();if(t===0)return 0n;if(t!==1)throw new Error("Invalid numeric field in Miricl image.");if(this.position+8>this.bytes.length)throw new Error("Truncated Miricl image.");const e=this.view.getBigInt64(this.position,!0);return this.position+=8,e}array(t){const e=this.word(),s=t==="i"?this.word():0;if(s>1)throw new Error("Invalid array encoding in Miricl image.");if(e>this.bytes.length-this.position)throw new Error("Invalid array length in Miricl image.");return{length:e,bytes:s?this.take(e):null}}fieldMask(t){const e=this.word();if(e>=2**t)throw new Error("Invalid object field mask in Miricl image.");return e}field(t){return t==="l"||t==="L"?this.wide():this.word()}}function*q(w){const t=new $(w);for(t.take(8);t.position<w.length;){const e=t.position,s=t.word(),r=t.take(t.word());yield{kind:s,payload:r,start:e,end:t.position}}}S(q,"wasmSections");function ie(w){let t,e,s;for(const i of q(w)){if(i.kind!==0)continue;const n=new $(i.payload),o=n.take(n.word());if(!(o.length!==N.length||!o.every((a,d)=>a===N[d]))){if(t)throw new Error("Duplicate Miricl image sections.");t=i.payload.subarray(n.position),{start:e,end:s}=i}}if(!t)return{base:w};const r=new Uint8Array(w.length-(s-e));return r.set(w.subarray(0,e)),r.set(w.subarray(s),e),{base:r,payload:t}}S(ie,"coreImageParts");const D=S(w=>(w<<1^w>>31)>>>0,"coreSigned"),R=S(w=>w>>>1^-(w&1),"coreUnsigned"),O=S(w=>w==="r"||w==="R","coreReference"),F=S(w=>{const t=w?.name;if(!/^\d+$/.test(t)||Number(t)>4294967295)throw new Error("Missing Wasm function index in Miricl image.");return Number(t)},"coreEntryIndex");function P(w){const t=[];let e;for(const[s,r]of Object.entries(w)){const[i,n,o]=s.split(":");i==="core-roots"&&(e={signature:n,read:r}),o&&(i==="core-array"||i==="core-read")&&(t[Number(n)]={type:Number(n),signature:o,array:i==="core-array",read:w[`core-read:${n}`]??r,length:i==="core-array"?r:null,create:w[`core-new:${n}`],set:w[`core-set:${n}`],entry:o.indexOf("e")})}if(!e)throw new Error("This runtime does not support Miricl images.");return{roots:e,types:t}}S(P,"coreLayout");function oe(w,{roots:t,types:e},s){const r=new Map;if(!s?.hasTables)return r;const i=new Set,n=[],o=[];function a(l){l===null||typeof l=="number"||i.has(l)||(i.add(l),n.push(l))}S(a,"enqueue"),t.read().forEach((l,g)=>{O(t.signature[g])&&a(l)});let d=0;function k(){for(;d<n.length;){const l=n[d++],type=w["core-object-type"](l),g=e[type];if(!g)throw new Error("The image contains a thread or a host object that cannot be restored.");if(g.array){if(O(g.signature))for(let x=0;x<g.length(l);x++)a(g.read(l,x))}else{const x=g.read(l),A=type===w["core-hash-table-type"].value&&(x[0]&63)===29&&x[1]<0;A&&o.push({object:l,mode:-x[1],pairs:[...s.entries(l)],kept:new Set});for(let E=0;E<g.signature.length;E++)O(g.signature[E])&&!(A&&(E===5||E===6))&&a(x[E])}}}S(k,"trace"),k();let m;do{m=!1;for(const l of o)for(const g of l.pairs){if(l.kept.has(g))continue;const x=g[l.mode===1?0:1];x!==null&&typeof x!="number"&&!i.has(x)||(l.kept.add(g),a(g[0]),a(g[1]),m=!0)}k()}while(m);for(const l of o){let g=null;for(const[x,A]of l.kept)g=s.host.link(2,s.host.link(2,x,A),g);r.set(l.object,g)}return r}S(oe,"weakImageEntries");
-// References reserve zero for NIL, odd words for immediates, and 2 for
-// discovery. Every wrapped delta between two IDs must fit the remaining words.
+//~ Roots and the restore scratch buffer use absolute even words for object IDs.
 const maxCoreId = 0x7ffffffe;
+//~ Ranked columns use 236 inline ranks and 16 tags for pages of 256 ranks.
+const coreReferenceCacheSize = 252;
+const coreInlineRanks = coreReferenceCacheSize - 16, coreRankLimit = 4096;
+
+//~ Misra-Gries keeps a bounded set of frequent targets. Each full sweep
+//~ cancels distinct occurrences, bounding total work by the column length.
+function coreRankedTargets(targets) {
+  const counts = new Map(), reader = new $(targets);
+  while (reader.position < targets.length) {
+    const id = reader.word(), count = counts.get(id);
+    if (count !== undefined || counts.size < 4 * coreRankLimit)
+      counts.set(id, (count ?? 0) + 1);
+    else for (const [key, remaining] of counts) {
+      if (remaining === 1) counts.delete(key);
+      else counts.set(key, remaining - 1);
+    }
+  }
+  const ranked = [...counts].filter(entry => entry[1] >= 3)
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .slice(0, coreRankLimit).map(entry => entry[0]);
+  const ascending = (a, b) => a - b;
+  return ranked.slice(0, coreInlineRanks).sort(ascending)
+    .concat(ranked.slice(coreInlineRanks).sort(ascending));
+}
+
+function finishCoreReferences(column) {
+  const targets = new $(column.targets.result()), tags = column.result();
+  const ids = coreRankedTargets(targets.bytes), ranks = new Map();
+  const delta = column.delta;
+  delta.word(ids.length);
+  for (let rank = 0; rank < ids.length; rank++) {
+    const previous = rank && rank !== coreInlineRanks ? ids[rank - 1] : 0;
+    delta.word(ids[rank] - previous);
+    ranks.set(ids[rank], rank);
+  }
+
+  const side = ids.length ? new C() : null, misses = side ? new C() : delta;
+  const recent = [];
+  let previousMiss = 0;
+  for (let index = 0; index < tags.length; index++) {
+    if (tags[index] !== 3) continue;
+    const id = targets.word(), rank = ranks.get(id);
+    if (rank !== undefined) {
+      if (rank < coreInlineRanks) tags[index] = 4 + rank;
+      else {
+        const offset = rank - coreInlineRanks;
+        tags[index] = 4 + coreInlineRanks + (offset >>> 8);
+        side.byte(offset & 255);
+      }
+      continue;
+    }
+    if (!side) {
+      const slot = id % coreReferenceCacheSize;
+      if (recent[slot] === id) {
+        tags[index] = 4 + slot;
+        continue;
+      }
+      recent[slot] = id;
+    }
+    misses.word(coreIdDelta(id, previousMiss));
+    previousMiss = id;
+  }
+  if (side) {
+    writeCoreFrame(delta, side.result());
+    delta.append(misses.result());
+  }
+  column.targets = null;
+}
+
+function coreRankContains(ids, id, start, end) {
+  while (start < end) {
+    const mid = (start + end) >>> 1;
+    if (ids[mid] === id) return true;
+    if (ids[mid] < id) start = mid + 1;
+    else end = mid;
+  }
+  return false;
+}
+
+function readCoreRanks(column, delta, objectCount, streams) {
+  const count = delta.word();
+  if (count > coreRankLimit || count > objectCount || count > delta.bytes.length - delta.position)
+    throw new Error('Invalid reference dictionary length in Miricl image.');
+  const ids = column.ranked = new Uint32Array(count);
+  let previous = 0;
+  for (let rank = 0; rank < count; rank++) {
+    if (rank === coreInlineRanks) previous = 0;
+    const gap = delta.word(), id = previous + gap;
+    if (!gap || id > objectCount || (rank >= coreInlineRanks && coreRankContains(ids, id, 0, coreInlineRanks)))
+      throw new Error('Invalid reference dictionary entry in Miricl image.');
+    ids[rank] = previous = id;
+  }
+  if (count) {
+    column.side = new $(delta.take(delta.word()));
+    streams.push(column.side);
+  }
+  column.delta = delta;
+}
 
 function coreIdDelta(id, previous) {
   let delta = id - previous;
@@ -82,15 +179,554 @@ function coreIdDelta(id, previous) {
   return D(delta);
 }
 
-// Columns are opened in graph traversal order. Their length prefixes allow a
-// reader to check each column independently before publishing any roots.
+//~ Logical column ordinals follow graph traversal, independent of physical order.
 function coreColumn(columns, slot, open) {
   return columns[slot] ??= open();
 }
 
-// Only new children are on this suffix. Pop them in array element order,
-// leaving pending siblings and already discovered objects in place.
-function reverseCoreChildren(pending, start) {
+//~ Each split scalar uses the previous high word in graph traversal order.
+//~ The field column retains small changes, grouped by the preceding column.
+function coreHighWords() {
+  let previous = 0, previousLane = 0, nextLane = 0;
+  return (column, high) => {
+    if (!column.trends) {
+      column.trends = new Int16Array(16);
+      column.highLane = nextLane++ & 15;
+    }
+    const lane = previousLane;
+    const prediction = previous + column.trends[lane];
+    if (high === undefined) {
+      high = prediction + R(column.word());
+      if (high < 0 || high > 33554431) throw new Error("Invalid scalar field in Miricl image.");
+    } else column.word(D(high - prediction));
+    const delta = high - previous;
+    if (Math.abs(delta) < 256) column.trends[lane] = delta;
+    previous = high;
+    previousLane = column.highLane;
+    return high;
+  };
+}
+
+//~ Only reference-array payloads use the first discovering struct field as a
+//~ predictor. Roots and array elements use the shared group zero.
+const coreOriginCount = 16;
+function coreFieldOrigin(type, slot) {
+  return (type * 13 + slot + 1) % coreOriginCount;
+}
+
+function coreArrayColumns(columns, origin, signature, length) {
+  if (!origin || !length || !O(signature)) return columns;
+  return (columns.origins ??= [])[origin] ??= [];
+}
+
+const coreShortReferenceLength = 7, coreLongNarrowLength = 24;
+const coreMatchMinimum = 16, coreMatchLimit = 4096;
+
+//~ Each collision replaces the predictor. Only the same payload column and
+//~ exact length can reuse an earlier row's already discovered references.
+const coreRowLimit = 512;
+function coreReferenceRow(rows, column, kind, length, origin) {
+  if (!O(kind) || length <= coreShortReferenceLength || length > coreRowLimit) return;
+  const slot = (length + origin * 13) % 32;
+  const row = rows[slot] ??= {values: []};
+  row.aligned = row.column === column && row.values.length === length;
+  row.column = column;
+  row.values.length = length;
+  return row;
+}
+
+function writeCoreFrame(output, bytes) {
+  output.word(bytes.length);
+  output.append(bytes);
+}
+
+const coreColumnGroup = 1024;
+
+function coreColumnBytes(stream) {
+  const bytes = stream.result();
+  if (stream.ids) {
+    const framed = new C();
+    writeCoreFrame(framed, stream.ids.result());
+    framed.append(bytes);
+    return framed.result();
+  }
+  if (!stream.opaqueBytes) return bytes;
+  if (useCoreOperandLanes(bytes)) {
+    const filtered = packCoreBytes(splitCoreOperands(bytes), true);
+    if (filtered) return filtered;
+  }
+  const coded = packCoreBytes(bytes);
+  if (coded) return coded;
+  const raw = new Uint8Array(1 + bytes.length);
+  raw.set(bytes, 1);
+  return raw;
+}
+
+//~ Wasm call (0x10), i32.const (0x41) and local access (0x20..0x22)
+//~ predict different following bytes. These contexts operate on arbitrary
+//~ bytes, including incomplete operands and data outside instructions.
+function coreOperandLane(byte) {
+  if (byte === 0x10) return 1;
+  if (byte === 0x41) return 2;
+  return byte >= 0x20 && byte <= 0x22 ? 3 : 0;
+}
+
+function useCoreOperandLanes(bytes) {
+  if (bytes.length < 262144 || bytes.length > 0xffffffff - 20) return false;
+  const stride = Math.ceil(bytes.length / 4096);
+  let hits = 0;
+  for (let i = 0; i + 1 < bytes.length; i += stride) {
+    if (coreOperandLane(bytes[i]) && bytes[i + 1] < 32) hits++;
+  }
+  return hits >= 128;
+}
+
+function splitCoreOperands(bytes) {
+  const lanes = Array.from({length: 4}, () => new C());
+  for (let index = 0; index < bytes.length;) {
+    const byte = bytes[index++];
+    lanes[0].byte(byte);
+    const lane = coreOperandLane(byte);
+    if (!lane) continue;
+    for (let digit = 0; digit < 3 && index < bytes.length; digit++) {
+      const next = bytes[index++];
+      lanes[lane].byte(next);
+      if (next < 128) break;
+    }
+  }
+  const output = new C();
+  for (const lane of lanes) writeCoreFrame(output, lane.result());
+  return output.result();
+}
+
+function joinCoreOperands(bytes) {
+  const frame = new $(bytes);
+  const lanes = Array.from({length: 4}, () => new $(frame.take(frame.word())));
+  if (frame.position !== bytes.length) throw new Error('Invalid byte filter extent in Miricl image.');
+  const size = lanes.reduce((total, lane) => total + lane.bytes.length, 0);
+  const output = new Uint8Array(size);
+  //~ Every output byte consumes one bounded lane byte. Filling the output
+  //~ therefore exhausts all four lanes, including a partial operand at EOF.
+  for (let index = 0; index < size;) {
+    const byte = output[index++] = lanes[0].byte();
+    const lane = coreOperandLane(byte);
+    if (!lane) continue;
+    for (let digit = 0; digit < 3 && index < size; digit++) {
+      const next = output[index++] = lanes[lane].byte();
+      if (next < 128) break;
+    }
+  }
+  return output;
+}
+
+//~ Keep similar byte distributions near each other in the outer compressor's
+//~ window. Bound both the histogram sample and the nearest-neighbor search.
+function orderCoreColumns(rows) {
+  if (rows.reduce((total, row) => total + row.bytes.length, 0) < rows.length * 16) return;
+  const extent = 8192;
+  function histogram(row, start) {
+    const bytes = row.bytes, bins = new Float64Array(14);
+    const end = Math.min(start + extent, bytes.length);
+    const step = Math.max(1, Math.ceil((end - start) / 4096));
+    for (let k = start; k < end; k += step) {
+      const byte = bytes[k];
+      bins[byte < 8 ? byte : 36 - Math.clz32(byte)]++;
+    }
+    const samples = Math.ceil((end - start) / step) || 1;
+    for (let k = 0; k < 13; k++) bins[k] /= samples;
+    bins[13] = Math.min(15, Math.log2(bytes.length + 1)) * 0.1;
+    return bins;
+  }
+  for (const row of rows) row.bins = histogram(row, 0);
+  rows.sort((a, b) => b.bytes.length - a.bytes.length);
+  for (let i = 1; i < rows.length; i++) {
+    const prior = rows[i - 1], start = prior.bytes.length - extent;
+    const previous = start > 0 ? histogram(prior, start) : prior.bins;
+    let nearest = i, best = Infinity;
+    for (let j = i; j < Math.min(rows.length, i + 256); j++) {
+      let distance = 0;
+      for (let k = 0; k < previous.length; k++) distance += Math.abs(previous[k] - rows[j].bins[k]);
+      if (distance < best) {
+        nearest = j;
+        best = distance;
+      }
+    }
+    [rows[i], rows[nearest]] = [rows[nearest], rows[i]];
+  }
+}
+
+function writeCoreColumns(output, streams) {
+  for (let start = 0; start < streams.length; start += coreColumnGroup) {
+    const rows = streams.slice(start, start + coreColumnGroup).map((stream, index) =>
+      ({bytes: coreColumnBytes(stream), index}));
+    orderCoreColumns(rows);
+    output.word(rows.length);
+    for (const {index, bytes} of rows) {
+      output.word(index);
+      output.word(bytes.length);
+    }
+    for (const {bytes} of rows) output.append(bytes);
+  }
+}
+
+function readCoreColumnGroup(wire) {
+  const count = wire.word();
+  if (!count || count > coreColumnGroup || 2 * count > wire.bytes.length - wire.position)
+    throw new Error('Invalid column count in Miricl image.');
+  const bounds = new Uint32Array(2 * count);
+  let end = 0;
+  for (let i = 0; i < count; i++) {
+    const index = wire.word();
+    if (index >= count || bounds[2 * index]) throw new Error('Invalid column index in Miricl image.');
+    //~ Offsets are relative to the group's payload. One-based starts
+    //~ distinguish empty columns from missing directory entries.
+    bounds[2 * index] = end + 1;
+    end += wire.word();
+    if (end > wire.bytes.length - wire.position) throw new Error('Truncated Miricl image columns.');
+    bounds[2 * index + 1] = end;
+  }
+  return {bounds, bytes: wire.take(end), next: 0};
+}
+
+function rememberDistance(recent, index, value) {
+  for (let i = index; i > 0; i--) recent[i] = recent[i - 1];
+  recent[0] = value;
+}
+
+//~ Keep literal runs, match lengths and backward distances in separate streams
+//~ for the outer image compressor. Hashes only select candidates for comparison.
+function packCoreBytes(bytes, filtered = false) {
+  const size = bytes.length;
+  if (size < 4096) return null;
+  const bits = Math.ceil(Math.log2(size));
+  const heads = new Uint32Array(2 ** Math.min(bits, 18));
+  const windowSize = 2 ** Math.min(bits - 1, 18);
+  const links = new Uint32Array(windowSize);
+  const literals = new C(), runs = new C(), lengths = new C();
+  const distances = Array.from({length: 5}, () => new C()), recent = [0, 0, 0, 0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, size);
+  const shift = 32 - Math.min(bits, 18);
+  function hash(index) {
+    const key = view.getInt32(index, true) ^ Math.imul(view.getInt32(index + 12, true), 0x9e3779b1);
+    return Math.imul(key, 0x85ebca77) >>> shift;
+  }
+  function insert(index) {
+    if (index + coreMatchMinimum > size) return;
+    const bucket = hash(index);
+    links[index & (links.length - 1)] = heads[bucket];
+    heads[bucket] = index + 1;
+  }
+  let best, distance;
+  function find(index) {
+    best = 0;
+    const limit = Math.min(coreMatchLimit, size - index);
+    let candidate = heads[hash(index)] - 1;
+    for (let probe = 0; probe < 16 && candidate >= 0; probe++) {
+      if (bytes[candidate + best] === bytes[index + best]) {
+        let count = 0;
+        while (count < limit && bytes[candidate + count] === bytes[index + count]) count++;
+        if (count > best && index - candidate <= 0xfffffffb) {
+          best = count;
+          distance = index - candidate;
+          if (best === limit) break;
+        }
+      }
+      //~ The bucket still identifies these bytes beyond the ring, but its
+      //~ predecessor slot can already have been reused.
+      if (index - candidate >= windowSize) break;
+      candidate = links[candidate & (links.length - 1)] - 1;
+    }
+  }
+  let index = 0, start = 0, pending = false;
+  while (index + coreMatchMinimum <= size) {
+    if (!pending) find(index);
+    pending = false;
+    if (best < coreMatchMinimum) {
+      insert(index++);
+      continue;
+    }
+    //~ Keep a longer one-byte lookahead match for the next iteration.
+    const count = best, back = distance;
+    if (index + count < size && count < coreMatchLimit) {
+      find(index + 1);
+      if (best > count) {
+        insert(index++);
+        pending = true;
+        continue;
+      }
+    }
+    const end = index + count;
+    let left = index;
+    while (left > start && left > back && end - left < coreMatchLimit &&
+           bytes[left - 1] === bytes[left - back - 1]) left--;
+    literals.append(bytes.subarray(start, left));
+    runs.word(left - start);
+    lengths.word(end - left - coreMatchMinimum);
+    const rank = recent.indexOf(back);
+    let code = rank < 0 ? 4 + back : rank;
+    rememberDistance(recent, rank < 0 ? 3 : rank, back);
+    let plane = 0;
+    while (code >= 128) {
+      distances[plane++].byte(128 | (code & 127));
+      code >>>= 7;
+    }
+    distances[plane].byte(code);
+    while (index < end) insert(index++);
+    start = index;
+  }
+  literals.append(bytes.subarray(start));
+  runs.word(size - start);
+  const columns = [literals, runs, lengths, ...distances];
+  const coded = columns.reduce((total, column) => total + column.position, 0);
+  if (size > 4 * coded || coded + 5 * (1 + columns.length) >= size) return null;
+  const frame = new C();
+  if (filtered) frame.word(1);
+  frame.word(size);
+  for (const column of columns) writeCoreFrame(frame, column.result());
+  return frame.result();
+}
+
+function unpackCoreBytes(frame) {
+  let size = frame.word();
+  if (!size) return frame.take(frame.bytes.length - frame.position);
+  const fail = () => { throw new Error('Invalid byte array compression in Miricl image.'); };
+  const filtered = size === 1;
+  if (filtered) {
+    size = frame.word();
+    if (size < 4) fail();
+  }
+  const columns = Array.from({length: 8}, () => frame.take(frame.word()));
+  if (frame.position !== frame.bytes.length || size > 4 * columns.reduce((n, c) => n + c.length, 0)) fail();
+  //~ Validate exact coverage and each backward reference before allocating the output.
+  function walk(bytes) {
+    const [literals, runs, lengths, ...distances] = columns.map(column => new $(column));
+    const recent = [0, 0, 0, 0];
+    function readDistance() {
+      let code = 0;
+      for (let i = 0; i < 5; i++) {
+        const b = distances[i].byte();
+        if ((i === 4 && b > 15) || (i > 0 && b === 0)) fail();
+        code += (b & 127) * 2 ** (7 * i);
+        if (b < 128) break;
+      }
+      const value = code < 4 ? recent[code] : code - 4;
+      rememberDistance(recent, code < 4 ? code : 3, value);
+      return value;
+    }
+    let out = 0;
+    for (;;) {
+      const run = runs.word();
+      if (run > size - out) fail();
+      const chunk = literals.take(run);
+      if (bytes) bytes.set(chunk, out);
+      out += run;
+      if (lengths.position === lengths.bytes.length) break;
+      const count = lengths.word() + coreMatchMinimum, distance = readDistance();
+      if (!distance || distance > out || count > coreMatchLimit || count > size - out) fail();
+      if (bytes) for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
+      out += count;
+    }
+    if (out !== size || [literals, runs, ...distances].some(c => c.position !== c.bytes.length)) fail();
+  }
+  walk();
+  const bytes = new Uint8Array(size);
+  walk(bytes);
+  return filtered ? joinCoreOperands(bytes) : bytes;
+}
+
+function writeCoreIntegerArray(layout, object, length, columns, open) {
+  const flags = coreColumn(columns, 2, open), data = coreColumn(columns, 3, open);
+  data.opaqueBytes = true;
+  const start = data.position;
+  data.reserve(length);
+  let j = 0;
+  for (; j < length; j++) {
+    const value = layout.read(object, j);
+    if (value >>> 8) break;
+    data.bytes[data.position++] = value;
+  }
+  if (j === length) {
+    flags.byte(1);
+    return true;
+  }
+  data.position = start;
+  //~ Compare exact delta-stream ULEB bytes against four little-endian bytes per word.
+  let size = 0, previous = columns[4]?.previousWord ?? 0;
+  for (let index = 0; index < length; index++) {
+    const value = D(layout.read(object, index));
+    const delta = D(value - previous);
+    size += 1 + Math.floor((31 - Math.clz32(delta | 1)) / 7);
+    previous = value;
+  }
+  if (size >= 4 * length) {
+    flags.byte(2);
+    data.reserve(4 * length);
+    const view = new DataView(data.bytes.buffer);
+    for (let j = 0; j < length; j++) view.setInt32(start + j * 4, layout.read(object, j), true);
+    data.position += 4 * length;
+    return true;
+  }
+  flags.byte(0);
+  return false;
+}
+
+function narrowCoreColumn(columns, length, open) {
+  return coreColumn(columns, length >= coreLongNarrowLength ? 7 : 6, open);
+}
+
+//~ Bootstrap initialization consumes and drops the original passive segments.
+//~ Only snapshot-capable instances need an owned copy of their name records.
+function collectCoreNameRecords(vm) {
+  const sources = [];
+  let extent = 0;
+  for (let slot = 0; slot < 3; slot++) {
+    const read = vm['core-preset:' + slot];
+    if (read === undefined) continue;
+    const length = read(0);
+    if (!Number.isInteger(length) || length < 0 || length > vm.memory.buffer.byteLength)
+      throw new Error('Invalid bootstrap name table extent.');
+    if (length) sources.push({read, length});
+    extent = Math.max(extent, length);
+  }
+  if (!extent) return;
+  const saved = new Uint8Array(vm.memory.buffer, 0, extent).slice();
+  try {
+    return sources.map(({read, length}) => {
+      if (read(1) !== length) throw new Error('Invalid bootstrap name table extent.');
+      return new Uint8Array(vm.memory.buffer, 0, length).slice();
+    });
+  } finally {
+    new Uint8Array(vm.memory.buffer, 0, extent).set(saved);
+  }
+}
+
+//~ IDs follow first occurrence in base-table order. Keep the expanded names
+//~ and their reverse index local to one capture or restore.
+function coreNameLookup(tables) {
+  if (!tables) return;
+  let dictionary;
+  return () => {
+    if (dictionary) return dictionary;
+    const names = [], indices = new Map();
+    for (const table of tables) {
+      let previous = '';
+      for (let offset = 0; offset < table.length;) {
+        const prefix = table[offset + 1], size = table[offset + 2];
+        offset += 3;
+        if (size === undefined || prefix > previous.length || prefix + size > 255 ||
+            offset + size > table.length) throw new Error('Invalid bootstrap name record.');
+        const suffix = table.subarray(offset, offset + size);
+        if (suffix.some(byte => byte >= 128)) throw new Error('Invalid bootstrap name character.');
+        previous = previous.slice(0, prefix) + String.fromCharCode(...suffix);
+        if (!indices.has(previous)) {
+          indices.set(previous, names.length);
+          names.push(previous);
+        }
+        offset += size;
+      }
+    }
+    return dictionary = {names, indices};
+  };
+}
+
+function coreNameWord(reader) {
+  const start = reader.position, value = reader.word();
+  if (reader.position > start + 1 && reader.bytes[reader.position - 1] === 0)
+    throw new Error('Noncanonical bootstrap name word.');
+  return value;
+}
+
+function shortNarrowHistory(column) {
+  return column.history ??= new Uint8Array(2 * (coreLongNarrowLength - 1));
+}
+
+function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
+  const flags = coreColumn(columns, 5, open);
+  let occupied = 0;
+  for (let index = 0; index < length; index++) {
+    const value = layout.read(object, index);
+    if (value & ~0xff000000ffn) {
+      flags.byte(0);
+      return false;
+    }
+    if (value) occupied = 2 * index + (value > 255n ? 2 : 1);
+  }
+  const padding = Math.min(3, 2 * length - occupied);
+  const data = narrowCoreColumn(columns, length, open), count = 2 * length - padding;
+  if (length >= coreLongNarrowLength) data.opaqueBytes = true;
+  data.reserve(count);
+  const start = data.position;
+  for (let j = 0; j < count; j += 2) {
+    const value = Number(layout.read(object, j / 2));
+    data.bytes[data.position++] = value;
+    if (j + 1 < count) data.bytes[data.position++] = value / 0x100000000;
+  }
+  let prefix = 0;
+  if (!data.opaqueBytes) {
+    const previous = shortNarrowHistory(data), limit = Math.min(count, data.previousLength ?? 0);
+    while (prefix < limit && previous[prefix] === data.bytes[start + prefix]) prefix++;
+    previous.set(data.bytes.subarray(start, data.position));
+    data.previousLength = count;
+    data.ids ??= new C();
+    if (count - prefix >= 3 && preset) {
+      const id = preset().indices.get(String.fromCharCode(...previous.subarray(0, count)));
+      if (id !== undefined) {
+        data.position = start;
+        data.ids.word(id);
+        flags.byte(245 + padding);
+        return true;
+      }
+    }
+    if (prefix) {
+      data.bytes.copyWithin(start, start + prefix, data.position);
+      data.position -= prefix;
+    }
+  }
+  flags.byte(1 + padding + 4 * prefix);
+  return true;
+}
+
+function readNarrowCoreArray(mode, columns, length, open, records, preset, streams) {
+  const named = mode >= 245 && mode <= 248;
+  const prefix = named ? 0 : (mode - 1) >>> 2, count = 2 * length - ((mode - 1) & 3);
+  const short = length < coreLongNarrowLength;
+  if ((named && !short) || prefix > count || prefix > (short ? columns[6]?.previousLength ?? 0 : 0))
+    throw new Error('Invalid wide array encoding in Miricl image.');
+  const data = narrowCoreColumn(columns, length, open);
+  if (short && !data.ids) {
+    data.ids = new $(data.take(coreNameWord(data)));
+    streams.push(data.ids);
+  }
+  let bytes;
+  if (short) {
+    const previous = shortNarrowHistory(data);
+    if (named) {
+      const id = coreNameWord(data.ids), name = preset?.().names[id];
+      if (name === undefined || name.length !== count) throw new Error('Invalid bootstrap name reference.');
+      for (let j = 0; j < count; j++) previous[j] = name.charCodeAt(j);
+    } else previous.set(data.take(count - prefix), prefix);
+    data.previousLength = count;
+    bytes = previous.subarray(0, count);
+  } else bytes = data.take(count);
+  for (let j = 0; j < length; j++) {
+    const low = bytes[2 * j] ?? 0, high = bytes[2 * j + 1] ?? 0;
+    records.byte(low || high ? 1 : 0);
+    if (low || high) {
+      records.reserve(8);
+      records.bytes[records.position] = low;
+      records.bytes[records.position + 4] = high;
+      records.position += 8;
+    }
+  }
+}
+
+//~ Reverse only the fresh children for element-order visitation. Move the
+//~ children of a non-positional array to a lower-priority stack in that order.
+function scheduleCoreChildren(pending, start, deferred) {
+  if (deferred) {
+    while (pending.length > start) deferred.push(pending.pop());
+    return;
+  }
   for (let left = start, right = pending.length - 1; left < right; left++, right--) {
     const child = pending[left];
     pending[left] = pending[right];
@@ -100,54 +736,67 @@ function reverseCoreChildren(pending, start) {
 
 function writeCoreWide(column, value, open) {
   if (!value) {
-    column.word(0);
+    column.byte(0);
     return;
   }
   const bytes = column.wideBytes ??= new DataView(new ArrayBuffer(8));
   bytes.setBigInt64(0, value, true);
-  const occupied = bytes.getUint32(0, true) | bytes.getUint32(4, true);
-  const width = Math.ceil((32 - Math.clz32(occupied)) / 8);
-  column.word(width);
   const planes = column.planes ??= [];
-  for (let j = 0; j < width; j++) {
-    const plane = coreColumn(planes, j, open);
-    plane.byte(bytes.getUint8(j));
-    plane.byte(bytes.getUint8(j + 4));
+  let mask = 0;
+  for (let j = 0; j < 8; j++) {
+    const byte = bytes.getUint8(j);
+    if (byte) {
+      mask |= 1 << j;
+      coreColumn(planes, j, open).byte(byte);
+    }
   }
+  column.byte(mask);
 }
 
-function ae(vm, base, weakTables) {
+function ae(vm, base, weakTables, tables) {
+  const preset = coreNameLookup(tables);
   const layouts = P(vm), weak = oe(vm, layouts, weakTables);
-  const roots = new C(), headers = new C(), streams = [], pending = [], ids = new Map();
+  const roots = new C(), headers = new C(), streams = [headers], pending = [], deferred = [], ids = new Map();
   const dictionaries = layouts.types.map(() => new Map());
+  const rows = [], changed = new Uint8Array(coreRowLimit / 8);
+  const highWord = coreHighWords();
   let descriptors = 0;
   function open() {
     const column = new C();
     streams.push(column);
     return column;
   }
-  function reference(value, column, owner) {
-    if (value === null) return 0;
-    if (typeof value === 'number') return D(value) * 2 + 1;
+  function writeReference(column, value, owner, origin = 0) {
+    if (value === null) return column.byte(0);
+    if (typeof value === 'number') {
+      if (!owner) return column.word(D(value) * 2 + 1);
+      column.byte(2);
+      return (column.immediate ??= open()).word(D(value));
+    }
     let id = ids.get(value);
-    const fresh = id === undefined;
-    if (fresh) {
+    if (id === undefined) {
       id = ids.size + 1;
       if (id > maxCoreId) throw new Error('Too many objects in Miricl image.');
-      ids.set(value, id);
+      //~ The largest packed ID is below 2^35, exactly representable in JS.
+      ids.set(value, id * coreOriginCount + origin);
       pending.push(value);
+      if (owner) return column.byte(1);
+    } else id = Math.floor(id / coreOriginCount);
+    if (!owner) return column.word(2 * id);
+    //~ Reserve the logical lane on first use, before ranks are known.
+    if (!column.targets) {
+      column.delta = open();
+      column.targets = new C();
     }
-    if (!owner) return 2 * id;
-    const word = fresh ? 2 : 4 + 2 * coreIdDelta(id, column.previousId ?? owner);
-    column.previousId = id;
-    return word;
+    column.byte(3);
+    column.targets.word(id);
   }
   function scalar(column, word) {
     column.word(D(word - (column.previousWord ?? 0)));
     column.previousWord = word;
   }
-  function field(column, kind, value, owner) {
-    if (O(kind)) column.word(reference(value, column, owner));
+  function field(column, kind, value, owner, origin) {
+    if (O(kind)) writeReference(column, value, owner, origin);
     else if (kind.toLowerCase() === 'l') writeCoreWide(column, value, open);
     else scalar(column, kind === 'e' ? F(value) : D(value));
   }
@@ -168,12 +817,13 @@ function ae(vm, base, weakTables) {
   roots.word(coreImageVersion);
   layouts.roots.read().forEach((value, slot) => {
     const kind = layouts.roots.signature[slot];
-    if (O(kind)) roots.word(reference(value, roots, 0));
+    if (O(kind)) writeReference(roots, value, 0);
     else if (kind.toLowerCase() === 'l') roots.wide(value);
     else roots.word(D(value));
   });
-  while (pending.length) {
-    const object = pending.pop(), owner = ids.get(object);
+  while (pending.length || deferred.length) {
+    const object = pending.length ? pending.pop() : deferred.pop(), packed = ids.get(object);
+    const owner = Math.floor(packed / coreOriginCount);
     const layout = layouts.types[vm['core-object-type'](object)];
     if (!layout) throw new Error('The image contains a thread or a host object that cannot be restored.');
     const signature = layout.signature;
@@ -182,24 +832,39 @@ function ae(vm, base, weakTables) {
       coreColumn(cols, 0, open).word(length);
       if (layout.type === vm['core-vector-type'].value)
         coreColumn(cols, 1, open).word(vm['core-vector-word'](object));
-      if (signature === 'i') {
-        const flags = coreColumn(cols, 2, open), data = coreColumn(cols, 3, open);
-        const start = data.position;
-        data.reserve(length);
-        let j = 0;
-        for (; j < length; j++) {
+      if (signature === 'i' && writeCoreIntegerArray(layout, object, length, cols, open)) continue;
+      if (signature === 'l' && writeNarrowCoreArray(layout, object, length, cols, open, preset)) continue;
+      const positional = O(signature) && length <= coreShortReferenceLength;
+      const origin = packed % coreOriginCount;
+      const payload = coreArrayColumns(cols, origin, signature, length);
+      const data = positional ? null : coreColumn(payload, 4, open);
+      const row = coreReferenceRow(rows, data, signature, length, origin);
+      let patch = false;
+      if (row?.aligned) {
+        const flags = data.flags ??= open(), size = Math.ceil(length / 8);
+        changed.fill(0, 0, size);
+        let differences = 0;
+        for (let j = 0; j < length; j++) {
           const value = layout.read(object, j);
-          if (value >>> 8) break;
-          data.bytes[data.position++] = value;
+          if (value !== row.values[j]) {
+            row.values[j] = value;
+            changed[j >>> 3] |= 1 << (j & 7);
+            differences++;
+          }
         }
-        flags.word(j === length ? 1 : 0);
-        if (j === length) continue;
-        data.position = start;
+        patch = differences * 10 <= length;
+        flags.byte(Number(patch));
+        if (patch) flags.append(changed.subarray(0, size));
       }
-      const data = coreColumn(cols, 4, open);
       const start = pending.length;
-      for (let j = 0; j < length; j++) field(data, signature, layout.read(object, j), owner);
-      reverseCoreChildren(pending, start);
+      for (let j = 0; j < length; j++) {
+        if (patch && !(changed[j >>> 3] & 1 << (j & 7))) continue;
+        const value = row?.aligned ? row.values[j] : layout.read(object, j);
+        if (row && !row.aligned) row.values[j] = value;
+        const column = patch ? (data.patch ??= open()) : data ?? coreColumn(payload, 5 + j, open);
+        field(column, signature, value, owner);
+      }
+      scheduleCoreChildren(pending, start, positional ? null : deferred);
     } else {
       const values = layout.read(object);
       if (weak.has(object)) { values[5] = weak.get(object); values[6] = null; }
@@ -211,16 +876,15 @@ function ae(vm, base, weakTables) {
       }
       const split = (mask & 1) && signature[0].toLowerCase() === 'i';
       const first = split ? D(values[0]) : 0, cols = columns(layout, mask, first & 127);
-      if (split) scalar(coreColumn(cols, 0, open), first >>> 7);
+      if (split) highWord(coreColumn(cols, 0, open), first >>> 7);
       for (let slot = split ? 1 : 0; slot < signature.length; slot++)
-        if (mask & 1 << slot) field(coreColumn(cols, slot, open), signature[slot], values[slot], owner);
+        if (mask & 1 << slot)
+          field(coreColumn(cols, slot, open), signature[slot], values[slot], owner, coreFieldOrigin(layout.type, slot));
     }
   }
+  for (const column of streams) if (column.targets) finishCoreReferences(column);
   roots.word(ids.size);
-  for (const stream of [headers, ...streams]) {
-    roots.word(stream.position);
-    roots.append(stream.result());
-  }
+  writeCoreColumns(roots, streams);
   const framing = new C();
   framing.word(0);
   if (roots.position > 0xffffffff - 1 - N.length) throw new Error('Miricl image section exceeds the 32-bit size limit.');
@@ -234,8 +898,8 @@ function ae(vm, base, weakTables) {
   return image;
 }
 S(ae,"captureCore");function H(w,t){const e=WebAssembly.Module.customSections(w,"miricl.entries"),s=S(l=>{throw new Error(`Invalid native entry metadata: ${l}.`)},"fail");if(!e.length)return WebAssembly.Module.exports(w).some(l=>l.name==="entries"&&l.kind==="table")&&s("missing section for entries table"),null;e.length!==1&&s("duplicate section");const r=new $(new Uint8Array(e[0])),i=S(()=>{const l=r.position,g=r.word();return r.position>l+1&&r.bytes[r.position-1]===0&&s("noncanonical integer"),g},"word");i()!==2&&s("unsupported version");const n=i(),o=r.take(1)[0];(!n||n>t.length)&&s("entry count exceeds module bounds"),o>1&&s("unknown descriptor mode");const a=o?Array.from({length:n},i):new Uint8Array(n);r.position!==r.bytes.length&&s("descriptor extent");let d=0;for(const l of a){const g=l&31,x=l>>>5;if(!g){l&&s("usage without direct entry");continue}g>17&&s("direct arity exceeds sixteen arguments"),x&&x-1>=2**(g-1)&&s("argument usage exceeds arity"),d++}const k=n+d;k>t.length&&s("table size exceeds module bounds");let m;for(const l of q(t)){if(l.kind===8&&s("start function is not permitted"),l.kind!==4)continue;m&&s("duplicate table section");const g=new $(l.payload);(g.word()!==1||g.take(1)[0]!==112||g.word()!==1||g.word()!==k||g.word()!==k||g.position!==g.bytes.length)&&s("expected one fixed funcref table matching the entries"),m=!0}return(!m||WebAssembly.Module.imports(w).some(l=>l.kind==="table"))&&s("entry table must be defined by the module"),WebAssembly.Module.exports(w).some(l=>l.name==="entries"&&l.kind==="table")||s("missing entries table export"),{count:n,size:k,descriptors:a}}S(H,"compactNativeEntries");function ce(w,t){try{if(w.length>1048576)return null;let e=16384;const s=S((y=1)=>{if((e-=y)<0)throw 0},"spend"),r=S(y=>new $(y),"read"),i=S(y=>{const I=y.word();return s(I),I},"count"),n=S(y=>new TextDecoder("utf-8",{fatal:!0}).decode(y.take(i(y))),"text"),o=S(y=>{if(y.position!==y.bytes.length)throw 0},"complete"),a=[],d=[],k=[],m=[],l=new Map;let g=null;for(const{kind:y,payload:I}of q(w)){s();const f=r(I);if(y===1){for(let h=i(f);h--;){const form=f.take(1)[0];if(form!==96){const prefix=form===94&&a.length===0?[127,1]:form===80&&a.length===2?[0,95,3,127,1,109,1,109,1]:form===80&&a.length===3?[0,94,109,1]:form===79&&a.length===4?[1,3,94,109,1]:form===78&&a.length===1?[1,80,0,95,7,127,0,127,1,124,0,99,0,0,109,1,109,1,109,1]:null;if(!prefix||!f.take(prefix.length).every((v,j)=>v===prefix[j]))throw 0;a.push(null);continue}const c=[...f.take(i(f))],p=[...f.take(i(f))];if(![...c,...p].every(u=>[127,126,125,124,123,112,111,109].includes(u)))throw 0;a.push({parameters:c,results:p})}o(f)}else if(y===2){for(let h=i(f);h--;){const c=n(f),p=n(f),u=f.take(1)[0];if(u===3&&c==="p"){f.take(2);continue}if(u===4&&c==="m"){f.take(1);f.word();continue}if(u!==0)throw 0;d.push({module:c,name:p,type:f.word()})}o(f)}else if(y===3){for(let h=i(f);h--;)k.push(f.word());o(f)}else if(y===7){for(let h=i(f);h--;){const c=n(f),p=f.take(1)[0],u=f.word();p===0&&l.set(c,u)}o(f)}else{if(y===8)throw 0;if(y===9&&t){for(let h=i(f);h--;){const c=f.word();if(c===0&&g===null){if(f.take(3).some((p,u)=>p!==[65,0,11][u]))throw 0;g=[];for(let p=i(f);p--;)g.push(f.word())}else if(c===3){if(f.take(1)[0]!==0)throw 0;for(let p=i(f);p--;)f.word()}else throw 0}o(f)}else if(y===10){for(let h=i(f);h--;)m.push(f.take(f.word()));o(f)}}}if(k.length!==m.length||t&&g?.length!==t.size)return null;const x=S((y,I)=>y&&y.parameters.length===I&&y.parameters.every(f=>f===111)&&y.results.length===1&&y.results[0]===111,"signature"),A=(index, arity) => {
-  // 0 is unknown, 1 is NIL, and 2+n is Lisp argument n. The closure
-  // and padding arguments cannot authorize a returned value.
+  //~ 0 is unknown, 1 is NIL, and 2+n is Lisp argument n. The closure
+  //~ and padding arguments cannot authorize a returned value.
   try {
     const body = m[index - d.length], width = arity <= 4 ? 4 : 16;
     if (!body || body.length > 1024 || !x(a[k[index - d.length]], width + 1)) return 0;
@@ -299,8 +963,8 @@ function bindProjectionAuthority(vm) {
 }
 function instantiateNative(module, bytes, vm, imports) {
   const descriptors = WebAssembly.Module.imports(module);
-  // WebAssembly ref.eq accepts eqref operands. Compare the actual exported
-  // Wasm functions here, preserving identity across every module instance.
+  //~ WebAssembly ref.eq accepts eqref operands. Compare the actual exported
+  //~ Wasm functions here, preserving identity across every module instance.
   if (descriptors.some(entry => entry.module === "m" && entry.name === "same-entry"))
     imports = {__proto__: null, ...imports, m: {__proto__: null, ...imports.m,
       "same-entry": (actual, expected) => actual === expected}};
@@ -368,8 +1032,8 @@ function instantiateNative(module, bytes, vm, imports) {
     return new WebAssembly.Instance(module, {...imports, p: {epoch: 0n, active: 1}});
   }
 
-  // The Wasm validator proved the original globals are never written. Keep
-  // those bytes for saved images and bind live state only to this instance.
+  //~ The Wasm validator proved the original globals are never written. Keep
+  //~ those bytes for saved images and bind live state only to this instance.
   const promoted = bytes.slice();
   for (const offset of offsets) promoted[offset] = 1;
   return new WebAssembly.Instance(new WebAssembly.Module(promoted), {
@@ -438,7 +1102,8 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
 function he(vm, bytes, requested, imports) {
   return loadNativeInstance(new WebAssembly.Module(bytes), bytes, vm, imports, requested).bindings;
 }
-function le(w,t,e){
+function le(w,t,e,tables){
+  const preset = coreNameLookup(tables);
   const hashTableType = w["core-hash-table-type"]?.value;
   const scanType = w["core-strong-hash-scan-type"]?.value;
   const {roots:s, types:r} = P(w), wire = new $(t);
@@ -457,31 +1122,37 @@ function le(w,t,e){
       values: Array.from(signature, field => field.toLowerCase() === "l" ? 0n : 0),
       mutableData: mutable.some(slot => mask & 1 << slot), needsSet: mutable.length > 0};
   }
-  function scalar(high, prefix) {
-    if (high > 33554431) throw new Error("Invalid scalar field in Miricl image.");
-    return high * 128 + prefix;
-  }
-  // Each visit overwrites every serialized slot. The others retain their
-  // wire defaults. A suspended immutable visit rereads its record on return.
+  //~ Each visit overwrites every serialized slot. The others retain their
+  //~ wire defaults. A suspended immutable visit rereads its record on return.
   function fields({signature, values, slots, prefix}) {
     for (const slot of slots) {
       values[slot] = i.field(signature[slot]);
     }
-    if (prefix !== undefined) values[0] = scalar(values[0], prefix);
+    if (prefix !== undefined) values[0] = values[0] * 128 + prefix;
     return values;
   }
   if (wire.word() !== coreImageVersion) throw new Error("Unsupported Miricl image format.");
   const d = [...s.signature].map(kind => wire.field(kind));
   const m = wire.word();
+  let group;
   function open() {
-    const column = new $(wire.take(wire.word()));
+    if (!group || group.next === group.bounds.length) group = readCoreColumnGroup(wire);
+    const start = group.bounds[group.next++] - 1, end = group.bounds[group.next++];
+    const column = new $(group.bytes.subarray(start, end));
     streams.push(column);
     return column;
   }
   const streams = [], headers = open();
+  function openBytes() {
+    const data = new $(unpackCoreBytes(open()));
+    streams.push(data);
+    return data;
+  }
   if (m > maxCoreId || m > headers.bytes.length) throw new Error("Invalid object count in Miricl image.");
+  const rows = [];
+  const highWord = coreHighWords();
   let discovered = 0;
-  const pending = [];
+  const pending = [], deferred = [];
   d.forEach((value, slot) => {
     if (!O(s.signature[slot]) || !value || value & 1) return;
     const id = value / 2;
@@ -493,49 +1164,74 @@ function le(w,t,e){
   });
   const incoming = new Uint8Array(m + 1);
   const l = new Uint32Array(m + 1), g = new Uint32Array(m + 1), x = [null], A = new Array(m + 1), E = new Map();
-  // Later validation revisits individual records in dependency order. Materialize
-  // only their field values, with absolute references, in an indexed scratch buffer.
+  //~ Later validation revisits individual records in dependency order. Materialize
+  //~ only their field values, with absolute references, in an indexed scratch buffer.
   const records = new C();
-  function unpack(column, kind, owner) {
-    const word = column.word();
+  function unpack(column, kind, origin = 0) {
     if (O(kind)) {
-      if (!word || word & 1) return word;
-      let id;
-      if (word === 2) {
-        id = ++discovered;
+      const tag = column.byte();
+      if (tag === 0) return 0;
+      if (tag === 1) {
+        const id = ++discovered;
         if (id > m) throw new Error('Invalid object reference in Miricl image.');
+        g[id] = origin;
         pending.push(id);
-      } else {
-        id = (column.previousId ?? owner) + R(word / 2 - 2);
+        return 2 * id;
+      }
+      if (tag === 2) {
+        const immediate = (column.immediate ??= open()).word();
+        if (immediate > 0x7fffffff) throw new Error('Invalid immediate in Miricl image.');
+        return 2 * immediate + 1;
+      }
+      if (!column.delta) readCoreRanks(column, open(), m, streams);
+      const ids = column.ranked;
+      let id;
+      if (tag === 3) {
+        const delta = column.delta.word();
+        if (delta >= maxCoreId) throw new Error('Invalid object reference delta in Miricl image.');
+        id = (column.previousMiss ?? 0) + R(delta);
         if (id <= 0) id += maxCoreId;
         if (id > maxCoreId) id -= maxCoreId;
-      }
-      if (id > discovered) throw new Error('Invalid object reference in Miricl image.');
-      column.previousId = id;
+        if (ids.length) {
+          if (coreRankContains(ids, id, 0, Math.min(coreInlineRanks, ids.length)) ||
+              coreRankContains(ids, id, coreInlineRanks, ids.length))
+            throw new Error('Duplicate reference dictionary miss in Miricl image.');
+        } else {
+          const recent = column.recent ??= [], slot = id % coreReferenceCacheSize;
+          if (recent[slot] === id) throw new Error('Duplicate reference cache miss in Miricl image.');
+          recent[slot] = id;
+        }
+        column.previousMiss = id;
+      } else if (ids.length) {
+        let rank = tag - 4;
+        if (rank >= coreInlineRanks)
+          rank = coreInlineRanks + (rank - coreInlineRanks) * 256 + column.side.byte();
+        if (rank >= ids.length) throw new Error('Invalid reference rank in Miricl image.');
+        id = ids[rank];
+      } else id = column.recent?.[tag - 4];
+      if (!(id >= 1 && id <= discovered)) throw new Error('Missing or undiscovered object reference in Miricl image.');
       return 2 * id;
     }
     if (kind.toLowerCase() === 'l') {
-      if (word > 4) throw new Error('Invalid numeric field in Miricl image.');
-      records.byte(word ? 1 : 0);
-      if (word) {
+      const mask = column.byte();
+      records.byte(mask ? 1 : 0);
+      if (mask) {
         const planes = column.planes ??= [];
         records.reserve(8);
         const start = records.position;
-        // The scratch buffer grows monotonically, so omitted high bytes
-        // retain their initial zero bits.
-        for (let j = 0; j < word; j++) {
-          const plane = coreColumn(planes, j, open);
-          records.bytes[start + j] = plane.byte();
-          records.bytes[start + j + 4] = plane.byte();
-        }
+        //~ The scratch buffer grows monotonically, so omitted bytes
+        //~ retain their initial zero bits.
+        for (let j = 0; j < 8; j++)
+          if (mask & (1 << j)) records.bytes[start + j] = coreColumn(planes, j, open).byte();
         records.position += 8;
       }
       return;
     }
+    const word = column.word();
     return column.previousWord = ((column.previousWord ?? 0) + R(word)) >>> 0;
   }
   for (let index = 0; index < m; index++) {
-    const id = pending.pop();
+    const id = pending.length ? pending.pop() : deferred.pop();
     if (id === undefined) throw new Error('Unreachable object in Miricl image.');
     let header = headers.word();
     if (!header) {
@@ -549,6 +1245,8 @@ function le(w,t,e){
     const layout = x[header];
     if (!layout) throw new Error("Invalid object header in Miricl image.");
     const cols = layout.columns;
+    //~ Undecoded entries hold the first-discovery group (zero for roots).
+    const origin = g[id];
     g[id] = header;
     l[id] = records.position;
     if (layout.array) {
@@ -558,30 +1256,60 @@ function le(w,t,e){
       const vector = layout.type === w['core-vector-type'].value;
       const meta = vector ? coreColumn(cols, 1, open).word() : 0;
       const integer = layout.signature === 'i';
-      const packed = integer ? coreColumn(cols, 2, open).word() : 0;
-      if (packed > 1) throw new Error('Invalid array encoding in Miricl image.');
+      const mode = integer ? coreColumn(cols, 2, open).byte() : 0;
+      if (mode > 2) throw new Error('Invalid array encoding in Miricl image.');
       records.word(length);
-      if (integer) records.word(packed);
-      const bytes = integer ? coreColumn(cols, 3, open) : null;
-      if (packed) records.append(bytes.take(length));
+      if (integer) records.word(mode === 1 ? 1 : 0);
+      const bytes = integer ? coreColumn(cols, 3, openBytes) : null;
+      if (mode === 1) records.append(bytes.take(length));
       if (vector) records.word(meta);
-      if (!packed) {
-        const column = coreColumn(cols, 4, open);
-        if (length > column.bytes.length - column.position) throw new Error('Invalid array length in Miricl image.');
+      const wide = layout.signature === 'l' ? coreColumn(cols, 5, open).byte() : 0;
+      if (mode === 2) {
+        const start = bytes.position;
+        bytes.take(4 * length);
+        for (let j = 0; j < length; j++) records.word(D(bytes.view.getInt32(start + j * 4, true)));
+      } else if (wide) readNarrowCoreArray(wide, cols, length, length >= coreLongNarrowLength ? openBytes : open, records, preset, streams);
+      else if (!mode) {
+        const positional = O(layout.signature) && length <= coreShortReferenceLength;
+        const payload = coreArrayColumns(cols, origin, layout.signature, length);
+        let column = positional ? null : coreColumn(payload, 4, open);
+        const row = coreReferenceRow(rows, column, layout.signature, length, origin);
+        let changed, count = length;
+        if (row?.aligned) {
+          const flags = column.flags ??= open(), mode = flags.byte();
+          if (mode > 1) throw new Error('Invalid reference row mode in Miricl image.');
+          if (mode) {
+            changed = flags.take(Math.ceil(length / 8));
+            if ((length & 7) && (changed[changed.length - 1] >>> (length & 7)))
+              throw new Error('Invalid reference row padding in Miricl image.');
+            count = 0;
+            for (let bits of changed) while (bits) { bits &= bits - 1; count++; }
+            if (count * 10 > length) throw new Error('Invalid reference row change count in Miricl image.');
+            if (count) column = column.patch ??= open();
+          }
+        }
+        if (column && count > column.bytes.length - column.position) throw new Error('Invalid array length in Miricl image.');
         const start = pending.length;
         for (let j = 0; j < length; j++) {
-          const value = unpack(column, layout.signature, id);
+          let value;
+          if (changed && !(changed[j >>> 3] & 1 << (j & 7))) value = row.values[j];
+          else {
+            value = unpack(column ?? coreColumn(payload, 5 + j, open), layout.signature);
+            if (row) row.values[j] = value;
+          }
           if (value !== undefined) records.word(value);
         }
-        reverseCoreChildren(pending, start);
+        scheduleCoreChildren(pending, start, positional ? null : deferred);
       }
       A[id] = layout.create(length);
       if (meta) w['core-set-vector-word'](A[id], meta);
     } else {
       for (const slot of layout.slots) {
-        const value = unpack(coreColumn(cols, slot, open), layout.signature[slot], id);
+        const column = coreColumn(cols, slot, open);
+        const high = slot === 0 && layout.prefix !== undefined;
+        const value = high ? highWord(column) :
+          unpack(column, layout.signature[slot], coreFieldOrigin(layout.type, slot));
         if (value !== undefined) records.word(value);
-        if (slot === 0 && layout.prefix !== undefined) scalar(value, layout.prefix);
         layout.values[slot] = value;
       }
       if (layout.entry >= 0) {
@@ -591,7 +1319,8 @@ function le(w,t,e){
       } else if (!layout.immutable.length) A[id] = layout.create();
     }
   }
-  if (wire.position !== t.length || streams.some(column => column.position !== column.bytes.length))
+  if (wire.position !== t.length || group.next !== group.bounds.length ||
+      streams.some(column => column.position !== column.bytes.length))
     throw new Error("Unexpected data after Miricl image.");
   const i = new $(records.result());
   const [functionIndexType, functionSlotsType, functionPagesType, ...functionRoots] =
@@ -600,8 +1329,8 @@ function le(w,t,e){
   const functionIndex = r[functionIndexType];
   const liveIndex = s.read()[functionRoots[0]];
   const [liveSlots, livePages] = functionIndex.read(liveIndex);
-  // The writer uses the first matching WasmGC type, which can have a
-  // different layout ID from the declaration used by the typed setters.
+  //~ The writer uses the first matching WasmGC type, which can have a
+  //~ different layout ID from the declaration used by the typed setters.
   const indexType = type(liveIndex), slotsType = type(liveSlots), pagesType = type(livePages);
   const storageType = reference => reference && !(reference & 1) ? x[g[reference >>> 1]]?.type : -1;
   const isSlots = id => id === slotsType || id === functionSlotsType;
@@ -609,7 +1338,7 @@ function le(w,t,e){
   function readArrayReferences(length, visit) {
     for (let slot = 0; slot < length; slot++) visit(slot, i.word());
   }
-  // Check typed storage edges before invoking the generated GC constructors and setters.
+  //~ Check typed storage edges before invoking the generated GC constructors and setters.
   for (let index = 1; index <= m; index++) {
     const layout = x[g[index]];
     if (layout.type === indexType || layout.type === functionIndexType) {
@@ -682,10 +1411,10 @@ function le(w,t,e){
         args[j] = T(c.signature[slot], values[slot]);
       }
       c.set(p, ...args);
-      // The generated setter checks each mutable field's Wasm type. If it
-      // accepts an all-default payload, every fresh object of this layout
-      // already has those numeric zero or nullable-reference defaults.
-      // A nonnullable array field rejects null on the first such record.
+      //~ The generated setter checks each mutable field's Wasm type. If it
+      //~ accepts an all-default payload, every fresh object of this layout
+      //~ already has those numeric zero or nullable-reference defaults.
+      //~ A nonnullable array field rejects null on the first such record.
       c.needsSet = c.mutableData;
     }
   }
@@ -724,8 +1453,8 @@ function le(w,t,e){
         throw new Error(`Invalid packed vector at object ${index} in Miricl image.`, {cause});
       }
     }
-    // The scalar prefix contains the serialized tag. The layout ID also
-    // selects physical hash tables with corrupted or absent tags.
+    //~ The scalar prefix contains the serialized tag. The layout ID also
+    //~ selects physical hash tables with corrupted or absent tags.
     const hasHashTag = (R(layout.prefix ?? 0) & 63) === 29 &&
       layout.signature.startsWith("iIlrRRR");
     if (layout.type !== hashTableType && !hasHashTag) continue;
@@ -749,8 +1478,8 @@ function le(w,t,e){
       else throw new Error(`Invalid hash table at object ${index} in Miricl image: shared private storage.`);
     }
   }
-  // Resolve each displacement edge once, including chains sharing a suffix.
-  // A target can have shrunk since the view was made. Access checks its live extent.
+  //~ Resolve each displacement edge once, including chains sharing a suffix.
+  //~ A target can have shrunk since the view was made. Access checks its live extent.
   for (let header of targets.keys()) {
     const seen = new Set();
     while (targets.has(header)) {
@@ -797,8 +1526,8 @@ function le(w,t,e){
     }
     const layout = x[g[index]];
     if (layout.type === scanType) {
-      // This immutable edge was skipped above. A live cursor may share its
-      // owner's descriptor. A stale cursor holds an unclaimed descriptor.
+      //~ This immutable edge was skipped above. A live cursor may share its
+      //~ owner's descriptor. A stale cursor holds an unclaimed descriptor.
       const [owner, storage, source] = layout.read(A[index]);
       for (const root of [storage, source]) {
         const claim = privateStorage.get(root);
@@ -818,7 +1547,13 @@ function le(w,t,e){
   return weakTables;
 }
 S(le,"restoreCore");
-class Miricl{constructor(t,{imports:e={},onOutput:s,onThreadError:r,onDebugger:i}={},n){this.vm=t.exports;const o=Object.create(null);o.m=Object.create(null);for(const[m,l]of Object.entries(this.vm))m.startsWith("native-")&&(o.m[m.slice(7)]=l);this.onOutput=s,this.onThreadError=r,this.onDebugger=i,this.debugSessions=new Map,this.encoder=new TextEncoder,this.decoder=new TextDecoder("utf-8",{fatal:!0}),this.realOrigin=performance.now(),this.runTime=0,this.activeStart=null,this.sleepTime=0;const a=globalThis.process?.cpuUsage;if(this.cpuUsage=a&&(()=>{const{user:m,system:l}=a();return(m+l)/1e3}),this.cpuOrigin=this.cpuUsage?.()??0,this.vm["host-services"]){const m=new WebAssembly.Instance(Y,{host:{service:S((l,g)=>this.hostService(l,g),"service")}});this.vm["host-services"].set(0,m.exports.service)}this.vm.initialize();bindProjectionAuthority(this.vm);const d=n?le(this.vm,new Uint8Array(n),o):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(E,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c){const p=c.certified?"core-native-attach-certified-root":"native-attach-direct-root";h=this.vm[p](h,c.entry,c.arity),c.usage!==void 0&&(h=this.vm["native-set-argument-usage"](h,c.usage))}return h}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){const v=T.proofs?.named.has(p)?"core-native-attach-certified-root":"native-attach-direct-root";h=this.vm[v](h,u,c);const b=T.instance.exports[`argument-usage-${I}`]?.value;typeof b=="number"&&(h=this.vm["native-set-argument-usage"](h,b));break}}return h}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n);if(!s&&a.vm["core-object-type"])a.imageBase=i;
+class Miricl{#nameRecords;constructor(t,{imports:e={},onOutput:s,onThreadError:r,onDebugger:i}={},n,imageBase){this.vm=t.exports;const o=Object.create(null);o.m=Object.create(null);for(const[m,l]of Object.entries(this.vm))m.startsWith("native-")&&(o.m[m.slice(7)]=l);this.onOutput=s,this.onThreadError=r,this.onDebugger=i,this.debugSessions=new Map,this.encoder=new TextEncoder,this.decoder=new TextDecoder("utf-8",{fatal:!0}),this.realOrigin=performance.now(),this.runTime=0,this.activeStart=null,this.sleepTime=0;const a=globalThis.process?.cpuUsage;if(this.cpuUsage=a&&(()=>{const{user:m,system:l}=a();return(m+l)/1e3}),this.cpuOrigin=this.cpuUsage?.()??0,this.vm["host-services"]){const m=new WebAssembly.Instance(Y,{host:{service:S((l,g)=>this.hostService(l,g),"service")}});this.vm["host-services"].set(0,m.exports.service)}
+const nameRecords = (n || imageBase) && this.vm["core-object-type"] ? collectCoreNameRecords(this.vm) : undefined;
+if (imageBase && this.vm["core-object-type"]) {
+  this.imageBase = imageBase;
+  this.#nameRecords = nameRecords;
+}
+this.vm.initialize();bindProjectionAuthority(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(E,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c){const p=c.certified?"core-native-attach-certified-root":"native-attach-direct-root";h=this.vm[p](h,c.entry,c.arity),c.usage!==void 0&&(h=this.vm["native-set-argument-usage"](h,c.usage))}return h}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){const v=T.proofs?.named.has(p)?"core-native-attach-certified-root":"native-attach-direct-root";h=this.vm[v](h,u,c);const b=T.instance.exports[`argument-usage-${I}`]?.value;typeof b=="number"&&(h=this.vm["native-set-argument-usage"](h,b));break}}return h}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
 if(e?.dev)try{await a.connectDevelopment(e.dev)}catch(error){a.close();throw error}
 if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}async connectDevelopment(options = true) {
   if (this.dev && !this.dev.closed) throw new Error("Development REPL already connected.");
@@ -833,7 +1568,7 @@ if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate
     this.dev.filesystem = filesystem;
   } catch (error) { filesystem?.close(); throw error; }
 }
-saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
+saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
           (cl:with-open-file (stream ${s(t)} :direction :output
               :element-type '(cl:unsigned-byte 8) :if-exists :supersede)
             (cl:write-sequence '#(${r.join(" ")}) stream)) (cl:values))`,{eof:!0})}catch(n){throw n instanceof MiriclError?n:this.failure(n)}finally{this.vm["filesystem-services"]?.set(0,i??null)}}if(typeof e!="string")throw new TypeError("mountFile expects UTF-8 text or a byte buffer.");return this.evaluate(`(cl::register-source-file ${s(t)} ${s(e)})`,{eof:!0})}async readFile(t){if(typeof t!="string")throw new TypeError("readFile expects a string path.");if(this.vm["filesystem-local-data"]&&this.javascript)try{const[r,i]=this.vm["filesystem-local-data"](this.javascript.makeText(t));if(r>=0)return new Uint8Array(this.vm.memory.buffer,r,i).slice()}catch(r){throw this.failure(r)}const e=`"${t.replace(/["\\]/g,"\\$&")}"`,{output:s}=await this.evaluateAsync(`(cl:with-open-file

@@ -204,8 +204,20 @@
                  ((24 25) (module-byte input) (setq argument (label-depth) normalized #x0d) (skip 2))
                  ((26 27 28 29 30) (setq effect (cons 1 1)))
                  (otherwise (unsupported-wasm-optimization)))))
-            ;; SIMD, atomics and experimental instructions keep their original
-            ;; function body. Unknown instructions must never be modeled as NOPs.
+            ((and (= code #xfd) (null effects))
+             ;; Register-only SIMD has no labels or relocatable indices. Report
+             ;; one instruction spanning its immediates to adjacency observers.
+             ;; Effect-dependent passes still decline the entire body.
+             (typecase (u)
+               ((integer #x0c #x0d) (module-span input 16)) ; const, shuffle
+               ((integer #x15 #x22) (module-byte input))   ; extract/replace lane
+               ((or (integer #x0e #x14) (integer #x23 #x53) (integer #x5e #x99)
+                    (integer #x9b #xa1) (integer #xa3 #xa4) (integer #xa7 #xae)
+                    (eql #xb1) (integer #xb5 #xba) (integer #xbc #xc1)
+                    (integer #xc3 #xc4) (integer #xc7 #xce) (eql #xd1)
+                    (integer #xd5 #xe1) (integer #xe3 #xed) (integer #xef #x113)))
+               (otherwise (unsupported-wasm-optimization))))
+            ;; Unknown instructions must never be modeled as NOPs.
             (t (unsupported-wasm-optimization)))
           (when observe-instruction
             (funcall observe-instruction code argument start (wasm-input-position input)))
@@ -1212,7 +1224,7 @@ and the first appended helper index when outlining adds helpers."
                 (handler-case (module-layout-pins sections count)
                   (unsupported-wasm-optimization (condition)
                     (when first-helper (error condition)))))
-            (let ((global-counts (when layout-globals
+            (let ((global-counts (when (and layout-globals global-definitions)
                                    (make-array (length global-definitions) :initial-element 0))))
               (dotimes (i count)
                 (setf (aref functions i) (module-uleb function-input)))
