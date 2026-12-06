@@ -547,10 +547,11 @@
   (let ((tag (gensym)) (value nil))
     (let ((exit (catch tag
                   (handler-bind
-                      ((clj-error
+                      ((condition
                          (lambda (condition)
                            (loop for (type unwind handler) on clauses by #'cdddr
-                                 when (exception-matches-p condition type) do
+                                 when (if (symbolp type) (typep condition type)
+                                          (exception-matches-p condition type)) do
                                    (if unwind (throw tag (cons handler condition))
                                        (invoke-value handler condition))))))
                     (setq value (funcall body))
@@ -564,11 +565,33 @@
             :test #'equal :key (lambda (name) (string-downcase (symbol-name name))))
       (symbol-key text)))
 
+(defun restart-designator (value)
+  (cond ((typep value 'restart) value)
+        ((and (named-value-p value) (eq :keyword (named-value-kind value))
+              (eql (named-value-separator value) (namespace-separator (named-value-text value))))
+         (clj-restart-symbol (named-value-text value)))
+        (t (raise-clj :argument "Expected a restart keyword or restart object"))))
+
+(defun restart-condition (value)
+  (when (and value (not (typep value 'condition))) (raise-clj :type "Expected a condition or nil"))
+  value)
+
+(defcore "find-restart" (1 2) (name &optional condition)
+  (find-restart (restart-designator name) (restart-condition condition)))
+
+(defcore "compute-restarts" (0 1) (&optional condition)
+  (vector-value (compute-restarts (restart-condition condition))))
+
+(defcore "restart-name" (1 1) (restart)
+  (unless (typep restart 'restart) (raise-clj :type "Expected a restart object"))
+  (let ((name (restart-name restart)))
+    (when name
+      (keyword-value (if (eq (symbol-package name) (find-package :miriclj.user))
+                         (symbol-name name) (string-downcase (symbol-name name)))))))
+
 (defcore "invoke-restart" (1 nil) (name &rest args)
-  (unless (and (named-value-p name) (eq :keyword (named-value-kind name))
-               (eql (named-value-separator name) (namespace-separator (named-value-text name))))
-    (raise-clj :argument "invoke-restart expects a restart keyword"))
-  (let ((restart (find-restart (clj-restart-symbol (named-value-text name)))))
+  (let* ((identifier (restart-designator name))
+         (restart (if (symbolp identifier) (find-restart identifier) identifier)))
     (unless restart (raise-clj :argument "No active restart named :~A" (named-value-text name)))
     (apply #'invoke-restart restart args)))
 
@@ -576,8 +599,9 @@
   (lambda (&rest args) (apply #'invoke-value callable args)))
 
 (defun lower-restart-clause (clause environment)
-  (destructuring-bind (op name params &rest body) (form-value clause)
-    (declare (ignore op))
+  (unless (and (eq (form-kind clause) :list) (cdr (form-value clause)))
+    (compile-error-at clause "Expected a restart clause with a keyword and parameter vector"))
+  (destructuring-bind (name params &rest body) (form-value clause)
     (unless (eq (form-kind name) :keyword)
       (compile-error-at name "Expected a restart keyword"))
     (unless (eq (form-kind params) :vector)
@@ -586,10 +610,16 @@
           (named-hir 'restart-clause-function (lower-fn clause (cons params body) environment))
           (constant-hir nil))))
 
-(defun exception-class-hir (type)
+(defun condition-type-hir (type handler-p)
   (unless (or (eq (form-kind type) :symbol) (token-is type :keyword "default"))
     (compile-error-at type "Expected an exception type or :default"))
-  (constant-hir (form-value type)))
+  (let ((name (form-value type)))
+    (if (and handler-p (eql 0 (search "cl/" name)))
+        (let ((symbol (find-symbol (string-upcase (subseq name 3)) :common-lisp)))
+          (unless (and symbol (find-class symbol nil) (subtypep symbol 'condition))
+            (compile-error-at type "Unknown Common Lisp condition type ~A" name))
+          (constant-hir symbol))
+        (constant-hir name))))
 
 (defun lower-handler-bind (form args environment)
   (check-arity form args 1 nil)
@@ -599,18 +629,30 @@
     (apply #'named-hir 'invoke-condition-clauses
            (miriclj.hir::closure nil nil (lambda () (lower-body (cdr args) environment nil)))
            (loop for (type handler) on (form-value bindings) by #'cddr
-                 append (list (exception-class-hir type) (constant-hir nil)
+                 append (list (condition-type-hir type t) (constant-hir nil)
                               (lower-expression handler environment nil))))))
 
 (defun lower-condition-clause (clause environment)
   (destructuring-bind (op type name &rest body) (form-value clause)
-    (let ((binding (binding-name name)))
-      (list (exception-class-hir type)
-            (constant-hir (equal (form-value op) "catch"))
+    (let ((binding (binding-name name)) (catchp (equal (form-value op) "catch")))
+      (list (condition-type-hir type (not catchp)) (constant-hir catchp)
             (miriclj.hir::closure nil (list binding)
               (lambda ()
                 (lower-body body (miriclj.hir::bind-value binding
                                    (miriclj.hir::argument 0) environment) nil)))))))
+
+(defun lower-with-restarts (body clauses environment)
+  (if clauses
+      (miriclj.hir::control 5
+        (miriclj.hir::closure nil (list (gensym))
+          (lambda ()
+            ;; The runtime supplies this case's restart objects. Associate them
+            ;; only across a directly protected signalling operation.
+            (if (and body (null (cdr body)))
+                (lower-expression (car body) environment nil nil (miriclj.hir::argument 0))
+                (lower-body body environment nil))))
+        nil (mapcan (lambda (clause) (lower-restart-clause clause environment)) clauses))
+      (lower-body body environment nil)))
 
 (defun lower-try (form args environment)
   (declare (ignore form))
@@ -620,18 +662,14 @@
         (cond (cleanup (compile-error-at item "finally must be last"))
               ((member op '("catch" "handle" "restart") :test #'equal)
                (check-arity item (rest (form-value item)) 2 nil)
-               (if (equal op "restart") (push item restarts) (push item handlers)))
+               (if (equal op "restart")
+                   (push (derived-form item :list (cdr (form-value item))) restarts)
+                   (push item handlers)))
               ((equal op "finally") (setq cleanup item))
               ((or handlers restarts) (compile-error-at item "Expected a try clause"))
               (t (push item body)))))
     (setq body (nreverse body) handlers (nreverse handlers) restarts (nreverse restarts))
-    (labels ((protected-body () (lower-body body environment nil))
-             (with-restarts ()
-               (if restarts
-                   ;; RESTART-CASE supplies its active restart list to the protected thunk.
-                   (miriclj.hir::control 5 (miriclj.hir::closure nil (list (gensym)) #'protected-body)
-                     nil (mapcan (lambda (clause) (lower-restart-clause clause environment)) restarts))
-                   (protected-body)))
+    (labels ((with-restarts () (lower-with-restarts body restarts environment))
              (with-handlers ()
                (if handlers
                    (apply #'named-hir 'invoke-condition-clauses
@@ -753,6 +791,12 @@
 (defun original-core-function-p (callable name)
   (and callable (eq callable (core-function name))))
 
+(defun invoke-protected-signaller (callable condition restarts)
+  ;; A local binding or a redefined Var still receives the ordinary call.
+  (cond ((original-core-function-p callable "signal") (signal-condition-value condition nil restarts))
+        ((original-core-function-p callable "error") (signal-condition-value condition t restarts))
+        (t (invoke-value callable condition))))
+
 (defun lower-invocation (items op environment)
   (let ((callable (lower-expression (car items) environment nil)))
     (multiple-value-bind (entry name) (arithmetic-call-entry op environment (cdr items))
@@ -768,7 +812,7 @@
                #'ordinary)
               (ordinary)))))))
 
-(defun lower-call (form environment tail)
+(defun lower-call (form environment tail &optional restarts)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
       ((null items) (emit-data :list nil))
@@ -802,9 +846,18 @@
       ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
       ((equal op "var") (check-arity form args 1) (named-hir 'var-at (constant-hir (known-name (first args) t))))
       ((equal op "miriclj.internal/ns") (lower-ns form args))
-      ((equal op "throw") (check-arity form args 1) (named-hir 'throw-value (lower-expression (first args) environment nil)))
+      ((equal op "throw")
+       (check-arity form args 1)
+       (named-hir 'throw-value (lower-expression (first args) environment nil) (or restarts (constant-hir nil))))
       ((equal op "try") (lower-try form args environment))
       ((equal op "miriclj.internal/handler-bind") (lower-handler-bind form args environment))
+      ((equal op "miriclj.internal/restart-case")
+       (check-arity form args 1 nil)
+       (let ((*recurrence* nil)) (lower-with-restarts (list (car args)) (cdr args) environment)))
+      ((and restarts op (= 1 (length args))
+            (member (resolve-qualified op) '("clojure.core/signal" "clojure.core/error") :test #'equal))
+       (named-hir 'invoke-protected-signaller (lower-expression (car items) environment nil)
+                  (lower-expression (car args) environment nil) restarts))
       ((dot-name-p op) (lower-dot form environment))
       ((or (equal op "new") (constructor-name-p op)) (lower-construction form args environment))
       ((equal op "set!")
@@ -847,7 +900,7 @@
                        (debug-site-description form expanded))))
     (miriclj.hir::at-origin description environment emitter)))
 
-(defun lower-expression (form environment tail &optional (expanded nil))
+(defun lower-expression (form environment tail &optional expanded restarts)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (expanded (or expanded (expanded-expression form environment)))
@@ -883,7 +936,7 @@
                                       (not (member qualified *pending-names* :test #'equal)))
                              (compile-error-at expanded "Cannot take the value of macro ~A" qualified))
                            (named-hir 'read-var (constant-hir qualified))))))))
-          (:list (lower-call expanded environment tail))
+          (:list (lower-call expanded environment tail restarts))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
            (let ((collection (emit-data kind (exprs value environment))))

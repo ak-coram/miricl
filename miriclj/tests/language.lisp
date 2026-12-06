@@ -87,6 +87,47 @@
     (assert (eql 42 (handler-bind ((clj-error (lambda (e) (invoke-restart (find-restart 'use-value e) 41))))
                       (evaluate "(try (throw (ex-info \"choose from CL\" {}))
                                       (restart :use-value [x] (inc x)))"))))
+    (let ((notice (make-condition 'simple-warning :format-control "Price changed")))
+      (assert (equal "[nil [:observed]]"
+                     (pr-value
+                       (invoke-value
+                         (evaluate "(fn [notice]
+                                      (let [seen (atom [])]
+                                        [(try (handler-bind [cl/error (fn [_] (swap! seen conj :error))
+                                                             cl/warning (fn [c] (when (identical? c notice)
+                                                                                  (swap! seen conj :observed)))]
+                                                (signal notice))
+                                              (catch :default e :caught))
+                                         @seen]))")
+                         notice)))))
+    (evaluate "(defn lookup-price []
+                 (restart-case (error (ex-info \"Missing price\" {}))
+                   (:price/use [replacement] replacement)))")
+    (check "(let [choose (fn [problem]
+                           (let [offer (find-restart :price/use problem)]
+                             (when (and (some #(identical? % offer) (compute-restarts problem))
+                                        (nil? (find-restart :price/use (ex-info \"Unrelated\" {}))))
+                               (restart-case (invoke-restart offer 7)
+                                 (:price/use [v] 0)))))]
+              (handler-bind [ExceptionInfo choose] (* 6 (lookup-price))))" "42")
+    (check "(let [expired (restart-case (find-restart :price/use) (:price/use [] nil))]
+              [(restart-name expired) (find-restart expired)
+               (restart-case
+                 (handler-bind [cl/control-error (fn [_] (invoke-restart :inactive))]
+                   (invoke-restart expired))
+                 (:price/use [] :wrong-restart)
+                 (:inactive [] :inactive))])" "[:price/use nil :inactive]")
+    (check "(let [notice (ex-info \"Stock updated\" {})]
+              [(signal notice)
+               (try (signal notice) (catch ExceptionInfo e (identical? e notice)))
+               (try (error notice) :continued (catch ExceptionInfo e (identical? e notice)))])"
+           "[nil true true]")
+    (check "[(let [signal inc] (restart-case (signal 2) (:unused [] nil)))
+             (with-redefs [clojure.core/error dec]
+               (restart-case (clojure.core/error 2) (:unused [] nil)))]" "[3 1]")
+    (reject "(signal 17)")
+    (reject "(find-restart :use-value 17)")
+    (reject "(handler-bind [cl/vector identity] 1)")
     (reject "(try 1 (handle Exception))")
     (reject "(try 1 (handle [] e e))")
     (reject "(try 1 (restart named [x] x))")

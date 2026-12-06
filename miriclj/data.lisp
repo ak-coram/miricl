@@ -16,10 +16,15 @@
 (defun raise-clj (category control &rest arguments)
   (error 'clj-error :category category :message (apply #'format nil control arguments)))
 
-(defun throw-value (value)
+(defun signal-condition-value (value fatal &optional restarts)
+  (unless (typep value 'condition) (raise-clj :type "Expected a condition"))
+  (flet ((deliver () (if fatal (error value) (signal value))))
+    (if restarts (with-condition-restarts value restarts (deliver)) (deliver))))
+
+(defun throw-value (value &optional restarts)
   (unless (typep value 'clj-error)
     (raise-clj :type "throw requires an exception"))
-  (error value))
+  (signal-condition-value value t restarts))
 
 (defun assertion-failed (test &optional (message nil supplied))
   (if supplied (raise-clj :assertion "Assert failed: ~A~%~A" (string-values (list message)) (pr-value test))
@@ -1669,6 +1674,8 @@
 (defcore "parse-double" (1 1) (x)
   (let ((text (parse-string-input x))) (and text (parse-double-text text))))
 (defcore "ex-info" (2 3) (&rest xs) (apply #'make-ex-info xs))
+(defcore "signal" (1 1) (condition) (signal-condition-value condition nil))
+(defcore "error" (1 1) (condition) (signal-condition-value condition t))
 (defcore "ex-data" (1 1) (v) (when (typep v 'clj-error) (clj-error-data v)))
 (defcore "ex-message" (1 1) (v) (when (typep v 'clj-error) (clj-error-message v)))
 (defcore "ex-cause" (1 1) (v) (when (typep v 'clj-error) (clj-error-cause v)))

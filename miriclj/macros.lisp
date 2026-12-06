@@ -167,6 +167,7 @@
 (install-frontend-macro "let" "let*")
 (install-frontend-macro "loop" "loop*")
 (install-frontend-macro "handler-bind" "miriclj.internal/handler-bind")
+(install-frontend-macro "restart-case" "miriclj.internal/restart-case")
 (install-frontend-macro "defn" "miriclj.internal/defn")
 (install-frontend-macro "defmacro" "miriclj.internal/defmacro")
 (install-frontend-macro "defprotocol" "miriclj.internal/defprotocol")

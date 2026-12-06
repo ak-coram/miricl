@@ -5993,18 +5993,17 @@ exhausted work budgets keep every incoming value group."
   ;; Walk only value-producing arithmetic and ordinary single-primary edges.
   ;; A hint chooses the packet format. Every ingress still checks its payload.
   (let ((precision nil) (operations nil) (fuel 32))
-    (labels ((hint (input)
-               (let ((kind (native-float-precision input)))
-                 (when kind (setq precision (max (or precision kind) kind)))))
+    (labels ((hint (kind)
+               (when kind (setq precision (max (or precision kind) kind))))
              (visit (input)
                (when (minusp (decf fuel)) (return-from native-tiered-float-update nil))
-               (hint input)
+               (hint (native-float-precision input))
                (let* ((source (native-tiered-source input))
                       (producer (and source (hir-value-producer source))))
                  (unless source (return-from native-tiered-float-update nil))
-                 (hint source)
+                 (hint (native-float-precision source))
                  (cond
-                   ((%hir-block-p producer)
+                   ((and cell (%hir-block-p producer))
                     (unless (and (eq source (first (hir-block-parameters producer)))
                                  (native-value-slot *wasm-scalar-groups* source)
                                  (hir-block-predecessors producer))
@@ -6031,8 +6030,9 @@ exhausted work budgets keep every incoming value group."
                                     (push (cons source op) operations)
                                     (dolist (arg (cddr inputs)) (visit arg)))
                                    ((eq (native-snapshot-source producer) :load)
+                                    (hint (native-float-array-precision (third inputs)))
                                     (push (cons source :load) operations)))))))))))))
-      (hint (first (hir-instruction-inputs (hir-value-producer cell))))
+      (when cell (hint (native-float-precision (first (hir-instruction-inputs (hir-value-producer cell))))))
       (visit value))
     (when (and precision
                (some (lambda (item) (integerp (cdr item))) operations))
@@ -6042,10 +6042,82 @@ exhausted work budgets keep every incoming value group."
                     (and *wasm-checked-integer-copies* (gethash source *wasm-checked-integer-copies*))
                     (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* source))
                     (and *wasm-reused-values* (native-value-slot *wasm-reused-values* source))
-                    (and *wasm-float-pairs* (gethash producer *wasm-float-pairs*))
+                    (and cell *wasm-float-pairs* (gethash producer *wasm-float-pairs*))
                     (member producer *wasm-tail-calls* :test #'eq))
             (return-from native-tiered-float-update nil))))
       (list :flow nil precision operations))))
+
+(defun native-plan-float-stores (function stores raw prior)
+  ;; Discover once from the emitted setters. Share each SSA observation among
+  ;; stores in its block, and commit only after auditing all aliases and uses.
+  (let ((table nil) (owners nil) (sinks nil) (fuel 8192))
+    (dolist (entry stores)
+      ;; Each expression walk visits at most 32 nodes, even on a miss.
+      (when (minusp (decf fuel 32)) (return-from native-plan-float-stores prior))
+      (let* ((store (car entry)) (block (cdr entry))
+             (input (third (hir-instruction-inputs store)))
+             (source (native-tiered-source input))
+             (plan (and source (native-float-call-op (hir-value-producer source))
+                        (native-tiered-float-update input nil raw nil)))
+             (ops (fourth plan)) (precision (third plan)))
+        (when (and (assoc source ops) (rassoc :load ops))
+          (unless table (setq table (native-value-table function)))
+          (push store sinks)
+          (dolist (item ops)
+            (let* ((value (car item)) (record (native-value-slot table value)))
+              (cond (record
+                     (unless (and (eq (cdr (assoc record owners)) block)
+                                  (eql (svref record 5) precision))
+                       (return-from native-plan-float-stores prior)))
+                    (t
+                     (when (>= (length owners) 32) (return-from native-plan-float-stores prior))
+                     (setq record (vector 0 0 0 0 (cdr item) precision))
+                     (push (cons record block) owners)
+                     (setf (native-value-slot table value) record))))))))
+    (unless table (return-from native-plan-float-stores prior))
+    (dolist (value (hir-function-values function))
+      (when (minusp (decf fuel)) (return-from native-plan-float-stores prior))
+      (let* ((source (native-tiered-source value))
+             (record (and source (native-value-slot table source)))
+             (reused (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))))
+        (when (and reused (native-value-slot table (native-tiered-source reused)))
+          (return-from native-plan-float-stores prior))
+        (when record
+          (unless (and (or (eq (hir-value-kind value) :single)
+                           (native-value-slot *wasm-scalar-groups* value))
+                       (not reused)
+                       (not (and raw (native-value-slot raw value)))
+                       (not (and prior (native-value-slot prior value)))
+                       (not (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value)))
+                       (not (and *wasm-checked-integer-copies* (gethash value *wasm-checked-integer-copies*))))
+            (return-from native-plan-float-stores prior))
+          (setf (native-value-slot table value) record))))
+    (dolist (block (hir-function-blocks function))
+      (dolist (ins (cons (hir-block-terminator block) (hir-block-instructions block)))
+        (when (minusp (decf fuel)) (return-from native-plan-float-stores prior))
+        (let* ((opcode (hir-instruction-opcode ins)) (output (hir-instruction-output ins))
+               (out (native-value-slot table output)))
+          (when (and out (not (eq block (cdr (assoc out owners)))))
+            (return-from native-plan-float-stores prior))
+          (loop for input in (hir-instruction-inputs ins) for pos from 0 do
+            (when (minusp (decf fuel)) (return-from native-plan-float-stores prior))
+            (let ((record (native-value-slot table input)))
+              (when record
+                (unless (and (eq block (cdr (assoc record owners)))
+                             (or (and out (eq opcode :call) (integerp (svref out 4)) (>= pos 2))
+                                 (and (= pos 2) (member ins sinks :test #'eq))
+                                 (and (eq record out) (member opcode '(:primary :values :copy)))
+                                 (and (eq opcode :cell-new) (native-removable-p ins)
+                                      (not (native-value-slot *wasm-live-values* output)))))
+                  (return-from native-plan-float-stores prior))))))))
+    (when prior
+      (let ((seen nil))
+        (dotimes (index (length prior))
+          (let ((record (svref prior index)))
+            (when record (pushnew record seen :test #'eq) (setf (svref table index) record))))
+        (when (> (+ (length seen) (length owners)) 32)
+          (return-from native-plan-float-stores prior))))
+    table))
 
 (defun native-tiered-flow-update (function update cell raw)
   ;; Mixed inference guides admission. The runtime still establishes the
@@ -6991,18 +7063,23 @@ initializer and store facts, independently of declarations. Unknown uses keep bo
         (3 (when (eq (native-scalar-call-name inputs) '-) 3))
         (4 (case (native-scalar-call-name inputs) (+ 0) (- 1) (* 2)))))))
 
+(defun native-float-type-precision (type)
+  (case type ((single-float short-float) 3) ((double-float long-float) 4)))
+
 (defun native-float-precision (value)
-  (let ((type (and *wasm-inferred-types* (gethash value *wasm-inferred-types*))))
-    (case type
-      ((single-float short-float) 3)
-      ((double-float long-float) 4)
-      (otherwise
-       (case (hir-value-type value)
-         ((single-float short-float) (return-from native-float-precision 3))
-         ((double-float long-float) (return-from native-float-precision 4)))
-       (typecase (hir-primary-constant value)
-         (single-float 3)
-         (double-float 4))))))
+  (or (and *wasm-inferred-types* (native-float-type-precision (gethash value *wasm-inferred-types*)))
+      (native-float-type-precision (hir-value-type value))
+      (typecase (hir-primary-constant value) (single-float 3) (double-float 4))))
+
+(defun native-float-array-precision (value)
+  ;; AREF checks rank and actual storage at the observation. This hint only
+  ;; chooses which payload the checked read will accept.
+  (flet ((hint (type)
+           (when (and (consp type) (consp (cdr type))
+                      (member (first type) '(array simple-array vector)))
+             (native-float-type-precision (second type)))))
+    (or (hint (hir-value-type value))
+        (and *wasm-inferred-types* (hint (gethash value *wasm-inferred-types*))))))
 
 (defun native-scalar-pair-plans (function candidates)
   ;; A precision hint buys a guarded operation, never an unchecked extraction.
@@ -7042,7 +7119,7 @@ initializer and store facts, independently of declarations. Unknown uses keep bo
                        (push (list producer kind use) plans))
                      (return))
                     (otherwise (return))))))))))
-    plans))
+    (values plans claimed)))
 
 (defun native-plan-unboxed-values (function blocks offset forward structured)
   "Choose transient i64 storage for proven bounded results and their aliases.
@@ -7057,7 +7134,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (multiple-value-bind (table count) (native-plan-unboxed-arguments function blocks offset)
     (declare (type (or null simple-vector) table) (type (unsigned-byte 32) count))
     (let* ((field-fuel (list 16384)) (field-indexes nil) (fuel 4096)
-          (statuses 0) (typed-result-p nil) (reachable nil) (float-pairs nil) (float-candidates nil)
+          (statuses 0) (typed-result-p nil) (reachable nil) (stores nil) (float-candidates nil)
           (policy (hir-function-optimization-policy function))
 
           (float-enabled (and (null *wasm-fixed-call-emitter*) (null *wasm-closed-worker-functions*)
@@ -7106,6 +7183,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                  (eq output (native-forward-return-source function))))))
                  )
 
+            (when (and float-enabled (not *wasm-dynamic-bindings*) (eq (hir-instruction-opcode instruction) :call)
+                       (if (member kind '(:row-major-set :set-svref))
+                           (and (not (native-value-slot *wasm-live-values* output))
+                                (native-value-slot *wasm-single-calls* output)
+                                (not (member instruction *wasm-tail-calls* :test #'eq)))
+                           (and (null kind) (native-raw-array-store-p instruction))))
+              (push (cons instruction block) stores))
             (when (and float-enabled (eq kind :standard-call) (native-float-call-op instruction))
               (let* ((inputs (hir-instruction-inputs instruction))
                      (precision (or (native-float-precision output) (native-float-precision (third inputs))
@@ -7179,19 +7263,6 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (compiler-statistic :planning/unboxed-result kind)
                     (setf (native-value-slot table output) record)
                     (incf count))))))))
-    (dolist (plan (when float-candidates (native-scalar-pair-plans function float-candidates)))
-      (destructuring-bind (producer kind consumer) plan
-        (let ((output (hir-instruction-output producer)))
-          (unless (and table (or (native-value-slot table output)
-                                (and consumer (native-value-slot table (hir-instruction-output consumer)))))
-            (unless table (setq table (native-value-table function)))
-            (unless float-pairs (setq float-pairs (make-hash-table :test 'eq)))
-            (let ((record (vector (+ offset count) output kind nil :float-snapshot 0 (+ offset statuses))))
-              (setf (native-value-slot table output) record
-                    (gethash producer float-pairs) record)
-              (when consumer (setf (gethash consumer float-pairs) record)))
-            (incf count)
-            (incf statuses)))))
     (multiple-value-setq (table count)
       (native-plan-unboxed-cell-values function blocks table count offset structured))
     (when (and structured table (not *wasm-dynamic-bindings*))
@@ -7270,7 +7341,27 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                (let ((cell (native-value-slot table (first inputs))))
                                  (and cell (eq (svref cell 4) :cell))))))
                     (incf (svref record 5) (if (and (eq opcode :cell-write) (= index 1)) 2 1))))))))))
-    (values table count statuses float-pairs))))
+    (values table count statuses float-candidates stores))))
+
+(defun native-allocate-float-pairs (function plans tiered table count statuses offset)
+  ;; Competing pairs reserve storage only after the complete packet ownership audit.
+  (let ((float-pairs nil))
+    (dolist (plan plans)
+      (destructuring-bind (producer kind consumer) plan
+        (let ((output (hir-instruction-output producer)))
+          (unless (or (and table (or (native-value-slot table output)
+                                     (native-value-slot table (hir-instruction-output consumer))))
+                      (and tiered (or (native-value-slot tiered output)
+                                      (native-value-slot tiered (hir-instruction-output consumer)))))
+            (unless table (setq table (native-value-table function)))
+            (unless float-pairs (setq float-pairs (make-hash-table :test 'eq)))
+            (let ((record (vector (+ offset count) output kind nil :float-snapshot 0 (+ offset statuses))))
+              (setf (native-value-slot table output) record
+                    (gethash producer float-pairs) record)
+              (setf (gethash consumer float-pairs) record))
+            (incf count)
+            (incf statuses)))))
+    (values table count statuses float-pairs)))
 
 (defun native-checked-integer-bound-root (value)
   ;; Only actual checked SSA copies confer authority. Predicate reuse
@@ -7874,9 +7965,21 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (dolist (record (svref prefixes id))
           (when (svref record 6)
             (setf (svref record 6) (+ (if direct 2 3) raw-count)) (incf raw-count)))))
-    (let ((statuses 0))
-      (multiple-value-setq (unboxed wide-count statuses float-pairs)
-        (native-plan-unboxed-values function blocks (+ (if direct 2 3) raw-count) forward structured))
+    (let ((statuses 0) (candidates nil) (stores nil)
+          (offset (+ (if direct 2 3) raw-count)))
+      (multiple-value-setq (unboxed wide-count statuses candidates stores)
+        (native-plan-unboxed-values function blocks offset forward structured))
+      (multiple-value-bind (pairs *wasm-float-pairs*)
+          (when candidates (native-scalar-pair-plans function candidates))
+        (when cell-write-p
+          (setq tiered (native-plan-tiered-counters function blocks unboxed structured)))
+        (when stores
+          (setq tiered (native-plan-float-stores function stores unboxed tiered)))
+        (setq tiered-comparisons (native-plan-tiered-comparisons blocks tiered))
+        (when (eq tiered-comparisons :exhausted) (setq tiered nil tiered-comparisons nil))
+        (when pairs
+          (multiple-value-setq (unboxed wide-count statuses float-pairs)
+            (native-allocate-float-pairs function pairs tiered unboxed wide-count statuses offset))))
       (when (plusp statuses)
         (let ((shifted (make-hash-table :test 'eq)))
           (loop for record across unboxed
@@ -7885,12 +7988,6 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (setf (gethash record shifted) t)
             (incf (svref record 0) statuses)))
         (incf raw-count statuses)))
-    ;; Every selected tiered cell requires a counted write in an emitted block.
-    (when cell-write-p
-      (let ((*wasm-float-pairs* float-pairs))
-        (setq tiered (native-plan-tiered-counters function blocks unboxed structured))))
-    (setq tiered-comparisons (native-plan-tiered-comparisons blocks tiered))
-    (when (eq tiered-comparisons :exhausted) (setq tiered nil tiered-comparisons nil))
     (multiple-value-setq (unboxed wide-count)
       (native-plan-unboxed-checked-copies function structured unboxed wide-count
         (+ (if direct 2 3) raw-count) tiered-comparisons))

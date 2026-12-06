@@ -928,6 +928,19 @@ On a miss, arithmetic uses the evaluated objects, materializing omitted
 operands at their original precision. This preserves numeric contagion
 and errors. A zero-trip loop can return the original initializer.
 
+The same scalar transport carries checked AREF results through both
+operands of an arithmetic expression into an array store. Scalar types,
+float literals and specialized array element types guide precision
+selection. Each read observes the live array at its own position, including
+when a preceding store changed displaced or shared storage. A bounded
+audit admits same-block arithmetic and its single-value aliases when all
+observations feed the selected computations and stores. Each producer
+has its own snapshot. The final store materializes the Lisp value for
+its existing setter, preserving its checks, effects and call identity.
+This path covers discarded primary calls to the rank-one AREF setter
+and the checked ROW-MAJOR-AREF and SVREF setters. Local arithmetic pairs
+can still use their own transport outside the selected computations.
+
 Single-use predicates can feed forward branches without boxing a boolean.
 An inline-permitted ATOM uses the checked CONSP test with reversed
 polarity. LISTP accepts NIL and checks the physical object shape before
@@ -2672,14 +2685,27 @@ values. Frame evaluation lowers a Clojure expression with those lexical
 names bound to the stopped thread's objects. Frame input and display
 use the frontend associated with the selected site.
 
-A Clojure =try= dispatches =handle= and =catch= clauses in source order
-through a Common Lisp handler for =clj-error=. A =handle= body runs in
-the signaling context. A normal return declines the condition. A
-=catch= transfers the condition to its body after unwinding. The
-frontend lowers =restart= clauses to the same HIR control operation as
-Common Lisp =restart-case=. Each invocation establishes fresh restarts
-visible to both Clojure code and the debugger. The =finally= clause
-encloses the protected expression, handlers and restart clauses.
+The Clojure frontend uses MIRICL's Common Lisp condition and restart
+bindings. =signal= and =error= pass the condition object to the runtime.
+=handler-bind= accepts Clojure exception classes and =cl/= names for
+Common Lisp condition types. Handlers run in the signaling context and
+decline the condition by returning normally. =signal= then returns
+=nil= if the search completes, while =error= enters the debugger.
+
+=restart-case= establishes fresh runtime restarts through the same HIR
+control operation as Common Lisp. A direct =signal=, =error= or =throw=
+in its protected expression associates the restarts with that condition.
+=find-restart= and =compute-restarts= accept a condition to select the
+applicable restarts. A caller can invoke a restart object directly while
+it is active, even inside another binding of the same name. Control
+unwinds to the selected clause, which supplies the =restart-case= result.
+
+Clojure =throw= signals a MiriclJ exception through =error=. The =try=
+form shares the handler and restart machinery. Its =handle= and =catch=
+clauses are considered in source order. A =handle= runs before unwinding.
+A matching =catch= transfers the exception to its clause after unwinding.
+The =finally= clause encloses the protected expression, handlers and
+restart clauses.
 
 | Mechanism | Main sources |
 |-----------+--------------|

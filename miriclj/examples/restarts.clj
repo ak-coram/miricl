@@ -1,16 +1,31 @@
-;; A caller or the debugger can supply a missing price and finish the sale.
-(defn ^:miriclj/debug unit-price [prices sku]
-  (try
-    (or (get prices sku)
-        (throw (ex-info "Missing unit price" {:sku sku})))
-    (restart :use-price [price] price)))
+(defn sale-total [missing-price]
+  (let [prices {:lamp 18}
+        price (fn [sku] (or (get prices sku) (missing-price sku)))]
+    (+ (price :lamp) (price :bulb) (* 3 (price :cable)))))
 
-(let [prices {:lamp 18}
-      estimates {:bulb 2}]
-  (try
-    (+ (unit-price prices :lamp)
-       (unit-price prices :bulb)
-       (* 3 (unit-price prices :cable)))
-    (handle ExceptionInfo e
-      (when-let [estimate (get estimates (:sku (ex-data e)))]
-        (invoke-restart :use-price estimate)))))
+(defn use-estimate [problem]
+  (let [estimates {:bulb 2}]
+    (when-let [price (get estimates (:sku (ex-data problem)))]
+      (when-let [restart (find-restart :use-price problem)]
+        (invoke-restart restart price)))))
+
+(defn ^:miriclj/debug missing-price-condition [sku]
+  (restart-case (error (ex-info "Missing unit price" {:sku sku}))
+    (:use-price [price] price)
+    (:waive-charge [] 0)))
+
+(defn sale-with-conditions []
+  (handler-bind [ExceptionInfo use-estimate]
+    (sale-total missing-price-condition)))
+
+(defn ^:miriclj/debug missing-price-throw [sku]
+  (try (throw (ex-info "Missing unit price" {:sku sku}))
+    (restart :use-price [price] price)
+    (restart :waive-charge [] 0)))
+
+(defn sale-with-try []
+  (try (sale-total missing-price-throw)
+    (handle ExceptionInfo problem (use-estimate problem))))
+
+;; Run either sale against the same order and estimates.
+(sale-with-conditions)

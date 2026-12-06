@@ -84,32 +84,63 @@ to enable it for subsequent definitions in that namespace. Set
 At a stop, select a Clojure frame and enter an expression such as
 =(get prices sku)= to evaluate it with that frame's locals and namespace.
 
-In miriclj, a =try= can offer a named restart. A caller can use =handle=
-to choose it while the exception's signaling frame is live.
+In miriclj, an operation can offer a Common Lisp restart and leave the
+recovery decision to its caller. Here the price lookup offers to use a
+replacement price. The caller supplies one for a cable and continues
+calculating the order total.
 
 #+begin_src clojure
 (defn unit-price [prices sku]
-  (try
-    (or (get prices sku) (throw (ex-info "Missing unit price" {:sku sku})))
-    (restart :use-price [price] price)))
+  (or (get prices sku)
+      (restart-case (error (ex-info "Missing unit price" {:sku sku}))
+        (:use-price [price] price))))
 
-(try
-  (* 3 (unit-price {} :cable))
-  (handle ExceptionInfo e
-    (when (= :cable (:sku (ex-data e)))
-      (invoke-restart :use-price 4))))
+(defn estimate-cable [problem]
+  (when (= :cable (:sku (ex-data problem)))
+    (when-let [restart (find-restart :use-price problem)]
+      (invoke-restart restart 4))))
+
+(handler-bind [ExceptionInfo estimate-cable]
+  (* 3 (unit-price {} :cable)))
 ;; => 12
 #+end_src
 
-The restart clause supplies the result of its own =try=. Matching =handle=
-and =catch= clauses are searched in source order. Returning normally from
-=handle= continues the search. A matching =catch= unwinds before its body
-runs. The worksheet debugger can also select a restart and accept its
-arguments as a Clojure vector. =clojure.core= exposes =handler-bind=,
-=restart-case= and =invoke-restart= for the same operations.
+The handler receives the condition while the lookup is still active.
+Returning from a handler lets the next matching handler run. Use =signal=
+for a notification that returns =nil= if all handlers decline. Use =error=
+when recovery requires a transfer of control. An unhandled error enters
+the debugger, where the worksheet accepts restart arguments as a Clojure
+vector.
+
+=handler-bind= accepts Clojure exception classes and Common Lisp condition
+types such as =cl/warning= and =cl/condition=. =(compute-restarts problem)=
+returns the applicable restart objects. =restart-name= gives the name of
+a restart, and =invoke-restart= accepts either the object or its keyword.
 The keywords =:abort=, =:continue=, =:muffle-warning=, =:store-value= and
 =:use-value= name the standard Common Lisp restarts. Application restart
 keywords can be namespace-qualified, such as =:billing/use-price=.
+
+Clojure's =throw= and =try= use the same condition system. In a =try=,
+the first matching =catch= unwinds before its body runs, and =finally=
+runs as control leaves the =try=. The =handle= and =restart= clauses are
+also available inside =try=. A =handle= runs at the signaling site, and
+matching =handle= and =catch= clauses are considered in source order. The
+same =estimate-cable= handler can supply a price through this interface.
+
+#+begin_src clojure
+(defn unit-price-with-try [prices sku]
+  (or (get prices sku)
+      (try (throw (ex-info "Missing unit price" {:sku sku}))
+        (restart :use-price [price] price))))
+
+(try (* 3 (unit-price-with-try {} :cable))
+  (handle ExceptionInfo problem (estimate-cable problem)))
+;; => 12
+#+end_src
+
+The worksheet example [[file:miriclj/examples/restarts.clj][Set a missing price or waive the charge]]
+offers both versions of the same sale. Evaluate =(sale-with-conditions)=
+or =(sale-with-try)= and choose a restart for the missing cable price.
 
 Each runtime image contains its matching gzip-compressed JavaScript adapter,
 including compiler-free and saved images. A host extracts that adapter and

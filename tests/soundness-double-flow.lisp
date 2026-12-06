@@ -27,6 +27,19 @@
                      (declare (type ,precision total))
                      (do ((i count (1- i))) ((zerop i) total)
                        (setq total (- total (the ,precision (aref array (1- i))))))))))
+             (store
+               (miricl-compiler:compile-native
+                `(lambda (source subtractors destination seen)
+                   (declare (optimize (speed ,speed) (space ,space) (safety 1) (debug 0)))
+                   (dotimes (i (length seen) :done)
+                     (setf (aref destination i)
+                           (- (+ (aref source i) ,one) (aref subtractors i)))
+                     (setf (row-major-aref seen i) (+ (aref destination i) ,one))
+                     (setf (svref seen i) (+ (aref seen i) ,one))))))
+             (source (make-array 3 :element-type precision :initial-element large))
+             (destination (make-array 2 :element-type precision :displaced-to source
+                                        :displaced-index-offset 1))
+             (seen (vector nil nil))
              (owned (make-array 3 :element-type precision :initial-contents (list one negative-zero (+ one one))))
              (other (make-array 4 :element-type precision
                       :initial-contents (mapcar (lambda (x) (coerce x precision)) '(0 30 40 50))))
@@ -47,4 +60,13 @@
                    always (eql (funcall sum input 2 large observe) zero))
              (eql (funcall difference view 2 zero) (coerce -70 precision))
              (handler-case (progn (funcall difference view 4 zero) nil) (error () t))
-             (eql (funcall difference owned 2 (coerce 8 precision)) (coerce 7 precision)))))))
+             (eql (funcall difference owned 2 (coerce 8 precision)) (coerce 7 precision))
+             ;; The inner sum rounds before subtraction. The first store also
+             ;; overwrites the next source element through the displaced view.
+             (handler-case (progn (funcall store source (vector large nil) destination seen) nil)
+               (type-error () t))
+             (eql (aref source 1) zero) (eql (aref source 2) large)
+             (eql (svref seen 0) (+ one one)) (null (svref seen 1))
+             (eq (funcall store source (vector large (- (coerce 3 precision))) destination seen) :done)
+             (eql (aref source 2) (coerce 4 precision))
+             (eql (svref seen 1) (coerce 6 precision)))))))

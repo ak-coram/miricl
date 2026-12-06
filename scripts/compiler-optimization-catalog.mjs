@@ -333,7 +333,7 @@ export const optimizationCatalog = Object.freeze([
   entry('immediate-integer-literals', 'Immediate i31 integer literal emission', 'integer-lowering', 'Native',
     'integer literals within physical i31 bounds', 'Emits an i31 reference directly instead of looking up the corresponding object in literal storage.'),
   entry('checked-float-result-transport', 'Checked float arithmetic payload transport', 'float-lowering', 'Native',
-    'same-block binary +, - and * producer and consumer pairs', 'Carries checked binary32 or binary64 payloads with a status, preserving operation rounding, finiteness, polling and ordinary numeric fallback.'),
+    'same-block binary +, - and * chains, including AREF reads feeding array stores', 'Carries checked binary32 or binary64 payloads through arithmetic and eligible single-value aliases. Reads observe live storage and stores use their existing setter. Operations retain rounding, finiteness checks, polling and ordinary numeric fallback.'),
 
   entry('direct-predicate-branch', 'Unboxed predicate branches', 'branch-lowering', 'Native',
     'single-use predicate branches', 'Feeds eligible forward branches directly without allocating or materializing a Lisp boolean.'),

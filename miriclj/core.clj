@@ -751,15 +751,6 @@
   (let [bindings (get-thread-bindings)]
     (fn [& args] (with-bindings bindings (apply f args)))))
 
-(defmacro restart-case [expr & clauses]
-  (cons 'try
-        (cons (list 'do expr)
-              (map (fn [clause]
-                     (when-not (seq? clause)
-                       (throw (ex-info "Expected a restart clause" {:clause clause})))
-                     (cons 'restart clause))
-                   clauses))))
-
 (defmacro bound-fn [& fntail] `(bound-fn* (fn ~@fntail)))
 
 (ns miriclj.internal)

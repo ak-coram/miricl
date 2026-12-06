@@ -330,7 +330,9 @@ for (const example of examples) {
   button.onclick = () => {
     restoreInput({source: example.code, mode: example.mode});
     $('#example-note').replaceChildren(document.createTextNode(example.note + ' '));
-    const link = document.createElement('a'); link.href = `${config.manualBase}${example.manual}`; link.target = '_blank'; link.rel = 'noopener'; link.textContent = 'Documentation ↗';
+    const link = document.createElement('a');
+    link.href = example.manual.startsWith('https://') ? example.manual : config.manualBase + example.manual;
+    link.target = '_blank'; link.rel = 'noopener'; link.textContent = 'Documentation ↗';
     $('#example-note').append(link); $('#example-note').hidden = false; source.focus();
   };
   $('#examples').append(button);
