@@ -29,4 +29,6 @@ export const examples = [
     note: 'Add a third tag. The JavaScript iterator calls a Clojure function for each query parameter.'},
   {id: 'invoice', file: 'examples/invoice.clj', category: 'Debugger', title: 'Find a missing invoice price', manual: 'special_forms#throw',
     note: 'At the error, evaluate (get prices sku) in price-line. Select subtotal and inspect paid. Return to the REPL, add :cable 4 to the price list, and rerun.'},
+  {id: 'restarts', file: 'examples/restarts.clj', category: 'Restarts', title: 'Supply a price and finish the sale', manual: 'special_forms#try',
+    note: 'The handler supplies 2 for the bulb. When the debugger stops on the cable, enter [4] in Restart arguments and click use-price. The sale totals 32. Add :cable 4 to estimates and rerun to let the handler finish it.'},
 ];

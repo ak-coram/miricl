@@ -543,53 +543,105 @@
                                             environment)))
     (lower-body (rest args) environment tail)))
 
-(defun invoke-catches (body &rest clauses)
-  ;; Decline unmatched conditions while their original signaling frames are live.
-  ;; Run a matching handler after unwinding the body and its handler binding.
+(defun invoke-condition-clauses (body &rest clauses)
   (let ((tag (gensym)) (value nil))
     (let ((exit (catch tag
                   (handler-bind
-                      ((clj-error (lambda (condition)
-                                    (loop for (type handler) on clauses by #'cddr
-                                          when (exception-matches-p condition type) do
-                                            (throw tag (cons handler condition))))))
+                      ((clj-error
+                         (lambda (condition)
+                           (loop for (type unwind handler) on clauses by #'cdddr
+                                 when (exception-matches-p condition type) do
+                                   (if unwind (throw tag (cons handler condition))
+                                       (invoke-value handler condition))))))
                     (setq value (funcall body))
                     nil))))
       (if exit (funcall (car exit) (cdr exit)) value))))
 
+(defun clj-restart-symbol (text)
+  ;; Standard restart names interoperate with CL callers. Other names retain
+  ;; their exact Clojure spelling, including any namespace and case.
+  (or (find text '(abort continue muffle-warning store-value use-value)
+            :test #'equal :key (lambda (name) (string-downcase (symbol-name name))))
+      (symbol-key text)))
+
+(defcore "invoke-restart" (1 nil) (name &rest args)
+  (unless (and (named-value-p name) (eq :keyword (named-value-kind name))
+               (eql (named-value-separator name) (namespace-separator (named-value-text name))))
+    (raise-clj :argument "invoke-restart expects a restart keyword"))
+  (let ((restart (find-restart (clj-restart-symbol (named-value-text name)))))
+    (unless restart (raise-clj :argument "No active restart named :~A" (named-value-text name)))
+    (apply #'invoke-restart restart args)))
+
+(defun restart-clause-function (callable)
+  (lambda (&rest args) (apply #'invoke-value callable args)))
+
+(defun lower-restart-clause (clause environment)
+  (destructuring-bind (op name params &rest body) (form-value clause)
+    (declare (ignore op))
+    (unless (eq (form-kind name) :keyword)
+      (compile-error-at name "Expected a restart keyword"))
+    (unless (eq (form-kind params) :vector)
+      (compile-error-at params "Expected a restart parameter vector"))
+    (list (constant-hir (clj-restart-symbol (form-value name)))
+          (named-hir 'restart-clause-function (lower-fn clause (cons params body) environment))
+          (constant-hir nil))))
+
+(defun exception-class-hir (type)
+  (unless (or (eq (form-kind type) :symbol) (token-is type :keyword "default"))
+    (compile-error-at type "Expected an exception type or :default"))
+  (constant-hir (form-value type)))
+
+(defun lower-handler-bind (form args environment)
+  (check-arity form args 1 nil)
+  (let ((bindings (car args)) (*recurrence* nil))
+    (unless (and (eq (form-kind bindings) :vector) (evenp (length (form-value bindings))))
+      (compile-error-at bindings "handler-bind expects a vector of exception type and handler pairs"))
+    (apply #'named-hir 'invoke-condition-clauses
+           (miriclj.hir::closure nil nil (lambda () (lower-body (cdr args) environment nil)))
+           (loop for (type handler) on (form-value bindings) by #'cddr
+                 append (list (exception-class-hir type) (constant-hir nil)
+                              (lower-expression handler environment nil))))))
+
+(defun lower-condition-clause (clause environment)
+  (destructuring-bind (op type name &rest body) (form-value clause)
+    (let ((binding (binding-name name)))
+      (list (exception-class-hir type)
+            (constant-hir (equal (form-value op) "catch"))
+            (miriclj.hir::closure nil (list binding)
+              (lambda ()
+                (lower-body body (miriclj.hir::bind-value binding
+                                   (miriclj.hir::argument 0) environment) nil)))))))
+
 (defun lower-try (form args environment)
   (declare (ignore form))
-  (let ((body nil) (catches nil) (cleanup nil) (*recurrence* nil))
+  (let ((body nil) (handlers nil) (restarts nil) (cleanup nil) (*recurrence* nil))
     (dolist (item args)
       (let ((op (operator-name item)))
         (cond (cleanup (compile-error-at item "finally must be last"))
-              ((equal op "catch")
+              ((member op '("catch" "handle" "restart") :test #'equal)
                (check-arity item (rest (form-value item)) 2 nil)
-               (push item catches))
+               (if (equal op "restart") (push item restarts) (push item handlers)))
               ((equal op "finally") (setq cleanup item))
-              (catches (compile-error-at item "Expected catch or finally"))
+              ((or handlers restarts) (compile-error-at item "Expected a try clause"))
               (t (push item body)))))
-    (setq body (nreverse body) catches (nreverse catches))
-    (labels ((protected-body ()
-               (lower-body body environment nil))
-             (with-catches ()
-               (if (null catches) (protected-body)
-                   (let ((thunk (miriclj.hir::closure nil nil #'protected-body)) (clauses nil))
-                     (dolist (clause catches)
-                       (let* ((parts (cdr (form-value clause))) (type (first parts))
-                              (binding (binding-name (second parts))))
-                         (unless (or (eq (form-kind type) :symbol) (token-is type :keyword "default"))
-                           (compile-error-at type "Expected an exception type or :default"))
-                         (push (constant-hir (form-value type)) clauses)
-                         (push (miriclj.hir::closure nil (list binding)
-                                 (lambda ()
-                                   (lower-body (cddr parts) (miriclj.hir::bind-value binding
-                                                 (miriclj.hir::argument 0) environment) nil))) clauses)))
-                     (apply #'named-hir 'invoke-catches thunk (nreverse clauses))))))
+    (setq body (nreverse body) handlers (nreverse handlers) restarts (nreverse restarts))
+    (labels ((protected-body () (lower-body body environment nil))
+             (with-restarts ()
+               (if restarts
+                   ;; RESTART-CASE supplies its active restart list to the protected thunk.
+                   (miriclj.hir::control 5 (miriclj.hir::closure nil (list (gensym)) #'protected-body)
+                     nil (mapcan (lambda (clause) (lower-restart-clause clause environment)) restarts))
+                   (protected-body)))
+             (with-handlers ()
+               (if handlers
+                   (apply #'named-hir 'invoke-condition-clauses
+                          (miriclj.hir::closure nil nil #'with-restarts)
+                          (mapcan (lambda (clause) (lower-condition-clause clause environment)) handlers))
+                   (with-restarts))))
       (if cleanup
-          (miriclj.hir::control 3 (miriclj.hir::closure nil nil #'with-catches)
+          (miriclj.hir::control 3 (miriclj.hir::closure nil nil #'with-handlers)
             (miriclj.hir::closure nil nil (lambda () (lower-body (cdr (form-value cleanup)) environment nil))) nil)
-          (with-catches)))))
+          (with-handlers)))))
 
 (defun enter-namespace (namespace aliases refers meta)
   (let ((owner (intern-namespace namespace)))
@@ -752,6 +804,7 @@
       ((equal op "miriclj.internal/ns") (lower-ns form args))
       ((equal op "throw") (check-arity form args 1) (named-hir 'throw-value (lower-expression (first args) environment nil)))
       ((equal op "try") (lower-try form args environment))
+      ((equal op "miriclj.internal/handler-bind") (lower-handler-bind form args environment))
       ((dot-name-p op) (lower-dot form environment))
       ((or (equal op "new") (constructor-name-p op)) (lower-construction form args environment))
       ((equal op "set!")

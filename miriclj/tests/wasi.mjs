@@ -16,6 +16,7 @@ const input = [
   '(missing-call 10)',
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
+  '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(inc',
 ].join('\n');
@@ -42,6 +43,7 @@ assert.ok(output.includes('["AZ-24" "AZ" "24"]'));
 assert.match(output, /Error:[^\n]*missing-call/iu);
 assert.match(output, /user=> :standalone-wasi/u);
 assert.match(output, /user=> :caught-unavailable-js/u);
+assert.match(output, /user=> \[:resumed 42\]/u);
 assert.match(output, /\{:cash 17 :rail 4\}/u);
 assert.match(output, /Error:[^\n]*closing \)\s*$/iu);
 

@@ -84,6 +84,33 @@ to enable it for subsequent definitions in that namespace. Set
 At a stop, select a Clojure frame and enter an expression such as
 =(get prices sku)= to evaluate it with that frame's locals and namespace.
 
+In miriclj, a =try= can offer a named restart. A caller can use =handle=
+to choose it while the exception's signaling frame is live.
+
+#+begin_src clojure
+(defn unit-price [prices sku]
+  (try
+    (or (get prices sku) (throw (ex-info "Missing unit price" {:sku sku})))
+    (restart :use-price [price] price)))
+
+(try
+  (* 3 (unit-price {} :cable))
+  (handle ExceptionInfo e
+    (when (= :cable (:sku (ex-data e)))
+      (invoke-restart :use-price 4))))
+;; => 12
+#+end_src
+
+The restart clause supplies the result of its own =try=. Matching =handle=
+and =catch= clauses are searched in source order. Returning normally from
+=handle= continues the search. A matching =catch= unwinds before its body
+runs. The worksheet debugger can also select a restart and accept its
+arguments as a Clojure vector. =clojure.core= exposes =handler-bind=,
+=restart-case= and =invoke-restart= for the same operations.
+The keywords =:abort=, =:continue=, =:muffle-warning=, =:store-value= and
+=:use-value= name the standard Common Lisp restarts. Application restart
+keywords can be namespace-qualified, such as =:billing/use-price=.
+
 Each runtime image contains its matching gzip-compressed JavaScript adapter,
 including compiler-free and saved images. A host extracts that adapter and
 instantiates the image. The examples below include the small loader inline, so

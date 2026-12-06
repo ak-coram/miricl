@@ -8,7 +8,7 @@
 
 (defun special-form-name-p (name)
   (member name '("if" "let*" "letfn*" "loop*" "fn*" "recur" "do" "quote" "var" "def"
-                 "throw" "try" "catch" "finally" "&" "new" "set!" "." "case*" "deftype*"
+                 "throw" "try" "catch" "handle" "restart" "finally" "&" "new" "set!" "." "case*" "deftype*"
                  "reify*" "monitor-enter" "monitor-exit" "clojure.core/import*") :test #'equal))
 
 (defcore "special-symbol?" (1 1) (value)
@@ -166,6 +166,7 @@
 (install-frontend-macro "fn" "fn*")
 (install-frontend-macro "let" "let*")
 (install-frontend-macro "loop" "loop*")
+(install-frontend-macro "handler-bind" "miriclj.internal/handler-bind")
 (install-frontend-macro "defn" "miriclj.internal/defn")
 (install-frontend-macro "defmacro" "miriclj.internal/defmacro")
 (install-frontend-macro "defprotocol" "miriclj.internal/defprotocol")

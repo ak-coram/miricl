@@ -2672,6 +2672,15 @@ values. Frame evaluation lowers a Clojure expression with those lexical
 names bound to the stopped thread's objects. Frame input and display
 use the frontend associated with the selected site.
 
+A Clojure =try= dispatches =handle= and =catch= clauses in source order
+through a Common Lisp handler for =clj-error=. A =handle= body runs in
+the signaling context. A normal return declines the condition. A
+=catch= transfers the condition to its body after unwinding. The
+frontend lowers =restart= clauses to the same HIR control operation as
+Common Lisp =restart-case=. Each invocation establishes fresh restarts
+visible to both Clojure code and the debugger. The =finally= clause
+encloses the protected expression, handlers and restart clauses.
+
 | Mechanism | Main sources |
 |-----------+--------------|
 | Frontend, boundary validation and retained HIR | =compiler-input.lisp=, =hir.lisp=, =hir-code.lisp=, =hir-interpreter.lisp=, =hir-reconstruction.lisp= |

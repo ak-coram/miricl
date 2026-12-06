@@ -199,6 +199,16 @@ try {
   await run('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, mobile: true, deviceScaleFactor: 1});
   assert.equal(await submit('(.get (.-searchParams (js/URL. "https://example.test/?fruit=pear")) "fruit")'), '"pear"');
   assert.equal(await js('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true);
+  await selectExample('restarts');
+  const sale = await js(byId('source') + '.value');
+  await click('evaluate');
+  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);
+  assert.match(await content('debug-locals'), /sku = :cable/u);
+  await js(`${byId('debug-arguments')}.value = '[4]'`);
+  await js(`[...document.querySelectorAll('#debug-restarts button')].find(button => /use-price/i.test(button.textContent)).click()`);
+  await until(`!${byId('debugger')}.open && !${byId('evaluate')}.disabled`, true);
+  assert.equal(await lastEntry('.result'), '32');
+  assert.equal(await submit(sale.replace('{:bulb 2}', '{:bulb 2 :cable 4}')), '32');
   if (server) {
     // Serve the packaged worksheet directly from its Clojure WASI component.
     const host = await startHost('wasmtime', path.resolve(target, 'miriclj-repl.wasm'), 'dev-server+repl-bridge', path.resolve(target));

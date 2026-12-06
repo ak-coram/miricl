@@ -116,6 +116,13 @@ async function checkClojureDebugger(session, events) {
     assert.equal((await uninterrupted('(try (price-line :cable 3 {}) (catch Exception e (:sku (ex-data e))))')).value,
       ':cable');
 
+    running = session.evaluate('(try (price-line :cable 3 {}) (restart :use-total [total] total))');
+    stop = await nextStop(running);
+    const useTotal = stop.restarts.find(restart => /use-total/iu.test(restart.name));
+    assert.ok(useTotal, 'Clojure restart is visible to the MIRICL debugger');
+    await stop.invokeRestart(useTotal.id, {frameId: frame('price-line').id, argumentsSource: '[(* quantity 4)]'});
+    assert.equal((await running).value, '12');
+
     const file = 'debug-scope.clj';
     await uninterrupted((await fixture(file)).toString('utf8'), {file});
     running = session.evaluate('(debug-scope/inspect-price {:missing true} 3)');
