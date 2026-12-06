@@ -197,7 +197,30 @@
          (bound (wat-fail-when (wat-fragment (wat-string
                   `(i32.ge_u (i32.shr_u (local.get $index) (i32.const 1)) (array.len ,blocks))))
                   :malformed-form)))
-    `((func (export ,(format nil "core-array:~D:l" id))
+    `((func (export "core-blocks-from-narrow") (param $ptr i32) (param $count i32) (result externref)
+        (local $blocks (ref $array-blocks)) (local $block i32) (local $tail v128)
+        (local.set $blocks (array.new_default $array-blocks
+          (i32.shr_u (i32.add (local.get $count) (i32.const 3)) (i32.const 2))))
+        ;; Each byte is the low byte of one i32 lane. The writer elides up
+        ;; to three trailing zero lanes. Read only the supplied bytes.
+        (block $done (loop $copy
+          (br_if $done (i32.lt_u (local.get $count) (i32.const 4)))
+          (array.set $array-blocks (local.get $blocks) (local.get $block)
+            (i32x4.extend_low_i16x8_u
+              (i16x8.extend_low_i8x16_u (i32x4.splat (i32.load align=1 (local.get $ptr))))))
+          (local.set $block (i32.add (local.get $block) (i32.const 1)))
+          (local.set $ptr (i32.add (local.get $ptr) (i32.const 4)))
+          (local.set $count (i32.sub (local.get $count) (i32.const 4)))
+          (br $copy)))
+        (if (local.get $count) (then
+          (local.set $tail (i32x4.replace_lane 0 (local.get $tail) (i32.load8_u (local.get $ptr))))
+          (if (i32.gt_u (local.get $count) (i32.const 1)) (then
+            (local.set $tail (i32x4.replace_lane 1 (local.get $tail) (i32.load8_u offset=1 (local.get $ptr))))
+            (if (i32.eq (local.get $count) (i32.const 3)) (then
+              (local.set $tail (i32x4.replace_lane 2 (local.get $tail) (i32.load8_u offset=2 (local.get $ptr))))))))
+          (array.set $array-blocks (local.get $blocks) (local.get $block) (local.get $tail))))
+        (extern.convert_any (local.get $blocks)))
+      (func (export ,(format nil "core-array:~D:l" id))
         (param $array externref) (result i32)
         (i32.shl (array.len ,blocks) (i32.const 1)))
       (func (export ,(format nil "core-new:~D" id))
@@ -353,15 +376,22 @@
             (i32.const -1))
           (func (export "core-checkpoint-safe") (result i32)
             (ref.is_null (call $cdr (global.get $threads))))
-          (func (export "core-native-code") (param $storage externref) (param $start i32) (param $size i32)
-            (result externref) (local $data (ref $digits)) (local $index i32)
-            (local.set $data (array.new_default $digits (local.get $size)))
-            (block $done (loop $copy
-              (br_if $done (i32.ge_u (local.get $index) (local.get $size)))
-              (array.set $digits (local.get $data) (local.get $index)
-                (i32.load8_u (i32.add (local.get $start) (local.get $index))))
-              (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
-            (extern.convert_any (local.get $data))))
+          ,@(loop for (array global type-export copy-export) in
+                  '(($native-bytes $core-native-bytes-type "core-native-bytes-type" "core-native-code")
+                    ($digits $core-digits-type "core-digits-type" "core-digits-from-bytes"))
+                  for id = (position array types :key #'car :test #'string-equal)
+                  append
+                  `((global ,global i32 (i32.const ,id))
+                    (export ,type-export (global ,global))
+                    (func (export ,copy-export) (param $storage externref) (param $start i32) (param $size i32)
+                      (result externref) (local $data (ref ,array)) (local $index i32)
+                      (local.set $data (array.new_default ,array (local.get $size)))
+                      (block $done (loop $copy
+                        (br_if $done (i32.ge_u (local.get $index) (local.get $size)))
+                        (array.set ,array (local.get $data) (local.get $index)
+                          (i32.load8_u (i32.add (local.get $start) (local.get $index))))
+                        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
+                      (extern.convert_any (local.get $data))))))
         (loop for (name kind . fields) in types for id from 0
               unless (member name excluded :test #'string-equal) append
                 (if (string-equal kind 'array)

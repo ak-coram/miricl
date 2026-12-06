@@ -175,7 +175,7 @@
            ($length i32)
            ($c i32)
            ($status i32))
-  #@(call $initialize)
+  #@(call $initialize (i32.const 0))
   #@(global.set $thread-active (i32.eqz (ref.is_null (table.get $thread-services (i32.const 0)))))
   (wat-fail-when #@(call $random-get (i32.const 0) (i32.const 16)) :terminal-io)
   #@(call $seed-random (i32.load (i32.const 0)) (i32.load (i32.const 4))

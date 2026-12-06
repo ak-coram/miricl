@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 13;
+const coreImageVersion = 14;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -236,14 +236,15 @@ async function rejectMalformedDirectories(vm, original) {
 
 async function checkBytePackets(vm, original) {
   const layouts = Object.keys(vm.vm).map(name => name.split(':'));
-  const [, byteType] = layouts.find(([kind, , signature]) => kind === 'core-array' && signature === 'i');
+  const nativeBytesType = vm.vm['core-native-bytes-type'].value;
+  const wordType = vm.vm['core-digits-type'].value;
   const [, nativeType, signature] = layouts.find(([kind, , signature]) =>
-    kind === 'core-read' && signature?.includes('e') && signature[3] === 'r');
+    kind === 'core-read' && signature?.includes('reiR'));
   const packet = (size, literals, runs, lengths, first, ...higher) => {
     const planes = Array.from({length: 4}, (_, i) => higher[i] ?? []);
     return [...word(size), ...[literals, runs, lengths, first, ...planes].flatMap(data => [...word(data.length), ...data])];
   };
-  const array = (size, frame, mode = 1) => graphImage(vm, original, 1, [0, ...word(Number(byteType))],
+  const array = (size, frame, mode = 1) => graphImage(vm, original, 1, [0, ...word(wordType)],
     [word(size), [mode], frame]);
   const invalid = /Invalid byte array compression|Truncated Miricl image/u;
   for (const frame of [
@@ -282,10 +283,10 @@ async function checkBytePackets(vm, original) {
   const type = [1, 0x60, ...word(parameters)];
   const middle = [...lookup, 1, ...word(type.length + parameters + 1), ...type];
   const bytes = [...prefix, ...Array(max).fill(0), ...middle, ...Array(64).fill(0x7f), 0];
-  const mask = 8 + 2 ** signature.indexOf('e');
-  const native = (mode, frame, size = bytes.length) => graphImage(vm, original, 2,
-    [0, ...word(Number(nativeType)), ...word(mask), 0, ...word(Number(byteType))],
-    [[1], [0], word(size), [mode], frame]);
+  const entry = signature.indexOf('e'), mask = 7 * 2 ** (entry - 1);
+  const native = (mode, frame, size = bytes.length, codeSize = size, type = nativeBytesType) =>
+    graphImage(vm, original, 2, [0, ...word(Number(nativeType)), ...word(mask), 0, ...word(type)],
+      [[1], [0], word(codeSize * 4), word(size), [mode], frame]);
   const far = word(middle.length + 4);
   const compressed = source => packet(bytes.length, [...prefix, ...source, 0],
     [...word(prefix.length), ...word(middle.length), 0, 0, 0, 1],
@@ -301,6 +302,14 @@ async function checkBytePackets(vm, original) {
   await assert.rejects(loadMiricl(native(1, compressed(badType))), WebAssembly.CompileError);
   const fixedWords = bytes.flatMap(byte => [byte, 0, 0, 0]);
   await assert.rejects(loadMiricl(native(2, [0, ...fixedWords])), /Native code must use packed byte storage/u);
+  await assert.rejects(loadMiricl(native(0, [0])), /Native code must use packed byte storage/u);
+  await assert.rejects(loadMiricl(native(1, [0, ...bytes], bytes.length, bytes.length - 1)), /Invalid native code size/u);
+  await assert.rejects(loadMiricl(native(1, [0, ...bytes], bytes.length, bytes.length, wordType)),
+    /Invalid native code reference/u);
+  const [, slotsType] = vm.vm['core-function-binding-layout']();
+  await assert.rejects(loadMiricl(graphImage(vm, original, 2,
+    [0, ...word(slotsType), 0, ...word(nativeBytesType)], [[1], [1], [1], [1], [0, 42]])),
+    /Invalid native code reference/u);
 
   const framedLanes = (...lanes) => lanes.flatMap(lane => [...word(lane.length), ...lane]);
   const filtered = lanes => [1, ...packet(lanes.length, lanes, word(lanes.length), [], [])];
@@ -598,9 +607,12 @@ for (const filename of [image, scripting]) {
             (gethash nil *embedded-image-strong*) nil)
       (values))`, {eof: true});
     if (filename === image) {
-      assert.equal(vm.evaluate(`(let ((f (miricl-compiler:compile-native
-        '(lambda (x) (declare (type integer x)) (+ x 2)))))
-        (and (compiled-function-p f) (= (funcall f 40) 42)))`).output, 'T\n');
+      assert.equal(vm.evaluate(`(progn
+        (defparameter *image-native-adder*
+          (funcall (miricl-compiler:compile-native
+            '(lambda (x) (declare (type integer x) (optimize (debug 1)))
+               (lambda (y) (declare (type integer y)) (+ x y)))) 2))
+        (and (compiled-function-p *image-native-adder*) (= (funcall *image-native-adder* 40) 42)))`).output, 'T\n');
       const fixture = await fs.readFile(new URL('../fixtures/fasl-load-context.lisp', import.meta.url), 'utf8');
       assert.equal((await vm.evaluateAsync(fixture, {eof: true})).output, 'T\n',
         'Nested compiled LOAD preserves the outer reconstruction context and shared literal graph.');
@@ -631,6 +643,9 @@ for (const filename of [image, scripting]) {
       moduleVM.evaluate('(setf (char (svref *image-short-strings* 1) 0) #\\!)');
     } finally {moduleVM.close();}
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    if (filename === image)
+      assert.equal(vm.evaluate('(funcall *image-native-adder* 40)').output, '42\n',
+        'The restored native closure runs its saved entry with its original captured value.');
     checkScalarWords(vm);
     assert.equal(vm.evaluate('(check-image-short-strings)').output, 'T\n',
       'Independent restores retain ordinary strings and their mutable aliases.');

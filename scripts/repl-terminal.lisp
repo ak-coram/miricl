@@ -134,7 +134,7 @@
     (import "" "join" (func $join (param i32 i32)))
     (import "" "drop-task" (func $drop-task (param i32)))
     (import "" "exit" (func $exit (param i32)))
-    (import "" "initialize" (func $initialize)) (import "" "buffer" (func $buffer (param i32) (result i32)))
+    (import "" "initialize" (func $initialize (param i32))) (import "" "buffer" (func $buffer (param i32) (result i32)))
     (import "" "filesystem" (table $filesystem 1 funcref))
     (import "" "path-name" (func $path-name (param externref) (result i32 i32)))
     (import "" "file-result" (func $file-result (param i32 externref i32 f64 externref) (result externref)))
@@ -297,7 +297,7 @@
         (else (call $wait))))
     (func (export "start") (result i32)
       (local $pair i64) (local $p i32) (local $n i32) (local $out i32) (local $size i32) (local $option i32)
-      (call $initialize)
+      (call $initialize (i32.const 0))
       (if (i32.load $scratch (i32.const 2048))
         (then
           (local.set $n (i32.load $scratch (i32.const 2052)))

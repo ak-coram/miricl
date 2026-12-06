@@ -792,7 +792,7 @@
   #@(local.get $names))
 
 (define-runtime-function $initialize
-    ()
+    (($restore i32))
     ()
   (:export "initialize")
   (:locals ($names (ref $bootstrap-names)) ($position i32) ($name :nullable-object)
@@ -837,9 +837,17 @@
   #@(call $initialize-random)
   #@(call $initialize-conditions)
   #@(call $use-package (global.get $cl-package) (global.get $mop-package))
-  #@(call $initialize-loop)
+  ;; Keep condition classes and symbol identities available while the adapter
+  ;; validates the saved graph. Its roots supply the installed Lisp libraries.
+  #@(if (local.get $restore)
+    (then (call $initialize-loop-symbols) (data.drop $loop-library-data))
+    (else (call $initialize-loop)))
   #@(call $initialize-character-properties)
-  #@(call $initialize-clos))
+  #@(if (local.get $restore)
+    (then (call $initialize-clos-symbols) (data.drop $clos-library-data)
+      (global.set $debug-ready (i32.const 1))
+      (call $clear-values))
+    (else (call $initialize-clos))))
 
 (define-runtime-function $resolve-symbol
     (($length i32) ($mode i32))

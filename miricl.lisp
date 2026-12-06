@@ -317,7 +317,7 @@ COMPILER NIL writes the smaller interpreter-only image."
           (loop for symbol in *runtime-symbols* for id from 0 do
             (setf (gethash symbol (interpreter-symbols interpreter)) id
                   (gethash id (interpreter-symbol-names interpreter)) symbol))
-          (wt:instance-call (interpreter-context interpreter) (interpreter-instance interpreter) "initialize")
+          (wt:instance-call (interpreter-context interpreter) (interpreter-instance interpreter) "initialize" 0)
           (let ((seed (make-random-state t)))
             (apply #'wt:instance-call (interpreter-context interpreter) (interpreter-instance interpreter) "seed-random"
               (loop repeat 4 for word = (random #x100000000 seed)

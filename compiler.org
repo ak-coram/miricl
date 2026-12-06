@@ -2451,7 +2451,13 @@ Saved images retain reachable state, native code and captures. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. A header stream identifies each object's layout, present
 fields and short scalar prefix. Columns group values from the same field
-and descriptor. The writer collects successive columns, starting with the
+and descriptor. During restoration, reference arrays and records with one
+mutable integer followed by mutable references keep their decoded words
+in a shared temporary buffer. This lets the loader fill those objects
+after their targets exist without encoding and decoding the references
+again. The loader records symbol indexes and page directories during
+discovery and validates their typed edges in object ID order before
+constructing dependent objects. The writer collects successive columns, starting with the
 header, in groups of up to 1024. To improve outer compression, the writer
 can choose the next column by comparing the byte distribution at the end
 of the preceding column with distributions at the start of candidate
@@ -2488,6 +2494,16 @@ array of the same descriptor and store its remaining bytes literally.
 An exact match for a name in the base runtime can instead store a name
 index in a separately framed stream. Either encoding updates the prefix
 history. Long arrays and arrays with wider halves leave that history intact.
+For packed array blocks, the loader can stage the narrow bytes in bounded
+linear memory and widen four bytes at a time into four 32-bit lanes. A
+partial block keeps its omitted lanes zero.
+
+Cold startup evaluates the bundled LOOP and CLOS libraries. When loading
+a snapshot, initialization sets up the symbols, condition handling,
+debugger and character tables needed by the new runtime. The restored
+roots supply the installed libraries and compiler bindings. After the
+loader validates and installs the graph, the restart hook creates the
+public main thread against the restored class definitions.
 
 Before initialization drops the passive bootstrap segments, the adapter
 copies the available public, LOOP and CLOS name records and restores the
@@ -2571,8 +2587,17 @@ payload and remaining delta bytes must both be consumed exactly.
 The loader consumes each column to its declared end and indexes decoded
 records by ID so it can revisit references in dependency order. It validates
 packed descriptor shape, character and float payloads, and block ownership
-before publishing roots. During the initial scan the loader
-allocates arrays and structs with no immutable fields. Other constructors run
+before publishing roots. During the initial scan the loader allocates
+arrays and structs with no immutable fields. Numeric arrays have no graph
+dependencies, so the loader fills them directly from their columns. For
+byte-encoded storage it can copy a bounded input through linear memory.
+Native functions, direct entries and debugger wrappers share a private
+WasmGC byte array for their module. Ordinary digit arrays retain their
+32-bit elements. The loader checks the module's byte encoding, the size
+recorded by its functions and the references to its private storage. It
+uses the original decoded byte view for native module validation and
+installation.
+Reference arrays keep their decoded IDs until all targets exist. Other constructors run
 after their immutable dependencies are available. The loader then installs
 mutable references, preserving cycles and sharing. For a layout whose mutable
 fields all have omitted defaults, it validates those defaults through the

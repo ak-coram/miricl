@@ -46,8 +46,9 @@
     (($entry funcref) ($literals externref) ($name externref) ($size i32) ($code externref)) (externref)
   (:export-raw "core-native-function")
   #@(extern.convert_any (struct.new $native-function (call $allocate-object-tag (i32.const 8))
-    (i32.const 0) (f64.const 1) (ref.cast (ref null $digits) (any.convert_extern (local.get $code)))
+    (i32.const 0) (f64.const 1) (ref.null $digits)
     ,(native-object '(local.get $literals)) (ref.null eq) ,(native-object '(local.get $name))
+    (ref.cast (ref null $native-bytes) (any.convert_extern (local.get $code)))
     (ref.cast (ref $native-entry) (local.get $entry)) (local.get $size) (ref.null $native-direct-code))))
 
 ;; F=1 denotes a general native entry; F=2+arity permits packed fixed calls.
@@ -61,9 +62,10 @@
   #@(array.set $vector (call $vector-data (local.get $vector)) (local.get $count) (ref.null eq))
   #@(extern.convert_any (struct.new $native-function (call $allocate-object-tag (i32.const 8))
     (i32.const 0) (f64.convert_i32_s (i32.add (local.get $arity) (i32.const 2)))
-    (struct.get $obj $digits (ref.cast (ref $obj) ,(native-object '(local.get $parent))))
+    (ref.null $digits)
     (struct.get $obj $a (ref.cast (ref $obj) ,(native-object '(local.get $parent))))
     (local.get $vector) (ref.null eq)
+    (struct.get $native-function $module (ref.cast (ref $native-function) ,(native-object '(local.get $parent))))
     (ref.cast (ref $native-entry) (local.get $entry))
     (struct.get $native-function $code-size (ref.cast (ref $native-function) ,(native-object '(local.get $parent)))) (ref.null $native-direct-code))))
 
@@ -118,9 +120,10 @@
     (then (return (local.get $function))))
   #@(struct.new $native-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (f64.convert_i32_u (i32.add (local.get $arity) (i32.const 2)))
-    (struct.get $obj $digits (ref.cast (ref $obj) (local.get $function)))
+    (ref.null $digits)
     (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))) (struct.get $obj $b (ref.cast (ref $obj) (local.get $function)))
     (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))
+    (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $function)))
     (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $function)))
     (struct.get $native-function $code-size (ref.cast (ref $native-function) (local.get $function)))
     (if (result (ref null $native-direct-code))
@@ -153,9 +156,10 @@
   ;; their existing layout, allocation path and calling convention.
   #@(struct.new $native-debug-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (struct.get $obj $f (ref.cast (ref $obj) (local.get $function)))
-    (struct.get $obj $digits (ref.cast (ref $obj) (local.get $function)))
+    (ref.null $digits)
     (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))) (struct.get $obj $b (ref.cast (ref $obj) (local.get $function)))
     (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))
+    (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $function)))
     (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $function)))
     (struct.get $native-function $code-size (ref.cast (ref $native-function) (local.get $function)))
     (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $function)))
@@ -2483,7 +2487,8 @@
     (then (return (local.get $function))))
   #@(struct.set $native-function $direct (local.get $fn)
     (struct.new $native-direct-code (call $allocate-object-tag (i32.const 55)) (i32.const 0) (f64.const 0)
-      (struct.get $obj $digits (local.get $fn)) (ref.null eq) (ref.null eq) (ref.null eq)
+      (ref.null $digits) (ref.null eq) (ref.null eq) (ref.null eq)
+      (struct.get $native-function $module (local.get $fn))
       (ref.as_non_null (local.get $entry)) (i32.const 0)))
   #@(local.get $function))
 
@@ -2511,7 +2516,8 @@
   #@(local.set $slot (global.get $native-call-proof-next))
   #@(local.set $code (struct.new $native-direct-code
     (call $allocate-object-tag (i32.const 55)) (i32.const 0) (f64.const 0)
-    (struct.get $obj $digits (local.get $fn)) (ref.null eq) (ref.null eq) (ref.null eq)
+    (ref.null $digits) (ref.null eq) (ref.null eq) (ref.null eq)
+      (struct.get $native-function $module (local.get $fn))
     (ref.as_non_null (local.get $entry))
     (i32.or (i32.shl (local.get $slot) (i32.const 5)) (i32.add (local.get $arity) (i32.const 1)))))
   ;; Canonical WasmGC types can be reproduced by supplied modules. The hint
@@ -5029,10 +5035,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(type $native-service (func (param externref externref externref) (result externref)))
   #@(type $native-direct-entry (func (param externref externref externref externref externref) (result externref)))
   #@(type $native-wide-entry (func (param ,@(make-list 17 :initial-element 'externref)) (result externref)))
+  #@(type $native-bytes (array (mut i8)))
   #@(type $native-direct-code (sub final $obj (struct
     (field $tag i32) (field $n (mut i32)) (field $f f64) (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
-    (field $entry (ref func)) (field $call-proof i32))))
+    (field $module (ref null $native-bytes)) (field $entry (ref func)) (field $call-proof i32))))
   ;; A bounded, process-local identity authority. Eviction only loses a proof;
   ;; neither this registry nor its hints survive image serialization.
   #@(global $native-call-proofs (ref $objects) (array.new_default $objects (i32.const 16)))
@@ -5040,12 +5047,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(type $native-function (sub $obj (struct
     (field $tag i32) (field $n (mut i32)) (field $f f64) (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
-    (field $entry (ref $native-entry)) (field $code-size i32)
+    (field $module (ref null $native-bytes)) (field $entry (ref $native-entry)) (field $code-size i32)
     (field $direct (mut (ref null $native-direct-code))))))
   #@(type $native-debug-function (sub final $native-function (struct
     (field $tag i32) (field $n (mut i32)) (field $f f64) (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
-    (field $entry (ref $native-entry)) (field $code-size i32)
+    (field $module (ref null $native-bytes)) (field $entry (ref $native-entry)) (field $code-size i32)
     (field $direct (mut (ref null $native-direct-code)))
     (field $debug-code (ref eq)) (field $debug-id i32))))
   #@(table $native-services (export "native-services") 1 funcref)
