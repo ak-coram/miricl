@@ -1,12 +1,13 @@
 ;; Arm an interrupt just before an array observation. The callback changes the
-;; stride and displaced storage. Record delivery before and after the access.
-(loop for rank in '(2 3) always
-  (loop for operation in '(:control :read :write :index :bounds) always
-    (let* ((shape (if (= rank 2) '(2 3) '(2 3 4)))
-           (next-shape (if (= rank 2) '(2 4) '(2 4 3)))
-           (subscripts (if (= rank 2) '(1 1) '(1 1 1)))
-           (old-index (if (= rank 2) 4 17))
-           (next-index (if (= rank 2) 5 16))
+;; offset or stride and displaced storage. Observe delivery across the access.
+(loop for rank in '(1 2 3) always
+  (loop for operation in (if (= rank 1) '(:control :read :write)
+                             '(:control :read :write :index :bounds)) always
+    (let* ((shape (ecase rank (1 '(2)) (2 '(2 3)) (3 '(2 3 4))))
+           (next-shape (ecase rank (1 '(3)) (2 '(2 4)) (3 '(2 4 3))))
+           (subscripts (make-list rank :initial-element 1))
+           (old-index (ecase rank (1 1) (2 4) (3 17)))
+           (next-index (ecase rank (1 2) (2 5) (3 16)))
            (old (make-array 32 :initial-element :old))
            (next (make-array 32 :initial-element :next))
            (array (make-array shape :adjustable t :displaced-to old))
@@ -26,6 +27,8 @@
                                                         '(array-in-bounds-p a 0 3 0))))))
                            (values before result fired))))))
            (armed 0) (delivered 0))
+      ;; Distinguish the live offset from both the old backing and the old index.
+      (setf (aref next next-index) nil)
       (multiple-value-bind (before result after)
           (funcall worker array
                    (lambda (mark)
@@ -34,14 +37,15 @@
                        (miricl-threads:interrupt-thread (miricl-threads:current-thread)
                          (lambda ()
                            (incf delivered)
-                           (adjust-array array next-shape :displaced-to next)
+                           (adjust-array array next-shape :displaced-to next
+                                         :displaced-index-offset (if (= rank 1) 1 0))
                            (funcall mark))))))
         (miricl-threads:thread-yield)
         (and (= armed delivered 1) (not before)
              (eq after (not (eq operation :control)))
              (ecase operation
                (:control (eq result :control))
-               (:read (eq result :next))
+               (:read (null result))
                (:write (and (eq result :stored) (eq :stored (aref next next-index))
                             (eq :old (aref old old-index)) (eq :next (aref next old-index))))
                (:index (= result next-index))

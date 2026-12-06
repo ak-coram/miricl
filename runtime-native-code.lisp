@@ -1498,22 +1498,28 @@
     (then (call $validate-bit-integer-layout (local.get $index))))
   #@(i32.const -1))
 
-;; The outer dispatchers own ingress and the observable call checkpoint on misses.
-;; On a hit both the extent and the selected element belong to this access only.
+;; Each in-bounds fixed access owns one entry checkpoint. Probe without
+;; signaling, then debit only if it cannot service Lisp. No path after a
+;; debit resumes outer dispatch. Due service and misses take the original
+;; entry, which can observe changes to the shape or backing before access.
 (define-runtime-function $native-direct-aref
     (($function externref) ($value externref) ($array externref) ($subscript externref) ($write i32))
     (externref)
   (:locals ($data (ref null any)) ($packed (ref $packed-vector)) ($vector (ref $vector))
            ($element :nullable-object) ($index i32) ($length i32) ($header (ref $array)) ($result :nullable-object))
   #@(block $miss
-    (br_if $miss (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+    (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $subscript)))))
     (local.set $index (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $subscript)))))
     (if (local.get $write)
       (then
+        ;; A failed probe must leave argument conditions and pending work to CALL3.
+        (br_if $miss (i32.ne (call $native-function-header-code (any.convert_extern (local.get $function)))
+          (i32.const ,(- -1 (runtime-symbol-id 'aref)))))
         (br_if $miss (i32.eqz (call $native-canonical-aref-p
-          (call $native-checked-value (local.get $function)) (i32.const 1))))
-        (local.set $element (call $native-checked-value (local.get $value)))))
+          (ref.cast (ref $obj) (any.convert_extern (local.get $function))) (i32.const 1))))
+        (br_if $miss (i32.eqz (call $lisp-value-p (any.convert_extern (local.get $value)))))
+        (local.set $element (ref.cast (ref null eq) (any.convert_extern (local.get $value))))))
     (local.set $data (any.convert_extern (local.get $array)))
     (block $accessed
       ;; On an adjustable or displaced vector, resolve the live extent and
@@ -1521,6 +1527,10 @@
       (if (ref.test (ref $array) (local.get $data))
         (then
           (local.set $header (ref.cast (ref $array) (local.get $data)))
+          (local.set $length (call $array-rank1-header-dimension (local.get $header)))
+          (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+            (i32.ge_u (local.get $index) (local.get $length))))
+          ,(native-bounded-work-debit-wat '(i32.const 1))
           (if (call $array-numeric-request-p
                 (call $array-flags-kind (struct.get $obj $n (local.get $header))) (i32.const 4))
             (then
@@ -1528,9 +1538,6 @@
                 (i64.extend_i32_s (local.get $index)) (local.get $element) (local.get $write)))
               (if (i32.eqz (ref.is_null (local.get $result)))
                 (then (local.set $element (local.get $result)) (br $accessed)))))
-          (local.set $length (call $array-rank1-header-dimension (local.get $header)))
-          (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
-            (i32.ge_u (local.get $index) (local.get $length))))
           (local.set $element (call $array-raw-element (local.get $header) (local.get $index)
             (local.get $element) (local.get $write)))
           (br $accessed)))
@@ -1539,6 +1546,7 @@
           (local.set $packed (ref.cast (ref $packed-vector) (local.get $data)))
           (br_if $miss (i32.eqz (call $packed-valid-p (local.get $packed))))
           (br_if $miss (i32.ge_u (local.get $index) (call $packed-length (local.get $packed))))
+          ,(native-bounded-work-debit-wat '(i32.const 1))
           (local.set $element (call $array-packed-element
             (call $packed-kind (local.get $packed)) (local.get $packed) (local.get $index)
             (local.get $element) (local.get $write))))
@@ -1548,6 +1556,7 @@
           (local.set $length (call $vector-shape-length (local.get $vector)))
           (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
             (i32.ge_u (local.get $index) (local.get $length))))
+          ,(native-bounded-work-debit-wat '(i32.const 1))
           (if (local.get $write)
             (then (array.set $vector (local.get $vector) (local.get $index) (local.get $element)))
             (else (local.set $element (call $checked-vector-value

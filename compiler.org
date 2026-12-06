@@ -928,18 +928,27 @@ On a miss, arithmetic uses the evaluated objects, materializing omitted
 operands at their original precision. This preserves numeric contagion
 and errors. A zero-trip loop can return the original initializer.
 
-The same scalar transport carries checked AREF results through both
-operands of an arithmetic expression into an array store. Scalar types,
-float literals and specialized array element types guide precision
-selection. Each read observes the live array at its own position, including
-when a preceding store changed displaced or shared storage. A bounded
-audit admits same-block arithmetic and its single-value aliases when all
-observations feed the selected computations and stores. Each producer
-has its own snapshot. The final store materializes the Lisp value for
-its existing setter, preserving its checks, effects and call identity.
-This path covers discarded primary calls to the rank-one AREF setter
-and the checked ROW-MAJOR-AREF and SVREF setters. Local arithmetic pairs
-can still use their own transport outside the selected computations.
+The same scalar transport connects both operands of same-block arithmetic,
+including repeated uses of a snapshot. Scalar types, float literals and
+specialized array element types guide precision selection. A bounded walk
+from an arithmetic consumer or checked array setter discovers the producers.
+Each read observes the live array at its own position, including when a
+preceding store changed displaced or shared storage. The planner audits
+single-value aliases and uses before assigning storage. An arithmetic tree
+can reuse a compatible loop or array packet. It supersedes a local arithmetic
+pair when it carries more operand edges than the pairs it would displace.
+An ordinary observer materializes the Lisp value at its use, including a
+call, local assignment, return, or outgoing value at a control-flow join.
+
+Store-fed arithmetic shares its read and arithmetic snapshots among the
+participating stores. The final store materializes its value for the existing
+setter, preserving its checks, effects and call identity. This covers
+discarded primary calls to the rank-one AREF setter and the checked
+ROW-MAJOR-AREF and SVREF setters. Other arithmetic keeps its original
+operation boundaries. Extending transport across a call with three or more
+operands requires preserving its single entry after all operands have
+executed. Ordered comparisons with exact rationals require exact comparison
+on the mixed-type path.
 
 Single-use predicates can feed forward branches without boxing a boolean.
 An inline-permitted ATOM uses the checked CONSP test with reversed
@@ -1036,9 +1045,12 @@ Lisp value. Flat packed vectors validate the element kind, block extent and
 logical index before passing the slot to the shared element converter.
 For array headers the check uses the rank-one dimension, including elements
 past a fill pointer, and resolves the current backing on every access. The
-setter checks the evaluated callable against the canonical setter. Other
-callables, active thread or debugger checkpoints, and rank or subscript
-misses use ordinary calls with the original operands.
+setter checks the evaluated callable against the canonical setter. A valid
+access can proceed during cooperative evaluation when its entry checkpoint
+can be debited without running Lisp. If service is due, ordinary dispatch
+handles the checkpoint and observes the current extent and backing. A
+debugger, a different setter, or a failed operand or bounds check selects
+the ordinary call with the original operands.
 
 ARRAY-DIMENSION, ARRAY-RANK and ARRAY-TOTAL-SIZE read the current shape
 at the call. A displaced view supplies its own dimensions, and a fill
