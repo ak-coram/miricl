@@ -1,21 +1,25 @@
 (in-package #:mcclim-browser)
 
 (defun install-window-drag (port sheet mirror handle resizep)
-  (let ((start nil))
+  (let ((start nil) (pointer nil))
     (js:invoke handle "addEventListener" "pointerdown"
       (js:callback
         (lambda (event)
-          (when (= (js-field event "button") 0)
+          (when (and (null start) (= (js-field event "button") 0))
             (js:invoke event "preventDefault")
-            (js:invoke handle "setPointerCapture" (js-field event "pointerId"))
-            (setf start (list (js-field event "clientX") (js-field event "clientY")
-                             (mirror-x mirror) (mirror-y mirror)
-                             (mirror-width mirror) (mirror-height mirror)))
+            (setf pointer (js-field event "pointerId"))
+            (js:invoke handle "setPointerCapture" pointer)
+            ;; The canvas rounds up to whole pixels. Feeding that size back
+            ;; as window geometry would turn the first move into a resize.
+            (with-bounding-rectangle* (:width width :height height) sheet
+              (setf start (list* (js-field event "clientX") (js-field event "clientY")
+                                 (or (mirror-resize-preview mirror)
+                                     (list (mirror-x mirror) (mirror-y mirror) width height)))))
             (enqueue-browser-event port (list :focus sheet))))))
     (js:invoke handle "addEventListener" "pointermove"
       (js:callback
         (lambda (event)
-          (when start
+          (when (and start (= pointer (js-field event "pointerId")))
             (destructuring-bind (sx sy x y width height) start
               (let ((dx (- (js-field event "clientX") sx))
                     (dy (- (js-field event "clientY") sy)))
@@ -23,10 +27,20 @@
                     (setf width (max 80 (+ width dx)) height (max 40 (+ height dy)))
                     (setf x (max 0 (+ x dx))
                           y (max (mirror-decoration-height mirror) (+ y dy))))
-                (enqueue-browser-event port (list :configure sheet x y width height))))))))
+                (let ((geometry (list x y width height)))
+                  (when (or resizep (mirror-resize-preview mirror))
+                    ;; Show the requested size immediately. CLIM still lays
+                    ;; out and paints live, at the rate it can consume input.
+                    (setf (mirror-resize-preview mirror) geometry)
+                    (let ((front (mirror-front-canvas mirror)))
+                      (css front "width" (pixels (ceiling width)))
+                      (css front "height" (pixels (ceiling height)))))
+                  (enqueue-browser-event port (list* :configure sheet geometry)))))))))
     (dolist (type '("pointerup" "pointercancel" "lostpointercapture"))
       (js:invoke handle "addEventListener" type
-        (js:callback (lambda (event) (declare (ignore event)) (setf start nil)))))))
+        (js:callback (lambda (event)
+                       (when (and start (= pointer (js-field event "pointerId")))
+                         (setf start nil))))))))
 
 (defun install-window-controls (port sheet mirror)
   (let* ((container (mirror-element mirror))

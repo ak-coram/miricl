@@ -25,6 +25,8 @@
   ((element :initarg :element :reader mirror-element)
    (canvas :initarg :canvas :reader mirror-canvas)
    (front-canvas :initarg :front-canvas :initform nil :reader mirror-front-canvas)
+   (resize-preview :initform nil :accessor mirror-resize-preview)
+   (front-resize-pending :initform nil :accessor mirror-front-resize-pending)
    (buffer-depth :initform 0 :accessor mirror-buffer-depth)
    (title :initarg :title :initform nil :accessor mirror-title)
    (x :initform 0 :accessor mirror-x)
@@ -42,10 +44,14 @@
     (when parent (js:invoke parent "appendChild" element))
     element))
 (defun enqueue-browser-event (port event)
-  ;; JS callbacks only copy input into this inbox. Event construction, locks
-  ;; and CLIM handlers run later on the port's cooperative Lisp process.
+  ;; Event construction and CLIM handlers run on the port process. Only
+  ;; consecutive geometry samples for the same window supersede one another.
   (miricl-threads:without-interrupts
-    (push event (incoming-events port)))
+    (let ((last (first (incoming-events port))))
+      (if (and (eq (first event) :configure) (eq (first last) :configure)
+               (eq (second event) (second last)))
+          (setf (first (incoming-events port)) event)
+          (push event (incoming-events port)))))
   ;; This is also the last form of DOM callbacks. Do not return the Lisp
   ;; queue: JS callbacks can return only values supported by the interop.
   (values))

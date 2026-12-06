@@ -298,7 +298,7 @@ try {
   await js("document.querySelectorAll('.mcclim-titlebar button')[1].click()");
   await waitFor("document.querySelectorAll('.mcclim-window').length===1",'Second window closes independently');
   console.log('PASS direct show of a second window during a repaint callback');
-  const drag=async (selector,dx,dy) => {
+  const drag=async (selector,dx,dy,observe) => {
     const start=await js(`(() => {
       const bounds=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
       return {x:bounds.left+bounds.width/2,y:bounds.top+bounds.height/2};
@@ -306,18 +306,56 @@ try {
     await command('Input.dispatchMouseEvent',{type:'mouseMoved',...start});
     await command('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',buttons:1,clickCount:1,...start});
     const end={x:start.x+dx,y:start.y+dy};
-    await command('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,...end});
+    for (const fraction of [0.5, 1]) {
+      await command('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,
+        x:start.x+fraction*dx,y:start.y+fraction*dy});
+      if (observe) await observe(fraction);
+    }
     await command('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',buttons:0,clickCount:1,...end});
   };
+  await lisp('(prepare-window-drag-test)');
+  await checkRestored('Fractional window size displays the frame');
+  const windowBounds = `(() => {
+    const r=document.querySelector('.mcclim-window').getBoundingClientRect();
+    return {x:r.x,y:r.y,width:r.width,height:r.height};
+  })()`;
+  const original=await js(windowBounds);
+  const greenMark=`(() => {
+    const pixel=document.querySelector('canvas').getContext('2d').getImageData(30,30,1,1).data;
+    return pixel[1]>200 && pixel[0]<50 && pixel[2]<50;
+  })()`;
+  await lisp('(queue-window-drag-mark)');
+  await waitFor(greenMark,'Unrecorded ink must be visible before moving');
   await drag('.mcclim-titlebar',80,50);
-  await waitFor(`document.querySelector('.mcclim-window').style.left==='96px' &&
-    document.querySelector('.mcclim-window').style.top==='66px'`,'Window did not move');
+  await waitFor(`(${windowBounds}).x===${original.x+80} && (${windowBounds}).y===${original.y+50}`,
+    'Window did not move');
+  await lisp('(assert (window-size-matches-drag-p 0 0))');
+  assert.ok(await js(greenMark),'Moving an intact canvas must preserve its unrecorded ink');
+  const bitmap=await js('({width:document.querySelector("canvas").width,height:document.querySelector("canvas").height})');
+  for (const direction of [1,-1]) {
+    const before=await js(windowBounds);
+    const dx=40*direction, dy=24*direction;
+    await drag('.mcclim-resize-handle',dx,dy,async fraction => {
+      const current=await js(windowBounds);
+      assert.equal(current.width,before.width+dx*fraction,'Right edge follows the captured pointer');
+      assert.equal(current.height,before.height+dy*fraction,'Bottom edge follows the captured pointer');
+      assert.ok(await js(`(${greenMark}) || (${bluePixel})`),'Resizing must keep the previous or redrawn content visible');
+    });
+    const w=direction===1 ? dx : 0, h=direction===1 ? dy : 0;
+    await waitFor(`document.querySelector('canvas').width===${bitmap.width+w} &&
+      document.querySelector('canvas').height===${bitmap.height+h} &&
+      app.evaluate('(window-size-matches-drag-p ${w} ${h})').output.trim()==='T' &&
+      (${bluePixel}) && (${redPixel})`, 'Resized CLIM layout and canvas contents did not settle');
+  }
+  await lisp('(clim:resize-sheet *test-sheet* (+ *drag-width* 16) (+ *drag-height* 8))');
+  await waitFor(`(${windowBounds}).width===${original.width+16} && (${windowBounds}).height===${original.height+8}
+    && (${bluePixel})`, 'Application resize must take effect after the pointer is released');
   const movedScreenshot=await command('Page.captureScreenshot',{format:'png'});
   await fs.writeFile(new URL('../build/browser-frame.png',import.meta.url),Buffer.from(movedScreenshot.data,'base64'));
   await js(`document.querySelector('.mcclim-titlebar button').click()`);
   await waitFor(`document.querySelectorAll('.mcclim-window').length===0`,'Window did not close through CLIM');
   assert.deepEqual(exceptions,[]);
-  console.log('PASS real McCLIM drawing, pointer and immediate keyboard input, window movement and close through the Lisp browser backend');
+  console.log('PASS McCLIM drawing, pointer and immediate keyboard input, fractional window movement, live resize and close');
 } finally {
   fail(new Error('Browser test ended')); browser.kill(); await stopped;
   await new Promise(resolve=>server.close(resolve));

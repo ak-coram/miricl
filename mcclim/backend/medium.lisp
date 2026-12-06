@@ -116,6 +116,8 @@
 (defun present-mirror (mirror &optional force)
   (when (and (mirror-front-canvas mirror)
              (or force (zerop (mirror-buffer-depth mirror))))
+    (when (mirror-front-resize-pending mirror)
+      (resize-front-canvas mirror))
     (let ((context (js:invoke (mirror-front-canvas mirror) "getContext" "2d")))
       (js:invoke context "save")
       (unwind-protect

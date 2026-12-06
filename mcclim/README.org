@@ -23,6 +23,9 @@ The output is =mcclim/build/miricl-mcclim.wasm=. Load it with =loadMiricl= from
 so CLIM's event and application processes can run cooperatively. The backend
 uses a =mcclim-desktop= element, creating one if needed. Windows share that
 desktop, with their own title bars and move, resize and close controls.
+Moving a window preserves its canvas and its logical CLIM dimensions.
+During a resize the window edge follows the pointer, and the previous
+frame stays visible at its original scale until CLIM presents the new layout.
 Window drawing uses a backing canvas. CLIM's =with-output-buffered= groups
 are presented together, including nested groups on panes sharing a window.
 =force-output= and =finish-output= explicitly present pending drawing.

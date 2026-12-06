@@ -5,6 +5,35 @@
 (defvar *partial-damage* nil)
 (defvar *partial-dispatched* nil)
 
+(defvar *drag-width* nil)
+(defvar *drag-height* nil)
+
+(defun prepare-window-drag-test ()
+  ;; A title-bar move must preserve the logical extent even when its
+  ;; backing canvas has to round both dimensions up to whole pixels.
+  (clim:with-bounding-rectangle* (:width width :height height) *test-sheet*
+    (setf *drag-width* (+ (floor width) 1/2)
+          *drag-height* (+ (floor height) 1/2)
+          (clim:sheet-region *test-sheet*)
+          (clim:make-bounding-rectangle 0 0 *drag-width* *drag-height*))))
+
+(defun window-size-matches-drag-p (dx dy)
+  (clim:with-bounding-rectangle* (:width width :height height) *test-sheet*
+    (and (= width (+ *drag-width* dx)) (= height (+ *drag-height* dy)))))
+
+(defun mark-window-for-drag ()
+  (let ((pane (clim:find-pane-named *browser-smoke-frame* 'drawing)))
+    (clim:with-output-recording-options (pane :record nil :draw t)
+      (clim:draw-rectangle* pane 25 25 35 35 :ink clim:+green+))))
+
+(defun queue-window-drag-mark ()
+  ;; A resize can paint synchronously and still have a browser exposure
+  ;; awaiting delivery. Put the mark behind that exposure in the frame queue.
+  (climi::with-port-locked (*test-port*)
+    (loop while (clim:process-next-event *test-port* :timeout 0))
+    (clim:dispatch-event *test-sheet*
+      (make-instance 'climi::lambda-event :sheet *test-sheet* :thunk #'mark-window-for-drag))))
+
 (defun resize-test-mirror (sheet)
   (let* ((m (clim:sheet-direct-mirror sheet))
          (x (mcclim-browser::mirror-x m))

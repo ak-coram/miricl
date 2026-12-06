@@ -55,6 +55,9 @@
     (css container "position" "absolute")
     (css container "overflow" "hidden")
     (css front "display" "block")
+    ;; A live resize clips or exposes the last frame at its native scale.
+    (css front "object-fit" "none")
+    (css front "object-position" "left top")
     (css front "outline" "none")
     (css front "touch-action" "none")
     (install-input-handlers port sheet mirror)
@@ -63,6 +66,21 @@
       (install-window-controls port sheet mirror))
     (unless (sheet-enabled-p sheet) (css container "display" "none"))
     mirror))
+
+(defun clear-resize-preview-style (mirror)
+  (let ((front (mirror-front-canvas mirror)))
+    (css front "width" "")
+    (css front "height" "")))
+
+(defun resize-front-canvas (mirror)
+  (let ((front (mirror-front-canvas mirror)))
+    (setf (js:property front "width") (mirror-width mirror)
+          (js:property front "height") (mirror-height mirror))
+    (miricl-threads:without-interrupts
+      (when (and (mirror-front-resize-pending mirror) (null (mirror-resize-preview mirror)))
+        (clear-resize-preview-style mirror))
+      (setf (mirror-front-resize-pending mirror) nil))))
+
 (defun apply-mirror-geometry (port sheet region)
   (let ((mirror (sheet-direct-mirror sheet)))
     (when mirror
@@ -75,18 +93,32 @@
             (setf (mirror-width mirror) width (mirror-height mirror) height
                   (js:property (mirror-canvas mirror) "width") width
                   (js:property (mirror-canvas mirror) "height") height)
-            (when (mirror-front-canvas mirror)
-              (setf (js:property (mirror-front-canvas mirror) "width") width
-                    (js:property (mirror-front-canvas mirror) "height") height))
             ;; Showing the mirror repaints a backing store resized while hidden.
             ;; Direct ENABLE-MIRROR calls can show a logically disabled sheet.
-            (unless (string= "none" (js-field (js:property (mirror-element mirror) "style") "display"))
-              (enqueue-browser-event port (list :repaint sheet width height))))))))
+            (let ((visible (not (string= "none" (js-field (js:property (mirror-element mirror) "style") "display")))))
+              (when (mirror-front-canvas mirror)
+                ;; Changing either intrinsic dimension erases the visible
+                ;; bitmap. Keep it until the replacement frame is presented.
+                (if (and visible (mirror-resize-preview mirror))
+                    (setf (mirror-front-resize-pending mirror) t)
+                    (resize-front-canvas mirror)))
+              (when visible
+                (enqueue-browser-event port (list :repaint sheet width height)))))))))
   (bounding-rectangle* region))
 (defmethod set-mirror-geometry ((port browser-port) sheet region)
   (apply-mirror-geometry port sheet region))
 (defmethod put-mirror-geometry ((port browser-port) sheet region)
   (apply-mirror-geometry port sheet region))
+
+;; The graft does not clip the backing canvas. Moving its DOM container
+;; carries both canvases and all children with it. Resizing either canvas
+;; still requests exposure in APPLY-MIRROR-GEOMETRY.
+(defmethod climi::mirror-retains-contents-p
+    ((mirror browser-mirror) (parent browser-graft) old-transformation old-region new-transformation new-region)
+  (and (region-equal old-region new-region)
+       (translation-transformation-p old-transformation)
+       (translation-transformation-p new-transformation)))
+
 (defmethod set-mirror-name ((port browser-port) sheet name)
   (let ((mirror (sheet-direct-mirror sheet)))
     (when (and mirror (mirror-title mirror))

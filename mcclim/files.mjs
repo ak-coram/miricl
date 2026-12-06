@@ -33,13 +33,23 @@ export async function mcclimFiles() {
     if (!source || source.split(before).length !== 2) throw new Error(`McCLIM port anchor changed: ${file}`);
     files.set(file, Buffer.from(source.replace(before, after)));
   };
+  const repaintFile = '/mcclim/Silex/windowing/repaint.lisp';
+  const repaintGeometry = '(defun dispatch-repaint-region ';
+  replace(repaintFile, repaintGeometry,
+    await fs.readFile(path.join(root, 'patches/mirror-translation.lisp'), 'utf8') + '\n' + repaintGeometry);
+  replace(repaintFile, `(if (sheet-direct-mirror sheet)
+        (dispatch-repaint sheet new-region)`,
+    `(if-let ((mirror (sheet-direct-mirror sheet)))
+        (unless (mirror-retains-contents-p mirror (sheet-parent sheet)
+                                           old-transformation old-region new-transformation new-region)
+          (dispatch-repaint sheet new-region))`);
   // The damage test runs inside the existing primary so custom methods
   // participate even when the default primary has nothing to paint.
   const repaintPrimary = '(defmethod repaint-sheet ((sheet basic-sheet) region)\n';
-  replace('/mcclim/Silex/windowing/repaint.lisp', repaintPrimary,
+  replace(repaintFile, repaintPrimary,
     await fs.readFile(path.join(root, 'patches/repaint-children.lisp'), 'utf8') + '\n' +
     repaintPrimary + await fs.readFile(path.join(root, 'patches/repaint-damage.lisp'), 'utf8'));
-  replace('/mcclim/Silex/windowing/repaint.lisp',
+  replace(repaintFile,
     `(loop for child in (reverse (sheet-children sheet))
             unless (sheet-direct-mirror child)
               do (let* ((tr (sheet-transformation child))

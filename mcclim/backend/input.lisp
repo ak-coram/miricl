@@ -74,6 +74,20 @@
                (when (eq token (focus-delivery-token port))
                  (setf (focus-delivery-token port) nil))))))
 
+(defclass browser-configuration-event (window-configuration-event)
+  ((geometry :initarg :geometry :reader configuration-geometry)))
+
+(defmethod handle-event :around ((sheet mirrored-sheet-mixin) (event browser-configuration-event))
+  (let ((mirror (sheet-direct-mirror sheet)))
+    (unwind-protect (call-next-method)
+      ;; An older layout may finish after a newer pointer sample arrived.
+      ;; Only the matching notification can retire the visible preview.
+      (miricl-threads:without-interrupts
+        (when (and mirror (eq (mirror-resize-preview mirror) (configuration-geometry event)))
+          (setf (mirror-resize-preview mirror) nil)
+          (unless (mirror-front-resize-pending mirror)
+            (clear-resize-preview-style mirror)))))))
+
 (defun translate-browser-event (port input)
   (destructuring-bind (kind sheet &rest data) input
     (unless (sheet-grafted-p sheet) (return-from translate-browser-event nil))
@@ -84,7 +98,7 @@
       (:close (make-instance 'window-manager-delete-event :sheet sheet))
       (:configure
        (destructuring-bind (x y width height) data
-         (make-instance 'window-configuration-event :sheet sheet
+         (make-instance 'browser-configuration-event :sheet sheet :geometry (cddr input)
            :region (make-rectangle* x y (+ x width) (+ y height)))))
       (:repaint
        (make-instance 'window-repaint-event :sheet sheet
