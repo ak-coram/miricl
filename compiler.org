@@ -188,8 +188,11 @@ references. The unit-local graph preserves shared, cyclic, quoted,
 uninterned and mutable objects, and namespaces preserve private symbol
 identities. The host and runtime codecs share description strings and use
 compact string, reference and record-run encodings where applicable. An
-edge selects a short absolute or relative index. Grouped list, interval
-array and package records omit repeated information. Bootstrap compiler
+edge selects a short absolute or relative index. A vector record stores its
+length, element type and ordered references. Each explicit reference can be
+relative to the vector's own record ID, including references into other
+blocks of the unit. A consecutive in-block range can instead use a bounded
+interval. Grouped list and package records also omit repeated information. Bootstrap compiler
 records use the same codec. Initializer and creation entries in a native
 unit can share one Wasm module while retaining distinct function instances
 and their literal graphs. =compile-native-bundle= emits initializer closures.
@@ -209,10 +212,13 @@ encoding. The host searches a bounded hash chain for nearby one-byte
 distances and longer or farther two-byte matches. It minimizes the packed
 size across the resulting match prefixes and literal runs, including
 their token headers. A greedy parse handles streams beyond the size or
-work budget. Before each
-copy the decoder checks input and output extents and backward distances.
-It requires the exact output length before handing reconstructed bytes to
-the readers. Native package
+work budget. An adaptive range coder then encodes the tokens, literal
+bytes and distance bytes. The preceding token selects the token model,
+the preceding reconstructed byte selects the literal model, and each
+distance byte position has its own model. Encoder and decoder initialize
+these models independently for each stream. The decoder checks input and
+output extents, backward distances, the declared output length and the end
+of the range code before handing reconstructed bytes to the readers. Native package
 preambles also avoid repeating identical registrations while preserving
 their installation order. These are startup-storage transformations.
 Compiler, runtime, serialized artifacts and packed sources use matching
@@ -2447,7 +2453,12 @@ top-level custom sections. The Node launcher validates the enclosing section
 bounds and extracts the core for the selected operation. The complete default
 browser image has a raw budget of 1,474,560 bytes, including its adapter.
 
-Saved images retain reachable state, native code and captures. The loader
+Saved images retain reachable state, native code and captures. The default
+runtime keeps its cold-start LOOP and CLOS forms in a final passive Wasm
+data segment. Saving a live image replaces the bodies in this segment with
+an availability flag. Restoration uses the saved definitions and the
+runtime's original symbol-name tables. A runtime with the cold bodies
+removed requires a saved graph at initialization. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. A header stream identifies each object's layout, present
 fields and short scalar prefix. Columns group values from the same field

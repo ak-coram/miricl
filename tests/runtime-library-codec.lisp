@@ -9,7 +9,7 @@
     (assert (miricl::compiler-library-definition-p form t))))
 
 (labels ((unpack-bytes (packed expected-size)
-           ;; Independent reference reader for the byte envelope, before the
+           ;; Independent reference reader for the LZ parse, before the
            ;; production Wasm reader reconstructs any Lisp source objects.
            (let ((bytes (make-array expected-size :element-type '(unsigned-byte 8)))
                  (cursor 0) (used 0))
@@ -37,7 +37,7 @@
              (assert (= used expected-size))
              bytes))
          (check (bytes)
-           (let ((packed (miricl::compress-runtime-library-bytes bytes)))
+           (let ((packed (miricl::runtime-library-tokens bytes)))
              (assert (equalp bytes (unpack-bytes packed (length bytes)))))))
   ;; Cross literal and match token boundaries, exercise overlapping matches,
   ;; and move older matches outside the 16-bit distance window.
@@ -62,12 +62,12 @@
   ;; available match leaves two separate literal runs and costs more.
   (let* ((bytes (make-array 10 :element-type '(unsigned-byte 8)
                              :initial-contents '(1 0 1 1 0 1 1 1 0 1)))
-         (packed (miricl::compress-runtime-library-bytes bytes)))
+         (packed (miricl::runtime-library-tokens bytes)))
     (assert (<= (length packed) (+ 1 6 2)))
     (assert (equalp bytes (unpack-bytes packed (length bytes)))))
   ;; A single literal and the longest distance-one short match fit in four bytes.
   (let ((repeated (make-array 68 :element-type '(unsigned-byte 8) :initial-element 17)))
-    (assert (= (length (miricl::compress-runtime-library-bytes repeated)) 4))))
+    (assert (= (length (miricl::runtime-library-tokens repeated)) 4))))
 
 (let* ((first-name (symbol-name (gensym "MIRICL-BOOTSTRAP-PACKAGE-")))
        (second-name (symbol-name (gensym "MIRICL-BOOTSTRAP-PACKAGE-")))
@@ -160,20 +160,33 @@
                   collect (list (append prefix (subseq prefix 0 4))
                                 (coerce (append literals match) 'vector)))
             (list (list (make-list 68 :initial-element 42) #(0 42 127 1)))))
-         (malformed '(((128 0 0) 4) ; Zero backward distance.
-                      ((128 1 0) 4) ; No earlier output.
-                      ((0 42 128 2 0) 5) ; Distance exceeds prefix.
-                      ((2 1 2) 3) ; Truncated literals.
-                      ((128) 4) ((128 1) 4) ; Truncated distances.
-                      ((0 42) 0) ; Literal overrun.
-                      ((0 42 128 1 0) 4) ; Match overrun.
-                      ((0 42 64 0) 5) ; Zero short backward distance.
-                      ((64 1) 4) ((0 42 64 2) 5) ; Short distance exceeds prefix.
-                      ((0 42 64) 5) ; Truncated short distance.
-                      ((0 42 64 1) 4) ((0 42 64 1) 6) ; Short output overrun and underrun.
-                      ((0 42) 2) (nil 1) ; Output underrun.
-                      ((0 42 0 43) 1) ; Trailing token.
-                      (nil 16777216) (nil 4294967295)))) ; Huge lengths.
+         ;; Bypass the LZ parser to send invalid instructions to the production
+         ;; entropy decoder. Supply the intended length independently of tokens.
+         (malformed
+           (append
+            (loop for (tokens length) in
+              '(((128 0 0) 4) ((64 0) 4) ; Zero backward distances.
+                ((128 1 0) 4) ((64 1) 4) ; No earlier output.
+                ((0 42 128 2 0) 5) ((0 42 64 2) 5) ; Distance exceeds prefix.
+                ((0 42) 0) ; Literal overrun.
+                ((0 42 128 1 0) 4) ((0 42 64 1) 4) ; Match overrun.
+                ((0 42) 2) ((0 42 64 1) 6) ; Output underrun.
+                ((0 42 0 43) 1)) ; Trailing token.
+              collect (list (miricl::range-encode-library-tokens
+                              (coerce tokens 'vector) (make-array length :initial-element 42))
+                            length))
+            (let* ((bytes #(3 255 0 1 5 250 0 0 42))
+                   (packed (miricl::compress-runtime-library-bytes bytes))
+                   (length (length bytes))
+                   (corrupt (copy-seq packed)))
+              (setf (aref corrupt (1- (length corrupt)))
+                    (logxor 1 (aref corrupt (1- (length corrupt)))))
+              (append (loop for end below (length packed) collect (list (subseq packed 0 end) length))
+                      (list (list corrupt length)
+                            (list (concatenate 'vector packed #(0)) length)
+                            (list packed (1+ length)) (list packed (1- length)))))
+            '((#(0 0 1 255 255 255 255) 1) ; Initial code outside the range.
+              (#() 16777216) (#() 4294967295))))) ; Huge lengths.
     (dotimes (index (length noise))
       (setf state (mod (+ (* state 1664525) 1013904223) (ash 1 32))
             (aref noise index) (ldb (byte 8 24) state)))
@@ -183,7 +196,9 @@
       (loop for (bytes packed) in
               (append (loop for bytes in cases
                             collect (list bytes (miricl::compress-runtime-library-bytes bytes)))
-                      boundary-cases)
+                      (loop for (raw tokens) in boundary-cases
+                            collect (list raw (miricl::range-encode-library-tokens
+                                               tokens (coerce raw 'vector)))))
             for first = t then nil do
         (unless first (write-char #\, out))
         (format out "[[~{~D~^,~}],~D,~D]" (coerce bytes 'list)
@@ -193,7 +208,7 @@
       (loop for (bytes length) in malformed for first = t then nil do
         (unless first (write-char #\, out))
         (format out "[~D,~D,~D]" (length compression-bytes) (length bytes) length)
-        (dolist (byte bytes) (vector-push-extend byte compression-bytes)))
+        (loop for byte across bytes do (vector-push-extend byte compression-bytes)))
       (write-string "]}" out)))
   ;; A separate first-string encoding makes the writer's size decision visible
   ;; without relying on the dictionary IDs of the larger fixture.
@@ -241,11 +256,14 @@
 (func (export ~S) (param externref) (result externref)
  (extern.convert_any (call $cdr (ref.cast (ref null eq) (any.convert_extern (local.get 0))))))
 (func (export ~S) (global.set $library-read-budget (i32.const 0)))
- (func (export ~S) (param $start i32) (param $size i32) (param $length i32)
+(func (export ~S) (param $start i32) (param $size i32) (param $length i32)
+  ;; The decoder reuses the preceding evaluation's text output as binary scratch.
+  (global.set $text-output-length (i32.const 0))
   (call $unpack-library-bytes
     (array.new_data $bootstrap-bytes $test-library-packed-data (local.get $start) (local.get $size))
     (local.get $length)))
 (func (export ~S) (param $start i32) (param $size i32) (param $length i32) (result externref)
+  (global.set $text-output-length (i32.const 0))
   (global.set $cursor (i32.const 37)) (global.set $limit (i32.const 91))
   (extern.convert_any (call $unpack-bootstrap-names
     (array.new_data $bootstrap-bytes $test-library-packed-data (local.get $start) (local.get $size))

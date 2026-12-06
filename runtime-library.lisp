@@ -322,7 +322,7 @@ from *RUNTIME-LIBRARY-PREFIXES*."
                      (t (error "Unsupported library literal ~S" form)))))
       (mapc #'emit forms)) bytes))
 
-(defun compress-runtime-library-bytes (bytes)
+(defun runtime-library-tokens (bytes)
   "Pack bootstrap bytes into bounded literals and overlapping back references.
 Tokens 0..63 introduce 1..64 literal bytes. Tokens 64..127 copy 4..67
 bytes with a one-byte backward distance. Tokens 128..255 copy 4..131
@@ -483,6 +483,76 @@ bytes with a little-endian two-byte backward distance. Distances are nonzero."
       ;; Bound both that storage and the work spent relaxing match lengths.
       (or (and (<= size #x100000) (minimum-size))
           (greedy)))))
+
+(defconstant +library-literal-context+ 4)
+(defconstant +library-distance-context+ 20)
+(defconstant +library-range-contexts+ 23)
+
+(defun range-encode-library-tokens (tokens bytes)
+  "Encode the LZ parse using adaptive binary range coding. Each context has
+a byte-prefix tree of 11-bit probabilities. Token contexts use the previous
+token's top two bits. Literal contexts use the preceding source byte's top
+nibble. Short distance, wide distance low and wide distance high are distinct."
+  (let ((model (make-array (* +library-range-contexts+ 256)
+                           :element-type '(unsigned-byte 16) :initial-element 1024))
+        (output (make-array 0 :element-type '(unsigned-byte 8)
+                              :adjustable t :fill-pointer 0))
+        (low 0) (range #xffffffff) (cache 0) (pending 1)
+        (input 0) (position 0) (previous-token 0))
+    (labels ((shift-low ()
+               ;; Cache a leading byte until a carry into it can be ruled out.
+               ;; Intervening FF bytes become zero if the carry arrives.
+               (let ((word (ldb (byte 32 0) low))
+                     (carry (ash low -32)))
+                 (when (or (< word #xff000000) (plusp carry))
+                   (loop repeat pending do
+                     (vector-push-extend (logand #xff (+ cache carry)) output)
+                     (setf cache #xff))
+                   (setf pending 0 cache (ash word -24)))
+                 (incf pending)
+                 (setf low (ash (ldb (byte 24 0) word) 8))))
+             (encode (context value)
+               (loop with node = 1 for bit downfrom 7 to 0
+                     for index = (+ (* context 256) node)
+                     for probability = (aref model index)
+                     for bound = (* (ash range -11) probability) do
+                 (setf node (* node 2))
+                 (if (logbitp bit value)
+                     (progn (incf node) (incf low bound) (decf range bound)
+                            (decf (aref model index) (ash probability -4)))
+                     (progn (setf range bound)
+                            (incf (aref model index) (ash (- 2048 probability) -4))))
+                 (when (< range #x1000000)
+                   (setf range (ash range 8))
+                   (shift-low))))
+             (next () (prog1 (aref tokens input) (incf input))))
+      ;; Record the exact output length independently of the range interval.
+      ;; Several highly probable zero bits can leave the lower endpoint and
+      ;; byte input position unchanged. They cannot authenticate a length.
+      (unless (< (length bytes) #x1000000) (error "Bootstrap byte stream exceeds 24-bit length."))
+      (vector-push-extend (ldb (byte 8 16) (length bytes)) output)
+      (vector-push-extend (ldb (byte 8 8) (length bytes)) output)
+      (loop while (< input (length tokens)) for token = (next) do
+        (encode (ash previous-token -6) token)
+        (setf previous-token token)
+        (if (< token 64)
+            (loop repeat (1+ token)
+                  for previous = (if (zerop position) 0 (aref bytes (1- position))) do
+              (encode (+ +library-literal-context+ (ash previous -4)) (next))
+              (incf position))
+            (let ((wide (>= token 128)))
+              (encode (+ +library-distance-context+ (if wide 1 0)) (next))
+              (when wide (encode (+ +library-distance-context+ 2) (next)))
+              (incf position (- token (if wide 124 60))))))
+      ;; Select the lower endpoint. The reader finishes with zero residual
+      ;; code and exactly consumed input. The leading carry byte is always
+      ;; zero, so its slot stores the low byte of the length.
+      (loop repeat 5 do (shift-low))
+      (setf (aref output 2) (ldb (byte 8 0) (length bytes)))
+      output)))
+
+(defun compress-runtime-library-bytes (bytes)
+  (range-encode-library-tokens (runtime-library-tokens bytes) bytes))
 
 (defun runtime-library-data (bytes)
   (wat-fragment (with-output-to-string (out)

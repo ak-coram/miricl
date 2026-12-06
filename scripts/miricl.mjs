@@ -751,7 +751,34 @@ function writeCoreWide(column, value, open) {
   column.byte(mask);
 }
 
-function ae(vm, base, weakTables, tables) {
+function savedCoreBase(base, coldSize) {
+  if (!(coldSize > 0)) return base;
+  const record = new C();
+  record.word(1); // Passive data segment
+  record.word(coldSize);
+  for (const {kind, start, end, payload} of q(base)) {
+    if (kind !== 11) continue;
+    //~ The emitter places the cold segment last. Its extent comes from the
+    //~ live VM, and all earlier data records and unrelated sections stay opaque.
+    const prefix = payload.length - record.position - coldSize;
+    if (prefix < 1 || !record.result().every((byte, i) => payload[prefix + i] === byte) ||
+        payload[prefix + record.position] !== 1) break;
+    const header = new C();
+    header.byte(11);
+    header.word(prefix + 3);
+    const length = start + header.position + prefix + 3;
+    const slim = new Uint8Array(length + base.length - end);
+    slim.set(base.subarray(0, start));
+    slim.set(header.result(), start);
+    slim.set(payload.subarray(0, prefix), start + header.position);
+    slim.set([1, 1, 0], length - 3);
+    slim.set(base.subarray(end), length);
+    return slim;
+  }
+  throw new Error('Invalid cold library segment in Miricl image.');
+}
+
+function ae(vm, base, weakTables, tables, coldSize) {
   const preset = coreNameLookup(tables);
   const layouts = P(vm), weak = oe(vm, layouts, weakTables);
   const roots = new C(), headers = new C(), streams = [headers], pending = [], deferred = [], ids = new Map();
@@ -889,6 +916,7 @@ function ae(vm, base, weakTables, tables) {
   framing.word(1 + N.length + roots.position);
   framing.word(N.length);
   framing.append(N);
+  base = savedCoreBase(base, coldSize);
   const image = new Uint8Array(base.length + framing.position + roots.position);
   image.set(base);
   image.set(framing.result(), base.length);
@@ -1701,7 +1729,9 @@ function le(w,t,e,tables){
   return weakTables;
 }
 S(le,"restoreCore");
-class Miricl{#nameRecords;constructor(t,{imports:e={},onOutput:s,onThreadError:r,onDebugger:i}={},n,imageBase){this.vm=t.exports;const o=Object.create(null);o.m=Object.create(null);for(const[m,l]of Object.entries(this.vm))m.startsWith("native-")&&(o.m[m.slice(7)]=l);this.onOutput=s,this.onThreadError=r,this.onDebugger=i,this.debugSessions=new Map,this.encoder=new TextEncoder,this.decoder=new TextDecoder("utf-8",{fatal:!0}),this.realOrigin=performance.now(),this.runTime=0,this.activeStart=null,this.sleepTime=0;const a=globalThis.process?.cpuUsage;if(this.cpuUsage=a&&(()=>{const{user:m,system:l}=a();return(m+l)/1e3}),this.cpuOrigin=this.cpuUsage?.()??0,this.vm["host-services"]){const m=new WebAssembly.Instance(Y,{host:{service:S((l,g)=>this.hostService(l,g),"service")}});this.vm["host-services"].set(0,m.exports.service)}
+class Miricl{#nameRecords;#coldSize;constructor(t,{imports:e={},onOutput:s,onThreadError:r,onDebugger:i}={},n,imageBase){this.vm=t.exports;const o=Object.create(null);o.m=Object.create(null);for(const[m,l]of Object.entries(this.vm))m.startsWith("native-")&&(o.m[m.slice(7)]=l);this.onOutput=s,this.onThreadError=r,this.onDebugger=i,this.debugSessions=new Map,this.encoder=new TextEncoder,this.decoder=new TextDecoder("utf-8",{fatal:!0}),this.realOrigin=performance.now(),this.runTime=0,this.activeStart=null,this.sleepTime=0;const a=globalThis.process?.cpuUsage;if(this.cpuUsage=a&&(()=>{const{user:m,system:l}=a();return(m+l)/1e3}),this.cpuOrigin=this.cpuUsage?.()??0,this.vm["host-services"]){const m=new WebAssembly.Instance(Y,{host:{service:S((l,g)=>this.hostService(l,g),"service")}});this.vm["host-services"].set(0,m.exports.service)}
+this.#coldSize = this.vm["core-cold-size"]?.();
+if (!n && this.#coldSize === 0) throw new Error("Missing miricl.core graph in saved Miricl image.");
 const nameRecords = (n || imageBase) && this.vm["core-object-type"] ? collectCoreNameRecords(this.vm) : undefined;
 if (imageBase && this.vm["core-object-type"]) {
   this.imageBase = imageBase;
@@ -1722,7 +1752,7 @@ if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate
     this.dev.filesystem = filesystem;
   } catch (error) { filesystem?.close(); throw error; }
 }
-saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
+saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
           (cl:with-open-file (stream ${s(t)} :direction :output
               :element-type '(cl:unsigned-byte 8) :if-exists :supersede)
             (cl:write-sequence '#(${r.join(" ")}) stream)) (cl:values))`,{eof:!0})}catch(n){throw n instanceof MiriclError?n:this.failure(n)}finally{this.vm["filesystem-services"]?.set(0,i??null)}}if(typeof e!="string")throw new TypeError("mountFile expects UTF-8 text or a byte buffer.");return this.evaluate(`(cl::register-source-file ${s(t)} ${s(e)})`,{eof:!0})}async readFile(t){if(typeof t!="string")throw new TypeError("readFile expects a string path.");if(this.vm["filesystem-local-data"]&&this.javascript)try{const[r,i]=this.vm["filesystem-local-data"](this.javascript.makeText(t));if(r>=0)return new Uint8Array(this.vm.memory.buffer,r,i).slice()}catch(r){throw this.failure(r)}const e=`"${t.replace(/["\\]/g,"\\$&")}"`,{output:s}=await this.evaluateAsync(`(cl:with-open-file

@@ -643,6 +643,22 @@ for (const filename of [image, scripting]) {
       moduleVM.evaluate('(setf (char (svref *image-short-strings* 1) 0) #\\!)');
     } finally {moduleVM.close();}
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    const savedBase = vm.imageBase;
+    assert.ok(savedBase.length < original.length, 'The saved base omits the cold library bodies.');
+    const bare = await WebAssembly.compile(savedBase);
+    const missingGraph = /Missing miricl\.core graph/u;
+    await assert.rejects(Adapter.instantiate(savedBase), missingGraph);
+    await assert.rejects(Adapter.instantiate(bare), missingGraph);
+    const raw = new WebAssembly.Instance(bare);
+    assert.throws(() => raw.exports.initialize(0), error =>
+      error instanceof WebAssembly.Exception && error.is(raw.exports['missing-image-graph']));
+    assert.throws(() => new Adapter(raw), missingGraph);
+    await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [])), /Truncated Miricl image/u);
+    const again = await Adapter.instantiate(vm.saveImage());
+    try {
+      assert.equal(again.evaluate('*embedded-image-value*').output, '42\n');
+      assert.deepEqual(again.imageBase, savedBase, 'A second save preserves the reduced executable.');
+    } finally {again.close();}
     if (filename === image)
       assert.equal(vm.evaluate('(funcall *image-native-adder* 40)').output, '42\n',
         'The restored native closure runs its saved entry with its original captured value.');

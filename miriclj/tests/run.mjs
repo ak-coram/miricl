@@ -62,8 +62,9 @@ function checkInstalledModule(vm) {
     const fields = vm.vm[reader](binding);
     const entry = reader.split(':')[2].indexOf('e');
     assert.equal(typeof fields[entry], 'function', `${names[i]} must have an installed Wasm entry`);
-    const code = fields[3];
-    assert.ok(code, `${names[i]} must retain its Wasm module`);
+    const code = fields[entry - 1];
+    assert.equal(vm.vm['core-object-type'](code), vm.vm['core-native-bytes-type'].value,
+      `${names[i]} must retain its Wasm module`);
     module ??= code;
     assert.equal(code, module, `${names[i]} must belong to the packaged frontend module`);
   }

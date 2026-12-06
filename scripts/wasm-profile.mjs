@@ -44,7 +44,7 @@ function functionNames(owner, image) {
     } else {
       const values = type.read(object), entry = type.signature.indexOf('e');
       if (entry >= 0 && values[6] && owner.javascript.kind(values[6]) === 6) {
-        const code = values[3];
+        const code = values[entry - 1];
         let digest = core;
         if (code !== null) {
           digest = codes.get(code);

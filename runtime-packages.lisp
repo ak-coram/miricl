@@ -798,6 +798,10 @@
   (:locals ($names (ref $bootstrap-names)) ($position i32) ($name :nullable-object)
            ($id i32) ($kind i32))
   #@(if (i32.eqz (ref.is_null (global.get $cl-package))) (then (return)))
+  ;; Check before installing any roots so a rejected cold start can be
+  ;; retried with the saved graph, including on a directly instantiated VM.
+  #@(if (i32.eqz (local.get $restore))
+    (then (if (i32.eqz (call $cold-library-size)) (then (throw $missing-image-graph)))))
   #@(global.set $cl-package (call $make-package ,(wat-text-literal "COMMON-LISP")
     (call $cons ,(wat-text-literal "CL") (ref.null eq))))
   #@(global.set $mop-package (call $make-package ,(wat-text-literal "MIRICL-MOP")
@@ -840,14 +844,15 @@
   ;; Keep condition classes and symbol identities available while the adapter
   ;; validates the saved graph. Its roots supply the installed Lisp libraries.
   #@(if (local.get $restore)
-    (then (call $initialize-loop-symbols) (data.drop $loop-library-data))
+    (then (call $initialize-loop-symbols))
     (else (call $initialize-loop)))
   #@(call $initialize-character-properties)
   #@(if (local.get $restore)
-    (then (call $initialize-clos-symbols) (data.drop $clos-library-data)
+    (then (call $initialize-clos-symbols)
       (global.set $debug-ready (i32.const 1))
       (call $clear-values))
-    (else (call $initialize-clos))))
+    (else (call $initialize-clos)))
+  #@(data.drop $cold-library-data))
 
 (define-runtime-function $resolve-symbol
     (($length i32) ($mode i32))

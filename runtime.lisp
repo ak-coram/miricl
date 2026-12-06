@@ -84,6 +84,8 @@
          (*runtime-library-symbol-codes*
             (runtime-library-symbol-codes
               libraries))
+         (*packed-loop-library* (compress-runtime-library-bytes (loop-library-bytes)))
+         (*packed-clos-library* (compress-runtime-library-bytes (clos-library-bytes)))
          (*core-types* nil)
          (*core-roots* nil)
          (*wat-declaration-hook* (unless wasi #'core-wat-declaration))
@@ -187,5 +189,17 @@
       ,(cached-dynamic-scope-wat)
 
       ,(wat-fragment (if *native-compiler-image* (first *native-compiler-image*) ""))
-      ,@(unless wasi (list (core-preset-wat))))
+      ,@(unless wasi (list (core-preset-wat)))
+      (tag $missing-image-graph (export "missing-image-graph"))
+      (func $cold-library-size (export "core-cold-size") (result i32)
+        (if (i32.eqz (ref.is_null (global.get $cl-package))) (then (return (i32.const -1))))
+        (if (result i32)
+          (array.get_u $bootstrap-bytes
+            (array.new_data $bootstrap-bytes $cold-library-data (i32.const 0) (i32.const 1)) (i32.const 0))
+          (then (i32.const ,(+ 1 (length *packed-loop-library*) (length *packed-clos-library*))))
+          (else (i32.const 0))))
+      ;; Keep this passive segment last. Its one-byte flag survives saving:
+      ;; the adapter replaces the cold library bodies with a single zero.
+      (data $cold-library-data ,(runtime-library-data #(1))
+        ,(runtime-library-data *packed-loop-library*) ,(runtime-library-data *packed-clos-library*)))
       :audit-dynamic-roots t)))

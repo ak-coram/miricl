@@ -1380,12 +1380,8 @@ try {
   assert.throws(() => evaluate('(error "reference frame cleanup")'), error =>
     typeof error.backtrace === 'string' && !/\bREF-FRAMED-MATCH\b/.test(error.backtrace));
   const forward = packetFunction("(cdr (assoc 'cl-user::ref-forward cl-user::*soundness-reference-entries*))");
-  const fieldsOf = value => {
-    const type = vm.vm['core-object-type'](value);
-    const reader = Object.keys(vm.vm).find(key => key.startsWith(`core-read:${type}:`));
-    return vm.vm[reader](value);
-  };
-  const forwardSlots = fieldsOf(forward), forwardDirect = fieldsOf(forwardSlots[9])[7];
+  const forwardDirect = vm.vm['native-file-entry'](forward, 3);
+  assert.equal(typeof forwardDirect, 'function', 'REF-FORWARD has an attached three-argument worker.');
   for (const invalid of [privateArray, foreign]) {
     // Exercise the attached ordinary worker directly, including both of
     // the positions omitted from the private callee's parameter list.
@@ -6439,24 +6435,8 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
           (reject raw 0 (length raw)))
         (equal packed saved) (= (length packed) size))))`);
   recover();
-  // Compact arrays reconstruct the public record graph, including self and
-  // mutual references. Other dimensions and reference orders stay valid.
-  check(`(let* ((records #((6 (1) 0 (0)) (6 (2) 0 (0 1))
-                           (6 (0) 0 ()) (6 (2) 0 (1 1)) (6 (1 1) 0 (0))))
-                (bytes (compiler-primitive 15 records 0))
-                (packed (map 'string #'code-char bytes)))
-    (labels ((decode (text) (compiler-primitive 16 text 0 (length text)))
-             (reject (octets)
-               (and (handler-case (progn (decode (map 'string #'code-char octets)) nil)
-                      (error (condition) (not (null (princ-to-string condition)))))
-                    (equalp (decode packed) records))))
-      (and (equalp (decode packed) records)
-           (every #'reject
-             '((10 0 1 14 0 0 0) (10 0 1 14 2 0 0)
-               (10 2 1 14 1 0 1) (10 0 1 14 1 0 1)
-               (10 0 1 14 1 1 0) (10 0 1 14 1 0)
-               (10 0 2 14 2 0 0 14 1 0 0)
-               (10 0 1 14 128 128 128 128 8 0 0))))))`);
+  evaluate(await fs.readFile(new URL('./soundness-fasl-vectors.lisp', import.meta.url), 'utf8'));
+  check('(check-fasl-vector-records "/vector-records.bin")');
   recover();
   for (const invalid of [
     "(vector '(5 0 9 0))", "(vector '(12 0 0 0 7 0))",
@@ -6492,8 +6472,8 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
   assert.ok(payloadStart !== undefined, 'The compiled file contains its current FASL payload.');
   const corruptions = [
     ['magic', copy => {copy[payloadStart] ^= 255;}],
-    ['missing required grammar feature', copy => {copy[payloadStart + 4] ^= 16;}],
-    ['unknown grammar feature', copy => {copy[payloadStart + 4] |= 32;}],
+    ['missing required grammar feature', copy => {copy[payloadStart + 4] ^= 32;}],
+    ['unknown grammar feature', copy => {copy[payloadStart + 4] |= 64;}],
     ['directory offset', copy => {
       // The current FASL header is five u32s, then four-u32 directory entries:
       // kind, key, payload-relative offset and size. Corrupt the first offset.

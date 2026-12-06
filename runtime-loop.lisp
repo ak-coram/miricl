@@ -389,6 +389,9 @@
 (defun loop-library-bytes ()
   (runtime-library-bytes *loop-library* *loop-library-symbols* 25))
 
+(defvar *packed-loop-library*)
+(defvar *packed-clos-library*)
+
 (named-readtables:in-readtable :miricl-wat)
 
 (define-runtime-function $initialize-loop-symbols () ()
@@ -407,10 +410,9 @@
   #@(global.set $cursor (i32.const 0))
   #@(global.set $limit (i32.const ,(length (loop-library-bytes))))
   #@(call $unpack-library-bytes
-    (array.new_data $bootstrap-bytes $loop-library-data (i32.const 0)
-      (i32.const ,(length (compress-runtime-library-bytes (loop-library-bytes)))))
+    (array.new_data $bootstrap-bytes $cold-library-data (i32.const 1)
+      (i32.const ,(length *packed-loop-library*)))
     (global.get $limit))
-  #@(data.drop $loop-library-data)
   #@(call $prepare-library-reader)
   #@(block $done (loop $next
     (br_if $done (i32.ge_u (global.get $cursor) (global.get $limit)))
@@ -726,7 +728,6 @@
 
 (define-runtime-section loop-runtime-wat ()
   #@(data $loop-name-data ,(runtime-library-data (bootstrap-private-symbol-bytes *loop-library-symbols*)))
-  #@(data $loop-library-data ,(runtime-library-data (compress-runtime-library-bytes (loop-library-bytes))))
   #@(global $loop-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   #@(global $loop-expansions (ref $objects) (array.new_default $objects (i32.const 32)))
   #@(global $loop-expansion-slot (mut i32) (i32.const 0))
