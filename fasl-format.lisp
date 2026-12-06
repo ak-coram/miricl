@@ -188,7 +188,8 @@
   ;; Runs never cross an independently addressable record block.
   (write-byte 10 stream) (write-uleb base stream) (write-uleb (length records) stream)
   (loop with i = 0 with last-package = nil with last-namespace = nil
-        with array-budget = (length records) while (< i (length records)) do
+        with array-budget = (length records) with credit = 0
+        with recent = nil with older = nil while (< i (length records)) do
    (let* ((record (aref records i)) (id (+ base i)) (run 1) (bitmap nil) (zero-tail nil))
     (case (first record)
       (0 (write-byte 1 stream))
@@ -223,12 +224,24 @@
                              (typep first '(unsigned-byte 31)) (<= base first (- (+ base (length records)) size))
                              (< (third record) (+ base (length records)))
                              (loop for ref in references for expected from first always (eql ref expected)))))
-         (if (or interval (and vectorp (every (lambda (ref) (typep ref '(unsigned-byte 30))) references)))
-             (progn (write-byte (if interval 14 15) stream) (write-uleb size stream)
-               (write-uleb (third record) stream)
-               (if interval (progn (decf array-budget size) (write-uleb first stream))
-                   (dolist (ref references) (encode-record-edge ref id stream))))
-             (progn (write-byte 0 stream) (encode-value record stream)))))
+         (cond (interval
+                (decf array-budget size)
+                (write-byte 14 stream) (write-uleb size stream)
+                (write-uleb (third record) stream) (write-uleb first stream))
+               ((and vectorp (every (lambda (ref) (typep ref '(unsigned-byte 30))) references))
+                (flet ((matches (old)
+                         (and old (eql size (caadr old)) (eql (third record) (third old))
+                              (every #'eql references (fourth old)))))
+                  (let ((copy (and (<= size credit)
+                                   (cond ((matches recent) 235) ((matches older) 236)))))
+                    (if copy
+                        (progn (decf credit size) (write-byte copy stream))
+                        (progn (incf credit (* 4 size))
+                               (write-byte 15 stream) (write-uleb size stream)
+                               (write-uleb (third record) stream)
+                               (dolist (ref references) (encode-record-edge ref id stream))))))
+                (setq older recent recent record))
+               (t (write-byte 0 stream) (encode-value record stream)))))
       (otherwise
        (if (compact-cons-record-p record)
            (progn
@@ -263,7 +276,8 @@
 
 (defun decode-record-block (stream depth)
   (let* ((base (binary-uleb stream)) (count (binary-uleb stream)) (result nil)
-         (last-package nil) (last-namespace nil) (array-budget count))
+         (last-package nil) (last-namespace nil) (array-budget count)
+         (recent nil) (older nil) (credit 0))
     (unless (and (<= (+ base count) #x7fffffff)
                  (<= count (- *binary-limit* (file-position stream))))
       (error "Invalid binary FASL record block."))
@@ -301,7 +315,15 @@
                      (progn
                        (unless (<= size (- *binary-limit* (file-position stream)))
                          (error "Truncated binary FASL vector elements."))
+                       (incf credit (* 4 size))
                        (loop repeat size collect (decode-record-edge stream (+ base i))))))))
+            ((235 236)
+             ;; Only explicit edges buy credit. Bound the total work of both
+             ;; copying descriptions and constructing the eventual arrays.
+             (let* ((old (if (= tag 235) recent older)) (size (caadr old)))
+               (unless (and old (<= size credit)) (error "Invalid binary FASL vector copy."))
+               (decf credit size)
+               (list 6 (list size) (third old) (copy-list (fourth old)))))
             (13
              (let ((class (binary-uleb stream)) (names (binary-uleb stream))
                    (size (binary-uleb stream)))
@@ -318,6 +340,7 @@
                    (unless last-namespace (error "Missing FASL symbol domain.")))
                (list 4 name last-package last-namespace)))
                 (otherwise (error "Unknown binary FASL record opcode."))))
+              (when (member tag '(15 235 236)) (setq older recent recent (aref result i)))
               (incf i)))))
     result))
 
@@ -416,9 +439,9 @@
     (write-byte 0 stream) (write-padded-uleb 0 stream) (write-byte 11 stream)
     (loop for character across "miricl.fasl" do (write-byte (char-code character) stream))
     (dolist (byte '(77 73 82 70)) (write-byte byte stream))
-    ;; Required bits 2–5 identify executable initializers, byte-valued strings,
-    ;; bounded array intervals and explicit vector edges. Bits 0/1 are metadata/dense slots.
-    (write-u32 (logior 60 (if metadata 1 0) (if (find 11 records :key #'first) 2 0)) stream)
+    ;; Bits 2–6 identify the current initializer, string and vector grammars,
+    ;; including block-local vector copies. Bits 0/1 are metadata/dense slots.
+    (write-u32 (logior 124 (if metadata 1 0) (if (find 11 records :key #'first) 2 0)) stream)
     (write-u32 (length records) stream)
     (write-u32 chunks stream) (write-u32 +fasl-block-size+ stream)
     (dotimes (i (* chunks 16)) (write-byte 0 stream))
@@ -446,7 +469,7 @@
     (unless (= byte (read-byte stream)) (error "Invalid binary FASL magic.")))
   (let ((flags (read-u32 stream)) (records (read-u32 stream))
         (count (read-u32 stream)) (block-size (read-u32 stream)) (entries nil))
-    (unless (and (<= 60 flags 63) (= block-size +fasl-block-size+)
+    (unless (and (<= 124 flags 127) (= block-size +fasl-block-size+)
                  (<= records #x7fffffff) (<= count (floor (- end start 20) 16))
                  (<= records (- end start 20 (* count 16))))
       (error "Unsupported binary FASL header."))

@@ -20,14 +20,6 @@ function functionNames(owner, image) {
   }
   const layout = object => types[vm['core-object-type'](object)];
   const fields = object => layout(object).read(object);
-  const text = object => {
-    const data = fields(object)[3], type = layout(data), result = [];
-    for (let i = 0; i < type.length(data); i++) result.push(type.read(data, i));
-    let value = '';
-    for (let i = 0; i < result.length; i += 4096)
-      value += String.fromCodePoint(...result.slice(i, i + 4096));
-    return value;
-  };
   const core = hash(owner.imageBase ?? image), modules = new Map([[core, new Map()]]), codes = new Map();
   for (const [name, value] of Object.entries(vm))
     if (typeof value === 'function') modules.get(core).set(value.name, name);
@@ -55,7 +47,7 @@ function functionNames(owner, image) {
           }
         }
         if (!modules.has(digest)) modules.set(digest, new Map());
-        modules.get(digest).set(values[entry].name, text(fields(values[6])[4]));
+        modules.get(digest).set(values[entry].name, owner.javascript.text(fields(values[6])[4]));
       }
       for (let j = 0; j < values.length; j++)
         if (type.signature[j].toLowerCase() === 'r') queue.push(values[j]);

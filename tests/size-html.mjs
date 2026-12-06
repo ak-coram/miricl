@@ -70,7 +70,7 @@ function browserChecks(expected) {
     sections[0].querySelector('summary').click();
     check(sections[0].open && sections[0].querySelector('tbody tr'), 'Section breakdown did not open');
     check(document.documentElement.scrollWidth <= innerWidth, 'Page overflows the viewport');
-    check(document.querySelector('a[download]').getAttribute('href').endsWith('.json'), 'JSON download missing');
+    check(document.querySelector('a[download][href$=".json"]'), 'JSON download missing');
     check(document.querySelectorAll('img, iframe, link[href^="http"]').length === 0, 'External asset or injected markup');
     output.textContent = 'PASS';
   } catch (error) { output.textContent = `FAIL: ${error.message}`; }
@@ -265,6 +265,32 @@ try {
   assert.equal(generated.status, 0, generated.stderr);
   checkMeasurements(JSON.parse(fs.readFileSync(path.join(directory, 'image-sizes.json'), 'utf8')), directory);
   assert.match(fs.readFileSync(path.join(directory, 'image-sizes.html'), 'utf8'), /href="miricl.html"/);
+  const localHtml = fs.readFileSync(path.join(directory, 'image-sizes.html'), 'utf8');
+  assert.match(localHtml, /href="\.\/miricl\.wasm" download/);
+  assert.match(localHtml, /href="\.\/build\/miriclj\/site\/miriclj-image\.wasm\.gz" download/);
+  assert.doesNotMatch(localHtml, /href="\.\/miricl\.wasm\.br" download/);
+  // CI assembles a flat site with each application in its own directory.
+  const publicDir = path.join(directory, 'public');
+  fs.mkdirSync(publicDir);
+  const payloadFiles = new Set(report.artifacts.flatMap(row => (row.files ?? [row]).map(item => item.file)));
+  for (const file of payloadFiles)
+    if (/\.(?:wasm|gz)$/.test(file)) writeCompressedVariants(path.join(directory, file));
+  for (const file of fs.readdirSync(directory).filter(name => /^miricl.*\.wasm(?:\.(?:gz|br))?$/.test(name)))
+    fs.copyFileSync(path.join(directory, file), path.join(publicDir, file));
+  fs.cpSync(path.join(directory, 'game-of-life/build'), path.join(publicDir, 'game-of-life'), {recursive: true});
+  for (const app of fs.readdirSync(path.join(directory, 'build'))) {
+    const site = path.join(directory, 'build', app, 'site');
+    if (fs.existsSync(site)) fs.cpSync(site, path.join(publicDir, app), {recursive: true});
+  }
+  const siteReport = path.join(publicDir, 'image-sizes.html');
+  const siteBuild = spawnSync(process.execPath, [builder, '--published-payloads', '--site-layout', directory, siteReport, 'index.html'], {encoding: 'utf8'});
+  assert.equal(siteBuild.status, 0, siteBuild.stderr);
+  const siteHtml = fs.readFileSync(siteReport, 'utf8');
+  for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
+    'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz'])
+    assert.ok(siteHtml.includes(`href="./${target}" download`), target);
+  for (const [, href] of siteHtml.matchAll(/href="([^"]+)" download/g))
+    assert.ok(fs.statSync(path.resolve(publicDir, href)).isFile(), href);
   assert.match(renderImageSizes(report, {replPage: 'index.html'}), /href="index.html"/);
   const missing = path.join(directory, 'todo.html');
   fs.renameSync(missing, missing + '.saved');

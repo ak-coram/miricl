@@ -147,11 +147,9 @@
         (compact-runtime-code engine stripped first-helper)))
     (let* ((policies (miricl-compiler::linked-module-function-policies raw))
            (eligible-p (when policies
-                         (lambda (index)
-                           (let ((policy (aref policies index)))
-                             (or (null policy)
-                                 (and (= 3 (ldb (byte 2 2) policy))
-                                      (< (ldb (byte 2 0) policy) 3))))))))
+                         (lambda (index &optional size)
+                           (declare (ignore size))
+                           (miricl-compiler::module-packaging-policy policies index)))))
       (flet ((admit (candidate)
                (unless (eq candidate stripped)
                  (handler-case
@@ -160,10 +158,14 @@
         (admit (miricl-compiler::rewrite-linked-wasm-control stripped
                  #'miricl-compiler::module-retain-local-values eligible-p))
         (admit (miricl-compiler::module-pool-constants stripped eligible-p))
-        (multiple-value-bind (candidate first-gc-helper)
-            (miricl-compiler::module-outline-gc-reads stripped eligible-p)
-          (when (admit candidate)
-            (setf first-helper (or first-helper first-gc-helper))))))
+        (flet ((outline (eligible &optional call-policies)
+                 (multiple-value-bind (candidate first-new)
+                     (miricl-compiler::module-outline-linked-sites stripped eligible call-policies)
+                   (when (admit candidate)
+                     (setf first-helper (or first-helper first-new))))))
+          (outline eligible-p)
+          (when policies (outline eligible-p policies)))
+        (admit (miricl-compiler::module-reconstruct-linked-ifs stripped policies))))
     (compact-runtime-code engine stripped first-helper :compact-storage-p t)))
 
 (defun compact-interpreter-code (raw)
@@ -177,9 +179,9 @@
     ;; Outlining changes local uses and exposes new simplifications. Keep the
     ;; existing helper indices until compact-runtime-code can relocate them.
     (or (handler-case
-            (let* ((miricl-compiler::*native-outlining-budget* 0)
-                   (optimized (miricl-compiler::optimize-wasm-module outlined
-                                :default-outline-policy 25)))
+            (let ((optimized (let ((miricl-compiler::*native-outlining-budget* 0))
+                               (miricl-compiler::optimize-wasm-module outlined
+                                 :default-outline-policy 25))))
               (unless (eq optimized outlined)
                 (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
                   (native-link-validate engine raw)

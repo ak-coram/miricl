@@ -21,6 +21,27 @@
       (assert (round-trip #((6 (4) 268435455 (1073741823 1 257 256))
                             (6 (2) 0 (1073741824 2147483646))) 256))
       (assert (equalp (decode '(10 0 1 15 3 1 4 1 4)) #((6 (3) 1 (2 0 2)))))
+      ;; The second-slot copy uses the decoded IDs, including the relative
+      ;; first edge. Mutating a decoded description cannot alter another ID.
+      (let ((decoded (decode '(10 0 5 15 3 0 5 4 2 15 0 1 236 235 1))))
+        (assert (equalp decoded #((6 (3) 0 (1 2 1)) (6 (0) 1 ())
+                                  (6 (3) 0 (1 2 1)) (6 (3) 0 (1 2 1)) (0))))
+        (setf (car (fourth (aref decoded 2))) 0)
+        (assert (= 1 (car (fourth (aref decoded 0))) (car (fourth (aref decoded 3))))))
+      (assert (round-trip #((6 (0) 0 ()) (6 (0) 0 ()) (6 (0) 1 ())
+                            (6 (3) 0 (7 7 7)) (6 (3) 1 (7 7 7)) (6 (3) 0 (7 7 7))) 0))
+      (assert (round-trip (make-array 12 :initial-element '(6 (3) 0 (300 4 300))) 0))
+      (let ((graph #((0) (4 "T" "COMMON-LISP" 0)
+                     (6 (3) 1 (2 3 2)) (6 (3) 1 (2 3 2)) (6 (3) 1 (2 3 2)))))
+        (assert (round-trip graph 0))
+        (when (nth-value 1 (compiler-primitive 10 1 "%FASL-RECORDS"))
+          (progv (mapcar (lambda (name) (compiler-primitive 10 1 name))
+                         '("%FASL-RECORDS" "%FASL-VALUES" "%FASL-STATES"))
+                 (list (read-chunk) (make-array (length graph)) (make-array (length graph) :initial-element 0))
+            (let ((a (compiler-primitive 27 2)) (b (compiler-primitive 27 3)) (c (compiler-primitive 27 4)))
+              (assert (and (eq (aref a 0) a) (eq (aref b 1) b) (eq (aref c 0) a)))
+              (setf (aref c 0) nil)
+              (assert (and (eq (aref a 0) a) (eq (aref b 0) a)))))))
       (dolist (broken '((10 0 1 14 0 0 0) (10 0 1 14 2 0 0)
                         (10 2 1 14 1 0 1) (10 0 1 14 1 0 1)
                         (10 0 1 14 1 1 0) (10 0 1 14 1 0)
@@ -30,7 +51,9 @@
                         (10 0 1 15 1 0 128)             ; truncated element
                         (10 0 1 15 1 0 3)               ; relative edge below zero
                         (10 254 255 255 255 7 1 15 1 0 9) ; relative edge above signed 31 bits
-                        (10 0 1 15 0 128 128 128 128 8))) ; oversized type ID
+                        (10 0 1 15 0 128 128 128 128 8) ; oversized type ID
+                        (10 0 1 235) (10 0 2 15 0 0 236) (10 0 2 14 1 0 0 235)
+                        (10 0 6 15 1 0 0 235 235 235 235 235))) ; copies cannot earn more credit
         (assert (handler-case (progn (decode broken) nil)
                   (error (condition) (plusp (length (princ-to-string condition))))))
         (assert (round-trip records 0)))

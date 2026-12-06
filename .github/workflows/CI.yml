@@ -865,6 +865,7 @@ jobs:
       - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public
+          cp miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           cp -R game-of-life/build public/game-of-life
@@ -877,7 +878,7 @@ jobs:
           cp -R build/mcclim/site public/mcclim
           cp -R build/lem/site public/lem
           cp -R build/ironclad/site public/ironclad
-          node scripts/build-size-html.mjs --published-payloads . public/image-sizes.html index.html
+          node scripts/build-size-html.mjs --published-payloads --site-layout . public/image-sizes.html index.html
       - uses: actions/upload-artifact@v4
         with:
           name: miricl-browser-examples

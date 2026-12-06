@@ -6472,8 +6472,8 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
   assert.ok(payloadStart !== undefined, 'The compiled file contains its current FASL payload.');
   const corruptions = [
     ['magic', copy => {copy[payloadStart] ^= 255;}],
-    ['missing required grammar feature', copy => {copy[payloadStart + 4] ^= 32;}],
-    ['unknown grammar feature', copy => {copy[payloadStart + 4] |= 64;}],
+    ['missing required grammar feature', copy => {copy[payloadStart + 4] ^= 64;}],
+    ['unknown grammar feature', copy => {copy[payloadStart + 4] |= 128;}],
     ['directory offset', copy => {
       // The current FASL header is five u32s, then four-u32 directory entries:
       // kind, key, payload-relative offset and size. Corrupt the first offset.

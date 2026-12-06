@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 
+const suffixCallCount = 32;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -909,6 +910,40 @@ if (mode === 'prepare') {
     }
   }
   console.log('Native module optimizer: pooled constants preserve integer values, i31 representation, signed zero, and NaN bits.');
+} else if (mode === 'prepare-linked-call-suffixes') {
+  const suffix = 'global.get $counter i32.const 314 ref.i31';
+  await fs.writeFile(pathname, `(module
+    (type $box (struct (field i32)))
+    (global $counter (mut i32) (i32.const 0))
+    (tag $fail (export "fail") (param i32))
+    (func $step (param i32) (result i32)
+      global.get $counter i32.const 1 i32.add global.set $counter
+      local.get 0 i32.const 1 i32.sub)
+    (func $loop (param (ref $box) i32 i32 (ref i31)) (result i32 i32)
+      local.get 1 i32.const 0 i32.lt_s if local.get 2 throw $fail end
+      local.get 1 i32.eqz if
+        local.get 0 struct.get $box 0 local.get 2 local.get 3 i31.get_s i32.add return
+      end
+      local.get 0 local.get 1 call $step ${suffix} return_call $loop)
+    (func $normal (param (ref $box) i32) (result i32 i32)
+      ${(`local.get 0 local.get 1 ${suffix} call $loop drop drop\n`).repeat(suffixCallCount)}
+      local.get 0 local.get 1 ${suffix} return_call $loop)
+    (func (export "direct") (param i32 i32) (result i32 i32)
+      i32.const 17 global.set $counter
+      local.get 0 struct.new $box local.get 1 ${suffix} return_call $loop)
+    (func (export "normal") (param i32 i32) (result i32 i32)
+      i32.const 17 global.set $counter
+      local.get 0 struct.new $box local.get 1 return_call $normal))`);
+} else if (mode === 'verify-linked-call-suffixes') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance} = await WebAssembly.instantiate(await fs.readFile(file));
+    const {normal, direct, fail} = instance.exports;
+    assert.deepEqual(normal(42, 3), [42, 17 + (1 + suffixCallCount) * 3 + 314]);
+    assert.deepEqual(direct(71, 125000), [71, 17 + 125000 + 314]);
+    assert.throws(() => normal(9, -1), error =>
+      error instanceof WebAssembly.Exception && error.is(fail) && error.getArg(fail, 0) === 17);
+    assert.deepEqual(normal(2, 0), [2, 331]);
+  }
 } else if (mode === 'prepare-linked-gc-reads') {
   const readers = [
     ['signed', 'any.convert_extern ref.cast (ref $box) struct.get_s $box 0'],
@@ -956,6 +991,63 @@ if (mode === 'prepare') {
     assert.deepEqual(entries.signed(box), Array(16).fill(91), 'Reads observe live fields.');
   }
   console.log('Native module optimizer: shared GC reads preserve field types, signedness, traps, and live reads.');
+} else if (mode === 'prepare-linked-ifs') {
+  const surplus = (name, instructions) => `(func (export "${name}") (param i32) (result i32)
+    i32.const 77
+    block $join block $alternate
+      ${instructions} local.get 0 br_if $alternate br $join
+    end end return)`;
+  await fs.writeFile(pathname, `(module
+    (type $bytes (array (mut i8)))
+    (type $refs (array (mut funcref)))
+    (data $data "a")
+    (elem $elements funcref (ref.null func))
+    (tag $exception (param i32))
+    (global $calls (export "calls") (mut i32) (i32.const 0))
+    (func $maybe (param i32)
+      global.get $calls i32.const 1 i32.add global.set $calls
+      local.get 0 if i32.const 43 throw $exception end)
+    (func (export "pair") (param f64 f64 i32) (result i32 f64)
+      block $handler (result i32)
+        block $join (result i32 f64)
+          block $alternate
+            try_table (catch $exception $handler) local.get 2 call $maybe end
+            local.get 0 local.get 1 f64.lt br_if $alternate
+            i32.const 17 f64.const -0 br $join
+          end i32.const 29 f64.const 0
+        end return
+      end f64.const 1)
+    (func (export "catchJoin") (param i32) (result i32)
+      block $join (result i32)
+        block $alternate
+          try_table (catch $exception $join) local.get 0 call $maybe end
+          local.get 0 br_if $alternate i32.const 17 br $join
+        end i32.const 29
+      end)
+    (func (export "falseSurplus") (param i32) (result i32)
+      i32.const 100
+      block $join (result i32)
+        block $alternate local.get 0 br_if $alternate i32.const 5 i32.const 7 br $join end
+        i32.const 11
+      end i32.add)
+    ${surplus('data', 'i32.const 5 i32.const 1 array.new_default $bytes i32.const 0 i32.const 0 i32.const 1 array.init_data $bytes $data')}
+    ${surplus('element', 'i32.const 5 i32.const 1 array.new_default $refs i32.const 0 i32.const 0 i32.const 1 array.init_elem $refs $elements')}
+    ${surplus('simd', 'v128.const i32x4 5 0 0 0 i32x4.extract_lane 0')})`);
+} else if (mode === 'verify-linked-ifs') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance: {exports: entries}} = await WebAssembly.instantiate(await fs.readFile(file));
+    for (const [left, right] of [[NaN, 1], [1, NaN], [0, -0], [-Infinity, Infinity]]) {
+      assert.deepEqual(entries.pair(left, right, 0), left < right ? [29, 0] : [17, -0]);
+      assert.deepEqual(entries.pair(left, right, 1), [43, 1]);
+    }
+    const before = entries.calls.value;
+    for (const test of [0, 1, -3]) {
+      assert.equal(entries.catchJoin(test), test ? 43 : 17);
+      assert.equal(entries.falseSurplus(test), test ? 111 : 107);
+      for (const entry of [entries.data, entries.element, entries.simd]) assert.equal(entry(test), 77);
+    }
+    assert.equal(entries.calls.value - before, 3);
+  }
 } else if (mode === 'prepare-linked-control' || mode === 'prepare-rejected-control') {
   await fs.writeFile(pathname, mode === 'prepare-linked-control' ? linkedControlFixture : rejectedControlFixture);
 } else if (mode === 'verify-linked-control' || mode === 'verify-rejected-control') {

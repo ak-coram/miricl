@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node scripts/build-size-html.mjs [--published-payloads] [build-directory] [output.html] [repl-page] [life-directory] [maxima-directory] [fricas-directory]
+// node scripts/build-size-html.mjs [--published-payloads] [--site-layout] [build-directory] [output.html] [repl-page] [life-directory] [maxima-directory] [fricas-directory]
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -88,7 +88,7 @@ const kib = value => `${(value / 1024).toFixed(2)} KiB`;
 const size = value => `<strong>${kib(value)}</strong><small>${number(value)} bytes</small>`;
 const webURL = value => /^https?:\/\//.test(value ?? '');
 
-export function collectImageSizes(directory, {commit = '', runURL = '', generatedAt = new Date().toISOString(), selection, publishedPayloads = false,
+export function collectImageSizes(directory, {commit = '', runURL = '', generatedAt = new Date().toISOString(), selection, publishedPayloads = false, measuredFiles,
   applicationDirectory = path.join(directory, 'game-of-life'),
   maximaDirectory = path.join(directory, 'build/maxima/site'),
   fricasDirectory = path.join(directory, 'build/fricas/site'),
@@ -116,6 +116,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
     if (!measurements.has(name)) {
       const compression = publishedPayloads && /\.(?:wasm|gz)$/.test(name) ? 'published' : undefined;
       measurements.set(name, (wasm.has(name) ? measureWasm : measureFile)(file, {compression}));
+      measuredFiles?.set(name, file);
     }
     const {sections, ...sizes} = measurements.get(name);
     return {...sizes, ...(kind === 'wasm' ? {sections} : {}), file: name};
@@ -175,7 +176,31 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
     })};
 }
 
-export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = 'image-sizes.json'} = {}) {
+function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publishedPayloads) {
+  const links = new Map();
+  for (const {file, kind} of report.artifacts) {
+    if (kind !== 'wasm' && !file.endsWith('.wasm.gz')) continue;
+    const source = measuredFiles.get(file);
+    const served = siteLayout
+      ? path.join(outputDirectory, file.replace(/^game-of-life\/build\//, 'game-of-life/')
+        .replace(/^build\/([^/]+)\/site\//, '$1/'))
+      : source;
+    const url = filename => {
+      if (!fs.statSync(filename).isFile()) throw new Error(`Missing image download: ${filename}`);
+      return './' + path.relative(outputDirectory, filename).split(path.sep).map(encodeURIComponent).join('/');
+    };
+    const entry = {file: url(served)};
+    if (publishedPayloads) {
+      const base = served.replace(/\.gz$/, '');
+      entry.gzip = url(base + '.gz');
+      entry.brotli = url(base + '.br');
+    }
+    links.set(file, entry);
+  }
+  return links;
+}
+
+export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = 'image-sizes.json', downloads = new Map()} = {}) {
   const required = report.selection === 'lem' ? [{file: 'miricl.wasm'}, ...lemArtifacts] : artifacts;
   if (report.schemaVersion !== 1 || !Array.isArray(report.artifacts)
     || (report.selection !== undefined && report.selection !== 'lem')
@@ -194,13 +219,17 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   // Links are generated locally; reject executable or external URL schemes.
   if (![replPage, jsonPage].every(value => /^[\w.-]+$/.test(value)))
     throw new Error('Related pages must be local filenames.');
-  const row = artifact => `<tr data-artifact="${escape(artifact.file)}">
-    <th scope="row"><code>${escape(artifact.file)}</code><small>${escape(artifact.description)}</small></th>
+  const download = (href, content) => href ? `<a href="${escape(href)}" download>${content}</a>` : content;
+  const row = artifact => {
+    const links = downloads.get(artifact.file);
+    return `<tr data-artifact="${escape(artifact.file)}">
+    <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small></th>
     <td data-size="rawBytes">${size(artifact.rawBytes)}</td>
     <td data-size="downloadBytes">${size(artifact.downloadBytes ?? artifact.rawBytes)}</td>
-    <td data-size="gzipBytes">${size(artifact.gzipBytes)}</td>
-    <td data-size="brotliBytes">${size(artifact.brotliBytes)}</td>
+    <td data-size="gzipBytes">${download(links?.gzip, size(artifact.gzipBytes))}</td>
+    <td data-size="brotliBytes">${download(links?.brotli, size(artifact.brotliBytes))}</td>
   </tr>`;
+  };
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
   const rows = [
     ['Runtime files', artifact => artifact.kind === 'wasm' && !artifact.file.includes('/')],
@@ -252,6 +281,8 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const args = process.argv.slice(2), publishedPayloads = args[0] === '--published-payloads';
   if (publishedPayloads) args.shift();
+  const siteLayout = args[0] === '--site-layout';
+  if (siteLayout) args.shift();
   const lemOnly = args[0] === '--lem';
   if (lemOnly) args.shift();
   const directory = args[0] ?? '.';
@@ -260,12 +291,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const json = output.slice(0, -5) + '.json';
   const runURL = process.env.GITHUB_RUN_ID && process.env.GITHUB_REPOSITORY
     ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : '';
-  const report = collectImageSizes(directory, {commit: process.env.GITHUB_SHA, runURL, publishedPayloads,
+  const measuredFiles = new Map();
+  const report = collectImageSizes(directory, {commit: process.env.GITHUB_SHA, runURL, publishedPayloads, measuredFiles,
     ...(lemOnly ? {selection: 'lem', ...(args[3] ? {lemDirectory: args[3]} : {})} : {
       ...(args[3] ? {applicationDirectory: args[3]} : {}),
       ...(args[4] ? {maximaDirectory: args[4]} : {}),
       ...(args[5] ? {fricasDirectory: args[5]} : {})})});
-  const html = renderImageSizes(report, {replPage: args[2] ?? 'miricl.html', jsonPage: path.basename(json)});
+  const downloads = imageDownloads(report, measuredFiles, path.dirname(path.resolve(output)), siteLayout, publishedPayloads);
+  const html = renderImageSizes(report, {replPage: args[2] ?? 'miricl.html', jsonPage: path.basename(json), downloads});
   fs.mkdirSync(path.dirname(path.resolve(output)), {recursive: true});
   fs.writeFileSync(json, JSON.stringify(report, null, 2) + '\n');
   fs.writeFileSync(output, html);

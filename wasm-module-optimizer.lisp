@@ -32,9 +32,14 @@
 (defun module-type-vector (input)
   (loop repeat (module-uleb input) collect (module-value-type input)))
 
+(defun module-function-type (parameters results)
+  ;; Preserve the encoded types for linking and cache their arities for each
+  ;; call and indexed block. A short body can reference a long signature often.
+  (vector #x60 parameters results 0 (length parameters) (length results)))
+
 (defun module-types (bytes &key struct-fields)
   ;; Records: composite kind, parameter types, result types, struct field
-  ;; count, and optional struct storage types.
+  ;; count, then struct storage types or the two cached function arities.
   ;; Recursive groups are flattened only in this metadata, never in the module.
   (let ((input (wasm-input bytes)) (types nil))
     (labels ((field ()
@@ -46,8 +51,7 @@
                    (dotimes (i (module-uleb input)) (module-uleb input))
                    (setq kind (module-byte input)))
                  (push (case kind
-                         (#x60 (let ((parameters (module-type-vector input)))
-                                  (vector kind parameters (module-type-vector input) 0)))
+                         (#x60 (module-function-type (module-type-vector input) (module-type-vector input)))
                          (#x5f (let* ((count (module-uleb input))
                                       (fields (when struct-fields (make-array count))))
                                   (dotimes (i count)
@@ -92,12 +96,13 @@
              (and (typep value '(signed-byte 32)) value))))))
 
 (defun module-read-body (bytes signature types functions effects
-                        &optional observe-function observe-instruction observe-label)
+                        &optional observe-function observe-instruction observe-label (collect-locals-p t))
   (let* ((input (wasm-input bytes)) (parameters (aref signature 1))
-         (locals nil) (ops nil))
+         (locals nil) (local-count 0) (ops nil))
     (dotimes (i (module-uleb input))
       (let* ((count (module-uleb input)) (type (module-value-type input)))
-        (when effects (dotimes (j count) (push type locals)))))
+        (incf local-count count)
+        (when (and effects collect-locals-p) (dotimes (j count) (push type locals)))))
     (labels ((u () (module-uleb input))
              (label-depth ()
                (let* ((start (wasm-input-position input)) (depth (u)))
@@ -112,7 +117,7 @@
              (call-effect (index indirect)
                (let ((type (aref types index)))
                  (unless (= (aref type 0) #x60) (unsupported-wasm-optimization))
-                 (cons (+ indirect (length (aref type 1))) (length (aref type 2))))))
+                 (cons (+ indirect (aref type 4)) (aref type 5)))))
       (loop while (< (wasm-input-position input) (length bytes)) do
         (let* ((start (wasm-input-position input)) (code (module-byte input))
                (normalized code) (argument nil) (effect (cons 0 0)))
@@ -225,8 +230,8 @@
             (let ((op (make-native-op normalized argument start (wasm-input-position input))))
               (setf (gethash op effects) effect) (push op ops))))))
     (when effects
-      (values (coerce (nreverse ops) 'simple-vector) (length parameters) (length locals)
-              (coerce (append parameters (nreverse locals)) 'vector)))))
+      (values (coerce (nreverse ops) 'simple-vector) (aref signature 4) local-count
+              (when collect-locals-p (coerce (append parameters (nreverse locals)) 'vector))))))
 
 (defun module-write-bytes (bytes) (loop for byte across bytes do (wasm-byte byte)))
 (defun module-write-section (id bytes)
@@ -342,7 +347,7 @@ and the first appended helper index when outlining adds helpers."
                                 (module-integer-zero-comparisons optimized
                                   (module-read-body optimized
                                     (aref types (aref functions function)) types functions
-                                    (make-hash-table :test 'eq)))
+                                    (make-hash-table :test 'eq) nil nil nil nil))
                               (unsupported-wasm-optimization () optimized)))
                           (when (< (length optimized) (length body))
                             (setf (gethash function label-mappings)
@@ -474,7 +479,18 @@ and the first appended helper index when outlining adds helpers."
     ;; handlers. Its live effects occur after the unchanged first body.
     (wasm-byte #x12) (wasm-u32 second) (wasm-byte #x0b)))
 
-(defun module-select-outline-sites (records candidates function-index type-index)
+(defun module-write-control-edits (body edits)
+  (if (null edits) body
+      (with-wasm-bytes
+        (let ((position 0))
+          (loop for (from to opcodes depth) in edits do
+            (wasm-append body position from)
+            (dolist (opcode opcodes) (wasm-byte opcode))
+            (when depth (wasm-u32 depth))
+            (setf position to))
+          (wasm-append body position)))))
+
+(defun module-select-outline-sites (records candidates function-index type-index &optional (helper-limit 64))
   (let* ((count (length records))
          (occupied (make-array count :initial-element nil))
          (replacements (make-array count :initial-element nil))
@@ -492,22 +508,23 @@ and the first appended helper index when outlining adds helpers."
                (let ((bits (aref occupied function)))
                  (or (null bits)
                      (loop for pos from start below end always (zerop (sbit bits pos))))))
-             (occupy (function start end)
+             (occupy (function start end &optional (opcode #x10))
                (let ((bits (or (aref occupied function)
                                (setf (aref occupied function)
                                  (make-array (length (first (aref records function)))
                                              :element-type 'bit :initial-element 0)))))
                  (loop for pos from start below end do (setf (sbit bits pos) 1))
-                 (push (list start end function-index) (aref replacements function)))))
+                 (push (list start end (list opcode) function-index) (aref replacements function)))))
       (loop for candidate in (stable-sort candidates #'> :key #'module-outline-candidate-gross-saving)
             for call-width = (1+ (wasm-u32-width function-index))
             for helper = (module-outline-candidate-helper candidate)
             for sites = nil for gain = 0
             for previous-function = -1 for previous-end = 0
-            while (< (length helpers) 64) do
+            while (< (length helpers) helper-limit) do
         ;; Sites were discovered in increasing function and instruction order.
         (dolist (site (nreverse (module-outline-candidate-sites candidate)))
-          (destructuring-bind (function start end) site
+          (destructuring-bind (function start end &rest ignored) site
+            (declare (ignore ignored))
             (let ((saving (- end start call-width)))
               (when (and (plusp saving)
                          (or (/= function previous-function) (>= start previous-end))
@@ -521,19 +538,19 @@ and the first appended helper index when outlining adds helpers."
           (incf function-index)
           (incf type-index))))
     (values
-      (loop for record across records for sites across replacements for body = (first record)
-            collect
-        (if sites
-            (with-wasm-bytes
-              (let ((position 0))
-                (dolist (site (sort sites #'< :key #'first))
-                  (destructuring-bind (start end index) site
-                    (wasm-append body position start)
-                    (wasm-byte #x10) (wasm-u32 index)
-                    (setq position end)))
-                (wasm-append body position)))
-            body))
+      (loop for record across records for sites across replacements
+            collect (module-write-control-edits (first record) (sort sites #'< :key #'first)))
       (nreverse helpers))))
+
+(defun module-policy-work-limit (policy)
+  (case (ash policy -4) (0 200000) (1 100000) (2 25000) (otherwise 4000)))
+
+(defun module-packaging-policy (policies index)
+  (when (and policies (< index (length policies)))
+    ;; Unannotated runtime code uses the packager's SPACE 3 default. An
+    ;; explicit zero protects a private entry. Appended helpers have no slot.
+    (let ((policy (or (aref policies index) 29)))
+      (and (= 3 (ldb (byte 2 2) policy)) (< (ldb (byte 2 0) policy) 3) policy))))
 
 (defun module-outline-call-pairs (records signatures policies runtime-entries function-index type-index work)
   ;; Function indices coincide with record indices in this import-free module.
@@ -579,8 +596,7 @@ and the first appended helper index when outlining adds helpers."
                      (<= (logand policy 3) (ldb (byte 2 2) policy))
                      (<= (length body) work)
                      ;; Large bodies also obey the caller's compilation policy.
-                     (<= (length body) (case (ash policy -4)
-                                         (0 200000) (1 100000) (2 25000) (otherwise 4000))))
+                     (<= (length body) (module-policy-work-limit policy)))
             (decf work (length body))
             (unless (find #x1f ops :key (lambda (op) (native-op-code op)))
               (loop for i below (1- (length ops))
@@ -618,36 +634,55 @@ and the first appended helper index when outlining adds helpers."
           (list body ops local-types effects))
       (unsupported-wasm-optimization () (list body nil nil nil)))))
 
-(defun module-write-outlined-wasm (bytes sections replacements helpers type-count &optional policies)
-  (with-wasm-bytes
-    (wasm-append bytes 0 8)
-    (dolist (section sections)
-      (module-write-section (car section)
-        (case (car section)
-          ((1 3)
-           (let ((payload (wasm-input (cdr section))))
-             (with-wasm-bytes
-               (wasm-u32 (+ (module-uleb payload) (length helpers)))
-               (wasm-append (wasm-input-bytes payload) (wasm-input-position payload))
-               (loop for helper in helpers for i from type-count do
-                 (if (= (car section) 3) (wasm-u32 i)
-                     (progn
+(defun module-outline-helper-types (helpers type-count existing-types)
+  (let ((next-type type-count) (new-types nil) (indices nil)
+        (known (make-hash-table :test 'equal)))
+    ;; A private direct-call helper only uses the parameter and result types.
+    ;; Type indices in those lists refer to the unchanged original rec groups.
+    (loop for type across (or existing-types #()) for i from 0
+          when (= (aref type 0) #x60) do
+            (setf (gethash (list (aref type 1) (aref type 2)) known) i))
+    (dolist (helper helpers)
+      (let* ((signature (cdr helper)) (index (and existing-types (gethash signature known))))
+        (unless index
+          (setf index next-type)
+          (when existing-types (setf (gethash signature known) index))
+          (incf next-type)
+          (push signature new-types))
+        (push index indices)))
+    (values (nreverse indices) (nreverse new-types))))
+
+(defun module-write-outlined-wasm (bytes sections replacements helpers type-count &optional policies existing-types)
+  (multiple-value-bind (indices new-types) (module-outline-helper-types helpers type-count existing-types)
+    (with-wasm-bytes
+      (wasm-append bytes 0 8)
+      (dolist (section sections)
+        (module-write-section (car section)
+          (case (car section)
+            ((1 3)
+             (let ((payload (wasm-input (cdr section))))
+               (with-wasm-bytes
+                 (wasm-u32 (+ (module-uleb payload) (length (if (= (car section) 3) indices new-types))))
+                 (wasm-append (wasm-input-bytes payload) (wasm-input-position payload))
+                 (if (= (car section) 3)
+                     (dolist (index indices) (wasm-u32 index))
+                     (dolist (signature new-types)
                        (wasm-byte #x60)
-                       (dolist (value-types (cdr helper))
+                       (dolist (value-types signature)
                          (wasm-u32 (length value-types))
-                         (dolist (type value-types) (dolist (byte type) (wasm-byte byte))))))))))
-          (10 (with-wasm-bytes
-                (wasm-u32 (+ (length replacements) (length helpers)))
-                (dolist (body (append replacements (mapcar #'first helpers)))
-                  (wasm-u32 (length body)) (wasm-append body))))
-          (0 (let ((input (wasm-input (cdr section))))
-               (if (equalp (module-name input) #(109 105 114 105 99 108 46 112 111 108 105 99 121))
-                   (with-wasm-bytes
-                     (wasm-name "miricl.policy") (wasm-u32 (+ (length policies) (length helpers)))
-                     (loop for policy across policies do (wasm-byte policy))
-                     (dotimes (i (length helpers)) (wasm-byte 0)))
-                   (cdr section))))
-          (otherwise (cdr section)))))))
+                         (dolist (type value-types) (dolist (byte type) (wasm-byte byte)))))))))
+            (10 (with-wasm-bytes
+                  (wasm-u32 (+ (length replacements) (length helpers)))
+                  (dolist (body (append replacements (mapcar #'first helpers)))
+                    (wasm-u32 (length body)) (wasm-append body))))
+            (0 (let ((input (wasm-input (cdr section))))
+                 (if (equalp (module-name input) #(109 105 114 105 99 108 46 112 111 108 105 99 121))
+                     (with-wasm-bytes
+                       (wasm-name "miricl.policy") (wasm-u32 (+ (length policies) (length helpers)))
+                       (loop for policy across policies do (wasm-byte policy))
+                       (dotimes (i (length helpers)) (wasm-byte 0)))
+                     (cdr section))))
+            (otherwise (cdr section))))))))
 
 (defun outline-wasm-module (bytes &optional (budget *native-outlining-budget*) (default-policy 25)
                                            runtime-call-pairs)
@@ -699,7 +734,7 @@ and the first appended helper index when outlining adds helpers."
                    (function-count (length functions))
                    (extended-types (concatenate 'vector types
                                      (loop for (body parameters results) in helpers
-                                           collect (vector #x60 parameters results 0))))
+                                           collect (module-function-type parameters results))))
                    (extended-functions (concatenate 'vector functions
                                          (loop repeat (length helpers) for i from type-count collect i))))
               ;; Decode only replacements changed by ordinary outlining. Its
@@ -750,20 +785,9 @@ and the first appended helper index when outlining adds helpers."
                (unsupported-wasm-optimization))
           collect (cons id (module-span input (module-uleb input))))))
 
-(defun module-write-control-edits (body edits)
-  (if (null edits) body
-      (with-wasm-bytes
-        (let ((position 0))
-          (loop for (from to opcodes depth) in edits do
-            (wasm-append body position from)
-            (dolist (opcode opcodes) (wasm-byte opcode))
-            (when depth (wasm-u32 depth))
-            (setf position to))
-          (wasm-append body position)))))
-
 (defun module-retain-local-values (body signature types functions)
   (let* ((*native-module-stack-effects* (make-hash-table :test 'eq))
-         (ops (module-read-body body signature types functions *native-module-stack-effects*))
+         (ops (module-read-body body signature types functions *native-module-stack-effects* nil nil nil nil))
          (store nil) (height 0) (edits nil))
     (loop for op across ops
           for code = (native-op-code op) do
@@ -883,6 +907,145 @@ and the first appended helper index when outlining adds helpers."
             unless (= depth old-depth) do (push (list start end nil depth) edits)))
     (module-write-control-edits body (sort edits #'< :key #'car))))
 
+(defstruct module-if-frame
+  opcode open close inputs outputs height (uses 0) first-use level)
+
+(defun module-if-signature (body start types)
+  (let* ((position (1+ start)) (first (aref body position)))
+    (cond ((= first #x40) (values 0 0))
+          ((<= #x40 first #x7f)
+           ;; A validated blocktype starting with a negative one-byte form is
+           ;; a value type, including the two explicit reference constructors.
+           (module-value-type (wasm-input body position))
+           (values 0 1))
+          (t
+           (let* ((index (module-sleb (wasm-input body position)))
+                  (signature (and (<= 0 index) (< index (length types)) (aref types index))))
+             (unless (and signature (= (aref signature 0) #x60)) (unsupported-wasm-optimization))
+             (values (aref signature 4) (aref signature 5)))))))
+
+(defun module-if-step (frame consumed produced)
+  (let ((height (module-if-frame-height frame)))
+    (setf (module-if-frame-height frame)
+          (when (and height (<= consumed height)) (+ (- height consumed) produced)))))
+
+(defun module-if-inverse (code)
+  ;; For floating-point comparisons only EQ and NE are complements for NaNs.
+  (case code
+    (#x46 #x47) (#x47 #x46) (#x48 #x4e) (#x4e #x48) (#x49 #x4f) (#x4f #x49)
+    (#x4a #x4c) (#x4c #x4a) (#x4b #x4d) (#x4d #x4b)
+    (#x51 #x52) (#x52 #x51) (#x53 #x59) (#x59 #x53) (#x54 #x5a) (#x5a #x54)
+    (#x55 #x57) (#x57 #x55) (#x56 #x58) (#x58 #x56)
+    (#x5b #x5c) (#x5c #x5b) (#x61 #x62) (#x62 #x61)))
+
+(defun module-reconstruct-ifs (body signature types functions)
+  (let* ((*native-module-stack-effects* (make-hash-table :test 'eq))
+         (pending nil) (labels (make-hash-table))
+         (ops (module-read-body body signature types functions *native-module-stack-effects* nil
+                (lambda (code arg start end)
+                  (declare (ignore code arg end))
+                  (when pending (setf (gethash start labels) (nreverse pending) pending nil)))
+                (lambda (depth from to) (push (list depth from to) pending)) nil))
+         (count (length ops))
+         (opening (make-array count :initial-element nil))
+         (owners (make-array count))
+         (before (make-array count))
+         (actions (make-hash-table)) (edits nil)
+         (root (make-module-if-frame :height 0))
+         (stack (make-array 16 :adjustable t :fill-pointer 0)))
+    (labels ((op (i) (aref ops i))
+             (code (i) (aref body (native-op-start (op i))))
+             (top () (aref stack (1- (length stack))))
+             (edit (i &optional bytes)
+               (push (list (native-op-start (op i)) (native-op-end (op i)) bytes) edits))
+             (enter (frame)
+               (setf (module-if-frame-level frame) (length stack))
+               (vector-push-extend frame stack)))
+      (enter root)
+      (loop for i below count for inst = (op i) for code = (code i) for frame = (top) do
+        (setf (aref owners i) frame (aref before i) (module-if-frame-height frame))
+        ;; TRY_TABLE catches are read in the enclosing label scope; ordinary
+        ;; branches use the same scope as their instruction. Record identities.
+        (dolist (ref (gethash (native-op-start (op i)) labels))
+          (let ((target (aref stack (- (1- (length stack)) (first ref)))))
+            (unless (module-if-frame-first-use target) (setf (module-if-frame-first-use target) i))
+            (incf (module-if-frame-uses target))
+            (setf (first ref) target)))
+        (case code
+          ((#x02 #x03 #x04 #x1f)
+           (multiple-value-bind (inputs outputs) (module-if-signature body (native-op-start inst) types)
+             ;; On any path reaching its continuation, a validated nested frame
+             ;; consumes exactly its signature inputs and produces its results.
+             (module-if-step frame (+ inputs (if (= code #x04) 1 0)) outputs)
+             (let ((child (make-module-if-frame :opcode code :open i :inputs inputs
+                                                 :outputs outputs :height inputs)))
+               (setf (aref opening i) child)
+               (enter child))))
+          (#x05 (setf (module-if-frame-height frame) (module-if-frame-inputs frame)))
+          (#x0b (setf (module-if-frame-close (vector-pop stack)) i))
+          ((#x00 #x08 #x0a #x0c #x0e #x0f #x12 #x13 #x15)
+           ;; No direct fallthrough. Do not use a polymorphic operand stack.
+           (setf (module-if-frame-height frame) nil))
+          ((#x0d #xd6) (module-if-step frame 1 0))
+          (#xd5 (module-if-step frame 1 1))
+          (otherwise
+           (if (and (= code #xfb) (= (native-op-code inst) #x0d))
+               (module-if-step frame 1 1) ; br_on_cast / br_on_cast_fail
+               (multiple-value-bind (consumed produced) (native-op-stack inst)
+                 (module-if-step frame consumed produced))))))
+      (unless (zerop (length stack)) (unsupported-wasm-optimization))
+      ;; Even deeply overlapping prefixes cost one candidate check per frame.
+      ;; A taken branch can discard surplus operands at either original label.
+      ;; Require the exact test and result heights before making it fall through.
+      (loop for inner across opening when (and inner (eql (module-if-frame-opcode inner) #x02)) do
+        (let* ((open (module-if-frame-open inner)) (join (aref owners open))
+               (test (module-if-frame-first-use inner)) (close (module-if-frame-close inner))
+               (jump (1- close)))
+          (when (and (eql (module-if-frame-opcode join) #x02)
+                     (= open (1+ (module-if-frame-open join)))
+                     (zerop (module-if-frame-inputs join))
+                     (zerop (module-if-frame-inputs inner)) (zerop (module-if-frame-outputs inner))
+                     (= (module-if-frame-uses inner) 1)
+                     (eq (aref owners test) inner) (= (code test) #x0d)
+                     (eql (aref before test) 1)
+                     (= (code jump) #x0c) (eql (native-op-argument (op jump)) 1)
+                     (eq (aref owners jump) inner)
+                     (eql (aref before jump) (module-if-frame-outputs join))
+                     ;; Until the new IF opens, the join label does not exist.
+                     (> (module-if-frame-first-use join) test))
+            (setf (gethash (module-if-frame-open join) actions) :drop
+                  (gethash open actions) :drop (gethash jump actions) :drop
+                  (gethash close actions) :else (gethash test actions) join))))
+      (when (zerop (hash-table-count actions)) (return-from module-reconstruct-ifs body))
+      (enter root)
+      (loop for i below count for action = (gethash i actions) do
+        (cond
+          ((eq action :drop) (edit i))
+          ((eq action :else) (edit i '(#x05)))
+          (action
+           (let* ((previous (1- i)) (last (code previous)) (inverse (module-if-inverse last))
+                  (open (op (module-if-frame-open action)))
+                  (signature (subseq body (1+ (native-op-start open)) (native-op-end open))))
+             (cond ((= last #x45) (edit previous))
+                   (inverse (edit previous (list inverse))))
+             (edit i (append (unless (or (= last #x45) inverse) '(#x45)) '(#x04)
+                             (coerce signature 'list))))
+           (enter action))
+          (t
+           (dolist (ref (gethash (native-op-start (op i)) labels))
+             (destructuring-bind (target from to) ref
+               (let ((level (module-if-frame-level target)))
+                 (unless (and (< level (length stack)) (eq (aref stack level) target))
+                   (unsupported-wasm-optimization))
+                 (let ((depth (- (1- (length stack)) level)))
+                   (unless (= depth (native-read-uleb body from))
+                     (push (list from to nil depth) edits))))))
+           (cond ((aref opening i) (enter (aref opening i)))
+                 ((= (code i) #x0b) (vector-pop stack))))))
+      (unless (zerop (length stack)) (unsupported-wasm-optimization))
+      ;; Events follow instruction order, including multi-target immediates.
+      (module-write-control-edits body (nreverse edits)))))
+
 (defun rewrite-linked-wasm-control (bytes rewrite-body &optional eligible-p)
   "Propose a control-flow rewrite of validated, stripped and fully linked core code."
   (handler-case
@@ -906,7 +1069,7 @@ and the first appended helper index when outlining adds helpers."
               (dotimes (i count)
                 (let* ((body (module-span code (module-uleb code)))
                        (rewritten
-                         (if (and eligible-p (not (funcall eligible-p i)))
+                         (if (and eligible-p (not (funcall eligible-p i (length body))))
                              body
                              (handler-case
                                  (funcall rewrite-body body (aref types (aref functions i)) types functions)
@@ -925,6 +1088,17 @@ and the first appended helper index when outlining adds helpers."
                     bytes))
               bytes)))
     (unsupported-wasm-optimization () bytes)))
+
+(defun module-reconstruct-linked-ifs (bytes policies &optional (budget 2000000))
+  "Recognize two-arm branches in validated, stripped code before index layout."
+  (if (and policies (plusp budget))
+      (rewrite-linked-wasm-control bytes #'module-reconstruct-ifs
+        (lambda (index size)
+          (let ((policy (module-packaging-policy policies index)))
+            (when (and policy (<= size (min budget (module-policy-work-limit policy))))
+              (decf budget size)
+              t))))
+      bytes))
 
 (defstruct module-pooled-constant
   bytes key type (uses 0) index)
@@ -1081,8 +1255,63 @@ and the first appended helper index when outlining adds helpers."
                 (incf (module-outline-candidate-gross-saving group) (- end from)))))
           (psetf earlier prior earlier-start prior-start prior sub prior-start start))))))
 
-(defun module-outline-gc-reads (bytes eligible-p)
-  "Share adjacent GC casts and reads in a validated, stripped import-free core."
+(defun module-call-suffix-helper (body from call target callee prefix-count)
+  (list (with-wasm-bytes
+          (wasm-byte 0)
+          (dotimes (i prefix-count) (wasm-byte #x20) (wasm-u32 i))
+          (wasm-append body from call)
+          (wasm-byte #x12) (wasm-u32 target) (wasm-byte #x0b))
+        (subseq (aref callee 1) 0 prefix-count)
+        (aref callee 2)))
+
+(defun module-collect-call-suffixes (body index signature types functions groups policies remaining-sites)
+  (let ((starts nil) (call-width (1+ (wasm-u32-width (length functions)))))
+    (flet ((public-edge-p (target)
+             ;; Private workers and their checked ingress bodies carry zero.
+             ;; Appended helpers have no original policy or ingress authority.
+             (and (< target (length policies)) (not (eql (aref policies target) 0)))))
+      (module-read-body body signature types functions nil nil
+        (lambda (opcode target start end)
+          (cond
+            ((and (member opcode '(#x10 #x12)) (public-edge-p target))
+             (let* ((callee (aref types (aref functions target)))
+                    (parameters (aref callee 1)) (arity (length parameters)))
+               (when (<= arity 32)
+                 (loop for from in starts for removed from 1 to arity
+                       for saving = (- end from call-width)
+                       when (plusp saving) do
+                   ;; Normalize CALL/RETURN_CALL only in the key. The helper
+                   ;; tail-calls its target and each site keeps its own opcode.
+                   (let ((key (map 'string #'code-char (subseq body from end))))
+                     (setf (char key (- start from)) (code-char #x12))
+                     (let ((group (gethash key groups)))
+                       (when (or group (< (hash-table-count groups) 8192))
+                         (unless group
+                           (setf group (make-module-outline-candidate
+                                         :helper (module-call-suffix-helper body from start target callee
+                                                                           (- arity removed)))
+                                 (gethash key groups) group))
+                         (push (list index from end opcode) (module-outline-candidate-sites group))
+                         (incf (module-outline-candidate-gross-saving group) saving)
+                         (when (zerop (decf remaining-sites))
+                           (return-from module-collect-call-suffixes 0))))))))
+             (setf starts nil))
+            ((or (member opcode '(#x41 #x42 #x43 #x44 #xd0 #x23))
+                 (and (= opcode #xd2) (public-edge-p (native-read-uleb body (1+ start)))))
+             ;; Every producer consumes no operands. Only prefix LOCAL.GETs
+             ;; precede the moved reads, even when a global is mutable.
+             (push start starts))
+            ((and starts (= opcode #xfb) (= (native-read-uleb body (1+ start)) 28))
+             ;; REF.I31 consumes and replaces one just-produced i32.
+             nil)
+            (t (setf starts nil)))))))
+  remaining-sites)
+
+(defun module-outline-linked-sites (bytes eligible-p &optional call-policies)
+  "Outline GC reads or direct calls with shared trailing operands in a validated linked core."
+  (when (and call-policies (or (not (plusp *native-outlining-helper-limit*))
+                               (not (plusp *native-outlining-budget*))))
+    (return-from module-outline-linked-sites bytes))
   (handler-case
       (let* ((sections (module-linked-code-sections bytes))
              (type-section (assoc 1 sections))
@@ -1091,37 +1320,46 @@ and the first appended helper index when outlining adds helpers."
              (count (and function-section (module-uleb (wasm-input (cdr function-section))))))
         (unless (and type-section function-section code-section
                      (or (null eligible-p) (loop for index below count thereis (funcall eligible-p index))))
-          (return-from module-outline-gc-reads bytes))
+          (return-from module-outline-linked-sites bytes))
         (let* ((input (wasm-input (cdr function-section)))
                (code (wasm-input (cdr code-section)))
                (types (module-types (cdr type-section) :struct-fields t))
                (functions (make-array (module-uleb input)))
                (records (make-array (length functions)))
                (groups (make-hash-table :test 'equal))
-               (*native-outlining-minimum-saving* 16))
+               (work *native-outlining-budget*)
+               (remaining-sites 65536)
+               (*native-outlining-minimum-saving* (if call-policies 24 16)))
           (dotimes (i (length functions))
             (setf (aref functions i) (module-uleb input)))
           (module-layout-check-end input)
           (unless (= (module-uleb code) (length functions))
             (unsupported-wasm-optimization))
-          ;; The original module verifies the cast and the read. A helper
-          ;; takes only the original reference, with the cast's broad input
-          ;; type, and returns the exact decoded field or integer result.
           (dotimes (i (length functions))
             (let ((body (module-span code (module-uleb code))))
               (setf (aref records i) (list body))
               (when (or (null eligible-p) (funcall eligible-p i))
-                (module-collect-gc-reads body i (aref types (aref functions i)) types functions groups))))
+                (let ((signature (aref types (aref functions i))))
+                  (if call-policies
+                      (let ((policy (or (aref call-policies i) 29)))
+                        (when (and (plusp remaining-sites)
+                                   (<= (length body) (min work (module-policy-work-limit policy))))
+                          (decf work (length body))
+                          (setf remaining-sites (module-collect-call-suffixes body i signature types functions
+                                                  groups call-policies remaining-sites))))
+                      (module-collect-gc-reads body i signature types functions groups))))))
           (module-layout-check-end code)
           (let ((candidates (loop for key being the hash-keys of groups collect key)))
             (multiple-value-bind (replacements helpers)
                 (module-select-outline-sites records
                   (mapcar (lambda (key) (gethash key groups)) (sort candidates #'string<))
-                  (length functions) (length types))
+                  (length functions) (length types)
+                  (if call-policies (min 64 *native-outlining-helper-limit*) 64))
               (when helpers
-                (let ((candidate (module-write-outlined-wasm bytes sections replacements helpers (length types))))
+                (let ((candidate (module-write-outlined-wasm bytes sections replacements helpers
+                                   (length types) nil (and call-policies types))))
                   (when (< (length candidate) (length bytes))
-                    (return-from module-outline-gc-reads
+                    (return-from module-outline-linked-sites
                       (values (coerce candidate '(simple-array (unsigned-byte 8) (*))) (length functions))))))))))
     (unsupported-wasm-optimization () nil))
   bytes)

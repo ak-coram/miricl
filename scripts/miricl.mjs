@@ -1,4 +1,4 @@
-const coreImageVersion = 14;
+const coreImageVersion = 15;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
   //~ EQUALP can descend into an ordinary table and invoke its callbacks.
@@ -362,15 +362,48 @@ function orderCoreColumns(rows) {
   }
 }
 
+function packCoreColumn(bytes) {
+  const size = bytes.length;
+  if (size < 32) return null;
+  const limit = Math.floor(size / 16);
+  //~ An eligible default is a strict majority of the first 2*limit+1 bytes.
+  let candidate, votes = 0;
+  for (let i = 0; i <= 2 * limit; i++) {
+    if (!votes) candidate = bytes[i];
+    votes += bytes[i] === candidate ? 1 : -1;
+  }
+  const frame = new C();
+  frame.word(size);
+  frame.byte(candidate);
+  let previous = -1, exceptions = 0;
+  for (let i = 0; i < size; i++) {
+    if (bytes[i] === candidate) continue;
+    if (++exceptions > limit) return null;
+    frame.word(i - previous);
+    frame.byte(bytes[i]);
+    previous = i;
+  }
+  return frame.result();
+}
+
 function writeCoreColumns(output, streams) {
   for (let start = 0; start < streams.length; start += coreColumnGroup) {
     const rows = streams.slice(start, start + coreColumnGroup).map((stream, index) =>
       ({bytes: coreColumnBytes(stream), index}));
     orderCoreColumns(rows);
     output.word(rows.length);
-    for (const {index, bytes} of rows) {
-      output.word(index);
-      output.word(bytes.length);
+    //~ The total unencoded size must fit twice the group's physical payload.
+    let budget = rows.reduce((sum, row) => sum + row.bytes.length, 0) / 2;
+    for (const row of rows) {
+      const packed = packCoreColumn(row.bytes);
+      const saving = packed ? row.bytes.length - packed.length : 0;
+      const sparse = saving > 0 && saving <= budget;
+      if (sparse) {
+        row.bytes = packed;
+        budget -= saving;
+      }
+      output.word(2 * row.index + Number(sparse));
+      output.word(row.bytes.length);
     }
     for (const {bytes} of rows) output.append(bytes);
   }
@@ -380,11 +413,12 @@ function readCoreColumnGroup(wire) {
   const count = wire.word();
   if (!count || count > coreColumnGroup || 2 * count > wire.bytes.length - wire.position)
     throw new Error('Invalid column count in Miricl image.');
-  const bounds = new Uint32Array(2 * count);
+  const bounds = new Uint32Array(2 * count), sparse = new Uint8Array(count);
   let end = 0;
   for (let i = 0; i < count; i++) {
-    const index = wire.word();
+    const tag = wire.word(), index = tag >>> 1;
     if (index >= count || bounds[2 * index]) throw new Error('Invalid column index in Miricl image.');
+    sparse[index] = tag & 1;
     //~ Offsets are relative to the group's payload. One-based starts
     //~ distinguish empty columns from missing directory entries.
     bounds[2 * index] = end + 1;
@@ -392,7 +426,31 @@ function readCoreColumnGroup(wire) {
     if (end > wire.bytes.length - wire.position) throw new Error('Truncated Miricl image columns.');
     bounds[2 * index + 1] = end;
   }
-  return {bounds, bytes: wire.take(end), next: 0};
+  return {bounds, sparse, bytes: wire.take(end), budget: end, next: 0};
+}
+
+function unpackCoreColumn(group, bytes) {
+  const frame = new $(bytes);
+  const size = coreImageWord(frame, 'column'), fill = frame.byte(), start = frame.position;
+  const expansion = size - bytes.length;
+  if (expansion <= 0 || expansion > group.budget)
+    throw new Error('Invalid sparse column size in Miricl image.');
+  group.budget -= expansion;
+  function walk(output) {
+    frame.position = start;
+    let index = -1;
+    while (frame.position < bytes.length) {
+      const gap = coreImageWord(frame, 'column'), value = frame.byte();
+      index += gap;
+      if (!gap || index >= size || value === fill)
+        throw new Error('Invalid sparse column exception in Miricl image.');
+      if (output) output[index] = value;
+    }
+  }
+  walk();
+  const output = new Uint8Array(size).fill(fill);
+  walk(output);
+  return output;
 }
 
 function rememberDistance(recent, index, value) {
@@ -636,10 +694,10 @@ function coreNameLookup(tables) {
   };
 }
 
-function coreNameWord(reader) {
+function coreImageWord(reader, field) {
   const start = reader.position, value = reader.word();
   if (reader.position > start + 1 && reader.bytes[reader.position - 1] === 0)
-    throw new Error('Noncanonical bootstrap name word.');
+    throw new Error('Noncanonical ' + field + ' word.');
   return value;
 }
 
@@ -701,14 +759,14 @@ function readNarrowCoreArray(mode, columns, length, open, preset, streams) {
     throw new Error('Invalid wide array encoding in Miricl image.');
   const data = narrowCoreColumn(columns, length, open);
   if (short && !data.ids) {
-    data.ids = new $(data.take(coreNameWord(data)));
+    data.ids = new $(data.take(coreImageWord(data, 'bootstrap name')));
     streams.push(data.ids);
   }
   let bytes;
   if (short) {
     const previous = shortNarrowHistory(data);
     if (named) {
-      const id = coreNameWord(data.ids), name = preset?.().names[id];
+      const id = coreImageWord(data.ids, 'bootstrap name'), name = preset?.().names[id];
       if (name === undefined || name.length !== count) throw new Error('Invalid bootstrap name reference.');
       for (let j = 0; j < count; j++) previous[j] = name.charCodeAt(j);
     } else previous.set(data.take(count - prefix), prefix);
@@ -1182,8 +1240,10 @@ function le(w,t,e,tables){
   let group;
   function open() {
     if (!group || group.next === group.bounds.length) group = readCoreColumnGroup(wire);
+    const sparse = group.sparse[group.next / 2];
     const start = group.bounds[group.next++] - 1, end = group.bounds[group.next++];
-    const column = new RestoreColumn(group.bytes.subarray(start, end));
+    const bytes = group.bytes.subarray(start, end);
+    const column = new RestoreColumn(sparse ? unpackCoreColumn(group, bytes) : bytes);
     streams.push(column);
     return column;
   }

@@ -192,7 +192,11 @@ edge selects a short absolute or relative index. A vector record stores its
 length, element type and ordered references. Each explicit reference can be
 relative to the vector's own record ID, including references into other
 blocks of the unit. A consecutive in-block range can instead use a bounded
-interval. Grouped list and package records also omit repeated information. Bootstrap compiler
+interval. Within a block, a vector can repeat either of the two most recent
+explicit vector descriptions, including a description repeated this way.
+The decoder creates a distinct array with the same element type and edges.
+Explicitly encoded elements bound the total number of elements that can be
+copied. Grouped list and package records also omit repeated information. Bootstrap compiler
 records use the same codec. Initializer and creation entries in a native
 unit can share one Wasm module while retaining distinct function instances
 and their literal graphs. =compile-native-bundle= emits initializer closures.
@@ -1716,9 +1720,23 @@ result type. Complete instruction encodings identify shareable sites.
 The helper keeps the original cast and read order, preserving checked
 traps and mutable field reads.
 
+The stripped precompiled image also shares repeated calls whose trailing
+operands use identical constants, references or global reads. A typed helper
+takes the remaining operands, evaluates the shared suffix in its original
+order and tail-calls the original entry. The caller keeps
+its ordinary or tail call, and the target retains its result signature.
+Discovery respects the calling function's outlining policy and excludes
+protected entries. The pass charges the helper and its signature against
+the savings at its call sites.
+
 The compact pipeline combines an adjacent local null test, branch, and
 reread into a null branch that carries the reference on fallthrough.
 The branch depth and local assignment are preserved.
+In eligible precompiled image bodies, a pair of nested blocks that selects
+between two arms can become a typed Wasm =if= with the original join's
+results. The pass checks stack heights at the condition and arm exits,
+retains branch and catch destinations, and preserves operand evaluation
+order. Unknown stack effects or control paths leave the blocks in place.
 The host validates fallthrough simplifications with the original scopes
 in place. It then removes unused void wrappers and merges adjacent
 blocks with matching signatures, adjusting branch and catch depths.
@@ -2474,8 +2492,13 @@ can choose the next column by comparing the byte distribution at the end
 of the preceding column with distributions at the start of candidate
 columns. It samples at most 8 KiB at each end and bounds the number of
 candidates examined.
-A directory lists the logical column ordinal and byte length of each
-payload in physical order. The loader checks the group size, ordinal
+A directory lists the logical column ordinal, encoding and byte length of
+each payload in physical order. A column dominated by one byte can store
+its decoded length, that byte and the positions and values of the exceptions.
+The writer limits the total decoded size to twice the group's stored payload.
+The loader enforces that limit before allocation and checks that exceptions
+advance within the column and differ from its default byte.
+The loader checks the group size, ordinal
 uniqueness and range, and payload extents. It opens columns in their
 original logical order and requires every directory entry to be used.
 32-bit scalar words use successive differences. When the first field of
