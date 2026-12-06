@@ -72,8 +72,8 @@ const coreEdits = [
     "(defsystem \"lem-browser/core\"\n  :version \"2.3.0\""
   ],
   [
-    "               \"dexador\"\n",
-    "               \"quri\"\n"
+    "               \"usocket\"\n",
+    ""
   ],
   [
     "               \"cl-mustache\"\n",
@@ -81,10 +81,6 @@ const coreEdits = [
   ],
   [
     "               #+sbcl\n               sb-concurrency\n",
-    ""
-  ],
-  [
-    "               ;; Disabled for Nix build due to QL-DIST dependency\n               #-nix-build\n               \"lem-extension-manager\"\n",
     ""
   ],
   [
@@ -96,15 +92,7 @@ const coreEdits = [
     ""
   ],
   [
-    "                             (:file \"deepl\")\n",
-    ""
-  ],
-  [
     "                             (:file \"image-buffer\")",
-    ""
-  ],
-  [
-    "                             (:file \"extension-commands\" :if-feature :quicklisp)\n",
     ""
   ]
 ];
@@ -218,12 +206,6 @@ function patchSources(files, revision) {
      '   (syntax-table\n    :initform (fundamental-syntax-table)\n    :initarg :syntax-table\n    :accessor buffer-syntax-table\n    :type lem/buffer/syntax-table::syntax-table)']
   ]);
   // Resolve designators before checked slot initialization or assignment.
-  // Public UNMAP-FRAME returns the old frame and removes only its display key.
-  patch('/lem/src/frame.lisp', [
-    ['(defun unmap-frame (display)\n  (let ((frame (gethash display *display-frame-map*)))\n    (remhash display frame)\n    frame))',
-     '(defun unmap-frame (display)\n  (let ((frame (gethash display *display-frame-map*)))\n    (remhash display *display-frame-map*)\n    frame))']
-  ]);
-  // Resolve designators before checked slot initialization or assignment.
   patch('/lem/src/overlay.lisp', [
     [String.raw`(defmethod initialize-instance ((overlay overlay) &key &allow-other-keys)
   (let ((overlay (call-next-method)))
@@ -306,7 +288,7 @@ function patchSources(files, revision) {
         (when end-copy (delete-point end-copy))))))`]
   ]);
   const original = read('/lem/lem.asd');
-  const start = '(defsystem "lem/core"', end = '(defsystem "lem/extensions"';
+  const start = '(defsystem "lem/core"', end = '(defsystem "lem/extension-manager"';
   for (const anchor of [start, end]) if (original.split(anchor).length !== 2) fail('core system boundary changed');
   if (original.indexOf(start) >= original.indexOf(end)) fail('invalid core system boundaries');
   let core = original.slice(original.indexOf(start), original.indexOf(end));

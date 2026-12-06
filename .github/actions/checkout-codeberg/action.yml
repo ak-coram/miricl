@@ -27,7 +27,7 @@ runs:
         echo "pack=$RUNNER_TEMP/codeberg-$revision.pack" >> "$GITHUB_OUTPUT"
         echo "key=codeberg-pack-v1-${url#https://codeberg.org/}-$revision" >> "$GITHUB_OUTPUT"
     - name: Restore pinned Git objects
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       id: cache
       with:
         path: ${{ steps.pin.outputs.pack }}
@@ -67,7 +67,7 @@ runs:
         git submodule absorbgitdirs -- "$SUBMODULE"
     - name: Save pinned Git objects
       if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ steps.pin.outputs.pack }}
         key: ${{ steps.pin.outputs.key }}

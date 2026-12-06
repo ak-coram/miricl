@@ -10,6 +10,7 @@ test('browser source preparation preserves real sources and rejects unsafe input
   const asd = live.files.get('/lem/lem-browser.asd').toString();
   for (const system of ['core', 'lisp-syntax', 'buffer']) assert(asd.includes(`(defsystem "lem-browser/${system}"`));
   assert(asd.includes('               "quri"\n'));
+  assert(!asd.includes('"usocket"'));
   assert(!asd.includes('"dexador"'));
   const uriSources = ['quri/quri.asd', 'idna/idna.asd', 'cl-utilities/cl-utilities.asd',
                       'quri/data/effective_tld_names.dat'];
@@ -61,9 +62,7 @@ test('browser source preparation preserves real sources and rejects unsafe input
   assert.equal(live.files.get('/lem/src/buffer/internal/buffer.lisp').toString(),
     bufferSource.replace(bufferSyntaxSlot, qualifiedBufferSyntaxSlot));
   const frameSource = await fs.readFile(path.join(root, 'vendor/lem/src/frame.lisp'), 'utf8');
-  const oldUnmap = '(defun unmap-frame (display)\n  (let ((frame (gethash display *display-frame-map*)))\n    (remhash display frame)\n    frame))';
-  const newUnmap = oldUnmap.replace('(remhash display frame)', '(remhash display *display-frame-map*)');
-  assert.equal(live.files.get('/lem/src/frame.lisp').toString(), frameSource.replace(oldUnmap, newUnmap));
+  assert.equal(live.files.get('/lem/src/frame.lisp').toString(), frameSource);
   const overlaySource = await fs.readFile(path.join(root, 'vendor/lem/src/overlay.lisp'), 'utf8');
   const oldInitializer = String.raw`(defmethod initialize-instance ((overlay overlay) &key &allow-other-keys)
   (let ((overlay (call-next-method)))
@@ -170,9 +169,9 @@ test('browser source preparation preserves real sources and rejects unsafe input
     await fs.writeFile(asdPath, originalAsd.toString().replace('(defsystem "lem/core"', '(defsystem "changed"'));
     await assert.rejects(prepare(), /core system boundary changed/u);
     await fs.writeFile(asdPath, originalAsd);
-    const uriDependency = '               "dexador"\n';
-    for (const malformed of [originalAsd.toString().replace(uriDependency, ''),
-                             originalAsd.toString().replace(uriDependency, uriDependency.repeat(2))]) {
+    const socketDependency = '               "usocket"\n';
+    for (const malformed of [originalAsd.toString().replace(socketDependency, ''),
+                             originalAsd.toString().replace(socketDependency, socketDependency.repeat(2))]) {
       await fs.writeFile(asdPath, malformed);
       await assert.rejects(prepare(), /overlay anchor must occur exactly once/u);
     }
@@ -217,12 +216,6 @@ test('browser source preparation preserves real sources and rejects unsafe input
       await assert.rejects(prepare(), /overlay anchor must occur exactly once/u);
     }
     await fs.writeFile(bufferPath, bufferSource);
-    const framePath = path.join(workspace, 'vendor/lem/src/frame.lisp');
-    for (const malformed of [frameSource.replace(oldUnmap, ''), `${frameSource}\n${oldUnmap}\n`]) {
-      await fs.writeFile(framePath, malformed);
-      await assert.rejects(prepare(), /overlay anchor must occur exactly once/u);
-    }
-    await fs.writeFile(framePath, frameSource);
     const overlayPath = path.join(workspace, 'vendor/lem/src/overlay.lisp');
     for (const [anchor] of overlayChanges) {
       for (const malformed of [overlaySource.replace(anchor, ''), `${overlaySource}\n${anchor}\n`]) {

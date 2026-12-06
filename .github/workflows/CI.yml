@@ -22,10 +22,11 @@ jobs:
     name: Check compiler report and optimization catalog
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
+          check-latest: true
       - run: node tests/compiler-report.mjs
 
   host:
@@ -41,7 +42,7 @@ jobs:
         include:
           - {os: ubuntu-latest, lisp: sbcl-bin}
           - {os: ubuntu-latest, lisp: ecl/26.5.5}
-          - {os: ubuntu-latest, lisp: ccl-bin/1.13}
+          - {os: ubuntu-latest, lisp: ccl-bin/1.14}
           - {os: windows-latest, lisp: sbcl-bin}
           - {os: macos-latest, lisp: sbcl-bin}
     env:
@@ -51,7 +52,7 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: false
       # The host only needs ASDF; avoid application submodules on Windows.
@@ -76,7 +77,7 @@ jobs:
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: runtime
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout ASDF
         run: git submodule update --init --depth 1 -- vendor/asdf
       - uses: ./.github/actions/setup-miricl
@@ -90,7 +91,7 @@ jobs:
           ros -L sbcl-bin run -- --disable-debugger --load scripts/runtime-cache-host-inputs.lisp --quit
           node scripts/runtime-image-cache.mjs key
       - name: Cache complete matching runtime distribution
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: runtime-images
         with:
           path: |
@@ -132,7 +133,7 @@ jobs:
       - name: Compress runtime images for distribution
         run: |
           node scripts/wasm-size.mjs --write-compressed miricl.wasm miricl-interpreter.wasm miricl-cold.wasm miricl-repl.wasm miricl-asdf.wasm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: miricl-runtime
           path: |
@@ -146,19 +147,19 @@ jobs:
             miricl*.wasm.gz
             miricl*.wasm.br
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: miricl-interpreter
           path: miricl-interpreter.wasm
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: runtime-pages
           path: |
             miricl.html
             todo.html
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: build-support
           path: |
@@ -168,7 +169,7 @@ jobs:
             runtime/compress-images.mjs
             build/asdf/asdf.lisp
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compiler-statistics-runtime-attempt-${{ github.run_attempt }}
@@ -181,13 +182,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: false
       - name: Checkout Clysm sources
         run: git submodule update --init -- clysm/upstream
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Package and check browser-bootstrapped Clysm
@@ -199,7 +200,7 @@ jobs:
           node tests/browser-clysm.mjs build/clysm/site/index.html
       - name: Compress the Clysm source archive
         run: node scripts/wasm-size.mjs --write-compressed build/clysm/site/filesystem.bin.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: application-clysm
           path: build/clysm/site/
@@ -211,11 +212,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-miricl
         with:
           cli: 'true'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Check soundness beyond ANSI conformance
@@ -228,7 +229,7 @@ jobs:
         run: node tests/compiler-decisions.mjs miricl.wasm
       - name: Check Node and WASI implementation behavior
         run: node tests/implementation.mjs miricl.wasm miricl-repl.wasm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compiler-statistics-core-checks-attempt-${{ github.run_attempt }}
@@ -250,7 +251,7 @@ jobs:
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-${{ matrix.app }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout pinned application sources
         env:
           APPLICATION: ${{ matrix.app }}
@@ -286,10 +287,10 @@ jobs:
           cli: ${{ matrix.app == 'miriclj' && 'true' || 'false' }}
           native-tools: ${{ (matrix.app == 'maxima' || matrix.app == 'fricas' || matrix.app == 'lem' || matrix.app == 'ironclad') && 'true' || 'false' }}
           just: 'true'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: build-support
       - name: Package and test miriclj
@@ -301,7 +302,7 @@ jobs:
           just test-miriclj
       - name: Save miriclj suite accounting
         if: always() && matrix.app == 'miriclj'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: miriclj-conformance
           path: |
@@ -318,7 +319,7 @@ jobs:
           node tests/browser-game-of-life.mjs game-of-life/dev.html --dev
       - name: Cache native application image and compiled algebra
         if: matrix.app == 'maxima' || matrix.app == 'fricas'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: native
         with:
           path: |
@@ -329,7 +330,7 @@ jobs:
           key: ${{ matrix.app }}-native-v2-${{ runner.os }}-${{ hashFiles('miricl.wasm', '*.lisp', '*.asd', 'scripts/*.lisp', 'scripts/*.mjs', 'scripts/ports/*.lisp') }}-${{ hashFiles(format('vendor/{0}/**', matrix.app)) }}
       - name: Cache native McCLIM image
         if: matrix.app == 'mcclim'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: mcclim-image
         with:
           path: build/mcclim/miricl-mcclim.wasm
@@ -354,7 +355,7 @@ jobs:
           node lem/image.mjs miricl.wasm miricl-asdf.wasm build/lem/miricl-lem.wasm --prepare-only
       - name: Cache guest-compiled LEM image
         if: matrix.app == 'lem'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: lem-image
         with:
           path: |
@@ -375,7 +376,7 @@ jobs:
         run: node scripts/build-ironclad.mjs miricl.wasm build/ironclad/site
       - name: Cache upstream FriCAS bootstrap
         if: matrix.app == 'fricas'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/fricas/native
           key: fricas-bootstrap-v1-${{ runner.os }}-${{ hashFiles('vendor/fricas/**', 'scripts/prepare-fricas.mjs', 'scripts/fricas-files.mjs') }}
@@ -438,7 +439,7 @@ jobs:
               node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
               ;;
           esac
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.app == 'game-of-life'
         with:
           name: application-game-of-life
@@ -452,13 +453,13 @@ jobs:
             game-of-life/build/game-of-life.wasm.gz
             game-of-life/build/game-of-life.wasm.br
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.app != 'game-of-life'
         with:
           name: application-${{ matrix.app }}
           path: build/${{ matrix.app }}/site/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.app != 'game-of-life'
         with:
           name: ${{ matrix.app }}-results
@@ -473,7 +474,7 @@ jobs:
             build/${{ matrix.app }}/browser/
             build/${{ matrix.app }}/*.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.app == 'miriclj'
         with:
           name: miriclj-wasm
@@ -488,7 +489,7 @@ jobs:
         env:
           NATIVE_CACHE_HIT: ${{ matrix.app == 'mcclim' && steps.mcclim-image.outputs.cache-hit || steps.native.outputs.cache-hit }}
         run: node scripts/write-compilation-coverage.mjs '${{ matrix.app }}' "$NATIVE_CACHE_HIT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compiler-statistics-${{ matrix.app }}-attempt-${{ github.run_attempt }}
@@ -505,11 +506,11 @@ jobs:
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-acl2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout ACL2 and its books
         run: git submodule update --init --depth 1 -- vendor/acl2
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Identify pinned ACL2 sources
@@ -517,7 +518,7 @@ jobs:
         run: echo "revision=$(git -C vendor/acl2 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Cache native ACL2 core and build input
         id: core
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             build/acl2/acl2.wasm
@@ -561,12 +562,12 @@ jobs:
         run: |
           node scripts/wasm-size.mjs --write-compressed build/acl2/site/acl2-image.wasm.gz build/acl2/books/filesystem.bin.gz
           cp build/acl2/books/filesystem.bin.br build/acl2/site/books/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: application-acl2
           path: build/acl2/site/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: acl2-math-books
           path: |
@@ -574,7 +575,7 @@ jobs:
             build/acl2/books/filesystem.bin.gz
             build/acl2/books/filesystem.bin.br
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: acl2-build-results
@@ -593,7 +594,7 @@ jobs:
         env:
           NATIVE_CACHE_HIT: ${{ steps.core.outputs.cache-hit }}
         run: node scripts/write-compilation-coverage.mjs acl2 "$NATIVE_CACHE_HIT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compiler-statistics-acl2-attempt-${{ github.run_attempt }}
@@ -610,18 +611,18 @@ jobs:
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-coalton
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout Coalton
         run: git submodule update --init --depth 1 -- vendor/coalton
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Identify pinned Coalton sources
         id: source
         run: echo "revision=$(git -C vendor/coalton rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Cache pinned dependency checkouts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/coalton/deps
           key: coalton-dependencies-v1-${{ runner.os }}-${{ hashFiles('coalton/dependencies.json', 'scripts/prepare-coalton.mjs') }}
@@ -632,7 +633,7 @@ jobs:
           node tests/coalton-examples.mjs
       - name: Cache native Coalton compiler and standard library
         id: core
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             build/coalton/coalton.wasm
@@ -650,7 +651,7 @@ jobs:
           MIRICL_COALTON_BOOTSTRAP=build/coalton/bootstrap/compiler.wasm node scripts/optimize-coalton.mjs miricl.wasm
       - name: Cache initialized Coalton snapshot
         id: snapshot
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             build/coalton/coalton-image.wasm
@@ -667,12 +668,12 @@ jobs:
           node tests/browser-coalton.mjs build/coalton/site
       - name: Compress the initialized Coalton image
         run: node scripts/wasm-size.mjs --write-compressed build/coalton/site/coalton-image.wasm.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: application-coalton
           path: build/coalton/site/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coalton-build-results
@@ -688,7 +689,7 @@ jobs:
             build/coalton/site/browser-test.json
             build/coalton/site/preview-*.png
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: coalton-reproduction
@@ -703,7 +704,7 @@ jobs:
         env:
           NATIVE_CACHE_HIT: ${{ steps.core.outputs.cache-hit }}
         run: node scripts/write-compilation-coverage.mjs coalton "$NATIVE_CACHE_HIT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compiler-statistics-coalton-attempt-${{ github.run_attempt }}
@@ -722,13 +723,13 @@ jobs:
           - {mode: interpreter, report: ansi-full-results, page: ansi-results}
           - {mode: compiler, report: ansi-compiler-results, page: ansi-compiler-results}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout the upstream ANSI suite
         run: git submodule update --init --depth 1 -- tests/ansi-test
       - uses: ./.github/actions/setup-miricl
         with:
           native-tools: 'true'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Selected ANSI tests (blocking)
@@ -752,7 +753,7 @@ jobs:
         run: |
           node scripts/build-ansi-html.mjs '${{ matrix.report }}.json' '${{ matrix.page }}.html'
           node scripts/check-ansi-results.mjs '${{ matrix.report }}.json'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ansi-${{ matrix.mode }}
@@ -767,13 +768,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Checkout the upstream ANSI suite
         run: git submodule update --init -- tests/ansi-test
       - uses: ./.github/actions/setup-miricl
         with:
           cli: 'true'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - name: Run the full ANSI suite in Wasmtime
@@ -785,7 +786,7 @@ jobs:
     if: always() && !cancelled() && needs.ansi.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: ansi-*
           merge-multiple: true
@@ -796,7 +797,7 @@ jobs:
           test -s reports/ansi-compiler-results.json
           test -s reports/ansi-results.html
           test -s reports/ansi-compiler-results.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ansi-results
           path: reports/
@@ -808,57 +809,58 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - uses: actions/download-artifact@v4
+          check-latest: true
+      - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: runtime-pages
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-game-of-life
           path: game-of-life/build
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-maxima
           path: build/maxima/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-fricas
           path: build/fricas/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-acl2
           path: build/acl2/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-coalton
           path: build/coalton/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-miriclj
           path: build/miriclj/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-clysm
           path: build/clysm/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-mcclim
           path: build/mcclim/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-lem
           path: build/lem/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: application-ironclad
           path: build/ironclad/site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: acl2-math-books
           path: build/acl2/books
@@ -879,7 +881,7 @@ jobs:
           cp -R build/lem/site public/lem
           cp -R build/ironclad/site public/ironclad
           node scripts/build-size-html.mjs --published-payloads --site-layout . public/image-sizes.html index.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: miricl-browser-examples
           path: public/
@@ -895,18 +897,19 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - uses: actions/download-artifact@v4
+          check-latest: true
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: compiler-statistics-*
           merge-multiple: true
           path: build/compiler-report-input
       - name: Record all CI job outcomes
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         continue-on-error: true
         with:
           script: |
@@ -926,7 +929,7 @@ jobs:
           test -s build/compiler-report/compiler-statistics.html
           test -s build/compiler-report/compiler-statistics.json
       - name: Upload compiler report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compiler-statistics
           path: |
@@ -935,7 +938,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
       - name: Upload compiler report diagnostics
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: failure() && !cancelled()
         with:
           name: compiler-report-diagnostics-attempt-${{ github.run_attempt }}

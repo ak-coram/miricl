@@ -114,11 +114,6 @@ against its owning superproject's Gitlink and =.gitmodules= entry, rejects dirty
 checkouts, unsafe paths, symlinks and excessive inputs, and applies small patches
 with exact anchors. ASDF definitions own dependency resolution.
 
-The frame overlay corrects =UNMAP-FRAME='s =REMHASH= table argument. The public
-function still returns the original frame, returns =NIL= for an absent mapping
-and preserves other displays. It does not alter Common Lisp hash-table behavior
-or rely on private frame-map mutation in the frontend.
-
 The STR overlay replaces its optional Ideographic Space and No-break Space
 reader aliases with the corresponding Unicode =CODE-CHAR= forms. It preserves
 the source's implementation branches and whitespace bag; it does not install
@@ -318,8 +313,8 @@ Unused TCP port probing, optional DeepL translation, the Mustache image wrapper
 and Quicklisp extension installation are excluded. Other core commands remain
 selected, including operations needing actual browser adapters.
 
-The browser core replaces Dexador with a direct dependency on the real QURI
-URI library. Its ASDF graph loads IDNA and CL-UTILITIES alongside the existing
+The browser core uses upstream’s direct QURI dependency for URI handling.
+Its ASDF graph loads IDNA and CL-UTILITIES alongside the existing
 Babel, Alexandria and Split Sequence sources. CL-UTILITIES uses the Publitechs
 Git mirror of the official tarball/CVS project; its portable source matches
 release 1.2.4, with SBCL-specific loading and feature-guard changes. QURI's

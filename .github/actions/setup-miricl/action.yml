@@ -43,9 +43,10 @@ runs:
         git -C vendor/asdf restore --worktree -- test
         ros --eval '(ql-dist:install-dist "http://dist.ultralisp.org/" :prompt nil)' --eval '(uiop:quit)'
     - if: inputs.node == 'true'
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '26'
+        check-latest: true
     - if: inputs.just == 'true'
       uses: extractions/setup-just@v4
     - if: inputs.native-tools == 'true'
