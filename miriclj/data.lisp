@@ -147,6 +147,11 @@
 
 (defstruct (collection (:constructor %collection (kind storage &optional meta)))
   kind storage meta)
+(defstruct (reference-array (:constructor make-reference-array (component elements)))
+  component elements)
+
+(defun array-elements (value)
+  (if (reference-array-p value) (reference-array-elements value) value))
 (defstruct (ordered-collection (:include collection)
                                (:constructor %ordered-collection (kind storage meta comparator)))
   comparator)
@@ -291,6 +296,7 @@
             (setf (deferred-sequence-value state) (invoke-value (deferred-sequence-thunk state))
                   (deferred-sequence-thunk state) nil))
           (setf value (deferred-sequence-value state)))
+  (setf value (array-elements value))
   (cond ((null value) nil)
         ((kindp value :seq) value)
         ((kindp value :list) (when (collection-storage value) value))
@@ -331,6 +337,7 @@
         while cursor collect (seq-first cursor)))
 
 (defun value-count (value)
+  (setf value (array-elements value))
   (cond ((null value) 0)
         ((clj-string-p value) (text-length value))
         ((vectorp value) (length value))
@@ -532,6 +539,7 @@
          (operate))))
 
 (defun value-lookup (value key)
+  (setf value (array-elements value))
   (cond ((clj-transient-p value) (transient-lookup value key))
         ((kindp value :map)
          (let ((storage (collection-storage value)))
@@ -937,6 +945,7 @@
                        remaining))))
 
 (defun object-array-from (value)
+  (setf value (array-elements value))
   (if (typep value 'simple-vector)
       value
       (let ((items (data-items value)))
@@ -1066,6 +1075,7 @@
   (and x (checked-number x)))
 
 (defun checked-nth (value n &optional (default nil supplied))
+  (setf value (array-elements value))
   (setf n (checked-int-argument n))
   (cond ((null value) default)
         ((clj-matcher-p value) (regex-group-at value n default supplied))
@@ -1129,6 +1139,7 @@
       finally (return v))))
 (defcore "assoc" (3 nil) (&rest args) (apply #'value-assoc args))
 (defcore "contains?" (2 2) (v k)
+  (setf v (array-elements v))
   (unless (or (null v) (vectorp v) (unit-string-p v) (map-value-p v) (kindp v :set) (kindp v :vector)
               (clj-transient-p v))
     (raise-clj :type "contains? requires an associative or indexed value"))
@@ -1141,7 +1152,7 @@
 (defcore "seq" (1 1) (v) (seq-value v))
 (defcore "seq?" (1 1) (v) (clj-bool (or (kindp v :list) (kindp v :seq))))
 (defcore "seqable?" (1 1) (v)
-  (clj-bool (or (null v) (collection-p v) (vectorp v) (unit-string-p v) (record-value-p v)
+  (clj-bool (or (null v) (collection-p v) (vectorp (array-elements v)) (unit-string-p v) (record-value-p v)
                 (implements-owner-p v "clojure.lang.Seqable"))))
 (defcore "sequential?" (1 1) (v) (clj-bool (seq-value-p v)))
 (defcore "counted?" (1 1) (v)
@@ -1163,8 +1174,9 @@
         (end (if (cdr args) (second args) (first args)))
         (step (if (cddr args) (third args) 1)))
     (or (range-sequence start end step) *empty-list*)))
-(defcore "to-array" (1 1) (v) (object-array-from v))
+(defcore "to-array" (1 1) (v) (if (reference-array-p v) v (object-array-from v)))
 (defcore "object-array" (1 1) (v)
+  (setf v (array-elements v))
   (if (clj-number-p v)
       (let ((size (number-int-value v)))
         (unless (<= 0 size (1- array-dimension-limit)) (raise-clj :bounds "Invalid array size ~D" size))
@@ -1182,6 +1194,7 @@
 (defcore "vector" (0 nil) (&rest args) (vector-value args))
 (defcore "vector?" (1 1) (v) (clj-bool (kindp v :vector)))
 (defcore "vec" (1 1) (v)
+  (setf v (array-elements v))
   (cond ((map-entry-p v) (%collection :vector (collection-storage v)))
         ((kindp v :vector) (if (value-meta v) (with-value-meta v nil) v))
         ;; Object arrays can back a vector directly. Persistent updates copy
@@ -1397,6 +1410,9 @@
 (defcore "any?" (1 1) (v) (declare (ignore v)) t)
 (defcore "symbol" (1 2) (value &optional (name nil supplied))
   (construct-name :symbol value name supplied))
+(defcore "gensym" (0 1) (&optional (prefix "G__"))
+  (unless (stringp prefix) (raise-clj :type "Expected a symbol prefix string"))
+  (binding-temp prefix))
 (defcore "keyword" (1 2) (value &optional (name nil supplied))
   (construct-name :keyword value name supplied))
 (defcore "name" (1 1) (v)

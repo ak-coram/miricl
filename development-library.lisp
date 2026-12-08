@@ -1207,8 +1207,8 @@
             (list '%restore-saved-slots (list 'quote object)
               (list 'quote (nreverse names)) (list 'quote (nreverse values)) bound))))
 
-(defun lisp-implementation-type () "Miricl")
-(defun lisp-implementation-version () nil)
+(defun lisp-implementation-type () "miricl")
+;; LISP-IMPLEMENTATION-VERSION is generated when the runtime image is built.
 (defun software-type () "WebAssembly")
 (defun software-version () nil)
 ;; The portable image has no host hardware or installation metadata.

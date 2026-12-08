@@ -65,6 +65,8 @@ jobs:
           c-api: 'true'
           node: 'false'
       - name: Compile and load the bootstrap system
+        env:
+          MIRICL_TEST_CLEAN_REVISION: ${{ github.sha }}
         run: ros -L "$LISP" --load scripts/check-host-compilation.lisp
 
   runtime:
@@ -114,6 +116,7 @@ jobs:
         run: |
           # Preserve the interpreted guest bootstrap and native compiler stages.
           ros -L sbcl-bin run -- --disable-debugger --load scripts/build-wasm.lisp --quit
+          node tests/build-identity.mjs "$GITHUB_SHA" miricl-interpreter.wasm miricl.wasm
           node scripts/build-asdf.mjs build/asdf miricl.wasm miricl-asdf.wasm
           node scripts/runtime-image-cache.mjs record
       - name: Validate cached artifacts and regenerate current standalone pages

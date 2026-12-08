@@ -160,6 +160,13 @@
        (apply (lambda ,parameters ,@body) args))))
 
 (define-string-var "reverse" (1 1) (s) (reverse-text s))
+(define-string-var "trim" (1 1) (s)
+  (let* ((units (text-units (require-text s)))
+         (start (position-if-not #'java-whitespace-p units)))
+    (if start
+        (text-from-units (subseq units start
+                           (1+ (position-if-not #'java-whitespace-p units :from-end t))))
+        "")))
 (define-string-var "split-lines" (1 1) (s) (split-text-lines s))
 (define-string-var "escape" (2 2) (s cmap) (escape-text s cmap))
 (define-string-var "join" (1 2) (&rest args) (apply #'join-text args))

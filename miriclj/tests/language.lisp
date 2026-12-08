@@ -1,5 +1,41 @@
 (in-package :miriclj)
 
+(defun check-disassembly (mode)
+  (flet ((evaluate (source) (eval-source source :mode mode :file "disassembly-check"))
+         (listing (worker)
+           (string-trim '(#\Newline #\Return)
+                        (with-output-to-string (*standard-output*) (cl:disassemble worker)))))
+    (let* ((var (evaluate "(def ^:dynamic *inspect-fn*
+                             (let [v 41] (fn ([x] v) ([x & xs] xs))))"))
+           (function (var-value var))
+           (fixed (listing (cdr (assoc 1 (clj-function-fixed function)))))
+           (variadic (listing (clj-function-variadic function)))
+           (all (evaluate "(with-out-str (disassemble #'*inspect-fn*))"))
+           (one (evaluate "(with-out-str (clojure.core/disassemble *inspect-fn* 1))"))
+           (many (evaluate "(with-out-str (disassemble #'*inspect-fn* 8))")))
+      (assert (null (evaluate "(resolve 'miriclj.repl/disassemble)")))
+      (assert (and (plusp (length fixed)) (plusp (length variadic)) (not (equal fixed variadic))))
+      (assert (and (search fixed all) (search variadic all)))
+      (assert (and (search fixed one) (not (search variadic one))))
+      (assert (and (search variadic many) (not (search fixed many))))
+      (let ((builtin (listing (evaluate "newline"))))
+        (assert (and (plusp (length builtin))
+                     (search builtin (evaluate "(with-out-str (disassemble #'newline))")))))
+      (assert (eq t (evaluate "(binding [*inspect-fn* (fn [] 0)]
+                                (let [result (atom :pending)
+                                      text (with-out-str
+                                             (reset! result (disassemble #'*inspect-fn* 0)))]
+                                  (and (nil? @result) (pos? (count text)))))")))
+      (dolist (source '("(disassemble *inspect-fn* 0)"
+                        "(disassemble *inspect-fn* -1)"
+                        "(disassemble *inspect-fn* nil)"
+                        "(disassemble :k)"
+                        "(disassemble newline 0)"
+                        "(disassemble)"
+                        "(disassemble *inspect-fn* 1 2)"))
+        (assert (handler-case (progn (evaluate source) nil) (clj-error () t))))
+      (assert (= 41 (evaluate "(*inspect-fn* 1)"))))))
+
 (defun check-language (mode)
   (labels ((evaluate (source) (eval-source source :mode mode :file "language-check"))
            (check (source expected)
@@ -10,6 +46,7 @@
              (unless (handler-case (progn (evaluate source) nil) (error () t))
                (error "~A accepted ~A" mode source))
              (check "(inc 2)" "3")))
+    (check-disassembly mode)
     (check "(if false 1 (if nil 2 (if [] 3 4)))" "3")
     (check "(let [a 2 f (fn [x] (+ a x)) a 10] (f 3))" "5")
     (check "((fn [x x] (if (zero? x) x (recur 42 (dec x)))) 10 2)" "0")

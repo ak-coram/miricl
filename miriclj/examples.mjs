@@ -23,6 +23,8 @@ export const examples = [
     note: 'The trace records source and value. Compare its stock update with the final inventory.'},
   {id: 'interval', file: 'examples/interval.clj', category: 'Protocols and types', title: 'Use a time window as a predicate', manual: 'datatypes',
     note: 'Move the closing tick to 15 and compare the width with the events admitted at either boundary.'},
+  {id: 'braking', file: 'examples/braking.clj', category: 'HIR and native disassembly', title: 'Inspect a train’s stopping distance', manual: 'metadata',
+    note: 'Compare the HIR and Wasm listings for the same calculation. Change the speed from 20 to 30 m/s and re-evaluate. The reaction distance grows with speed and the braking distance grows with its square.'},
   {id: 'greenhouse', file: 'examples/greenhouse.clj', category: 'Green threads', title: 'Fan out a sensor batch', manual: 'agents#_futures',
     note: 'Two futures wait for the same promise. Edit the delivered batch and compare the minimum, maximum and spread.'},
   {id: 'query', file: 'examples/query.clj', category: 'JavaScript interop', title: 'Edit a map link with the host URL API', manual: 'java_interop',

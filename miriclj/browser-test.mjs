@@ -150,6 +150,13 @@ try {
     await selectExample(id);
     assert.equal(await submit(), value, id);
   }
+  await selectExample('braking');
+  const braking = await js(byId('source') + '.value');
+  assert.equal(await submit(), '[65.0 65.0]');
+  const brakingOutput = await js("document.querySelector('#history li:last-child').textContent");
+  assert.match(brakingOutput, /HIR function/i);
+  assert.match(brakingOutput, /Wasm instructions/i);
+  assert.equal(await submit(braking.replace(':speed 20', ':speed 30')), '[127.5 127.5]');
   await selectExample('invoice');
   await click('evaluate');
   await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);

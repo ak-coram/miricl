@@ -9,6 +9,37 @@
           ((and (streamp out) (open-stream-p out) (output-stream-p out)) out)
           (t (raise-clj :io "*out* requires an open character output stream")))))
 
+(defcore "disassemble" (1 2) (value &optional (argument-count nil supplied))
+  (when (and supplied (not (and (clj-integer-p argument-count)
+                                (>= (integer-magnitude argument-count) 0))))
+    (raise-clj :argument "disassemble requires a nonnegative integer argument count"))
+  (let ((function (if (clj-var-p value) (var-value value) value))
+        (*standard-output* (clj-output-stream)))
+    (cond
+      ((clj-function-p function)
+       (let ((fixed (clj-function-fixed function))
+             (variadic (clj-function-variadic function))
+             (limit (clj-function-limit function)))
+         (flet ((show (worker arity suffix)
+                  (format t "~&; Arity ~D~A~%" arity suffix)
+                  (cl:disassemble worker)))
+           (if supplied
+               (let* ((count (integer-magnitude argument-count)) (entry (assoc count fixed)))
+                 (cond (entry (show (cdr entry) count ""))
+                       ((and variadic (>= count limit)) (show variadic limit "+"))
+                       (t (raise-clj :arity "~A has no arity accepting ~D arguments"
+                                     (or (clj-function-name function) "Function") count))))
+               (progn
+                 (dolist (entry (reverse fixed)) (show (cdr entry) (car entry) ""))
+                 (when variadic (show variadic limit "+")))))))
+      ((and (functionp function) (not (implements-owner-p function "clojure.lang.IFn")))
+       (when supplied (raise-clj :argument "This function has no Clojure arity information"))
+       (cl:disassemble function))
+      ((unbound-root-p function)
+       (raise-clj :unbound-var "Cannot disassemble unbound Var ~A" (unbound-root-qualified-name function)))
+      (t (raise-clj :type "disassemble expects a function or a Var containing a function"))))
+  nil)
+
 (defun write-output-text (text stream)
   (cond ((stringp text) (write-string text stream))
         ((assoc stream *output-captures*)

@@ -7,7 +7,7 @@ import path from 'node:path';
 import {discoverSuite, namespaceInventory, referenceProjection} from './suite-inventory.mjs';
 
 const upstream = new URL('../upstream/', import.meta.url);
-const pinned = '5d1b6e6d32f0b322eb499859fdecd41eeb768980';
+const pinned = 'a35b0c111adcb96126cfd868624ee23b5cc4726d';
 const portability = 'clojure.core-test.portability';
 
 const siteKey = ({line, column, name}) => `${line}:${column} ${name}`;

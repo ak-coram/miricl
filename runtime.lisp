@@ -67,14 +67,26 @@
             (accessor 2 '$clos-name-data
                       (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*) t)))))
 
+(defun build-revision (directory)
+  ;; Pin .git so a source snapshot cannot inherit an enclosing checkout's revision.
+  (flet ((git (&rest arguments)
+           (uiop:run-program (list* "git" "-C" (uiop:native-namestring directory)
+                                    "--git-dir=.git" "--work-tree=." arguments)
+                             :output :string :error-output nil)))
+    (ignore-errors
+      (when (zerop (length (git "status" "--porcelain=v1" "--untracked-files=normal"
+                                "--ignore-submodules=none")))
+        (string-right-trim '(#\Return #\Newline) (git "rev-parse" "--verify" "HEAD"))))))
+
 (defun interpreter-wat (&key wasi (compiler t))
   (let* ((*include-compiler* compiler) (*source-bootstrap-p* t)
          (*native-compiler-image* (and compiler *native-compiler-image*))
-         (*clos-library* (if compiler
-                             (if *native-compiler-image*
-                                 (compact-bootstrap-package-forms *clos-library*)
-                                 *clos-library*)
-                             *interpreter-library*))
+         (library (cond ((not compiler) *interpreter-library*)
+                        (*native-compiler-image* (compact-bootstrap-package-forms *clos-library*))
+                        (t *clos-library*)))
+         (*clos-library* (append library
+                           (list `(defun lisp-implementation-version ()
+                                    ,(build-revision (asdf:system-source-directory :miricl))))))
          (*clos-library-symbols* (if compiler *clos-library-symbols* (clos-library-symbols *clos-library*)))
          (*compile-evaluations-default* (and *native-compiler-image* (not wasi) t))
          (libraries (list (list *loop-library* *loop-library-symbols* 25 *loop-library-symbols*)

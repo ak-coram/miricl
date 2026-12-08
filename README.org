@@ -84,6 +84,16 @@ to enable it for subsequent definitions in that namespace. Set
 At a stop, select a Clojure frame and enter an expression such as
 =(get prices sku)= to evaluate it with that frame's locals and namespace.
 
+The miriclj extension =clojure.core/disassemble= prints the executable
+code for every arity of a Clojure function. Pass a Var, as in
+=(disassemble #'unit-price)=, or pass a closure
+directly. An argument count, as in =(disassemble unit-price 2)=,
+selects the worker a call with that many arguments would run. A heading
+such as =Arity 2+= identifies a variadic worker. Built-in functions backed
+by a single Common Lisp entry support the one-argument form. The listing
+uses the current =*out*= and the function returns =nil=, so
+=(with-out-str (disassemble unit-price))= captures the text.
+
 In miriclj, an operation can offer a Common Lisp restart and leave the
 recovery decision to its caller. Here the price lookup offers to use a
 replacement price. The caller supplies one for a cable and continues

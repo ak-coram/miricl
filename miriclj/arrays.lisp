@@ -78,25 +78,67 @@
 (define-primitive-array "char-array" (unsigned-byte 16))
 (define-primitive-array "boolean-array" bit)
 
+(defun checked-reference-element (component value)
+  (unless (or (clj-nil-p value) (builtin-instance-p component value))
+    (raise-clj :type "Array element is incompatible with ~A" component))
+  value)
+
+(defparameter *primitive-component-types*
+  '((:primitive-boolean . bit) (:primitive-char . (unsigned-byte 16))
+    (:primitive-byte . (signed-byte 8)) (:primitive-short . (signed-byte 16))
+    (:primitive-int . (signed-byte 32)) (:primitive-long . (signed-byte 64))
+    (:primitive-float . single-float) (:primitive-double . double-float)))
+
+(defun into-primitive-element (type value)
+  (cond ((or (equal type '(signed-byte 64)) (eq type 'double-float))
+         ;; Reflective stores into long[] and double[] permit unboxing and widening.
+         (when (clj-character-p value) (setf value (clj-character-code value)))
+         (unless (or (integerp value) (and (eq type 'double-float) (floatp value)))
+           (raise-clj :type "Incompatible primitive array element"))
+         (primitive-array-value type value))
+        ((and (consp type) (eq (car type) 'signed-byte))
+         (let ((bound (ash 1 (1- (second type)))))
+           (checked-fixed-integer value (- bound) (1- bound) t)))
+        ((equal type '(unsigned-byte 16))
+         (clj-character-code (funcall (core-function "char") value)))
+        ((eq type 'single-float) (funcall (core-function "float") value))
+        (t (primitive-array-value type value))))
+
+(defcore "into-array" (1 2) (type-or-seq &optional (source nil supplied))
+  (let* ((items (data-items (if supplied source type-or-seq)))
+         (component (if supplied type-or-seq (or (language-class (first items)) :object-class)))
+         (primitive (cdr (assoc component *primitive-component-types*))))
+    (cond (primitive
+           (make-array (length items) :element-type primitive :initial-contents
+                       (mapcar (lambda (item) (into-primitive-element primitive item)) items)))
+          ((eq component :object-class) (coerce items 'simple-vector))
+          ((language-class-p component)
+           (dolist (item items) (checked-reference-element component item))
+           (make-reference-array component (coerce items 'simple-vector)))
+          (t (raise-clj :type "Expected an array component class")))))
+
 (defun require-language-array (object)
+  (setf object (array-elements object))
   (unless (and (vectorp object) (not (stringp object)))
     (raise-clj :type "Expected an array"))
   object)
 
 (defun checked-array-index (array index)
-  (require-language-array array)
   (let ((n (checked-int-argument index)))
     (unless (< -1 n (length array)) (raise-clj :bounds "Invalid array index ~D" n))
     n))
 
 (defun indexed-get (object index)
   (if (and (js:available-p) (js:valuep object)) (foreign-get object index)
-      (array-language-value object (checked-array-index object index))))
+      (let ((array (require-language-array object)))
+        (array-language-value array (checked-array-index array index)))))
 
 (defun indexed-set (object index value)
   (if (and (js:available-p) (js:valuep object)) (foreign-set object index value)
-      (let ((i (checked-array-index object index)))
-        (setf (aref object i) (primitive-array-value (array-element-type object) value))
+      (let* ((array (require-language-array object)) (i (checked-array-index array index)))
+        (setf (aref array i)
+              (if (reference-array-p object) (checked-reference-element (reference-array-component object) value)
+                  (primitive-array-value (array-element-type array) value)))
         value)))
 
 (defcore "aget" (2 nil) (array index &rest indices)
@@ -111,4 +153,6 @@
   (if (and (js:available-p) (js:valuep array)) (foreign-get array "length")
       (length (require-language-array array))))
 
-(defcore "aclone" (1 1) (array) (copy-seq (require-language-array array)))
+(defcore "aclone" (1 1) (array)
+  (let ((copy (copy-seq (require-language-array array))))
+    (if (reference-array-p array) (make-reference-array (reference-array-component array) copy) copy)))
