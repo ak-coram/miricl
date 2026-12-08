@@ -151,3 +151,15 @@
 [submodule "benchmarks/the-cost-of-nothing"]
 	path = benchmarks/the-cost-of-nothing
 	url = https://github.com/marcoheisig/the-cost-of-nothing
+[submodule "miriclj/benchmarks/let-go"]
+	path = miriclj/benchmarks/let-go
+	url = https://github.com/nooga/let-go.git
+[submodule "miriclj/benchmarks/clojure-benchmarks"]
+	path = miriclj/benchmarks/clojure-benchmarks
+	url = https://github.com/jafingerhut/clojure-benchmarks.git
+[submodule "miriclj/benchmarks/clojurescript"]
+	path = miriclj/benchmarks/clojurescript
+	url = https://github.com/clojure/clojurescript.git
+[submodule "miriclj/benchmarks/test.benchmark"]
+	path = miriclj/benchmarks/test.benchmark
+	url = https://github.com/clojure/test.benchmark.git

@@ -10,9 +10,10 @@
 
 (defun array-language-seq (array index)
   (when (< index (length array))
-    (sequence-node (lambda () (array-language-value array index))
-                   (lambda () (array-language-seq array (1+ index)))
-                   (- (length array) index))))
+    (let ((remaining (- (length array) index)))
+      (sequence-position remaining
+        (array-language-value array index)
+        (array-language-seq array (1+ index))))))
 
 (defun array-long-value (value)
   (checked-number value)

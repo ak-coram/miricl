@@ -518,7 +518,11 @@ as its sole use. Debug sites and captured landings retain conservative demand.
 The refinement leaves early opcode selection and callee result protocols
 intact, so newly projected calls use the applicable ordinary call transport.
 Exact-count proofs distinguish zero values from one NIL and can
-select component locals or typed Wasm results for supported tuples. The
+select component locals or typed Wasm results for supported tuples.
+At DEBUG 2 and above, local joins can carry explicit groups of two through
+eight values in component locals. Every incoming group must have the same
+proven width. Calls supply no count facts in this mode. Full-group users
+receive the complete group, and captured nonlocal landings retain packets. The
 ordinary adapters preserve zero, secondary and overflow values across
 calls, callbacks, and cleanup. FTYPE and primary demand supply no exact
 count proof. Tuple transport and frame omission require independent
@@ -2061,10 +2065,11 @@ instance. A parent copier checks membership and preserves the actual
 class and its descendant bindings. Typed copiers check the declared
 representation and use COPY-SEQ on the supplied sequence.
 
-Generated unary predicates and ordinary copiers retain their application
-frame on fixed native calls. Active scheduling or debugger evaluation
-uses ordinary application so pending interrupts can change the receiver
-before the predicate or copier observes it.
+Fixed native calls to generated structure predicates, ordinary copiers and
+COPY-STRUCTURE pass the receiver directly into the application frame when
+the application checkpoint can proceed without service. Debugger evaluation
+or a checkpoint requiring service uses ordinary application, which observes
+the live callable and receiver after the checkpoint.
 
 Fixed native calls keep both the call and application checkpoints. After
 both checkpoints, a canonical builtin with admitted scalar operands
@@ -2313,13 +2318,16 @@ pairs, one control byte per slot, and full placement digests in an
 unboxed fixnum array. Control 0 marks an empty slot, 1 marks a tombstone,
 and 2 through 129 encode seven hash bits. Low hash bits select the
 initial slot and a linear probe wraps at capacity. General probing compares
-keys whose fingerprint and full digest match. A built-in EQ lookup with
-one backing can resolve a live home slot by reference identity. EQUAL
-can also resolve it when a bounded walk completes the placement digest
-of a proper list of identity atoms and both spines have identical elements.
-A collision or tombstone continues through general probing.
-A probe remembers the first tombstone and continues checking for an
-equivalent key. An empty slot ends the search.
+keys whose fingerprint and full digest match. Insertion remembers the first
+tombstone while searching for an equivalent key. An empty slot ends the search.
+
+With one backing and the built-in hash function, an EQ lookup compares
+live keys by identity for up to eight slots starting at the home slot.
+EQL, EQUAL and EQUALP use the same probe for symbol keys, including NIL.
+The probe skips tombstones. If it reaches its bound, general probing
+restarts at the home slot with its usual checkpoints. EQUAL can also
+resolve a proper list of identity atoms at its home slot when a bounded
+walk completes its placement digest and both spines have identical elements.
 
 The owner tracks live and occupied counts, with tombstones included in
 occupancy. When a distinct insertion needs a new empty slot at the

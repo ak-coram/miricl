@@ -63,9 +63,10 @@
   (let ((units (text-units text)))
     (labels ((step-at (index)
                (when (< index (length units))
-                 (sequence-node (lambda () (code-unit-character (aref units index)))
-                                (lambda () (step-at (1+ index)))
-                                (- (length units) index)))))
+                 (let ((remaining (- (length units) index)))
+                   (sequence-position remaining
+                     (code-unit-character (aref units index))
+                     (step-at (1+ index)))))))
       (step-at 0))))
 
 (defun scalar-text-value (value)
@@ -138,7 +139,7 @@
 (defun escape-text (input cmap)
   (let ((buffer (make-array 16 :adjustable t :fill-pointer 0)))
     (loop for unit across (text-units (require-text input))
-          for replacement = (invoke-value cmap (code-unit-character unit)) do
+          for replacement = (invoke-value-1 cmap (code-unit-character unit)) do
       (if (truthy-p replacement) (append-text-units (scalar-text-value replacement) buffer)
           (vector-push-extend unit buffer)))
     (text-from-units buffer)))

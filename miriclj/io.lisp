@@ -4,7 +4,7 @@
 (defvar *output-captures* nil)
 
 (defun clj-output-stream ()
-  (let ((out (read-var "clojure.core/*out*")))
+  (let ((out (read-var-key 'miriclj.user::|clojure.core/*out*|)))
     (cond ((eq out :standard-output) *standard-output*)
           ((and (streamp out) (open-stream-p out) (output-stream-p out)) out)
           (t (raise-clj :io "*out* requires an open character output stream")))))
@@ -65,7 +65,7 @@
          (*output-captures* (acons sink units *output-captures*)))
     (unwind-protect
          (progn
-           (call-with-var-bindings (list (cons (var-at "clojure.core/*out*") sink)) thunk)
+           (call-with-var-bindings (list (cons (var-at-key 'miriclj.user::|clojure.core/*out*|) sink)) thunk)
            (let ((tail (get-output-stream-string sink)))
              (if (zerop (length units)) tail
                  (text-from-units (append-text-units tail units)))))
@@ -78,10 +78,10 @@
       (when more (write-char #\Space stream)))
     (when newline
       (terpri stream)
-      (when (truthy-p (read-var "clojure.core/*flush-on-newline*")) (finish-output stream))))
+      (when (truthy-p (read-var-key 'miriclj.user::|clojure.core/*flush-on-newline*|)) (finish-output stream))))
   nil)
 
-(defun print-readably-p () (truthy-p (read-var "clojure.core/*print-readably*")))
+(defun print-readably-p () (truthy-p (read-var-key 'miriclj.user::|clojure.core/*print-readably*|)))
 
 (defcore "pr" (0 nil) (&rest xs) (print-arguments xs (print-readably-p) nil))
 (defcore "print" (0 nil) (&rest xs) (print-arguments xs nil nil))

@@ -5,7 +5,7 @@
          (listing (worker)
            (string-trim '(#\Newline #\Return)
                         (with-output-to-string (*standard-output*) (cl:disassemble worker)))))
-    (let* ((var (evaluate "(def ^:dynamic *inspect-fn*
+    (let* ((var (evaluate "(def ^{:dynamic true :miriclj/native-disassembly true} *inspect-fn*
                              (let [v 41] (fn ([x] v) ([x & xs] xs))))"))
            (function (var-value var))
            (fixed (listing (cdr (assoc 1 (clj-function-fixed function)))))
@@ -18,6 +18,9 @@
       (assert (and (search fixed all) (search variadic all)))
       (assert (and (search fixed one) (not (search variadic one))))
       (assert (and (search variadic many) (not (search fixed many))))
+      (when (eq mode :native)
+        (assert (search "Wasm instructions" one))
+        (assert (search "Wasm instructions" many)))
       (let ((builtin (listing (evaluate "newline"))))
         (assert (and (plusp (length builtin))
                      (search builtin (evaluate "(with-out-str (disassemble #'newline))")))))
@@ -61,6 +64,24 @@
     (check "(caller)" "3")
     (evaluate "(defn f [x] x)")
     (check "[(caller) (old 2)]" "[2 3]")
+    (check "(def current-op inc)
+            (current-op (do (def current-op dec) 4))" "5")
+    (check "(def current-op inc)
+            (#'current-op (do (def current-op dec) 4))" "3")
+    (let ((*current-namespace* (symbol-name (gensym "rejected."))))
+      (reject "(if false (do (def pending 1) missing-name) nil)")
+      (check "(resolve 'pending)" "nil"))
+    (let* ((original (evaluate "(def location-probe 12)"))
+           (locate (evaluate "(fn [] #'location-probe)"))
+           (fetch (evaluate "(fn [] location-probe)")))
+      (assert (eq original (invoke-value locate)))
+      (let* ((*vars* (make-hash-table :test (hash-table-test *vars*)))
+             (replacement (install-qualified-var (clj-var-qualified-name original) 34)))
+        (assert (eq replacement (invoke-value locate)))
+        (assert (= 34 (invoke-value fetch)))
+        (let ((*var-bindings* (acons replacement nil *var-bindings*)))
+          (assert (null (invoke-value fetch)))))
+      (assert (= 12 (invoke-value fetch))))
     (check "(let [f (fn ([x] :fixed) ([x & xs] [x (first xs)]))]
               [(f 9) (apply f [9]) (apply f 9 (range)) (apply f (range))])"
            "[:fixed :fixed [9 0] [0 1]]")
@@ -70,6 +91,13 @@
     (reject "(apply (fn [x] x) (range))")
     (evaluate "(defn applied [x] x) (def held-applied #'applied) (defn applied [& xs] (first xs))")
     (check "(apply held-applied (range))" "0")
+    (check "(let [r (range -9223372036854775808 9223372036854775807 9223372036854775807)
+                  tail (next (with-meta r {}))]
+              [(count r) (identical? tail (next r)) (vec tail)])"
+           "[3 true [-1 9223372036854775806]]")
+    (check "(let [r (range 2147483648) tail (next r)]
+              [(counted? r) (when (counted? tail) (count tail)) (first tail)])"
+           "[false 2147483647 1]")
     (evaluate "(def ^:dynamic *live* :root) (def ^:dynamic *op* inc)
                (def watched-live (fn [] *live*))
                (def held-op #'*op*)")

@@ -308,11 +308,12 @@ This is semantic provenance, never permission to inline a computed call."
   (hir-primary-result-facts unit (hir-primary-result-sources unit barriers)
                             #'hir-standard-operation-leaf))
 
-(defun hir-result-arities-checked (unit &optional callee-facts operation-facts)
+(defun hir-result-arities-checked (unit &optional callee-facts operation-facts local-only)
   "Prove exact value counts from validated, current HIR, independently of types.
 NIL means unknown; integer zero is a proof of no values. Cycles and exhausted
 work retain unknown facts. Standard operation contracts and executable closed
 callees certify arities; declarations and replaceable globals do not.
+In local-only mode no call supplies a result-count fact.
 Recompute after any HIR mutation."
   (let ((facts (make-hash-table :test 'eq))
         (incoming (make-hash-table :test 'eq))
@@ -351,15 +352,16 @@ Recompute after any HIR mutation."
                                    (:values (length (hir-instruction-inputs origin)))
                                    (:copy (gethash (first (hir-instruction-inputs origin)) facts))
                                    (:call
-                                    (or (gethash (hir-result-callee (second (hir-instruction-inputs origin)) callees) facts)
-                                        (let ((name (hir-inline-primitive origin)))
-                                          (when name
-                                            (standard-function-result-count name
-                                              (- (length (hir-instruction-inputs origin)) 2))))))
+                                    (unless local-only
+                                      (or (gethash (hir-result-callee (second (hir-instruction-inputs origin)) callees) facts)
+                                          (let ((name (hir-inline-primitive origin)))
+                                            (when name
+                                              (standard-function-result-count name
+                                                (- (length (hir-instruction-inputs origin)) 2)))))))
                                    (otherwise (unless (eq (hir-value-kind value) :multiple) 1))))
                                 (t (join (gethash value incoming))))))
                   (when count (setf (gethash value facts) count changed t)))))
-            (unless (gethash function facts)
+            (unless (or local-only (gethash function facts))
               (let ((returns nil))
                 (dolist (block (hir-function-blocks function))
                   (let ((end (hir-block-terminator block)))

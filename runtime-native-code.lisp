@@ -3476,20 +3476,22 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
-  ;; APPLY owns the debugger envelope and application checkpoint. Either can
-  ;; change live dispatch state. Otherwise the caller's admission is current.
-  #@(if (i32.or (global.get $thread-active) (global.get $debug-evaluating))
-    (then (return (extern.convert_any (call $native-primary-apply (local.get $name)
-      (call $cons (local.get $a) (ref.null eq)))))))
-  (wat-apply-frame
-    #@(if (result (ref null eq)) (i32.eqz (local.get $mode))
-      (then (call $structure-copy (local.get $a)))
-      (else (if (result (ref null eq)) (i32.eq (local.get $mode) (i32.const 22))
-        (then (call $structure-predicate-call (ref.cast (ref $direct-function) (local.get $name)) (local.get $a)))
-        (else (call $copy-structure-instance (local.get $a)
-          (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $name)))))))))
-  #@(call $clear-values)
-  #@(extern.convert_any))
+  ;; APPLY selects its debugger envelope before its checkpoint. If service is
+  ;; due, leave the budget intact so APPLY can service it before dispatch.
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    ,(wat-apply-frame
+      #@(if (result (ref null eq)) (i32.eqz (local.get $mode))
+        (then (call $structure-copy (local.get $a)))
+        (else (if (result (ref null eq)) (i32.eq (local.get $mode) (i32.const 22))
+          (then (call $structure-predicate-call (ref.cast (ref $direct-function) (local.get $name)) (local.get $a)))
+          (else (call $copy-structure-instance (local.get $a)
+            (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $name)))))))))
+    (call $clear-values)
+    (return (extern.convert_any)))
+  #@(extern.convert_any (call $native-primary-apply (local.get $name)
+    (call $cons (local.get $a) (ref.null eq)))))
 
 (define-runtime-function $native-call1-ordinary (($function externref) ($value externref)) (externref)
   (:locals ($a :nullable-object) ($function-object :nullable-object)

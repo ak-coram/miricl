@@ -95,19 +95,45 @@
   (member char '(#\Space #\Tab #\Return #\Newline #\Page #\,)))
 
 (defun skip-space (r)
-  (loop for c = (peek-source r) while c do
-    (cond ((whitespace-p c) (take-source r))
-          ((char= c #\;) (loop for ch = (take-source r) while (and ch (not (member ch '(#\Return #\Newline))))))
-          (t (return)))))
+  (let* ((text (source-reader-text r)) (length (length text))
+         (start (source-reader-index r)) (pos start)
+         (line (source-reader-line r)) (line-start nil) (comment nil))
+    ;; Both CR and LF end a comment. Only LF starts a new source line.
+    (loop while (< pos length)
+          for c = (char text pos)
+          do (cond ((char= c #\Newline)
+                    (incf line)
+                    (setq line-start (1+ pos) comment nil))
+                   (comment (when (char= c #\Return) (setq comment nil)))
+                   ((char= c #\;) (setq comment t))
+                   ((not (whitespace-p c)) (return)))
+             (incf pos))
+    (unless (= pos start)
+      (setf (source-reader-index r) pos
+            (source-reader-line r) line
+            (source-reader-column r) (if line-start
+                                         (1+ (- pos line-start))
+                                         (+ (source-reader-column r) (- pos start)))))
+    nil))
 
 (defun delimiter-p (char)
   (or (null char) (whitespace-p char) (find char "()[]{}\";@`^~\\")))
 
 (defun token-text (r start)
-  (loop until (delimiter-p (peek-source r)) do (take-source r))
-  (when (and (eq (source-reader-mode r) :edn) (peek-source r) (find (peek-source r) "@`~"))
-    (reader-issue r :reader "Invalid character in EDN token"))
-  (subseq (source-reader-text r) start (source-reader-index r)))
+  (let* ((text (source-reader-text r)) (length (length text))
+         (from (source-reader-index r)) (pos from)
+         (stop (loop while (< pos length)
+                     for c = (char text pos)
+                     when (delimiter-p c) return c
+                     do (incf pos))))
+    ;; The caller may have consumed the first character. Only the suffix
+    ;; advances the column, and every newline terminates that suffix.
+    (unless (= pos from)
+      (setf (source-reader-index r) pos)
+      (incf (source-reader-column r) (- pos from)))
+    (when (and (eq (source-reader-mode r) :edn) stop (find stop "@`~"))
+      (reader-issue r :reader "Invalid character in EDN token"))
+    (subseq text start pos)))
 
 (defun digit-code (r n base)
   (let ((code 0))

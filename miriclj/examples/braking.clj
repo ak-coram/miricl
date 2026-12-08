@@ -8,7 +8,8 @@
        (+ reaction-distance braking-distance))))
 
 (def ^:miriclj/debug stopping-distance-hir (stopping-distance-fn))
-(def ^{:miriclj/debug false} stopping-distance-native (stopping-distance-fn))
+(def ^{:miriclj/debug false :miriclj/native-disassembly true}
+  stopping-distance-native (stopping-distance-fn))
 
 (println "HIR")
 (disassemble #'stopping-distance-hir)

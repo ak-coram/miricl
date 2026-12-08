@@ -101,7 +101,7 @@
 
 (defcore "make-hierarchy" (0 0) () (empty-hierarchy))
 
-(defun global-hierarchy () (read-var "clojure.core/global-hierarchy"))
+(defun global-hierarchy () (read-var-key 'miriclj.user::|clojure.core/global-hierarchy|))
 
 (defun hierarchy-field (hierarchy key)
   (value-lookup hierarchy (keyword-value key)))
@@ -191,7 +191,7 @@
         hierarchy)))
 
 (defun update-global-hierarchy (function tag parent)
-  (let ((var (var-at "clojure.core/global-hierarchy")))
+  (let ((var (var-at-key 'miriclj.user::|clojure.core/global-hierarchy|)))
     (with-reference-lock ((clj-var-state var))
       (publish-var-root var (funcall function (clj-var-root var) tag parent))))
   nil)

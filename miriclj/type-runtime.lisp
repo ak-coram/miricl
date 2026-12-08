@@ -70,7 +70,7 @@
         ((equal owner "java.io.Closeable") *closeable-interface*)
         ((member owner '("Comparable" "java.lang.Comparable") :test #'equal) *comparable-interface*)
         ((member owner '("Object" "java.lang.Object") :test #'equal) *object-methods*)
-        (t (let* ((var (gethash owner *vars*)) (root (and var (clj-var-root var))))
+        (t (let* ((var (find-var owner)) (root (and var (clj-var-root var))))
              (when (clj-protocol-p root) root)))))
 
 (defun protocol-owner-p (owner) (not (null (protocol-owner owner))))

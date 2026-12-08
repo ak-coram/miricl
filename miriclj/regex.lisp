@@ -458,7 +458,7 @@
                (let ((span (aref (clj-matcher-spans m) 0)))
                  (regex-copy-units buf units end (car span))
                  (if rep (regex-expand-replacement buf m rep)
-                     (append-text-units (require-text (invoke-value replacement (regex-groups m))) buf))
+                     (append-text-units (require-text (invoke-value-1 replacement (regex-groups m))) buf))
                  (setf end (cdr span))))
              (regex-copy-units buf units end (length units))
              (text-from-units buf)))

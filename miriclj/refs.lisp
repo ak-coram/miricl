@@ -32,7 +32,7 @@
   ref)
 
 (defun validate-reference (validator value)
-  (when (and validator (not (truthy-p (invoke-value validator value))))
+  (when (and validator (not (truthy-p (invoke-value-1 validator value))))
     (raise-clj :validation "Invalid reference state")))
 
 (defun check-reference-callback (function)

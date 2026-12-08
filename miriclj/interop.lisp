@@ -285,7 +285,7 @@
 
 (defun direct-index-chain-p (op args environment)
   ;; For simple and first-class calls the ordinary Var entry already suffices.
-  (and (stringp op) (third args) (not (assoc (symbol-key op) environment))
+  (and (stringp op) (third args) (not (lexical-binding op environment))
        (let ((slash (position #\/ op)))
          (member (if slash (subseq op (1+ slash)) op) '("aget" "aset") :test #'equal))
        (member (resolve-qualified op) '("clojure.core/aget" "clojure.core/aset") :test #'equal)))

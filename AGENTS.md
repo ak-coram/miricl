@@ -570,6 +570,13 @@ home directory and other projects. Limit file discovery to the active
 project workspace and temporary directories created for the current
 task, unless the user authorizes another specific location.
 
+Exclude submodule contents from repository-wide searches and file discovery
+by default. Some submodules are large enough that scanning them disrupts
+interactive use of the shared disk. Prefer explicit project files or
+directories. For a broad search of tracked project sources, use
+`git grep --no-recurse-submodules`. When a task needs a submodule, restrict
+the search to the relevant paths within that submodule.
+
 Other remote Git operations, including push, pull, fetch, and submodule
 updates that access a remote, require the user's explicit approval.
 

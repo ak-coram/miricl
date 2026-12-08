@@ -119,6 +119,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-loop-regions*)
 (defvar *wasm-control-depth*)
 (defvar *wasm-optimization-barriers* nil)
+(defvar *wasm-local-result-arities* nil)
 (defvar *wasm-result-arities* nil)
 (defvar *wasm-result-callees* nil)
 (defvar *wasm-multiple-result-functions* nil)
@@ -2272,7 +2273,7 @@ exhausted work budgets keep every incoming value group."
   ;; to VALUES, keeping unknown calls and captured landing pads on the ordinary
   ;; packet path. Exact counts come from the shared, validated HIR analysis.
   (declare (type simple-vector function) (type list blocks))
-  (unless *wasm-result-arities* (return-from native-local-result-groups nil))
+  (unless *wasm-local-result-arities* (return-from native-local-result-groups nil))
   (let ((work nil) (fuel 4096))
     (declare (type list work) (type (integer -1 4096) fuel))
     (dolist (block blocks)
@@ -2281,7 +2282,7 @@ exhausted work budgets keep every incoming value group."
         (when (and (member (hir-instruction-opcode instruction) '(:primary :value-ref))
                    (native-value-slot *wasm-live-values* (hir-instruction-output instruction)))
           (let* ((value (first (hir-instruction-inputs instruction)))
-                 (arity (gethash value *wasm-result-arities*)))
+                 (arity (gethash value *wasm-local-result-arities*)))
             (when (and arity (<= 2 arity 8) (%hir-block-p (hir-value-producer value))
                        (not (native-value-slot *wasm-scalar-groups* value)))
               (push value work)))))
@@ -2303,7 +2304,7 @@ exhausted work budgets keep every incoming value group."
                       (third (hir-instruction-inputs end))) (native-value-slot sources parameter)))))
       (loop while work do
         (when (minusp (decf fuel)) (return-from native-local-result-groups nil))
-        (let* ((value (pop work)) (arity (gethash value *wasm-result-arities*))
+        (let* ((value (pop work)) (arity (gethash value *wasm-local-result-arities*))
                (origin (hir-value-producer value)))
           (when (and arity (<= 2 arity 8) (not (native-value-slot groups value))
                      (not (native-value-slot *wasm-scalar-groups* value))
@@ -8189,7 +8190,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (hir-block-instructions block))) blocks))))
      (when (or local-groups worker-groups)
       (dolist (value (hir-function-values function))
-        (let* ((arity (gethash value *wasm-result-arities*))
+        (let* ((arity (gethash value *wasm-local-result-arities*))
                (origin (hir-value-producer value)))
           (when (and (eq (hir-value-kind value) :multiple)
                      (not (native-value-slot *wasm-scalar-groups* value))
@@ -9965,10 +9966,14 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-primary-functions* nil)
          ;; The host runtime linker currently accepts only single-result
          ;; workers. Its explicit closed-worker contract retains that lowering.
-         (result-analysis (and *wasm-native-multiple-results* (not *wasm-closed-worker-functions*)
-                               (not *compiler-bootstrapping*)
-                               (not *wasm-debug*) (multiple-value-list (hir-result-arities-checked unit *wasm-result-callees* *hir-standard-operations*))))
-         (*wasm-result-arities* (first result-analysis))
+         (*wasm-local-result-arities*
+           (and *wasm-native-multiple-results* (not *wasm-closed-worker-functions*)
+                (not *compiler-bootstrapping*)
+                (hir-result-arities-checked unit *wasm-result-callees* *hir-standard-operations*
+                                           *wasm-debug*)))
+         ;; A debug module can transfer explicit VALUES through local joins.
+         ;; Call capture, worker signatures and counted returns keep their own ABI.
+         (*wasm-result-arities* (unless *wasm-debug* *wasm-local-result-arities*))
          (*wasm-multiple-result-functions* (make-hash-table :test 'eq))
          (*wasm-frameless-multiple-functions* (make-hash-table :test 'eq))
          (*wasm-boxed-result-workers* (make-hash-table :test 'eq))

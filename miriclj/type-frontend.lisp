@@ -92,8 +92,8 @@
 (defvar *mutable-field-bindings* nil)
 
 (defun mutable-field-place (form environment)
-  (when (and form (eq :symbol (form-kind form)))
-    (cdr (assoc (cdr (assoc (symbol-key (form-value form)) environment)) *mutable-field-bindings*))))
+  (when (and *mutable-field-bindings* form (eq :symbol (form-kind form)))
+    (cdr (assoc (cdr (lexical-binding (form-value form) environment)) *mutable-field-bindings*))))
 
 (defun lower-field-receiver (binding environment)
   (miriclj.hir::hir-read-variable binding environment))

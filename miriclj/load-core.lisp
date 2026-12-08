@@ -45,8 +45,7 @@
                    (end (read-sequence text stream))
                    (reader (make-source-reader (subseq text 0 end) (file-namestring source))))
               (loop for form = (read-form reader) while form do
-                ;; Level 2 retains function names and allows native bundle lowering.
-                ;; Interactive submissions retain their level 3 lexical step sites.
+                ;; Ordinary core forms inherit the same compiler policy as submissions.
                 (process-top-level form
                   (lambda (original expanded)
                     (multiple-value-bind (wire declarations) (form-payload original expanded nil)

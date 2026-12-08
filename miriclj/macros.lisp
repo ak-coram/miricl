@@ -72,7 +72,7 @@
     (expand-template form)))
 
 (defun language-macro-var (name)
-  (let ((var (gethash (resolve-qualified name) *vars*)))
+  (let ((var (find-var (resolve-qualified name))))
     (when (and var (clj-var-macro-p var)) var)))
 
 (defun expand-language-once (form lexical-names)
@@ -140,7 +140,8 @@
       (compile-error-at form "Expected an unqualified macro name"))
     (multiple-value-bind (body meta) (function-declaration form name (rest spec))
       (let* ((qualified (qualified-name *current-namespace* (form-value name)))
-             (*debug-region* (debug-region name meta *debug-region*))
+             (*debug-region* (region-option name meta "miriclj/debug" *debug-region*))
+             (*native-disassembly* (region-option name meta "miriclj/native-disassembly" *native-disassembly*))
              (*definition-name* (binding-name name))
              (cases
                (if (eq :vector (form-kind (first body)))

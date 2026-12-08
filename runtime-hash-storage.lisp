@@ -349,7 +349,8 @@
     (:nullable-object i32)
   (:locals ($storage :nullable-object) ($slot i32) ($controls :nullable-object)
            ($descriptor (ref $vector)) ($pairs (ref $vector)) ($live i32) ($control i32) ($hit i32)
-           ($test i32) ($word i32) ($budget i32) ($tail :nullable-object) ($candidate :nullable-object))
+           ($test i32) ($word i32) ($budget i32) ($tail :nullable-object) ($candidate :nullable-object)
+           ($mask i32) ($step i32))
   ;; Mark a bounded read when the entry checkpoint has sufficient credit
   ;; and no pending delivery. Always execute the checkpoint itself. Status
   ;; 0 means absent, 1 means present, and 2 + physical key offset records
@@ -359,14 +360,19 @@
     (then (local.set $hit (i32.add (i32.const 1)
       (i32.eq (call $native-work-limit (i32.const 2)) (i32.const 2))))))
   #@(call $thread-checkpoint)
-  ;; The bounded tiny scan and flat home probe read only live pairs.
-  ;; The EQUAL home probe admits a complete nonpolling placement walk.
+  ;; A standard test compares a symbol, including NIL, by identity and
+  ;; uses the same placement word as EQ. EQUAL cons keys use a separate walk.
   #@(block $ordinary
     (local.set $test (struct.get $hash-table $hash-test-kind (local.get $table)))
     (if (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
       (then
-        (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'equal))))
-        (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $key))))))
+        (if (ref.test (ref $cons) (local.get $key))
+          (then (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'equal)))))
+          (else
+            (br_if $ordinary (i32.eqz (i32.or (ref.is_null (local.get $key))
+              (call $hash-symbol-value-p (local.get $key)))))
+            (br_if $ordinary (i32.eqz (call $hash-standard-test-id (local.get $test))))
+            (local.set $test (i32.const ,(runtime-symbol-id 'eq)))))))
     (br_if $ordinary (i32.eqz (ref.is_null (struct.get $hash-table $hash-function (local.get $table)))))
     (br_if $ordinary (i32.eqz (ref.is_null (struct.get $hash-table $hash-source (local.get $table)))))
     (local.set $storage (struct.get $obj $c (local.get $table)))
@@ -376,8 +382,6 @@
     (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
     (if (i32.eqz (call $scalar-integer-p (local.get $controls)))
       (then
-        ;; Continue ordinary probing on an incomplete walk, tombstone or
-        ;; collision. A proven key match does not need the stored hash.
         (if (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
           (then
             (call $placement-check-key (local.get $key))
@@ -387,17 +391,27 @@
             (local.set $budget) (local.set $word) (local.set $tail)
             (br_if $ordinary (i32.or (i32.eqz (ref.is_null (local.get $tail))) (i32.eqz (local.get $budget))))
             (local.set $word (call $placement-mix-atom (local.get $word) (i32.const 0)))))
-        (local.set $slot (i32.and (call $hash-avalanche32 (local.get $word))
-          (i32.sub (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)) (i32.const 1))))
-        (local.set $control (call $strong-hash-control (local.get $controls) (local.get $slot)))
-        (if (i32.eqz (local.get $control)) (then (return (local.get $default) (i32.const 0))))
-        (br_if $ordinary (i32.eq (local.get $control) (i32.const 1)))
+        (local.set $mask (i32.sub (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)) (i32.const 1)))
+        (local.set $slot (i32.and (call $hash-avalanche32 (local.get $word)) (local.get $mask)))
+        (block $found (loop $probe
+          (local.set $control (call $strong-hash-control (local.get $controls) (local.get $slot)))
+          (if (i32.eqz (local.get $control)) (then (return (local.get $default) (i32.const 0))))
+          (if (i32.gt_u (local.get $control) (i32.const 1))
+            (then
+              (local.set $candidate (array.get $vector (local.get $pairs) (i32.shl (local.get $slot) (i32.const 1))))
+              (br_if $found (ref.eq (local.get $key) (local.get $candidate)))))
+          ;; An EQUAL cons can match at home even with distinct spines.
+          ;; An inconclusive comparison needs the ordinary structural test.
+          (if (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
+            (then
+              (br_if $ordinary (i32.eq (local.get $control) (i32.const 1)))
+              (br_if $found (call $strong-hash-identical-spines-p (local.get $key) (local.get $candidate)))
+              (br $ordinary)))
+          (local.set $step (i32.add (local.get $step) (i32.const 1)))
+          (br_if $ordinary (i32.eq (local.get $step) (i32.const 8)))
+          (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
+          (br $probe)))
         (local.set $slot (i32.shl (local.get $slot) (i32.const 1)))
-        (local.set $candidate (array.get $vector (local.get $pairs) (local.get $slot)))
-        (if (i32.eqz (ref.eq (local.get $key) (local.get $candidate)))
-          (then
-            (br_if $ordinary (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq))))
-            (br_if $ordinary (i32.eqz (call $strong-hash-identical-spines-p (local.get $key) (local.get $candidate))))))
         (return (array.get $vector (local.get $pairs) (i32.add (local.get $slot) (i32.const 1)))
           (select (i32.add (local.get $slot) (i32.const 2)) (i32.const 1) (i32.eq (local.get $hit) (i32.const 2))))))
     (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'eq))))

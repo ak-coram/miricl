@@ -23,7 +23,7 @@
 (defun force-delay (delay)
   (with-reference-lock ((clj-delay-state delay))
     (when (clj-delay-thunk delay)
-      (handler-case (setf (clj-delay-value delay) (invoke-value (clj-delay-thunk delay)))
+      (handler-case (setf (clj-delay-value delay) (invoke-value-0 (clj-delay-thunk delay)))
         (error (condition) (setf (clj-delay-failure delay) condition)))
       (setf (clj-delay-thunk delay) nil))
     (if (clj-delay-failure delay) (error (clj-delay-failure delay)) (clj-delay-value delay))))
@@ -69,7 +69,7 @@
           (setf (completion-waiters object) (delete waiter (completion-waiters object))))))))
 
 (defcore "promise" (0 0) () (make-clj-promise))
-(defcore "deliver" (2 2) (promise value) (invoke-value promise value))
+(defcore "deliver" (2 2) (promise value) (invoke-value-1 promise value))
 
 (defvar *executing-future* nil)
 
@@ -86,7 +86,7 @@
                       (handler-case
                           (let ((*executing-future* future))
                             (unless (completion-status future)
-                              (complete-pending future :value (invoke-value function))))
+                              (complete-pending future :value (invoke-value-0 function))))
                         (error (condition) (complete-pending future :error condition)))
                    (with-reference-lock ((completion-state future))
                      (setf (clj-future-thread future) nil)))))
@@ -179,7 +179,7 @@
         (error (condition)
           (setf *agent-sends* nil)
           (when (clj-agent-handler agent)
-            (handler-case (invoke-value (clj-agent-handler agent) agent condition) (error () nil)))
+            (handler-case (invoke-value-2 (clj-agent-handler agent) agent condition) (error () nil)))
           (when (eq (clj-agent-mode agent) (keyword-value "fail")) condition))))))
 
 (defun run-agent-queue (agent)
@@ -216,7 +216,7 @@
   (when (clj-agent-failure agent)
     (error 'clj-error :category :state :message "Agent is failed and needs a restart"
                       :cause (clj-agent-failure agent)))
-  (let* ((bindings (acons (var-at "clojure.core/*agent*") agent *var-bindings*))
+  (let* ((bindings (acons (var-at-key 'miriclj.user::|clojure.core/*agent*|) agent *var-bindings*))
          (action (list function args bindings *current-namespace* *evaluation-mode*))
          (send (lambda () (enqueue-agent-action agent action))))
     (cond (*transaction* (push send (transaction-sends *transaction*)))
@@ -239,7 +239,7 @@
   value)
 
 (defun await-agents (agents ms)
-  (when (or *transaction* (truthy-p (read-var "clojure.core/*agent*")))
+  (when (or *transaction* (truthy-p (read-var-key 'miriclj.user::|clojure.core/*agent*|)))
     (raise-clj :state "Cannot await in a transaction or an agent action"))
   ;; Queue a barrier action on each agent. Work dispatched later cannot extend
   ;; the wait, while clearing a failed agent's actions discards its barrier too.
@@ -372,13 +372,13 @@
       watches)))
 
 (defun run-transaction (thunk)
-  (when *transaction* (return-from run-transaction (invoke-value thunk)))
+  (when *transaction* (return-from run-transaction (invoke-value-0 thunk)))
   (loop repeat 10000 do
     (let* ((tx (make-transaction :point (with-reference-lock (*transaction-state*) *transaction-clock*)))
            (result nil) (watches nil))
       (when (catch tx
               (let ((*transaction* tx))
-                (setf result (invoke-value thunk) watches (commit-transaction tx))
+                (setf result (invoke-value-0 thunk) watches (commit-transaction tx))
                 t))
         (dolist (watch watches) (apply #'notify-watches watch))
         ;; Re-enter the surrounding agent action's send context, if any.
@@ -420,7 +420,7 @@
             (decf *tap-count*)
             (values item *tap-functions*)))
       (dolist (function functions)
-        (handler-case (invoke-value function item) (error () nil))))))
+        (handler-case (invoke-value-1 function item) (error () nil))))))
 
 (defcore "tap>" (1 1) (value)
   (with-reference-lock (*tap-state*)

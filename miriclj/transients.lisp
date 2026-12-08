@@ -131,8 +131,9 @@
   (let ((base (collection-storage v)) (step (if reverse-p -1 1)))
     (labels ((walk (i remaining)
                (when (plusp remaining)
-                 (sequence-node (lambda () (value-lookup base i))
-                                (lambda () (walk (+ i step) (1- remaining))) remaining))))
+                 (sequence-position remaining
+                   (value-lookup base i)
+                   (walk (+ i step) (1- remaining))))))
       (walk (if reverse-p (1- (subvector-end v)) (subvector-start v)) (value-count v)))))
 
 (defun subvector-assoc (v index item size)
@@ -156,7 +157,7 @@
   (let ((vector-p (and (kindp coll :vector) (not (map-entry-p coll)))))
     (loop for s = (seq-value coll) then (seq-next s) while s for i from 0
           for item = (seq-first s) do
-      (setf result (if vector-p (invoke-value f result i item)
-                       (invoke-value f result (entry-part item 0) (entry-part item 1))))
+      (setf result (if vector-p (invoke-value-3 f result i item)
+                       (invoke-value-3 f result (entry-part item 0) (entry-part item 1))))
       (when (clj-reduced-p result) (return (clj-reduced-value result)))
       finally (return result))))

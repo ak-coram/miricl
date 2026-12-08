@@ -261,20 +261,36 @@
                         (setf next (funcall next-function) next-function nil))
                       next))))))
 
+(defmacro sequence-position (remaining head successor)
+  ;; The head and successor share a source position. Keep a live head and
+  ;; cache the successor (a seq or NIL) only after it returns. REMAINING is
+  ;; a count bound at construction, or NIL. Use SEQUENCE-NODE when realizing
+  ;; the tail should release inputs captured only by its thunk.
+  (let ((request (gensym)) (tail (gensym)))
+    `(%collection :seq
+                  (let ((,tail :pending))
+                    (lambda (,request)
+                      (ecase ,request
+                        (:first ,head)
+                        (:count ,remaining)
+                        (:rest
+                         (when (eq ,tail :pending)
+                           (setf ,tail ,successor))
+                         ,tail)))))))
+
 (defun nonempty-cursor (iterator map-p &optional remaining)
   (when (funcall iterator :more?)
-    (sequence-node (lambda ()
-                     (multiple-value-bind (key val) (funcall iterator :first)
-                       (if map-p (entry-value (language-object key) (language-object val)) (language-object key))))
-                   (lambda () (nonempty-cursor (funcall iterator :rest) map-p
-                                               (and remaining (1- remaining))))
-                   remaining)))
+    (sequence-position remaining
+      (multiple-value-bind (key val) (funcall iterator :first)
+        (if map-p (entry-value (language-object key) (language-object val)) (language-object key)))
+      (nonempty-cursor (funcall iterator :rest) map-p (and remaining (1- remaining))))))
 
 (defun array-map-seq (pairs index)
   (when (< index (length pairs))
-    (sequence-node (lambda () (entry-value (aref pairs index) (aref pairs (1+ index))))
-                   (lambda () (array-map-seq pairs (+ index 2)))
-                   (ash (- (length pairs) index) -1))))
+    (let ((remaining (ash (- (length pairs) index) -1)))
+      (sequence-position remaining
+        (entry-value (aref pairs index) (aref pairs (1+ index)))
+        (array-map-seq pairs (+ index 2))))))
 
 (defun hash-map-seq (storage map-p index size)
   ;; A persistent CH map can retain spare slots after transient edits. FSet's
@@ -290,15 +306,15 @@
 (defun seq-value (value)
   ;; A lazy seq can produce another lazy seq, an empty collection, or nil.
   ;; Cache each successful realization and release its captured inputs.
-  (loop for state = (and (kindp value :seq) (collection-storage value))
-        while (deferred-sequence-p state) do
+  (loop while (kindp value :seq) do
+        (let ((state (collection-storage value)))
+          (unless (deferred-sequence-p state) (return-from seq-value value))
           (when (deferred-sequence-thunk state)
-            (setf (deferred-sequence-value state) (invoke-value (deferred-sequence-thunk state))
+            (setf (deferred-sequence-value state) (invoke-value-0 (deferred-sequence-thunk state))
                   (deferred-sequence-thunk state) nil))
-          (setf value (deferred-sequence-value state)))
+          (setf value (deferred-sequence-value state))))
   (setf value (array-elements value))
   (cond ((null value) nil)
-        ((kindp value :seq) value)
         ((kindp value :list) (when (collection-storage value) value))
         ((and (kindp value :map) (simple-vector-p (collection-storage value)))
          (array-map-seq (collection-storage value) 0))
@@ -388,7 +404,7 @@
                     (find rounding '(:up :down :ceiling :floor :half_up :half_down :half_even :unnecessary)
                           :key #'symbol-name :test #'string=))))
     (unless (and (>= n 0) mode) (raise-clj :argument "Invalid decimal precision or rounding mode"))
-    (call-with-var-bindings (list (cons (var-at "clojure.core/*math-context*")
+    (call-with-var-bindings (list (cons (var-at-key 'miriclj.user::|clojure.core/*math-context*|)
                                         (math-context (and (plusp n) (cons n mode)))))
                             thunk)))
 
@@ -616,7 +632,8 @@
                (and present (or (not map-p) (object-equivalent-p val other)))))))))
 
 (defun value-equal (left right)
-  (cond ((and (clj-number-p left) (clj-number-p right))
+  (cond ((and (integerp left) (integerp right)) (eql left right))
+        ((and (clj-number-p left) (clj-number-p right))
          (and (eq (floatp left) (floatp right))
               (eq (clj-decimal-p left) (clj-decimal-p right))
               (eql 0 (number-order left right))))
@@ -650,7 +667,8 @@
   (logand #x1fffffff (+ (* hash 31) number)))
 
 (defun value-hash (value)
-  (cond ((stringp value) (loop with h = 0 for c across value do (setf h (hash-mix h (char-code c)))
+  (cond ((integerp value) (logand #x1fffffff value))
+        ((stringp value) (loop with h = 0 for c across value do (setf h (hash-mix h (char-code c)))
                                finally (return h)))
         ((stored-nan-p value) (value-hash (stored-nan-float value)))
         ((unit-string-p value) (reduce #'hash-mix (unit-string-units value) :initial-value 0))
@@ -670,7 +688,7 @@
                                   (+ hash (if (kindp value :map)
                                               (logxor (value-hash k) (value-hash v)) (value-hash k)))))))
            hash))
-        ((clj-integer-p value) (logand #x1fffffff (integer-magnitude value)))
+        ((clj-bigint-p value) (logand #x1fffffff (clj-bigint-integer value)))
         ((clj-decimal-p value)
          (let ((n (clj-decimal-unscaled value)) (scale (clj-decimal-scale value)))
            (unless (zerop n)
@@ -768,9 +786,9 @@
 
 (defun comparator-result (comparator a b)
   (if (comparator-function-p comparator)
-      (let ((result (invoke-value comparator a b)))
+      (let ((result (invoke-value-2 comparator a b)))
         (cond ((eq result t) -1)
-              ((eq result :false) (if (truthy-p (invoke-value comparator b a)) 1 0))
+              ((eq result :false) (if (truthy-p (invoke-value-2 comparator b a)) 1 0))
               ((clj-number-p result) (number-int-value result))
               (t (raise-clj (if (null result) :type :comparison) "Comparator must return a number or a boolean"))))
       (if (implements-owner-p comparator "java.util.Comparator")
@@ -887,28 +905,29 @@
                (setf result (conj-one result entry)) finally (return result))))
         (t (raise-clj :type "conj requires a collection"))))
 
-(defun invoke-clj-function (function args &optional more)
+(defun invoke-clj-variadic (function count args more)
   ;; MORE is the nonempty suffix of an applied sequence after LIMIT leading
   ;; arguments. A direct invocation instead supplies all arguments in ARGS.
-  (let* ((count (length args)) (limit (clj-function-limit function))
-         (fixed (and (null more) (assoc count (clj-function-fixed function))))
-         (variadic (clj-function-variadic function)))
-    (cond (fixed (values (apply (cdr fixed) args)))
-          ((and variadic (>= count limit))
+  (let ((limit (clj-function-limit function)) (variadic (clj-function-variadic function)))
+    (cond ((and variadic (>= count limit))
            (let ((rest (if more more (let ((tail (nthcdr limit args)))
                                        (when tail (%collection :list tail))))))
              (values (apply variadic (append (subseq args 0 limit) (list rest))))))
           (more (raise-clj :arity "More than ~D arguments for ~A" limit (clj-function-name function)))
           (t (raise-clj :arity "Wrong number of arguments (~D) for ~A" count (clj-function-name function))))))
 
-(defun invoke-value (callable &rest args)
-  (cond ((clj-function-p callable) (invoke-clj-function callable args))
-        ((clj-promise-p callable)
+(defun invoke-clj-function (function args &optional more)
+  (let* ((count (length args))
+         (fixed (and (null more) (assoc count (clj-function-fixed function)))))
+    (if fixed (values (apply (cdr fixed) args))
+        (invoke-clj-variadic function count args more))))
+
+(defun invoke-other-value (callable args)
+  (cond ((clj-promise-p callable)
          (unless (= (length args) 1) (raise-clj :arity "A promise takes one argument"))
          (complete-pending callable :value (car args)))
         ((clj-ref-p callable) (apply #'invoke-value (read-transactional-ref callable) args))
         ((clj-multifn-p callable) (invoke-multimethod callable args))
-        ((functionp callable) (values (apply callable args)))
         ((clj-transient-p callable) (transient-invoke callable args))
         ((foreign-value-p callable) (apply #'foreign-call callable :js-undefined args))
         ((and (fboundp 'unbound-root-p) (unbound-root-p callable))
@@ -930,8 +949,35 @@
         (t (raise-clj :type "Value of type ~A is not callable"
                       (if (collection-p callable) (collection-kind callable) (type-of callable))))))
 
+(defun invoke-value (callable &rest args)
+  (cond ((functionp callable) (values (apply callable args)))
+        ((clj-function-p callable) (invoke-clj-function callable args))
+        (t (invoke-other-value callable args))))
+
+(defmacro define-positional-invoker (name &rest args)
+  `(defun ,name (callable ,@args)
+     (cond ((functionp callable) (values (funcall callable ,@args)))
+           ((clj-function-p callable)
+            (let ((fixed (assoc ,(length args) (clj-function-fixed callable))))
+              (if fixed (values (funcall (cdr fixed) ,@args))
+                  (invoke-clj-variadic callable ,(length args) (list ,@args) nil))))
+           (t (invoke-other-value callable (list ,@args))))))
+
+;; The native positional calling convention admits the callable and up to
+;; three operands. Keep arbitrary arities and APPLY on the list entry.
+(define-positional-invoker invoke-value-0)
+(define-positional-invoker invoke-value-1 x)
+(define-positional-invoker invoke-value-2 x y)
+(define-positional-invoker invoke-value-3 x y z)
+
 (defun checked-number (value)
   (unless (clj-number-p value) (raise-clj :type "Expected a number")) value)
+
+(defun counted-range-sequence (start step remaining)
+  (sequence-position remaining start
+    (let ((next (clj-add start step)))
+      (when (> remaining 1)
+        (counted-range-sequence next step (1- remaining))))))
 
 (defun range-sequence (start end step)
   (if (and end (let ((direction (number-order step 0)) (order (number-order start end)))
@@ -940,9 +986,10 @@
       (let ((remaining (when (and (integerp start) (integerp end) (integerp step) (/= step 0))
                          (let ((n (ceiling (- end start) step)))
                            (when (<= n #x7fffffff) n)))))
-        (sequence-node (lambda () start)
-                       (lambda () (range-sequence (clj-add start step) end step))
-                       remaining))))
+        (if remaining
+            (counted-range-sequence start step remaining)
+            (sequence-node (lambda () start)
+                           (lambda () (range-sequence (clj-add start step) end step)))))))
 
 (defun object-array-from (value)
   (setf value (array-elements value))
@@ -1122,12 +1169,35 @@
 
 (defvar *core-functions* (make-hash-table :test 'equal))
 (defun core-function (name) (gethash name *core-functions*))
+(defun core-arity-error (name args)
+  (raise-clj :arity "~A called with ~D arguments" name (length args)))
+
+(defmacro with-fixed-core-arguments ((name args) parameters &body body)
+  ;; &REST supplies a proper list. Check the last required cell before
+  ;; binding the arguments, including when its value is NIL.
+  (let* ((tails (loop for p in parameters for tail = args then `(cdr ,tail) collect tail))
+         (last (car (last tails)))
+         (forms (member-if-not (lambda (f) (and (consp f) (eq (car f) 'declare))) body)))
+    `(if ,(if last `(and ,last (null (cdr ,last))) `(null ,args))
+         (let ,(mapcar (lambda (p tail) `(,p (car ,tail))) parameters tails)
+           ,@(if (and (cdr forms) (stringp (car forms)))
+                 (remove (car forms) body :test #'eq :count 1) body))
+         (core-arity-error ,name ,args))))
+
 (defmacro defcore (name (min max) parameters &body body)
-  `(setf (gethash ,name *core-functions*)
-         (lambda (&rest args)
-           (unless (and (>= (length args) ,min) ,(if max `(<= (length args) ,max) t))
-             (raise-clj :arity "~A called with ~D arguments" ,name (length args)))
-           (apply (lambda ,parameters ,@body) args))))
+  (let ((args (gensym "ARGS")))
+    `(setf (gethash ,name *core-functions*)
+           (lambda (&rest ,args)
+             ,(if (and (integerp min) (eql min max) (= min (length parameters))
+                       (every (lambda (p) (and (symbolp p) (not (constantp p))
+                                               (not (member p lambda-list-keywords))))
+                              parameters)
+                       (= min (length (remove-duplicates parameters))))
+                  `(with-fixed-core-arguments (,name ,args) ,parameters ,@body)
+                  `(progn
+                     (unless (and (>= (length ,args) ,min) ,(if max `(<= (length ,args) ,max) t))
+                       (core-arity-error ,name ,args))
+                     (apply (lambda ,parameters ,@body) ,args)))))))
 
 (defcore "get" (2 3) (v k &optional (d nil supplied))
   (if supplied (lookup-three v k d) (lookup-two v k)))
@@ -1261,8 +1331,10 @@
 (defcore "val" (1 1) (v) (entry-part v 1))
 
 (defun map-projection (seq i)
-  (when seq (sequence-node (lambda () (entry-part (seq-first seq) i))
-                           (lambda () (map-projection (seq-next seq) i)))))
+  (when seq
+    (sequence-position nil
+      (entry-part (seq-first seq) i)
+      (map-projection (seq-next seq) i))))
 (defcore "keys" (1 1) (v) (map-projection (seq-value v) 0))
 (defcore "vals" (1 1) (v) (map-projection (seq-value v) 1))
 (defcore "find" (2 2) (v k)
@@ -1346,7 +1418,7 @@
 (defcore "sort-by" (2 3) (key first &optional (collection nil supplied))
   (sorted-items (if supplied collection first)
                 (lambda (a b)
-                  (let ((x (invoke-value key a)) (y (invoke-value key b)))
+                  (let ((x (invoke-value-1 key a)) (y (invoke-value-1 key b)))
                     (if supplied (minusp (comparator-result first x y))
                         (eq :less (sorted-key-order x y)))))))
 (defcore "sorted?" (1 1) (v) (clj-bool (sorted-collection-p v)))
@@ -1430,23 +1502,17 @@
 (defcore "zero?" (1 1) (x) (clj-bool (eql (number-order x 0) 0)))
 (defcore "pos?" (1 1) (x) (clj-bool (eql (number-order x 0) 1)))
 (defcore "neg?" (1 1) (x) (clj-bool (eql (number-order x 0) -1)))
-(defun arithmetic-arity-error (name args)
-  (raise-clj :arity "~A called with ~D arguments" name (length args)))
-
 (defmacro defcore-fixed-arithmetic (name entry worker arity)
-  `(progn
-     (defun ,entry (&rest args)
-       ,(ecase arity
-          (1 `(if (and args (null (cdr args))) (,worker (car args))
-                  (arithmetic-arity-error ,name args)))
-          (2 `(if (and (cdr args) (null (cddr args))) (,worker (car args) (cadr args))
-                  (arithmetic-arity-error ,name args)))))
-     (setf (gethash ,name *core-functions*) #',entry)))
+  (let ((parameters (loop repeat arity collect (gensym "ARG"))))
+    `(progn
+       (defun ,entry (&rest args)
+         (with-fixed-core-arguments (,name args) ,parameters (,worker ,@parameters)))
+       (setf (gethash ,name *core-functions*) #',entry))))
 
 (defmacro defcore-arithmetic-fold (name entry unary binary &optional (identity nil supplied))
   `(progn
      (defun ,entry (&rest args)
-       (cond ((null args) ,(if supplied identity `(arithmetic-arity-error ,name args)))
+       (cond ((null args) ,(if supplied identity `(core-arity-error ,name args)))
              ((null (cdr args)) (,unary (car args)))
              (t (let ((value (car args)))
                   (dolist (item (cdr args) value) (setf value (,binary value item)))))))
@@ -1463,14 +1529,27 @@
 (defcore-arithmetic-fold "-" core-subtract clj-negate clj-subtract)
 (defcore-arithmetic-fold "-'" core-subtract-prime clj-negate clj-subtract)
 (defcore-arithmetic-fold "/" core-divide clj-reciprocal clj-divide)
-(defun ordered-values (args accepted)
-  (clj-bool (loop for tail on args while (cdr tail)
-                  always (member (number-order (first tail) (second tail)) accepted))))
-(defcore "<" (1 nil) (&rest xs) (ordered-values xs '(-1)))
-(defcore ">" (1 nil) (&rest xs) (ordered-values xs '(1)))
-(defcore "<=" (1 nil) (&rest xs) (ordered-values xs '(-1 0)))
-(defcore ">=" (1 nil) (&rest xs) (ordered-values xs '(0 1)))
-(defcore "==" (1 nil) (&rest xs) (ordered-values xs '(0)))
+
+(defun ordered-values (args accepted name)
+  (unless args (core-arity-error name nil))
+  (let ((left (pop args)))
+    (dolist (right args t)
+      (unless (member (if (and (integerp left) (integerp right))
+                          (cond ((< left right) -1) ((> left right) 1) (t 0))
+                          (number-order left right))
+                      accepted)
+        (return :false))
+      (setq left right))))
+
+(defmacro defcore-order (name accepted)
+  `(setf (gethash ,name *core-functions*)
+         (lambda (&rest args) (ordered-values args ',accepted ,name))))
+
+(defcore-order "<" (-1))
+(defcore-order ">" (1))
+(defcore-order "<=" (-1 0))
+(defcore-order ">=" (0 1))
+(defcore-order "==" (0))
 
 (defun signed-long-bits (bits)
   (let ((low (ldb (byte 64 0) bits)))
@@ -1599,12 +1678,12 @@
 
 (defun keyed-extremum (order key winner xs)
   (when xs
-    (let ((best (invoke-value key winner)) (second (invoke-value key (first xs))))
+    (let ((best (invoke-value-1 key winner)) (second (invoke-value-1 key (first xs))))
       ;; The two-argument comparison chooses its right operand on unordered
       ;; keys. Later comparisons replace the winner only on an ordered match.
       (unless (eql order (number-order best second)) (setf winner (first xs) best second))
       (dolist (x (rest xs))
-        (let* ((candidate (invoke-value key x)) (comparison (number-order candidate best)))
+        (let* ((candidate (invoke-value-1 key x)) (comparison (number-order candidate best)))
           (when (or (eql order comparison) (eql 0 comparison))
             (setf winner x best candidate))))))
   winner)
@@ -1615,7 +1694,7 @@
   (let ((sample (random 1d0)))
     (if supplied (clj-multiply limit sample) sample)))
 (defcore "rand-int" (1 1) (limit)
-  (checked-int-argument (invoke-value (core-var "rand") limit)))
+  (checked-int-argument (invoke-value-1 (core-var "rand") limit)))
 
 (defun parse-string-input (x)
   (unless (clj-string-p x) (raise-clj :argument "Expected a string"))
