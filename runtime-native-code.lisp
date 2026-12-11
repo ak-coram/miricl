@@ -327,6 +327,29 @@
     (then (global.set $native-argument-empty (array.new_default $objects (i32.const 0)))))
   #@(extern.convert_any (array.new $objects (global.get $native-argument-empty) (local.get $count))))
 
+;; Initialize a private prefix in fresh storage before publishing the packet.
+;; For complete prefixes ARRAY.NEW_DEFAULT needs no non-Lisp sentinel.
+(define-runtime-function $native-args-prefix
+    (($count i32) ($a externref) ($b externref) ($c externref) ($d externref)
+     ($e externref) ($f externref) ($g externref) ($h externref)) (externref)
+  (:export-raw "native-args-prefix")
+  (:locals ($data (ref $objects)) ($extra i32))
+  (wat-fail-when #@(i32.ge_u (i32.sub (local.get $count) (i32.const 5)) (i32.const 65531))
+    :malformed-form)
+  #@(local.set $extra (i32.and (i32.sub (local.get $count) (i32.const 5)) (i32.const 3)))
+  #@(local.set $data
+      (if (result (ref $objects)) (i32.le_u (local.get $count) (i32.const 8))
+        (then (array.new_default $objects (local.get $count)))
+        (else (ref.cast (ref $objects) (any.convert_extern
+                (call $native-arguments (local.get $count)))))))
+  #@(block $done
+    ,@(loop for name in '($a $b $c $d $e $f $g $h) for i from 0
+            when (>= i 5) collect
+              `(br_if $done (i32.eq (local.get $extra) (i32.const ,(- i 5))))
+            collect `(array.set $objects (local.get $data) (i32.const ,i)
+                       (call $native-checked-value (local.get ,name)))))
+  #@(extern.convert_any (local.get $data)))
+
 (define-runtime-function $native-argument-set
     (($packet externref) ($index i32) ($element externref)) (externref)
   (:export-raw "native-argument-set")
@@ -5238,7 +5261,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
   ($native-wide-call) ($native-narrow-entry) ($native-attach-direct) ($native-attach-direct-root) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-held-target) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
-  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-checked-spine-length) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
+  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-checked-spine-length) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
   ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
   ($native-keyword-symbol-p) ($native-keyword-names-tail) ($native-short-keyword-pairs-p)

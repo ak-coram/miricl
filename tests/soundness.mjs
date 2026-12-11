@@ -1238,6 +1238,17 @@ try {
   }
   const fillArguments = vm.vm['native-argument-fill4'];
   const group = [elements[0], null, elements[0], null];
+  const prefixArguments = vm.vm['native-args-prefix'];
+  const prefix = [...group, elements[0]];
+  const padding = [null, null, null];
+  for (const invalid of [foreign, packets.empty()]) {
+    rejectPacketOperation(() => prefixArguments(prefix.length, ...prefix.with(-1, invalid), ...padding));
+  }
+  rejectPacketOperation(() => prefixArguments(-1, ...prefix, ...padding));
+  const widePacket = prefixArguments(prefix.length + group.length, ...prefix, ...padding);
+  rejectArgument(widePacket, prefix.length);
+  fillArguments(widePacket, prefix.length, ...group);
+  [...prefix, ...group].forEach((value, i) => assert.equal(vm.vm['native-argument'](widePacket, i), value));
   const batch = vm.vm['native-arguments'](1 + group.length);
   vm.vm['native-argument-set'](batch, 0, null);
   rejectPacketOperation(() => fillArguments(batch, 2, ...group));
@@ -2851,9 +2862,12 @@ try {
   const initialized = packetFunction(`(compile-native '(lambda (a &key
       (first (soundness-packet-mutate)) later third)
     (declare (optimize (debug 0)) (ignore first)) (list a later third)))`);
-  const initializedType = vm.vm['core-object-type'](initialized);
-  const initializedReader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${initializedType}:`));
-  const initializedEntry = vm.vm[initializedReader](initialized)[initializedReader.split(':')[2].indexOf('e')];
+  const packetEntry = function_ => {
+    const type = vm.vm['core-object-type'](function_);
+    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
+    return vm.vm[reader](function_)[reader.split(':')[2].indexOf('e')];
+  };
+  const initializedEntry = packetEntry(initialized);
   for (const call of [
     args => vm.javascript.link(0, vm.vm['native-call'](null, initialized, args)),
     args => vm.vm['native-primary-call'](null, initialized, args),
@@ -2870,6 +2884,22 @@ try {
       'The initializer actually mutated the foreign source packet.');
   }
   delete vm.javascript.imports['soundness-packet'];
+
+  // The first argument aliases the public transport. The callee observes
+  // the second argument bound before the forwarder mutates that transport.
+  const forwardArity = 18;
+  const sharedForward = packetFunction(`(make-soundness-shared-forwarder ${forwardArity})`);
+  const sharedEntry = packetEntry(sharedForward);
+  const vectorArgs = vm.vm['native-make-vector-inline'](forwardArity, null);
+  const listArgs = Array(forwardArity).fill(null).reduceRight((tail, x) => vm.vm['native-cons'](x, tail), null);
+  vm.vm['native-vector-set-constant'](vectorArgs, 0, vectorArgs);
+  vm.vm['native-vector-set-constant'](vectorArgs, 1, elements[0]);
+  vm.vm['native-set-list-path'](listArgs, listArgs, 2);
+  vm.vm['native-set-list-path'](elements[0], vm.vm['native-list-path'](listArgs, 3), 2);
+  for (const args of [listArgs, vectorArgs]) {
+    assert.equal(sharedEntry(sharedForward, args), elements[0]);
+    assert.equal(vm.vm['native-argument'](args, 1), null);
+  }
 
   // The image factory keeps its packet ABI while its children may use fixed
   // workers. Exercise that build policy without installing another compiler.

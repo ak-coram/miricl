@@ -15,6 +15,18 @@
            (declare (ignore a b c d) (optimize (debug 1) (safety 1))) 42))))
 (values)
 
+(defun soundness-forwarded-second (owner bound &rest others)
+  (declare (ignore owner others))
+  bound)
+
+(defun make-soundness-shared-forwarder (arity)
+  (let ((parameters (loop repeat arity collect (gensym))))
+    (compile-native
+      `(lambda ,parameters
+         (declare (notinline soundness-forwarded-second) (optimize (debug 0)))
+         (setf (elt ,(first parameters) 1) nil)
+         (soundness-forwarded-second ,@parameters)))))
+
 (defun check-wide-native-calls ()
   (dolist (arity '(5 8 16 17) t)
     (let* ((parameters (loop repeat arity collect (gensym)))

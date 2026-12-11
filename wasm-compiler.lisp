@@ -86,6 +86,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-entry-environment*)
 (defvar *wasm-exceptions*)
 (defvar *wasm-tail-calls* nil)
+(defvar *wasm-forwarded-arguments* nil)
 (defvar *wasm-integer-widths* nil)
 (defvar *wasm-inferred-types* nil)
 (defvar *wasm-type-guards* nil)
@@ -364,6 +365,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-argument-fill4" (:object :i32 :object :object :object :object) :object)
     ("native-scan-call" (:object :i32 :object :object :i32 :i32 :i32) :i32)
     ("native-i31-bit-mask" (:object :i32 :i32) (:object :i32))
+    ("native-args-prefix" (:i32 :object :object :object :object :object :object :object :object) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -787,27 +789,30 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (oddp count) (wasm-call "native-cons"))))
 
 (defun wasm-arguments (values &optional usage)
-  ;; Operand effects already ran left to right. Batch only the private packet
-  ;; construction. Public application adapters still snapshot before any poll.
+  ;; Operand effects already ran left to right. A fresh packet starts with a
+  ;; checked prefix. Only complete groups of four remain for the checked fill.
   (declare (type list values))
   (let* ((count (length values))
-         (limit (if (or (< count 5) *wasm-closed-worker-functions* *wasm-fixed-call-emitter*)
-                    0 (- count (rem count 4))))
+         (prefix (if (and (>= count 5) (not *wasm-closed-worker-functions*)
+                          (not *wasm-fixed-call-emitter*))
+                     (+ 5 (rem (- count 5) 4)) 0))
          (cursor values))
-    (wasm-integer count)
-    (wasm-call "native-arguments")
-    (loop for index from 0 below limit by 4 do
-      (wasm-integer index)
-      (dotimes (offset 4)
-        (let ((value (pop cursor)))
-          (if (or (null usage) (logbitp (+ index offset) usage))
-              (wasm-get value)
-              (wasm-null))))
-      (wasm-call "native-argument-fill4"))
-    (loop for value in cursor for index from limit do
-      (wasm-integer index)
-      (if (or (null usage) (logbitp index usage)) (wasm-get value) (wasm-null))
-      (wasm-call "native-argument-set"))))
+    (labels ((operand (index)
+               (let ((value (pop cursor)))
+                 (if (or (null usage) (logbitp index usage)) (wasm-get value) (wasm-null)))))
+      (wasm-integer count)
+      (cond ((plusp prefix)
+             (dotimes (index prefix) (operand index))
+             (dotimes (index (- 8 prefix)) (wasm-null))
+             (wasm-call "native-args-prefix")
+             (loop for index from prefix below count by 4 do
+               (wasm-integer index)
+               (dotimes (offset 4) (operand (+ index offset)))
+               (wasm-call "native-argument-fill4")))
+            (t
+             (wasm-call "native-arguments")
+             (dotimes (index count)
+               (wasm-integer index) (operand index) (wasm-call "native-argument-set")))))))
 
 (defun native-call-usage (inputs)
   ;; Cached before final liveness; never recursively plan a callee here.
@@ -4277,7 +4282,7 @@ An inverted endpoint pair denotes an empty intersection."
   (declare (type simple-vector value))
   (hir-result-callee value *wasm-result-callees*))
 
-(defun emit-native-tail-builtin (inputs safety)
+(defun emit-native-tail-builtin (inputs safety instruction)
   ;; These exact standard functions return one value. Preserve the tail-call
   ;; checkpoint, frame setup and value cleanup without a generic second arm.
   (let* ((function (second inputs)) (producer (hir-value-producer function))
@@ -4293,13 +4298,63 @@ An inverted endpoint pair denotes an empty intersection."
               (emit-native-fixed-call inputs)
               ;; The primary adapter uses active dynamic state; its legacy
               ;; environment slot is ignored, as for other scalar calls.
-              (progn (wasm-null) (wasm-get function) (wasm-arguments (cddr inputs))
+              (progn (wasm-null) (wasm-get function) (emit-native-tail-arguments instruction (cddr inputs))
                      (wasm-call "native-primary-call"))))
         (wasm-call "native-return1") (wasm-byte #x0f)
         t)))
 
+(defun native-forwarded-argument-p (function value index)
+  ;; The caller consumes a scalar, not the primary value of a group. Cross
+  ;; group edges only between an explicit projection and a VALUES producer.
+  (loop with kind = :single repeat 16
+        while (and value (eq function (hir-value-owner value)) (eq kind (hir-value-kind value)))
+        do (let ((origin (hir-value-producer value)))
+             (when (%hir-instruction-p origin)
+               (case (hir-instruction-opcode origin)
+                 (:argument (return (and (eq kind :single)
+                                         (eql index (first (hir-instruction-attributes origin))))))
+                 (:primary (setq kind :multiple))
+                 (:values (setq kind :single))
+                 (:cell-read (unless (eq kind :single) (return nil))))))
+           (let ((sources (and *wasm-reference-sources* (gethash value *wasm-reference-sources*))))
+             (unless (and sources (null (cdr sources))) (return nil))
+             (setq value (first sources)))))
+
+(defun native-forwarded-argument-sites (function)
+  (when *wasm-tail-calls*
+    (let* ((check (first (hir-block-instructions (hir-function-entry function))))
+           (limits (and check (eq :check-arguments (hir-instruction-opcode check))
+                        (hir-instruction-attributes check)))
+           (count (first limits)) (budget 4096))
+      ;; The exact check executes before every admitted site, including
+      ;; entries invoked directly from outside this module.
+      (when (and count (<= 17 count budget) (eql count (second limits)))
+        (loop for site in *wasm-tail-calls*
+              for actuals = (cddr (hir-instruction-inputs site))
+              while (not (minusp (decf budget (1+ count))))
+              when (and (eq :call (hir-instruction-opcode site))
+                        (let ((last (nthcdr (1- count) actuals)))
+                          (and last (null (cdr last))))
+                        (loop for actual in actuals for i from 0
+                              always (native-forwarded-argument-p function actual i)))
+                collect site)))))
+
+(defun emit-native-tail-arguments (instruction actuals)
+  (if (member instruction (cdr *wasm-forwarded-arguments*) :test #'eq)
+      (progn
+        ;; Ingress returns public Lisp spines/vectors unchanged and produces
+        ;; a fresh checked snapshot for a raw packet. Compare only after
+        ;; ingress succeeds. On a shared container, use the bound values.
+        (dolist (local (list (car *wasm-forwarded-arguments*) 1))
+          (wasm-local local) (wasm-gc #x1a) (wasm-gc #x17 #x6d))
+        (wasm-byte #xd3)
+        (wasm-byte #x04) (wasm-type :object)
+        (wasm-arguments actuals)
+        (wasm-byte #x05) (wasm-local 1) (wasm-byte #x0b))
+      (wasm-arguments actuals)))
+
 (defun emit-native-tail-call (inputs safety instruction)
-  (when (emit-native-tail-builtin inputs safety)
+  (when (emit-native-tail-builtin inputs safety instruction)
     (when *native-tail-decisions*
       (setf (gethash instruction *native-tail-decisions*) :builtin-return))
     (return-from emit-native-tail-call nil))
@@ -4326,7 +4381,7 @@ An inverted endpoint pair denotes an empty intersection."
               (dotimes (i (native-worker-width (native-fixed-arity target)))
                 (if (and (< i (length (cddr inputs))) (or (null usage) (logbitp i usage)))
                     (wasm-get (nth (+ i 2) inputs)) (wasm-null))))
-            (wasm-arguments (cddr inputs)))
+            (emit-native-tail-arguments instruction (cddr inputs)))
         (wasm-byte #x12)
         (when *wasm-function-relocations*
           (push (list (length *wasm-bytes*) entry)
@@ -4336,6 +4391,9 @@ An inverted endpoint pair denotes an empty intersection."
         (setf (gethash instruction *native-tail-decisions*)
               (cond (*wasm-debug* :applied/guarded-direct) (named :applied/named-direct) (t :applied/direct))))
       (if *wasm-debug* (wasm-byte #x0b) (return-from emit-native-tail-call nil))))
+  (emit-native-tail-dispatch inputs instruction))
+
+(defun emit-native-tail-dispatch (inputs instruction)
   ;; Fixed calls share guarded runtime helpers. The ordinary adapter only
   ;; allocates a packet when the selected target cannot use its fixed worker.
   (let ((count (length (cddr inputs))))
@@ -4344,10 +4402,10 @@ An inverted endpoint pair denotes an empty intersection."
       (when (and *native-tail-decisions*
                  (not (eq (gethash instruction *native-tail-decisions*) :applied/guarded-direct)))
         (setf (gethash instruction *native-tail-decisions*) :applied/guarded-dispatch))
-      (return-from emit-native-tail-call nil))
+      (return-from emit-native-tail-dispatch nil))
     (if (<= count 4)
         (emit-native-call-operands inputs)
-        (progn (wasm-get (second inputs)) (wasm-arguments (cddr inputs))))
+        (progn (wasm-get (second inputs)) (emit-native-tail-arguments instruction (cddr inputs))))
     (let ((start (length *wasm-bytes*)))
       (wasm-call (if (<= count 4) (format nil "native-tail-call~D" count) "native-tail-call"))
       (setf (aref *wasm-bytes* start) #x12))
@@ -5211,6 +5269,24 @@ An inverted endpoint pair denotes an empty intersection."
        (wasm-list (cddr inputs) nil) (wasm-get (second inputs)) (wasm-call "native-restart-signal")
        (when (native-value-slot *wasm-scalar-groups* output) (wasm-call "native-primary")))
       (:multiple-value-call
+       ;; Scalar storage alone also admits a primary NIL from zero values.
+       ;; Require exact counts before passing the stored operands to the
+       ;; dispatcher that owns the application's checkpoint and frame.
+       (when (and *wasm-result-arities* (not *wasm-fixed-call-emitter*)
+                  (not *wasm-closed-worker-functions*) (null (nthcdr 16 (cddr inputs)))
+                  (every (lambda (group)
+                           (and (native-value-slot *wasm-scalar-groups* group)
+                                (eql (native-result-arity group *wasm-result-arities*) 1)))
+                         (cddr inputs)))
+         (cond ((member instruction *wasm-tail-calls* :test #'eq)
+                (emit-native-tail-dispatch inputs instruction))
+               ((emit-native-fixed-value-call inputs output) (wasm-set output))
+               (t (emit-native-packet-operands inputs)
+                  (wasm-call (if (or (native-value-slot *wasm-scalar-groups* output)
+                                     (not (native-value-slot *wasm-live-values* output)))
+                                 "native-primary-call" "native-call"))
+                  (wasm-set output)))
+         (return-from emit-native-instruction nil))
        (wasm-get (first inputs)) (wasm-get (second inputs))
        (dolist (group (cddr inputs))
          (wasm-get group)
@@ -8290,7 +8366,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   *wasm-single-calls* *wasm-locals* *wasm-label-depths*)
             (type (unsigned-byte 32) count)
             (type hash-table *wasm-literal-locals*))
-   (let ((*wasm-multiple-result-count* (and *wasm-multiple-result-functions*
+   (let ((*wasm-forwarded-arguments* (native-forwarded-argument-sites function))
+         (*wasm-multiple-result-count* (and *wasm-multiple-result-functions*
                                           (gethash function *wasm-multiple-result-functions*)))
          (*wasm-multiple-result-locals* (native-value-table function))
          (*wasm-captured-result-locals* (native-value-table function))
@@ -8326,6 +8403,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
               (dotimes (i arity)
                 (push (+ (if direct 2 3) raw-count wide-count count) locals) (incf count))
               (setf (native-value-slot *wasm-multiple-result-locals* value) (nreverse locals))))))))
+   (when *wasm-forwarded-arguments*
+     (push (+ (if direct 2 3) raw-count wide-count count) *wasm-forwarded-arguments*)
+     (incf count))
    (when scoped-calls
      (setq *wasm-call-frame-locals* (list nil (+ (if direct 2 3) raw-count wide-count count)))
      (incf count))
@@ -8374,7 +8454,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; foreign slot storage before initializers, literal resolution or callbacks.
     ;; Internal fixed workers remove this prologue when replacing packet reads
     ;; with their already evaluated scalar Wasm parameters.
-    (wasm-local 1) (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1)
+    (wasm-local 1)
+    (when *wasm-forwarded-arguments*
+      (wasm-byte #x22) (wasm-u32 (car *wasm-forwarded-arguments*)))
+    (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1)
     (dolist (literal (svref plan 12))
       (let ((*wasm-literal-locals* nil)) (wasm-literal literal))
       (wasm-byte #x21) (wasm-u32 (gethash literal *wasm-literal-locals*)))

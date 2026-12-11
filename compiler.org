@@ -429,6 +429,20 @@ group. It keeps the list and arity checks and the permitted rest-list
 sharing. FLET and LABELS materialize function objects for uses that survive
 inlining, following references transitively from the enclosing body.
 
+For MULTIPLE-VALUE-CALL, the checked HIR optimizer can expose each argument
+from groups with known result counts. It uses counts from explicit VALUES,
+standard function contracts, closed callees and joins with equal counts.
+The function form and each producer run once in order. Projections read
+the saved group, including across intervening calls. Zero values contribute
+no arguments and one NIL contributes one argument.
+
+At DEBUG 0 and 1, native emission passes proven singleton groups directly
+to the ordinary fixed or packet dispatcher, including in tail position.
+The dispatcher retains the application checkpoint and resolves symbol
+designators at invocation. The target's return count is independent of
+its input groups. Unknown widths and groups beyond the bounded expansion
+use the general group dispatcher.
+
 Recognized VALUES calls construct value groups directly. At DEBUG 0 and 1
 the source and file frontends preserve a standard NTH-VALUE with a
 nonnegative literal index that fits a signed i32. Lowering evaluates the
@@ -680,10 +694,12 @@ selection is complete, the adapter uses ordinary live dispatch or selects
 the worker after the checkpoint. The invocation retains its frame, dynamic
 state cleanup and primary-value handling.
 
-The application compiler fills packets of at least five
-operands in groups of four, with single-slot writes for the remainder. It builds the packet after evaluating the
-operands in HIR order. Each group checks the array type, the span, the
-empty slots and all four values before writing any slot. The shared
+The application compiler constructs wide packets after evaluating the
+operands in HIR order. A checked constructor installs five to eight
+operands in fresh storage, leaving a multiple of four slots to fill.
+Only the selected prefix is part of the call. Each subsequent group
+checks the array type, span, empty slots and all four values before
+writing any slot. The shared
 packet entry unpacks arguments for a matching fixed worker. For a wide
 fixed worker, the entry
 validates exact arity, every slot and the worker attached to the function.
@@ -715,6 +731,15 @@ positional reads from list and vector transports also validate the
 physical representation of the selected value. Ordinary REST
 bindings materialize a fresh list where required. Proven private
 observations may use the packet.
+
+An exact-arity function can forward its private ingress snapshot on a
+wide tail call. The entry must check the count, and each outgoing scalar
+must come from the corresponding incoming position. A bounded walk
+follows primary-value projections and audited, unmodified bindings.
+Ingress returns a fresh snapshot for a raw packet. A shared Lisp list or
+vector keeps its identity, so the caller builds the outgoing packet
+from the values it already bound. Both paths retain the operand effects,
+ordinary target lookup, call checkpoints and multiple-value return.
 
 Ordinary HIR, native method binders and generic effective adapters share
 the packet keyword validator. A bounded, nonpolling check admits a short

@@ -432,6 +432,50 @@
                     (compiler-statistic :optimization/hir-branch-tail))))))))))
   function)
 
+(defun hir-split-value-call-groups (unit)
+  ;; Gather sites before changing the graph. Use the same executable counts
+  ;; as native result storage, including zero, closed calls and uniform joins.
+  (when (some (lambda (f) (>= (hir-function-debug-level f) 2)) (hir-unit-functions unit))
+    (return-from hir-split-value-call-groups nil))
+  (let ((counts nil) (sites nil) (fuel 4096))
+    (dolist (function (hir-unit-functions unit))
+      (let ((pending nil))
+        (dolist (block (hir-function-blocks function))
+          (loop for cell on (hir-block-instructions block) for instruction = (car cell) do
+            (when (minusp (decf fuel)) (return-from hir-split-value-call-groups nil))
+            (when (eq (hir-instruction-opcode instruction) :multiple-value-call)
+              (let ((groups (cddr (hir-instruction-inputs instruction))))
+                (when (and groups (null (nthcdr 16 groups)))
+                  (unless counts (setq counts (hir-result-arities-checked unit)))
+                  (let ((widths (mapcar (lambda (group) (gethash group counts)) groups)))
+                    (when (and (every #'integerp widths) (some (lambda (w) (/= w 1)) widths)
+                               (<= (reduce #'+ widths) 16))
+                      (push (cons cell widths) pending))))))))
+        (when pending (push (cons function pending) sites))))
+    (dolist (entry sites)
+      (let* ((*hir-function* (car entry)) (values (hir-function-values *hir-function*))
+             (*hir-block* (make-hir-block-record 0 nil nil nil nil nil)))
+        (dolist (site (cdr entry))
+          (let* ((cell (car site)) (instruction (car cell))
+                   (inputs (hir-instruction-inputs instruction))
+                   (*hir-origin* (hir-instruction-origin instruction))
+                   (*hir-safety-level* (hir-instruction-safety-level instruction))
+                   (components nil))
+              (loop for group in (cddr inputs) for width in (cdr site) do
+                (if (= width 1) (push group components)
+                    (dotimes (index width)
+                      (push (hir-multiple (hir-nth-value group index)) components))))
+              (setf (hir-instruction-inputs instruction) (list* (first inputs) (second inputs) (nreverse components)))
+              (when (hir-block-instructions *hir-block*)
+                (let ((prefix (nreverse (hir-block-instructions *hir-block*))))
+                  (setf (cdr cell) (nconc (cdr prefix) (cons instruction (cdr cell)))
+                        (car cell) (car prefix)
+                        (hir-block-instructions *hir-block*) nil)))))
+        ;; HIR-NEW-VALUE pushes in construction order. File references index
+        ;; this inventory by ID, including values present before this pass.
+        (setf (hir-function-values *hir-function*)
+              (nconc values (nreverse (ldiff (hir-function-values *hir-function*) values))))))))
+
 (defun optimize-hir-checked (unit)
   (declare (type hir-unit unit))
   (let ((barriers (hir-optimization-barriers unit)))
@@ -446,6 +490,7 @@
                (hir-simplify-cfg function)
                (hir-refresh-predecessors function)
                (hir-share-branch-tails function)))))
+  (hir-split-value-call-groups unit)
   unit)
 
 (defun optimize-hir (unit)

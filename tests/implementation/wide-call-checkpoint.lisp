@@ -11,6 +11,14 @@
   (let ((before *thread-wide-fired*))
     (values before (multiple-value-list (funcall held :first nil :third :fourth :last)))))
 
+(defun thread-grouped-call-at-checkpoint (arm held)
+  (declare (optimize (debug 1)))
+  (funcall arm)
+  (let ((before *thread-wide-fired*))
+    (values before (multiple-value-list
+                     (multiple-value-call held (values :first nil) (values)
+                       (values :third :fourth :last))))))
+
 (defun thread-wide-before (a b c d e)
   (declare (ignore c d) (optimize (debug 0)))
   (values *thread-wide-fired* *thread-wide-owner* :before a b e))
@@ -19,7 +27,7 @@
   (declare (ignore c d) (optimize (debug 0)))
   (values *thread-wide-fired* *thread-wide-owner* :after a b e))
 
-(defun run-thread-wide-call-checkpoint ()
+(defun run-thread-wide-call-checkpoint (caller)
   (let ((saved #'thread-wide-before) (replacement #'thread-wide-after))
     (unwind-protect
          (loop for use-symbol in '(nil t) always
@@ -28,7 +36,7 @@
                   (held (if use-symbol 'thread-wide-designator saved)))
              (setf (symbol-function 'thread-wide-designator) saved)
              (multiple-value-bind (before results)
-                 (thread-wide-call-at-checkpoint
+                 (funcall caller
                    (lambda ()
                      (miricl-threads:without-interrupts
                        (miricl-threads:interrupt-thread (miricl-threads:current-thread)
@@ -46,6 +54,7 @@
       (fmakunbound 'thread-wide-designator))))
 
 (defun check-thread-wide-call-checkpoint ()
-  (and (run-thread-wide-call-checkpoint)
+  (and (run-thread-wide-call-checkpoint #'thread-wide-call-at-checkpoint)
+       (run-thread-wide-call-checkpoint #'thread-grouped-call-at-checkpoint)
        (eq *thread-wide-owner* :outside)
        (not *thread-wide-fired*)))
