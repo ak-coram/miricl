@@ -614,9 +614,10 @@
               (rplaca destination (cons (car form) (forms (cdr form) environment))))
              ((or (not (symbolp (car form))) (special-operator-p (car form))
                   (member (car form) '(quasiquote %%case-form %%list-test %%list-accumulate %%numeric-collect
-                    %%parallel-place-form %%symbol-iterate %%arithmetic-step %%condition-form))
-                  (and (not (symbol-package (car form))) (not (fboundp (car form)))))
+                    %%parallel-place-form %%symbol-iterate %%arithmetic-step %%condition-form)))
               (rplaca destination (%compile-recursive-form form environment)))
+             ;; A fresh symbol can name a lexical function or a forward global
+             ;; call. Its operands have the same lexical scope as any other call.
              (t (rplaca destination (%%compile 1 (car form) (forms (cdr form) environment))))))))
       (defer (lambda () (walk form environment result)))
       (loop while work do
@@ -711,8 +712,6 @@
         (cond
           ((eq operator '%%condition-form)
            (%compile-condition (car args) (cdr args) environment))
-          ((and (symbolp operator) (not (symbol-package operator)) (not (fboundp operator)))
-           (setq %compilation-complete nil) form)
           ((consp operator)
            (unless (eq (car operator) 'lambda) (error 'program-error))
            (%%compile 1 'funcall

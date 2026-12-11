@@ -173,6 +173,11 @@ validates the full record graph, compacts it and publishes the completed
 file. This option requires the whole-program compiler. Both the compiler
 image and the compiler-free interpreter can load the result.
 
+File preparation expands macros in the lexical environment of each call and
+prepares its operands in that environment, including calls to local functions
+and forward references with uninterned names. Special forms with literal or
+binding syntax prepare only their executable parts.
+
 The graph compactor coalesces eligible similar constants and immutable
 resolved code by comparing record kinds and canonical child identities.
 Cycles, fresh symbols and load-time construction recipes retain their
@@ -2726,7 +2731,7 @@ the targets in the destination runtime as the definitions execute.
 The three-argument =clojure.core/reduce= traverses persistent FSet
 storage directly when its own sequence and Reduced operations link to
 their original primitives. This applies to tree-backed vectors and
-subvectors, tree-backed and hash maps, and hash sets. The fold visits
+subvectors, tree-backed and hash maps, and sorted and hash sets. The fold visits
 elements in sequence order, constructs map entries as needed, and
 invokes the supplied reducer on the accumulator and current element.
 The first Reduced result ends that invocation and yields its contained

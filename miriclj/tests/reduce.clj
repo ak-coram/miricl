@@ -19,6 +19,15 @@
   (doseq [coll [m sm]]
     (assert (reduce (fn [ok entry] (and ok (map-entry? entry))) true coll)))
   (assert (= [3 2 1] (reduce conj [] ss)))
+  (doseq [[s prefix] [[(sorted-set 2 3 1) [1 2]] [ss [3 2]]]]
+    (let [seen (atom []) stop (reduced :done)]
+      (assert (identical? stop (reduce 17 stop (empty s))))
+      (assert (identical? stop
+                (reduce (fn [acc x]
+                          (swap! seen conj x)
+                          (if (= x 2) (reduced stop) acc))
+                        nil s)))
+      (assert (= prefix @seen))))
   (assert (= (seq-items (range 31 66)) (reduce conj [] window))))
 
 (let [original (with-meta [1] {:original true})

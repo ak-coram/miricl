@@ -156,7 +156,7 @@
          (when (subvector-p coll) (setf storage (collection-storage storage)))
          (and (typep storage 'fset:wb-seq) storage))
         (:map (and (typep storage '(or fset:wb-map fset:ch-map)) storage))
-        (:set (and (typep storage 'fset:ch-map) storage))))))
+        (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))))
 
 (defun reduce-storage (f init coll storage)
   (flet ((advance (acc item)

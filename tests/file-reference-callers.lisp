@@ -19,6 +19,19 @@
 (defun file-reference-shadow (pair)
   (flet ((file-reference-projected (x) (cdr x))) (file-reference-projected pair)))
 
+(defun check-file-reference-fresh-calls (pair)
+  ;; Each reader label shares one fresh symbol across its definition and use.
+  (macrolet ((element (x) (list 'car x)))
+    (symbol-macrolet ((item (element pair)))
+      (flet ((#1=#:local (x) (values x :flet)))
+        (labels ((#2=#:walk (x) (if (consp x) (#2# (element x)) x)))
+          (unwind-protect
+               (progn
+                 (setf (fdefinition '#3=#:later) #'list)
+                 (equal (#3# (multiple-value-list (#1# item)) (#2# (element pair)))
+                        (list (list (car pair) :flet) (caar pair))))
+            (fmakunbound '#3#)))))))
+
 (defun file-reference-packed-step (words)
   (declare (type (simple-array (unsigned-byte 32) (4)) words))
   (setf (aref words 3)
@@ -61,6 +74,7 @@
          (equal (multiple-value-list (file-reference-primary pair a)) '(t))
          (equal (multiple-value-list (file-reference-primary pair b)) '(nil))
          (eq (file-reference-shadow pair) b)
+         (check-file-reference-fresh-calls pair)
          (check-file-reference-packed-words)
          (unwind-protect
               (progn
