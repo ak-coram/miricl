@@ -19,6 +19,10 @@ const depth = 100000;
 const policy = '(declare (optimize (speed 1) (space 3) (debug 0) (safety 1)))';
 try {
   evaluate('(setq miricl-compiler:*compile-evaluations* nil) (values)');
+  await vm.mountFile('/mixed-return-groups.lisp',
+    await fs.readFile(new URL('./mixed-return-groups.lisp', import.meta.url), 'utf8'));
+  check('native joins preserve exact arity, operand order and saved values',
+    '(progn (load "/mixed-return-groups.lisp") (check-mixed-return-groups))');
   define('optimization-tail-count', `(lambda (n acc) ${policy}
     (if (zerop n) (values acc nil :done)
       (optimization-tail-count (1- n) (1+ acc))))`);

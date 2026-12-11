@@ -67,6 +67,24 @@
   (with-redefs [step original] (assert (= 51 (reduce #'step 0 [1 2 3]))))
   (with-redefs [step original] (assert (= 6 (reduce original 0 [1 2 3])))))
 
+(let [f (fn ([a b] (+ a b)) ([a b c & more] :other))]
+  (assert (= 6 (reduce f 0 [1 2 3])))
+  (assert (= :other (reduce-kv f 0 [1])))
+  (assert (= :done (reduce {:start :next :next :done} :start [1 2]))))
+
+(let [f (fn [acc key & values] (conj acc [key values]))
+      owner (reify clojure.lang.IKVReduce
+              (kvreduce [_ callback seed] [(identical? f callback) seed]))]
+  (assert (= [true :seed] (reduce-kv f :seed owner)))
+  (assert (= [[0 '(3)] [1 '(4)]] (reduce-kv f [] [3 4])))
+  (assert (= :seed (reduce-kv 17 :seed []))))
+
+(def ^:dynamic *kv-step* nil)
+(binding [*kv-step* (fn [_ key item]
+                      (var-set #'*kv-step* (fn [acc k v] (reduced [acc k v])))
+                      item)]
+  (assert (= [3 1 4] (reduce-kv #'*kv-step* nil [3 4 5]))))
+
 (doseq [view? [false true]]
   (let [a (object-array [0 1 2 3]) v (vec a)
         coll (if view? (subvec v 1 3) v)]

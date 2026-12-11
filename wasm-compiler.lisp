@@ -78,6 +78,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-single-calls*)
 (defvar *wasm-scalar-groups*)
 (defvar *wasm-full-groups*)
+(defvar *wasm-return-edges* nil)
 (defvar *wasm-object-types*)
 (defvar *wasm-dispatch-depth*)
 (defvar *wasm-dispatch-indices*)
@@ -1835,7 +1836,7 @@ exhausted work budgets keep every incoming value group."
           (setf (native-value-slot visited value) t)
           (let ((producer (hir-value-producer value)))
             (cond ((or (eq (hir-value-kind value) :single)
-                       (eql (gethash value *wasm-result-arities*) 1))
+                       (eql (native-result-arity value *wasm-result-arities*) 1))
                    (setq seed t))
                   ((not (%hir-instruction-p producer))
                    (let ((sources (native-value-slot incoming value)))
@@ -2259,13 +2260,59 @@ exhausted work budgets keep every incoming value group."
 (defun emit-native-results (value count)
   (dotimes (index count) (emit-native-result value index)))
 
+(defun native-result-arity (value facts)
+  ;; The bounded unit solver can stop before visiting this function. At a
+  ;; local use, validated VALUES operands still certify every supported tuple
+  ;; width, including zero. Leave joins and calls to the unit solver.
+  (or (gethash value facts)
+      (let ((origin (hir-value-producer value)))
+        (when (and (%hir-instruction-p origin) (eq :values (hir-instruction-opcode origin)))
+          (let ((inputs (hir-instruction-inputs origin)))
+            (unless (nthcdr 8 inputs) (length inputs)))))))
+
 (defun native-counted-result-return-p (value)
   ;; Share the exact-count proof used for ordinary local tuple joins. In a
   ;; named function even a single VALUES body ends at its implicit BLOCK join.
   (when (and *wasm-counted-result-producer* *wasm-result-arities*
              (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
-    (let ((arity (gethash value *wasm-result-arities*)))
+    (let ((arity (native-result-arity value *wasm-result-arities*)))
       (and arity (<= 4 arity 8)))))
+
+(defun native-return-edges (blocks forward structured)
+  ;; A mixed-arity join has no common tuple representation. Select individual
+  ;; incoming groups whose entire continuation is just a full-value return.
+  (when (and *wasm-result-arities* (not *wasm-dynamic-bindings*)
+             (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
+    (let ((edges nil) (fuel (list 4096)))
+      (dolist (block blocks)
+        (when (minusp (decf (car fuel))) (return))
+        (let* ((end (hir-block-terminator block)) (opcode (hir-instruction-opcode end))
+               (target (and (member opcode '(:jump :block-return)) (first (hir-instruction-attributes end))))
+               (parameter (and target (first (hir-block-parameters target))))
+               (value (and parameter (if (eq opcode :jump) (first (hir-instruction-inputs end))
+                                         (third (hir-instruction-inputs end)))))
+               (arity (and value (native-result-arity value *wasm-result-arities*))))
+          (when (and arity (native-value-slot *wasm-full-groups* value)
+                     ;; A uniform join already carries its components. Zero
+                     ;; values already travel in a single NIL packet.
+                     (not (eql arity (gethash parameter *wasm-result-arities*)))
+                     (or (and (= arity 1) (native-value-slot *wasm-scalar-groups* value))
+                         (<= 2 arity (if *wasm-counted-result-producer* 8 3)))
+                     (native-tail-forward-p target block forward (cdr structured) fuel))
+            (unless edges (setq edges (make-hash-table :test 'eq)))
+            (setf (gethash block edges)
+                  (make-hir-instruction-record :return (list value) nil nil
+                    (hir-instruction-origin end) :control (hir-instruction-safety-level end))))))
+      edges)))
+
+(defun native-emitted-terminator (block &optional planning)
+  (let* ((end (and *wasm-return-edges* (gethash block *wasm-return-edges*)))
+         (value (and end (first (hir-instruction-inputs end)))))
+    ;; Counts select candidates; the final lowering must actually supply
+    ;; scalar or component locals. A boxed call can have a proven count.
+    (if (and value (or planning (native-value-slot *wasm-scalar-groups* value)
+                        (native-value-slot *wasm-multiple-result-locals* value)))
+        end (hir-block-terminator block))))
 
 (defun native-local-result-groups (function blocks)
   ;; An immediate component consumer also benefits from tuple storage when
@@ -2286,9 +2333,12 @@ exhausted work budgets keep every incoming value group."
             (when (and arity (<= 2 arity 8) (%hir-block-p (hir-value-producer value))
                        (not (native-value-slot *wasm-scalar-groups* value)))
               (push value work)))))
-      (let ((end (hir-block-terminator block)))
+      (let ((end (native-emitted-terminator block t)))
         (when (and (eq (hir-instruction-opcode end) :return)
-                   (native-counted-result-return-p (first (hir-instruction-inputs end))))
+                   (let ((value (first (hir-instruction-inputs end))))
+                     (or (native-counted-result-return-p value)
+                         (and *wasm-result-arities* (not *wasm-fixed-call-emitter*)
+                              (member (native-result-arity value *wasm-result-arities*) '(2 3))))))
           (when (minusp (decf fuel)) (return-from native-local-result-groups nil))
           (push (first (hir-instruction-inputs end)) work))))
     (unless work (return-from native-local-result-groups nil))
@@ -2304,7 +2354,7 @@ exhausted work budgets keep every incoming value group."
                       (third (hir-instruction-inputs end))) (native-value-slot sources parameter)))))
       (loop while work do
         (when (minusp (decf fuel)) (return-from native-local-result-groups nil))
-        (let* ((value (pop work)) (arity (gethash value *wasm-local-result-arities*))
+        (let* ((value (pop work)) (arity (native-result-arity value *wasm-local-result-arities*))
                (origin (hir-value-producer value)))
           (when (and arity (<= 2 arity 8) (not (native-value-slot groups value))
                      (not (native-value-slot *wasm-scalar-groups* value))
@@ -4066,12 +4116,18 @@ exhausted work budgets keep every incoming value group."
          (operands (if setter (cdddr inputs) (cddr inputs))))
     (emit-native-vector-access (first operands) (second operands) (and setter (third inputs)))))
 
-(defun native-tail-forward-p (block)
+(defun native-tail-forward-p (block &optional from forward regions fuel)
   (declare (type simple-vector block))
   ;; Follow value-preserving, effect-free joins to a full multiple-value return.
   (let ((seen nil))
-    (loop
-      (when (or (member block seen :test #'eq) (hir-block-instructions block)) (return nil))
+    (loop for depth from 0 do
+      (when (or (and fuel (or (>= depth 32) (minusp (decf (car fuel))))) (hir-block-instructions block)
+                (member block seen :test #'eq)
+                ;; A structured header can run hoisted work and poll. The
+                ;; dispatcher polls every decreasing edge, even lexical exits.
+                (and from (if regions (svref regions (hir-block-id block))
+                              (and (not forward) (<= (hir-block-id block) (hir-block-id from))))))
+        (return nil))
       (push block seen)
       (let* ((parameter (first (hir-block-parameters block)))
              (terminator (hir-block-terminator block)))
@@ -4083,6 +4139,7 @@ exhausted work budgets keep every incoming value group."
           (:return (return t))
           ((:jump :block-return)
            (unless (hir-instruction-attributes terminator) (return nil))
+           (when from (setq from block))
            (setq block (first (hir-instruction-attributes terminator))))
           (otherwise (return nil)))))))
 
@@ -5447,7 +5504,7 @@ exhausted work budgets keep every incoming value group."
         (dolist (instruction instructions)
           (emit-native-instruction instruction end)
           ))
-      (let* ((terminator (hir-block-terminator block)) (inputs (hir-instruction-inputs terminator))
+      (let* ((terminator (native-emitted-terminator block)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)) (target (first successors)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))
@@ -5562,7 +5619,7 @@ exhausted work budgets keep every incoming value group."
             (emit-native-restore (hir-block-environment block)))
           (dolist (instruction (hir-block-instructions block))
             (emit-native-instruction instruction (hir-block-terminator block)))
-          (let* ((end (hir-block-terminator block)) (inputs (hir-instruction-inputs end))
+          (let* ((end (native-emitted-terminator block)) (inputs (hir-instruction-inputs end))
                  (successors (hir-instruction-attributes end)) (target (first successors)))
             (ecase (hir-instruction-opcode end)
               (:unreachable (wasm-byte #x00))
@@ -8173,6 +8230,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                           (gethash function *wasm-multiple-result-functions*)))
          (*wasm-multiple-result-locals* (native-value-table function))
          (*wasm-captured-result-locals* (native-value-table function))
+         (*wasm-return-edges* (native-return-edges blocks forward structured))
          (captured-groups (native-captured-result-groups function blocks))
          (captured-count 0) (tiered-count 0)
          (scoped-calls
@@ -8190,11 +8248,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (hir-block-instructions block))) blocks))))
      (when (or local-groups worker-groups)
       (dolist (value (hir-function-values function))
-        (let* ((arity (gethash value *wasm-local-result-arities*))
+        (let* ((arity (and (eq (hir-value-kind value) :multiple)
+                           (native-result-arity value *wasm-local-result-arities*)))
                (origin (hir-value-producer value)))
-          (when (and (eq (hir-value-kind value) :multiple)
-                     (not (native-value-slot *wasm-scalar-groups* value))
-                     arity
+          (when (and arity (not (native-value-slot *wasm-scalar-groups* value))
                      (or (and local-groups (native-value-slot local-groups value))
                          (and worker-groups (<= 2 arity 4)))
                      (or (not (%hir-instruction-p origin))
@@ -8295,7 +8352,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (when *wasm-dynamic-bindings*
         (emit-native-restore (hir-block-environment block)))
       (dolist (instruction (hir-block-instructions block)) (emit-native-instruction instruction (hir-block-terminator block)))
-      (let* ((terminator (hir-block-terminator block)) (inputs (hir-instruction-inputs terminator))
+      (let* ((terminator (native-emitted-terminator block)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))

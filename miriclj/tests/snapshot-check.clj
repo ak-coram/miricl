@@ -11,5 +11,7 @@
  (when true :ok) (stored saved-object) (saved-object) (callback-check)
  (with-redefs [clojure.core/+ vector]
    (and (= [40 2] (saved-callback 40))
+        (= 6 (reduce saved-add 0 [1 2 3]))
+        (= [[0 1] 2] (reduce + 0 [1 2]))
         (= "9223372036854775808N" (pr-str (saved-add 9223372036854775807 1)))))
  (parse-long (nth (re-find ticket-matcher) 2))]

@@ -524,6 +524,15 @@ The refinement leaves early opcode selection and callee result protocols
 intact, so newly projected calls use the applicable ordinary call transport.
 Exact-count proofs distinguish zero values from one NIL and can
 select component locals or typed Wasm results for supported tuples.
+If the unit analysis exhausts its budget, a local use can still count
+the operands of an explicit VALUES instruction up to the supported tuple
+width. Calls and block parameters require their own count proofs.
+Ordinary returns publish pairs and triples from component locals. When
+a return joins groups of different widths, a predecessor with a proven
+width can return directly through a bounded chain of empty blocks that
+forward its entire group. This preserves the evaluation of each operand
+at its producer. Dynamic environment restoration, debugger instrumentation,
+loop-header work and dispatcher polls keep their original edges.
 At DEBUG 2 and above, local joins can carry explicit groups of two through
 eight values in component locals. Every incoming group must have the same
 proven width. Calls supply no count facts in this mode. Full-group users
@@ -2719,7 +2728,11 @@ call can use a worker when the qualified core link holds the callable
 registered with that worker. The caller captures the current Var value
 before evaluating the arguments. Afterward a shared guard compares the
 captured operator with the destination runtime's original callable by
-identity. A miss invokes the captured operator normally. The core library
+identity. The numeric predicates ~<~, ~>~, ~<=~, ~>=~ and ~==~ use
+this guard for one or two arguments. The unary call evaluates its
+operand and returns true. The binary call uses the corresponding
+numeric comparison worker.
+A miss invokes the captured operator normally. The core library
 initializer establishes these primitive links before application code runs.
 Protected signallers and foreign array indexing can also encounter an
 original primitive during bootstrap. They consult the core registry when
@@ -2738,6 +2751,17 @@ The first Reduced result ends that invocation and yields its contained
 value. Other representations, live dependencies and source debugging
 use the original Clojure loop. Calls to the public =reduce= Var still
 follow the caller's linking policy.
+
+The storage fold selects a two-argument entry for its captured reducer
+once per traversal. The built-in =reduce-kv= loop selects a
+three-argument entry. An =IKVReduce= implementation receives the
+original callback. Both loops use the matching fixed clause of a
+Clojure function or a positional worker registered for the exact
+built-in function object. A core registration records the workers
+available when it installs that callable. Ambiguous registrations
+and missing workers use the public function. A held Var reads its
+current binding on each step. Variadic clauses, other callable values
+and arity errors retain ordinary invocation behavior when a step runs.
 
 ** Implementation limits
 

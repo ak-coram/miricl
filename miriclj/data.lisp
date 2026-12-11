@@ -1200,18 +1200,56 @@
                      (apply (lambda ,parameters ,@body) ,args)))))))
 
 (defvar *core-call-workers* (make-hash-table :test 'equal))
+(defvar *core-callable-plans* (make-hash-table :test 'eq))
 
-(defun register-core-workers (name function guarded overflow fixed)
-  ;; Keep the public callable alongside the plan so a link to a different
-  ;; generation of the same Var cannot acquire its workers.
-  (setf (gethash name *core-functions*) function
-        (gethash (concatenate 'string "clojure.core/" name) *core-call-workers*)
-        (list* function guarded overflow fixed))
-  function)
+(defun positional-plan-worker (workers arity)
+  ;; The overflow entry precedes the workers indexed by exact arity.
+  (let ((fixed (nthcdr arity (cdr workers))))
+    (if fixed (car fixed) (car workers))))
 
 (defun core-call-worker (plan arity)
-  (let ((fixed (nthcdr arity (cdddr plan))))
-    (if fixed (car fixed) (third plan))))
+  (positional-plan-worker (cddr plan) arity))
+
+(defun register-core-workers (name function guarded overflow fixed)
+  ;; Keep each public generation paired with its lowering plan and the
+  ;; positional callables that already exist in its installation.
+  (let* ((key (concatenate 'string "clojure.core/" name))
+         (old (gethash key *core-call-workers*))
+         (plan (list* function guarded overflow fixed)))
+    (when old
+      (let* ((previous (car old))
+             (others (remove old (gethash previous *core-callable-plans*) :key #'car :test #'eq)))
+        (if others (setf (gethash previous *core-callable-plans*) others)
+            (remhash previous *core-callable-plans*))))
+    (flet ((worker-function (worker)
+             (when (and worker (symbolp worker) (not (eq worker t)) (fboundp worker))
+               (symbol-function worker))))
+      (push (cons plan (mapcar #'worker-function (cddr plan))) (gethash function *core-callable-plans*)))
+    (setf (gethash name *core-functions*) function
+          (gethash key *core-call-workers*) plan))
+  function)
+
+(defun positional-worker (callable arity)
+  (cond ((functionp callable)
+         (let ((entries (gethash callable *core-callable-plans*)))
+           (or (and entries (null (cdr entries)) (positional-plan-worker (cdar entries) arity))
+               callable)))
+        ((clj-function-p callable) (cdr (assoc arity (clj-function-fixed callable))))))
+
+(defmacro define-callback-selector (name invoke &rest parameters)
+  (let ((arity (length parameters)))
+    `(defun ,name (callable)
+       ;; Variadics and bad arities follow the same convention as ordinary invocation.
+       ;; A held Var reads its binding on every callback.
+       (or (positional-worker callable ,arity)
+           (cond ((clj-function-p callable)
+                  (lambda ,parameters (invoke-clj-variadic callable ,arity (list ,@parameters) nil)))
+                 ((clj-var-p callable)
+                  (lambda ,parameters (,invoke (var-value callable) ,@parameters)))
+                 (t (lambda ,parameters (invoke-other-value callable (list ,@parameters)))))))))
+
+(define-callback-selector binary-callable invoke-value-2 a b)
+(define-callback-selector ternary-callable invoke-value-3 a b c)
 
 (defmacro defcore-forward (name (minimum maximum) first &rest more)
   ;; Each worker receives the original operands in order. A single worker
@@ -1595,7 +1633,7 @@
      (defun ,worker (left right)
        (clj-bool (accepted-order-p left right ',accepted ,relation)))
      (register-core-workers ,name (lambda (&rest args) (ordered-values args ',accepted ,name))
-                            nil nil '(nil t ,worker))))
+                            t nil '(nil t ,worker))))
 
 (defcore-order "<" clj-less < (-1))
 (defcore-order ">" clj-greater > (1))

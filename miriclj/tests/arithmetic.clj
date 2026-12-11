@@ -44,6 +44,25 @@
 (ns arithmetic-check (:require [clojure.core :as c]
                                [arithmetic-linked :refer [hi same-number? linked-add]]))
 (defn add-pair [a b] (+ a b))
+(defn order-pair [a b] [(< a b) (> a b) (<= a b) (>= a b) (== a b)])
+(assert (= [true false true false false] (order-pair -2 1)))
+(assert (= [false false true true true] (order-pair 1/2 0.5M) (order-pair -0.0 0.0)))
+(assert (= [false false false false false] (order-pair ##NaN 1) (order-pair 1 ##NaN)))
+(with-redefs [clojure.core/< vector clojure.core/> vector clojure.core/<= vector
+              clojure.core/>= vector clojure.core/== vector]
+  (assert (= [[2 3] [2 3] [2 3] [2 3] [2 3]] (order-pair 2 3)))
+  (assert (= [[] [nil] [1 2 3]] [(<) (< nil) (< 1 2 3)])))
+(let [seen (atom [])]
+  (with-redefs [clojure.core/< <]
+    (assert (= true (< (do (swap! seen conj :first)
+                           (alter-var-root #'clojure.core/< (constantly vector)) 2)
+                       (do (swap! seen conj :second) 3))))
+    (assert (= [:first :second] @seen))
+    (assert (= [2 3] (< 2 3)))))
+(let [seen (atom 0)]
+  (assert (= true (< (do (swap! seen inc) :ignored))))
+  (assert (= 1 @seen)))
+
 (let [captured + live #'clojure.core/+]
   (assert (same-number? 9223372036854775808N (apply captured [hi 1])))
   (assert (same-number? 9223372036854775807N (reduce captured [hi 1 -1])))
