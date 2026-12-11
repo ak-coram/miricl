@@ -2347,7 +2347,7 @@
      ($plan (ref $generic-fixed-plan))
      ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) (:nullable-object)
   (:locals ($index i32) ($position i32) ($args (ref null $objects)))
-  #@(local.set $index (struct.get $obj $n
+  #@(local.set $index (call $native-code-usage
     (ref.as_non_null (struct.get $native-function $direct (local.get $body)))))
   #@(if (i32.or (i32.eqz (local.get $index))
         (i32.and (i32.sub (local.get $index) (i32.const 1)) (i32.const 1)))

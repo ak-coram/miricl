@@ -2324,13 +2324,53 @@ try {
     ...section(1, [2, 0x60, 2, 0x6f, 0x6f, 1, 0x6f,
       0x60, 5, ...Array(5).fill(0x6f), 1, 0x6f]),
     ...section(2, [1, 1, 109, 5, 118, 97, 108, 117, 101, 3, 0x6f, 1]),
-    ...section(3, [2, 0, 1]),
-    ...section(7, [2, 5, 101, 110, 116, 114, 121, 0, 0,
-      6, 100, 105, 114, 101, 99, 116, 0, 1]),
-    ...section(10, [2, ...body([0xd0, 0x6f, 0x0b]), ...body([0x23, 0, 0x0b])]),
+    ...section(3, [3, 0, 1, 1]),
+    ...section(7, [3, 5, 101, 110, 116, 114, 121, 0, 0,
+      6, 100, 105, 114, 101, 99, 116, 0, 1, 5, ...new TextEncoder().encode('first'), 0, 2]),
+    ...section(10, [3, ...body([0xd0, 0x6f, 0x0b]), ...body([0x23, 0, 0x0b]),
+      ...body([0x20, 1, 0x0b])]),
   ])), {m: {value: rawResult}}).exports;
   const uncheckedResult = vm.vm['native-attach-direct-root'](
     vm.vm['core-native-function'](rawEntries.entry, null, null, 0, null), rawEntries.direct, 1);
+  // Changing the arity within the same padded worker signature must select
+  // the new attachment. A usage change on one closure must spare its sibling.
+  const copied = vm.vm['native-attach-direct-root'](uncheckedResult, rawEntries.first, 2);
+  const sibling = vm.vm['native-attach-direct-root'](uncheckedResult, rawEntries.first, 2);
+  const args = packets.make(...elements);
+  const pending = rank1Clone(copied, fields => {fields[directSlot] = null;});
+  for (const invalid of [-1, 4])
+    rejectPacketOperation(() => vm.vm['native-attach-direct-usage'](pending, rawEntries.direct, invalid));
+  assert.equal(vm.vm['native-attach-direct-usage'](pending, rawEntries.first, 1), pending);
+  assert.equal(vm.vm['native-shared-entry'](pending, args), elements[0]);
+  assert.equal(vm.vm['native-call2'](copied, ...elements), elements[0]);
+  assert.equal(vm.vm['native-set-argument-usage'](copied, 0), copied);
+  assert.equal(vm.vm['native-shared-entry'](copied, args), null);
+  assert.equal(vm.vm['native-shared-entry'](sibling, args), elements[0]);
+  assert.equal(vm.vm['native-call1'](uncheckedResult, elements[0]), null);
+
+  const makeCode = vm.vm['core-make-arity-code'];
+  for (const invalid of [foreign, packets.empty(), coreFields(elements[0]).values[3]]) {
+    rejectPacketOperation(() => makeCode(rawEntries.first, invalid, 1, 0));
+    rejectPacketOperation(() => vm.vm['native-set-argument-usage'](invalid, 0));
+    rejectPacketOperation(() => vm.vm['native-attach-direct-root'](invalid, rawEntries.first, 1));
+  }
+  assert.ok(makeCode(rawEntries.first, null, 1, 0));
+  for (const encoded of [NaN, Infinity, -1, 2.5, 19]) {
+    const bits = new BigInt64Array(new Float64Array([encoded]).buffer)[0];
+    const malformed = rank1Clone(copied, fields => {fields[2] = bits;});
+    rejectPacketOperation(() => vm.vm['native-attach-direct'](malformed, rawEntries.first));
+    rejectPacketOperation(() => vm.vm['native-set-argument-usage'](malformed, 0));
+    rejectPacketOperation(() => vm.vm['native-shared-entry'](malformed, args));
+    rejectPacketOperation(() => vm.vm['core-intern-restored-arity'](malformed));
+  }
+  assert.equal(vm.vm['native-call2'](sibling, ...elements), elements[0]);
+  // A descriptor for the correct signature but a different arity cannot be
+  // restored onto this function or entered through the ordinary fallback.
+  const mismatched = rank1Clone(sibling, fields => {
+    fields[directSlot] = coreFields(uncheckedResult).values[directSlot];
+  });
+  rejectPacketOperation(() => vm.vm['core-intern-restored-arity'](mismatched));
+  rejectPacketOperation(() => vm.vm['native-call2'](mismatched, ...elements));
   rejectPacketOperation(() => vm.vm['native-attach-direct-root'](
     vm.vm['core-native-function'](rawEntries.entry, null, null, 0, null), rawEntries.direct, 16));
   for (const invalid of [foreign, packets.empty()]) {

@@ -686,13 +686,22 @@ The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
 including overflow values.
 
-The positional primary adapters recognize a native closure with an
-attached worker of the supplied arity. They validate the operands and
-enter the ordinary worker invocation directly. Selection stays valid
-through worker entry. If the checkpoint can service an interrupt before
-selection is complete, the adapter uses ordinary live dispatch or selects
-the worker after the checkpoint. The invocation retains its frame, dynamic
-state cleanup and primary-value handling.
+For arities zero through four, an ordinary closure's direct-code descriptor
+records the typed worker, exact arity and argument-use mask. The JavaScript
+adapter shares descriptors across closures with the same installed packet
+entry, worker, module storage, arity and mask. Each call passes the actual
+closure, which owns its captures and literals. Updating its argument-use
+mask replaces that closure's descriptor. Image restoration checks the arity,
+mask and module before interning descriptors with the restored entry identities.
+
+The positional primary adapters and unary value-capture adapter admit an
+ordinary attached worker of the supplied arity after checking the operands
+and debugger state. A serviceable checkpoint transfers to ordinary dispatch
+or runs before worker selection. The shared invocation publishes the callee
+frame, snapshots dynamic state and validates the primary result while the
+frame is still visible. It restores scope and frame state across normal and
+nonlocal returns and retains the complete group for value-capture callers.
+These calls enter the worker through a shared indirect Wasm call site.
 
 The application compiler constructs wide packets after evaluating the
 operands in HIR order. A checked constructor installs five to eight

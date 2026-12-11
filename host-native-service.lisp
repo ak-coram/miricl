@@ -296,13 +296,10 @@
                    (host-native-direct-entry interpreter compiled index entry-name)
                  (unwind-protect
                       (if direct
-                          (with-host-native-results (attached interpreter "native-attach-direct-root"
-                              (list function direct (cons 0 arity)) 1)
-                            (if usage
-                                (with-host-native-results (configured interpreter "native-set-argument-usage"
-                                    (list attached (cons 0 usage)) 1)
-                                  (wt::wasmtime-val-clone configured results))
-                                (wt::wasmtime-val-clone attached results)))
+                          (with-host-native-results (attached interpreter
+                              (if usage "core-attach-direct-root-usage" "native-attach-direct-root")
+                              (list* function direct (cons 0 arity) (when usage (list (cons 0 usage)))) 1)
+                            (wt::wasmtime-val-clone attached results))
                           (wt::wasmtime-val-clone function results))
                    (when owned (host-native-free direct))))
                (wt:write-value (host-native-value results 1) 0 0))

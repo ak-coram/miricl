@@ -269,7 +269,7 @@
          ;; Executable proof hints are process-local. Immutable fields are
          ;; constructor arguments, so merely omitting CORE-SET is insufficient.
          (transient (loop for field in fields collect
-                      (or (and (string-equal name '$native-direct-code)
+                      (or (and (member name '($native-direct-code $native-arity-code) :test #'string-equal)
                                (string-equal (second field) '$call-proof))
                           (and (string-equal name '$generic-state)
                                (string-equal (second field) '$c)))))
