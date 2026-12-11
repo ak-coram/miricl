@@ -129,6 +129,17 @@
   (compiler-source-form form)
   (cdddr form))
 
+(defun reachability-clause-function (clause restartp)
+  (declare (optimize (safety 3)))
+  (unless (>= (compiler-list-length clause "condition clause") 2)
+    (compiler-input-fail "condition clause" clause "expected a name and parameter list"))
+  (let ((body (cddr clause)) (options nil))
+    (when restartp
+      (loop while (member (car body) '(:report :interactive :test)) do
+        (unless (cdr body) (compiler-input-fail "restart clause" clause "missing option value"))
+        (pop body) (push (pop body) options)))
+    (values (list* 'lambda (second clause) body) options)))
+
 (defun form-written-variables (form)
   ;; A coarse, bounded proof for lexical function values. Shadowed writes may
   ;; invalidate extra candidates; uncertainty must never erase a call barrier.
@@ -148,6 +159,34 @@
              (loop for pairs on (cdr value) by #'cddr do
                (setf (gethash (car pairs) written) t)
                (push (second pairs) work)))
+            (lambda
+             (compiler-source-form value)
+             (dolist (spec (second value))
+               (when (and (consp spec) (cdr spec)) (push (second spec) work)))
+             (dolist (child (cddr value)) (push child work)))
+            ((let let*)
+             (compiler-source-form value)
+             (dolist (binding (second value))
+               (when (consp binding) (push (second binding) work)))
+             (dolist (child (cddr value)) (push child work)))
+            ((flet labels)
+             (compiler-source-form value)
+             (dolist (definition (second value)) (push (cons 'lambda (cdr definition)) work))
+             (dolist (child (cddr value)) (push child work)))
+            (the (push (third value) work))
+            (miricl::%%condition-form
+             (case (second value)
+               ((handler-case restart-case)
+                (push (third value) work)
+                (dolist (clause (cdddr value))
+                  (multiple-value-bind (function options)
+                      (reachability-clause-function clause (eq (second value) 'restart-case))
+                    (push function work)
+                    (dolist (option options) (push option work)))))
+               ((define-condition handler-bind restart-bind with-simple-restart assert check-type)
+                ;; These carry names, types or place syntax as well as code.
+                (setq unknown t))
+               (otherwise (dolist (child (cddr value)) (push child work)))))
             (multiple-value-bind
              ;; Preparation retains this standard binding syntax for HIR.
              ;; Its variable list is syntax; the value form and body execute.
@@ -171,12 +210,14 @@
                 ;; arbitrary data. Their writes are unknown without expansion.
                 (setq unknown t))
                (t
+                (when (consp (car value)) (push (car value) work))
                 (when (member (car value) '(setf psetf psetq rotatef shiftf incf decf push pop
                                            progv miricl::%%parallel-place-form))
                   (setq unknown t))
                 ;; The checked spine is finite. SEEN bounds shared subtrees,
                 ;; without interpreting quoted data as assignments.
-                (dolist (child (cdr value)) (push child work)))))))))
+                (unless (eq (car value) 'miricl::%%parallel-place-form)
+                  (dolist (child (cdr value)) (push child work))))))))))
     (values written unknown)))
 
 (defun form-references (form &optional load-values)
@@ -185,14 +226,14 @@
   ;; never be mistaken for an executable call (notably a quoted EVAL).
   (multiple-value-bind (written unknown-values) (form-written-variables form)
   (let ((references nil) (barriers nil) (work (list (list form :code nil)))
-        (functions nil)
+        (functions nil) (scopes nil)
         (seen-code (make-hash-table :test 'eq))
         (seen-data (make-hash-table :test 'eq))
         (seen-functions (make-hash-table :test 'eq)))
     (labels ((reference (kind name)
                (when (and (symbolp name) (symbol-package name) (not (keywordp name)))
                  (pushnew (list kind (symbol-key name)) references :test #'equal)))
-             (queue (value mode) (push (list value mode functions) work))
+             (queue (value mode) (push (list* value mode functions scopes) work))
              (global-function-p (name) (not (assoc name functions :test #'equal)))
              (function-reference (name &optional escaping)
                (when (and escaping (member name '(make-instance typep subtypep coerce make-sequence
@@ -202,27 +243,35 @@
                  (if binding
                      (unless (gethash binding seen-functions)
                        (setf (gethash binding seen-functions) t)
-                       (let ((outer functions))
-                         (setq functions (third binding))
-                         (body (second binding))
-                         (setq functions outer)))
+                       ;; A call follows the definition's lexical environment.
+                       ;; It is independent of the call site's syntax ancestry.
+                       (dolist (child (second binding))
+                         (push (list* child :code (third binding) (fourth binding)) work)))
                      (if (symbolp name) (reference :function name)
                          (pushnew (list :function (function-key name)) references :test #'equal)))))
              (body (forms) (dolist (child forms) (queue child :code)))
              (literal (value) (queue value :data)))
       (loop while work do
         (let* ((item (pop work)) (value (car item)) (mode (second item)))
-          (setq functions (third item))
+          (setq functions (third item) scopes (cdddr item))
           (cond
             ((symbolp value)
              (reference (if (eq mode :data) :literal :variable) value)
              (when (and load-values (gethash value load-values))
-               (queue (car (gethash value load-values)) :code)))
+               ;; LOAD-TIME-VALUE recipes execute in the null lexical environment.
+               (push (list (car (gethash value load-values)) :code nil) work)))
             ((and (arrayp value) (not (stringp value)))
              (unless (gethash value seen-data)
                (setf (gethash value seen-data) t)
                (dotimes (i (array-total-size value)) (literal (row-major-aref value i)))))
             ((consp value)
+             ;; A cyclic binder can create fresh environments forever, even
+             ;; though SEEN-CODE bounds revisits in each individual environment.
+             (when (and (eq mode :code)
+                        (member (car value) '(lambda let let* labels flet multiple-value-bind miricl::%%condition-form)))
+               (when (member value scopes :test #'eq)
+                 (compiler-input-fail "reachability form" value "circular executable binding form"))
+               (push value scopes))
              (let ((seen (if (eq mode :data) seen-data
                              (or (gethash functions seen-code)
                                  (setf (gethash functions seen-code) (make-hash-table :test 'eq))))))
@@ -259,6 +308,12 @@
                               (body args))))
                          ((block return-from) (body (cdr args)))
                          (the (literal (car args)) (body (cdr args)))
+                         (miricl::%%parallel-place-form
+                          (if (eql (car args) 3)
+                              (progn (compiler-list-length (second args) "multiple assignment variables")
+                                     (dolist (name (second args)) (reference :variable name))
+                                     (queue (third args) :code))
+                              (body (cdr args))))
                          (miricl::%%case-form
                           (let ((clauses (reachability-case-clauses value)))
                             (queue (second args) :code)
@@ -271,13 +326,32 @@
                                (queue (car forms) :code)
                                (dolist (clause (cdr forms))
                                  (when (eq kind 'handler-case) (literal (car clause)))
-                                 (let ((forms (cddr clause)))
-                                   (when (eq kind 'restart-case)
-                                     (loop while (member (car forms) '(:report :interactive :test)) do
-                                       (pop forms)
-                                       (let ((option (pop forms)))
-                                         (if (symbolp option) (function-reference option t) (queue option :code)))))
-                                   (body forms))))
+                                 (multiple-value-bind (function options)
+                                     (reachability-clause-function clause (eq kind 'restart-case))
+                                   (dolist (option options)
+                                     (if (symbolp option) (function-reference option t) (queue option :code)))
+                                   (queue function :code))))
+                              (define-condition
+                               ;; Names, slots and types are data. Only initforms,
+                               ;; default initargs and the report function execute.
+                               (literal forms)
+                               (compiler-list-length (third forms) "condition slots")
+                               (dolist (slot (third forms))
+                                 (when (consp slot)
+                                   (compiler-list-length slot "condition slot")
+                                   (loop for (key init) on (cdr slot) by #'cddr do
+                                     (when (eq key :initform) (queue init :code)))))
+                               (dolist (option (cdddr forms))
+                                 (compiler-list-length option "condition option")
+                                 (case (car option)
+                                   (:report (let ((report (second option)))
+                                              (if (symbolp report) (function-reference report t) (queue report :code))))
+                                   (:default-initargs
+                                    (loop for pair on (cdr option) by #'cddr do (queue (second pair) :code))))))
+                              (check-type (queue (car forms) :code) (literal (second forms)) (body (cddr forms)))
+                              (assert (queue (car forms) :code)
+                                      (compiler-list-length (second forms) "ASSERT places")
+                                      (body (second forms)) (body (cddr forms)))
                               ((handler-bind restart-bind)
                                (dolist (binding (car forms))
                                  (when (eq kind 'handler-bind) (literal (car binding)))
@@ -315,20 +389,25 @@
                           ;; as function values, including mutual recursion.
                           (let* ((outer functions)
                                  (bindings (mapcar (lambda (definition)
-                                             (list (car definition) (list (cons 'lambda (cdr definition))) nil)) (car args)))
+                                             (list (car definition) (list (cons 'lambda (cdr definition))) nil scopes)) (car args)))
                                  (inner (append bindings outer)))
                             (dolist (binding bindings)
                               (setf (third binding) (if (eq operator 'labels) inner outer)))
                             (setq functions inner) (body (cdr args))
                             (setq functions outer)))
                          (lambda
-                          (let ((outer functions) (parameters (list (car args))))
-                            ;; Mask value facts at parameter bindings, including
-                            ;; optional/key/aux names; extra masks are harmless.
-                            (loop while parameters do
-                              (let ((parameter (pop parameters)))
-                                (cond ((symbolp parameter) (push (list (list :value parameter) nil) functions))
-                                      ((consp parameter) (push (car parameter) parameters) (push (cdr parameter) parameters)))))
+                          (compiler-source-form value)
+                          (let ((outer functions))
+                            (dolist (spec (car args))
+                              (unless (member spec lambda-list-keywords)
+                                ;; An initializer sees all earlier bindings. The
+                                ;; external keyword name is syntax, even if it
+                                ;; names a Lisp operator or a different binding.
+                                (when (and (consp spec) (cdr spec)) (queue (second spec) :code))
+                                (let ((head (if (consp spec) (car spec) spec)))
+                                  (push (list (list :value (if (consp head) (second head) head)) nil) functions))
+                                (when (and (consp spec) (third spec))
+                                  (push (list (list :value (third spec)) nil) functions))))
                             (body (cdr args)) (setq functions outer)))
                          (function
                           (if (symbolp (car args))

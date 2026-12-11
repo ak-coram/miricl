@@ -2,6 +2,7 @@
 ;;;; Calls use native dispatch directly; literal objects retain their identity.
 (defvar %compilation-complete t)
 (defvar %file-compiling nil)
+(defvar %file-hir-parameters nil)
 (defvar %file-load-values nil)
 (defvar %file-lexical-names nil)
 (defvar %compiler-source-path nil)
@@ -38,22 +39,43 @@
   (dolist (name (%file-lexical-specials forms)) (push (cons name name) variables))
   (mapcar (lambda (form) (%file-lexical-form form variables functions blocks tags)) forms))
 
+(defun %file-literal-parameters-p (parameters)
+  ;; The ordinary lambda list has been validated. These initforms can go
+  ;; directly to HIR without compiling them in the initializer environment.
+  (dolist (spec parameters t)
+    (when (consp spec)
+      (let ((form (second spec)))
+        (when (and (consp form) (eq (car form) 'quote)
+                   (consp (cdr form)) (null (cddr form)))
+          (setq form (second form)))
+        (unless (or (null form) (eq form t) (keywordp form) (numberp form)
+                    (characterp form) (stringp form))
+          (return nil))))))
+
 (defun %file-lexical-function (form name variables functions blocks tags)
   (declare (type list variables functions blocks tags))
-  (let* ((body (cddr form)) (specials (%file-lexical-specials body)) (parameters nil))
+  (let* ((body (cddr form)) (specials (%file-lexical-specials body)) (parameters nil) (mode nil))
     ;; Local functions acquire an implicit block when the loader creates their
     ;; closures. Keep RETURN-FROM paired with that block after renaming the
     ;; function. Explicit nested blocks establish their own shadowing scope.
     (unless (equal name (car form))
       (push (cons (if (consp (car form)) (second (car form)) (car form)) name) blocks))
-    (dolist (parameter (second form))
-      (if (eq parameter '&rest) (push parameter parameters)
-          (progn
-            ;; The file frontend has already normalized optional/key/aux
-            ;; arguments. Their initialization code is ordinary lexical code.
-            (unless (symbolp parameter) (error "Unnormalized compiled lambda list."))
-            (setq variables (%file-lexical-bind parameter variables specials))
-            (push (cdar variables) parameters))))
+    (dolist (spec (second form))
+      (cond ((member spec lambda-list-keywords) (setq mode spec) (push spec parameters))
+            (t
+             (let* ((head (if (consp spec) (car spec) spec))
+                    (variable (if (consp head) (second head) head))
+                    (flag (and (consp spec) (third spec))))
+               (setq variables (%file-lexical-bind variable variables specials))
+               (let ((renamed (cdar variables)))
+                 ;; Implicit keyword names follow the original variable.
+                 (when (and (eq mode '&key) (or (consp head) (not (eq renamed variable))))
+                   (setq renamed (list (if (consp head) (first head) (%keyword variable)) renamed)))
+                 (when flag (setq variables (%file-lexical-bind flag variables specials)))
+                 (push (cond (flag (list renamed (second spec) (cdar variables)))
+                             ((consp spec) (cons renamed (cdr spec)))
+                             ((consp renamed) (list renamed))
+                             (t renamed)) parameters))))))
     (%file-code-cons form name
       (cons (nreverse parameters) (%file-lexical-forms body variables functions blocks tags)))))
 
@@ -348,15 +370,26 @@
   ;; Preserve that path's ordinary DEBUG contour for prepared source binders.
   (when (equal (car body) '(declare (%prepared-destructure)))
     (setq body (cdr body)))
-  (when (intersection params '(&optional &key &aux))
-    (let ((normalized (%normalize-lambda params body)))
-      (setq params (car normalized) body (cadr normalized))))
-  (dolist (name params)
-    (unless (eq name '&rest) (setq environment (%%compile 3 environment name))))
   ;; A proclamation may exist only in the compilation environment. Preserve
   ;; its binding semantics in the code rather than depending on the loader's
   ;; symbol flags (EVAL-WHEN need not repeat a proclamation at load time).
-  (let ((specials (remove-if-not (lambda (name) (and (not (eq name '&rest)) (%%compile 18 name))) params)))
+  (let ((names params) (specials nil))
+    (when (intersection params '(&optional &key &aux))
+      (if (and %file-hir-parameters (%file-literal-parameters-p params))
+          (progn
+            (setq names nil)
+            (dolist (spec params)
+              (unless (member spec lambda-list-keywords)
+                (let ((head (if (consp spec) (car spec) spec)))
+                  (push (if (consp head) (second head) head) names))
+                (when (and (consp spec) (third spec)) (push (third spec) names))))
+            (setq names (nreverse names)))
+          (let ((normalized (%normalize-lambda params body)))
+            (setq params (car normalized) names params body (cadr normalized)))))
+    (dolist (name names)
+      (unless (eq name '&rest)
+        (setq environment (%%compile 3 environment name))
+        (when (%%compile 18 name) (pushnew name specials))))
     (when specials
       (let ((declaration (list 'declare (cons 'special specials))))
         (setq body (if (and (stringp (car body)) (cdr body))
@@ -370,7 +403,7 @@
         (list 'function (cons 'lambda parts)))))
 (defun %compile-closure (params body environment)
   (declare (type list environment))
-  (let ((%compilation-complete t))
+  (let ((%compilation-complete t) (%file-hir-parameters nil))
     (let ((parts (%compile-lambda-parts params body environment)))
       ;; Existing closures have already normalized their parameter lists.
       (cons %compilation-complete (cdr parts)))))

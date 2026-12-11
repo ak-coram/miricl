@@ -9246,7 +9246,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun native-apply-runtime-fusions (bodies decoded live functions used entries actual replacements removed signature-targets)
   (let* ((imports (svref *native-import-layout* 0)) (size (length imports))
-         (counts (make-array size)))
+         (counts (make-array size)) (eliminated 0))
     ;; Leave room for local signatures when pricing one-byte type indices.
     ;; Custom linker ABIs need this traversal only for actual fusion sites.
     (when (and (>= size 120)
@@ -9259,7 +9259,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                (let ((index (native-op-argument op)))
                  (decf (aref actual index))
                  (decf (aref next-counts index)))))
-        (maphash (lambda (op prefix) (declare (ignore prefix)) (consume op)) removed)
+        (maphash (lambda (op prefix) (incf eliminated (+ 2 prefix)) (consume op)) removed)
         (maphash (lambda (op target)
                    (consume op)
                    (incf (aref actual target))
@@ -9275,7 +9275,43 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (loop for i below size when (aref retained i)
                    ;; One-byte namespace/name/type lengths, namespace M, and
                    ;; the ABI's ASCII NATIVE- prefix omitted from each field.
-                   sum (- (length (first (aref imports i))) 2))))
+                   sum (- (length (first (aref imports i))) 2)))
+               (saving-proven-p (before after surplus)
+                 ;; With one-byte import indices each removed call saves its
+                 ;; opcode, index and absorbed prefix. Local references survive
+                 ;; every fusion. In a bounded unit only index 128 can widen.
+                 (when (and (<= (max before after) 128) (<= (length live) 8192))
+                   (when (> after before)
+                     ;; Each crossed ordinal can occur in the declarative
+                     ;; segment once. Every entry (including aliases) can
+                     ;; also emit its own index and one direct worker index.
+                     (decf surplus (- after before))
+                     (if entries
+                         (loop for entry in entries for i from 0 do
+                           (when (or (>= i 8192) (<= surplus 2)) (return-from saving-proven-p nil))
+                           (decf surplus 2))
+                         (decf surplus 2))
+                     ;; Each growing reference costs one operand byte and at
+                     ;; most one body-length prefix byte. Ignore all shrinkage.
+                     (dotimes (i (length live))
+                       (when (aref live i)
+                         (let ((ordinal (aref functions i)))
+                           (when (>= ordinal (- 128 before)) (return))
+                           (when (>= ordinal (- 128 after))
+                             (decf surplus (* 2 (aref live i))))))))
+                   ;; Both compact layouts are no larger than their source
+                   ;; bodies: local ordinals and the import base only compact,
+                   ;; and every compact import operand occupies a single byte.
+                   (and (plusp surplus) (every (lambda (b) (<= (length b) #xffffffff)) bodies))))
+               (apply-plan ()
+                 (maphash (lambda (op target) (setf (native-op-argument op) target)) replacements)
+                 (maphash (lambda (op prefix)
+                            (decf (native-op-start op) prefix)
+                            (setf (native-op-code op) nil)) removed)
+                 (replace used next-used)
+                 (dotimes (i size)
+                   (setf (gethash (first (aref imports i)) *wasm-import-counts*) (aref next-counts i)))
+                 t))
         (multiple-value-bind (before before-count) (layout used counts)
           (multiple-value-bind (after after-count) (layout next-used next-counts)
             ;; Include every relocated call/REF.FUNC operand, body length and
@@ -9296,6 +9332,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                       (push signature added)
                       ;; All candidates return one object with scalar arguments.
                       (incf signature-bytes (+ 4 (length (first signature))))))))
+              ;; Eight bytes is the full pricer's largest section-prefix fee.
+              (when (saving-proven-p before-count after-count
+                      (- (+ declaration-saving eliminated) 8 signature-bytes))
+                (return-from native-apply-runtime-fusions (apply-plan)))
               (loop for body in bodies for i from 0 when (aref live i) do
                 (let ((old-size (length body)) (new-size (length body)))
                   (loop for op across (aref decoded i) for index = (native-op-argument op)
@@ -9355,15 +9395,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                     when (and old (aref live old)) collect (aref functions old))))
                 (incf saving (- (wasm-u32-width (+ before-count index))
                                 (wasm-u32-width (+ after-count index)))))
-              (when (plusp saving)
-                (maphash (lambda (op target) (setf (native-op-argument op) target)) replacements)
-                (maphash (lambda (op prefix)
-                           (decf (native-op-start op) prefix)
-                           (setf (native-op-code op) nil)) removed)
-                (replace used next-used)
-                (dotimes (i size)
-                  (setf (gethash (first (aref imports i)) *wasm-import-counts*) (aref next-counts i)))
-                t))))))))
+              (and (plusp saving) (apply-plan)))))))))
 
 (defun native-fuse-vector-indices (bodies decoded live functions used entries)
   ;; Kernel linking has its own ABI. In application code, start from the
@@ -9698,7 +9730,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (mapping (make-array old-count))
          (decoded (coerce (mapcar (lambda (body) (native-read-ops body t)) bodies) 'vector))
          (live (make-array (length bodies) :initial-element nil))
-         (functions (make-array (length bodies))) (function-count 0)
+         (functions (make-array (length live) :initial-element 0)) (function-count 0)
+         (count-references (<= (length live) 8192))
 
          (work (if prune-functions
                    (append (if entries (mapcar (lambda (entry) (gethash entry *native-function-indices*)) entries) '(0))
@@ -9719,9 +9752,16 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (when (member (native-op-code op) '(#x10 #x12 #xd2))
             (let ((target (native-op-argument op)))
               (if (< target old-count) (setf (aref used target) t)
-                  (push (- target old-count) work)))))))
+                  (let ((local (- target old-count)))
+                    (when count-references (incf (aref functions local)))
+                    (push local work))))))))
     (dotimes (i (length bodies))
-      (when (aref live i) (setf (aref functions i) function-count) (incf function-count)))
+      ;; Reuse the two liveness arrays. A live slot carries the number of
+      ;; incoming executable references (zero for a root-only function),
+      ;; while its function slot becomes the final compact ordinal.
+      (when (aref live i)
+        (setf (aref live i) (aref functions i) (aref functions i) function-count)
+        (incf function-count)))
     (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
     ;; Emit once against the complete ABI, then choose compact import indices

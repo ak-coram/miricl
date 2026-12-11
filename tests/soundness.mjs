@@ -3383,6 +3383,7 @@ try {
     (nth-value 1 (form-references
       '(macrolet ((pattern ((a . b)) (list 'quote a))) (pattern (1 . 2))))) t)`);
   const caseOperator = "(car (macroexpand '(case nil (otherwise nil))))";
+  check(await fs.readFile(new URL('./soundness-file-parameters.lisp', import.meta.url), 'utf8'));
   // Private selection syntax keeps operator-looking keys opaque while writes
   // in its executable key form and bodies still invalidate function values.
   check(`(let ((key (list 'multiple-value-bind)))

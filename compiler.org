@@ -90,6 +90,17 @@ MULTIPLE-VALUE-BIND, VALUES, APPLY and other supported forms with their
 lexical semantics. The native bundle backend can reconstruct HIR without
 repeating source normalization.
 
+Ordinary file-compiled functions keep OPTIONAL, KEY and AUX parameters in
+HIR when all defaults are omitted or literal numbers, characters, strings,
+keywords, T or NIL, including quoted forms of those values. File preparation
+binds parameter and supplied-p names in order and preserves external keyword
+names during lexical renaming. The checked packet binder handles presence,
+arity and keyword acceptance. An initializer requiring lexical evaluation
+or containing a compound quoted object goes through the shared lambda
+normalizer. Block compilation captures the definition's optimization policy
+for initializer code. Whole-program reference analysis visits an initializer
+in the scope established by preceding parameters.
+
 The runtime prepares generated destructuring binders when constructing a
 macro expander whose body has no source declarations. Each generated binder
 with a symbol-only ordinary lambda list and an OPTIONAL, KEY or AUX section
@@ -1681,6 +1692,13 @@ a literal load followed by a function lookup with a single checked lookup
 of the current definition. Admission prices import declarations, relocated
 indices and encoded bodies. When these changes can only shrink section
 lengths and counts, their length prefixes require no growth allowance.
+For compact import layouts, the liveness walk counts references to each
+local function. The pruner can then prove that a fusion saves bytes after
+allowing for wider function indices, body and section lengths, signatures,
+exports and table roots. A strictly positive lower bound admits the plan.
+An inconclusive bound or a layout outside the analysis budget uses the
+full relocation price. A subsequent fusion is priced against the layout
+selected by the preceding pass.
 Factory and table layouts are chosen by encoded cost. Equal bodies with
 the same Wasm signature can share code while retaining separate function
 and literal identities.

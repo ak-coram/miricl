@@ -436,7 +436,8 @@
   ;; Delayed blocks retain the definition-time global policy for defaults.
   ;; Body OPTIMIZE declarations start after these initializer expressions.
   (miricl-compiler::compiler-lambda-list parameters)
-  (if (intersection parameters '(&optional &key &aux))
+  (if (and (intersection parameters '(&optional &key &aux))
+           (not (%file-literal-parameters-p parameters)))
       (let ((mode nil)
             (declaration (list 'declare (list 'optimize
               (list 'compilation-speed (ash %size-default-policy -4))
@@ -478,7 +479,8 @@
                         (let ((parts (%compile-lambda-parts parameters body environment)))
                           ;; Normalization moves body declarations into LET*.
                           ;; Its binder scaffolding keeps the definition policy.
-                          (if (intersection parameters '(&optional &key &aux))
+                          (if (and (intersection parameters '(&optional &key &aux))
+                                   (not (intersection (car parts) '(&optional &key &aux))))
                               (cons (car parts) (cons (copy-tree (first body)) (cdr parts)))
                               parts)))))
         (when source-p (setq %file-block-source-p t))
@@ -665,7 +667,7 @@
          (*package* *package*) (*readtable* *readtable*)
          (*compile-file-pathname* (merge-pathnames first)) (*compile-file-truename* (truename first))
          (target (if outputp (compile-file-pathname first :output-file output-file) (compile-file-pathname first)))
-         (%file-compiling t) (%file-load-values (make-hash-table :test 'eq))
+         (%file-compiling t) (%file-hir-parameters t) (%file-load-values (make-hash-table :test 'eq))
          (%file-lexical-names (make-array 16 :adjustable t :fill-pointer 0))
          (%fasl-records (make-array 32 :adjustable t :fill-pointer 0))
          (%fasl-seen (make-hash-table :test 'eq)) (%fasl-roots nil) (%file-top-declarations nil)
