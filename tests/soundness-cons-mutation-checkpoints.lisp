@@ -2,27 +2,28 @@
 ;; The PROGN control verifies that arming and returning the operand do not
 ;; themselves deliver interrupts before the observation. The queued callbacks
 ;; each observe the old slots, including the one at application entry.
-(loop for operation in '(progn rplaca rplacd) always
+(loop for (operation heldp) in '((progn nil) (rplaca nil) (rplacd nil)
+                                 (rplaca t) (rplacd t)) always
   (let* ((writerp (not (eq operation 'progn)))
          (cell (cons :old-car :old-cdr))
          (replacement (cons :new nil))
          (seen nil) (armed 0)
          (worker (compile-native
-                   `(lambda (cell replacement arm)
-                      (declare (optimize (safety 1) (debug 0)))
+                   `(lambda (writer cell replacement arm)
+                      (declare (ignorable writer) (optimize (safety 1) (debug 0)))
                       (let ((delivered 0))
                         (labels ((queue (callback mark value)
                                    (funcall callback mark)
                                    value))
                           (declare (notinline queue))
-                          (,operation cell
+                          (,@(if heldp '(funcall writer) (list operation)) cell
                             (queue arm (lambda () (incf delivered)
                                                   (values :interrupt :extra))
                                        replacement))
                           (values delivered nil :tail)))))))
     (let ((results
             (multiple-value-list
-              (funcall worker cell replacement
+              (funcall worker (and heldp (symbol-function operation)) cell replacement
                 (lambda (mark)
                   (incf armed)
                   (miricl-threads:without-interrupts
@@ -38,7 +39,7 @@
       (assert (equal results (list (if writerp 2 0) nil :tail)))
       (assert (eq (car cell) (if (eq operation 'rplaca) replacement :old-car)))
       (assert (eq (cdr cell) (if (eq operation 'rplacd) replacement :old-cdr))))
-    (when writerp
+    (when (and writerp (not heldp))
       (let ((checked (compile-native
                        `(lambda (cell replacement)
                           (declare (notinline ,operation)

@@ -4024,6 +4024,20 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (call $native-checked-value (local.get $left))
     (call $native-checked-value (local.get $right))))
 
+;; A known standard operation identifies the field. For a held function
+;; the live builtin ID selects the candidate and the canonical slot confirms
+;; its identity. No callback may intervene between admission and the store.
+(defun native-prepaid-cons-store-wat (id &optional function)
+  (wat-fragment #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $a))))
+    ,@(when function
+        (list `(br_if $miss (i32.eqz (ref.eq ,function
+                  (array.get $objects (global.get $canonical-builtin-functions)
+                    (i32.shl ,id (i32.const 1))))))))
+    ,(native-bounded-work-debit-wat '(i32.const 2))
+    (return_call $native-cons-store ,id (ref.cast (ref $cons) (local.get $a)) (local.get $b)))))
+
 ;; The inline arithmetic probe needs the ID before polling. Refresh the
 ;; selected callable and operand shapes if a checkpoint intervenes.
 (define-runtime-function $native-call2-checked
@@ -4031,12 +4045,22 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (:locals ($id i32) ($small-left (ref i31)) ($small-right (ref i31)))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
   (native-small-number-call-wat)
+  (wat-symbol-branch '(local.get $id) '(rplaca rplacd)
+    (native-prepaid-cons-store-wat '(local.get $id) '(local.get $function-object)))
   #@(if (global.get $thread-active)
     (then (call $thread-checkpoint)
       (local.set $id (call $native-builtin-id (local.get $function-object)))
       (drop (call $tag (local.get $a))) (drop (call $tag (local.get $b)))))
   #@(return_call $native-call2-ready
     (local.get $function-object) (local.get $a) (local.get $b) (local.get $id)))
+
+(define-runtime-function $native-cons-store
+    (($id i32) ($cell (ref $cons)) ($value :nullable-object)) (externref)
+  #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'rplaca)))
+    (then (struct.set $cons $car (local.get $cell) (local.get $value)))
+    (else (struct.set $cons $cdr (local.get $cell) (local.get $value))))
+  #@(call $clear-values)
+  #@(extern.convert_any (local.get $cell)))
 
 (define-runtime-function $fixed-cons-mutation
     (($function :nullable-object) ($id i32) ($cell (ref $cons)) ($value :nullable-object))
@@ -4051,12 +4075,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (array.get $objects (global.get $canonical-builtin-functions)
           (i32.shl (local.get $id) (i32.const 1))))
       (i32.eq (call $native-builtin-id (local.get $function)) (local.get $id)))
-    (then
-      (call $clear-values)
-      (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'rplaca)))
-        (then (struct.set $cons $car (local.get $cell) (local.get $value)))
-        (else (struct.set $cons $cdr (local.get $cell) (local.get $value))))
-      (return (extern.convert_any (local.get $cell)))))
+    (then (return_call $native-cons-store (local.get $id) (local.get $cell) (local.get $value))))
   ;; The checkpoint already ran under the same debugger policy as APPLY0.
   #@(local.set $result (call $apply0-ready (local.get $function)
     (call $cons2 (local.get $cell) (local.get $value) (ref.null eq))))
@@ -4663,6 +4682,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (any.convert_extern (local.get $right)))))))))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
+  (wat-integer-branch '(local.get $code)
+    (loop for name in '(rplaca rplacd) collect (1+ (runtime-symbol-id name)))
+    (native-prepaid-cons-store-wat '(i32.sub (local.get $code) (i32.const 1))))
   ;; Both structural predicates accept identity. Distinct immediates are
   ;; distinct integers, while a boxed integer can equal an immediate one.
   ;; Commit only when neither the CALL2 nor the APPLY checkpoint can service
@@ -5504,7 +5526,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-call-captured) ($native-fixed-call-captured)
   ($fixed-structure-apply) ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
   ($native-small-binary) ($native-call0) ($native-call0-dispatch) ($native-call1) ($native-call1-dispatch) ($native-call1-ordinary) ($native-literal-call1-int64) ($native-call2) ($native-call2-dispatch) ($native-call2-checked) ($native-call2-ready)
-  ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-dispatch) ($native-call3-ready) ($native-call4) ($native-call4-dispatch) ($native-call4-ready)
+  ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-dispatch) ($native-call3-ready) ($native-call4) ($native-call4-dispatch) ($native-call4-ready)
   ($native-ranked-coordinate-p) ($native-ranked-arguments-p) ($native-function-header-code) ($native-fixed-array-result)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)

@@ -2245,13 +2245,16 @@ both checkpoints, a canonical builtin with admitted scalar operands
 returns one value without allocating an argument list or entering an
 application frame. Other cases use ordinary framed application.
 
-Fixed native calls to RPLACA and RPLACD share a checked cons mutation
-worker. The runtime validates both operands and identifies the captured
-canonical builtin. It keeps both entry checkpoints before the store and
-rechecks the builtin identity before changing the selected field. A
-successful store returns the original cons as one value without an
-argument list or application frame. Non-cons operands, debugger
-evaluation and identity misses use ordinary framed application.
+Fixed native calls to RPLACA and RPLACD validate both operands and check
+the receiver's physical cons shape. A standard call identifies the field
+by its operation code. A call through a function value also checks the
+held function against the canonical builtin. When the call and
+application checkpoints can both proceed without service, the runtime
+accounts for both before writing the field. The store returns the
+original cons as one value. Ordinary dispatch handles other callables,
+non-cons receivers, debugger evaluation and checkpoints requiring service.
+When a checkpoint services work, the runtime rechecks the held builtin
+before committing the store.
 
 Fixed native calls to BYTE, LDB, LDB-TEST and MASK-FIELD keep the call
 and application checkpoints and authenticate the captured builtin after
