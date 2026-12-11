@@ -59,11 +59,13 @@
                     "(module
                        (import \"p\" \"epoch\" (global $epoch i64))
                        (import \"p\" \"active\" (global $active i32))
+                       (import \"p\" \"debug\" (global $debug i32))
                        (import \"m\" \"poll-token\" (func $poll (result i64)))
                        (func (export \"entry\") (param externref externref) (result externref)
                          i32.const 42 i32.const -1
                          global.get $epoch i64.eqz
                          global.get $active i32.const 1 i32.eq i32.and
+                         global.get $debug i32.const 1 i32.eq i32.and
                          call $poll i64.eqz i32.and
                          select ref.i31 extern.convert_any))")))
     (flet ((run-ordinary ()
@@ -71,8 +73,8 @@
                (format nil "(funcall (miricl-compiler::compiler-primitive 17 ~S #() nil))"
                        ordinary))))
       (assert (= 42 (run-ordinary)))
-      (dolist (import '(("epoch" "(mut i64)") ("active" "(mut i32)")
-                        ("epoch" "i32") ("active" "i64") ("unknown" "i64")))
+      (dolist (import '(("epoch" "(mut i64)") ("active" "(mut i32)") ("debug" "(mut i32)")
+                        ("epoch" "i32") ("active" "i64") ("debug" "i64") ("unknown" "i64")))
         (destructuring-bind (name type) import
           (let ((bytes (wt:wat-to-wasm
                          (format nil "(module (import \"p\" ~S (global ~A))

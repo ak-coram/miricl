@@ -231,7 +231,7 @@
   #@(table $debug-terminal-services 1 1 funcref)
   #@(global $debug-ready (mut i32) (i32.const 0))
   #@(global $debug-connected (export "debugger-connected") (mut i32) (i32.const 0))
-  #@(global $debug-evaluating (mut i32) (i32.const 0))
+  #@(global $debug-evaluating (export "debug-evaluating") (mut i32) (i32.const 0))
   #@(global $debug-internal (mut i32) (i32.const 0))
   #@(global $debug-depth (mut i32) (i32.const 0))
   #@(global $debug-step-depth (mut i32) (i32.const -1))

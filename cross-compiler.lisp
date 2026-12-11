@@ -960,7 +960,6 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                                    "native-vector-set-constant") :test #'equal)
                   (format out "call $~A~%" (subseq target (length "native-"))))
                  ((string= target "native-vector-value") (write-line "call $checked-vector-value" out))
-                 ((string= target "native-vector-length-inline") (write-line "call $vector-data call $vector-length call $int" out))
                  ((string= target "native-sbit-raw") (write-line "call $checked-sbit-raw" out))
                  ((string= target "native-sbit-ref-inline")
                   (write-line "call $checked-sbit-ref" out))
@@ -968,8 +967,10 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                   (write-line "ref.null eq i32.const 0 call $array-element" out))
                  ((string= target "native-row-major-set-inline")
                   (write-line "call $checked-row-major-set" out))
-                 ((string= target "native-length-inline")
-                  (write-line "extern.convert_any call $native-length-inline any.convert_extern ref.cast (ref null eq)" out))
+                 ((member target '("native-length-inline" "native-vector-length-inline") :test #'equal)
+                  ;; A checked vector includes packed and adjustable storage.
+                  ;; Use the same physical extent and active-fill checks as applications.
+                  (format out "extern.convert_any call $~A any.convert_extern ref.cast (ref null eq)~%" target))
                  ((string= target "native-list-length-inline")
                   (write-line "call $list-length-native" out))
                  ((string= target "native-gethash-primary-inline")

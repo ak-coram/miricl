@@ -180,7 +180,7 @@
            (let ((lanes (case argument
                           (#x0d 16)
                           ((#x1b #x1c) 1)
-                          ((#x50 #x51 #xab #xad #xae) 0)
+                          ((#x0e #x11 #x50 #x51 #xab #xad #xae) 0)
                           (otherwise
                            (compiler-input-fail "native SIMD instruction" bytes "unsupported subopcode")))))
              (declare (type (member 0 1 16) lanes))
@@ -193,7 +193,7 @@
              (setq preserve t)))
           ;; These additional scalar opcodes are also outside the optimizer's
           ;; native stack model. Decode their extent and keep the raw body.
-          ((member code '(#x01 #x6c #x6e #x73 #x76 #x77)) (setq preserve t))
+          ((member code '(#x01 #x6c #x6e #x73 #x74 #x76 #x77)) (setq preserve t))
           ((not (member code '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa7 #xac #xad #xd1 #xd3)))
            (error "Unexpected native instruction ~D." code)))
         (when (or (not references-only) (member code '(#x10 #x12 #xd2)))

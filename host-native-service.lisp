@@ -114,7 +114,7 @@
                     (unless (zerop mutability) (host-native-fail "mutable poll global"))
                     (cond ((and (string= name "epoch") (= type #x7e))
                            (push (cons "poll-epoch-ordinary" 1) imports))
-                          ((and (string= name "active") (= type #x7f))
+                          ((and (member name '("active" "debug") :test #'string=) (= type #x7f))
                            (push (cons "poll-active-ordinary" 1) imports))
                           (t (host-native-fail "unsupported poll global ~S with type ~X" name type)))))
                  (t (host-native-fail "unsupported import namespace ~S" namespace)))))

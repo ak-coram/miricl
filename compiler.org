@@ -1440,9 +1440,10 @@ to the same latch. A private counter starts at zero and advances by one
 at its only write. The query relates the comparison and successor to the
 same SSA read and identifies the already evaluated invariant bound, which
 can be a saved result such as LENGTH. The query and its consumers share
-a bounded work budget. In a two-block loop, an emitted LENGTH,
-simple-vector length, CHAR-CODE or INTEGER-LENGTH worker can establish
-that the saved bound fits a signed 32-bit word. The emitter initializes
+a bounded work budget. A checked vector length, CHAR-CODE or INTEGER-LENGTH
+can establish an upper bound from the operation that produced the value.
+A general sequence length can also describe a list and needs a
+representation check. The emitter initializes
 a raw counter on each entry, compares and increments it directly, and
 materializes the current Lisp integer where the program observes it.
 It constructs the successor directly as an immediate while the updated
@@ -1462,10 +1463,22 @@ keeps the ordinary comparison, successor and read. Out-of-line NOTINLINE
 calls and other boxed consumers keep their ordinary calling convention.
 Raw and typed AREF index lowering also consults local and proclaimed
 declarations before selecting a specialized reader.
-The runtime LOOP ACROSS expander validates the vector and captures its
-active length during initialization, then reads current elements through
-checked AREF.
-General mutable list traversal supplies no list-length inference.
+The LOOP expander puts a leading generated termination test in the loop
+header. It preserves the order of subsequent driver tests, user forms,
+parallel steps and FINALLY clauses. Bounded arithmetic drivers also test
+the successor before assigning it to the typed variable. ACROSS validates
+its input and saves the vector's active length during initialization.
+The induction proof can feed reads in different body branches when their
+paths reach the same latch and use the same observed index.
+LOOP IN tests each cursor with ENDP and binds its element. LOOP ON tests
+with ATOM and binds the tail itself. A non-NIL atom at the end of a
+dotted spine terminates ON before any further destructuring. Both drivers
+step the current tail after the body, using CDR or the supplied BY
+function. A checked CONSP or ATOM branch can test the physical cons
+directly. The checked predicate handles all other representations. The
+literal-list bound proof follows the polarity of standard NOT and NULL
+around a terminating predicate. General mutable list traversal supplies
+no list-length inference.
 
 LOOP list accumulation keeps a head and a private tail for each destination.
 COLLECT and COLLECTING add one fresh cons containing the item's primary
@@ -1676,9 +1689,32 @@ scheduler advances the epoch on interrupt enqueue to the running thread,
 segment and external callback entry, and budget refill. Credit expires on
 an epoch change, and the runtime retains one unit for the service boundary.
 
+Prepaid credit can cover paired application checkpoints when neither
+can transfer control. Their multiple-value effects still apply. In a loop,
+standard binary arithmetic on two physical immediate integers can compute
+an immediate result directly. A range or representation miss invokes the
+ordinary operation with the evaluated operands, preserving promotion and
+type errors. The compiler checks the original call's inlining permission
+before applying this substitution to a shared worker.
+
+For a private integer counter or accumulator carried in scalar locals, a
+checked sum or difference can use the current machine operands directly.
+The ordinary operation handles a change of numeric representation, overflow
+or debugger evaluation. A comparison against an invariant value can reuse
+its checked representation while a read of a mutable counter uses its
+current value. The body and its callbacks execute on each iteration.
+
+An application checkpoint clears the physical multiple-value registers.
+Where a paid checkpoint would repeat that clear, a worker can remember
+the completion of the preceding clear. Calls with unknown effects
+invalidate this state. A normal return from a scheduling poll restores
+the saved registers. The first clear still takes place even if the caller
+supplied a single primary value.
+
 The source evaluator and HIR interpreter share a private runtime token at
 their existing evaluation and periodic instruction checkpoints. Native
-modules encode immutable poll globals that support ordinary checkpointing.
+modules encode immutable poll globals and can request the live debugger
+evaluation flag for checked operations.
 The browser installer validates the final module before binding live globals
 and checks that the module cannot write or re-export them. The loader
 reestablishes read access when restoring code. Wasmtime binds the ordinary
@@ -2038,6 +2074,14 @@ subscript, identity word and selected element. An inactive scheduler and
 a NIL identity word allow direct array access after these checks. Other
 cases use the checked worker with the original operands. This keeps the
 destination check at the store, after evaluation of the new value.
+
+Rank-one AREF can use the invariant physical layout of a flat object
+vector or a packed integer vector. The loop can read a checked slot or
+extract an integer lane when its subscript is in range and the operation
+can complete before the next service boundary. It checks mutable metadata
+at the read. An adjustable or displaced array resolves its live storage
+through the checked reader. Element declarations alone do not authorize a
+physical access.
 
 A counted loop that maps a named call from one simple vector to another
 can process a bounded prefix in one runtime call. The compiler checks the

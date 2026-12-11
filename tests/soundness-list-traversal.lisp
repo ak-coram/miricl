@@ -11,6 +11,14 @@
         (compile-native '(lambda (function xs) (mapcar function xs))))
       (pairing
         (compile-native '(lambda (xs ys) (mapcar #'list xs ys))))
+      (tails
+        (compile-native '(lambda (xs)
+          (loop for (head) on xs collect head into seen
+                finally (return (values seen :finished))))))
+      (product
+        (compile-native '(lambda (xs accumulator)
+          (loop for tail on xs do (setq accumulator (* accumulator (car tail))))
+          (values accumulator :finished))))
       (mutate
         (compile-native '(lambda (cell)
           (mapcar (lambda (x) (incf (car x))) (list cell cell)))))
@@ -40,6 +48,13 @@
        armed
        (equal (funcall pairing xs '(a)) '((1 a)))
        (null (funcall pairing nil xs))
+       (equal (multiple-value-list (funcall tails '(1 2 . 99))) '((1 2) :finished))
+       ;; The first two inputs fit i31 but their product is outside i32.
+       ;; Subsequent iterations must keep its promoted magnitude and type.
+       (equal (multiple-value-list (funcall product '(-1073741824 16 . end) -1073741824))
+              (list (ash 1 64) :finished))
+       (handler-case (progn (funcall product '(2 :bad) 1) nil) (type-error () t))
+       (equal (multiple-value-list (funcall product '(1/2 4) 3)) '(6 :finished))
        (handler-case (progn (funcall mapping #'identity bad) nil) (type-error () t))
        (handler-case (progn (funcall pairing nil '(a . b)) nil) (type-error () t))
        ;; Traversal results after a callback rewires a cdr are unspecified.

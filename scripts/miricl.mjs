@@ -1109,8 +1109,8 @@ function instantiateNative(module, bytes, vm, imports) {
         const type = section.take(1)[0];
         if (scope === "p") {
           const slot = offsets.length;
-          if (type !== 3 || name !== ["epoch", "active"][slot] ||
-              section.take(1)[0] !== [0x7e, 0x7f][slot]) fail("unexpected poll global");
+          if (type !== 3 || name !== ["epoch", "active", "debug"][slot] ||
+              section.take(1)[0] !== [0x7e, 0x7f, 0x7f][slot]) fail("unexpected poll global");
           offsets.push(payload.byteOffset - bytes.byteOffset + section.position);
           if (section.take(1)[0] !== 0) fail("poll global must be immutable");
         } else if (scope !== "m") {
@@ -1133,19 +1133,19 @@ function instantiateNative(module, bytes, vm, imports) {
       for (let index = 0; index < count; index++) {
         skipName();
         const type = section.take(1)[0], target = section.word();
-        if ((type === 3 && target < 2) || (type === 0 && target === tokenIndex)) {
+        if ((type === 3 && target < offsets.length) || (type === 0 && target === tokenIndex)) {
           fail("re-export of poll state or token");
         }
       }
     }
     if (section.position !== payload.length) fail("unexpected section data");
   }
-  if (offsets.length !== 2 || tokenIndex === -1) fail("incomplete poll imports");
+  if (offsets.length < 2 || tokenIndex === -1) fail("incomplete poll imports");
 
   const epoch = vm["poll-epoch-base"], active = vm["thread-active"];
-  const token = vm["poll-epoch-token"];
-  if (!epoch || !active || !token) {
-    return new WebAssembly.Instance(module, {...imports, p: {epoch: 0n, active: 1}});
+  const token = vm["poll-epoch-token"], debug = vm["debug-evaluating"];
+  if (!epoch || !active || !token || (offsets.length === 3 && !debug)) {
+    return new WebAssembly.Instance(module, {...imports, p: {epoch: 0n, active: 1, debug: 1}});
   }
 
   //~ The Wasm validator proved the original globals are never written. Keep
@@ -1153,7 +1153,7 @@ function instantiateNative(module, bytes, vm, imports) {
   const promoted = bytes.slice();
   for (const offset of offsets) promoted[offset] = 1;
   return new WebAssembly.Instance(new WebAssembly.Module(promoted), {
-    ...imports, p: {epoch, active},
+    ...imports, p: {epoch, active, debug},
     m: {__proto__: null, ...imports.m, "poll-token": token},
   });
 }

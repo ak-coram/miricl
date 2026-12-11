@@ -1558,6 +1558,7 @@
   #@(call $native-call2-checked (call $native-checked-value (extern.convert_any
       (call $standard-function-code (i32.add (local.get $op) (i32.const ,(1+ (runtime-symbol-id '+)))))))
     (local.get $a) (local.get $b)))
+
 (define-native-integer-entry $native-lt-int64 "native-lt-int64" < i64.lt_s $bool)
 (define-native-integer-entry $native-gt-int64 "native-gt-int64" > i64.gt_s $bool)
 (define-native-integer-entry $native-le-int64 "native-le-int64" <= i64.le_s $bool)
@@ -1583,14 +1584,12 @@
 ;; debit resumes outer dispatch. Due service and misses take the original
 ;; entry, which can observe changes to the shape or backing before access.
 (define-runtime-function $native-direct-aref
-    (($function externref) ($value externref) ($array externref) ($subscript externref) ($write i32))
+    (($function externref) ($value externref) ($array externref) ($index i32) ($write i32))
     (externref)
   (:locals ($data (ref null any)) ($packed (ref $packed-vector)) ($vector (ref $vector))
-           ($element :nullable-object) ($index i32) ($length i32) ($header (ref $array)) ($result :nullable-object))
+           ($element :nullable-object) ($kind i32) ($length i32) ($header (ref $array)) ($result :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
-    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $subscript)))))
-    (local.set $index (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $subscript)))))
     (if (local.get $write)
       (then
         ;; A failed probe must leave argument conditions and pending work to CALL3.
@@ -1624,11 +1623,13 @@
       (if (ref.test (ref $packed-vector) (local.get $data))
         (then
           (local.set $packed (ref.cast (ref $packed-vector) (local.get $data)))
-          (br_if $miss (i32.eqz (call $packed-valid-p (local.get $packed))))
-          (br_if $miss (i32.ge_u (local.get $index) (call $packed-length (local.get $packed))))
+          (local.set $kind (call $packed-kind (local.get $packed)))
+          (local.set $length (call $array-numeric-capacity (local.get $kind) (local.get $packed)))
+          (br_if $miss (i32.or (i32.lt_s (local.get $length) (i32.const 0))
+            (i32.ge_u (local.get $index) (local.get $length))))
           ,(native-bounded-work-debit-wat '(i32.const 1))
           (local.set $element (call $array-packed-element
-            (call $packed-kind (local.get $packed)) (local.get $packed) (local.get $index)
+            (local.get $kind) (local.get $packed) (local.get $index)
             (local.get $element) (local.get $write))))
         (else
           (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $data))))
@@ -1645,20 +1646,47 @@
     (return (extern.convert_any (local.get $element))))
   #@(if (local.get $write)
     (then (return_call $native-call3
-      (local.get $function) (local.get $value) (local.get $array) (local.get $subscript))))
+      (local.get $function) (local.get $value) (local.get $array) (extern.convert_any (call $int (local.get $index))))))
   #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'aref)))
-    (local.get $array) (local.get $subscript)))
+    (local.get $array) (extern.convert_any (call $int (local.get $index)))))
 
 (define-runtime-function $native-aref-checked (($array externref) ($index externref)) (externref)
   (:export-raw "native-aref-checked")
-  #@(return_call $native-direct-aref (ref.null extern) (ref.null extern)
-    (local.get $array) (local.get $index) (i32.const 0)))
+  #@(if (ref.test (ref i31) (any.convert_extern (local.get $index)))
+    (then (return_call $native-aref-i31-index (local.get $array)
+      (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $index)))))))
+  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'aref)))
+    (local.get $array) (local.get $index)))
+
+(define-runtime-function $native-packed-index-layout (($array externref)) (i32 i32 i32 i32)
+  (:export-raw "native-packed-index-layout")
+  (:locals ($data (ref $packed-vector)) ($kind i32) ($size i32) ($width i32) ($bias i32))
+  ;; A zero extent declines without signaling, including before a zero-trip
+  ;; loop. Extent, kind and backing cannot change. HASH is checked at access.
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $packed-vector) (any.convert_extern (local.get $array)))))
+    (local.set $data (ref.cast (ref $packed-vector) (any.convert_extern (local.get $array))))
+    (local.set $kind (call $packed-kind (local.get $data)))
+    (local.set $size (call $array-numeric-capacity (local.get $kind) (local.get $data)))
+    (br_if $miss (i32.le_s (local.get $size) (i32.const 0)))
+    (br_if $miss (i32.eqz (call $array-numeric-request-p (local.get $kind) (i32.const 4))))
+    (local.set $width (array.get $digits (global.get $array-widths) (local.get $kind)))
+    (br_if $miss (i32.gt_u (i32.add (local.get $width) (i32.const 31)) (i32.const 61)))
+    (if (i32.lt_s (local.get $width) (i32.const 0))
+      (then (local.set $width (i32.sub (i32.const 0) (local.get $width)))
+        (local.set $bias (i32.shl (i32.const 1) (i32.sub (local.get $width) (i32.const 1))))))
+    (return (local.get $size) (call $array-kind-scale (local.get $kind))
+      (i32.sub (i32.shl (i32.const 1) (local.get $width)) (i32.const 1)) (local.get $bias)))
+  #@(i32.const 0) #@(i32.const 0) #@(i32.const 0) #@(i32.const 0))
 
 (define-runtime-function $native-set-aref-checked
     (($function externref) ($value externref) ($array externref) ($index externref)) (externref)
   (:export-raw "native-set-aref-checked")
-  #@(return_call $native-direct-aref (local.get $function) (local.get $value)
-    (local.get $array) (local.get $index) (i32.const 1)))
+  #@(if (ref.test (ref i31) (any.convert_extern (local.get $index)))
+    (then (return_call $native-direct-aref (local.get $function) (local.get $value) (local.get $array)
+      (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $index)))) (i32.const 1))))
+  #@(return_call $native-call3 (local.get $function) (local.get $value)
+    (local.get $array) (local.get $index)))
 
 (define-runtime-function $native-svref (($vector externref) ($index externref)) (externref)
   (:export-raw "native-svref")
@@ -2053,8 +2081,25 @@
 
 (define-runtime-function $native-vector-length-inline (($vector externref)) (externref)
   (:export-raw "native-vector-length-inline")
-  #@(extern.convert_any (call $int (call $vector-length (call $vector-data
-    (any.convert_extern (local.get $vector)))))))
+  (:locals ($data :nullable-object) ($size i32) ($header (ref $array)))
+  #@(local.set $data (call $native-checked-value (local.get $vector)))
+  #@(if (ref.test (ref $array) (local.get $data))
+    (then
+      (local.set $header (ref.cast (ref $array) (local.get $data)))
+      (local.set $size (call $array-rank1-header-dimension (local.get $header)))
+      (if (i32.lt_s (local.get $size) (i32.const 0))
+        (then (call $list-type-error (local.get $data) (i32.const ,(runtime-symbol-id 'vector)))))
+      (if (i32.ge_s (struct.get $array $fill (local.get $header)) (i32.const 0))
+        (then (local.set $size (struct.get $array $fill (local.get $header))))))
+    (else
+      ;; The boundary already checked the complete flat layout and its extent.
+      (if (ref.test (ref $packed-vector) (local.get $data))
+        (then (local.set $size (call $packed-length (local.get $data))))
+        (else
+          (if (i32.eqz (ref.test (ref $vector) (local.get $data)))
+            (then (call $list-type-error (local.get $data) (i32.const ,(runtime-symbol-id 'vector)))))
+          (local.set $size (call $vector-length (ref.cast (ref $vector) (local.get $data))))))))
+  #@(extern.convert_any (ref.i31 (local.get $size))))
 
 (define-runtime-function $native-gethash-inline
     (($key externref) ($table externref) ($default externref) ($full i32)) (externref)
@@ -2093,11 +2138,11 @@
 (define-runtime-function $native-consp-inline (($value externref)) (externref)
   (:export-raw "native-consp-inline")
   #@(extern.convert_any (call $bool (call $checked-consp
-    (call $native-checked-value (local.get $value))))))
+    (any.convert_extern (local.get $value))))))
 
 (define-runtime-function $native-consp-test (($value externref)) (i32)
   (:export-raw "native-consp-test")
-  #@(call $checked-consp (call $native-checked-value (local.get $value))))
+  #@(return_call $checked-consp (any.convert_extern (local.get $value))))
 
 (define-runtime-function $native-simple-vector-p-inline (($value externref)) (externref)
   (:export-raw "native-simple-vector-p-inline")
@@ -5140,10 +5185,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-aref-i31-index (($array externref) ($subscript i32)) (externref)
   (:export-raw "native-aref-i31-index")
-  ;; Treat every incoming signed i32 as its full integer, including values
-  ;; outside the intended i31 range. The shared worker owns checked ingress.
-  #@(return_call $native-aref-scalar (local.get $array)
-    (i64.extend_i32_s (local.get $subscript)) (i32.const 1)))
+  ;; A miss boxes the full signed i32, including raw callers outside i31.
+  #@(return_call $native-direct-aref (ref.null extern) (ref.null extern)
+    (local.get $array) (local.get $subscript) (i32.const 0)))
 
 ;; The returned index is the next unfinished trip. -1 leaves the remaining
 ;; loop checked, 0 runs one checked trip before retrying, and -2-index carries
@@ -5427,7 +5471,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-lt-int64) ($native-gt-int64) ($native-le-int64) ($native-ge-int64) ($native-eq-int64) ($native-ne-int64)
   ($native-vector-ref) ($native-vector-ref-constant) ($native-vector-set) ($native-vector-set-constant)
   ($native-svref64) ($native-set-svref64) ($native-vector-ref64) ($native-vector-set64)
-  ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked)
+  ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked) ($native-packed-index-layout)
   ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
   ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline) ($native-vector-length-inline)
   ($native-gethash-inline) ($checked-gethash-primary) ($native-gethash-primary-inline) ($native-puthash-inline)

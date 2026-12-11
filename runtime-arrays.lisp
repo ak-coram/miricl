@@ -322,7 +322,20 @@
         (else (call $array-slot-set (local.get $blocks) (local.get $index) (local.get $scale)
           (i64x2.extract_lane 0 (local.get $block)))))
       (return (local.get $value))))
+  ;; A byte or bit already is a valid immediate. LOAD uses the physical
+  ;; lane width; the other narrow integer kinds can have padded lanes.
+  #@(if (i32.eq (local.get $kind) (i32.const 6))
+    (then (return (ref.i31 (call $packed-octet
+      (ref.cast (ref $packed-vector) (local.get $data)) (local.get $index))))))
+  #@(if (i32.eq (local.get $kind) (i32.const 2))
+    (then (return (ref.i31 (i32.wrap_i64
+      (call $array-slot-get (local.get $blocks) (local.get $index) (i32.const 0)))))))
   #@(local.set $width (array.get $digits (global.get $array-widths) (local.get $kind)))
+  #@(if (i32.and (i32.ge_u (local.get $kind) (i32.const 8))
+      (i32.le_u (i32.add (local.get $width) (i32.const 31)) (i32.const 61)))
+    (then (return (ref.i31 (i32.wrap_i64 (call $array-extend-lane
+      (call $array-slot-get (local.get $blocks) (local.get $index) (local.get $scale))
+      (local.get $width)))))))
   #@(if (i32.eq (local.get $scale) (i32.const 7))
     (then
       (local.set $block (array.get $array-blocks (local.get $blocks) (local.get $index)))

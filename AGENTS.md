@@ -439,6 +439,13 @@ semantics, types, values, and control/data flow. Libraries and
 applications, including Game of Life, Maxima and FriCAS are benchmarks
 rather than compiler special cases.
 
+Do not game benchmarks. Target costs shared by ordinary programs at the
+default compiler levels. Measure the original workload alongside independent
+cases that vary inputs, control flow and observable effects while exercising
+the mechanism being optimized. Report gains from eliminating or replacing
+work separately from gains in performing that work. Justify a specialization
+with evidence of broader applicability before integrating it.
+
 Retain useful, correct type-based optimizations when image-size growth is
 modest, even if existing tests or mostly untyped workloads show no immediate
 speedup. Evaluate their benefits on sufficiently typed code and larger

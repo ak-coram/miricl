@@ -85,7 +85,7 @@
   #@(if (ref.test (ref $packed-vector) (local.get $x)) (then (return_call $packed-valid-p (ref.cast (ref $packed-vector) (local.get $x)))))
   #@(return_call $vector-shape-p (local.get $x)))
 
-(define-runtime-function $checked-consp (($x :nullable-object)) (i32)
+(define-runtime-function $checked-consp (($x (ref null any))) (i32)
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
   (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $x))) :malformed-form)
   #@(i32.const 0))
