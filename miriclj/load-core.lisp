@@ -1,4 +1,4 @@
-;;;; Guest build tooling for the Clojure standard library.
+;;;; Compile ordered Clojure sources with the MIRICL file compiler.
 (in-package :miriclj)
 
 (defmethod make-load-form ((value named-value) &optional environment)
@@ -11,7 +11,18 @@
       '*empty-list*
       (make-load-form-saving-slots value :environment environment)))
 
-(defun compile-core-library (source portable native)
+(defun compile-library (sources portable &key native (direct-linking :core))
+  "Compile SOURCES in order into a portable FASL and optionally a native FASL.
+Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or NIL."
+  (unless (member direct-linking '(:core t nil))
+    (error "Expected :CORE, T or NIL for :DIRECT-LINKING."))
+  (unless (and (or (stringp portable) (pathnamep portable))
+               (or (null native) (stringp native) (pathnamep native)))
+    (error "Expected a pathname for each Clojure library output."))
+  (unless (listp sources) (setf sources (list sources)))
+  (unless (and (plusp (miricl-compiler::compiler-list-length sources "Clojure source files"))
+               (every (lambda (path) (or (stringp path) (pathnamep path))) sources))
+    (error "Expected one or more Clojure source pathnames."))
   ;; The file compiler owns these uninterned bootstrap identities. Resolve
   ;; them in this image as the guest compiler-image writer does.
   (flet ((file-symbol (name) (miricl-compiler::compiler-primitive 10 1 name)))
@@ -19,6 +30,8 @@
           (dump (file-symbol "%FASL-DUMP"))
           (execute (file-symbol "%EXECUTE-FASL-INITIALIZER"))
           (initializer-for (file-symbol "%FASL-HIR-INITIALIZER"))
+          (*default-direct-linking* direct-linking)
+          (*library-direct-links* (make-hash-table :test 'eq))
           (roots nil))
       (progv (mapcar #'file-symbol '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-COLLECT-OBJECT-REFERENCES"))
              (list records (make-hash-table :test 'eq) nil)
@@ -29,29 +42,33 @@
                  (funcall execute initializer)))
           ;; Lowering normally installs primitive Vars on first name resolution.
           ;; A runtime loading precompiled code goes straight to the Var reads.
-          (emit (funcall initializer-for
-                  '(progn
-                     (maphash (lambda (name function) (declare (ignore function))
-                                (core-var name))
+          (when *building-core-library*
+            (emit (funcall initializer-for
+                    '(progn
+                     (maphash (lambda (name function)
+                                (core-var name)
+                                (register-core-link (symbol-key (qualified-name "clojure.core" name)) function))
                               *core-functions*)
                      (install-var "miriclj.internal" "lazy-sequence" #'lazy-sequence)
                      (install-var "miriclj.internal" "invoke-with-bindings" #'invoke-with-bindings)
                      (install-var "miriclj.internal" "var-has-root?"
                                   (lambda (var) (clj-bool (not (unbound-root-p (clj-var-root (require-var var)))))))
                      (install-var "miriclj.internal" "assertion-failed" #'assertion-failed)
-                     (install-var "miriclj.internal" "with-decimal-context" #'with-decimal-context))))
-          (with-open-file (stream source)
-            (let* ((text (make-string (file-length stream)))
-                   (end (read-sequence text stream))
-                   (reader (make-source-reader (subseq text 0 end) (file-namestring source))))
-              (loop for form = (read-form reader) while form do
-                ;; Ordinary core forms inherit the same compiler policy as submissions.
-                (process-top-level form
-                  (lambda (original expanded)
-                    (multiple-value-bind (wire declarations) (form-payload original expanded nil)
-                      (when declarations
-                        (emit (funcall initializer-for
-                                `(mapc #'intern-var ',declarations))))
-                      (emit (vector :hir wire))))))))
-          (funcall (file-symbol "%FASL-WRITE") portable (nreverse roots) records)))))
-  (miricl-compiler:compile-native-bundle portable native))
+                     (install-var "miriclj.internal" "with-decimal-context" #'with-decimal-context)))))
+          (dolist (source sources)
+            (with-open-file (stream source)
+              (let* ((text (make-string (file-length stream)))
+                     (end (read-sequence text stream))
+                     (reader (make-source-reader (subseq text 0 end) (namestring source))))
+                (loop for form = (read-form reader) while form do
+                  (process-top-level form
+                    (lambda (original expanded)
+                      (multiple-value-bind (wire declarations) (form-payload original expanded nil)
+                        (when declarations
+                          (emit (funcall initializer-for
+                                  `(mapc #'intern-var ',declarations))))
+                        (emit (vector :hir wire)))))))))
+          (miricl-compiler::write-compact-file portable (nreverse roots) (coerce records 'simple-vector))))))
+  (values (pathname portable) (when native (miricl-compiler:compile-native-bundle portable native))))
+
+(export 'compile-library)

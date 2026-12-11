@@ -86,7 +86,7 @@
 (defun nominal-subclass-p (child parent)
   (and child (or (eq child parent) (eq parent :object-class) (member parent (nominal-supers child)))))
 
-(defcore "class" (1 1) (value) (language-class value))
+(defcore-forward "class" (1 1) language-class)
 (defcore "class?" (1 1) (value) (clj-bool (language-class-p value)))
 (defcore "type" (1 1) (value)
   (let ((type (value-lookup (value-meta value) (keyword-value "type"))))
@@ -99,7 +99,7 @@
 (defun empty-hierarchy ()
   (let ((map (make-data :map nil))) (hierarchy-map map map map)))
 
-(defcore "make-hierarchy" (0 0) () (empty-hierarchy))
+(defcore-forward "make-hierarchy" (0 0) empty-hierarchy)
 
 (defun global-hierarchy () (read-var-key 'miriclj.user::|clojure.core/global-hierarchy|))
 
@@ -267,7 +267,7 @@
     (setf (clj-multifn-methods multi) (assoc-pair (clj-multifn-methods multi) key method)))
   multi)
 
-(defcore "get-method" (2 2) (multi dispatch) (find-multimethod multi dispatch))
+(defcore-forward "get-method" (2 2) find-multimethod)
 (defcore "methods" (1 1) (multi) (clj-multifn-methods (require-multifn multi)))
 (defcore "prefers" (1 1) (multi) (clj-multifn-preferences (require-multifn multi)))
 

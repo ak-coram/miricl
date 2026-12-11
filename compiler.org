@@ -1645,8 +1645,11 @@ or debugging requires it.
 *** Module passes
 
 Module processing pools literals, merges equal code bodies, removes
-unreachable functions and imports, and relocates references. It can fuse
-literal/function lookup sequences.
+unreachable functions and imports, and relocates references. It can replace
+a literal load followed by a function lookup with a single checked lookup
+of the current definition. Admission prices import declarations, relocated
+indices and encoded bodies. When these changes can only shrink section
+lengths and counts, their length prefixes require no growth allowance.
 Factory and table layouts are chosen by encoded cost. Equal bodies with
 the same Wasm signature can share code while retaining separate function
 and literal identities.
@@ -2685,6 +2688,51 @@ receives source authentication and restore checks. The LEM builder loads
 its selected ASDF graph inside Wasm and saves the guest before editor UI
 startup. Existing portable FASLs are independent of whether application
 functions have native entries.
+
+** Direct linking in the Clojure frontend
+
+The frontend resolves a named operator in its lexical and namespace
+environment before choosing a call target. The build default enables
+direct linking for forms compiled in =clojure.core=. Eligible callees
+can belong to any namespace. Forms compiled in other namespaces read
+the current Var by default, including for calls to core functions.
+The caller's namespace can set =:miriclj/direct-linking= metadata to
+override the build default. An explicit =:direct-linking= entry in
+=*compiler-options*= takes precedence over both. A dynamic Var or a
+Var marked =^:redef= keeps its live call.
+Function-value expressions and explicit Var calls read the current
+binding. The caller evaluates operands in source order under each policy.
+
+The linker selects a positional worker when it knows the function's
+fixed arity. A built-in function can register workers by argument count
+alongside its public callable. The linker checks the identity of that
+callable before selecting a worker. For example, two- and three-argument
+=get= calls go directly to their respective lookup methods, so a supplied
+=nil= default still selects the three-argument protocol. Calls outside the
+registered arities use the public callable and its arity checks. A live
+call can use a worker when the qualified core link holds the callable
+registered with that worker. The caller captures the current Var value
+before evaluating the arguments. Afterward a shared guard compares the
+captured operator with the destination runtime's original callable by
+identity. A miss invokes the captured operator normally. The core library
+initializer establishes these primitive links before application code runs.
+Protected signallers and foreign array indexing can also encounter an
+original primitive during bootstrap. They consult the core registry when
+its qualified slot has yet to acquire the primitive.
+A linked caller retains its selected definition
+through subsequent root changes. Portable library initializers establish
+the targets in the destination runtime as the definitions execute.
+
+The three-argument =clojure.core/reduce= traverses persistent FSet
+storage directly when its own sequence and Reduced operations link to
+their original primitives. This applies to tree-backed vectors and
+subvectors, tree-backed and hash maps, and hash sets. The fold visits
+elements in sequence order, constructs map entries as needed, and
+invokes the supplied reducer on the accumulator and current element.
+The first Reduced result ends that invocation and yields its contained
+value. Other representations, live dependencies and source debugging
+use the original Clojure loop. Calls to the public =reduce= Var still
+follow the caller's linking policy.
 
 ** Implementation limits
 

@@ -28,6 +28,10 @@
 (defvar *debug-region* nil)
 (defvar *debug-requested* nil)
 (defvar *native-disassembly* :namespace)
+(defvar *building-core-library* nil)
+(defvar *library-direct-links* nil)
+(defvar *default-direct-linking* :core)
+(defvar *direct-linking* nil)
 
 (defmacro with-evaluation-depth (&body body)
   `(let ((*evaluation-depth* (1+ *evaluation-depth*)))
@@ -81,11 +85,39 @@
 (defun install-var (namespace name value)
   (install-qualified-var (qualified-name namespace name) value))
 
+(defun register-core-link (key function)
+  ;; Qualified keys are interned in MIRICLJ.USER. Both the portable and
+  ;; native library initializers fill the same slots used by compiled calls.
+  (unless (boundp key)
+    (set key (if (clj-function-p function)
+                 (let ((entries (make-array (+ 2 (clj-function-limit function)) :initial-element nil)))
+                   (setf (svref entries 0) function)
+                   (dolist (entry (clj-function-fixed function))
+                     (setf (svref entries (1+ (car entry))) (cdr entry)))
+                   entries)
+                 function))))
+
+(defun install-core-function (qualified meta function)
+  (let ((var (define-var qualified meta function)))
+    (register-core-link (symbol-key qualified) function)
+    var))
+
+(defun install-library-function (qualified meta function link)
+  (let ((var (define-var qualified meta function)))
+    ;; The definition initializer and its callers share LINK in the FASL.
+    ;; Existing callers retain this generation if a later definition replaces it.
+    (when (or (functionp function) (clj-function-p function))
+      (register-core-link link function)
+      (when *library-direct-links* (setf (gethash var *library-direct-links*) link)))
+    var))
+
 (defun core-var (name)
   (let ((qualified (qualified-name "clojure.core" name)))
     (or (find-var qualified)
         (let ((function (core-function name)))
-          (when function (install-qualified-var qualified function))))))
+          (when function
+            (register-core-link (symbol-key qualified) function)
+            (install-qualified-var qualified function))))))
 
 (defun resolve-qualified (name &optional (namespace *current-namespace*))
   (let ((slash (and (> (length name) 1) (position #\/ name))))
@@ -135,7 +167,7 @@
 
 (defcore "find-ns" (1 1) (name) (gethash (require-symbol-text name) *namespaces*))
 (defcore "create-ns" (1 1) (name) (intern-namespace (require-symbol-text name)))
-(defcore "the-ns" (1 1) (name) (namespace-object name))
+(defcore-forward "the-ns" (1 1) namespace-object)
 (defcore "ns-name" (1 1) (ns) (clj-namespace-name (namespace-object ns)))
 (defcore "var?" (1 1) (value) (clj-bool (clj-var-p value)))
 (defcore "var-get" (1 1) (var) (var-value (require-var var)))
@@ -186,7 +218,7 @@
       (raise-clj :state "Cannot set ~A from a different thread" (clj-var-qualified-name var)))
     (setf (cdr binding) value)))
 
-(defcore "var-set" (2 2) (var value) (set-bound-var var value))
+(defcore-forward "var-set" (2 2) set-bound-var)
 
 (defun binding-pairs (map)
   (unless (map-value-p map) (raise-clj :type "Expected a map of Vars to values"))
@@ -237,9 +269,9 @@
   (let ((policy (region-option form (form-meta form) key inherited)))
     (if (eq expanded form) policy (region-option expanded (form-meta expanded) key policy))))
 
-(defun namespace-option (form key)
+(defun namespace-option (form key &optional inherited)
   (let ((namespace (gethash *current-namespace* *namespaces*)))
-    (when namespace (region-option form (clj-namespace-meta namespace) key nil))))
+    (region-option form (and namespace (clj-namespace-meta namespace)) key inherited)))
 
 (defun token-is (form kind spelling)
   (and form (eq (form-kind form) kind) (equal (form-value form) spelling)))
@@ -734,6 +766,7 @@
       (setf meta (conj-one (or meta (%collection :map #())) (quoted-value (pop args)))))
     (region-option namespace meta "miriclj/debug" nil)
     (region-option namespace meta "miriclj/native-disassembly" nil)
+    (region-option namespace meta "miriclj/direct-linking" nil)
     (dolist (clause args)
       (unless (and (eq (form-kind clause) :list) (token-is (first (form-value clause)) :keyword "require"))
         (compile-error-at clause "Expected :require clause"))
@@ -792,63 +825,163 @@
           (lambda ()
             (let ((var (constant-hir qualified)) (meta (constant-hir attributes)))
               (if body
-                  (named-hir 'define-var var meta (if functionp (lower-fn form body environment)
-                                                      (lower-expression (first body) environment nil)))
+                  (let ((value (if functionp (lower-fn form body environment)
+                                   (lower-expression (first body) environment nil))))
+                    (cond ((and functionp *building-core-library* (equal *current-namespace* "clojure.core"))
+                           (named-hir 'install-core-function var meta value))
+                          ((and *library-direct-links* (= *expansion-depth* 1))
+                           (named-hir 'install-library-function var meta value (constant-hir (make-symbol qualified))))
+                          (t (named-hir 'define-var var meta value))))
                   (named-hir 'define-var var meta)))))))))
 
-(defun arithmetic-call-entry (operator environment arguments)
-  ;; Mutable fields and ordinary locals both have entries in the lexical
-  ;; environment. Only a free symbol can designate a core Var here.
+(defun direct-linking-option (form)
+  (let* ((var (gethash 'miriclj.user::|clojure.core/*compiler-options*| *vars*))
+         (options (when var (var-value var))))
+    (when options
+      (multiple-value-bind (value present) (value-lookup options (keyword-value "direct-linking"))
+        (when present (return-from direct-linking-option (truthy-p value)))))
+    (namespace-option form "miriclj/direct-linking"
+                      (if (eq *default-direct-linking* :core)
+                          (equal *current-namespace* "clojure.core")
+                          *default-direct-linking*))))
+
+(defun named-call-target (operator environment arity)
+  ;; Values and quoted Vars still follow the live registry. Only a resolved
+  ;; operator in function position is eligible for linking.
   (when (and operator (not (lexical-binding operator environment)))
     (let* ((qualified (resolve-qualified operator))
-           (row (assoc qualified
-                     '(("clojure.core/+"   0 clj-numeric-identity clj-add core-add)
-                       ("clojure.core/+'"  0 clj-numeric-identity clj-add core-add-prime)
-                       ("clojure.core/*"   1 clj-numeric-identity clj-multiply core-multiply)
-                       ("clojure.core/*'"  1 clj-numeric-identity clj-multiply core-multiply-prime)
-                       ("clojure.core/-"   nil clj-negate clj-subtract core-subtract)
-                       ("clojure.core/-'"  nil clj-negate clj-subtract core-subtract-prime)
-                       ("clojure.core//"   nil clj-reciprocal clj-divide core-divide)
-                       ("clojure.core/inc" nil clj-increment)
-                       ("clojure.core/inc'" nil clj-increment)
-                       ("clojure.core/dec" nil clj-decrement)
-                       ("clojure.core/dec'" nil clj-decrement)
-                       ("clojure.core/abs" nil clj-abs)
-                       ("clojure.core/quot" nil nil clj-quotient)
-                       ("clojure.core/rem" nil nil clj-remainder)
-                       ("clojure.core/mod" nil nil clj-modulo))
-                     :test #'equal)))
-      (when row
-        ;; Rows hold the zero-, one-, two- and variadic implementations.
-        (let ((entry (nth (min 3 (length arguments)) (cdr row))))
-          (when entry (values entry (subseq qualified (1+ (position #\/ qualified))))))))))
+           (key (gethash qualified *vars*))
+           (var (and key (gethash key *vars*)))
+           (core (and key (boundp key) key))
+           (root (and var (clj-var-root var)))
+           (link (or (and var *library-direct-links* (gethash var *library-direct-links*)) core))
+           (entry (and link (symbol-value link)))
+           (same (and entry (eq root (if (simple-vector-p entry) (svref entry 0) entry))))
+           (meta (and var (reference-state-meta (clj-var-state var))))
+           (plan (gethash qualified *core-call-workers*)))
+      (if (and *direct-linking* var
+               (or same (not (or *building-core-library* *library-direct-links*)))
+               (not (member qualified *pending-names* :test #'equal))
+               (not (clj-var-macro-p var)) (not (clj-var-dynamic-p var))
+               (not (assoc var *var-bindings*))
+               (not (and meta (truthy-p (value-lookup meta (keyword-value "redef")))))
+               (or (functionp root) (clj-function-p root)))
+          (let* ((fixed (and (clj-function-p root) (assoc arity (clj-function-fixed root))))
+                 (index (cond ((and same (clj-function-p root)) (if fixed (1+ arity) 0))
+                              (fixed 1)))
+                 (canonical (and same (eq link core)))
+                 (slot (if same link
+                           ;; This interactive call owns its snapshot. A portable
+                           ;; library instead refers to its definition initializer.
+                           (let ((slot (make-symbol qualified)))
+                             (set slot (if fixed (vector root (cdr fixed)) root))
+                             slot))))
+            (values slot index (or (functionp root) fixed)
+                    (and canonical (eq root (car plan)) (core-call-worker plan arity))
+                    (and canonical (functionp root) core)))
+          (values nil nil nil
+                  (and (second plan) core (eq (symbol-value core) (car plan))
+                       (core-call-worker plan arity))
+                  core)))))
 
-(defun original-core-function-p (callable name)
-  (and callable (eq callable (core-function name))))
+(defun core-worker-callable-p (callable key)
+  ;; NAMED-CALL-TARGET verifies the primitive slot before emitting this
+  ;; guard. The packaged core initializer establishes it before library code.
+  (eq callable (symbol-value key)))
+
+(defun original-core-function-p (callable key)
+  ;; A primitive link holds its registering callable. Clojure definitions
+  ;; have entry vectors. Before core initialization use the primitive registry.
+  (and callable
+       (let ((entry (and (boundp key) (symbol-value key))))
+         (eq callable (if (functionp entry) entry
+                          (core-function (subseq (symbol-name key) (length "clojure.core/"))))))))
 
 (defun invoke-protected-signaller (callable condition restarts)
   ;; A local binding or a redefined Var still receives the ordinary call.
-  (cond ((original-core-function-p callable "signal") (signal-condition-value condition nil restarts))
-        ((original-core-function-p callable "error") (signal-condition-value condition t restarts))
+  (cond ((original-core-function-p callable 'miriclj.user::|clojure.core/signal|)
+         (signal-condition-value condition nil restarts))
+        ((original-core-function-p callable 'miriclj.user::|clojure.core/error|)
+         (signal-condition-value condition t restarts))
         (t (invoke-value-1 callable condition))))
 
+(defun lower-named-operator (form environment slot index &optional unused)
+  (if slot
+      (let ((entries nil)
+            (*debug-region* (region-option form (form-meta form) "miriclj/debug" *debug-region*))
+            (*native-disassembly* (region-option form (form-meta form) "miriclj/native-disassembly"
+                                                 *native-disassembly*)))
+        (known-var-key form)
+        (let ((operator
+                (at-expression form form environment
+                  (lambda ()
+                    (unless (and unused (not *debug-region*))
+                      (setf entries (miriclj.hir::hir-read-variable slot nil))
+                      ;; A debugger observing the operator sees the Clojure
+                      ;; function, including when a fixed worker handles the call.
+                      (if (and index (or *debug-region* (zerop index)))
+                          (named-hir 'svref entries (constant-hir 0)) entries))))))
+          (if (and index (plusp index)) (named-hir 'svref entries (constant-hir index)) operator)))
+      (lower-expression form environment nil)))
+
 (defun lower-invocation (items op environment)
-  (let ((callable (lower-expression (car items) environment nil)))
-    (multiple-value-bind (entry name) (arithmetic-call-entry op environment (cdr items))
-      ;; Capture the function first. Every argument is evaluated once, even
-      ;; when an early operand is invalid or a later one changes the Var.
-      (let ((arguments (exprs (cdr items) environment)))
-        (flet ((ordinary ()
-                 (let ((invoker (nth (length arguments)
-                                     '(invoke-value-0 invoke-value-1 invoke-value-2 invoke-value-3))))
-                   (apply #'named-hir (or invoker 'invoke-value) callable arguments))))
-          (if entry
-              (miriclj.hir::conditional
-               (named-hir 'original-core-function-p callable (constant-hir name))
-               (lambda () (if (integerp entry) (constant-hir entry)
-                              (miriclj.hir::call-named entry arguments)))
-               #'ordinary)
-              (ordinary)))))))
+  (multiple-value-bind (slot index direct worker core)
+      (named-call-target op environment (length (cdr items)))
+    ;; Capture the function before evaluating operands, each exactly once.
+    (let ((callable (lower-named-operator (car items) environment slot index worker))
+          (arguments (exprs (cdr items) environment)))
+      (flet ((ordinary ()
+               (let ((invoker (nth (length arguments)
+                                   '(invoke-value-0 invoke-value-1 invoke-value-2 invoke-value-3))))
+                 (apply #'named-hir (or invoker 'invoke-value) callable arguments)))
+             (positional ()
+               (if (or (integerp worker) (eq worker t)) (constant-hir worker)
+                   (miriclj.hir::call-named worker arguments))))
+        (cond (slot (cond (worker (positional))
+                          (direct (miriclj.hir::invoke callable arguments))
+                          (t (ordinary))))
+              (worker
+               (miriclj.hir::conditional
+                (named-hir 'core-worker-callable-p callable (constant-hir core))
+                #'positional #'ordinary))
+              (t (ordinary)))))))
+
+(defun lower-storage-reduce (form args environment tail)
+  (check-arity form args 4)
+  (destructuring-bind (f init coll fallback) args
+    (flet ((original-call-p (name)
+             (multiple-value-bind (slot index direct worker canonical)
+                 (named-call-target name environment 1)
+               (declare (ignore index direct worker))
+               (and slot (eq slot canonical)
+                    (eq slot (existing-symbol-key (qualified-name "clojure.core" name)))
+                    (eq (symbol-value slot) (core-function name)))))
+           (bootstrap-macro-p (name expansion)
+             (let ((var (language-macro-var name)))
+               (and var (not (lexical-binding name environment))
+                    (equal expansion (clj-var-macro-p var))))))
+      (labels ((annotated-p (node)
+                 (or (form-meta node)
+                     (and (consp (form-value node)) (not (eq (form-kind node) :literal))
+                          (some #'annotated-p (form-value node)))))
+               (source-loop () (lower-expression fallback environment tail)))
+        ;; The private form takes lexical operands so either branch uses the
+        ;; same already evaluated arguments. The ordinary loop keeps its sites.
+        (dolist (operand (list f init coll))
+          (unless (and (eq (form-kind operand) :symbol)
+                       (lexical-binding (form-value operand) environment))
+            (compile-error-at operand "Storage reduction requires a local binding")))
+        (if (and *direct-linking* (not *debug-region*) (not *expand-hook*)
+                 (not (some #'annotated-p args))
+                 (bootstrap-macro-p "loop" "loop*") (bootstrap-macro-p "let" "let*")
+                 (every #'original-call-p '("seq" "first" "reduced?" "deref" "next")))
+            (let* ((receiver (lower-expression coll environment nil))
+                   (storage (named-hir 'reducible-storage receiver)))
+              (miriclj.hir::conditional storage
+                (lambda () (named-hir 'reduce-storage (lower-expression f environment nil)
+                                      (lower-expression init environment nil) receiver storage))
+                #'source-loop))
+            (source-loop))))))
 
 (defun lower-call (form environment tail &optional restarts)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
@@ -882,6 +1015,7 @@
       ((equal op "miriclj.internal/reify") (lower-reify form args environment))
       ((equal op "miriclj.internal/extend-type") (lower-extend-type form args environment))
       ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
+      ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-reduce form args environment tail))
       ((equal op "var") (check-arity form args 1) (named-hir 'var-at-key (constant-hir (known-var-key (first args) t))))
       ((equal op "miriclj.internal/ns") (lower-ns form args))
       ((equal op "throw")
@@ -894,8 +1028,16 @@
        (let ((*recurrence* nil)) (lower-with-restarts (list (car args)) (cdr args) environment)))
       ((and restarts op (= 1 (length args))
             (member (resolve-qualified op) '("clojure.core/signal" "clojure.core/error") :test #'equal))
-       (named-hir 'invoke-protected-signaller (lower-expression (car items) environment nil)
-                  (lower-expression (car args) environment nil) restarts))
+       (multiple-value-bind (slot index direct worker canonical)
+           (named-call-target op environment 1)
+         (declare (ignore direct worker))
+         (let* ((specialized (and slot canonical))
+                (callable (lower-named-operator (car items) environment slot index specialized))
+                (condition (lower-expression (car args) environment nil)))
+           (if specialized
+               (named-hir 'signal-condition-value condition
+                          (constant-hir (eq canonical 'miriclj.user::|clojure.core/error|)) restarts)
+               (named-hir 'invoke-protected-signaller callable condition restarts)))))
       ((dot-name-p op) (lower-dot form environment))
       ((or (equal op "new") (constructor-name-p op)) (lower-construction form args environment))
       ((equal op "set!")
@@ -984,7 +1126,8 @@
           (otherwise (compile-error-at expanded "Unsupported form ~S" kind)))))))
 
 (defun form-payload (form expanded debug &optional local-names)
-  (let ((*recurrence* nil) (*definition-name* nil) (*pending-names* nil)
+  (let ((*direct-linking* (direct-linking-option form))
+        (*recurrence* nil) (*definition-name* nil) (*pending-names* nil)
         (*predeclared-vars* nil) (*pending-protocols* nil) (*pending-class-names* nil)
         (*expansion-depth* 0) (*macro-expansions-left* 4096)
         (*debug-region* debug) (*debug-requested* nil)
@@ -1073,7 +1216,7 @@
   (eval-form (value-form code (make-form :file "<eval>" :line 1 :column 1))
              (or *evaluation-mode* (default-evaluation-mode)) debug listing))
 
-(defcore "eval" (1 1) (value) (eval-code-value value))
+(defcore-forward "eval" (1 1) eval-code-value)
 
 (defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>"))
   (unless (and (stringp source) (stringp file))

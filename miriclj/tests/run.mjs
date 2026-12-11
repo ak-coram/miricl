@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {runUpstream} from './suite-report.mjs';
+import {checkReduce} from './reduce.mjs';
 import './suite-report-check.mjs';
 import {enableCompilationStatistics, disableCompilationStatistics, readCompilationStatistics} from '../../scripts/compilation-statistics.mjs';
 import {openNodeSession} from '../node.mjs';
@@ -231,6 +232,7 @@ async function checkPackaged(mode) {
     assert.match(await run(`(miriclj::check-hir-language :${mode})`), /:HIR-LANGUAGE-PASSED$/);
     assert.match(await run(`(miriclj::check-language :${mode})`), /:LANGUAGE-PASSED$/);
     await checkJavaScript(session, mode);
+    await checkReduce(session, mode);
     const arithmetic = 'arithmetic.clj';
     const result = await session.evaluate((await fixture(arithmetic)).toString('utf8'), {file: arithmetic, mode});
     assert.equal(result.value, ':arithmetic-passed', mode + ' arithmetic');

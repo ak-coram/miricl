@@ -21,7 +21,7 @@
             (return-from uuid-order (if (char< (char a i) (char b i)) :less :greater)))
     finally (return :equal)))
 
-(defcore "parse-uuid" (1 1) (text) (parse-uuid-value text))
+(defcore-forward "parse-uuid" (1 1) parse-uuid-value)
 (defcore "uuid?" (1 1) (x) (clj-bool (clj-uuid-p x)))
 (defcore "random-uuid" (0 0) ()
   (let ((text (make-string 36)))

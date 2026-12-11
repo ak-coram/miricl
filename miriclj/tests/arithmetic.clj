@@ -1,4 +1,4 @@
-(ns arithmetic-check (:require [clojure.core :as c]))
+(ns ^:miriclj/direct-linking arithmetic-linked)
 
 (def hi 9223372036854775807)
 (def lo -9223372036854775808)
@@ -39,8 +39,10 @@
   (assert (= ##-Inf (/ 1.0 (* -0.0 promoted))))
   (assert (= lo (aget (long-array [promoted]) 0))))
 
-;; The ordinary and prime Vars can change independently. Callers must see
-;; the current binding, while a previously captured function keeps its value.
+(defn linked-add [a b] (+ a b))
+
+(ns arithmetic-check (:require [clojure.core :as c]
+                               [arithmetic-linked :refer [hi same-number? linked-add]]))
 (defn add-pair [a b] (+ a b))
 (let [captured + live #'clojure.core/+]
   (assert (same-number? 9223372036854775808N (apply captured [hi 1])))
@@ -48,7 +50,8 @@
   (assert (same-number? 9223372036854775808N (live hi 1)))
   (assert (same-number? 9223372036854775808N (apply live [hi 1])))
   (with-redefs [clojure.core/+ (fn [a b] [a b])]
-    (assert (= [hi 1] (add-pair hi 1) (apply live [hi 1])))
+    (assert (same-number? 9223372036854775808N (linked-add hi 1)))
+    (assert (= [hi 1] (add-pair hi 1) (c/+ hi 1) (apply live [hi 1]) (let [f +] (f hi 1))))
     (assert (same-number? 9223372036854775808N (+' hi 1)))
     (assert (same-number? 9223372036854775808N (captured hi 1))))
   (let [+ vector]
@@ -73,6 +76,18 @@
     (assert (= [40 2] (+ 40 2)))))
 (assert (= 42 (add-pair 40 2)))
 
+(let [original inc'
+      caller (with-redefs [clojure.core/inc' vector]
+               (let [f (eval '(fn [arg] (clojure.core/inc' (arg))))]
+                 (assert (= [41] (f (fn [] 41))))
+                 f))]
+  (with-redefs [clojure.core/inc' nil]
+    (assert (= :caught (try (caller (fn []
+                                     (alter-var-root #'clojure.core/inc' (constantly original))
+                                     41))
+                            (catch :default e :caught))))
+    (assert (= 42 (caller (fn [] 41))))))
+
 (defprotocol FieldArithmetic (call-field [obj a b]) (replace-op [obj f]))
 (deftype FieldOperator [^:unsynchronized-mutable +]
   FieldArithmetic
@@ -86,4 +101,19 @@
 (def + vector)
 (assert (= [20 22] (+ 20 22)))
 (assert (= 42 (c/+ 20 22)))
+
+;; Mark existing core Vars before compiling a caller. These metadata settings
+;; also suppress the positional arithmetic lowering in a linked caller.
+(ns clojure.core)
+(def ^:redef inc')
+(def ^:dynamic dec')
+(ns arithmetic-linked)
+(defn call-marked [x] [(clojure.core/inc' x) (clojure.core/dec' x)])
+(binding [clojure.core/dec' vector]
+  (with-redefs [clojure.core/inc' str]
+    (assert (= ["4" [4]] (call-marked 4)))))
+(ns clojure.core)
+(def inc')
+(def dec')
+(ns arithmetic-check)
 :arithmetic-passed

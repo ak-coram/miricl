@@ -552,7 +552,7 @@
                        (protocol-dispatcher protocol method))))))
   nil)
 
-(defcore "extend" (1 nil) (type &rest pairs) (apply #'extend-language-type type pairs))
+(defcore-forward "extend" (1 nil) extend-language-type)
 (defcore "extends?" (2 2) (protocol type)
   (checked-protocol protocol)
   (let ((concrete (gethash type *concrete-types*)))

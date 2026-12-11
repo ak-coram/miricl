@@ -14,6 +14,18 @@
 ;; host objects, including after the image is restored in a fresh JS realm.
 (defn saved-callback [x & args] (+ x 2))
 (def saved-add +)
+(def saved-inc-prime inc')
+(defn saved-live-increment [x] (inc' x))
+(def saved-linked-increment
+  (binding [*compiler-options* {:direct-linking true}]
+    (eval '(fn [x] (inc' x)))))
+;; Keep the replacement installed when the runner saves the image.
+(alter-var-root #'clojure.core/inc' (constantly vector))
+(defn user-result [] :before)
+(def linked-user-result
+  (binding [*compiler-options* {:direct-linking true}]
+    (eval '(fn [] (user-result)))))
+(defn user-result [] :after)
 (defn callback-check []
   (let [callbacks (js/Set. #js [saved-callback saved-callback])]
     (and (== 1 (.-size callbacks))

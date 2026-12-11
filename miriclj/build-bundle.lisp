@@ -17,9 +17,18 @@
 (miricl-compiler:compile-native-bundle "/frontend-portable.wasm" "/frontend-native.wasm")
 
 (load "/load-core.lisp")
-(miriclj::compile-core-library "/core.clj" "/core-hir.wasm" "/core-native.wasm")
-
-(uiop:combine-fasls '("/dependencies-portable.wasm" "/frontend-portable.wasm" "/core-hir.wasm")
-                    "/miriclj-portable.wasm")
-(uiop:combine-fasls '("/dependencies-native.wasm" "/frontend-native.wasm" "/core-native.wasm")
-                    "/miriclj.wasm")
+(destructuring-bind (direct-linking &rest sources)
+    (with-open-file (stream "/build-options.sexp")
+      (let ((*read-eval* nil)) (read stream)))
+  (let ((miriclj::*building-core-library* t))
+    (miriclj:compile-library "/core.clj" "/core-hir.wasm" :native "/core-native.wasm"
+                             :direct-linking direct-linking))
+  (when sources
+    (miriclj:compile-library sources "/application-hir.wasm" :native "/application-native.wasm"
+                             :direct-linking direct-linking))
+  (uiop:combine-fasls (append '("/dependencies-portable.wasm" "/frontend-portable.wasm" "/core-hir.wasm")
+                              (when sources '("/application-hir.wasm")))
+                      "/miriclj-portable.wasm")
+  (uiop:combine-fasls (append '("/dependencies-native.wasm" "/frontend-native.wasm" "/core-native.wasm")
+                              (when sources '("/application-native.wasm")))
+                      "/miriclj.wasm"))

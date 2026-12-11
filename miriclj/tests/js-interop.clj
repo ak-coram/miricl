@@ -16,4 +16,8 @@
    (false? (.echo obj false))
    (nil? (.echo obj nil))
    (identical? (.-items data) (.-items data))
+   (let [linked (binding [*compiler-options* {:direct-linking true}]
+                (eval '(fn [value] (aget value "items" 1))))]
+     (with-redefs [clojure.core/aget (constantly :replacement)]
+       (and (= :replacement (aget data "items" 1)) (== 3 (linked data)))))
    (try (.fail obj) false (catch :default e true))])

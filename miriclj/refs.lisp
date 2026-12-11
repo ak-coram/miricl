@@ -159,14 +159,15 @@
             (clj-var-dynamic-p var) (and meta (truthy-p (value-get meta (keyword-value "dynamic"))))))
     var))
 
-(defcore "volatile!" (1 1) (value) (make-volatile value))
+(defcore-forward "volatile!" (1 1) make-volatile)
 (defcore "volatile?" (1 1) (value) (clj-bool (clj-volatile-p value)))
 (defcore "vreset!" (2 2) (ref value)
   (unless (clj-volatile-p ref) (raise-clj :type "vreset! requires a Volatile"))
   (setf (clj-volatile-value ref) value))
 
-(defcore "reduced" (1 1) (value) (make-reduced value))
-(defcore "reduced?" (1 1) (value) (clj-bool (clj-reduced-p value)))
+(defcore-forward "reduced" (1 1) make-reduced)
+(defun clj-reduced-test (value) (clj-bool (clj-reduced-p value)))
+(defcore-forward "reduced?" (1 1) clj-reduced-test)
 
 (defcore "deref" (1 3) (ref &optional (timeout nil timed) (default nil supplied))
   (cond ((and timed (not supplied)) (raise-clj :arity "deref accepts one or three arguments"))

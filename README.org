@@ -76,6 +76,63 @@ The =miriclj-wasm= application artifact from the same CI run includes the
 Clojure overlay for =miricl.wasm= and the standalone =miriclj-repl.wasm=
 WASI command.
 
+In miriclj, direct linking defaults to enabled for code compiled in
+=clojure.core=. In other namespaces, named calls read the current Var.
+For example, after =(defn bump [x] (inc x))= in =user=,
+=(with-redefs [clojure.core/inc dec] (bump 4))= returns =3=.
+
+The =:direct-linking= entry in =*compiler-options*= controls compilation.
+For example, =(binding [*compiler-options* {:direct-linking true}]
+  (eval '(fn [x] (inc x))))= compiles a caller that retains the selected
+definition of =inc=. Direct linking applies to eligible named functions
+in any namespace. Vars marked =^:dynamic= or =^:redef= keep live dispatch.
+Explicit Var calls such as =(#'clojure.core/inc x)= and value reads such
+as passing =inc= to =map= also observe the current binding.
+
+To opt one namespace into direct linking, put the metadata on its name.
+
+#+begin_src clojure
+(ns ^:miriclj/direct-linking billing.core)
+#+end_src
+
+This setting applies to calls compiled in =billing.core=, including later
+REPL submissions there. Use =(ns ^{:miriclj/direct-linking false} billing.core)=
+for live calls. An explicit =:direct-linking= entry in =*compiler-options*=
+takes precedence over the namespace setting.
+
+To package Clojure source with the browser and WASI images, pass the
+files in load order.
+
+#+begin_src sh
+just build-miriclj --direct-linking=all --source src/price.clj --source src/shop.clj
+#+end_src
+
+The build compiles core first, then compiles the supplied files together.
+=--direct-linking=core= enables direct linking for callers compiled in
+=clojure.core= and is the build default. =all= enables it in every
+namespace, including for calls to functions defined earlier in the supplied
+files. =off= selects live
+Var dispatch. Namespace metadata overrides this build default, and an
+explicit =*compiler-options*= entry takes precedence over both. The build
+flag applies to the packaged sources. Subsequent REPL submissions use
+the default for their current namespace.
+
+In a MIRICL compiler image with the miriclj overlay loaded, load
+=miriclj/load-core.lisp= to compile a library independently. Supply
+pathnames visible to that image.
+
+#+begin_src lisp
+(miriclj:compile-library '("/price.clj" "/shop.clj") "/shop-hir.wasm"
+                         :native "/shop-native.wasm" :direct-linking t)
+#+end_src
+
+The Lisp API accepts =:core=, =t= and =nil= for =:direct-linking=. Omit
+=:native= for portable output alone. Compilation executes top-level
+forms in source order so later files can use earlier macros. Each FASL
+replays the initializers when loaded onto a matching miriclj image.
+MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
+is currently unsupported.
+
 In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
 and re-evaluate its definition to inspect it if an error reaches the
 debugger. You can also mark a single expression, or use =(ns ^:miriclj/debug billing.core)=

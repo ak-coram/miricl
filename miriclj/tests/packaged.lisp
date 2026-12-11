@@ -50,18 +50,15 @@
            (assert (null (funcall (symbol-function 'read-form) nil)))
            (assert (eql 42 (eval-source "(inc 41)" :mode mode))))
       (setf (symbol-function 'read-form) reader)))
-  ;; The packaged Clojure library calls through the current Var root, even
-  ;; from a closure created before rebinding it.
-  (let* ((var (var-at "miriclj.internal/invoke-row"))
-         (saved (clj-var-root var))
-         (closure (eval-source "(juxt inc)" :mode mode)))
-    (flet ((result () (pr-value (invoke-value closure 41))))
-      (assert (equal "[42]" (result)))
-      (unwind-protect
-           (progn
-             (setf (clj-var-root var)
-                   (lambda (function args) (declare (ignore function args)) 17))
-             (assert (equal "[17]" (result))))
-        (setf (clj-var-root var) saved))
-      (assert (equal "[42]" (result)))))
+  ;; SECOND was compiled in clojure.core. Compare it with a user call to FIRST.
+  (assert (equal "[42 17]"
+                 (pr-value (eval-source "(with-redefs [clojure.core/first (constantly 17)]
+                                            [(second [0 42]) (first [0 42])])"
+                                         :mode mode))))
+  ;; A core closure also retains its call to a function in another namespace.
+  (assert (equal "[[42] 17]"
+                 (pr-value (eval-source "(let [callback (juxt inc)]
+                                            (with-redefs [miriclj.internal/invoke-row (constantly 17)]
+                                              [(callback 41) (miriclj.internal/invoke-row inc [41])]))"
+                                         :mode mode))))
   :packaged-calls-passed)

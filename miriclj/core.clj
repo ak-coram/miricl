@@ -58,6 +58,7 @@
 (def ^:dynamic *out* miriclj.internal/standard-output)
 (def ^:dynamic *flush-on-newline* true)
 (def ^:dynamic *assert* true)
+(def ^:dynamic *compiler-options* {})
 (def ^:dynamic *agent* nil)
 (def ^:dynamic *math-context* nil)
 
@@ -185,11 +186,12 @@
      (reduce f (first s) (rest s))
      (f)))
   ([f init coll]
-   (loop [result init s (seq coll)]
-     (if s
-       (let [value (f result (first s))]
-         (if (reduced? value) (deref value) (recur value (next s))))
-       result))))
+   (miriclj.internal/reduce-storage-or f init coll
+     (loop [result init s (seq coll)]
+       (if s
+         (let [value (f result (first s))]
+           (if (reduced? value) (deref value) (recur value (next s))))
+         result)))))
 
 (defn completing
   ([f] (completing f identity))

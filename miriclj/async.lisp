@@ -68,8 +68,8 @@
         (with-reference-lock ((completion-state object))
           (setf (completion-waiters object) (delete waiter (completion-waiters object))))))))
 
-(defcore "promise" (0 0) () (make-clj-promise))
-(defcore "deliver" (2 2) (promise value) (invoke-value-1 promise value))
+(defcore-forward "promise" (0 0) make-clj-promise)
+(defcore-forward "deliver" (2 2) invoke-value-1)
 
 (defvar *executing-future* nil)
 
@@ -160,7 +160,7 @@
     (dolist (send sends) (funcall send))
     (length sends)))
 
-(defcore "release-pending-sends" (0 0) () (release-agent-sends))
+(defcore-forward "release-pending-sends" (0 0) release-agent-sends)
 
 (defun run-agent-action (agent action)
   (destructuring-bind (function args bindings namespace mode) action

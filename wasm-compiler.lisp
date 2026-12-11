@@ -9139,11 +9139,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (multiple-value-bind (before before-count) (layout used counts)
           (multiple-value-bind (after after-count) (layout next-used next-counts)
             ;; Include every relocated call/REF.FUNC operand, body length and
-            ;; import declaration. Reserve eight bytes for section headers and
-            ;; import-count LEB boundaries. The unary import can add a
-            ;; seven-byte type declaration. Function/data roots stay unchanged.
-            (let ((saving (- (declarations used) (declarations next-used)
-                             (if (and (plusp unaries) (not (aref used unary))) 15 8))))
+            ;; import declaration. Function/data roots stay unchanged.
+            (let* ((declaration-saving (- (declarations used) (declarations next-used)))
+                   (saving declaration-saving))
               (loop for body in bodies for i from 0 when (aref live i) do
                 (let ((old-size (length body)) (new-size (length body)))
                   (loop for op across (aref decoded i) for index = (native-op-argument op)
@@ -9165,6 +9163,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (return-from native-fuse-literal-functions nil))
                   (incf saving (+ (- old-size new-size)
                                   (- (wasm-u32-width old-size) (wasm-u32-width new-size))))))
+              ;; LITERAL-FUNCTION reuses LITERAL's signature. With no new
+              ;; type and no growth in import count, declarations or encoded
+              ;; bodies, every affected section length/count prefix can only
+              ;; shrink. The export and element indices also cannot grow.
+              ;; Otherwise reserve space for header growth and, if needed,
+              ;; the unary helper's seven-byte signature.
+              (decf saving
+                (cond ((and (plusp unaries) (not (aref used unary))) 15)
+                      ((and (<= after-count before-count) (>= declaration-saving 0)
+                            (>= saving declaration-saving)) 0)
+                      (t 8)))
               ;; Export aliases may all name one shared adapter. Crossing an
               ;; import-index tier then changes every alias, not just its body.
               (let ((exported (if entries

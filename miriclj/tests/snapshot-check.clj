@@ -1,3 +1,8 @@
+(assert (= 42 (saved-linked-increment 41)))
+(assert (= [:before :after] [(linked-user-result) (user-result)]))
+(assert (= [41] (saved-live-increment 41) (#'clojure.core/inc' 41)))
+(with-redefs [clojure.core/inc' saved-inc-prime]
+  (assert (= "9223372036854775808N" (pr-str (saved-live-increment 9223372036854775807)))))
 [(identical? held-var #'basket)
  (identical? held-key :pear)
  (= (:source (meta (saved-lookup '(:pear)))) "market")

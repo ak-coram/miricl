@@ -290,8 +290,8 @@
          (member (if slash (subseq op (1+ slash)) op) '("aget" "aset") :test #'equal))
        (member (resolve-qualified op) '("clojure.core/aget" "clojure.core/aset") :test #'equal)))
 
-(defun foreign-index-chain-p (name callable object)
-  (and (eq callable (core-function name)) (foreign-value-p object)))
+(defun foreign-index-chain-p (key callable object)
+  (and (original-core-function-p callable key) (foreign-value-p object)))
 
 (defun foreign-index-step (active object key)
   (when active (foreign-get object key)))
@@ -302,21 +302,25 @@
         (t (indexed-get target key))))
 
 (defun lower-index-chain (form op args environment)
-  ;; Preserve both ordinary guest array function evaluation and live Var
-  ;; redefinition. Only bracket chains on foreign objects interleave getters
-  ;; and index expressions. All source operands are lowered exactly once.
-  (let* ((qualified (resolve-qualified op))
-         (name (subseq qualified (1+ (position #\/ qualified))))
-         (writep (equal name "aset"))
-         (callable (lower-expression (car (form-value form)) environment nil))
-         (receiver (lower-expression (first args) environment nil))
-         (active (named-hir 'foreign-index-chain-p (constant-hir name) callable receiver))
-         (original (list receiver)) (target receiver) (key nil) (value nil))
-    (loop for rest on (cdr args)
-          for item = (lower-expression (car rest) environment nil) do
-      (push item original)
-      (cond ((and writep (null (cdr rest))) (setq value item))
-            ((if writep (null (cddr rest)) (null (cdr rest))) (setq key item))
-            (t (setq target (named-hir 'foreign-index-step active target item)))))
-    (apply #'named-hir 'finish-index-chain active (constant-hir name) callable target key
-           (or value (constant-hir nil)) (nreverse original))))
+  ;; Only the original array functions on foreign receivers interleave
+  ;; getters and index expressions. Evaluate each source operand once.
+  (multiple-value-bind (slot index direct worker canonical)
+      (named-call-target op environment (length args))
+    (declare (ignore direct worker))
+    (let* ((qualified (resolve-qualified op))
+           (name (subseq qualified (1+ (position #\/ qualified))))
+           (writep (equal name "aset"))
+           (callable (lower-named-operator (car (form-value form)) environment slot index))
+           (receiver (lower-expression (first args) environment nil))
+           (active (if (and slot canonical) (named-hir 'foreign-value-p receiver)
+                       (named-hir 'foreign-index-chain-p (constant-hir (symbol-key qualified))
+                                  callable receiver)))
+           (original (list receiver)) (target receiver) (key nil) (value nil))
+      (loop for rest on (cdr args)
+            for item = (lower-expression (car rest) environment nil) do
+        (push item original)
+        (cond ((and writep (null (cdr rest))) (setq value item))
+              ((if writep (null (cddr rest)) (null (cdr rest))) (setq key item))
+              (t (setq target (named-hir 'foreign-index-step active target item)))))
+      (apply #'named-hir 'finish-index-chain active (constant-hir name) callable target key
+             (or value (constant-hir nil)) (nreverse original)))))

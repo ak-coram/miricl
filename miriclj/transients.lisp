@@ -91,7 +91,7 @@
           (t (setf (clj-transient-backing edit) (conj-one backing item))
              edit))))
 
-(defcore "transient" (1 1) (value) (make-transient-value value))
+(defcore-forward "transient" (1 1) make-transient-value)
 (defcore "persistent!" (1 1) (edit)
   (let* ((backing (editable-backing edit)) (used (clj-transient-used edit))
          (kind (clj-transient-kind edit))
@@ -147,6 +147,37 @@
 
 (defcore "reversible?" (1 1) (v)
   (clj-bool (or (kindp v :vector) (sorted-collection-p v) (implements-owner-p v "clojure.lang.Reversible"))))
+
+(defun reducible-storage (coll)
+  (when (collection-p coll)
+    (let ((storage (collection-storage coll)))
+      (case (collection-kind coll)
+        (:vector
+         (when (subvector-p coll) (setf storage (collection-storage storage)))
+         (and (typep storage 'fset:wb-seq) storage))
+        (:map (and (typep storage '(or fset:wb-map fset:ch-map)) storage))
+        (:set (and (typep storage 'fset:ch-map) storage))))))
+
+(defun reduce-storage (f init coll storage)
+  (flet ((advance (acc item)
+           (let ((result (invoke-value-2 f acc item)))
+             (if (clj-reduced-p result)
+                 (return-from reduce-storage (clj-reduced-value result))
+                 result))))
+    (cond ((subvector-p coll)
+           ;; Subvector seq reads the base by index, exposing its raw elements.
+           (fset:reduce #'advance storage :initial-value init
+                        :start (subvector-start coll) :end (subvector-end coll)))
+          ((typep storage 'fset:map)
+           (fset:reduce (if (kindp coll :map)
+                            (lambda (acc key val)
+                              (advance acc (entry-value (language-object key) (language-object val))))
+                            (lambda (acc key val)
+                              (declare (ignore val))
+                              (advance acc (language-object key))))
+                        storage :initial-value init))
+          (t (fset:reduce (lambda (acc item) (advance acc (language-object item)))
+                          storage :initial-value init)))))
 
 (defcore "reduce-kv" (3 3) (f result coll)
   (if (implements-owner-p coll "clojure.lang.IKVReduce")

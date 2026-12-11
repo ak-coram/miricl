@@ -380,9 +380,9 @@
     (let ((match (regex-groups matcher)))
       (sequence-node (lambda () match) (lambda () (regex-seq-step matcher))))))
 
-(defcore "re-pattern" (1 1) (s) (compile-pattern s))
-(defcore "re-matcher" (2 2) (p s) (regex-matcher p s))
-(defcore "re-groups" (1 1) (m) (regex-groups m))
+(defcore-forward "re-pattern" (1 1) compile-pattern)
+(defcore-forward "re-matcher" (2 2) regex-matcher)
+(defcore-forward "re-groups" (1 1) regex-groups)
 (defcore "re-matches" (2 2) (p s)
   (let ((m (regex-matcher p s))) (when (regex-advance m t) (regex-groups m))))
 (defcore "re-find" (1 2) (pattern &optional (s nil supplied))

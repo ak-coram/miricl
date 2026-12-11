@@ -270,7 +270,7 @@
         ((clj-number-p value) (decimal-from-exact value))
         (t (raise-clj :type "Expected a decimal string or number"))))
 
-(defcore "bigdec" (1 1) (v) (coerce-decimal v))
+(defcore-forward "bigdec" (1 1) coerce-decimal)
 (defcore "bigint" (1 1) (v)
   (cond ((clj-bigint-p v) v)
         ((stringp v)

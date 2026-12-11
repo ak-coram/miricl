@@ -1,0 +1,88 @@
+(ns reduce-check)
+
+;; Keep the reference traversal independent of reduce, including for maps
+;; whose insertion order differs from traversal order.
+(defn seq-items [coll]
+  (loop [s (seq coll) result []]
+    (if s (recur (next s) (conj result (first s))) result)))
+
+(let [editing (loop [i 0 m (transient {})]
+                (if (= i 40) m (recur (inc i) (assoc! m i (- i)))))
+      m (persistent! (-> editing (assoc! "Aa" 10) (assoc! "BB" 11) (dissoc! 3)))
+      backwards (fn [x y] (compare y x))
+      sm (sorted-map-by backwards 1 :a 3 :c 2 :b)
+      ss (sorted-set-by backwards 1 3 2)
+      v (with-meta (vec (range 75)) {:tree true})
+      window (subvec (subvec v 29 70) 2 37)]
+  (doseq [coll [m sm ss window v]]
+    (assert (= (seq-items coll) (reduce conj [] coll))))
+  (doseq [coll [m sm]]
+    (assert (reduce (fn [ok entry] (and ok (map-entry? entry))) true coll)))
+  (assert (= [3 2 1] (reduce conj [] ss)))
+  (assert (= (seq-items (range 31 66)) (reduce conj [] window))))
+
+(let [original (with-meta [1] {:original true})
+      equal-key '(1)
+      members (persistent! (conj! (transient (hash-set original)) equal-key))]
+  (assert (identical? original (reduce (fn [_ x] x) nil members))))
+
+(let [x ##NaN]
+  (assert (reduce (fn [_ v] (NaN? v)) nil (hash-set x)))
+  (assert (reduce (fn [_ entry] (and (NaN? (key entry)) (NaN? (val entry))))
+                  nil (hash-map x x))))
+
+(let [stop (reduced :done)
+      inputs [nil false :stop :unused]
+      seen (atom [])]
+  (assert (identical? stop (reduce 17 stop [])))
+  (assert (identical? stop (reduce 17 stop nil)))
+  (assert (identical? stop (reduce 17 [stop])))
+  (assert (identical? stop (reduce (fn [] stop) [])))
+  (assert (= [:init :only] (reduce vector :init [:only])))
+  (assert (identical? stop
+            (reduce (fn [a x] (swap! seen conj [a x])
+                      (if (= x :stop) (reduced stop) x)) :init inputs)))
+  (assert (= [[:init nil] [nil false] [false :stop]] @seen)))
+
+(let [seen (atom [])
+      walk (fn [acc x] (swap! seen conj x)
+             (let [inner (reduce (fn [_ y] (reduced y)) nil [x :unused])]
+               (if (= x 2) (reduced (+ acc inner)) (+ acc inner))))]
+  (assert (= 3 (reduce walk 0 [1 2 3])))
+  (assert (= [1 2] @seen)))
+
+(defn step [a x]
+  (alter-var-root #'step (constantly (fn [sum item] (+ sum (* 10 item)))))
+  (+ a x))
+(let [original step]
+  (with-redefs [step original] (assert (= 51 (reduce #'step 0 [1 2 3]))))
+  (with-redefs [step original] (assert (= 6 (reduce original 0 [1 2 3])))))
+
+(doseq [view? [false true]]
+  (let [a (object-array [0 1 2 3]) v (vec a)
+        coll (if view? (subvec v 1 3) v)]
+    (assert (= (if view? [1 42] [0 1 42 3])
+               (reduce (fn [result item]
+                         (when (= item 1) (aset a 2 42))
+                         (conj result item)) [] coll)))))
+
+(let [events (atom [])
+      xs (reify clojure.lang.Seqable
+           (seq [_] (swap! events conj :seq)
+             (cons 4 (lazy-seq (swap! events conj :tail) '(8)))))]
+  (assert (= 4 (reduce (fn [_ x] (swap! events conj x) (reduced x)) nil xs)))
+  (assert (= [:seq 4] @events)))
+
+;; The two-argument arity obtains the current reduce before evaluating the
+;; seed and tail for its three-argument handoff.
+(let [captured reduce fired (atom false)
+      xs (reify clojure.lang.Seqable
+           (seq [_] (lazy-seq
+                     (reset! fired true)
+                     (alter-var-root #'clojure.core/reduce (constantly (fn [& args] :late)))
+                     '(4 8))))]
+  (with-redefs [clojure.core/reduce (fn [_ head tail] [head (first tail)])]
+    (assert (= [4 8] (captured + xs)))
+    (assert @fired)))
+
+:reduce-passed

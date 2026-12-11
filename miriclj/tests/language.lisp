@@ -62,8 +62,54 @@
     (check "(do (defmacro top-level-value [] 17) (top-level-value))" "17")
     (evaluate "(defn f [x] (inc x)) (def old f) (defn caller [] (f 2))")
     (check "(caller)" "3")
+    (evaluate "(def linked-caller
+                 (binding [*compiler-options* {:direct-linking true}]
+                   (eval '(fn [] (f 2)))))")
     (evaluate "(defn f [x] x)")
-    (check "[(caller) (old 2)]" "[2 3]")
+    (check "[(caller) (old 2) (linked-caller)
+             (binding [*compiler-options* {:direct-linking true}] (eval '(f 2)))]"
+           "[2 3 3 2]")
+    (evaluate "(defn ^:dynamic *adjust* [x] (inc x))
+               (defn ^:redef adjust [x] (inc x))
+               (def call-adjust
+                 (binding [*compiler-options* {:direct-linking true}]
+                   (eval '(fn [x] [(*adjust* x) (adjust x)]))))")
+    (check "(binding [*adjust* dec]
+              (with-redefs [adjust vector] (call-adjust 4)))" "[3 [4]]")
+    (let ((*current-namespace* *current-namespace*))
+      (evaluate "(ns linking.prices)
+                 (defn fee [x] (+ x 2))
+                 (defn ^:dynamic *rate* [x] x)
+                 (defn ^:redef adjust [x] x)")
+      (evaluate "(ns clojure.core)
+                 (defmacro linking-inc [x] `(inc ~x))
+                 (defn linking-price [x] [(linking.prices/fee x) (inc x)])
+                 (def linking-live-fee (binding [*compiler-options* {:direct-linking false}]
+                                         (eval '(fn [x] (linking.prices/fee x)))))")
+      (evaluate "(ns linking.prices)
+                 (defn macro-increment [x] (clojure.core/linking-inc x))")
+      (check "(with-redefs [fee vector clojure.core/inc vector]
+                [(clojure.core/linking-price 4) (clojure.core/linking-live-fee 4) (macro-increment 4)])"
+             "[[6 5] [4] [4]]")
+      (evaluate "(ns ^:miriclj/direct-linking linking.on (:require [linking.prices :as p]))
+                 (defn price [x] [(p/fee x) (inc x) (p/*rate* x) (p/adjust x)])
+                 (def live-price (binding [*compiler-options* {:direct-linking false}]
+                                   (eval '(fn [x] [(p/fee x) (inc x)]))))")
+      (evaluate "(ns linking.off {:miriclj/direct-linking false} (:require [linking.prices :as p]))
+                 (defn price [x] [(p/fee x) (inc x)])
+                 (def linked-price (binding [*compiler-options* {:direct-linking true}]
+                                     (eval '(fn [x] [(p/fee x) (inc x)]))))")
+      (evaluate "(ns linking.on)
+                 (defn later-price [x] (p/fee x))
+                 (defn recursive-price [_] :old)
+                 (defn recursive-price [n]
+                   (if (zero? n) 17 (recursive-price (dec n))))")
+      (check "(binding [p/*rate* vector]
+                (with-redefs [p/fee vector p/adjust dec clojure.core/inc vector]
+                  [(price 4) (live-price 4) (linking.off/price 4) (linking.off/linked-price 4)
+                   (later-price 4) (recursive-price 2)]))"
+             "[[6 5 [4] 3] [[4] [4]] [[4] [4]] [6 5] 6 17]")
+      (reject "(ns ^{:miriclj/direct-linking :invalid} linking.invalid)"))
     (check "(def current-op inc)
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
@@ -165,16 +211,19 @@
                                               (catch :default e :caught))
                                          @seen]))")
                          notice)))))
-    (evaluate "(defn lookup-price []
-                 (restart-case (error (ex-info \"Missing price\" {}))
-                   (:price/use [replacement] replacement)))")
+    (evaluate "(def lookup-price
+                 (binding [*compiler-options* {:direct-linking true}]
+                   (eval '(fn []
+                            (restart-case (error (ex-info \"Missing price\" {}))
+                              (:price/use [replacement] replacement))))))")
     (check "(let [choose (fn [problem]
                            (let [offer (find-restart :price/use problem)]
                              (when (and (some #(identical? % offer) (compute-restarts problem))
                                         (nil? (find-restart :price/use (ex-info \"Unrelated\" {}))))
                                (restart-case (invoke-restart offer 7)
                                  (:price/use [v] 0)))))]
-              (handler-bind [ExceptionInfo choose] (* 6 (lookup-price))))" "42")
+              (with-redefs [clojure.core/error dec]
+                (handler-bind [ExceptionInfo choose] (* 6 (lookup-price)))))" "42")
     (check "(let [expired (restart-case (find-restart :price/use) (:price/use [] nil))]
               [(restart-name expired) (find-restart expired)
                (restart-case

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
+import {parseArgs} from 'node:util';
 import path from 'node:path';
 import {versionAssets} from './version-assets.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
@@ -12,9 +13,15 @@ import {examples} from '../miriclj/examples.mjs';
 const root = path.resolve(import.meta.dirname, '..'), app = path.join(root, 'miriclj');
 const directory = path.join(root, 'build/miriclj');
 const libraryBundle = 'build/miriclj-libraries.wasm';
-const reuse = process.argv[2] === '--reuse-bundle';
-if (process.argv.length !== (reuse ? 3 : 2)) throw new Error('Usage: node scripts/build-miriclj.mjs [--reuse-bundle]');
-if (!reuse) {
+const {values: options} = parseArgs({options: {
+  'reuse-bundle': {type: 'boolean'},
+  'direct-linking': {type: 'string', default: 'core'},
+  source: {type: 'string', multiple: true, default: []},
+}});
+const linkingModes = new Map([['off', 'nil'], ['core', ':core'], ['all', 't']]);
+const linking = linkingModes.get(options['direct-linking']);
+if (!linking) throw new Error('--direct-linking expects off, core or all.');
+if (!options['reuse-bundle']) {
   execFileSync(process.execPath, [path.join(root, 'scripts/repl.mjs'), 'miricl-repl.wasm',
     '--directory', '.', '--bundle', 'miriclj', '--output', libraryBundle],
   {cwd: app, stdio: 'inherit'});
@@ -65,6 +72,13 @@ async function buildOverlays(dependencies) {
       compiler.mountFile('/' + name, await fs.readFile(path.join(app, name)));
     }
     dependencyFiles.forEach((name, i) => compiler.mountFile('/' + name, dependencies[i]));
+    const sources = [];
+    for (const [index, file] of options.source.entries()) {
+      const guest = `/sources/${index}/${path.basename(file)}`;
+      compiler.mountFile(guest, await fs.readFile(file));
+      sources.push('"' + guest.replace(/["\\]/gu, '\\$&') + '"');
+    }
+    compiler.mountFile('/build-options.sexp', `(${linking} ${sources.join(' ')})`);
     await compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/build-bundle.lisp"))', {eof: true});
     await fs.writeFile(output, await compiler.readFile('/miriclj.wasm'));
     await fs.writeFile(path.join(directory, 'miriclj-portable.wasm'), await compiler.readFile('/miriclj-portable.wasm'));

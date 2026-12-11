@@ -1199,15 +1199,51 @@
                        (core-arity-error ,name ,args))
                      (apply (lambda ,parameters ,@body) ,args)))))))
 
-(defcore "get" (2 3) (v k &optional (d nil supplied))
-  (if supplied (lookup-three v k d) (lookup-two v k)))
+(defvar *core-call-workers* (make-hash-table :test 'equal))
+
+(defun register-core-workers (name function guarded overflow fixed)
+  ;; Keep the public callable alongside the plan so a link to a different
+  ;; generation of the same Var cannot acquire its workers.
+  (setf (gethash name *core-functions*) function
+        (gethash (concatenate 'string "clojure.core/" name) *core-call-workers*)
+        (list* function guarded overflow fixed))
+  function)
+
+(defun core-call-worker (plan arity)
+  (let ((fixed (nthcdr arity (cdddr plan))))
+    (if fixed (car fixed) (third plan))))
+
+(defmacro defcore-forward (name (minimum maximum) first &rest more)
+  ;; Each worker receives the original operands in order. A single worker
+  ;; can serve an entire interval, including optional and variadic entries.
+  (let* ((args (gensym "ARGS"))
+         (fixed (and maximum (= minimum maximum)))
+         (parameters (loop repeat minimum collect (gensym "ARG")))
+         (workers (if more (cons first more)
+                      (when maximum (make-list (1+ (- maximum minimum)) :initial-element first)))))
+    (when (and more (or (not maximum) (/= (length workers) (1+ (- maximum minimum)))))
+      (error "Wrong number of positional workers for ~A" name))
+    `(register-core-workers
+      ,name
+      (lambda (&rest ,args)
+        ,(cond (fixed `(with-fixed-core-arguments (,name ,args) ,parameters (,first ,@parameters)))
+               (more `(case (length ,args)
+                        ,@(loop for worker in workers for n from minimum
+                                collect `(,n (apply #',worker ,args)))
+                        (otherwise (core-arity-error ,name ,args))))
+               (t `(if (<= ,minimum (length ,args) ,@(when maximum (list maximum)))
+                       (apply #',first ,args)
+                       (core-arity-error ,name ,args)))))
+      nil ',(unless maximum first) ',(append (make-list minimum) workers))))
+
+(defcore-forward "get" (2 3) lookup-two lookup-three)
 (defcore "get-in" (2 3) (v keys &optional (default nil supplied))
   (let ((sentinel (cons nil nil)))
     (loop for s = (seq-value keys) then (seq-next s) while s do
       (setf v (if supplied (lookup-three v (seq-first s) sentinel) (lookup-two v (seq-first s))))
       (when (eq v sentinel) (return default))
       finally (return v))))
-(defcore "assoc" (3 nil) (&rest args) (apply #'value-assoc args))
+(defcore-forward "assoc" (3 nil) value-assoc)
 (defcore "contains?" (2 2) (v k)
   (setf v (array-elements v))
   (unless (or (null v) (vectorp v) (unit-string-p v) (map-value-p v) (kindp v :set) (kindp v :vector)
@@ -1218,8 +1254,8 @@
   (clj-bool (nth-value 1 (value-lookup v k))))
 (defcore "conj" (0 nil) (&optional (v (vector-value nil)) &rest items)
   (reduce #'conj-one items :initial-value v))
-(defcore "count" (1 1) (v) (value-count v))
-(defcore "seq" (1 1) (v) (seq-value v))
+(defcore-forward "count" (1 1) value-count)
+(defcore-forward "seq" (1 1) seq-value)
 (defcore "seq?" (1 1) (v) (clj-bool (or (kindp v :list) (kindp v :seq))))
 (defcore "seqable?" (1 1) (v)
   (clj-bool (or (null v) (collection-p v) (vectorp (array-elements v)) (unit-string-p v) (record-value-p v)
@@ -1237,7 +1273,7 @@
 (defcore "map-entry?" (1 1) (v) (clj-bool (map-entry-p v)))
 (defcore "set?" (1 1) (v) (clj-bool (kindp v :set)))
 (defcore "list?" (1 1) (v) (clj-bool (kindp v :list)))
-(defcore "cons" (2 2) (head tail) (cons-value head tail))
+(defcore-forward "cons" (2 2) cons-value)
 (defcore "range" (0 3) (&rest args)
   (mapc #'checked-number args)
   (let ((start (if (cdr args) (first args) 0))
@@ -1252,11 +1288,14 @@
         (unless (<= 0 size (1- array-dimension-limit)) (raise-clj :bounds "Invalid array size ~D" size))
         (make-array size :initial-element nil))
       (if (simple-vector-p v) (copy-seq v) (object-array-from v))))
-(defcore "first" (1 1) (v) (seq-first (seq-value v)))
-(defcore "rest" (1 1) (v) (or (seq-tail (seq-value v)) *empty-list*))
-(defcore "next" (1 1) (v) (seq-next (seq-value v)))
-(defcore "nth" (2 3) (&rest args) (apply #'checked-nth args))
-(defcore "apply" (2 nil) (&rest args) (apply #'apply-values args))
+(defun clj-first (v) (seq-first (seq-value v)))
+(defun clj-rest (v) (or (seq-tail (seq-value v)) *empty-list*))
+(defun clj-next (v) (seq-next (seq-value v)))
+(defcore-forward "first" (1 1) clj-first)
+(defcore-forward "rest" (1 1) clj-rest)
+(defcore-forward "next" (1 1) clj-next)
+(defcore-forward "nth" (2 3) checked-nth)
+(defcore-forward "apply" (2 nil) apply-values)
 (defcore "list*" (1 nil) (&rest xs)
   (let* ((prefix (butlast xs)) (tail (car (last xs))))
     (when (or (null prefix) (nthcdr 3 prefix)) (setf tail (seq-value tail)))
@@ -1422,11 +1461,13 @@
                     (if supplied (minusp (comparator-result first x y))
                         (eq :less (sorted-key-order x y)))))))
 (defcore "sorted?" (1 1) (v) (clj-bool (sorted-collection-p v)))
-(defcore "meta" (1 1) (v) (value-meta v))
-(defcore "with-meta" (2 2) (v m) (with-value-meta v m))
+(defcore-forward "meta" (1 1) value-meta)
+(defcore-forward "with-meta" (2 2) with-value-meta)
+(defun clj-equal (left right) (clj-bool (value-equal left right)))
 (defcore "=" (1 nil) (&rest xs) (clj-bool (every #'value-equal xs (cdr xs))))
+(register-core-workers "=" (core-function "=") nil nil '(nil t clj-equal))
 (defcore "identical?" (2 2) (x y) (clj-bool (or (eq x y) (foreign-identical-p x y))))
-(defcore "hash" (1 1) (x) (value-hash x))
+(defcore-forward "hash" (1 1) value-hash)
 (defcore "not" (1 1) (x) (clj-bool (not (truthy-p x))))
 (defcore "fn?" (1 1) (v)
   (clj-bool (or (clj-function-p v) (and (functionp v) (not (implements-owner-p v "clojure.lang.IFn")))
@@ -1451,7 +1492,7 @@
 (defcore "NaN?" (1 1) (v) (clj-bool (eq (float-special (number-double-value v)) :nan)))
 (defcore "infinite?" (1 1) (v)
   (clj-bool (member (float-special (number-double-value v)) '(:positive-infinity :negative-infinity))))
-(defcore "double" (1 1) (v) (number-double-value v))
+(defcore-forward "double" (1 1) number-double-value)
 (defcore "float" (1 1) (v)
   (if (typep v 'single-float) v
       (let* ((d (number-double-value v)) (special (float-special d)))
@@ -1502,12 +1543,13 @@
 (defcore "zero?" (1 1) (x) (clj-bool (eql (number-order x 0) 0)))
 (defcore "pos?" (1 1) (x) (clj-bool (eql (number-order x 0) 1)))
 (defcore "neg?" (1 1) (x) (clj-bool (eql (number-order x 0) -1)))
+
 (defmacro defcore-fixed-arithmetic (name entry worker arity)
   (let ((parameters (loop repeat arity collect (gensym "ARG"))))
     `(progn
        (defun ,entry (&rest args)
          (with-fixed-core-arguments (,name args) ,parameters (,worker ,@parameters)))
-       (setf (gethash ,name *core-functions*) #',entry))))
+       (register-core-workers ,name #',entry t nil ',(append (make-list arity) (list worker))))))
 
 (defmacro defcore-arithmetic-fold (name entry unary binary &optional (identity nil supplied))
   `(progn
@@ -1516,7 +1558,7 @@
              ((null (cdr args)) (,unary (car args)))
              (t (let ((value (car args)))
                   (dolist (item (cdr args) value) (setf value (,binary value item)))))))
-     (setf (gethash ,name *core-functions*) #',entry)))
+     (register-core-workers ,name #',entry t ',entry '(,identity ,unary ,binary))))
 
 (defcore-fixed-arithmetic "inc" core-increment clj-increment 1)
 (defcore-fixed-arithmetic "inc'" core-increment-prime clj-increment 1)
@@ -1530,26 +1572,36 @@
 (defcore-arithmetic-fold "-'" core-subtract-prime clj-negate clj-subtract)
 (defcore-arithmetic-fold "/" core-divide clj-reciprocal clj-divide)
 
+(defmacro accepted-order-p (left right accepted &optional integer-relation)
+  ;; A statically known relation can test two integers directly. The shared
+  ;; variadic loop computes the order once and tests its runtime acceptance set.
+  (let ((integers `(and (integerp ,left) (integerp ,right)))
+        (order `(number-order ,left ,right)))
+    (if integer-relation
+        `(if ,integers (,integer-relation ,left ,right) (member ,order ,accepted))
+        `(member (if ,integers (cond ((< ,left ,right) -1) ((> ,left ,right) 1) (t 0))
+                     ,order)
+                 ,accepted))))
+
 (defun ordered-values (args accepted name)
   (unless args (core-arity-error name nil))
   (let ((left (pop args)))
     (dolist (right args t)
-      (unless (member (if (and (integerp left) (integerp right))
-                          (cond ((< left right) -1) ((> left right) 1) (t 0))
-                          (number-order left right))
-                      accepted)
-        (return :false))
+      (unless (accepted-order-p left right accepted) (return :false))
       (setq left right))))
 
-(defmacro defcore-order (name accepted)
-  `(setf (gethash ,name *core-functions*)
-         (lambda (&rest args) (ordered-values args ',accepted ,name))))
+(defmacro defcore-order (name worker relation accepted)
+  `(progn
+     (defun ,worker (left right)
+       (clj-bool (accepted-order-p left right ',accepted ,relation)))
+     (register-core-workers ,name (lambda (&rest args) (ordered-values args ',accepted ,name))
+                            nil nil '(nil t ,worker))))
 
-(defcore-order "<" (-1))
-(defcore-order ">" (1))
-(defcore-order "<=" (-1 0))
-(defcore-order ">=" (0 1))
-(defcore-order "==" (0))
+(defcore-order "<" clj-less < (-1))
+(defcore-order ">" clj-greater > (1))
+(defcore-order "<=" clj-less-equal <= (-1 0))
+(defcore-order ">=" clj-greater-equal >= (0 1))
+(defcore-order "==" clj-number-equal = (0))
 
 (defun signed-long-bits (bits)
   (let ((low (ldb (byte 64 0) bits)))
@@ -1768,7 +1820,7 @@
 
 (defcore "parse-double" (1 1) (x)
   (let ((text (parse-string-input x))) (and text (parse-double-text text))))
-(defcore "ex-info" (2 3) (&rest xs) (apply #'make-ex-info xs))
+(defcore-forward "ex-info" (2 3) make-ex-info)
 (defcore "signal" (1 1) (condition) (signal-condition-value condition nil))
 (defcore "error" (1 1) (condition) (signal-condition-value condition t))
 (defcore "ex-data" (1 1) (v) (when (typep v 'clj-error) (clj-error-data v)))
