@@ -1683,6 +1683,42 @@
   #@(extern.convert_any (call $vector-set-constant (any.convert_extern (local.get $vector)) (local.get $index)
     (any.convert_extern (local.get $value)))))
 
+(defun native-vector-index64-wat (original operands checkpoint)
+  ;; Inspect the physical shape and full subscript before any debit. Service
+  ;; and all misses reach the boxed entry with its original validation order.
+  (runtime-wat-sequence
+    #@(block $miss
+      (local.set $raw (any.convert_extern (local.get $vector)))
+      (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $raw))))
+      (local.set $data (ref.cast (ref $vector) (local.get $raw)))
+      (local.set $slot (call $array-rank1-index64
+        (call $vector-shape-length (local.get $data)) (local.get $index)))
+      (br_if $miss (i32.lt_s (local.get $slot) (i32.const 0)))
+      ,(if checkpoint (native-bounded-work-debit-wat '(i32.const 1)) (wat-fragment ""))
+      ,(wat-fragment
+         (if (member '$value operands)
+             #@(return (block (result externref)
+                 (array.set $vector (local.get $data) (local.get $slot)
+                   (call $native-checked-value (local.get $value)))
+                 (local.get $value)))
+             #@(return (extern.convert_any (call $checked-vector-value
+                 (array.get $vector (local.get $data) (local.get $slot))))))))
+    (wat-string `(return_call ,original
+      ,@(loop for name in operands collect
+          (if (eq name '$index) '(call $native-int64 (local.get $index)) `(local.get ,name)))))))
+
+(defmacro define-native-vector-index64 (name export original operands &optional checkpoint)
+  `(define-runtime-function ,name
+       ,(loop for operand in operands collect (list operand (if (eq operand '$index) 'i64 'externref))) (externref)
+     (:export-raw ,export)
+     (:locals ($raw (ref null any)) ($data (ref $vector)) ($slot i32))
+     (native-vector-index64-wat ',original ',operands ,checkpoint)))
+
+(define-native-vector-index64 $native-svref64 "native-svref64" $native-svref ($vector $index) t)
+(define-native-vector-index64 $native-set-svref64 "native-set-svref64" $native-set-svref ($value $vector $index) t)
+(define-native-vector-index64 $native-vector-ref64 "native-vector-ref64" $native-vector-ref ($vector $index))
+(define-native-vector-index64 $native-vector-set64 "native-vector-set64" $native-vector-set ($vector $index $value))
+
 (define-runtime-function $native-vector-value (($value externref)) (externref)
   (:export-raw "native-vector-value")
   #@(extern.convert_any (call $native-checked-value (local.get $value))))
@@ -5152,6 +5188,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-integer-flow) ($native-integer-flow-box) ($native-integer-flow-object)
   ($native-lt-int64) ($native-gt-int64) ($native-le-int64) ($native-ge-int64) ($native-eq-int64) ($native-ne-int64)
   ($native-vector-ref) ($native-vector-ref-constant) ($native-vector-set) ($native-vector-set-constant)
+  ($native-svref64) ($native-set-svref64) ($native-vector-ref64) ($native-vector-set64)
   ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked)
   ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
   ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline) ($native-vector-length-inline)

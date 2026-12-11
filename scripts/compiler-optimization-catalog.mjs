@@ -131,6 +131,7 @@ const rawCounterGroups = {
   'wasm-dead-import-removal': [['optimization/removed-imports', 'removed imports']],
   'literal-function-fusion': [['optimization/literal-function-fusion', 'fused instruction pairs']],
   'captured-cell-read': [['optimization/captured-cell-read', 'fused captured binding reads']],
+  'raw-vector-index': [['optimization/raw-vector-index', 'unboxed vector subscripts']],
   'literal-symbol-access': [
     ['optimization/literal-symbol-read', 'fused variable reads'],
     ['optimization/literal-symbol-write', 'fused variable writes']],
@@ -476,6 +477,8 @@ export const optimizationCatalog = Object.freeze([
     'literal and function-lookup pairs', 'Combines repeated literal-load and function-lookup instructions into a fused runtime lookup.'),
   entry('captured-cell-read', 'Captured binding cell read fusion', 'wasm-module-passes', 'Wasm module',
     'adjacent capture and cell reads', 'Reads a captured binding through one checked runtime call when module pricing admits the substitution.'),
+  entry('raw-vector-index', 'Raw signed vector subscripts', 'wasm-module-passes', 'Wasm module',
+    'simple-vector reads and writes', 'Passes a signed 64-bit subscript directly to the checked accessor when module pricing admits the substitution.'),
   entry('literal-symbol-access', 'Literal symbol value access', 'wasm-module-passes', 'Wasm module',
     'variable accesses with literal names', 'Combines literal admission with a live variable read or write when module pricing admits the substitution.'),
   entry('literal-standard-function', 'Literal standard function reference', 'wasm-module-passes', 'Wasm module',

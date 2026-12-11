@@ -1144,10 +1144,14 @@ try {
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
   // Exercise the native access boundary directly. A foreign array of the
   // canonical public type can still contain an invalid trailer or element.
-  for (const [read, write, dynamicIndex] of [
+  for (const [read, write, dynamicIndex, wideIndex] of [
     [vm.vm['native-vector-ref'], vm.vm['native-vector-set'], true],
     [vm.vm['native-vector-ref-constant'], vm.vm['native-vector-set-constant'], false],
     [vm.vm['native-svref'], (v, i, x) => vm.vm['native-set-svref'](x, v, i), true],
+    [(v, i) => vm.vm['native-vector-ref64'](v, BigInt(i)),
+      (v, i, x) => vm.vm['native-vector-set64'](v, BigInt(i), x), false, true],
+    [(v, i) => vm.vm['native-svref64'](v, BigInt(i)),
+      (v, i, x) => vm.vm['native-set-svref64'](x, v, BigInt(i)), false, true],
   ]) {
     const vector = publicVectors.make(2, null);
     const privateArray = packets.empty();
@@ -1155,7 +1159,8 @@ try {
       rejectPacketOperation(() => read(invalid, 0));
       rejectPacketOperation(() => write(invalid, 0, elements[0]));
     }
-    for (const outside of [-1, 1]) {
+    // Both signs can have a valid low word. Check the original i64 extent.
+    for (const outside of (wideIndex ? [-1, 1, -(1n << 63n), 1n << 32n, (1n << 63n) - 1n] : [-1, 1])) {
       rejectPacketOperation(() => read(vector, outside));
       rejectPacketOperation(() => write(vector, outside, elements[0]));
     }

@@ -1947,6 +1947,15 @@ physical slot check. An ordinary subscript or vector-domain miss continues
 through framed application with the evaluated operands. NOTINLINE retains
 the out-of-line call.
 
+When a signed 64-bit box supplies the subscript of a simple-vector read
+or write, the native linker can pass the raw integer to the accessor.
+The runtime checks the live vector and compares the full subscript with
+its extent before narrowing. A miss reconstructs the original integer
+and takes the ordinary accessor. SVREF and its setter retain their entry
+checkpoint, including the opportunity to change the vector before access.
+The linker prices these substitutions against the import and body layout
+after its literal and capture fusions.
+
 In an epoch-polled loop, the compiler can cache a simple vector's physical
 extent and typed reference when the operand resides in a local that the
 loop never assigns. The entry check cannot signal, including on an empty
