@@ -55,6 +55,27 @@
           '(((:a . #\a) (:changed . #\b) (:c . #\c)) :done)))
   (assert (and (equal visited '(2 1 0)) (= (fill-pointer left) 1))))
 
+;; The same typed reader sees a packed slot change across a block boundary
+;; and reads a displaced view through its full dimension.
+(let* ((kind '(signed-byte 3))
+       (reader (compile-native
+                '(lambda (data positions visit)
+                   (declare (type (vector (signed-byte 3)) data))
+                   (loop for index in positions sum (funcall visit (aref data index))))))
+       (flat (make-array 35 :element-type kind :initial-element -4))
+       (view (make-array 35 :element-type kind :fill-pointer 34
+                         :displaced-to (make-array 36 :element-type kind :initial-element -4)
+                         :displaced-index-offset 1)))
+  (dolist (data (list flat view))
+    (let ((calls 0))
+      (assert (= (funcall reader data '(0 31 32 33 34)
+                          (lambda (value)
+                            (when (= (incf calls) 2) (setf (aref data 32) 3))
+                            (when (= calls 3) (assert (= value 3)))
+                            value))
+                 -13))
+      (assert (= calls 5)))))
+
 ;; DO evaluates its parallel updates from left to right with the old
 ;; bindings. AREF still sees the old index after computing its successor.
 (let ((worker (compile-native

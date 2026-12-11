@@ -70,6 +70,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-bootstrap-direct-workers* nil)
 (defvar *wasm-import-counts* nil)
 (defvar *wasm-loop-call-vetoes* nil)
+(defvar *wasm-loop-aref-hints* nil)
 (defvar *native-import-layout* nil)
 (defvar *wasm-referenced-functions*)
 (defvar *wasm-local-cells*)
@@ -4678,6 +4679,42 @@ An inverted endpoint pair denotes an empty intersection."
               (and *wasm-inline-constants* (native-value-slot *wasm-inline-constants* source)))
       (wasm-get value) (wasm-byte #x1a))))
 
+(defun native-aref-layout-hint (value)
+  ;; A hint chooses the checked fast arm. Follow only bounded SSA copies;
+  ;; the prefix establishes the actual storage layout independently.
+  (flet ((hint (type)
+           (let ((name (if (consp type) (first type) type)))
+             (cond ((eq name 'simple-vector) :boxed)
+                   ((member name '(bit-vector simple-bit-vector)) 0)
+                   ((and (consp type) (consp (cdr type)) (member name '(array simple-array vector)))
+                    (if (eq (second type) t) :boxed
+                        (multiple-value-bind (low high known) (hir-integer-bounds (second type))
+                          (when (and known (<= -1073741824 low high 1073741823))
+                            (let ((bits (if (minusp low) (1+ (max (integer-length low) (integer-length high)))
+                                            (integer-length high))))
+                              (integer-length (max 0 (1- bits))))))))))))
+    (loop repeat 8 do
+      (let ((hint (or (hint (hir-value-type value))
+                      (and *wasm-inferred-types* (hint (gethash value *wasm-inferred-types*))))))
+        (when hint (return hint)))
+      (let ((producer (hir-value-producer value)))
+        (unless (and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :copy))
+          (return))
+        (setq value (first (hir-instruction-inputs producer)))))))
+
+(defun native-merge-aref-hints (left right)
+  (cond ((or (null left) (eql left right)) right)
+        ((or (eq left :generic) (eq right :generic) (eq left :boxed) (eq right :boxed)) :generic)
+        (t :packed)))
+
+(defun emit-native-checked-aref-call (value raw)
+  (when *wasm-loop-aref-hints*
+    (let ((old (gethash *wasm-current-function* *wasm-loop-aref-hints*)))
+      (unless (eq old :generic)
+        (setf (gethash *wasm-current-function* *wasm-loop-aref-hints*)
+              (native-merge-aref-hints old (or (native-aref-layout-hint value) :generic))))))
+  (wasm-call (if raw "native-aref-i31-index" "native-aref-checked")))
+
 (defun emit-native-vector-snapshot-operation (record instruction inputs)
   (unless (svref record 7) (emit-native-vector-snapshot-mode record :object))
   (cond ((eq instruction (svref record 3))
@@ -4703,7 +4740,7 @@ An inverted endpoint pair denotes an empty intersection."
          ;; current snapshot changes transport. The worker resolves and
          ;; checks the array at the existing operation entry.
          (wasm-get (third inputs)) (wasm-local (svref record 6))
-         (wasm-call "native-aref-i31-index")))
+         (emit-native-checked-aref-call (third inputs) t)))
   (unless (svref record 7) (wasm-byte #x05))
   (svref record 7))
 
@@ -4866,6 +4903,12 @@ An inverted endpoint pair denotes an empty intersection."
                           (if (eq opcode :cell-new) output (first inputs))))))
          (when (and cell (eq (svref cell 4) :cell))
            (compiler-statistic :optimization/unboxed-cell opcode)
+           (when (and (svref cell 6) *wasm-checked-integer-copies*
+                      (member opcode '(:cell-new :cell-write)))
+             (let ((source (native-tiered-source (if (eq opcode :cell-new) (first inputs) (second inputs)))))
+               (when (and source (gethash source *wasm-checked-integer-copies*))
+                 (setf (gethash source *wasm-checked-integer-activity*)
+                       (logior 2 (gethash source *wasm-checked-integer-activity* 0))))))
            (case opcode
              (:cell-new
               (emit-native-unboxed-integer (first inputs)
@@ -5063,14 +5106,14 @@ An inverted endpoint pair denotes an empty intersection."
                            (wasm-get (third inputs)) (wasm-local (svref raw 0))
                            (compiler-statistic :optimization/raw-aref-index)
                            (if (native-immediate-integer-result-p raw)
-                               (progn (wasm-byte #xa7) (wasm-call "native-aref-i31-index"))
+                               (progn (wasm-byte #xa7) (emit-native-checked-aref-call (third inputs) t))
                                (wasm-call "native-aref-int64")))
                           ((or (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
                                (emit-native-i31-step inputs)))
                           ((and (= (length inputs) 4) (not *wasm-closed-worker-functions*)
                                 (eq (native-scalar-call-name inputs) 'aref))
                            (wasm-get (third inputs)) (wasm-get (fourth inputs))
-                           (wasm-call "native-aref-checked"))
+                           (emit-native-checked-aref-call (third inputs) nil))
                           (t
                            (let ((name (native-standard-operation (second inputs))))
                              (unless (or (and (eq name 'typep) (emit-native-integer-typep inputs))
@@ -7030,15 +7073,16 @@ entry backedges keep the ordinary representation. HIR and snapshots stay boxed."
     (values table count)))
 
 (defun native-cell-input-width (value table)
-  ;; Guard-dependent arithmetic may have gained an executable bounded result
-  ;; since the baseline type query. Follow transparent single-value copies to
-  ;; the actual proved producer. Body-only declarations supply no width here.
+  ;; Follow single-value copies to their executable check or proved arithmetic
+  ;; producer. A checked Lisp fixnum fits i64, including a boxed fixnum.
   (or (and *wasm-proven-cell-types*
            (native-type-integer-width (gethash value *wasm-proven-cell-types* t)))
       (let* ((source (native-tiered-source value))
              (literal (and source (native-i31-literal source)))
              (record (and source table (native-value-slot table source))))
         (cond (literal (1+ (integer-length literal)))
+              ((and source *wasm-checked-integer-copies*
+                    (gethash source *wasm-checked-integer-copies*)) 64)
               ((and record (eq (svref record 4) :result) (eq source (svref record 1))
                     *wasm-proven-integer-arithmetic*
                     (gethash (hir-value-producer source) *wasm-proven-integer-arithmetic*))
@@ -9730,52 +9774,80 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (native-sink-mask-checkpoints body mask residuals)
           body))))
 
-(defun emit-native-loop-vector-prefix (binding)
+(defun emit-native-loop-vector-prefix (binding hint)
   ;; A zero extent forces the ordinary call for a wrong layout, an empty
   ;; vector and an oversized physical array. Entry into a zero-trip loop
   ;; can inspect shape but must neither signal nor consult mutable elements.
   (destructuring-bind (loop vector extent data &optional layout) binding
     (declare (ignore loop))
-    (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
-    (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x14 4)
-    (wasm-byte #x04) (wasm-byte #x40)
-    (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x16 4)
-    (wasm-byte #x22) (wasm-u32 data) (wasm-gc #x0f) (wasm-integer 1) (wasm-byte #x6b)
-    (wasm-byte #x22) (wasm-u32 extent) (wasm-integer 536870910) (wasm-byte #x4b)
-    (wasm-byte #x04) (wasm-byte #x40)
-    (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
-    (wasm-byte #x0b)
+    (unless (and layout hint)
+      (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
+      (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x14 4)
+      (wasm-byte #x04) (wasm-byte #x40)
+      (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x16 4)
+      (wasm-byte #x22) (wasm-u32 data) (wasm-gc #x0f) (wasm-integer 1) (wasm-byte #x6b)
+      (wasm-byte #x22) (wasm-u32 extent) (wasm-integer 536870910) (wasm-byte #x4b)
+      (wasm-byte #x04) (wasm-byte #x40)
+      (wasm-integer 0) (wasm-byte #x21) (wasm-u32 extent)
+      (wasm-byte #x0b))
     (when layout
-      (wasm-byte #x05)
-      ;; This loop can be entered again with a different owner. A null boxed
-      ;; reference and a positive extent together identify a packed hit.
-      (wasm-byte #xd0) (wasm-u32 4) (wasm-byte #x21) (wasm-u32 data)
-      (wasm-local vector) (wasm-call "native-packed-index-layout")
-      (loop for index downfrom (+ layout 2) to layout do (wasm-byte #x21) (wasm-u32 index))
-      (wasm-byte #x21) (wasm-u32 extent))
-    (wasm-byte #x0b)))
+      (unless hint
+        (wasm-byte #x05)
+        ;; This loop can be entered again with a different owner. A null boxed
+        ;; reference and a positive extent together identify a packed hit.
+        (wasm-byte #xd0) (wasm-u32 4) (wasm-byte #x21) (wasm-u32 data))
+      (destructuring-bind (shift packed blocks) layout
+        (wasm-local vector) (wasm-call "native-packed-index-layout")
+        (loop for index downfrom (+ shift 2) to shift do (wasm-byte #x21) (wasm-u32 index))
+        (when (integerp hint)
+          ;; A scale mismatch sets the extent to zero. The mask and signed
+          ;; bias always come from the actual layout, including padded lanes.
+          (wasm-local shift) (wasm-integer hint) (wasm-byte #x46) (wasm-byte #x6c))
+        (wasm-byte #x22) (wasm-u32 extent)
+        ;; A positive capacity from the checked layout probe proves both the
+        ;; physical owner type and the extent of its immutable backing array.
+        (wasm-byte #x04) (wasm-byte #x40)
+        (wasm-local vector) (wasm-gc #x1a) (wasm-gc #x16 6)
+        (wasm-byte #x22) (wasm-u32 packed) (wasm-gc 2 6 3)
+        (wasm-byte #x21) (wasm-u32 blocks) (wasm-byte #x0b)))
+    (unless (and layout hint) (wasm-byte #x0b))))
 
-(defun emit-native-packed-index (owner raw layout)
+(defun emit-native-packed-index (blocks raw layout scale)
   ;; Select the containing 32-bit word of the loaded 128-bit block. All
   ;; admitted slots are aligned powers of two no wider than that word.
-  (wasm-local owner) (wasm-gc #x1a) (wasm-gc #x16 6) (wasm-gc 2 6 3)
-  (wasm-local raw) (wasm-integer 7) (wasm-local layout) (wasm-byte #x6b)
+  (wasm-local blocks)
+  (wasm-local raw)
+  (if scale (wasm-integer (- 7 scale))
+      (progn (wasm-integer 7) (wasm-local layout) (wasm-byte #x6b)))
   (wasm-byte #x76) (wasm-gc #x0b 5)
   ;; Only the low seven bits of the bit offset matter inside the block.
-  (wasm-local raw) (wasm-local layout) (wasm-byte #x74)
-  (wasm-byte #x22) (wasm-u32 raw) (wasm-integer 3) (wasm-byte #x76)
-  (wasm-integer 12) (wasm-byte #x71) (wasm-integer #x01010101) (wasm-byte #x6c)
-  (wasm-integer #x03020100) (wasm-byte #x6a)
+  (wasm-local raw)
+  (cond (scale
+         ;; Start the swizzle at the selected slot's first byte. Sub-byte
+         ;; slots need only that byte, wider ones gather consecutive bytes.
+         (unless (= scale 3)
+           (wasm-integer (abs (- scale 3))) (wasm-byte (if (< scale 3) #x76 #x74)))
+         (wasm-integer 15))
+        (t (wasm-local layout) (wasm-byte #x74) (wasm-byte #x22) (wasm-u32 raw)
+           (wasm-integer 3) (wasm-byte #x76) (wasm-integer 12)))
+  (wasm-byte #x71)
+  (unless (and scale (<= scale 3))
+    (wasm-integer #x01010101) (wasm-byte #x6c) (wasm-integer #x03020100) (wasm-byte #x6a))
   (dolist (byte '(#xfd #x11 #xfd #x0e #xfd #x1b 0)) (wasm-byte byte))
   ;; Apply the logical width, including padding and signed lanes.
-  (wasm-local raw) (wasm-byte #x76) (wasm-local (1+ layout)) (wasm-byte #x71)
+  (cond ((null scale) (wasm-local raw) (wasm-byte #x76))
+        ((< scale 3)
+         (wasm-local raw)
+         (unless (zerop scale) (wasm-integer scale) (wasm-byte #x74))
+         (wasm-integer 7) (wasm-byte #x71) (wasm-byte #x76)))
+  (wasm-local (1+ layout)) (wasm-byte #x71)
   (wasm-local (+ layout 2)) (wasm-byte #x73) (wasm-local (+ layout 2)) (wasm-byte #x6b)
   (wasm-gc #x1c) (wasm-gc #x1b))
 
-(defun emit-native-flat-aref (binding index local raw-index call body)
+(defun emit-native-flat-aref (binding index local raw-index call body hint)
   (destructuring-bind (loop owner extent data layout) binding
     (declare (ignore loop))
-    (let ((raw (1+ local)) (element (+ local 2)))
+    (let ((raw (1+ local)) (element (+ local 2)) (depth (if hint 0 1)))
       (flet ((miss (depth) (wasm-byte #x0d) (wasm-u32 depth)))
         (setf (gethash "p.debug" *wasm-import-counts*) t)
         (wasm-byte #x02) (wasm-type :object) (wasm-byte #x02) (wasm-byte #x40)
@@ -9790,25 +9862,28 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-local index)
         (unless raw-index (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d))
         (wasm-byte #x22) (wasm-u32 raw) (wasm-local extent) (wasm-byte #x4f) (miss 0)
-        (wasm-local data) (wasm-byte #xd1) (wasm-byte #x04) (wasm-type :object)
-        (wasm-local owner) (wasm-gc #x1a) (wasm-gc #x16 6) (wasm-gc 2 6 0)
-        (wasm-integer 67108863) (wasm-byte #x4b) (miss 1)
-        (emit-native-packed-index owner raw layout)
-        (wasm-byte #x05)
-        ;; The extent is immutable, its identity trailer and element are live.
-        (wasm-local data) (wasm-local extent) (wasm-gc #x0b 4) (wasm-gc #x1b)
-        (wasm-byte #x22) (wasm-u32 element) (wasm-byte #xd1) (wasm-byte #x45)
-        (wasm-byte #x04) (wasm-byte #x40)
-        (wasm-local element) (wasm-gc #x1a) (wasm-gc #x14 #x6c) (wasm-byte #x45) (miss 2)
-        (wasm-local element) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
-        (wasm-integer 1) (wasm-byte #x6b) (wasm-integer 67108863) (wasm-byte #x4f) (miss 2)
-        (wasm-byte #x0b)
-        (wasm-local data) (wasm-local raw) (wasm-gc #x0b 4) (wasm-gc #x1b) (wasm-byte #x0b)
-        (wasm-byte #x21) (wasm-u32 element)
+        (unless hint (wasm-local data) (wasm-byte #xd1) (wasm-byte #x04) (wasm-type :object))
+        (when layout
+          (wasm-local (second layout)) (wasm-gc 2 6 0)
+          (wasm-integer 67108863) (wasm-byte #x4b) (miss depth)
+          (emit-native-packed-index (third layout) raw (first layout) (and (integerp hint) hint)))
+        (unless hint (wasm-byte #x05))
+        (when (or (null hint) (eq hint :boxed))
+          ;; The extent is immutable, its identity trailer and element are live.
+          (wasm-local data) (wasm-local extent) (wasm-gc #x0b 4) (wasm-gc #x1b)
+          (wasm-byte #x22) (wasm-u32 element) (wasm-byte #xd1) (wasm-byte #x45)
+          (wasm-byte #x04) (wasm-byte #x40)
+          (wasm-local element) (wasm-gc #x1a) (wasm-gc #x14 #x6c) (wasm-byte #x45) (miss (1+ depth))
+          (wasm-local element) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+          (wasm-integer 1) (wasm-byte #x6b) (wasm-integer 67108863) (wasm-byte #x4f) (miss (1+ depth))
+          (wasm-byte #x0b)
+          (wasm-local data) (wasm-local raw) (wasm-gc #x0b 4) (wasm-gc #x1b)
+          ;; Only a boxed slot can contain a foreign value.
+          (wasm-byte #x22) (wasm-u32 element) (emit-native-store-local-check element))
+        (unless hint (wasm-byte #x0b))
         (wasm-local local) (wasm-byte #x23) (wasm-u32 1) (wasm-byte #xad) (wasm-byte #x7d)
         (wasm-byte #x21) (wasm-u32 local)
-        (emit-native-store-local-check element)
-        (wasm-local element) (wasm-call "native-return1")
+        (wasm-call "native-return1")
         (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
         (wasm-local owner) (wasm-local index)
         (wasm-append body (native-op-start call) (native-op-end call))
@@ -10126,10 +10201,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
     (wasm-append body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
 
-(defun native-epoch-poll-body (body ops poll local read write operations)
+(defun native-epoch-poll-body (body ops poll local read write operations hint)
   ;; A loop-local snapshot may hoist only immutable shape and physical extent.
   ;; Record all local writes through the matching END, including nested arms.
-  (when (> local (- #xffffffff 25)) (return-from native-epoch-poll-body body))
+  (when (> local (- #xffffffff 33)) (return-from native-epoch-poll-body body))
   (let ((scopes nil) (loops nil) (sites nil) (polls 0) (accesses 0) (bindings nil) (maps nil) (flat 0)
         (raw-read (native-import-position "native-aref-i31-index"))
         (checked-read (native-import-position "native-aref-checked"))
@@ -10190,12 +10265,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (let* ((source (native-op-argument vector))
                         (arefp (or (eql (native-op-argument op) raw-read)
                                    (eql (native-op-argument op) checked-read)))
+                        (layout (and arefp (not (eq hint :boxed))))
                         (binding (find-if (lambda (item) (and (eq (first item) (first loop))
-                                                              (eq (fifth item) arefp)
+                                                              (eq (fifth item) layout)
                                                               (eql (second item) source))) bindings)))
                    (unless binding
-                     (setq binding (list (first loop) source nil nil arefp))
-                     (when arefp (incf flat))
+                     (setq binding (list (first loop) source nil nil layout))
+                     (when layout (incf flat))
                      (push binding bindings)
                      (push (list (first loop) :prefix binding) events))
                    (push (list vector (if arefp :aref :access) binding (native-op-argument index) op) events))))))
@@ -10217,7 +10293,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (with-wasm-bytes
            (multiple-value-bind (groups first) (native-read-uleb body 0)
              (wasm-u32 (+ groups (if bindings 5 1) (if maps 1 0) (if extra-narrow 1 0)
-                          (if wide 1 0) (if (plusp flat) 1 0)))
+                          (if wide 1 0) (if (plusp flat) 3 0)))
              (wasm-append body first cursor))
            (wasm-u32 1) (wasm-type :i64)
            (when bindings
@@ -10233,9 +10309,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (when wide (wasm-u32 1) (wasm-type :i64))
            (when (plusp flat)
              (wasm-u32 (* 3 flat)) (wasm-type :i32)
-             (let ((next flat-base))
+             (wasm-u32 flat) (wasm-byte #x63) (wasm-u32 6)
+             (wasm-u32 flat) (wasm-byte #x63) (wasm-u32 5)
+             (let ((next flat-base) (packed (+ flat-base (* 3 flat))))
                (dolist (binding bindings)
-                 (when (fifth binding) (setf (fifth binding) next) (incf next 3)))))
+                 (when (fifth binding)
+                   (setf (fifth binding) (list next packed (+ packed flat)))
+                   (incf next 3) (incf packed)))))
            (dolist (event (stable-sort events #'< :key (lambda (entry) (native-op-start (first entry)))))
              (destructuring-bind (site kind &optional binding index call) event
                (wasm-append body cursor (native-op-start site))
@@ -10254,15 +10334,15 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (:apply (emit-native-prepaid-apply local site body))
                  (:map (emit-native-map-prefix binding map-local)
                        (setq cursor (native-op-start site)))
-                 (:prefix (emit-native-loop-vector-prefix binding) (setq cursor (native-op-start site)))
-                 (:aref (emit-native-flat-aref binding index local (eql (native-op-argument call) raw-read) call body)
+                 (:prefix (emit-native-loop-vector-prefix binding hint) (setq cursor (native-op-start site)))
+                 (:aref (emit-native-flat-aref binding index local (eql (native-op-argument call) raw-read) call body hint)
                         (setq cursor (native-op-end call)))
                  (:access (emit-native-loop-vector-access binding index local
                             (eql (native-op-argument call) write) call body)
                           (setq cursor (native-op-end call)))
                  (:poll (emit-native-epoch-poll local)))))
            (wasm-append body cursor))
-         (and pairs (+ flat-base (* 3 flat))))))))
+         (and pairs (+ flat-base (* 5 flat))))))))
 
 (defun native-epoch-poll-bodies (bodies epoch-polling)
   (when (or (not epoch-polling) *wasm-debug* *compiler-bootstrapping*
@@ -10271,6 +10351,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (return-from native-epoch-poll-bodies bodies))
   (let ((candidates (make-array (length bodies) :initial-element nil))
         (vetoes (make-array (length bodies) :initial-element nil))
+        (hints (make-array (length bodies) :initial-element nil))
         (operations (and *wasm-loop-call-vetoes* (gethash "native-standard-call2" *wasm-import-counts*)
                          (loop for name in '(+ - *) for opcode in '(#x6a #x6b #x7e)
                                collect (list (native-canonical-builtin-code name) name opcode))))
@@ -10293,19 +10374,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (when operations
           (dolist (name (gethash (hir-function-entry source) *wasm-loop-call-vetoes*))
             (pushnew name (aref vetoes index))))
+        (when *wasm-loop-aref-hints*
+          (let ((hint (gethash source *wasm-loop-aref-hints*)))
+            (when hint
+              (setf (aref hints index) (native-merge-aref-hints (aref hints index) hint)))))
         (setf (aref candidates index)
               (if (and parameters (or (null (aref candidates index))
                                       (eql parameters (aref candidates index))))
                   parameters
                   :ordinary))))
-    (loop for body in bodies for parameters across candidates for veto across vetoes
+    (loop for body in bodies for parameters across candidates for veto across vetoes for hint across hints
           collect (if (and (integerp parameters) (<= (length body) 4096 fuel))
                       (progn
                         (decf fuel (length body))
                         (multiple-value-bind (ops offset locals) (native-read-ops body)
                           (native-epoch-poll-body body ops poll (+ parameters (- offset 2) locals) read write
                             (if veto (remove-if (lambda (item) (member (second item) veto)) operations)
-                                operations))))
+                                operations)
+                            (unless (eq hint :generic) hint))))
                       body))))
 
 (defun native-prune-module (bodies entries &optional (prune-functions t))
@@ -10915,6 +11001,7 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-reference-sites* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
          (*wasm-reference-workers* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
          (*wasm-loop-call-vetoes* (and epoch-polling (not *compiler-bootstrapping*) (make-hash-table)))
+         (*wasm-loop-aref-hints* (and *wasm-loop-call-vetoes* (make-hash-table :test 'eq)))
          (bodies (emit-native-bodies entries))
          (bodies (native-mask-checkpoint-bodies bodies))
          (bodies (native-prune-module (native-epoch-poll-bodies bodies epoch-polling) entries))

@@ -970,8 +970,9 @@ check. Admission discards tentative checks, facts and consumers together
 when the plan fails. A live structured-loop comparison can read an i64
 local initialized at its dominating argument check. Copy chains can share
 that local, while the original checked object remains available to other
-uses. Private raw cells need proofs for the initial value,
-each write and every relevant use, and reads retain independent snapshots.
+uses. A private raw cell can take its initial value or a later write from
+a single-value copy of a checked fixnum. The planner requires a width
+proof for every store and audits every use. Reads retain independent snapshots.
 A strict counted loop can use the same executable proof for a private
 induction cell initialized to zero. The planner checks the loop's incoming
 edges and unique successor store, including that the store increments the
@@ -2076,12 +2077,19 @@ cases use the checked worker with the original operands. This keeps the
 destination check at the store, after evaluation of the new value.
 
 Rank-one AREF can use the invariant physical layout of a flat object
-vector or a packed integer vector. The loop can read a checked slot or
-extract an integer lane when its subscript is in range and the operation
-can complete before the next service boundary. It checks mutable metadata
-at the read. An adjustable or displaced array resolves its live storage
-through the checked reader. Element declarations alone do not authorize a
-physical access.
+vector or a packed integer vector. A successful entry probe retains the
+typed owner and, for packed storage, its immutable backing array. Each
+read checks the live identity word and subscript and must complete before
+the next service boundary. Object slots require Lisp value validation.
+Packed reads extract an integer from the current block and construct an
+immediate result. An adjustable or displaced array resolves its live
+storage through the checked reader.
+
+When the checked AREF sites in a worker agree on boxed or packed
+storage, the compiler uses that hint to emit one fast arm. Packed integer
+declarations with a common slot scale also specialize the lane address.
+The entry probe checks the physical scale and obtains the logical mask
+and signed bias from the actual array. A failed probe uses ordinary AREF.
 
 A counted loop that maps a named call from one simple vector to another
 can process a bounded prefix in one runtime call. The compiler checks the
