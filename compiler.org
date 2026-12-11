@@ -765,6 +765,23 @@ canonical builtin after checking operation and arity eligibility. Permitted
 generic extensions, callbacks and live protocols still use their required
 dispatch; NOTINLINE keeps the call out of line.
 
+When a native closure reads a captured binding cell, adjacent capture
+and cell reads can share one runtime call. The helper validates the owner,
+capture vector, slot index and binding cell, then reads the cell's current
+value. A later mutation through another closure is visible on the next read.
+The compiler prices the substitution together with literal lookup fusion,
+including import declarations, relocated instructions and module roots.
+
+Global variable reads and writes can likewise combine a literal-pool load
+with access to the named variable. The symbol resolver validates the slot
+while selecting the current dynamic or global binding on each access.
+For a write, only a local read or immediate value can intervene between
+the name load and assignment. The writer validates the assigned value
+before changing the binding. An adjacent standard function reference can
+share the same pool access. Its resolver checks the name and selects the
+installed standard entry, including SETF names, with the usual bootstrap
+and live function lookup fallbacks.
+
 Supported tail calls, including eligible FUNCALL, APPLY and
 MULTIPLE-VALUE-CALL, use Wasm tail operations with their checks, complete
 result groups, polling and unwind behavior. The bounded list APPLY path

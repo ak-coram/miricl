@@ -261,8 +261,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-environment" nil :object)
     ("native-global-read" (:object) :object)
     ("native-global-write" (:object :object) :object)
+    ("native-literal-symbol-read" (:object :i32) :object)
+    ("native-literal-symbol-write" (:object :i32 :object) :object)
     ("native-function-reference" (:object) :object)
     ("native-standard-function-reference" (:object) :object)
+    ("native-literal-standard-function" (:object :i32) :object)
     ("native-cons" (:object :object) :object)
     ("native-cons2" (:object :object :object) :object)
     ("native-list2" (:object :object) :object)
@@ -282,6 +285,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-close-cached" (:function :object :object :i32 :i32) :object)
     ("native-debug-close" (:object :object :i32) :object)
     ("native-capture" (:object :i32) :object)
+    ("native-capture-cell" (:object :i32) :object)
     ("native-multiple-value-call" (:object :object :object) :object)
     ("native-fixed-call" (:object :object :object :object :object :i32) :object)
     ("native-fixed-call-captured" (:object :object :object :object :object :i32)
@@ -9112,45 +9116,90 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (= (aref body (+ end 2)) #xd0)
          (= (aref body (+ end 3)) #x6f))))
 
-(defun native-fuse-literal-functions (bodies decoded live functions used entries
-                                      &optional (unary-enabled
-                                                  (not (or *wasm-closed-worker-functions*
-                                                           *wasm-fixed-call-emitter*))))
+(defun native-pure-write-operand-p (body start end)
+  ;; The entire intervening span must push one externref without observing
+  ;; the name, signaling or changing state. An empty span makes the literal
+  ;; the value being stored, not the name of the binding.
+  (and (< start end)
+       (case (aref body start)
+         (#x20 (= (nth-value 1 (native-read-uleb body (1+ start))) end))
+         (#xd0 (and (= (+ start 2) end) (= (aref body (1+ start)) #x6f)))
+         (#x41 (let ((next (nth-value 1 (native-read-sleb body (1+ start)))))
+                 (and (= (+ next 4) end)
+                      (= (aref body next) #xfb) (= (aref body (+ next 1)) #x1c)
+                      (= (aref body (+ next 2)) #xfb) (= (aref body (+ next 3)) #x1b)))))))
+
+(defun native-fuse-runtime-calls (bodies decoded live functions used entries &optional (mode :all))
   ;; Work on emitted instructions after local optimization and liveness.
   ;; Host kernel linking translates the unfused application ABI itself.
   (let* ((imports (svref *native-import-layout* 0)) (size (length imports))
-         (literal (native-import-position "native-literal"))
+         (literal (unless (eq mode :capture) (native-import-position "native-literal")))
          (reference (native-import-position "native-function-reference"))
-         (fused (native-import-position "native-literal-function"))
+         (fused (and (member mode '(:all :previous :literal :literal-pair))
+                     (native-import-position "native-literal-function")))
          (call1 (native-import-position "native-call1"))
          (box (native-import-position "native-integer-flow-box"))
-         (unary (and unary-enabled call1 box (aref used call1) (aref used box)
+         (application-abi (not (or *wasm-closed-worker-functions* *wasm-fixed-call-emitter*)))
+         (unary (and application-abi (member mode '(:all :previous :literal)) call1 box (aref used call1) (aref used box)
                      (native-import-position "native-literal-call1-int64")))
+         (capture (and application-abi (member mode '(:all :previous :capture)) (native-import-position "native-capture")))
+         (read-cell (native-import-position "native-cell-read"))
+         (capture-cell (and capture read-cell (aref used capture) (aref used read-cell)
+                            (native-import-position "native-capture-cell")))
+         (symbols (and application-abi literal (aref used literal)))
+         (read (and symbols (member mode '(:all :symbols :variables :read)) (native-import-position "native-global-read")))
+         (write (and symbols (member mode '(:all :symbols :variables :write)) (native-import-position "native-global-write")))
+         (standard (and symbols (member mode '(:all :symbols :standard)) (native-import-position "native-standard-function-reference")))
+         (symbol-read (and read (aref used read) (native-import-position "native-literal-symbol-read")))
+         (symbol-write (and write (aref used write) (native-import-position "native-literal-symbol-write")))
+         (standard-lookup (and standard (aref used standard) (native-import-position "native-literal-standard-function")))
          (counts (make-array size :initial-element 0))
          (actual (make-array size :initial-element 0))
          (replacements (make-hash-table :test 'eq)) (removed (make-hash-table :test 'eq))
-         (pairs 0) (unaries 0))
+         (pairs 0) (unaries 0) (captures 0) (reads 0) (writes 0) (standards 0))
     ;; Relocated function offsets are assigned below LENGTH(FUNCTIONS) by the
     ;; module planner. Guard their sum with imports before unchecked u32 pricing.
     (when (> (+ size (length functions)) #x100000000)
-      (return-from native-fuse-literal-functions nil))
-    (unless (and fused (or (and literal reference (aref used literal) (aref used reference))
-                           (and unary (aref used fused))))
-      (return-from native-fuse-literal-functions nil))
+      (return-from native-fuse-runtime-calls nil))
+    (unless (or capture-cell symbol-read symbol-write standard-lookup (and fused (or (and literal reference (aref used literal) (aref used reference))
+                                            (and unary (aref used fused)))))
+      (return-from native-fuse-runtime-calls nil))
     (flet ((calls (op target)
              (and op (eql (native-op-code op) #x10) (eql (native-op-argument op) target))))
       (loop for body in bodies for ops across decoded for i from 0 when (aref live i) do
         (loop for op across ops for position from 0 for index = (native-op-argument op) do
           (when (< index size) (incf (aref actual index)))
+          (when (and capture-cell (calls op capture) (< (1+ position) (length ops)))
+            (let ((read (aref ops (1+ position))))
+              ;; Keep CALL or RETURN_CALL on the consumer. Even an intervening
+              ;; local store or state check prevents the match.
+              (when (and (eql (native-op-argument read) read-cell)
+                         (member (native-op-code read) '(#x10 #x12))
+                         (= (native-op-end op) (native-op-start read)))
+                (setf (gethash op removed) 0 (gethash read replacements) capture-cell)
+                (incf captures))))
           (when (or (calls op literal) (and unary (calls op fused)))
             (let* ((next (1+ position))
                    (reference-op (and (eql index literal) (< next (length ops)) (aref ops next)))
-                   (pair (and (calls reference-op reference)
+                   (consumer (and reference-op (member (native-op-code reference-op) '(#x10 #x12))
+                                  (native-op-argument reference-op)))
+                   (pair (and fused (calls reference-op reference)
                               (= (native-op-end op) (native-op-start reference-op))))
                    (lookup (if pair reference-op op))
                    (box-position (if pair (1+ next) next))
                    (call-position (1+ box-position)))
-              (cond ((and unary (or pair (= index fused)) (< call-position (length ops))
+              (cond ((and (or (and symbol-read (eql consumer read))
+                              (and standard-lookup (eql consumer standard)))
+                          (= (native-op-end op) (native-op-start reference-op)))
+                     (setf (gethash op removed) 0
+                           (gethash reference-op replacements)
+                           (if (eql consumer read) (progn (incf reads) symbol-read)
+                               (progn (incf standards) standard-lookup))))
+                    ((and symbol-write (eql consumer write)
+                          (native-pure-write-operand-p body (native-op-end op) (native-op-start reference-op)))
+                     (setf (gethash op removed) 0 (gethash reference-op replacements) symbol-write)
+                     (incf writes))
+                    ((and unary (or pair (eql index fused)) (< call-position (length ops))
                           (calls (aref ops box-position) box)
                           (calls (aref ops call-position) call1)
                           (native-literal-unary-box-p body lookup
@@ -9163,13 +9212,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (pair
                      (setf (gethash op replacements) fused (gethash reference-op removed) 0)
                      (incf pairs))))))))
-    (when (and (zerop pairs) (zerop unaries)) (return-from native-fuse-literal-functions nil))
+    (when (zerop (+ pairs unaries captures reads writes standards)) (return-from native-fuse-runtime-calls nil))
     ;; Leave room for local signatures when pricing one-byte type indices.
     ;; Custom linker ABIs need this traversal only for actual fusion sites.
     (when (and (>= size 120)
                (>= (or (svref *native-import-layout* 3)
                        (native-import-signature-count *native-imports*)) 120))
-      (return-from native-fuse-literal-functions nil))
+      (return-from native-fuse-runtime-calls nil))
     (dotimes (i size) (setf (aref counts i) (gethash (first (aref imports i)) *wasm-import-counts* 0)))
     (let ((next-used (copy-seq used)) (next-counts (copy-seq counts)))
       (flet ((consume (op)
@@ -9197,8 +9246,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (multiple-value-bind (after after-count) (layout next-used next-counts)
             ;; Include every relocated call/REF.FUNC operand, body length and
             ;; import declaration. Function/data roots stay unchanged.
-            (let* ((declaration-saving (- (declarations used) (declarations next-used)))
-                   (saving declaration-saving))
+            (let* ((before-declarations (declarations used))
+                   (after-declarations (declarations next-used))
+                   (declaration-saving (- before-declarations after-declarations))
+                   (saving declaration-saving)
+                   (new-signatures
+                     (+ (if (and (plusp unaries) (not (aref used unary))) 1 0)
+                        (if (and (plusp writes)
+                                 (not (loop for import across imports for i from 0
+                                            thereis (and (aref used i)
+                                                         (equal (cdr import) (cdr (aref imports symbol-write)))))))
+                            1 0))))
               (loop for body in bodies for i from 0 when (aref live i) do
                 (let ((old-size (length body)) (new-size (length body)))
                   (loop for op across (aref decoded i) for index = (native-op-argument op)
@@ -9217,19 +9275,23 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   ;; Relocation changes lengths mathematically. An oversized
                   ;; projected body supplies no size proof and is left alone.
                   (unless (and (<= 0 old-size #xffffffff) (<= 0 new-size #xffffffff))
-                    (return-from native-fuse-literal-functions nil))
+                    (return-from native-fuse-runtime-calls nil))
                   (incf saving (+ (- old-size new-size)
                                   (- (wasm-u32-width old-size) (wasm-u32-width new-size))))))
-              ;; LITERAL-FUNCTION reuses LITERAL's signature. With no new
-              ;; type and no growth in import count, declarations or encoded
-              ;; bodies, every affected section length/count prefix can only
-              ;; shrink. The export and element indices also cannot grow.
-              ;; Otherwise reserve space for header growth and, if needed,
-              ;; the unary helper's seven-byte signature.
+              ;; Literal and capture reads reuse an existing signature. Each
+              ;; new three-argument signature costs seven bytes. Otherwise,
+              ;; when import count and code size do not grow, only a longer
+              ;; field name could widen the import section's length prefix.
+              ;; Its payload adds at most 5 count bytes, 23 bytes for the two
+              ;; polling globals and 14 for the transfer tag. The type indices
+              ;; are already bounded above. Root indices cannot grow either.
               (decf saving
-                (cond ((and (plusp unaries) (not (aref used unary))) 15)
-                      ((and (<= after-count before-count) (>= declaration-saving 0)
-                            (>= saving declaration-saving)) 0)
+                (cond ((plusp new-signatures) (+ 8 (* 7 new-signatures)))
+                      ((and (<= after-count before-count) (>= saving declaration-saving)
+                            (or (>= declaration-saving 0)
+                                (and (<= 0 before-declarations after-declarations (- #xffffffff 42))
+                                     (= (wasm-u32-width before-declarations)
+                                        (wasm-u32-width (+ after-declarations 42)))))) 0)
                       (t 8)))
               ;; Export aliases may all name one shared adapter. Crossing an
               ;; import-index tier then changes every alias, not just its body.
@@ -9237,7 +9299,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                   (mapcar (lambda (entry) (gethash entry *native-function-indices*)) entries)
                                   '(0))))
                 (dolist (entry (or entries (list (first *native-functions*))))
-                  (let* ((worker (gethash entry *wasm-direct-workers*))
+                  (let* ((worker (or (gethash entry *wasm-boxed-result-workers*) (gethash entry *wasm-direct-workers*)))
                          (index (and worker (gethash worker *native-function-indices*))))
                     (when (and index (aref live index)) (push index exported))))
                 (dolist (index exported)
@@ -9262,9 +9324,28 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                        (setf (gethash (first (aref imports i)) *wasm-import-counts*) (aref next-counts i)))
                      (when (plusp pairs) (compiler-statistic :optimization/literal-function-fusion nil pairs))
                      (when (plusp unaries) (compiler-statistic :optimization/literal-unary-integer-call nil unaries))
+                     (when (plusp captures) (compiler-statistic :optimization/captured-cell-read nil captures))
+                     (when (plusp reads) (compiler-statistic :optimization/literal-symbol-read nil reads))
+                     (when (plusp writes) (compiler-statistic :optimization/literal-symbol-write nil writes))
+                     (when (plusp standards) (compiler-statistic :optimization/literal-standard-function nil standards))
                      t)
+                    ((and (plusp (+ reads writes standards)) (plusp (+ captures pairs unaries)))
+                     (or (native-fuse-runtime-calls bodies decoded live functions used entries :previous)
+                         (native-fuse-runtime-calls bodies decoded live functions used entries :symbols)))
+                    ((and (plusp standards) (plusp (+ reads writes)))
+                     (or (native-fuse-runtime-calls bodies decoded live functions used entries :variables)
+                         (native-fuse-runtime-calls bodies decoded live functions used entries :standard)))
+                    ((and (plusp reads) (plusp writes))
+                     (or (native-fuse-runtime-calls bodies decoded live functions used entries :read)
+                         (native-fuse-runtime-calls bodies decoded live functions used entries :write)))
+                    ((and (plusp captures) (or (plusp pairs) (plusp unaries)))
+                     ;; A new import can outweigh savings in a small module.
+                     ;; Price the established literal choices independently
+                     ;; before trying the capture reads alone.
+                     (or (native-fuse-runtime-calls bodies decoded live functions used entries :literal)
+                         (native-fuse-runtime-calls bodies decoded live functions used entries :capture)))
                     ((plusp unaries)
-                     (native-fuse-literal-functions bodies decoded live functions used entries nil))))))))))
+                     (native-fuse-runtime-calls bodies decoded live functions used entries :literal-pair))))))))))
 
 (defun native-sink-mask-checkpoints (body mask residuals)
   ;; Only the taken BR_IF consumes the status returned by the real mask
@@ -9582,7 +9663,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   (push (- target old-count) work)))))))
     (dotimes (i (length bodies))
       (when (aref live i) (setf (aref functions i) function-count) (incf function-count)))
-    (setq fused-p (native-fuse-literal-functions bodies decoded live functions used entries))
+    (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     ;; Emit once against the complete ABI, then choose compact import indices
     ;; from the actual surviving instructions. Frequency order keeps common
     ;; calls within the one-byte LEB tier, including in large application units.

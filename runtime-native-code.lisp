@@ -232,6 +232,24 @@
   #@(extern.convert_any (call $vector-slot (call $vector-data
     (struct.get $obj $b (ref.cast (ref $native-function) (local.get $owner)))) (local.get $index))))
 
+(define-runtime-function $native-capture-cell (($function externref) ($index i32)) (externref)
+  (:export-raw "native-capture-cell")
+  (:locals ($data (ref $vector)) ($length i32))
+  #@(block $invalid (result (ref null any))
+    (local.set $data (br_on_cast_fail $invalid (ref null eq) (ref $vector)
+      (struct.get $obj $b (br_on_cast_fail $invalid (ref null any) (ref $native-function)
+        (any.convert_extern (local.get $function))))))
+    (local.set $length (call $vector-shape-length (local.get $data)))
+    (if (i32.or (i32.lt_s (local.get $length) (i32.const 0)) (i32.ge_u (local.get $index) (local.get $length)))
+      (then (br $invalid (ref.null any))))
+    ;; REQUIRE-CELL checks the slot's physical vector shape, binding state
+    ;; and Lisp payload. That admits the slot as a Lisp value as well.
+    (return (extern.convert_any (array.get $vector (call $require-cell
+      (array.get $vector (local.get $data) (local.get $index))) (i32.const 1)))))
+  #@(drop)
+  (wat-fail :malformed-form)
+  #@(unreachable))
+
 (define-runtime-function $native-code-storage (($code externref)) (externref)
   (:export-raw "native-code-storage")
   (:locals ($value :nullable-object))
@@ -822,6 +840,41 @@
     (($name externref) ($value externref)) (externref)
   (:export-raw "native-global-write")
   #@(extern.convert_any (call $set-symbol-value ,(native-object '(local.get $name)) ,(native-object '(local.get $value)))))
+
+(defun native-symbol-literal-wat ()
+  ;; The symbol resolver admits the eqref payload. Only the owner, bank
+  ;; shape and unsigned index may be assumed when reading the slot.
+  (runtime-wat-sequence
+    #@(local.set $function (any.convert_extern (local.get $owner)))
+    (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $function))) :malformed-form)
+    #@(local.set $data (call $vector-data
+      (struct.get $obj $a (ref.cast (ref $native-function) (local.get $function)))))
+    (wat-fail-when #@(i32.ge_u (local.get $index) (call $vector-length (local.get $data))) :malformed-form)
+    #@(array.get $vector (local.get $data) (local.get $index))))
+
+(define-runtime-function $native-literal-symbol-read (($owner externref) ($index i32)) (externref)
+  (:export-raw "native-literal-symbol-read")
+  (:locals ($function (ref null any)) ($data (ref $vector)))
+  (native-symbol-literal-wat)
+  #@(call $symbol-value)
+  #@(extern.convert_any))
+
+(define-runtime-function $native-literal-standard-function (($owner externref) ($index i32)) (externref)
+  (:export-raw "native-literal-standard-function")
+  (:locals ($function (ref null any)) ($data (ref $vector)))
+  (native-symbol-literal-wat)
+  #@(call $standard-function-reference)
+  #@(extern.convert_any))
+
+(define-runtime-function $native-literal-symbol-write (($owner externref) ($index i32) ($external externref)) (externref)
+  (:export-raw "native-literal-symbol-write")
+  (:locals ($function (ref null any)) ($data (ref $vector)) ($name :nullable-object))
+  (native-symbol-literal-wat)
+  #@(local.set $name)
+  ;; On failed RHS ingress, preserve rejection of a malformed earlier slot.
+  #@(if (i32.eqz (call $lisp-value-p (any.convert_extern (local.get $external))))
+    (then (drop (call $checked-vector-value (local.get $name))) ,(wat-fail :malformed-form)))
+  #@(extern.convert_any (call $set-symbol-value (local.get $name) ,(native-object '(local.get $external)))))
 
 (define-runtime-function $native-function-reference (($name externref)) (externref)
   (:export-raw "native-function-reference")
@@ -5071,7 +5124,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(table $projection-services (export "projection-services") 1 funcref)
   ($native-direct-projection)
   ($compiler-image-function)
-  ($native-install) ($native-function) ($native-function-with-code) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
+  ($native-install) ($native-function) ($native-function-with-code) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture-cell) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
   ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
   ($native-wide-call) ($native-narrow-entry) ($native-attach-direct) ($native-attach-direct-root) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
@@ -5084,7 +5137,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-restore-environment) ($native-bind)
   ($native-block-enter) ($native-block-environment) ($native-block-return) ($native-block-match) ($native-block-values)
   ($native-control) ($native-restart-signal) ($native-throw)
-  ($native-global-read) ($native-global-write) ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-entry-valid) ($native-module-error)
+  ($native-global-read) ($native-global-write) ($native-literal-symbol-read) ($native-literal-symbol-write)
+  ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
+  ($native-entry-valid) ($native-module-error)
   ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-cell-read) ($native-primary) ($native-cell-write)
   ($native-apply-snapshot) ($native-call) ($native-primary-call) ($native-primary-apply-snapshot)
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)

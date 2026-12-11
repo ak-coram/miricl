@@ -1084,14 +1084,17 @@ try {
   ]))).exports;
   const elements = [vm.javascript.makeText('packet element'), null];
   const rejectPacketOperation = operation => {
+    let failure;
     assert.throws(() => {
       try {operation();}
       catch (cause) {
         assert.ok(cause instanceof WebAssembly.Exception, 'Reject through a Lisp condition, without a Wasm trap.');
-        throw vm.failure(cause);
+        failure = vm.failure(cause);
+        throw failure;
       }
     }, error => error.code > 0 && error.message.length > 0);
     recover();
+    return failure.code;
   };
   const nativeMod = vm.vm['native-mod-general-inline'];
   for (const malformed of [packets.empty(), {}]) {
@@ -2445,19 +2448,64 @@ try {
   const literalPool = vm.vm['native-call0'](packetFunction(
     "(lambda () (vector '(setf soundness-shaped-lookup) 23))"));
   const literalOwner = pool => vm.vm['core-native-function'](rawEntries.entry, pool, null, 0, null);
+  const lookupStandard = vm.vm['native-literal-standard-function'];
+  {
+    const read = vm.vm['native-literal-symbol-read'], write = vm.vm['native-literal-symbol-write'];
+    const pool = vm.vm['native-call0'](packetFunction('(lambda () (vector (make-symbol "A") (make-symbol "B")))'));
+    const owner = literalOwner(pool), setSlot = vm.vm[`core-set:${vectorType}`];
+    const name = vm.vm['native-literal'](owner, 0);
+    const other = vm.vm['native-literal'](owner, 1);
+    assert.equal(write(owner, 0, elements[0]), elements[0]);
+    assert.equal(write(owner, 1, null), null);
+    for (const invalid of [foreign, digits, literalOwner(digits), ...invalidVectors.map(literalOwner)]) {
+      rejectPacketOperation(() => read(invalid, 0));
+      rejectPacketOperation(() => write(invalid, 0, null));
+    }
+    for (const index of [-1, 2]) {
+      rejectPacketOperation(() => read(owner, index));
+      rejectPacketOperation(() => write(owner, index, null));
+    }
+    for (const invalid of [foreign, digits, packets.empty()]) {
+      rejectPacketOperation(() => write(owner, 0, invalid));
+      assert.equal(read(owner, 0), elements[0]);
+    }
+    const literal = () => vm.vm['native-literal'](owner, 0);
+    for (const invalid of [digits, ...invalidVectors, rank1FalseHeaders[0], rank1BrokenBits, 42]) {
+      setSlot(pool, 0, invalid);
+      const expected = rejectPacketOperation(() => vm.vm['native-global-read'](literal()));
+      assert.equal(rejectPacketOperation(() => read(owner, 0)), expected);
+      assert.equal(rejectPacketOperation(() => write(owner, 0, null)), expected);
+      assert.equal(rejectPacketOperation(() => lookupStandard(owner, 0)),
+        rejectPacketOperation(() => vm.vm['native-standard-function-reference'](literal())));
+    }
+    setSlot(pool, 0, other);
+    assert.equal(read(owner, 0), null);
+    assert.equal(write(owner, 0, 17), 17);
+    assert.equal(read(owner, 1), 17);
+    setSlot(pool, 0, name);
+    assert.equal(read(owner, 0), elements[0]);
+  }
   const lookupLiteral = vm.vm['native-literal-function'];
   const callLiteral = vm.vm['native-literal-call1-int64'];
   const setterOwner = literalOwner(literalPool);
   const rejectLiteral = (owner, index) => {
     rejectPacketOperation(() => lookupLiteral(owner, index));
+    rejectPacketOperation(() => lookupStandard(owner, index));
     rejectPacketOperation(() => callLiteral(owner, index, -23n));
   };
   const checkLiteralRecovery = () => {
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
+    assert.equal(lookupStandard(setterOwner, 0), lookupFunctions[0]);
     assert.equal(callLiteral(setterOwner, 0, -23n), -23);
   };
   try {
     installLookup(setterName, lookupFunctions[0]);
+    const standardOwner = literalOwner(vm.vm['native-call0'](packetFunction(
+      "(lambda () (vector 'car '(setf aref)))")));
+    for (const index of [0, 1]) {
+      const name = vm.vm['native-literal'](standardOwner, index);
+      assert.equal(lookupStandard(standardOwner, index), vm.vm['native-standard-function-reference'](name));
+    }
     for (const bits of [-(1n << 63n), -(1n << 30n) - 1n, -(1n << 30n),
       (1n << 30n) - 1n, 1n << 30n, (1n << 63n) - 1n]) {
       assert.equal(vm.javascript.integer(callLiteral(setterOwner, 0, bits)), bits);
@@ -2476,6 +2524,7 @@ try {
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
     installLookup(setterName, lookupFunctions[1]);
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[1]);
+    assert.equal(lookupStandard(setterOwner, 0), lookupFunctions[1]);
     vm.vm['native-call1'](lookupUnset, setterName);
     rejectLiteral(setterOwner, 0);
     installLookup(setterName, lookupFunctions[0]);
@@ -2623,6 +2672,24 @@ try {
   }
   const sharedOperand = vm.vm['native-cons'](originalFirst, null);
   const captured = vm.vm['native-cell'](originalFirst);
+  {
+    const readCapture = vm.vm['native-capture-cell'];
+    const parent = literalOwner(null);
+    const close = cell => vm.vm['native-close'](rawEntries.entry, parent, vm.vm['native-cons'](cell, null));
+    const location = vm.vm['native-cell'](originalFirst);
+    const owner = close(location);
+    assert.equal(readCapture(owner, 0), originalFirst);
+    for (const invalid of [null, foreign, digits, parent, close(sharedOperand), close(emptyVector)]) {
+      rejectPacketOperation(() => readCapture(invalid, 0));
+    }
+    for (const index of [-1, 0x7fffffff]) rejectPacketOperation(() => readCapture(owner, index));
+    vm.vm[`core-set:${vectorType}`](location, 1, digits);
+    rejectPacketOperation(() => readCapture(owner, 0));
+    vm.vm[`core-set:${vectorType}`](location, 1, originalFirst);
+    assert.equal(readCapture(owner, 0), originalFirst);
+    vm.vm['native-cell-write'](location, changedFirst);
+    assert.equal(readCapture(owner, 0), changedFirst);
+  }
   for (const invalid of [null, sharedOperand, digits, emptyVector, ...invalidVectors]) {
     rejectPacketOperation(() => vm.vm['native-cell-read'](invalid));
     rejectPacketOperation(() => vm.vm['native-cell-write'](invalid, changedFirst));
