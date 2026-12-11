@@ -308,6 +308,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-call4" (:object :object :object :object :object) :object)
     ("native-standard-call0" (:i32) :object)
     ("native-standard-call1" (:i32 :object) :object)
+    ("native-typep-integer-range" (:i32 :object :object :i64 :i64) :object)
     ("native-standard-call2" (:i32 :object :object) :object)
     ("native-standard-call3" (:i32 :object :object :object) :object)
     ("native-standard-call4" (:i32 :object :object :object :object) :object)
@@ -2804,6 +2805,60 @@ exhausted work budgets keep every incoming value group."
 (defun native-binary-bit-name-p (name)
   (member name '(logand logior logxor logeqv lognand lognor logandc1 logandc2 logorc1 logorc2)))
 
+(defun hir-scalar-typep-bound (bound)
+  ;; Saturate open endpoints before the shared interval rule takes 1+ or 1-.
+  ;; One integer beyond either scalar extreme preserves membership at the edge.
+  (if (consp bound)
+      (list (max (1- -9223372036854775808) (min (1+ 9223372036854775807) (car bound))))
+      bound))
+
+(defun hir-scalar-typep-interval (type)
+  "Return the exact intersection with signed i64, or no proof.
+An inverted endpoint pair denotes an empty intersection."
+  (let ((head (if (consp type) (car type) type)))
+    (when (and (member head '(integer fixnum bignum bit mod signed-byte unsigned-byte eql))
+               (hir-symbolic-target-type-p type))
+      (when (eq type 'bignum)
+        (return-from hir-scalar-typep-interval (values 1 0 t)))
+      (when (consp type)
+        (case head
+          (integer (setq type (list 'integer (hir-scalar-typep-bound (second type))
+                                            (hir-scalar-typep-bound (third type)))))
+          (mod (setq type (if (> (second type) 9223372036854775807) 'unsigned-byte type)))))
+      ;; HIR-INTEGER-INTERVAL widens byte widths over 64. Its enclosure is
+      ;; exact on the scalar domain for these families, even at enormous widths.
+      (multiple-value-bind (low high known) (hir-integer-interval type)
+        (when known
+          (values (max -9223372036854775808 (or low -9223372036854775808))
+                  (min 9223372036854775807 (or high 9223372036854775807)) t))))))
+
+(defun emit-native-integer-typep (inputs)
+  ;; Called only for a standard one-value TYPEP. Recheck expansion permission
+  ;; separately: the ordinary checked standard entry also supports NOTINLINE.
+  (when (and (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)
+             (eq (native-scalar-call-name inputs) 'typep)
+             (case (length inputs)
+               (4 t)
+               (5 (multiple-value-bind (env known) (hir-primary-constant (fifth inputs))
+                    (and known (null env))))))
+    (multiple-value-bind (type constant) (hir-primary-constant (fourth inputs))
+      (when constant
+        (multiple-value-bind (low high known) (hir-scalar-typep-interval type)
+          (when known
+            (let* ((empty (> low high))
+                   (span (if empty 0 (- high low)))
+                   ;; A full interval is independent of its starting point.
+                   (base (if (or empty (and (= low -9223372036854775808) (= high 9223372036854775807))) 0 low)))
+              (wasm-integer (+ (if (fifth inputs) 3 2) (if empty 4 0)))
+              (wasm-get (third inputs))
+              (wasm-get (fourth inputs))
+              (wasm-byte #x42) (wasm-s64 base)
+              (wasm-byte #x42)
+              (wasm-s64 (if (logbitp 63 span) (logior span (ash -1 64)) span))
+              (wasm-call "native-typep-integer-range")
+              (compiler-statistic :optimization/typep-integer-range)
+              t)))))))
+
 (defun emit-native-literal-bit (name inputs)
   (when (and (null *wasm-fixed-call-emitter*) (= (length inputs) 4)
              (native-binary-bit-name-p name)
@@ -4952,7 +5007,8 @@ exhausted work budgets keep every incoming value group."
                            (wasm-call "native-aref-checked"))
                           (t
                            (let ((name (native-standard-operation (second inputs))))
-                             (unless (emit-native-literal-bit name inputs)
+                             (unless (or (and (eq name 'typep) (emit-native-integer-typep inputs))
+                                         (emit-native-literal-bit name inputs))
                                (wasm-integer (native-canonical-builtin-code name))
                                (dolist (input (cddr inputs)) (wasm-get input))
                                (wasm-call (nth (- (length inputs) 2)
@@ -9036,21 +9092,20 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                            (decf (svref plan 10) (length (svref plan 12)))
                            (clrhash (svref plan 11)) (setf (svref plan 12) nil)
                            (setf (gethash source full) (emit-native-function source nil)))))
-                     ;; Remap arguments before register allocation can reuse
-                     ;; the old argument-packet parameter as an ordinary local.
-                     (when body
+                     ;; The selected raw body determines local targets. Typed
+                     ;; emission carries their offsets into its output buffer.
+                     (let ((raw (or body (native-direct-fallback source))))
                        (setf (gethash function *wasm-function-relocations*)
-                         (native-direct-relocations body relocation-functions))
-                       (unless (or reference adapter)
-                         (setq body (native-optimize-typed-body body
-                                      (1+ (native-worker-width (native-fixed-arity source)))))))
-                     (setf (gethash function workers) (or body (native-direct-fallback source)))
+                             (native-direct-relocations raw relocation-functions)
+                             (gethash function workers)
+                             (if (and body (not (or reference adapter)))
+                                 (native-optimize-typed-body raw
+                                   (1+ (native-worker-width (native-fixed-arity source))))
+                                 raw)))
                      (when (and body (not adapter) (not private-reference))
                        (setf (gethash source *wasm-function-relocations*) nil
                              (gethash source full) (native-direct-wrapper source
-                               (or (gethash source *wasm-boxed-result-workers*) function))))
-                     (setf (gethash function *wasm-function-relocations*)
-                       (native-direct-relocations (gethash function workers) relocation-functions))))))
+                               (or (gethash source *wasm-boxed-result-workers*) function))))))))
              (mapcar (lambda (function)
                        (or (gethash function workers)
                            (let ((packet (gethash function full)))

@@ -4328,6 +4328,38 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(ref.null extern)
   #@(i32.const 0))
 
+(define-runtime-function $native-typep-integer-range
+    (($mode i32) ($value externref) ($type externref) ($low i64) ($span i64)) (externref)
+  (:export-raw "native-typep-integer-range")
+  (:locals ($object :nullable-object) ($number i64))
+  ;; MODE bit 0 retains the original arity. Bit 2 marks an empty scalar
+  ;; interval. LOW and SPAN describe only a Boolean calculation on actual
+  ;; checked scalar bits. Neither input authenticates a runtime object.
+  (wat-fail-when #@(i32.ne (i32.and (local.get $mode) (i32.const -6)) (i32.const 2)) :malformed-form)
+  #@(block $ordinary
+    (local.set $object (call $native-checked-value (local.get $value)))
+    (drop (call $native-checked-value (local.get $type)))
+    (block $bad-layout
+      ,(wat-decode-scalar-integer '$object '$number '$bad-layout)
+      (br_if $ordinary (global.get $debug-evaluating))
+      ;; Both checked arities visit fixed CALL and APPLY0 once. Only commit
+      ;; when neither can service work. The snapshot cannot cross a callback.
+      (block $miss
+        ,(native-bounded-work-debit-wat '(i32.const 2))
+        (call $clear-values)
+        (return (extern.convert_any (call $bool
+          (i32.and (i32.lt_u (local.get $mode) (i32.const 4))
+                   (i64.le_u (i64.sub (local.get $number) (local.get $low)) (local.get $span)))))))
+      (br $ordinary))
+    ;; Distinguish ordinary bignums from malformed boxed signs, private
+    ;; storage or badly formed digits before the generic numeric operation.
+    (call $check-integer-layout (local.get $object) (i32.const 1)))
+  #@(if (i32.and (local.get $mode) (i32.const 1))
+    (then (return_call $native-standard-call3 (i32.const ,(1+ (runtime-symbol-id 'typep)))
+      (local.get $value) (local.get $type) (ref.null extern))))
+  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'typep)))
+    (local.get $value) (local.get $type)))
+
 (define-runtime-function $native-standard-call2
     (($code i32) ($left externref) ($right externref)) (externref)
   (:export-raw "native-standard-call2")
@@ -5224,7 +5256,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-small-binary) ($native-call0) ($native-call1) ($native-call1-ordinary) ($native-literal-call1-int64) ($native-call2) ($native-call2-checked) ($native-call2-ready)
   ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-ready) ($native-call4) ($native-call4-ready)
   ($native-ranked-coordinate-p) ($native-ranked-arguments-p) ($native-function-header-code) ($native-fixed-array-result)
-  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
+  ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
   ($native-scalar-box)
   ($native-literal-byte-extract)

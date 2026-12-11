@@ -24,6 +24,17 @@
                     (queue arm (lambda () (incf delivered) (values :first :extra)))
                     value)))
     (and
+      ;; A pending callback must run before the TYPEP branch observes DELIVERED.
+      ;; Exercise both call arities and both scalar and bignum operands.
+      (loop for (value environment selected) in
+              '((1073741825 nil :yes) (18446744073709551616 (nil) :no))
+            always
+            (check-worker
+              `(if (typep (progn (queue arm (lambda () (setq delivered :seen))) value)
+                          '(signed-byte 64) ,@environment)
+                   (values delivered :yes)
+                   (values delivered :no))
+              value (list :seen selected)))
       ;; The guard supplies an executable type fact for the discarded predicate.
       (loop for (operation count) in '((progn 0) (oddp 1) (plusp 2)) always
         (check-worker

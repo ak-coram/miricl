@@ -370,8 +370,14 @@ binding currently holding a standard function gives no such provenance.
 Accepted arity and executable operand facts can prove individual
 properties, such as non-signaling LIST access or an integer comparison.
 They establish neither arbitrary effect freedom nor permission to omit a
-poll. TYPEP uses bounded symbolic type rules for recognized literal
-arguments while retaining the original checked operation. Branches on
+poll. TYPEP uses bounded symbolic type rules for recognized literals.
+For a fixed standard call with an omitted or constant NIL environment,
+the native compiler can intersect a literal integer type with the target
+signed 64-bit range. It emits a shared range test for checked immediate
+and boxed scalar integers when that intersection is exact. Other operand
+representations use the ordinary TYPEP operation, as do calls under the
+debugger or at a checkpoint that could service pending work. Both paths
+preserve operand evaluation and the single Boolean result. Branches on
 SUBTYPEP use the runtime answer, whose certainty depends on the runtime
 subtype procedure. Successful-return type, value count and primary-value
 demand remain distinct.
@@ -1659,7 +1665,10 @@ leaves unsupported bodies intact. It preserves the module ABI.
 When a function has a planned fixed-arity worker, the emitter retains
 the raw packet body and its relocation information until it knows which
 entry will survive. It derives the worker by rewriting argument accesses
-and copying contiguous spans of unchanged instructions. A successful
+and copying contiguous spans of unchanged instructions. The emitter
+records local function references in the selected worker or fallback
+body. When typed optimization rewrites that body, it updates the byte
+offsets of surviving references as it emits them. A successful
 conversion installs a checked packet wrapper. If conversion fails, the
 original packet entry receives its selected local and stack optimizations
 before relocation.
