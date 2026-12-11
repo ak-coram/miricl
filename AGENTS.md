@@ -510,6 +510,9 @@ complete image sizes and JavaScript adapter growth separately.
 
 # Documentation
 
+Prefer Org files (`.org`) over Markdown for project documentation, plans,
+and successor prompts.
+
 Keep compiler.org focused on how the current compiler works: architecture,
 interfaces, representations, algorithms, semantic contracts and implementation
 limits. Group optimizations into broad categories that reflect their scope and

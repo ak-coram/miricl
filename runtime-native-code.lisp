@@ -2642,6 +2642,43 @@
   #@(return_call $native-direct-apply-ready
     (local.get $name) (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $primary)))
 
+;; The ordinary scalar imports also dispatch builtins, structure operations and
+;; generic functions. A held positional closure cannot take those branches.
+(define-runtime-function $native-held-target (($function externref) ($arity i32)) ((ref null $native-function))
+  (:locals ($body (ref $native-function)))
+  #@(drop (block $miss (result (ref null any))
+    (local.set $body (br_on_cast_fail $miss (ref null any) (ref $native-function)
+      (any.convert_extern (local.get $function))))
+    (if (i32.and
+          (i32.eq (i32.and (struct.get $obj $tag (local.get $body)) (i32.const 63)) (i32.const 8))
+          (i32.eqz (struct.get $obj $n (local.get $body))))
+      (then (if (i32.and
+          (f64.eq (struct.get $obj $f (local.get $body))
+            (f64.convert_i32_u (i32.add (local.get $arity) (i32.const 2))))
+          (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $body)))))
+        (then (return (local.get $body))))))
+    (ref.null any)))
+  #@(ref.null $native-function))
+
+(defun native-held-call-wat (arguments &key ready)
+  (wat-fragment
+    #@(block $miss
+      (local.set $held (br_on_null $miss
+        (call $native-held-target (local.get $function) (i32.const ,(length arguments)))))
+      ;; For the lower arities, argument admission precedes the poll. If it
+      ;; could service an interrupt, let ordinary ingress perform its live
+      ;; selection and post-checkpoint validation. The higher arities have
+      ;; already polled and can admit their operands now.
+      ,@(unless ready
+          '((if (global.get $thread-active)
+              (then (br_if $miss (i32.or (i32.le_s (global.get $thread-budget) (i32.const 1))
+                (i32.eqz (ref.is_null (global.get $thread-pending)))))))))
+      (return_call ,(if ready '$native-direct-apply-ready '$native-direct-apply)
+        (local.get $held)
+        ,@(append (loop for arg in arguments collect `(call $native-checked-value (local.get ,arg)))
+                  (make-list (- 4 (length arguments)) :initial-element '(ref.null eq)))
+        (i32.const 1)))))
+
 ;; The caller owns the checkpoint and has not called Lisp or polled since
 ;; checking the selected entry. Keep frame and dynamic cleanup in one body.
 (define-runtime-function $native-direct-apply-ready
@@ -3173,7 +3210,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-call0 (($function externref)) (externref)
   (:export-raw "native-call0")
-  (:locals ($direct-result :nullable-object) ($hit i32))
+  (:locals ($direct-result :nullable-object) ($hit i32) ($held (ref $native-function)))
+  (native-held-call-wat nil)
   #@(drop (call $native-checked-value (local.get $function)))
   (native-direct-call-wat 0)
   (native-generic-fast-call-wat 0)
@@ -3527,7 +3565,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-call1 (($function externref) ($value externref)) (externref)
   (:export-raw "native-call1")
-  (:locals ($header (ref $obj)) ($subtract i32) ($operand (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-reader (ref $direct-function)) ($last-hit i32))
+  (:locals ($held (ref $native-function)) ($header (ref $obj)) ($subtract i32) ($operand (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-reader (ref $direct-function)) ($last-hit i32))
+  (native-held-call-wat '($value))
   (native-hinted-generic-call-wat '($value))
   ;; Compare only non-null header objects with the two runtime-owned slots:
   ;; an uninitialized slot also contains null. Most other Lisp functions
@@ -3785,7 +3824,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call2
     (($function externref) ($left externref) ($right externref)) (externref)
   (:export-raw "native-call2")
-  (:locals ($header (ref $obj)) ($id i32) ($small-left (ref i31)) ($small-right (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object))
+  (:locals ($held (ref $native-function)) ($header (ref $obj)) ($id i32) ($small-left (ref i31)) ($small-right (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object))
+  (native-held-call-wat '($left $right))
   (native-hinted-generic-call-wat '($left $right))
   (native-small-callback-wat)
   #@(return_call $native-call2-checked
@@ -4143,9 +4183,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call3
     (($function externref) ($a externref) ($b externref) ($c externref)) (externref)
   (:export-raw "native-call3")
-  (:locals ($id i32) ($code i32) ($direct-result :nullable-object) ($function-object :nullable-object) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object) ($last-c :nullable-object))
+  (:locals ($held (ref $native-function)) ($id i32) ($code i32) ($direct-result :nullable-object) ($function-object :nullable-object) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object) ($last-c :nullable-object))
   (native-hinted-generic-call-wat '($a $b $c))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  (native-held-call-wat '($a $b $c) :ready t)
   #@(local.set $code (call $native-function-header-code (any.convert_extern (local.get $function))))
   (native-ranked-ingress-wat 2 nil nil)
   #@(local.set $function-object (call $native-checked-value (local.get $function)))
@@ -4227,8 +4268,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call4
     (($function externref) ($a externref) ($b externref) ($c externref) ($d externref)) (externref)
   (:export-raw "native-call4")
-  (:locals ($id i32) ($code i32) ($direct-result :nullable-object) ($function-object :nullable-object))
+  (:locals ($held (ref $native-function)) ($id i32) ($code i32) ($direct-result :nullable-object) ($function-object :nullable-object))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  (native-held-call-wat '($a $b $c $d) :ready t)
   #@(local.set $code (call $native-function-header-code (any.convert_extern (local.get $function))))
   (native-ranked-ingress-wat 3 nil nil)
   (native-ranked-ingress-wat 2 t nil)
@@ -5194,7 +5236,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($compiler-image-function)
   ($native-install) ($native-function) ($native-function-with-code) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture-cell) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
   ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
-  ($native-wide-call) ($native-narrow-entry) ($native-attach-direct) ($native-attach-direct-root) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-direct-apply-ready) ($native-shared-entry)
+  ($native-wide-call) ($native-narrow-entry) ($native-attach-direct) ($native-attach-direct-root) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-held-target) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-checked-spine-length) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)

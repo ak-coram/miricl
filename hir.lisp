@@ -236,6 +236,17 @@
               (t (hir-emit :value-ref (list value) :single (list index)))))
       (if (zerop index) value (hir-constant nil))))
 
+(defun hir-literal-value-index (form)
+  ;; Recognize only exact NTH-VALUE syntax. A macro can produce malformed
+  ;; syntax here, and a quoted object can have arbitrary structure.
+  (when (and (consp (cdr form)) (consp (cddr form)) (null (cdddr form)))
+    (let ((index (second form)))
+      (when (and (consp index) (eq (car index) 'quote)
+                 (consp (cdr index)) (null (cddr index)))
+        (setq index (second index)))
+      ;; The generic packet path encodes the index as a signed i32 immediate.
+      (and (typep index '(unsigned-byte 31)) index))))
+
 (defun hir-constant (value) (hir-emit :constant nil :single (list value)))
 
 (defun hir-capture (identity kind)
@@ -1643,6 +1654,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                    (hir-debug-origin form variables functions targets)
                                    form))
                   (site (when (and *hir-debug-info-enabled* (= *hir-debug-level* 3)) *hir-origin*))
+                  (projection (and (consp form) (eq (car form) 'nth-value)
+                                   (< *hir-debug-level* 2) (hir-literal-value-index form)))
                  (*hir-source-path* (if (consp form) (cons form *hir-source-path*) *hir-source-path*)))
              (hir-note-optimization-policy form)
              (when site
@@ -1677,6 +1690,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                (defer (lambda () (setq result (hir-small-membership (hir-single result) (cdr membership)))))
                                (lower (car membership) variables functions targets))
                              (direct-call form variables functions targets t discard))))))
+                   ((and projection (not (hir-lexical-function-entry 'nth-value functions))
+                         (or (not *hir-macro-context*)
+                             (eq (macro-function 'nth-value (hir-macro-environment variables functions))
+                                 (macro-function 'nth-value))))
+                    (defer (lambda () (setq result (hir-nth-value result projection))))
+                    (lower (third form) variables functions targets))
                    ((and *hir-macro-context* (consp form) (symbolp (car form))
                          (let ((macro (macro-function (car form) (hir-macro-environment variables functions))))
                            (and macro (or (not (eq (car form) 'multiple-value-bind))

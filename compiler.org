@@ -429,9 +429,14 @@ group. It keeps the list and arity checks and the permitted rest-list
 sharing. FLET and LABELS materialize function objects for uses that survive
 inlining, following references transitively from the enclosing body.
 
-Recognized VALUES calls construct value groups directly. A known NTH-VALUE
-projection selects the corresponding operand of an explicit group or NIL
-for an absent component, preserving operand evaluation. MULTIPLE-VALUE-BIND
+Recognized VALUES calls construct value groups directly. At DEBUG 0 and 1
+the source and file frontends preserve a standard NTH-VALUE with a
+nonnegative literal index that fits a signed i32. Lowering evaluates the
+producer once. For an explicit group it selects an operand or NIL while
+preserving all operand effects. A call whose result count is unknown can
+use the same counted capture as MULTIPLE-VALUE-BIND for a low secondary
+index. Other indices and lexical macro expansions follow their ordinary
+evaluation rules. MULTIPLE-VALUE-BIND
 binds components in the enclosing function, avoiding a temporary closure
 and its captures while preserving declarations, special bindings and
 environment restoration. Short literal MEMBER lists and CASE key groups
@@ -666,6 +671,14 @@ Function lookup and operand producers keep their positions in HIR.
 The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
 including overflow values.
+
+The positional primary adapters recognize a native closure with an
+attached worker of the supplied arity. They validate the operands and
+enter the ordinary worker invocation directly. Selection stays valid
+through worker entry. If the checkpoint can service an interrupt before
+selection is complete, the adapter uses ordinary live dispatch or selects
+the worker after the checkpoint. The invocation retains its frame, dynamic
+state cleanup and primary-value handling.
 
 The application compiler fills packets of at least five
 operands in groups of four, with single-slot writes for the remainder. It builds the packet after evaluating the

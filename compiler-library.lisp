@@ -560,14 +560,15 @@
     (list* '%%condition-form operator compiled)))
 (defun %compile-macroexpand (form environment)
   (declare (type list environment))
-  ;; Retain the standard binding structure for HIR instead of expanding it
-  ;; into an optional/rest closure. Still expand lexical macros, and macros
-  ;; whose expansions introduce MULTIPLE-VALUE-BIND, in their original scope.
+  ;; Preserve standard value binding and literal projection for HIR. Resolve
+  ;; lexical macros and macros that expand into these forms in their scope.
   (let ((expanded nil))
     (loop
-      (when (and (consp form) (eq (car form) 'multiple-value-bind)
-                 (eq (macro-function 'multiple-value-bind environment)
-                     (macro-function 'multiple-value-bind)))
+      (when (and (consp form)
+                 (or (eq (car form) 'multiple-value-bind)
+                     (and (eq (car form) 'nth-value)
+                          (miricl-compiler::hir-literal-value-index form)))
+                 (eq (macro-function (car form) environment) (macro-function (car form))))
         (return (values form expanded)))
       (multiple-value-bind (expansion expanded-p) (macroexpand-1 form environment)
         (unless expanded-p (return (values form expanded)))
@@ -643,7 +644,8 @@
               (rplaca destination (list* (car form) (second form) (forms (cddr form) environment))))
              ((eq (car form) 'locally)
               (rplaca destination (cons 'locally (body (cdr form) environment))))
-             ((member (car form) '(if progn multiple-value-call multiple-value-prog1 catch throw unwind-protect progv %%while))
+             ((or (member (car form) '(if progn multiple-value-call multiple-value-prog1 catch throw unwind-protect progv %%while))
+                  (and (eq (car form) 'nth-value) (macro-function 'nth-value environment)))
               (rplaca destination (cons (car form) (forms (cdr form) environment))))
              ((or (not (symbolp (car form))) (special-operator-p (car form))
                   (member (car form) '(quasiquote %%case-form %%list-test %%list-accumulate %%numeric-collect
