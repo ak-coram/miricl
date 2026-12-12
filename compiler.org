@@ -741,7 +741,14 @@ variables use the presence check and conditional initializer. Native
 packet ingress checks representation, bounds and elements,
 and snapshots mutable storage before defaults or callbacks. Ordinary
 native packet adapters reuse that private checked snapshot at the
-application entry. Cons spines keep their sharing and use the checked
+application entry. For small =&key= binders, the entry indexes up to four
+complete keyword pairs by symbol identity hash. A lookup reads its key
+literal at the original binding step and compares the indexed name by EQ.
+Collisions and shared argument containers use the ordinary lookup. The
+first matching pair supplies the value, and final keyword validation
+still follows the initializers.
+
+Cons spines keep their sharing and use the checked
 list walker to validate every argument value and any private dotted
 REST tail. Executable HIR observes a shared spine after the application
 checkpoint. The debugger selects its path before the entry
@@ -2518,16 +2525,28 @@ It checks the live class binding and layout, constructor methods and
 initialization protocol before using a plan. For eligible slots, the
 plan supplies a template that each instance copies before inserting
 its own argument values. A dispatch miss invokes the captured callee
-with the original arguments. These positional plans are transient.
+with the original arguments. If a class requires a nonstandard
+initializer, a bounded cache lets calls with other keyword shapes skip
+repeated plan construction and enter ordinary dispatch. It retries
+after dispatch or slot protocol changes, when an eligible plan appears
+for that class, and periodically for changes to the class binding.
+These positional plans and miss hints are transient.
 
 When a positional plan admits the standard initialization methods but
-cannot supply a template, the runtime snapshots the effective slot list
-and initializes the fresh instance in slot order. For each slot it
+cannot supply a template, the runtime matches the live effective slots
+against the plan's ordered slot definitions. This provides a snapshot
+for the current call even when an initfunction redefines the class.
+Each slot record identifies its dense storage offset and the property
+cells holding its metadata. The runtime verifies the property list's
+keys and cell identities before reading their current values, and
+checks the slot name against the descriptor at the offset. For each slot it
 matches the current initarg names against the positional arguments,
 giving precedence to the leftmost supplied argument over an effective
 default. An unsupplied slot runs its current initfunction only if it is
-still unbound. After the call, the runtime checks the live slot writer,
-storage location and slot type before storing the primary value.
+still unbound. A Lisp callback or a checkpoint that can service thread
+work requires a fresh check of the class layout, instance storage and
+slot protocol before direct access resumes. After an initfunction the
+runtime also rechecks the current slot before storing its primary value.
 
 The positional initializer handles up to 64 effective slots and 16
 initarg names per slot. If a bound or a protocol check fails, the

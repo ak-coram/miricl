@@ -2987,6 +2987,42 @@ try {
     const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
     return vm.vm[reader](function_)[reader.split(':')[2].indexOf('e')];
   };
+  {
+    let replacement = third, calls = 0;
+    vm.javascript.imports['soundness-live-key'] = {change() {
+      calls++;
+      vm.vm['native-vector-set-constant'](pool, keyIndex, replacement);
+    }};
+    await vm.mountFile('/soundness-keyword-observations.lisp',
+      await fs.readFile(new URL('./soundness-keyword-observations.lisp', import.meta.url), 'utf8'));
+    check('(load "/soundness-keyword-observations.lisp")');
+    const fixture = name => packetFunction("#'soundness-keyword-observations::" + name);
+    const early = vm.vm['native-call0'](fixture('early-worker'));
+    const entry = packetEntry(early);
+    const emptyPool = vm.vm['native-make-vector-inline'](0, null);
+    const invalidOwner = vm.vm['core-native-function'](entry, emptyPool, null, 0, null);
+    assert.equal(vm.vm['native-call2'](fixture('catch-early-exit'), invalidOwner, 19), 37,
+      'An earlier optional initializer exits before the keyword names are observed.');
+    rejectPacketOperation(() => entry(invalidOwner, packets.make(19, 22)));
+    assert.deepEqual(vm.javascript.list(entry(early, packets.make(19, 22)), v => v),
+      [22, null, null, null, null]);
+
+    const live = vm.vm['native-call0'](fixture('live-worker'));
+    const pool = coreFields(live).values[4];
+    const keyIndex = Number(vm.javascript.integer(vm.vm['native-call1'](fixture('later-index'), pool)));
+    try {
+      const args = packets.wide(fixture('change-key-default'), third, 83, later, 17, third, null);
+      const invoke = () => packetEntry(live)(live, args);
+      assert.deepEqual(vm.javascript.list(invoke(), v => v), [11, 83, vm.javascript.true]);
+      assert.equal(calls, 1);
+      replacement = 3;
+      rejectPacketOperation(invoke);
+      assert.equal(calls, 2);
+      replacement = later;
+      assert.deepEqual(vm.javascript.list(invoke(), v => v), [11, 17, vm.javascript.true]);
+      assert.equal(calls, 3);
+    } finally {delete vm.javascript.imports['soundness-live-key'];}
+  }
   const initializedEntry = packetEntry(initialized);
   for (const call of [
     args => vm.javascript.link(0, vm.vm['native-call'](null, initialized, args)),

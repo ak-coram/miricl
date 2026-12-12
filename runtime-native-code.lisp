@@ -727,6 +727,72 @@
   #@(i32.eq (i32.const 6)
     (i32.and (i32.const 63) (struct.get $obj $tag (ref.cast (ref $obj) (local.get $value))))))
 
+(define-runtime-function $native-keyword-shift (($name (ref null any))) (i32)
+  ;; Return the shift for one of eight four-bit buckets. Identity hash bits
+  ;; are immutable even on foreign objects with a matching physical layout.
+  (:locals ($tag i32))
+  #@(if (ref.is_null (local.get $name)) (then (return (i32.const 0))))
+  #@(if (ref.test (ref $obj) (local.get $name))
+    (then
+      (local.set $tag (struct.get $obj $tag (ref.cast (ref $obj) (local.get $name))))
+      (if (i32.eq (i32.and (local.get $tag) (i32.const 63)) (i32.const 6))
+        (then (return (i32.and (i32.shr_u (local.get $tag) (i32.const 4)) (i32.const 28)))))))
+  #@(i32.const -1))
+
+(define-runtime-function $native-keyword-layout (($args externref) ($start i32)) (i32)
+  (:export-raw "native-keyword-layout")
+  (:locals ($source (ref null any)) ($packet (ref $objects)) ($end i32) ($index i32) ($shift i32) ($layout i32))
+  ;; This bounded speculative scan neither resolves literals nor signals.
+  ;; The emitted entry supplies its private snapshot. A shared container or
+  ;; an unusual name leaves every observation on its checked lookup path.
+  #@(local.set $source (any.convert_extern (local.get $args)))
+  #@(if (i32.eqz (ref.test (ref $objects) (local.get $source))) (then (return (i32.const -1))))
+  #@(local.set $packet (ref.cast (ref $objects) (local.get $source)))
+  #@(local.set $end (array.len (local.get $packet)))
+  #@(if (i32.or (i32.gt_u (local.get $start) (i32.const 16))
+                (i32.gt_u (local.get $end) (i32.add (local.get $start) (i32.const 8))))
+    (then (return (i32.const -1))))
+  #@(local.set $index (local.get $start))
+  #@(block $done (loop $pair
+    (br_if $done (i32.ge_u (i32.add (local.get $index) (i32.const 1)) (local.get $end)))
+    (local.set $shift (call $native-keyword-shift (array.get $objects (local.get $packet) (local.get $index))))
+    (if (i32.lt_s (local.get $shift) (i32.const 0)) (then (return (i32.const -1))))
+    ;; Store the first complete pair in each bucket. Offsets 1,3,5,7 keep
+    ;; the sign bit clear; zero denotes an empty bucket.
+    (if (i32.eqz (i32.and (i32.shr_u (local.get $layout) (local.get $shift)) (i32.const 15)))
+      (then (local.set $layout (i32.or (local.get $layout)
+        (i32.shl (i32.sub (i32.add (local.get $index) (i32.const 1)) (local.get $start)) (local.get $shift))))))
+    (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $pair)))
+  #@(local.get $layout))
+
+(define-runtime-function $native-keyword-lookup
+    (($args externref) ($start i32) ($key externref) ($layout i32) ($present i32)) (externref)
+  (:export-raw "native-keyword-lookup")
+  (:locals ($source (ref null any)) ($packet (ref $objects)) ($name (ref null any))
+           ($shift i32) ($offset i32) ($index i32))
+  #@(block $fallback
+    (br_if $fallback (i32.lt_s (local.get $layout) (i32.const 0)))
+    (local.set $source (any.convert_extern (local.get $args)))
+    (br_if $fallback (i32.eqz (ref.test (ref $objects) (local.get $source))))
+    (local.set $packet (ref.cast (ref $objects) (local.get $source)))
+    (br_if $fallback (i32.or (i32.gt_u (local.get $start) (i32.const 16))
+      (i32.gt_u (array.len (local.get $packet)) (i32.add (local.get $start) (i32.const 8)))))
+    (local.set $name (any.convert_extern (local.get $key)))
+    (local.set $shift (call $native-keyword-shift (local.get $name)))
+    (br_if $fallback (i32.lt_s (local.get $shift) (i32.const 0)))
+    (local.set $offset (i32.and (i32.shr_u (local.get $layout) (local.get $shift)) (i32.const 15)))
+    (if (i32.eqz (local.get $offset)) (then (return (ref.null extern))))
+    (local.set $index (i32.add (local.get $start) (local.get $offset)))
+    (br_if $fallback (i32.ge_u (local.get $index) (array.len (local.get $packet))))
+    (br_if $fallback (i32.eqz (ref.eq (ref.cast (ref null eq) (local.get $name))
+      (array.get $objects (local.get $packet) (i32.sub (local.get $index) (i32.const 1))))))
+    (if (local.get $present) (then (return (extern.convert_any (call $bool (i32.const 1))))))
+    (return (extern.convert_any (call $checked-vector-value
+      (array.get $objects (local.get $packet) (local.get $index))))))
+  #@(if (local.get $present)
+    (then (return_call $native-keyword-present (local.get $args) (local.get $start) (local.get $key))))
+  #@(return_call $native-keyword-argument (local.get $args) (local.get $start) (local.get $key)))
+
 (define-runtime-function $native-keyword-names-tail (($names :nullable-object)) (:nullable-object)
   (:locals ($scan :nullable-object) ($cell (ref $cons)) ($budget i32))
   ;; Return the first unchecked tail. A malformed prefix requires the checked
@@ -5570,6 +5636,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
   ($native-positional-suffix) ($native-positional-list) ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
   ($native-keyword-symbol-p) ($native-keyword-names-tail) ($native-short-keyword-pairs-p)
+  ($native-keyword-shift) ($native-keyword-layout) ($native-keyword-lookup)
   ($native-keyword-find) ($native-keyword-present) ($native-keyword-argument) ($native-check-keywords)
   ($native-two-arguments) ($native-packed-argument) ($native-list-tail-cl) ($native-list-tail) ($native-private-spine-count-cl) ($native-check-private-spine) ($native-argument-cl) ($native-argument) ($native-rest-argument-cl) ($native-rest-argument) ($native-prepare-dynamic-rest) ($native-dynamic-rest-length) ($native-check-arguments-cl) ($native-check-arguments) ($native-check-apply-arguments) ($native-check-apply-list) ($native-environment)
   ($native-restore-environment) ($native-bind)

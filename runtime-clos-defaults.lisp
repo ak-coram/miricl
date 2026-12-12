@@ -1140,6 +1140,13 @@
         (then (br_if $place (call $constructor-arguments-match-p
           (struct.get $constructor-plan $keys (ref.cast (ref $constructor-plan) (local.get $entry))) (local.get $args)))))
       (local.set $position (i32.add (local.get $position) (i32.const 1))) (br $probe)))
+    ;; Ordinary initialization can install an eligible plan into the same cache.
+    (if (i32.and (i32.eqz (ref.is_null (local.get $init))) (i32.eqz (ref.is_null (local.get $shared))))
+      (then (if (i32.eqz (ref.is_null (global.get $constructor-site-misses))) (then
+        (if (i32.or
+              (ref.eq (local.get $class) (struct.get $constructor-misses $class (global.get $constructor-site-misses)))
+              (ref.eq (local.get $class) (struct.get $constructor-misses $previous-class (global.get $constructor-site-misses))))
+          (then (global.set $constructor-site-misses (ref.null $constructor-misses))))))))
     (array.set $objects (ref.as_non_null (global.get $constructor-plans)) (i32.add (local.get $base) (local.get $position))
       (struct.new $constructor-plan (local.get $class) (local.get $shape) (local.get $layout) (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
         (local.get $fields) (local.get $count) (local.get $shared-storage)
@@ -1939,7 +1946,7 @@
 (defparameter *constructor-site-fields*
   '(designator argument-count class name plan make symbol-make effective-default-name
     defaults-cell defaults default-key default-function default-value
-    finalized layout class-root template moves constants version epoch))
+    finalized layout class-root template moves constants version epoch records))
 (defun constructor-site-field (field)
   `(array.get $objects (local.get $row) (i32.const ,(position field *constructor-site-fields*))))
 (defun constructor-site-store (field value)
@@ -1975,9 +1982,116 @@
       (local.set $index (i32.add (local.get $index) (i32.const 2))) (br $key)))
   #@(i32.const 0))
 
+;; The observed plist spine can have aliases, even with an unchanged root.
+;; Record its first property locations and enough structure to check them.
+(defparameter *residual-slot-fields* '(slot name allocation type initargs initfunction shape location))
+(defun residual-slot-field (field)
+  `(array.get $objects (local.get $record) (i32.const ,(position field *residual-slot-fields*))))
+(defun residual-value (field)
+  `(call $car ,(residual-slot-field field)))
+
+(define-runtime-function $constructor-residual-records
+    (($plan (ref $constructor-plan))) ((ref null $objects))
+  (:locals ($records (ref $objects)) ($record (ref $objects)) ($shape (ref $objects))
+           ($slots :nullable-object) ($slot :nullable-object) ($root :nullable-object)
+           ($scan :nullable-object) ($cell :nullable-object) ($n i32) ($i i32) ($location i32))
+  #@(local.set $records (array.new_default $objects (struct.get $constructor-plan $count (local.get $plan))))
+  #@(local.set $slots (struct.get $constructor-plan $layout (local.get $plan)))
+  #@(block $miss (loop $next
+    (if (ref.is_null (local.get $slots)) (then
+      (br_if $miss (i32.ne (local.get $i) (array.len (local.get $records))))
+      (return (local.get $records))))
+    (br_if $miss (i32.ge_u (local.get $i) (array.len (local.get $records))))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $slots))))
+    (local.set $slot (call $car (local.get $slots)))
+    (br_if $miss (i32.eqz (call $exact-clos-instance-p (local.get $slot)
+      ,(clos-library-reference 'standard-effective-slot-definition))))
+    (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
+    (local.set $n (i32.const 0)) (local.set $scan (local.get $root))
+    (block $sized (loop $count
+      (br_if $sized (ref.is_null (local.get $scan)))
+      (br_if $miss (i32.ge_u (local.get $n) (i32.const 64)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $cell (call $cdr (local.get $scan)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+      (local.set $scan (call $cdr (local.get $cell)))
+      (local.set $n (i32.add (local.get $n) (i32.const 2))) (br $count)))
+    (local.set $shape (array.new_default $objects (local.get $n)))
+    (local.set $n (i32.const 0)) (local.set $scan (local.get $root))
+    (block $copied (loop $copy
+      (br_if $copied (ref.is_null (local.get $scan)))
+      (local.set $cell (call $cdr (local.get $scan)))
+      (array.set $objects (local.get $shape) (local.get $n) (call $car (local.get $scan)))
+      (array.set $objects (local.get $shape) (i32.add (local.get $n) (i32.const 1)) (local.get $cell))
+      (local.set $scan (call $cdr (local.get $cell)))
+      (local.set $n (i32.add (local.get $n) (i32.const 2))) (br $copy)))
+    (local.set $location (call $dense-slot-index (struct.get $constructor-plan $descriptor (local.get $plan))
+      (call $constructor-property (local.get $slot) ,(clos-library-reference :name))))
+    ;; DENSE-SLOT-INDEX returns zero or a position below this descriptor's
+    ;; immutable length. Only this same descriptor can admit a later write.
+    (br_if $miss (i32.eqz (local.get $location)))
+    (local.set $record (array.new_fixed $objects ,(length *residual-slot-fields*) (local.get $slot)
+      ,@(loop for key in '(:name :allocation :type :initargs :initfunction)
+              collect `(call $call-next-property-cell (local.get $root) ,(clos-library-reference key)))
+      (local.get $shape) (ref.i31 (local.get $location))))
+    (array.set $objects (local.get $records) (local.get $i) (local.get $record))
+    (local.set $slots (call $cdr (local.get $slots)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+  #@(ref.null $objects))
+
+(define-runtime-function $constructor-residual-record-current
+    (($record (ref $objects)) ($descriptor (ref $objects)) ($meta :nullable-object)) (i32)
+  (:locals ($slot :nullable-object) ($scan :nullable-object) ($cell :nullable-object) ($shape (ref $objects)) ($i i32))
+  #@(local.set $slot ,(residual-slot-field 'slot))
+  #@(block $miss
+    (br_if $miss (i32.ne (call $tag (local.get $slot)) (i32.const 23)))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $slot))) (local.get $meta))))
+    (local.set $scan (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
+    (local.set $shape (ref.cast (ref $objects) ,(residual-slot-field 'shape)))
+    (block $checked (loop $field
+      (br_if $checked (i32.eq (local.get $i) (array.len (local.get $shape))))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (br_if $miss (i32.eqz (ref.eq (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan)))
+        (array.get $objects (local.get $shape) (local.get $i)))))
+      (local.set $cell (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $scan))))
+      (br_if $miss (i32.eqz (ref.eq (local.get $cell)
+        (array.get $objects (local.get $shape) (i32.add (local.get $i) (i32.const 1))))))
+      (local.set $scan (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $cell))))
+      (local.set $i (i32.add (local.get $i) (i32.const 2))) (br $field)))
+    (br_if $miss (i32.eqz (ref.is_null (local.get $scan))))
+    (br_if $miss (i32.eqz (ref.eq ,(residual-value 'allocation) ,(clos-library-reference :instance))))
+    (return (ref.eq ,(residual-value 'name) (array.get $objects (local.get $descriptor)
+      (i31.get_u (ref.cast (ref i31) ,(residual-slot-field 'location)))))))
+  #@(i32.const 0))
+
+;; Site entry already authenticated the initial object and protocol. A Lisp
+;; callback or a servicing checkpoint may have replaced any of them.
+(define-runtime-function $constructor-residual-values
+    (($row (ref $objects)) ($object (ref $obj))) ((ref null $objects))
+  (:locals ($class :nullable-object) ($plan (ref $constructor-plan)))
+  #@(block $miss
+    (local.set $class ,(constructor-site-field 'class))
+    (local.set $plan (ref.cast (ref $constructor-plan) ,(constructor-site-field 'plan)))
+    (br_if $miss (i32.eqz (call $exact-clos-instance-p (local.get $class) ,(clos-library-reference 'standard-class))))
+    (br_if $miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (local.get $object)) (local.get $class))))
+    (br_if $miss (i32.eqz (call $initialization-protocol-p (i32.const ,(initialization-mask
+      'class-slots 'class-finalized-p 'slot-definition-name 'slot-definition-allocation
+      'slot-definition-type 'slot-definition-initargs 'slot-definition-initfunction
+      'slot-boundp-using-class '(setf slot-value-using-class))) (local.get $class))))
+    (br_if $miss (ref.is_null (call $constructor-property (local.get $class) ,(clos-library-reference :finalized))))
+    (br_if $miss (i32.eqz (ref.eq (call $constructor-property (local.get $class) ,(clos-library-reference :slots))
+      (struct.get $constructor-plan $layout (local.get $plan)))))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $obj $b (local.get $object))
+      (struct.get $constructor-plan $descriptor (local.get $plan)))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (struct.get $constructor-plan $descriptor (local.get $plan)) (i32.const 0))
+      (struct.get $constructor-plan $layout (local.get $plan)))))
+    (return (call $dense-values (local.get $object))))
+  #@(ref.null $objects))
+
 (define-runtime-function $constructor-site-build
     (($owner :nullable-object) ($designator :nullable-object) ($packet (ref $objects))) ((ref null $objects))
-  (:locals ($row (ref $objects)) ($class :nullable-object) ($name :nullable-object) ($root :nullable-object)
+  (:locals ($prior (ref null $constructor-misses)) ($row (ref $objects)) ($class :nullable-object) ($name :nullable-object) ($root :nullable-object)
            ($cell :nullable-object) ($defaults :nullable-object) ($entry :nullable-object) ($key :nullable-object)
            ($d :nullable-object) ($z :nullable-object) ($fn :nullable-object) ($args :nullable-object)
            ($hit (ref null $constructor-plan)) ($plan (ref $constructor-plan)) ($binding :nullable-object)
@@ -2042,8 +2156,21 @@
     (br_if $miss (ref.is_null (local.get $hit)))
     (local.set $plan (ref.as_non_null (local.get $hit)))
     (br_if $miss (struct.get $constructor-plan $shared-storage (local.get $plan)))
-    (br_if $miss (ref.is_null (struct.get $constructor-plan $init (local.get $plan))))
-    (br_if $miss (ref.is_null (struct.get $constructor-plan $shared (local.get $plan))))
+    (if (i32.or (ref.is_null (struct.get $constructor-plan $init (local.get $plan)))
+                (ref.is_null (struct.get $constructor-plan $shared (local.get $plan))))
+      (then
+        ;; An initializer miss can only select ordinary live dispatch. Remember
+        ;; two designators so alternating classes share the bounded retry window.
+        (local.set $prior (global.get $constructor-site-misses))
+        (global.set $constructor-site-misses (struct.new $constructor-misses
+          (local.get $designator) (local.get $class)
+          (if (result (ref null eq)) (ref.is_null (local.get $prior)) (then (ref.null eq))
+            (else (struct.get $constructor-misses $designator (local.get $prior))))
+          (if (result (ref null eq)) (ref.is_null (local.get $prior)) (then (ref.null eq))
+            (else (struct.get $constructor-misses $class (local.get $prior))))
+          (global.get $generic-dispatch-version) (global.get $slot-access-token)))
+        (global.set $constructor-site-retry (i32.const 32))
+        (br $miss)))
     ,(constructor-site-store 'plan '(local.get $plan))
     ;; The symbol method redispatches on the class; authenticate both
     ;; applicable methods even when both currently share an executable.
@@ -2090,6 +2217,8 @@
       ,(constructor-site-store 'moves '(local.get $moves))
       ,(constructor-site-store 'constants '(local.get $constants))
       ,(constructor-site-store 'template '(local.get $template)))
+    (if (ref.is_null ,(constructor-site-field 'template))
+      (then ,(constructor-site-store 'records '(call $constructor-residual-records (local.get $plan)))))
     (return (local.get $row)))
   #@(ref.null $objects))
 
@@ -2176,35 +2305,48 @@
 
 (define-runtime-function $constructor-site-residual
     (($row (ref $objects)) ($packet (ref $objects)) ($object :nullable-object)) (:nullable-object)
-  (:locals ($class :nullable-object) ($slots :nullable-object) ($slot :nullable-object)
-           ($where :nullable-object) ($fn :nullable-object) ($value :nullable-object)
-           ($scan :nullable-object) ($n i32) ($pos i32)
+  (:locals ($class :nullable-object) ($slots :nullable-object)
+           ($fn :nullable-object) ($value :nullable-object)
+           ($n i32) ($pos i32)
+           ($records (ref $objects)) ($record (ref $objects)) ($descriptor (ref $objects))
+           ($values (ref null $objects)) ($meta :nullable-object) ($index i32) ($offset i32)
            ($args :nullable-object) ($resume :nullable-object) ($pending :nullable-object))
   #@(local.set $class ,(constructor-site-field 'class))
   ;; Our caller has admitted CLASS-SLOTS in the same nonpolling interval.
   ;; The runtime owns the slot-list snapshot but never freezes its elements.
   #@(local.set $slots (call $car ,(constructor-site-field 'layout)))
-  #@(local.set $scan (local.get $slots))
+  #@(local.set $descriptor (struct.get $constructor-plan $descriptor (ref.cast (ref $constructor-plan) ,(constructor-site-field 'plan))))
+  #@(local.set $values (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
+  #@(local.set $meta (call $named-class ,(clos-library-reference 'standard-effective-slot-definition)))
   #@(block $general
+    (br_if $general (ref.is_null ,(constructor-site-field 'records)))
+    (local.set $records (ref.cast (ref $objects) ,(constructor-site-field 'records)))
+    ;; Match the whole live slot list before using the records as its snapshot.
+    ;; Allocate a Lisp spine only if the general initializer needs to resume.
     (block $snapshot (loop $check
-      (br_if $snapshot (ref.is_null (local.get $scan)))
-      (br_if $general (i32.ge_u (local.get $n) (i32.const 64)))
-      (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $scan))))
-      (br_if $general (i32.eqz (call $lisp-value-p (call $car (local.get $scan)))))
-      (local.set $scan (call $cdr (local.get $scan)))
+      (br_if $snapshot (i32.eq (local.get $n) (array.len (local.get $records))))
+      (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $slots))))
+      (local.set $record (ref.cast (ref $objects) (array.get $objects (local.get $records) (local.get $n))))
+      (br_if $general (i32.eqz (ref.eq (call $car (local.get $slots)) ,(residual-slot-field 'slot))))
+      (local.set $slots (call $cdr (local.get $slots)))
       (local.set $n (i32.add (local.get $n) (i32.const 1))) (br $check)))
-    (local.set $slots (call $copy-checked-spine (local.get $slots)))
+    (br_if $general (i32.eqz (ref.is_null (local.get $slots))))
     (block $slow (loop $next
-      (if (ref.is_null (local.get $slots)) (then (return (local.get $object))))
+      (if (i32.eq (local.get $index) (local.get $n)) (then (return (local.get $object))))
+      ,(wat-fragment (miricl-cross::thread-work-gate-wat
+        '(if (i32.or (i32.le_s (global.get $thread-budget) (i32.const 1))
+                (i32.eqz (ref.is_null (global.get $thread-pending))))
+           (then (local.set $values (ref.null $objects))))))
       (if (global.get $thread-active) (then (call $thread-checkpoint)))
-      (local.set $slot (call $car (local.get $slots)))
-      ;; Resolve the actual current object and slot after the loop checkpoint.
-      (local.set $where (call $initialization-slot-cell (local.get $class) (local.get $object) (local.get $slot)
-        (i32.const ,(initialization-mask 'class-slots 'class-finalized-p 'slot-definition-name
-                      'slot-definition-allocation 'slot-definition-type 'slot-definition-initargs
-                      'slot-definition-initfunction 'slot-boundp-using-class '(setf slot-value-using-class)))))
-      (br_if $slow (ref.is_null (local.get $where)))
-      (local.set $pos (call $constructor-site-position ,(clos-default-get #@(local.get $slot) :initargs)
+      (local.set $record (ref.cast (ref $objects) (array.get $objects (local.get $records) (local.get $index))))
+      (if (ref.is_null (local.get $values)) (then
+        (local.set $values (call $constructor-residual-values (local.get $row)
+          (ref.cast (ref $obj) (local.get $object))))
+        (local.set $meta (call $named-class ,(clos-library-reference 'standard-effective-slot-definition)))
+        (br_if $slow (ref.is_null (local.get $values)))))
+      (br_if $slow (i32.eqz (call $constructor-residual-record-current (local.get $record) (local.get $descriptor) (local.get $meta))))
+      (local.set $offset (i31.get_u (ref.cast (ref i31) ,(residual-slot-field 'location))))
+      (local.set $pos (call $constructor-site-position ,(residual-value 'initargs)
         (local.get $packet) ,(constructor-site-field 'default-key)))
       (br_if $slow (i32.eq (local.get $pos) (i32.const -2)))
       (block $advance
@@ -2214,9 +2356,9 @@
               (then (local.set $value ,(constructor-site-field 'default-value)))
               (else (local.set $value (array.get $objects (local.get $packet) (local.get $pos))))))
           (else
-            (br_if $advance (i32.eqz (ref.eq (call $slot-location-value (local.get $object) (local.get $where))
+            (br_if $advance (i32.eqz (ref.eq (call $checked-vector-value (array.get $objects (ref.as_non_null (local.get $values)) (local.get $offset)))
               ,(clos-library-reference '%slot-unbound-marker))))
-            (local.set $fn ,(clos-default-get #@(local.get $slot) :initfunction))
+            (local.set $fn ,(residual-value 'initfunction))
             (br_if $advance (ref.is_null (local.get $fn)))
             (br_if $slow (i32.eqz (ref.test (ref $obj) (local.get $fn))))
             (br_if $slow (i32.ne (call $tag (local.get $fn)) (i32.const 8)))
@@ -2224,15 +2366,22 @@
             (call $clear-values)
             ;; The ordinary setter selects its method after its entry poll.
             (if (global.get $thread-active) (then (call $thread-checkpoint)))
-            (local.set $where (call $initialization-slot-cell (local.get $class) (local.get $object) (local.get $slot)
-              (i32.const ,(initialization-mask 'class-slots 'class-finalized-p 'slot-definition-name
-                            'slot-definition-allocation 'slot-definition-type '(setf slot-value-using-class)))))))
-        (if (if (result i32) (ref.is_null (local.get $where)) (then (i32.const 1))
-              (else (i32.eqz (call $initialization-value-proven-p (local.get $value)
-                ,(clos-default-get #@(local.get $slot) :type)))))
+            (local.set $values (call $constructor-residual-values (local.get $row)
+              (ref.cast (ref $obj) (local.get $object))))
+            (local.set $meta (call $named-class ,(clos-library-reference 'standard-effective-slot-definition)))
+            (if (if (result i32) (ref.is_null (local.get $values)) (then (i32.const 1))
+                  (else (i32.eqz (call $constructor-residual-record-current (local.get $record) (local.get $descriptor) (local.get $meta)))))
+              (then (local.set $pending (call $cons (local.get $value) (ref.null eq))) (br $slow)))))
+        (if (i32.eqz (call $initialization-value-proven-p (local.get $value) ,(residual-value 'type)))
           (then (local.set $pending (call $cons (local.get $value) (ref.null eq))) (br $slow)))
-        (call $store-slot-location (local.get $object) (local.get $where) (local.get $value)))
-      (local.set $slots (call $cdr (local.get $slots))) (br $next)))
+        (array.set $objects (ref.as_non_null (local.get $values)) (local.get $offset) (call $checked-vector-value (local.get $value))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $next)))
+    (loop $remaining
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (local.set $record (ref.cast (ref $objects) (array.get $objects (local.get $records) (local.get $n))))
+      (local.set $slots (call $cons ,(residual-slot-field 'slot) (local.get $slots)))
+      (br_if $remaining (i32.gt_u (local.get $n) (local.get $index))))
     (local.set $resume (call $cons (local.get $class) (call $cons (local.get $slots) (local.get $pending)))))
   #@(local.set $args (call $constructor-site-args (local.get $packet)
     ,(constructor-site-field 'default-key) ,(constructor-site-field 'default-value)))
@@ -2274,7 +2423,7 @@
 ;; checkpoint before passing their private, odd-length packet here.
 (define-runtime-function $constructor-site-call
     (($owner :nullable-object) ($packet (ref $objects))) (:nullable-object)
-  (:locals ($designator :nullable-object)
+  (:locals ($designator :nullable-object) ($misses (ref null $constructor-misses))
            ($rows (ref $objects)) ($row (ref $objects)) ($entry (ref null $objects)) ($i i32))
   #@(local.set $designator (array.get $objects (local.get $packet) (i32.const 0)))
   #@(block $fallback
@@ -2302,6 +2451,18 @@
           (br_if $found (call $constructor-site-current (local.get $row) (local.get $owner)))
           (br $build)))
       (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $probe)))
+      (local.set $misses (global.get $constructor-site-misses))
+      (if (i32.eqz (ref.is_null (local.get $misses))) (then
+        (if (i32.or (ref.eq (local.get $designator) (struct.get $constructor-misses $designator (local.get $misses)))
+                    (ref.eq (local.get $designator) (struct.get $constructor-misses $previous-designator (local.get $misses))))
+          (then
+            (if (i32.and (ref.eq (global.get $generic-dispatch-version) (struct.get $constructor-misses $version (local.get $misses)))
+                         (ref.eq (global.get $slot-access-token) (struct.get $constructor-misses $epoch (local.get $misses))))
+              (then
+                (global.set $constructor-site-retry (i32.sub (global.get $constructor-site-retry) (i32.const 1)))
+                (br_if $fallback (global.get $constructor-site-retry))))
+            ;; Class bindings can change without advancing these epochs.
+            (global.set $constructor-site-misses (ref.null $constructor-misses))))))
       (local.set $entry (call $constructor-site-build (local.get $owner) (local.get $designator) (local.get $packet)))
       (br_if $fallback (ref.is_null (local.get $entry)))
       (local.set $row (ref.as_non_null (local.get $entry)))
@@ -2322,7 +2483,14 @@
 
   #@(global $constructor-site-rows (mut (ref null $objects)) (ref.null $objects))
   #@(global $constructor-site-next (mut i32) (i32.const 0))
+  #@(type $constructor-misses (struct
+      (field $designator (ref null eq)) (field $class (ref null eq))
+      (field $previous-designator (ref null eq)) (field $previous-class (ref null eq))
+      (field $version (ref null eq)) (field $epoch (ref null eq))))
+  #@(global $constructor-site-misses (mut (ref null $constructor-misses)) (ref.null $constructor-misses))
+  #@(global $constructor-site-retry (mut i32) (i32.const 0))
   ($constructor-site-args) ($constructor-site-match) ($constructor-site-build)
+  ($constructor-residual-records) ($constructor-residual-record-current) ($constructor-residual-values)
   ($constructor-site-position) ($constructor-site-residual)
   ($constructor-site-current) ($constructor-site-instantiate) ($constructor-site-call)
 

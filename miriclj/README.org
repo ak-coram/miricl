@@ -1,0 +1,34 @@
+#+title: Run miriclj in a web page
+
+The miriclj browser image runs Clojure on MIRICL and includes its matching
+JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/miriclj/][Clojure REPL]] or embed it in your
+own page.
+
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
+Save the following as =index.html= beside both downloads, serve that directory
+over HTTP, and open the page. It displays =Hello, world!=.
+
+#+begin_src html
+<!doctype html>
+<meta charset="utf-8">
+<title>Hello from miriclj</title>
+<pre id="output"></pre>
+<script type="module">
+  import {loadMiricl} from './miricl-loader.mjs';
+
+  const vm = await loadMiricl('./miriclj-image.wasm.gz');
+  try {
+    const {output} = await vm.evaluateAsync(
+      String.raw`(progn (miriclj:eval-source "(println \"Hello, world!\")") (values))`,
+      {eof: true}
+    );
+    document.querySelector('#output').textContent = output;
+  } finally {
+    vm.close();
+  }
+</script>
+#+end_src
+
+=miriclj:eval-source= reads and runs the Clojure source string. The Clojure
+=println= writes the greeting. The enclosing Lisp form ends with =(values)=
+so the page shows only the printed line.

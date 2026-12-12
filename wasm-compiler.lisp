@@ -88,6 +88,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-exceptions*)
 (defvar *wasm-tail-calls* nil)
 (defvar *wasm-forwarded-arguments* nil)
+(defvar *wasm-keyword-start* nil)
+(defvar *wasm-keyword-layout* nil)
 (defvar *wasm-integer-widths* nil)
 (defvar *wasm-inferred-types* nil)
 (defvar *wasm-type-guards* nil)
@@ -132,7 +134,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-multiple-result-locals* nil)
 (defvar *wasm-multiple-result-count* nil)
 (defvar *wasm-captured-result-locals* nil)
-(defvar *wasm-captured-result-p* nil)
+(defvar *wasm-extra-i32-locals-p* nil)
 ;; The result analysis leaves the interpreted-to-native bootstrap and host
 ;; linker on the ordinary ABI. These switches permit matched comparisons of
 ;; independently compiled producers and consumers in the dynamic compiler.
@@ -371,6 +373,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-args-prefix" (:i32 :object :object :object :object :object :object :object :object) :object)
     ("native-byte-literals" (:i32 :i32) :object)
     ("native-word-field" (:i32 :object :object) :object)
+    ("native-keyword-layout" (:object :i32) :i32)
+    ("native-keyword-lookup" (:object :i32 :object :i32 :i32) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -4861,8 +4865,11 @@ An inverted endpoint pair denotes an empty intersection."
        )
       ((:keyword-present :keyword-argument)
        (wasm-local 1) (wasm-integer (first attributes)) (wasm-literal (second attributes))
-       (wasm-call (if (eq (hir-instruction-opcode instruction) :keyword-present)
-                      "native-keyword-present" "native-keyword-argument")))
+       (let ((present (eq (hir-instruction-opcode instruction) :keyword-present)))
+         (if (eql (first attributes) *wasm-keyword-start*)
+             (progn (wasm-local *wasm-keyword-layout*) (wasm-integer (if present 1 0))
+                    (wasm-call "native-keyword-lookup"))
+             (wasm-call (if present "native-keyword-present" "native-keyword-argument")))))
       (:check-keywords
        (wasm-local 1) (wasm-integer (first attributes)) (wasm-literal (second attributes))
        (wasm-integer (if (third attributes) 1 0)) (wasm-call "native-check-keywords"))
@@ -5939,7 +5946,7 @@ An inverted endpoint pair denotes an empty intersection."
     (:ordinary (native-optimize-body body))))
 
 (defun emit-native-function (function defer-optimization)
-  (let ((*wasm-current-function* function) (*wasm-captured-result-p* nil)
+  (let ((*wasm-current-function* function) (*wasm-extra-i32-locals-p* nil)
         (*wasm-call-frame-locals* nil))
     (let* ((body (emit-native-function-body function))
            (plan (and *wasm-function-plans* (gethash function *wasm-function-plans*)))
@@ -5947,7 +5954,7 @@ An inverted endpoint pair denotes an empty intersection."
            ;; Disposable kernels and acyclic single-use entries can keep their
            ;; original bytes. Mixed local types require typed allocation.
            (mode (cond ((eq *compiler-bootstrapping* :image-kernels) nil)
-                       ((or *wasm-captured-result-p* *wasm-call-frame-locals*
+                       ((or *wasm-extra-i32-locals-p* *wasm-call-frame-locals*
                             (and plan (or (plusp (svref plan 26)) (svref plan 27)))) :typed)
                        ((not (and *wasm-single-use-entry* (eq function (first *native-functions*))
                                   plan (svref plan 1))) :ordinary))))
@@ -8541,7 +8548,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   *wasm-single-calls* *wasm-locals* *wasm-label-depths*)
             (type (unsigned-byte 32) count)
             (type hash-table *wasm-literal-locals*))
-   (let ((*wasm-forwarded-arguments* (native-forwarded-argument-sites function))
+   (let ((*wasm-keyword-start*
+           ;; A second lookup can reuse the packet scan. Restrict start so
+           ;; adding the bounded suffix offsets never wraps an i32.
+           (when (member '&key (hir-function-parameters function))
+             (let ((start nil))
+               (loop for block in blocks thereis
+                 (loop for instruction in (hir-block-instructions block)
+                       when (member (hir-instruction-opcode instruction) '(:keyword-present :keyword-argument))
+                         do (let ((index (first (hir-instruction-attributes instruction))))
+                              (when (<= index 16)
+                                (if (eql index start) (return index) (setq start index)))))))))
+         (*wasm-keyword-layout* nil)
+         (*wasm-forwarded-arguments* (native-forwarded-argument-sites function))
          (*wasm-multiple-result-count* (and *wasm-multiple-result-functions*
                                           (gethash function *wasm-multiple-result-functions*)))
          (*wasm-multiple-result-locals* (native-value-table function))
@@ -8597,8 +8616,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (incf captured-count))))
      (dolist (value (hir-function-values function))
        (let ((locals (native-value-slot *wasm-captured-result-locals* value)))
-         (when locals (incf (fifth locals) (+ (if direct 2 3) raw-count wide-count count)))))
-     (setq *wasm-captured-result-p* (plusp captured-count)))
+         (when locals (incf (fifth locals) (+ (if direct 2 3) raw-count wide-count count))))))
+   (setq *wasm-extra-i32-locals-p* (or (plusp captured-count) *wasm-keyword-start*))
    (setq tiered-count (native-assign-tiered-locals *wasm-tiered-values* *wasm-tiered-comparisons*
                         (+ (if direct 2 3) raw-count wide-count count captured-count)))
    (when scoped-calls
@@ -8614,7 +8633,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
    (with-wasm-bytes
     (wasm-u32 (+ (if (or (not direct) (plusp raw-count)) 2 1)
                  (if (plusp wide-count) 1 0) (if (plusp captured-count) 1 0)
-                 (if scoped-calls 1 0)
+                 (if (or scoped-calls *wasm-keyword-start*) 1 0)
                  (if (plusp tiered-count) 4 0)))
     (when (or (not direct) (plusp raw-count))
       (wasm-u32 (+ (if direct 0 1) raw-count)) (wasm-type :i32))
@@ -8624,7 +8643,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (when (plusp tiered-count)
       (dolist (type '(:i32 :i31 :i64 :object))
         (wasm-u32 tiered-count) (wasm-type type)))
-    (when scoped-calls (wasm-u32 1) (wasm-type :i32))
+    (when (or scoped-calls *wasm-keyword-start*)
+      (when *wasm-keyword-start*
+        (setq *wasm-keyword-layout*
+              (+ (if direct 2 3) raw-count wide-count count captured-count
+                 (* 4 tiered-count) (if scoped-calls 1 0))))
+      (wasm-u32 (if (and scoped-calls *wasm-keyword-start*) 2 1)) (wasm-type :i32))
     ;; This entry is callable directly through its module export. Snapshot raw
     ;; foreign slot storage before initializers, literal resolution or callbacks.
     ;; Internal fixed workers remove this prologue when replacing packet reads
@@ -8633,6 +8657,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (when *wasm-forwarded-arguments*
       (wasm-byte #x22) (wasm-u32 (car *wasm-forwarded-arguments*)))
     (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1)
+    (when *wasm-keyword-start*
+      (wasm-local 1) (wasm-integer *wasm-keyword-start*) (wasm-call "native-keyword-layout")
+      (wasm-byte #x21) (wasm-u32 *wasm-keyword-layout*))
     (dolist (literal (svref plan 12))
       (let ((*wasm-literal-locals* nil)) (wasm-literal literal))
       (wasm-byte #x21) (wasm-u32 (gethash literal *wasm-literal-locals*)))

@@ -1,0 +1,33 @@
+#+title: Run Coalton in a web page
+
+The browser image contains the Coalton compiler, its standard library and the
+matching MIRICL JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/coalton/][Coalton REPL]] or
+embed it in your own page.
+
+Download [[https://ak-coram.github.io/miricl/coalton/coalton-image.wasm.gz][coalton-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/coalton/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
+Save the following as =index.html= beside both downloads, serve that directory
+over HTTP, and open the page. It displays =Hello, world!=.
+
+#+begin_src html
+<!doctype html>
+<meta charset="utf-8">
+<title>Hello from Coalton</title>
+<pre id="output"></pre>
+<script type="module">
+  import {loadMiricl} from './miricl-loader.mjs';
+
+  const vm = await loadMiricl('./coalton-image.wasm.gz');
+  try {
+    const {output} = await vm.evaluateAsync(
+      '(coalton:coalton (coalton/functions:print "Hello, world!"))',
+      {eof: true}
+    );
+    document.querySelector('#output').textContent = output;
+  } finally {
+    vm.close();
+  }
+</script>
+#+end_src
+
+=coalton:coalton= compiles and runs a Coalton expression inside MIRICL.
+Here Coalton's =print= writes a line to the output returned by =evaluateAsync=.
