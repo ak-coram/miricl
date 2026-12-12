@@ -33,8 +33,8 @@
 
 (setf *clos-primitives* (append *clos-primitives*
   '(%make-argument-context %argument-context-p %context-argument %context-present %context-rest
-    %context-check-keys %context-keyword-present %context-keyword-argument
-    %context-invoke-method %context-invoke-without-next %call-next-packet %apply-effective)))
+    %context-keyword-present %context-keyword-argument
+    %context-invoke-method %context-invoke-without-next %call-next %apply-effective)))
 (setf *clos-primitives* (append *clos-primitives*
   '(miricl-runtime:packet-length miricl-runtime:packet-ref)))
 
@@ -157,7 +157,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defparameter *compiler-shared-runtime-functions*
   ;; These runtime paths are shared with the compiler and ship in its block.
   '(%normalize-lambda-1 %normalize-lambda %body-declaration-environment %declaration-environment
-    %around-plan %call-next %make-effective-function %invoke-effective
+    %around-plan %make-effective-function %invoke-effective
     %compute-applicable %applicable %specializer-matches %more-specific %insert-method
     %lambda-profile %dispatch-key %key-equal %required %instancep %subclassp %keyword find-class
     %slot-cell %cpl make-load-form-saving-slots))
@@ -421,9 +421,19 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (define-runtime-function $direct-function
     (($function :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($mode i32)) (:object)
-  (:locals ($key :nullable-object) ($representation :nullable-object))
-  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 24)) :malformed-form)
+  (:locals ($key :nullable-object) ($representation :nullable-object) ($program (ref $direct-function)))
+  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 26)) :malformed-form)
   (wat-fail-when #@(i32.ne (call $tag (local.get $function)) (i32.const 8)) :malformed-form)
+  #@(if (i32.ge_u (local.get $mode) (i32.const 25))
+    (then
+      (if (i32.eq (local.get $mode) (i32.const 25))
+        (then (local.set $slot (call $method-program-snapshot (local.get $slot) (i32.const 0))))
+        (else (local.set $class (call $method-program-snapshot (local.get $class) (i32.const 1)))))
+      (local.set $program (struct.new $direct-function (call $allocate-object-tag (i32.const 8))
+        (i32.const 0) (f64.const 1) (ref.null $digits) (local.get $function) (ref.null eq) (ref.null eq)
+        (local.get $class) (local.get $slot) (local.get $mode)))
+      (drop (call $method-program-data (local.get $program)))
+      (return (local.get $program))))
   #@(if (i32.le_u (i32.sub (local.get $mode) (i32.const 22)) (i32.const 1))
     (then
       (if (ref.is_null (local.get $slot))
@@ -446,12 +456,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
                 (i32.le_u (local.get $mode) (i32.const 19)))
     (then
       ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 8)) :malformed-form)
-      ;; Keep the actual protocol entry, including HIR/native closures, rather
-      ;; than interpreting their fields as the older source closure layout.
+      ;; Keep the actual HIR/native worker. Method adapters retain their
+      ;; public closure in OWNER; generated effectives keep their contract there.
       (return (struct.new $direct-function (call $allocate-object-tag (i32.const 8))
         (i32.const 0) (f64.const 1) (ref.null $digits)
         (ref.null eq) (ref.null eq) (ref.null eq)
-        (local.get $function) (local.get $slot) (local.get $mode)))))
+        (select (result (ref null eq)) (local.get $class) (local.get $function)
+          (i32.eq (local.get $mode) (i32.const 19))) (local.get $slot) (local.get $mode)))))
   #@(if (i32.le_u (local.get $mode) (i32.const 1))
     (then (call $structure-access-metadata (local.get $class) (local.get $slot))
       (local.set $representation) (local.set $key)))
@@ -467,6 +478,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (:locals ($class :nullable-object) ($object :nullable-object) ($value :nullable-object) ($mode i32))
   #@(local.set $class (struct.get $direct-function $owner (local.get $function)))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $function)))
+  #@(if (i32.eq (local.get $mode) (i32.const 26))
+    (then (return_call $method-bound-public (local.get $function) (local.get $args))))
+  #@(if (i32.eq (local.get $mode) (i32.const 25))
+    (then ,(wat-arity 1)
+      (return_call $effective-apply (local.get $function) (call $car (local.get $args)))))
   ;; A terminal CALL-METHOD distinguishes an explicit empty next list from
   ;; an omitted list. Only the latter forbids CALL-NEXT-METHOD itself.
   #@(if (i32.or (i32.eq (local.get $mode) (i32.const 8)) (i32.eq (local.get $mode) (i32.const 24)))

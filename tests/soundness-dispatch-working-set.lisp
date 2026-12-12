@@ -83,6 +83,22 @@
 (defun evicted-call (receiver) (multiple-value-list (evicted-read :read receiver)))
 (defun evicted-second-site (receiver) (multiple-value-list (evicted-read :other receiver)))
 
+(defgeneric record-visit (receiver log &optional marker))
+(defmethod record-visit ((receiver evicted-base) log &optional (marker :default))
+  (push marker (car log)))
+
+(defun check-argument-counts ()
+  (let ((gf #'record-visit) (receiver (first *evicted-receivers*)) (log (list nil)))
+    (dotimes (pass 2)
+      (funcall gf receiver log)
+      (funcall gf receiver log :present))
+    (let ((before (car log)))
+      (dolist (extra '(32 33))
+        (assert (handler-case (progn (apply gf receiver log (make-list extra)) nil)
+                  (program-error () t)))
+        (assert (eq before (car log)))))
+    (assert (equal (funcall gf receiver log :again) '(:again :present :default :present :default)))))
+
 (defun rejects-history (proposal)
   (handler-case
       (progn
@@ -95,6 +111,7 @@
 (defun evicted-warm ()
   (check-projections)
   (check-class-pairs)
+  (check-argument-counts)
   (dotimes (pass 3)
     (loop for receiver in *evicted-receivers* for rank from 0 do
       (assert (equal (evicted-call receiver) (list :read rank)))

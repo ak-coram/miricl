@@ -318,6 +318,17 @@
   (runtime-function-definition '$copy-list
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-list 'miricl-runtime:copy-proper-list))))
 
+(define-runtime-function $wrapper-source-function (($function (ref $obj))) (:nullable-object)
+  (:locals ($mode i32))
+  #@(if (ref.test (ref $direct-function) (local.get $function))
+    (then
+      (local.set $mode (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))))
+      (if (i32.eq (local.get $mode) (i32.const 19))
+        (then (return (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function))))))
+      (if (i32.le_u (i32.sub (local.get $mode) (i32.const 17)) (i32.const 1))
+        (then (return (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function))))))))
+  #@(struct.get $obj $a (local.get $function)))
+
 ;; Function-name bindings are separate for FOO and (SETF FOO).
 (define-runtime-function $function-documentation
     (($function :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
@@ -328,16 +339,8 @@
   #@(if (i32.or (ref.test (ref $direct-function) (local.get $function))
                (ref.test (ref $generic-discriminator) (local.get $function)))
     (then
-      (if (ref.test (ref $direct-function) (local.get $function))
-        (then (if (i32.and (i32.ge_u (struct.get $direct-function $mode
-            (ref.cast (ref $direct-function) (local.get $function))) (i32.const 17))
-            (i32.le_u (struct.get $direct-function $mode
-            (ref.cast (ref $direct-function) (local.get $function))) (i32.const 19)))
-          (then (return_call $function-documentation
-            (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function)))
-            (local.get $value) (local.get $write))))))
       (return_call $function-documentation
-        (struct.get $obj $a (ref.cast (ref $obj) (local.get $function)))
+        (call $wrapper-source-function (ref.cast (ref $obj) (local.get $function)))
         (local.get $value) (local.get $write))))
   #@(if (local.get $write)
     (then (if (i32.and (i32.eqz (ref.is_null (local.get $value)))
@@ -377,15 +380,8 @@
   #@(if (i32.or (ref.test (ref $direct-function) (local.get $function))
                (ref.test (ref $generic-discriminator) (local.get $function)))
     (then
-      (if (ref.test (ref $direct-function) (local.get $function))
-        (then (if (i32.and (i32.ge_u (struct.get $direct-function $mode
-            (ref.cast (ref $direct-function) (local.get $function))) (i32.const 17))
-            (i32.le_u (struct.get $direct-function $mode
-            (ref.cast (ref $direct-function) (local.get $function))) (i32.const 19)))
-          (then (return_call $function-lambda-expression-native
-            (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function))))))))
       (return_call $function-lambda-expression-native
-        (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))))))
+        (call $wrapper-source-function (ref.cast (ref $obj) (local.get $function))))))
   #@(if (ref.test (ref $native-function) (local.get $function))
     (then (return (call $three-values (ref.null eq) (call $symbol (i32.const 1))
       (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))))))
@@ -881,7 +877,7 @@
   ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($checked-write-binding) ($value-binding) ($boundp) ($symbol-value)
   ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
-  ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
+  ($wrapper-source-function) ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)

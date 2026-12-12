@@ -730,8 +730,6 @@ jobs:
       - name: Checkout the upstream ANSI suite
         run: git submodule update --init --depth 1 -- tests/ansi-test
       - uses: ./.github/actions/setup-miricl
-        with:
-          native-tools: 'true'
       - uses: actions/download-artifact@v8
         with:
           name: miricl-runtime

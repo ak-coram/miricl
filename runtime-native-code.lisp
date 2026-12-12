@@ -2906,7 +2906,7 @@
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
     (call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0) (i32.const 0))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0) (i32.const 0) (i32.const 1))
     (local.set $selected)
     ;; Native methods enter their direct worker in tail position. Other
     ;; committed plans share the fixed executor and its callback behavior.
@@ -4197,7 +4197,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (local.get $argc)
       (select (result (ref null eq)) (ref.i31 (local.get $i)) (local.get $receiver) (i32.eq (local.get $mode) (i32.const 3)))
       (select (result (ref null eq)) (local.get $receiver) (ref.i31 (local.get $i)) (i32.eq (local.get $mode) (i32.const 3)))
-      (ref.null eq) (i32.const 0))))
+      (ref.null eq))))
     (local.set $class (br_on_null $done (select (result (ref null eq))
       (struct.get $generic-fixed-plan $class-b (local.get $plan))
       (struct.get $generic-fixed-plan $class-a (local.get $plan)) (i32.eq (local.get $mode) (i32.const 3)))))
@@ -4248,7 +4248,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.get $i))
 
 (defun native-hinted-generic-call-wat (names)
-  (let ((count (length names)))
+  (let* ((count (length names))
+         (args (loop for i below 3 for arg in '($last-a $last-b $last-c)
+                     collect (if (< i count) `(local.get ,arg) '(ref.null eq)))))
     (wat-fragment
       #@(block $ordinary
         (br_if $ordinary (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
@@ -4258,14 +4260,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (br_if $ordinary (i32.ne (i32.and (struct.get $obj $tag (local.get $last-owner)) (i32.const 63)) (i32.const 8)))
         ,@(loop for name in names for arg in '($last-a $last-b $last-c)
                 collect `(local.set ,arg (call $native-checked-value (local.get ,name))))
-        (local.set $last-plan (br_on_null $ordinary (call $generic-hinted-plan
-          (local.get $last-owner) (i32.const ,count)
-          ,@(loop for i below 3 for arg in '($last-a $last-b $last-c) collect (if (< i count) `(local.get ,arg) '(ref.null eq))) (i32.const 1))))
+        (local.set $last-selected (br_on_null $ordinary (call $generic-recent-plan-ready
+          (local.get $last-owner) (i32.const ,count) ,@args (ref.null eq) (i32.const 0) (i32.const 0) (i32.const 0))))
         ,@(when (= count 1)
           (list
             '(block $general
-              (br_if $general (i32.eqz (ref.is_null (struct.get $generic-fixed-plan $method (local.get $last-plan)))))
-              (local.set $last-reader (struct.get $generic-fixed-plan $selected (local.get $last-plan)))
+              (br_if $general (i32.eqz (ref.test (ref $direct-function) (local.get $last-selected))))
+              (local.set $last-reader (ref.cast (ref $direct-function) (local.get $last-selected)))
               (br_if $general (struct.get $obj $n (local.get $last-reader)))
               (br_if $general (i32.ne (struct.get $direct-function $mode (local.get $last-reader)) (i32.const 15)))
               (br_if $general (i32.ne (i32.and (struct.get $obj $tag (local.get $last-reader)) (i32.const 63)) (i32.const 8)))
@@ -4275,13 +4276,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
               (call $clear-values)
               (return (extern.convert_any (local.get $last-result))))))
         (local.set $last-result (call $generic-recent-invoke-ready
-          (local.get $last-owner) (i32.const ,count)
-          ,@(loop for i below 3 for arg in '($last-a $last-b $last-c)
-                  collect (if (< i count) `(local.get ,arg) '(ref.null eq)))
-          (ref.null eq)
-          (if (result (ref null eq)) (ref.is_null (struct.get $generic-fixed-plan $method (local.get $last-plan)))
-            (then (struct.get $generic-fixed-plan $selected (local.get $last-plan)))
-            (else (local.get $last-plan)))))
+          (local.get $last-owner) (i32.const ,count) ,@args (ref.null eq) (local.get $last-selected)))
         (call $clear-values)
         (return (extern.convert_any (local.get $last-result)))))))
 
@@ -4293,7 +4288,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(return_call $native-call1-dispatch (local.get $function) (local.get $value)))
 
 (define-runtime-function $native-call1-dispatch (($function externref) ($value externref)) (externref)
-  (:locals ($header (ref $obj)) ($subtract i32) ($operand (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-reader (ref $direct-function)) ($last-hit i32))
+  (:locals ($header (ref $obj)) ($subtract i32) ($operand (ref i31)) ($last-owner (ref $obj)) ($last-selected :nullable-object) ($last-result :nullable-object) ($last-a :nullable-object) ($last-reader (ref $direct-function)) ($last-hit i32))
   (native-hinted-generic-call-wat '($value))
   ;; Compare only non-null header objects with the two runtime-owned slots:
   ;; an uninitialized slot also contains null. Most other Lisp functions
@@ -4557,7 +4552,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-call2-dispatch
     (($function externref) ($left externref) ($right externref)) (externref)
-  (:locals ($header (ref $obj)) ($id i32) ($small-left (ref i31)) ($small-right (ref i31)) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object))
+  (:locals ($header (ref $obj)) ($id i32) ($small-left (ref i31)) ($small-right (ref i31)) ($last-owner (ref $obj)) ($last-selected :nullable-object) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object))
   (native-hinted-generic-call-wat '($left $right))
   (native-small-callback-wat)
   #@(return_call $native-call2-checked
@@ -4934,7 +4929,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call3
     (($function externref) ($a externref) ($b externref) ($c externref)) (externref)
   (:export-raw "native-call3")
-  (:locals ($held (ref $native-function)) ($code (ref $native-arity-code)) ($arg0 :nullable-object) ($arg1 :nullable-object) ($arg2 :nullable-object) ($last-owner (ref $obj)) ($last-plan (ref $generic-fixed-plan)) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object) ($last-c :nullable-object))
+  (:locals ($held (ref $native-function)) ($code (ref $native-arity-code)) ($arg0 :nullable-object) ($arg1 :nullable-object) ($arg2 :nullable-object) ($last-owner (ref $obj)) ($last-selected :nullable-object) ($last-result :nullable-object) ($last-a :nullable-object) ($last-b :nullable-object) ($last-c :nullable-object))
   (native-hinted-generic-call-wat '($a $b $c))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   (native-held-call-wat '($a $b $c) :ready t)

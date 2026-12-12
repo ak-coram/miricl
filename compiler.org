@@ -834,8 +834,11 @@ native acceptance for empty suffixes and eligible single pairs. Wider suffixes
 and failed acceptance checks use the shared Lisp kernel. The raw entry
 validates packet slots even when allowance suppresses unknown-name errors.
 Ordinary binders retain final acceptance after parameter initializers.
-Generic effective adapters validate the applicable-method keyword contract
-before method invocation.
+Generic effective adapters retain the keyword contract computed from the
+generic function and all applicable methods. A generated effective snapshots
+the public argument list, or receives the private argument packet, and checks
+that contract before entering the HIR or native method-combination body.
+Each method binder still processes its own arguments and initializers.
 
 Fixed unary primary-value calls check the argument and callable, then poll
 before selecting an entry. A native closure uses its current attachment and
@@ -2413,6 +2416,46 @@ An omitted next-method list forbids CALL-NEXT-METHOD. An explicitly empty
 list invokes NO-NEXT-METHOD on exhaustion. The surrounding effective form
 controls qualifier order, keyword validation and multiple values.
 
+A straight-line PROGN or MULTIPLE-VALUE-PROG1 of these captured CALL-METHOD
+operations forms a single executable sequence. Its unary method-combination
+entry and positional generic entry traverse the same before, primary and
+after calls. The executor saves the primary's complete value group across
+after calls. Other effective forms use the general compiler. The public
+method function accepts the generic arguments and the list of next methods.
+It binds its defining lexical body to those arguments and captures the
+continuation for this invocation.
+
+When a single required argument's class determines applicability, its EQ key
+selects a row in the generic function's current index. The row can admit
+individual short argument counts checked against the generic lambda list.
+The selector checks the live history, epoch, discriminator and public
+effective before using a count. Keyword processing still examines the
+actual arguments. The method sequence services the application checkpoint
+before inspecting each selected stage and its current worker. A committed CALL-METHOD reads the selected method's current function.
+Its positional worker retains the actual lexical owner. A changed method
+function affects subsequent method invocations, including a later stage of a
+combination. Nested accessor calls perform their own live selection.
+
+Short methods with required parameters followed by optional parameters or
+keyword parameters can expose a positional lexical body. The body and a
+binding layout define one callable. Both the public entry and a selected
+method stage map the supplied arguments and literal defaults to the same
+body. Missing and duplicate keys retain the ordinary first-occurrence
+semantics, and the effective checks the applicable methods' keyword union.
+The narrow positional convention fits three language parameters alongside
+the lexical next-method context. Other signatures retain the ordinary
+method binder, including nonliteral initializations, supplied-p variables,
+rest lists, and auxiliary bindings. Execution validates restored instruction
+and binding vectors before dispatch. The process's derived call entries
+are rebuilt on demand.
+
+Lexical CALL-NEXT-METHOD and its escaped function enter the same runtime
+operation. With a packed context, argumentless forwarding passes the captured
+arguments to the saved continuation. Replacement arguments require the same
+ordered set of applicable methods. A bounded check handles ordinary fixed
+generic functions and the live applicability protocol handles other cases.
+List contexts use the Lisp method protocol.
+
 Dispatch cache entries and protocol proofs carry a runtime-owned epoch.
 Selection and commit compare that epoch by reference identity. Class and
 protocol changes can renew both the dispatch and slot-access epochs in one
@@ -2465,15 +2508,13 @@ packet use this lookup. An active migration or a longer collision chain
 uses the full table reader. The selector checks the current discriminator,
 protocol eligibility, plan epoch and target before invocation.
 
-For a single constrained instance argument, each generic function can
-remember the physical key offset of a completed EQ lookup. Fixed callers
-and compiled vector loops probe that offset in the current table. If the
-key differs, a fixed caller can also search the tiny table or probe a
-bounded number of adjacent slots starting at the class's hash position
-in a flat table. Each candidate must pass the same checks on occupancy,
-key, live row, argument position, class, dispatch plan and method binding.
-An unsuccessful fixed call probe continues with ordinary live hash lookup.
-The offset resides in the derived metadata omitted from saved images.
+For one constrained class, scalar, packet and compiled vector-loop callers
+share the physical EQ table reader. Tiny tables use their occupancy bits to
+compare live keys directly. In a flat table the class identity hash selects
+the first of a bounded number of probes. The reader checks the actual class
+and the committed row in the occupied slot. A miss can continue through
+ordinary hash lookup. The index resides in the derived metadata omitted
+from saved images.
 
 For fixed calls of up to three arguments, the runtime can attach an
 executable plan to the checked row. It independently ranks the current

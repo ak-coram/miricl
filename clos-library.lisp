@@ -936,14 +936,19 @@
   (setf (%get method :generic-function) gf (%get gf :methods) (cons method (%get gf :methods)))
   (let ((scan (%get method :specializers))) (%%while scan (funcall %raw-add-direct-method (pop scan) method)))
   (unless %booting (%set-generic-discriminator gf (compute-discriminating-function gf))) gf)
-(defun %ensure-method (name qualifiers ll specializers function canonical-ll)
+(defun %ensure-method (name qualifiers ll specializers function canonical-ll &optional lexical-body)
   ;; Adding a method must not reinitialize an existing generic function.
   (let ((gf (if (fboundp name) (fdefinition name)
                 (ensure-generic-function name :lambda-list ll))))
     (when (eq gf (%%generic-info gf)) (error 'program-error))
-    (let ((method (%%allocate-method (generic-function-method-class gf)
+    (let ((method nil))
+      (when lexical-body
+        (let ((body function))
+          (setq function (%%structure-function
+            (lambda (args next) (%public-method-call gf method body args next)) nil body 18))))
+      (setq method (%%allocate-method (generic-function-method-class gf)
             (list :qualifiers qualifiers :lambda-list ll :specializers specializers :function function)
-            canonical-ll)))
+            canonical-ll))
       (shared-initialize method t)
       (add-method gf method) method)))
 (defun %specializer-matches (specializer arg)
@@ -1061,8 +1066,6 @@
                               (%make-argument-context (if args args original))
                               (if args args original)))
         (apply 'no-next-method gf method (if args args original)))))
-(defun %call-next (context args)
-  (if (%argument-context-p context) (%call-next-packet context args) (%call-next-list context args)))
 (defun call-next-method (&rest args) (%call-next %next-context args))
 (defun %rewrite-next-items (items context)
   (if (consp items)
@@ -1257,12 +1260,6 @@
           (when (%nth 3 part) (setq keyp t allowed (append (%nth 4 part) allowed)))
           (when (%member '&allow-other-keys params) (setq allow t))))
       (when keyp (list (+ (car profile) (cadr profile)) allowed (not (not allow)))))))
-(defun %effective-keyword-form (gf methods form)
-  (let ((keys (%effective-keywords gf methods)))
-    (if keys
-        (list 'progn (list '%context-check-keys '%effective-context
-          (car keys) (%quote (cadr keys)) (caddr keys)) form)
-        form)))
 (defun %interpret-generated-function (form)
   ;; The HIR compiler needs no native loader, including during compilation of
   ;; an effective method. Only the earliest source bootstrap lacks it.
@@ -1283,20 +1280,46 @@
       (%interpret-generated-function form)))
 (defun %compile-effective-function (gf form)
   (if (%dispatch-cache-permitted-p gf) (%compile-generated-function form) (%interpret-generated-function form)))
+(defun %effective-sequence (body adapters)
+  ;; The expanded calls already contain the actual callable for each
+  ;; CALL-METHOD, including its lexical continuation. Lower only this small
+  ;; straight-line language. Arbitrary effective forms keep their compiler.
+  (let ((before nil) (after nil) (entries nil) (primary 0))
+    (when (and (consp body) (eq (car body) 'progn) (cdr body))
+      (let ((forms (cdr body)))
+        (%%while (cdr forms) (push (pop forms) before))
+        (setq body (car forms))))
+    (when (and (consp body) (eq (car body) 'multiple-value-prog1) (cdr body))
+      (setq after (cddr body) body (cadr body)))
+    (unless (and (or before after) (< (+ (length before) (length after)) 64))
+      (return-from %effective-sequence nil))
+    (setq primary (length before))
+    (dolist (form (append (reverse before) (cons body after)))
+      (unless (and (consp form) (eq (car form) 'funcall)
+                   (consp (cdr form)) (consp (cddr form)) (null (cdddr form))
+                   (eq (caddr form) '%effective-context) (consp (cadr form))
+                   (eq (caadr form) 'quote) (consp (cdadr form))
+                   (null (cddr (cadr form))) (%member (cadadr form) adapters))
+        (return-from %effective-sequence nil))
+      (push (cadadr form) entries))
+    (coerce (cons primary (reverse entries)) 'simple-vector)))
 (defun %make-effective-function (gf methods args)
   (let* ((form (compute-effective-method gf (%get gf :method-combination) methods))
          (function (%%property-effective nil form gf args)))
-    (or (when function
-          (let ((keys (%effective-keywords gf methods)))
-            (if keys
-                (%%structure-function (lambda (args) (declare (ignore args)) nil)
-                  gf (cons function keys) 21)
-                function)))
-        (let ((entry (%compile-effective-function gf (list 'lambda '(%effective-context)
-                 (%effective-keyword-form gf methods (%expand-effective-form gf form))))))
-          ;; Public callers still supply one proper Lisp argument list. The
-          ;; runtime's private entry supplies an opaque owned-packet context.
-          (%%structure-function entry gf entry 19)))))
+    (if function
+        (let ((keys (%effective-keywords gf methods)))
+          (if keys
+              (%%structure-function (lambda (args) (declare (ignore args)) nil)
+                gf (cons function keys) 21)
+              function))
+        (let* ((adapters (list nil))
+               (body (%expand-effective-form gf form nil adapters))
+               (keys (%effective-keywords gf methods))
+               (sequence (unless %booting (%effective-sequence body (car adapters)))))
+          (if sequence
+              (%%structure-function #'identity keys sequence 25)
+              (let ((entry (%compile-effective-function gf (list 'lambda '(%effective-context) body))))
+                (%%structure-function entry keys entry 19)))))))
 
 (defun %dispatch-protocol-generic-p (gf)
   ;; A live hook cannot invoke itself through the MOP. A held original
@@ -1366,7 +1389,7 @@
         (unless (%native-selection-current-p observation gf args discriminator version token slot-token)
           (return-from %invoke-effective (%dispatch-generic gf args)))
         (if context (%apply-effective function context) (funcall function args)))))
-(defun %expand-effective-form (gf form &optional enclosing)
+(defun %expand-effective-form (gf form &optional enclosing adapters)
   (unless (consp form) (return-from %expand-effective-form form))
   (when (%member form enclosing) (error "Circular effective method form."))
   (let ((parts (%copy-checked-spine form "effective method form"))
@@ -1382,8 +1405,9 @@
                                  (t (%%structure-function #'identity gf method 24)))))
              (miricl-compiler::compiler-statistic :optimization/effective-call-method
                (cond (next :nonempty) ((cddr parts) :empty) (t :omitted)))
+             (when adapters (push adapter (car adapters)))
              (list 'funcall (%quote adapter) '%effective-context)))
-          (t (mapcar (lambda (part) (%expand-effective-form gf part enclosing)) parts)))))
+          (t (mapcar (lambda (part) (%expand-effective-form gf part enclosing adapters)) parts)))))
 (defun %effective-method-object (gf method enclosing)
   (cond ((and (= (%%tag method) 23) (%instancep method (find-class 'method))) method)
         ((and (consp method) (eq (car method) 'make-method)
@@ -1409,6 +1433,19 @@
               (%%structure-function function gf (list (car tail) (cdr tail) continuation) 9)
               (%%structure-function function gf (car tail) 8)))))
     (%%structure-function function gf (list method next continuation) 9)))
+
+(defun %public-method-call (gf method body arguments next-methods)
+  (let* ((gf (or (%get method :generic-function) gf))
+         (arguments (%copy-checked-spine arguments "method arguments"))
+         (next (%copy-checked-spine next-methods "method-function next-method list"))
+         (class (find-class 'method)))
+    (dolist (item next)
+      (unless (and (= (%%tag item) 23) (%instancep item class))
+        (error 'type-error :datum item :expected-type 'method)))
+    (let ((continuation (when next
+                          (if (cdr next) (%primary-effective #'identity gf (car next) (cdr next))
+                              (%%structure-function #'identity gf (car next) 8)))))
+      (apply body (list gf method next (copy-list arguments) continuation) arguments))))
 (defun compute-discriminating-function (gf)
   (%%generic-discriminator gf (lambda (args) (%invoke-effective gf args))))
 (defun %dispatch-generic (gf args)
@@ -1485,6 +1522,33 @@
         (push param result)))
     (reverse result)))
 
+(defun %bound-method-layout (ll)
+  ;; A short positional worker receives the complete set of bound variables.
+  ;; Literal initforms need no separate lexical evaluation. Leave other
+  ;; initializations, supplied-p variables, REST and AUX to ordinary lowering.
+  (let ((mode nil) (required 0) (variables nil) (suffix nil))
+    (dolist (item ll)
+      (cond ((or (eq item '&optional) (eq item '&key))
+             (when mode (return-from %bound-method-layout nil))
+             (setq mode item))
+            ((eq item '&allow-other-keys))
+            ((%member item lambda-list-keywords) (return-from %bound-method-layout nil))
+            ((not mode) (incf required) (push item variables))
+            (t
+             (let* ((spec (if (consp item) item (list item)))
+                    (head (car spec)) (default (cadr spec)))
+               (when (or (cddr spec)
+                         (not (or (null default) (eq default t) (keywordp default)
+                                  (numberp default) (characterp default))))
+                 (return-from %bound-method-layout nil))
+               (if (eq mode '&key)
+                   (progn (push (cadr head) variables) (push (car head) suffix))
+                   (progn (push head variables) (push nil suffix)))
+               (push default suffix)))))
+    (when (and mode variables (<= (length variables) 3))
+      (values (coerce (list* required (eq mode '&key) (reverse suffix)) 'simple-vector)
+              (reverse variables)))))
+
 (defun %expand-method (args)
   (let ((name (pop args)) (qualifiers nil) (params nil) (ll nil) (specializers nil) (body nil)
         (context (gensym)) (declarations nil) (doc nil) (scanning t) (expansion nil) (call-ll nil)
@@ -1510,27 +1574,25 @@
             ((and (not doc) (cdr body) (stringp (car body))) (setq doc (pop body)))
             (t (setq scanning nil))))
     (setq plain-body (cons 'block (cons (if (symbolp name) name (cadr name)) body)))
-    ;; Every method receives its lexical next-method context explicitly.
-    ;; Lambda-list lowering handles optional, rest, keyword and AUX bindings
-    ;; once, without constructing an inner closure on every invocation.
     (let ((function (gensym)))
-      (setq expansion
-          (list 'let (list (list function
-                  (list* 'lambda (cons context call-ll)
-                    (append (reverse declarations)
-                      (list (list* 'flet
-                              (list (list 'call-next-method '(&rest %next-arguments)
-                                      (list '%call-next context '%next-arguments))
-                                    (list 'next-method-p nil
-                                      (list 'not (list 'not (list '%nth 4 context)))))
-                              (append (reverse declarations) (list plain-body))))))))
-            (list '%ensure-method (%quote name) (%quote (reverse qualifiers)) (%quote ll)
-              (cons 'list (reverse specializers))
-              (list '%%structure-function
-                (list 'lambda '(%method-arguments %next-methods)
-                  (list 'declare (list 'ignore '%next-methods))
-                  (list 'apply function '%next-context '%method-arguments))
-                nil function 18) (%quote canonical-ll)))))
+      (multiple-value-bind (layout variables) (%bound-method-layout canonical-ll)
+        (let ((worker (list* 'lambda (cons context (if layout variables call-ll))
+                        (append (reverse declarations)
+                          (list (list* 'flet
+                                  (list (list 'call-next-method '(&rest %next-arguments)
+                                          (list '%call-next context '%next-arguments))
+                                        (list 'next-method-p nil
+                                          (list 'not (list 'not (list '%nth 4 context)))))
+                                  (append (reverse declarations) (list plain-body))))))))
+          ;; The positional closure is the body of this callable. Both public
+          ;; method invocation and prepared combinations use its same binder.
+          (setq expansion
+            (list 'let (list (list function
+                          (if layout (list '%%structure-function '(function identity) (%quote layout) worker 26)
+                              worker)))
+              (list '%ensure-method (%quote name) (%quote (reverse qualifiers)) (%quote ll)
+                (cons 'list (reverse specializers))
+                function (%quote canonical-ll) t))))))
     (if doc
         (let ((method (gensym)))
           (list 'let (list (list method expansion))
