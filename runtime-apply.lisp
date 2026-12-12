@@ -468,6 +468,163 @@
       (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
+(define-runtime-function $checked-numeric-layout
+    (($value :nullable-object) ($limit i32)) (:nullable-object)
+  (:locals ($kind i32) ($child-limit i32) ($object (ref $obj)))
+  ;; A valid Lisp header can still contain invalid numeric fields. A complex
+  ;; number contains reals, and a ratio contains integers, so descending the
+  ;; tower checks all component shapes and rejects cycles at bounded depth.
+  ;; At the outer level the operation supplies its own ordinary type error.
+  #@(if (ref.test (ref i31) (local.get $value)) (then (return (local.get $value))))
+  #@(local.set $kind (call $tag (local.get $value)))
+  #@(if (i32.lt_u (local.get $limit) (i32.const 5))
+    (then ,(wat-fail-when #@(i32.ge_u (i32.sub (local.get $kind) (i32.const 1))
+      (local.get $limit)) :malformed-form)))
+  #@(if (i32.or (ref.test (ref $fixnum) (local.get $value)) (i32.eq (local.get $kind) (i32.const 1)))
+    (then (call $check-integer-layout (local.get $value) (i32.const 1)) (return (local.get $value))))
+  #@(if (i32.or (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (local.get $kind) (i32.const 5)))
+    (then
+      (local.set $object (ref.cast (ref $obj) (local.get $value)))
+      (local.set $child-limit (select (i32.const 1) (i32.const 4) (i32.eq (local.get $kind) (i32.const 2))))
+      (drop (call $checked-numeric-layout (struct.get $obj $a (local.get $object)) (local.get $child-limit)))
+      (drop (call $checked-numeric-layout (struct.get $obj $b (local.get $object)) (local.get $child-limit)))
+      (if (i32.eq (local.get $kind) (i32.const 2))
+        (then ,(wat-fail-when #@(i32.le_s (call $value-n (struct.get $obj $b (local.get $object)))
+          (i32.const 0)) :malformed-form)))))
+  #@(local.get $value))
+
+(define-runtime-function $packet-arithmetic
+    (($op i32) ($packet (ref $objects)) ($count i32)) (:object)
+  (:locals ($index i32) ($value :nullable-object) ($result :nullable-object)
+           ($word i64) ($term i64) ($next i64))
+  ;; APPLY owns the named frame and all slots. Keep an exact scalar prefix
+  ;; until the first step needing the numeric tower. No operand is applied
+  ;; twice, including when a later argument introduces float contagion.
+  #@(block $general
+    (block $scalar-miss
+      (if (i32.and (local.get $op) (i32.const 1))
+        (then
+          ,(wat-arity 1 2147483647 #@(local.get $count))
+          (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))
+          (local.set $index (i32.const 1))
+          (if (i32.eq (local.get $count) (i32.const 1))
+            (then
+              (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
+              (if (i32.eq (local.get $op) (i32.const 1))
+                (then (return_call $negate-number (ref.as_non_null (local.get $result)))))
+              (return_call $op (local.get $op) (ref.i31 (i32.const 1)) (local.get $result))))
+          (block $decoded
+            (block $initial-miss
+              ,(wat-decode-scalar-integer '$value '$word '$initial-miss)
+              (br $decoded))
+            (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
+            (br $general)))
+        (else
+          ;; The identities must also take part in the first noninteger step.
+          (local.set $word (i64.extend_i32_u (i32.eq (local.get $op) (i32.const 2))))))
+      (loop $scalar
+        (if (i32.eq (local.get $index) (local.get $count))
+          (then (return_call $int64 (local.get $word))))
+        (local.set $value (array.get $objects (local.get $packet) (local.get $index)))
+        ,(wat-decode-scalar-integer '$value '$term '$scalar-miss)
+        (if (i32.lt_u (local.get $op) (i32.const 2))
+          (then
+            (local.set $next (if (result i64) (local.get $op)
+              (then (i64.sub (local.get $word) (local.get $term)))
+              (else (i64.add (local.get $word) (local.get $term)))))
+            ;; On overflow the prefix and result have different signs.
+            ;; The term shares the prefix sign for + and the result sign for -.
+            (br_if $scalar-miss (i64.lt_s
+              (i64.and (i64.xor (local.get $word) (local.get $next))
+                (i64.xor (local.get $term) (select (local.get $word) (local.get $next) (local.get $op))))
+              (i64.const 0))))
+          (else (if (i32.eq (local.get $op) (i32.const 2))
+            (then
+              ;; Two signed 32-bit factors always fit. IMUL handles wider factors.
+              (br_if $scalar-miss (i32.eqz (i32.and
+                (i64.eq (local.get $word) (i64.extend_i32_s (i32.wrap_i64 (local.get $word))))
+                (i64.eq (local.get $term) (i64.extend_i32_s (i32.wrap_i64 (local.get $term)))))))
+              (local.set $next (i64.mul (local.get $word) (local.get $term))))
+            (else
+              ;; MIN-I64 needs an unsigned magnitude in the general quotient
+              ;; and may enter its limb worker, even for an exact division.
+              (br_if $scalar-miss (i32.or (i64.eqz (local.get $term))
+                (i32.or (i64.eq (local.get $word) (i64.const -9223372036854775808))
+                        (i64.eq (local.get $term) (i64.const -9223372036854775808)))))
+              (br_if $scalar-miss (i64.ne (i64.rem_s (local.get $word) (local.get $term)) (i64.const 0)))
+              (local.set $next (i64.div_s (local.get $word) (local.get $term)))))))
+        (local.set $word (local.get $next))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $scalar)))
+    (local.set $result (call $int64 (local.get $word))))
+  #@(loop $next-operand
+    (local.set $result (call $op (local.get $op) (local.get $result)
+      (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index)) (i32.const 5))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (br_if $next-operand (i32.lt_u (local.get $index) (local.get $count))))
+  #@(ref.as_non_null (local.get $result)))
+
+(defun wat-numeric-relation-tag (value)
+  ;; Equality accepts complex operands. Ordering and extrema require reals.
+  `(if (result i32) (local.get $numeric-equality)
+     (then (call $number-tag (local.get ,value)))
+     (else (call $real-tag (local.get ,value)))))
+
+(define-runtime-function $numeric-pair-test
+    (($id i32) ($a :nullable-object) ($b :nullable-object) ($tag-a i32) ($tag-b i32)) (i32)
+  (:locals ($cmp i32))
+  (wat-symbol-branch '(local.get $id) '(= /=)
+    (wat-fragment #@(return (i32.xor
+      (call $numeric-equal-tagged (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))
+        (local.get $tag-a) (local.get $tag-b))
+      (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=)))))))
+  #@(local.set $cmp (call $compare-reals-tagged
+    (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $tag-a) (local.get $tag-b)))
+  ;; MIN and MAX replace the selected operand only on strict improvement.
+  (wat-symbol-case #@(local.get $id)
+    ((< max) #@(return (i32.lt_s (local.get $cmp) (i32.const 0))))
+    ((> min) #@(return (i32.gt_s (local.get $cmp) (i32.const 0))))
+    (<= #@(return (i32.le_s (local.get $cmp) (i32.const 0)))))
+  #@(i32.ge_s (local.get $cmp) (i32.const 0)))
+
+(define-runtime-function $packet-comparison
+    (($id i32) ($packet (ref $objects)) ($count i32)) (:nullable-object)
+  (:locals ($index i32) ($other i32) ($distinct i32) ($numeric-equality i32) ($extreme i32)
+           ($test i32) ($pair i32) ($tag-a i32) ($tag-b i32)
+           ($selected :nullable-object) ($value :nullable-object))
+  (wat-arity 1 2147483647 #@(local.get $count))
+  #@(local.set $distinct (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
+  #@(local.set $numeric-equality (i32.or (local.get $distinct)
+    (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '=)))))
+  (wat-symbol-branch '(local.get $id) '(max min) (wat-fragment #@(local.set $extreme (i32.const 1))))
+  #@(local.set $selected (call $checked-numeric-layout (array.get $objects (local.get $packet) (i32.const 0))
+    (i32.const 5)))
+  #@(local.set $tag-a ,(wat-numeric-relation-tag '$selected))
+  #@(local.set $index (i32.const 1))
+  #@(local.set $test (i32.const 1))
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $index) (local.get $count)))
+    (local.set $value (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index))
+      (i32.const 5)))
+    (local.set $tag-b ,(wat-numeric-relation-tag '$value))
+    (local.set $other (i32.const 0))
+    (loop $compare
+      (if (local.get $distinct)
+        (then
+          (local.set $selected (array.get $objects (local.get $packet) (local.get $other)))
+          (local.set $tag-a (call $number-tag (local.get $selected)))))
+      (local.set $pair (call $numeric-pair-test (local.get $id) (local.get $selected) (local.get $value)
+        (local.get $tag-a) (local.get $tag-b)))
+      (local.set $test (i32.and (local.get $test) (local.get $pair)))
+      ;; /= requires every pair, including nonadjacent operands.
+      (local.set $other (i32.add (local.get $other) (i32.const 1)))
+      (br_if $compare (i32.and (local.get $distinct) (i32.lt_u (local.get $other) (local.get $index)))))
+    (if (i32.or (i32.eqz (local.get $extreme)) (local.get $pair))
+      (then (local.set $selected (local.get $value)) (local.set $tag-a (local.get $tag-b))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
+  #@(if (local.get $extreme) (then (return (local.get $selected))))
+  #@(call $bool (local.get $test)))
+
 (define-runtime-function $apply1
     (($name :nullable-object) ($args :nullable-object))
     (:nullable-object)
@@ -475,7 +632,7 @@
            ($n i32)
            ($op i32)
            ($cmp i32)
-           ($tag-a i32) ($tag-b i32)
+           ($tag-a i32) ($numeric-equality i32)
            ($a :nullable-object)
            ($b :nullable-object)
            ($result :nullable-object)
@@ -487,7 +644,7 @@
            ($power :object)
            ($r :object)
            ($negative i32)
-           ($bit-packet (ref $objects)) ($bit-operation i32) ($bit-count i32)
+           ($packet (ref $objects)) ($bit-operation i32) ($bit-count i32)
            ($bit-index i32) ($bit-value :nullable-object) ($bit-word i64) ($bit-next i64))
   #@(if (call $symbolp (local.get $name))
       (then (local.set $name (call $fdefinition (local.get $name)))))
@@ -528,6 +685,19 @@
   #@(if (ref.test (ref $objects) (local.get $args))
     (then
       ,(wat-integer-branch '(local.get $code)
+        (mapcar (lambda (name) (1+ (runtime-symbol-id name))) (numeric-packet-functions))
+        (wat-fragment #@(block $miss
+          (br_if $miss (global.get $debug-evaluating))
+          (local.set $packet (ref.cast (ref $objects) (local.get $args)))
+          (br_if $miss (i32.gt_u (local.tee $n (array.len (local.get $packet))) (i32.const 8)))
+          (local.set $id (i32.sub (local.get $code) (i32.const 1)))
+          (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects
+            (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+          (if (i32.le_u (local.tee $op (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id '+))))
+                        (i32.const 3))
+            (then (return_call $packet-arithmetic (local.get $op) (local.get $packet) (local.get $n))))
+          (return_call $packet-comparison (local.get $id) (local.get $packet) (local.get $n)))))
+      ,(wat-integer-branch '(local.get $code)
         (append (fixed-array-codes nil) (fixed-array-codes t))
         (wat-fragment #@(block $array-miss
           (call $array-packet-result (local.get $name) (local.get $code)
@@ -542,10 +712,10 @@
             (i32.sub (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'logand)))))
             (i32.const ,(1- (length *variadic-integer-bit-operations*)))))
         (br_if $bit-packet-miss (global.get $debug-evaluating))
-        (local.set $bit-packet (ref.cast (ref $objects) (local.get $args)))
+        (local.set $packet (ref.cast (ref $objects) (local.get $args)))
         ;; Bound the fold to four through eight slots, with no guest calls or polls.
         (br_if $bit-packet-miss
-          (i32.gt_u (i32.sub (local.tee $bit-count (array.len (local.get $bit-packet)))
+          (i32.gt_u (i32.sub (local.tee $bit-count (array.len (local.get $packet)))
             (i32.const 4)) (i32.const 4)))
         (br_if $bit-packet-miss (i32.eqz (ref.eq (local.get $name)
           (array.get $objects (global.get $canonical-builtin-functions)
@@ -554,13 +724,13 @@
           '(local.get $bit-operation) *variadic-integer-bit-operations*))
         ;; Check every slot in order, even after an absorbing value. A decoding
         ;; miss leaves the original arguments and values for normal dispatch.
-        (local.set $bit-value (array.get $objects (local.get $bit-packet) (i32.const 0)))
+        (local.set $bit-value (array.get $objects (local.get $packet) (i32.const 0)))
         ,(wat-decode-scalar-integer '$bit-value '$bit-word '$bit-packet-miss)
         (local.set $bit-index (i32.const 1))
         (block $bit-packet-done
           (loop $bit-packet-next
             (br_if $bit-packet-done (i32.eq (local.get $bit-index) (local.get $bit-count)))
-            (local.set $bit-value (array.get $objects (local.get $bit-packet) (local.get $bit-index)))
+            (local.set $bit-value (array.get $objects (local.get $packet) (local.get $bit-index)))
             ,(wat-decode-scalar-integer '$bit-value '$bit-next '$bit-packet-miss)
             (local.set $bit-word (call $boole64-word (local.get $bit-operation)
               (local.get $bit-word) (local.get $bit-next)))
@@ -702,35 +872,19 @@
                (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
       (then
         ,(wat-arity 1 2147483647 #@(local.get $n))
+        (local.set $numeric-equality (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '=)))
+          (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=)))))
         (local.set $op (i32.const 1))
         (block $done (loop $next
           (br_if $done (ref.is_null (local.get $args)))
           (local.set $a (call $car (local.get $args)))
-          (if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '=)))
-                      (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
-              (then (local.set $tag-a (call $number-tag (local.get $a))))
-              (else (local.set $tag-a (call $real-tag (local.get $a)))))
+          (local.set $tag-a ,(wat-numeric-relation-tag '$a))
           (local.set $scan (call $cdr (local.get $args)))
           (block $scan-done (loop $pair
             (br_if $scan-done (ref.is_null (local.get $scan)))
             (local.set $b (call $car (local.get $scan)))
-            (if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '=)))
-                        (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
-                (then (local.set $tag-b (call $number-tag (local.get $b)))
-                      (local.set $cmp (call $numeric-equal-tagged
-                        (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))
-                        (local.get $tag-a) (local.get $tag-b)))
-                      (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/=)))
-                          (then (local.set $cmp (i32.eqz (local.get $cmp))))))
-                (else (local.set $tag-b (call $real-tag (local.get $b)))
-                  (local.set $cmp (call $compare-reals-tagged
-                    (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))
-                    (local.get $tag-a) (local.get $tag-b)))
-                  (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '<))) (then (local.set $cmp (i32.lt_s (local.get $cmp) (i32.const 0)))))
-                  (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '>))) (then (local.set $cmp (i32.gt_s (local.get $cmp) (i32.const 0)))))
-                  (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '<=))) (then (local.set $cmp (i32.le_s (local.get $cmp) (i32.const 0)))))
-                  (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '>=))) (then (local.set $cmp (i32.ge_s (local.get $cmp) (i32.const 0)))))))
-            (local.set $op (i32.and (local.get $op) (local.get $cmp)))
+            (local.set $op (i32.and (local.get $op) (call $numeric-pair-test
+              (local.get $id) (local.get $a) (local.get $b) (local.get $tag-a) ,(wat-numeric-relation-tag '$b))))
             (if (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id '/=))) (then (br $scan-done)))
             (local.set $scan (call $cdr (local.get $scan))) (br $pair)))
           (local.set $args (call $cdr (local.get $args))) (br $next)))
@@ -869,4 +1023,4 @@
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
   ($native-short-apply-tail-p) ($native-prefixed-apply-ready)
-  ($array-packet-result) ($apply1))
+  ($array-packet-result) ($checked-numeric-layout) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison) ($apply1))

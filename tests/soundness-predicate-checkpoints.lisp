@@ -42,6 +42,17 @@
              (,operation ,operand)
              (values delivered nil :tail))
           1073741825 (list count nil :tail)))
+      ;; A pending interrupt can run inside either short arithmetic call. The
+      ;; control observes the same last operand before any function application.
+      (loop for (operand call input expected) in
+          '((value last 5 (5 0)) (value (+ 7 11 last) 5 (23 :inside))
+            (5 (funcall value 1 2 3 4 last) - (-13 :inside)))
+        always (check-worker
+                 `(let* ((last (progn (queue arm (lambda () (setq delivered :inside))) ,operand))
+                         (result ,call))
+                    (declare (ignorable last))
+                    (values result delivered))
+                 (if (symbolp input) (symbol-function input) input) expected))
       ;; Untyped operands exercise immediate hits and numeric fallbacks.
       ;; Each operation delivers its pending interrupts before either branch.
       (loop for (operation value count selected) in

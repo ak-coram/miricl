@@ -1175,7 +1175,31 @@
 ;; and checked fixed object adapters. Selector conversion retains the same
 ;; SEQUENCE-INDEX boundary in both calling conventions.
 (defun list-primitive-entries ()
-  '((%check-keys 3 $check-keywords-native (0 1 (:truth 2)))
+  (append
+    '((%%output-string-expander 2 $output-string-expansion (0))
+      (%%input-string-expander 2 $input-string-expansion (0))
+      (%%allocate-method 3 $clos-allocate-method (0 1 2))
+      (%%standard-default-initargs 2 $standard-default-initargs (0 1))
+      (%%make-hash-table 1 $make-scratch-hash-table (0))
+      (%%named-class 1 $named-class (0))
+      (%%subtypep-integers 2 $numeric-subtypep (0 1 (:null)))
+      (%%derived-type 4 $derived-type-operation ((:natural 0) 1 2 3))
+      (%%string-stream 3 $string-stream-operation ((:natural 0) 1 2))
+      (%%write-object 3 $write-object-native (0 1 (:truth 2)))
+      (%cell 2 $property-cell (0 1))
+      (%classp 1 $class-metaobject-flag (0))
+      (%%condition-info 1 $condition-class (0))
+      (%%eval 1 $evaluate-in-environment (0 (:null)))
+      (%%apply 2 $apply (0 1))
+      (%%generic-info 1 $instance-slot-storage (0))
+      (%%reader-dispatch-sub 4 $read-input-action
+        (0 (:constant 1) (:constant 1) (:true) (:null) (:index 1 256) (:character 2) 3)))
+    (loop for (code name) in '((34 %%reader-string) (35 %%reader-dispatch) (39 %%reader-quote)
+                              (40 %%reader-list) (41 %%reader-close) (44 %%reader-comma)
+                              (59 %%reader-comment) (96 %%reader-backquote)) collect
+      `(,name 2 $read-input-action
+        (0 (:constant 1) (:constant 1) (:true) (:null) (:constant ,code) (:character 1) (:null))))
+    '((%check-keys 3 $check-keywords-native (0 1 (:truth 2)))
         (%%list-copy 2 $copy-spine (0 (:index 1)))
         (%%make-list 2 $make-list-native (0 1))
         (%%pairlis 3 $pairlis-native (0 1 2))
@@ -1301,14 +1325,18 @@
         (%%optimize-debug-level 2 $optimize-debug-level (0 1))
         (%%compiler-list-length 2 $checked-compiler-list-length (0 1))
         (%%clos-list-snapshot 2 $clos-list-snapshot (0 (:truth 1)))
-        (%%nth 2 $public-nth-cl (0 1))))
+        (%%nth 2 $public-nth-cl (0 1)))))
 
 (defun list-primitive-operand-wat (operand argument)
   (if (integerp operand) (funcall argument operand)
       (ecase (car operand)
         (:null '(ref.null eq))
+        (:true '(call $symbol (i32.const 1)))
         (:constant `(i32.const ,(second operand)))
-        (:index `(call $sequence-index ,(funcall argument (second operand))))
+        (:index (let ((value `(call $sequence-index ,(funcall argument (second operand)))))
+                  (if (third operand) `(i32.add (i32.const ,(third operand)) ,value) value)))
+        (:natural `(call $natural-count ,(funcall argument (second operand))))
+        (:character `(call $character-code ,(funcall argument (second operand))))
         (:truth `(i32.eqz (ref.is_null ,(funcall argument (second operand))))))))
 
 (defun list-primitive-fixed-call-wat (name arguments)
@@ -1321,6 +1349,51 @@
                   (list-primitive-operand-wat operand
                     (lambda (index) `(local.get ,(nth index arguments)))))
                 operands)))))
+
+(defun short-primitive-entries ()
+  ;; Sealed kernel imports cover a few additional bootstrap operations. Keep
+  ;; that registry independent of the public, checked calling convention.
+  (let ((entries (remove-if (lambda (entry) (> (second entry) 4))
+                            (list-primitive-entries))))
+    (append entries
+      (loop for (name arity target) in (native-fixed-primitive-entries)
+            unless (assoc name entries) collect
+              (list name arity target (loop for i below arity collect i))))))
+
+(defun primitive-live-list-reads-p (entry)
+  ;; A checked conversion may service or call Lisp before a subsequent
+  ;; operand read. Preserve those read points on a caller-owned APPLY list.
+  (loop for (operand . later) on (fourth entry)
+        thereis (and (consp operand) (member (car operand) '(:index :natural :character))
+                     (some (lambda (item) (or (integerp item)
+                              (member (car item) '(:index :natural :character :truth)))) later))))
+
+(define-runtime-function $short-primitive-layout (($op i32)) (i32)
+  ;; Low three bits carry the arity. Bit 3 keeps a list caller on its
+  ;; interleaved read/conversion adapter. Unsupported operations return -1.
+  (let ((layouts (loop for entry in (short-primitive-entries) collect
+                   (cons (clos-primitive-op (first entry))
+                         (+ (second entry) (if (primitive-live-list-reads-p entry) 8 0))))))
+    (wat-integer-dispatch '(local.get $op)
+      (loop for layout in (remove-duplicates (mapcar #'cdr layouts)) collect
+        (cons (loop for (op . value) in layouts when (= value layout) collect op)
+              (wat-fragment #@(return (i32.const ,layout)))))))
+  #@(i32.const -1))
+
+;; Only callers which established the exact arity of OP enter here. The
+;; operand recipes are shared with the public argument-list convention.
+(define-runtime-function $short-primitive-invoke
+    (($op i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object)) (:nullable-object)
+  (wat-integer-dispatch '(local.get $op)
+    (loop for (name nil function operands) in (short-primitive-entries) collect
+      (cons (list (clos-primitive-op name))
+        (wat-fragment (wat-string
+          `(return_call ,function
+             ,@(loop for operand in operands collect
+                 (list-primitive-operand-wat operand
+                   (lambda (index) `(local.get ,(nth index '($a $b $c $d))))))))))))
+  #@(unreachable))
 
 (define-runtime-function $list-copy-fixed
     (($x :nullable-object) ($mode :nullable-object)) (:nullable-object)
@@ -1339,38 +1412,47 @@
   (list-primitive-fixed-call-wat '%%slot-value '($object $name)))
 
 (define-runtime-function $list-primitive (($op i32) ($args :nullable-object)) (:nullable-object)
+  (:locals ($arity i32) ($cell (ref $cons)) ($a :nullable-object)
+           ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
+  #@(local.set $arity (call $short-primitive-layout (local.get $op)))
+  #@(if (i32.lt_u (local.get $arity) (i32.const 5))
+    (then
+      ;; LENGTH validates the entire original list, including dotted tails and
+      ;; cycles. No service occurs between this proof and the bounded reads.
+      ,(wat-fail-when #@(i32.ne (call $length (local.get $args)) (local.get $arity)) :wrong-arity)
+      (block $read
+        ,@(loop for arg in '($a $b $c $d) append
+            `((local.set $cell (ref.cast (ref $cons) (local.get $args)))
+              (local.set ,arg (struct.get $cons $car (local.get $cell)))
+              ,@(unless (eq arg '$d)
+                  '((local.set $args (struct.get $cons $cdr (local.get $cell)))
+                    (br_if $read (ref.is_null (local.get $args))))))))
+      (return_call $short-primitive-invoke (local.get $op)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%proclaim-variable)))
     (then ,(wat-arity 1)
       (call $check-variable (call $car (local.get $args)))
       (call $proclaim-special (call $car (local.get $args)))
       (return (ref.null eq))))
-  #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%reader-dispatch-sub)))
-    (then ,(wat-arity 4)
-      (return (call $read-input-action ,(list-operation-argument 0) (i32.const 1) (i32.const 1)
-        (call $symbol (i32.const 1)) (ref.null eq)
-        (i32.add (i32.const 256) (call $sequence-index ,(list-operation-argument 1)))
-        (call $character-code ,(list-operation-argument 2)) ,(list-operation-argument 3)))))
-  (runtime-wat-forms
-    (loop for (code name) in '((34 %%reader-string) (35 %%reader-dispatch) (39 %%reader-quote)
-                              (40 %%reader-list) (41 %%reader-close) (44 %%reader-comma)
-                              (59 %%reader-comment) (96 %%reader-backquote)) collect
-      `(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op name)))
-        (then ,(wat-arity 2)
-          (return (call $read-input-action ,(list-operation-argument 0) (i32.const 1) (i32.const 1)
-            (call $symbol (i32.const 1)) (ref.null eq) (i32.const ,code)
-            (call $character-code ,(list-operation-argument 1)) (ref.null eq)))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%sequence-construction)))
     (then (return (call $sequence-construction-primitive (local.get $args)))))
   ;; Share the existing compact integer dispatcher with symbol cases. Each
   ;; adapter retains its checked boundary and evaluates its arguments in order.
   (wat-integer-dispatch (runtime-wat-sequence #@(local.get $op))
-    (loop for (name arity function arguments) in
-      (list-primitive-entries)
+    (loop for entry in (list-primitive-entries) for (name arity function arguments) = entry
+      when (or (> arity 4) (primitive-live-list-reads-p entry))
       collect (cons (list (clos-primitive-op name))
         (runtime-wat-sequence (wat-arity arity)
+          ;; These CLOS operations load their second argument before the
+          ;; selector conversion, then read the remaining list after it.
+          (if (member name '(%%derived-type %%string-stream))
+              #@(local.set $b ,(list-operation-argument 1)) "")
           (wat-string `(return (call ,function
             ,@(mapcar (lambda (argument)
-                        (list-primitive-operand-wat argument #'list-operation-argument))
+                        (list-primitive-operand-wat argument
+                          (lambda (i)
+                            (if (and (= i 1) (member name '(%%derived-type %%string-stream)))
+                                '(local.get $b) (list-operation-argument i)))))
                       arguments))))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%storage-state)))
     (then ,(wat-arity 0)
@@ -1401,5 +1483,6 @@
   ($butlast-native)
   ($copy-before-tail) ($tail-member-p) ($tail-difference)
   ($list-length-native) ($public-list-length) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($mapping-scalar-kind) ($mapping-scalar-unary) ($mapping-scalar-binary) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($try-packed-map) ($map-sequences-native) ($mapping-apply) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
+  ($short-primitive-layout) ($short-primitive-invoke)
   ($sequence-character-kind) ($sequence-character-needle) ($simple-predicate-value) ($sequence-key-value) ($sequence-item-match)
   ($search-list-cl) ($canonical-list-search) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-set-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))

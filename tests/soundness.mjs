@@ -41,10 +41,10 @@ try {
   check('(soundness-constructor-callback::check-shared-arguments)');
   check('(soundness-constructor-callback::check-compiled-sites)');
   check('(soundness-constructor-callback::check-compiled-site-arities)');
-  const coreFields = object => {
-    const type = vm.vm['core-object-type'](object);
-    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
-    return {type, signature: reader.split(':')[2], values: vm.vm[reader](object)};
+  const coreFields = (object, runtime = vm) => {
+    const type = runtime.vm['core-object-type'](object);
+    const reader = Object.keys(runtime.vm).find(name => name.startsWith(`core-read:${type}:`));
+    return {type, signature: reader.split(':')[2], values: runtime.vm[reader](object)};
   };
   {
     const warm = '(soundness-constructor-callback::warm-constant-slot)';
@@ -151,6 +151,29 @@ try {
         await fs.readFile(new URL('./soundness-dispatch-working-set.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
         (load "/soundness-dispatch-working-set.lisp"))`, {eof: true}).output, 'T\n');
+      {
+        const fixture = lispFunction(generated, "#'soundness-dispatch-working-set::deferred-read-fixture");
+        const values = list => generated.javascript.list(list, value => value);
+        const [generic, methodFunction, left, right] = values(generated.vm['native-call0'](fixture));
+        // Change just the packet-adapter hint on this method's lexical body.
+        // Both positional calls must still supply the context captured by NEXT.
+        const body = coreFields(methodFunction, generated).values[8];
+        const checkNext = () => {
+          for (const invoke of ['native-call2', 'native-tail-call2']) {
+            const next = generated.vm[invoke](generic, left, right);
+            const result = values(generated.vm['native-call'](null, next, null));
+            assert.equal(result.length, 2);
+            assert.equal(result[0], left);
+            assert.equal(result[1], right);
+          }
+        };
+        checkNext();
+        try {
+          generated.vm['native-set-argument-usage'](body, 0);
+          checkNext();
+        } finally {generated.vm['native-set-argument-usage'](body, 7);}
+        checkNext();
+      }
       await generated.mountFile('/soundness-dispatch-scan.lisp',
         await fs.readFile(new URL('./soundness-dispatch-scan.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
@@ -5384,6 +5407,8 @@ try {
   assert.equal((await vm.evaluateAsync(bitwiseCheckpoints, {eof: true})).output, 'T\n', 'typed bitwise checkpoints');
   const consMutationCheckpoints = await fs.readFile(new URL('./soundness-cons-mutation-checkpoints.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(consMutationCheckpoints, {eof: true})).output, 'T\n', 'cons mutation checkpoints');
+  const heldPrimitive = await fs.readFile(new URL('./soundness-held-primitive-checkpoints.lisp', import.meta.url), 'utf8');
+  assert.equal((await vm.evaluateAsync(heldPrimitive, {eof: true})).output, 'T\n', 'held primitive observes both entry interrupts');
   const consObservations = await fs.readFile(new URL('./soundness-cons-observations.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(consObservations, {eof: true})).output, 'T\n', 'live cons observations and control flow');
   const maskJoin = await fs.readFile(new URL('./soundness-mask-checkpoint-join.lisp', import.meta.url), 'utf8');

@@ -1309,7 +1309,7 @@
   (:locals ($object :nullable-object) ($class :nullable-object) ($layout :nullable-object)
            ($slot :nullable-object) ($name :nullable-object) ($scan :nullable-object)
            ($entry :nullable-object) ($cell :nullable-object) ($token :nullable-object)
-           ($plan (ref $objects)) ($writer i32) ($offset i32) ($found i32))
+           ($plan (ref $objects)) ($accessor (ref $obj)) ($writer i32) ($offset i32) ($found i32))
   #@(local.set $token (global.get $slot-access-token))
   #@(local.set $writer (i32.eq (struct.get $direct-function $mode (local.get $body)) (i32.const 12)))
   #@(local.set $object (if (result (ref null eq)) (local.get $writer)
@@ -1352,8 +1352,15 @@
   #@(array.set $objects (local.get $plan) (i32.const 5) ,(clos-default-get #@(local.get $slot) :type))
   #@(array.set $objects (local.get $plan) (i32.const 6) (local.get $cell))
   #@(array.set $objects (local.get $plan) (i32.const 7) (local.get $slot))
-  #@(call $direct-function (local.get $function) (local.get $gf) (local.get $plan)
-    (i32.add (i32.const 15) (local.get $writer))))
+  #@(local.set $accessor (ref.cast (ref $direct-function)
+    (call $direct-function (local.get $function) (local.get $gf) (local.get $plan)
+      (i32.add (i32.const 15) (local.get $writer)))))
+  ;; Only an instance accessor produced by this protocol check may perform
+  ;; a dense operation outside its frame. Eviction or restore costs a miss.
+  #@(if (ref.is_null (local.get $cell))
+    (then (array.set $objects (global.get $dense-accessor-owners)
+      ,(dense-accessor-owner-index-wat '$accessor) (local.get $accessor))))
+  #@(local.get $accessor))
 
 (define-runtime-function $specialized-slot-call
     (($function (ref $direct-function)) ($args :nullable-object)) (:nullable-object)
@@ -2530,6 +2537,7 @@
   ($clos-check-initargs-cl) ($clos-allocate-instance-cl) ($standard-allocate-storage)
   ($clos-applicable-class-key-p) ($clos-applicable-cache-hit)
   #@(global $slot-access-token (mut (ref null eq)) (ref.null eq))
+  #@(global $dense-accessor-owners (ref $objects) (array.new_default $objects (i32.const ,*dense-accessor-owner-count*)))
   #@(global $slot-read-cache (mut (ref null $objects)) (ref.null $objects))
   #@(global $slot-read-epoch (mut (ref null eq)) (ref.null eq))
   #@(global $slot-read-probe-epoch (mut (ref null eq)) (ref.null eq))

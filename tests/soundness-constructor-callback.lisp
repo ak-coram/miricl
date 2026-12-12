@@ -1,7 +1,7 @@
 (defpackage #:soundness-constructor-callback (:use #:cl))
 (in-package #:soundness-constructor-callback)
 
-(defclass record () ((payload :initarg :payload) (written-slot)))
+(defclass record () ((payload :initarg :payload :accessor record-payload) (written-slot)))
 (defvar *compute* nil)
 (defclass computed-record (record) ((computed :type integer :initform (funcall *compute*))))
 
@@ -12,14 +12,19 @@
            (setf (slot-value object 'written-slot) (miricl-mop:slot-definition-name slot)))))
 
 (defun check-writer ()
-  (let ((class (find-class 'record)) (method nil))
-    (dotimes (i 12) (make-instance class :payload i))
+  (let* ((class (find-class 'record)) (method nil)
+         (held #'(setf record-payload)) (existing (make-instance class :payload nil)))
+    (dotimes (i 12) (make-instance class :payload i) (funcall held i existing))
     (unwind-protect
          (progn
            (setf method (install-writer))
            ;; The writer must also apply when none of the intervening
            ;; constructions used its EQL-specialized value.
-           (dotimes (i 12) (make-instance class :payload i))
+           (dotimes (i 12) (make-instance class :payload i) (funcall held i existing))
+           (assert (not (slot-boundp existing 'written-slot)))
+           (assert (equal (multiple-value-list (funcall held 99 existing)) '(99)))
+           (assert (and (= (record-payload existing) 99)
+                        (eq (slot-value existing 'written-slot) 'payload)))
            (let ((object (make-instance class :payload 99)))
              (and (= (slot-value object 'payload) 99)
                   (eq (slot-value object 'written-slot) 'payload))))

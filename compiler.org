@@ -701,12 +701,27 @@ transport.
 Ordinary non-tail dispatch passes up to four operands to the fixed-call
 adapters. For five through eight operands the application compiler emits
 one call carrying the complete argument sequence. The runtime validates
-the target, count, actuals and padding, constructs an owned packet, and
-tail-transfers it to the result consumer. This releases the operand frame
-before the callee runs, including when a recursive caller has a live
-continuation. Larger calls use the public packet interface, which snapshots
+the target, count, actuals and padding. Ordinary dispatch constructs an
+owned packet and tail-transfers it to the result consumer. This releases
+the operand frame before the callee runs, including when a recursive
+caller has a live continuation. Larger calls use the public packet interface, which snapshots
 externally supplied storage before service. Function lookup and operand
 producers keep their positions in HIR.
+
+Checked calls to the standard arithmetic functions can reduce three through
+eight already evaluated immediate integers before entering an application
+frame. The runtime verifies the selected function against its current
+canonical entry and, for a named call, the live standard binding. Each
+actual operand must be a physical i31. Calls reaching a debugger or a
+serviceable checkpoint use ordinary dispatch with the captured arguments.
+Addition and subtraction accumulate exactly in signed i64 and box the final
+result at the target integer width. Products use bounded integer prefixes.
+Quotients require each divisor to be nonzero and each intermediate quotient
+to be integral.
+Unhandled arithmetic resumes in the general numeric tower with the
+original operands. MIN, MAX, numeric comparisons, and variadic logical
+integer operations use a bounded packet of the checked operands. A
+separate result flag admits a false comparison as a completed call.
 
 The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
@@ -735,6 +750,18 @@ frame, snapshots dynamic state and validates the primary result while the
 frame is still visible. It restores scope and frame state across normal and
 nonlocal returns and retains the complete group for value-capture callers.
 These calls enter the worker through a shared indirect Wasm call site.
+
+A held runtime primitive with a fixed operand recipe can receive one to
+four checked operands directly. Ordinary list calls validate the complete
+spine and use the same operation and conversions. When a conversion can
+service interrupts before a later operand read, the list adapter reads that
+operand from the current spine after conversion. The positional adapter
+enters the debugger or performs the application checkpoint before reading
+the current primitive code from the evaluated function. It runs the
+selected operation inside the named application frame, with normal dynamic
+cleanup on return and nonlocal exit. The result consumer retains the full
+value group or projects its primary value. A different callable, arity or
+operand convention uses ordinary application.
 
 The checked packet constructor installs five to eight operands in fresh
 storage, leaving a multiple of four slots to fill. Each subsequent group
@@ -2395,6 +2422,20 @@ check. Application checks each scalar operand in order and normalizes the
 result once. An active debugger evaluation flag or a failed check sends
 the original arguments through ordinary list conversion and dispatch.
 
+Named and runtime-held arithmetic, comparison and extremum functions also
+consume short owned packets. Fixed calls can pass their evaluated operands
+in this representation. Application checks the actual builtin after its
+entry observation, under the usual named frame. For up to eight operands,
+the four arithmetic folds keep an exact signed integer prefix while each
+operation fits the checked scalar path. The first step requiring promotion,
+a ratio or floating or complex arithmetic resumes the ordinary numeric
+operation with that prefix and the remaining operands in source order.
+The general path checks the layout of boxed integers, ratio components and
+complex parts before using them. Comparisons use the same numeric equality
+and real ordering as list application. Ordered predicates and equality
+compare adjacent operands, =/== compares every pair, and =MIN= and =MAX=
+select an original operand.
+
 Generic dispatch caches method selection under runtime ownership, with
 checks on the actual discriminator, type and method state, argument
 classes and specializers, adapter and native entry. Current property
@@ -2429,9 +2470,14 @@ When a single required argument's class determines applicability, its EQ key
 selects a row in the generic function's current index. The row can admit
 individual short argument counts checked against the generic lambda list.
 The selector checks the live history, epoch, discriminator and public
-effective before using a count. Keyword processing still examines the
-actual arguments. The method sequence services the application checkpoint
-before inspecting each selected stage and its current worker. A committed CALL-METHOD reads the selected method's current function.
+effective before using a count. Fixed calls with one through four
+operands can enter this selector directly on a held generic function.
+An active thread takes this entry when its call checkpoint can complete
+without servicing pending work. A due checkpoint runs through ordinary
+dispatch with the evaluated operands. Keyword processing still examines
+the actual arguments. The method sequence services the application
+checkpoint before inspecting each selected stage and its current worker.
+A committed CALL-METHOD reads the selected method's current function.
 Its positional worker retains the actual lexical owner. A changed method
 function affects subsequent method invocations, including a later stage of a
 combination. Nested accessor calls perform their own live selection.
@@ -2440,8 +2486,11 @@ Short methods with required parameters followed by optional parameters or
 keyword parameters can expose a positional lexical body. The body and a
 binding layout define one callable. Both the public entry and a selected
 method stage map the supplied arguments and literal defaults to the same
-body. Missing and duplicate keys retain the ordinary first-occurrence
-semantics, and the effective checks the applicable methods' keyword union.
+body. The runtime prepares the position, keyword name and literal default
+of each binding from a checked snapshot. The binding entry reads up to
+two supplied key pairs directly from the invocation's packet, including
+duplicate names and supplied NIL. A longer keyword suffix uses the full
+binder. The effective checks the applicable methods' keyword union.
 The narrow positional convention fits three language parameters alongside
 the lexical next-method context. Other signatures retain the ordinary
 method binder, including nonliteral initializations, supplied-p variables,
@@ -2525,14 +2574,29 @@ function, then construct private continuations from the ranked methods.
 The bounded applicability proof can decline large method sets, complex
 specializers and user-defined combinations while preserving ordinary
 table lookup. A fixed or tail caller receives the private plan after the
-selector rechecks its method function and native entry. A native worker
-that needs a method context receives the captured arguments and continuation.
-Other workers can omit the argument packet. A checked row can also
+selector rechecks its method function and native entry. The fixed positional
+worker receives the selected method, original arguments and continuation in
+its lexical context. An escaped CALL-NEXT-METHOD retains that invocation.
+The shared packet adapter applies its argument usage mask at its own entry.
+A checked row can also
 commit a public unary call to a slot accessor or another effective
 function. When the selected function is a runtime property reader or
 slot accessor of matching arity, the caller passes its checked operands
 directly to the same property or slot operation as the public adapter.
-The effective call retains its application frame and dynamic cleanup.
+A generated instance-slot accessor can complete a bound read or a write
+with a proven value type before entering its application frame. A bounded
+runtime registry identifies the exact accessor created after slot protocol
+validation. Each access checks the current slot token, receiver class,
+descriptor, backing values and slot name at the expected offset.
+For a one-argument reader or two-argument writer, the selector can use
+the receiver's instance class to find its canonical row. When the live row,
+fixed plan, receiver class and selected accessor agree, the selector can
+complete a bound read or write and return its value, including NIL. A tail
+call retains the generic function's frame identity on a committed access.
+Unbound reads, type checks that may call Lisp or signal, and layout
+changes enter the named accessor with its frame and dynamic cleanup.
+Compiled vector scans use the same checked read and resume ordinary
+iteration at the first unhandled element.
 Custom effective functions receive their public argument list. Standard
 primary, combination and keyword adapters can consume the complete checked
 packet directly. A native method with up to four public arguments can

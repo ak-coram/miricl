@@ -59,9 +59,12 @@
                                (push phase events)
                                (when (eq phase :aux) (funcall mutation))
                                37)))
-                   (if supplied (funcall fn hook :later nil) (funcall fn hook))))
+                   (ecase supplied
+                     ((nil) (funcall fn hook))
+                     (:one (funcall fn hook :later nil))
+                     (:two (funcall fn hook :later nil :later t)))))
                (keep () nil))
-          (dolist (supplied '(t nil))
+          (dolist (supplied '(:one :two nil))
             (setq events nil)
             (assert
              (handler-case
