@@ -157,7 +157,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defparameter *compiler-shared-runtime-functions*
   ;; These runtime paths are shared with the compiler and ship in its block.
   '(%normalize-lambda-1 %normalize-lambda %body-declaration-environment %declaration-environment
-    %effective-call %around-plan %call-next %make-effective-function %invoke-effective
+    %around-plan %call-next %make-effective-function %invoke-effective
     %compute-applicable %applicable %specializer-matches %more-specific %insert-method
     %lambda-profile %dispatch-key %key-equal %required %instancep %subclassp %keyword find-class
     %slot-cell %cpl make-load-form-saving-slots))
@@ -208,6 +208,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
                               "wasm-optimizer.lisp" "wasm-disassembly.lisp") :test #'equal)) append
     (with-open-file (in (asdf:system-relative-pathname :miricl file))
       (let* ((*package* (find-package :miricl))
+             (*runtime-library-compiler-statistics*
+               (if (and compiler (equal file "clos-library.lisp")) :bootstrap compiler))
              (forms (loop for form = (read in nil :eof) until (eq form :eof)
                       if (and (consp form) (eq (car form) 'in-package))
                         do (setf *package* (find-package (second form)))
@@ -420,9 +422,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $direct-function
     (($function :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($mode i32)) (:object)
   (:locals ($key :nullable-object) ($representation :nullable-object))
-  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 23)) :malformed-form)
+  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 24)) :malformed-form)
   (wat-fail-when #@(i32.ne (call $tag (local.get $function)) (i32.const 8)) :malformed-form)
-  #@(if (i32.ge_u (local.get $mode) (i32.const 22))
+  #@(if (i32.le_u (i32.sub (local.get $mode) (i32.const 22)) (i32.const 1))
     (then
       (if (ref.is_null (local.get $slot))
         (then
@@ -465,6 +467,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (:locals ($class :nullable-object) ($object :nullable-object) ($value :nullable-object) ($mode i32))
   #@(local.set $class (struct.get $direct-function $owner (local.get $function)))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $function)))
+  ;; A terminal CALL-METHOD distinguishes an explicit empty next list from
+  ;; an omitted list. Only the latter forbids CALL-NEXT-METHOD itself.
+  #@(if (i32.or (i32.eq (local.get $mode) (i32.const 8)) (i32.eq (local.get $mode) (i32.const 24)))
+    (then ,(wat-arity 1)
+      (return_call $invoke-method (local.get $class)
+        (struct.get $direct-function $slot (local.get $function)) (ref.null eq)
+        (call $car (local.get $args)) (ref.null eq) (i32.eq (local.get $mode) (i32.const 24)))))
   #@(if (i32.eq (local.get $mode) (i32.const 23))
     (then ,(wat-arity 1)
       (return_call $copy-structure-instance (call $car (local.get $args)) (local.get $class))))
@@ -521,11 +530,6 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (return (call $invoke-method (local.get $class) (call $car (local.get $object))
         (call $car (call $cdr (local.get $object))) (call $car (local.get $args))
         (call $car (call $cdr (call $cdr (local.get $object)))) (i32.const 0)))))
-  #@(if (i32.eq (local.get $mode) (i32.const 8))
-    (then ,(wat-arity 1)
-      (return (call $invoke-method (local.get $class)
-        (struct.get $direct-function $slot (local.get $function)) (ref.null eq)
-        (call $car (local.get $args)) (ref.null eq) (i32.const 0)))))
   ;; Native core forms expose their original macro expansion function.
   #@(if (i32.eq (local.get $mode) (i32.const 7))
     (then (return_call $apply

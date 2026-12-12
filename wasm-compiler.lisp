@@ -387,6 +387,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-keyword-layout" (:object :i32) :i32)
     ("native-keyword-position" (:object :i32 :object) :i32)
     ("native-keyword-lookup" (:object :i32 :object :i32 :i32) :object)
+    ("native-compact-call" (:object :object :object :object :object :object :object :object :object :i32) :object)
+    ("native-compact-call-captured" (:object :object :object :object :object :object :object :object :object :i32)
+                                    (:object :object :object :object :i32))
+    ("native-compact-tail" (:object :object :object :object :object :object :object :object :object :i32) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -2553,29 +2557,35 @@ exhausted work budgets keep every incoming value group."
       t)))
 
 (defun emit-native-wide-tail-call (inputs)
-  (let ((arity (length (cddr inputs))))
+  (let* ((arity (length (cddr inputs)))
+         (compact (and (<= arity 8) (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*))))
     (emit-native-call-operands inputs)
-    (dotimes (i (- 16 arity)) (wasm-null))
-    (wasm-integer (logior arity 64))
+    (dotimes (i (- (if compact 8 16) arity)) (wasm-null))
+    (wasm-integer (if compact arity (logior arity 64)))
     (let ((start (length *wasm-bytes*)))
-      (wasm-call "native-wide-call")
+      (wasm-call (if compact "native-compact-tail" "native-wide-call"))
       (setf (aref *wasm-bytes* start) #x12))))
 
+(defun emit-native-compact-call (inputs arity disposition)
+  (when (and (<= 5 arity 8) (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*))
+    (emit-native-call-operands inputs)
+    (dotimes (index (- 8 arity)) (wasm-null))
+    (wasm-integer (logior arity (if (eq disposition :primary) 32 0)))
+    (wasm-call (if (eq disposition :capture) "native-compact-call-captured" "native-compact-call"))
+    t))
+
 (defun emit-native-fixed-value-call (inputs output)
-  ;; Transport is independent of target identity, result cardinality and
-  ;; effects. Keep an ordinary wide call on the packet path: the sixteen-slot
-  ;; dispatch signature otherwise leaves a larger frame live across the call.
   (let ((arity (length (cddr inputs))))
-    (when (and (not *wasm-fixed-call-emitter*)
-               (not *wasm-closed-worker-functions*) (<= arity 4))
+    (when (and (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*) (<= arity 8))
       (let ((primary (or (native-value-slot *wasm-scalar-groups* output)
                          (not (native-value-slot *wasm-live-values* output)))))
         (compiler-statistic :optimization/fixed-value-transport
           (if primary :primary :full))
-        (emit-native-call-operands inputs)
-        (dotimes (i (- 4 arity)) (wasm-null))
-        (wasm-integer (logior arity (if primary 8 0)))
-        (wasm-call "native-fixed-call")
+        (unless (emit-native-compact-call inputs arity (if primary :primary :full))
+          (emit-native-call-operands inputs)
+          (dotimes (i (- 4 arity)) (wasm-null))
+          (wasm-integer (logior arity (if primary 8 0)))
+          (wasm-call "native-fixed-call"))
         t))))
 
 (defun emit-native-fixed-call (inputs &optional instruction)
@@ -2613,6 +2623,7 @@ exhausted work budgets keep every incoming value group."
                       (equal (native-scalar-call-name inputs) '(setf aref)))
                  "native-set-aref-checked"
                  (nth arity '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4")))))
+          ((emit-native-compact-call inputs arity :primary))
           (t (wasm-null) (wasm-get (second inputs))
              (wasm-arguments (cddr inputs) (native-call-usage inputs))
              (wasm-call "native-primary-call")))))
@@ -4347,12 +4358,11 @@ An inverted endpoint pair denotes an empty intersection."
       (when eligible
         (wasm-get function) (wasm-call "native-tail-enter") (wasm-byte #x1a)
         (unless (or (emit-native-integer-call inputs nil safety) (emit-native-list-call inputs safety))
-          (if (<= arity 4)
-              (emit-native-fixed-call inputs)
-              ;; The primary adapter uses active dynamic state; its legacy
-              ;; environment slot is ignored, as for other scalar calls.
-              (progn (wasm-null) (wasm-get function) (emit-native-tail-arguments instruction (cddr inputs))
-                     (wasm-call "native-primary-call"))))
+          (cond ((<= arity 4) (emit-native-fixed-call inputs))
+                ((and (not (member instruction (cdr *wasm-forwarded-arguments*) :test #'eq))
+                      (emit-native-compact-call inputs arity :primary)))
+                (t (wasm-null) (wasm-get function) (emit-native-tail-arguments instruction (cddr inputs))
+                   (wasm-call "native-primary-call"))))
         (wasm-call "native-return1") (wasm-byte #x0f)
         t)))
 
@@ -5495,8 +5505,9 @@ An inverted endpoint pair denotes an empty intersection."
               (wasm-integer arity)
               (wasm-call "native-fixed-call-captured")))
            (:packet
-            (emit-native-packet-operands inputs)
-            (wasm-call "native-call-captured")))
+            (unless (emit-native-compact-call inputs (length (cddr inputs)) :capture)
+              (emit-native-packet-operands inputs)
+              (wasm-call "native-call-captured"))))
          (wasm-set output)
          (return-from emit-native-instruction nil))
        (when (member instruction *wasm-tail-calls* :test #'eq)
@@ -10720,6 +10731,27 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (unless (eq hint :generic) hint))))
                       body))))
 
+(defun record-native-checked-call-sites (decoded live used)
+  ;; Count static sites in the surviving bodies before outlining can share
+  ;; their code. Reuse the pruner's decoded references and import numbering.
+  (let ((counters nil))
+    (dolist (spec '(("native-compact-call" :optimization/compact-call :ordinary)
+                    ("native-compact-call-captured" :optimization/compact-call :captured)
+                    ("native-compact-tail" :optimization/compact-call :tail)
+                    ("native-scalar-ingress" :optimization/scalar-argument-entry :five-slots)
+                    ("native-keyword-position" :optimization/keyword-position-reuse :packet)))
+      (let ((index (native-import-position (first spec))))
+        (when (and index (aref used index))
+          (push (list index (second spec) (third spec) 0) counters))))
+    (when counters
+      (loop for ops across decoded for retained across live when retained do
+        (loop for op across ops when (member (native-op-code op) '(#x10 #x12)) do
+          (let ((counter (assoc (native-op-argument op) counters)))
+            (when counter (incf (fourth counter)))))))
+    (dolist (counter counters)
+      (when (plusp (fourth counter))
+        (native-decision-statistic (second counter) (third counter) (fourth counter))))))
+
 (defun native-prune-module (bodies entries &optional (prune-functions t))
   ;; RemoveUnusedModuleElements after branch/DCE cleanup. No calls or closure
   ;; entries are renumbered until body sharing and function layout are final.
@@ -10761,6 +10793,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (incf function-count)))
     (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
+    (when *native-decision-statistics*
+      (record-native-checked-call-sites decoded live used))
     ;; Emit once against the complete ABI, then choose compact import indices
     ;; from the actual surviving instructions. Frequency order keeps common
     ;; calls within the one-byte LEB tier, including in large application units.
@@ -11452,6 +11486,10 @@ the named-entry format for hosts that translate individual Wasm workers."
                                                 (+ (native-import-count) index))) 'simple-vector)
                      (coerce (mapcar (lambda (entry) (position entry *native-functions* :test #'eq)) entries) 'simple-vector)))))
       (when *native-decision-statistics*
+        (dolist (entry direct-exports)
+          (let ((arity (third entry)))
+            (when (<= 5 arity 16)
+              (native-decision-statistic :optimization/wide-fixed-worker arity))))
         (maphash (lambda (site outcome)
                    (declare (ignore site))
                    (if (eq outcome :function)

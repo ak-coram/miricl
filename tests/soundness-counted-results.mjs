@@ -71,6 +71,33 @@ export async function checkCountedResults(image) {
     }
     for (const arity of [-1, 5, 8]) reject(() => fixedCapture(...fixedOperands, arity));
     assert.deepEqual(fixedCapture(...fixedOperands, 2), [token, null, 3, null, 3]);
+    // Supplied, ignored and padding slots all cross the same raw boundary.
+    const compactCall = vm.vm['native-compact-call'];
+    const compactCapture = vm.vm['native-compact-call-captured'];
+    const compactTail = vm.vm['native-compact-tail'];
+    const values = object("#'values");
+    const firstOfFive = object("(miricl-compiler:compile-native '(lambda (a b c d e) (declare (ignore b c d e)) a))");
+    const slots = [token, null, 3, null, token, null, null, null];
+    for (const [call, flags] of [[compactCall, 5], [compactCall, 37], [compactCapture, 5], [compactTail, 5]]) {
+      reject(() => call(token, ...slots, flags));
+      for (const invalid of [{}, foreign.private()]) {
+        reject(() => call(invalid, ...slots, flags));
+        for (const index of [0, 4, 5, 7])
+          reject(() => call(firstOfFive, ...slots.with(index, invalid), flags));
+      }
+    }
+    for (const bad of [-1, 4, 9, 36, 41, 69]) reject(() => compactCall(values, ...slots, bad));
+    for (const call of [compactCapture, compactTail])
+      for (const bad of [-1, 4, 9, 37, 69]) reject(() => call(values, ...slots, bad));
+    assert.deepEqual(vm.javascript.list(compactCall(values, ...slots, 5), x => x), slots.slice(0, 5));
+    assert.equal(compactCall(values, ...slots, 37), token);
+    for (const arity of [5, 8])
+      assert.deepEqual(vm.javascript.list(compactTail(object("#'list"), ...slots, arity), x => x),
+        slots.slice(0, arity));
+    const captured = compactCapture(values, ...slots, 5);
+    assert.deepEqual(captured.slice(0, 3), [token, null, 3]);
+    assert.equal(captured[4], 5);
+    assert.equal(project(captured[3], 4, captured[4]), token);
     assert.equal(evaluate(`(progn
       (defgeneric counted-results-fixture (left right))
       (defmethod counted-results-fixture ((left integer) right) (values right nil left))

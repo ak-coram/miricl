@@ -141,6 +141,12 @@ try {
       await generated.mountFile('/soundness-reference-calls.lisp',
         await fs.readFile(new URL('./soundness-reference-calls.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate('(load "/soundness-reference-calls.lisp")', {eof: true}).output, 'T\n');
+      await generated.mountFile('/soundness-effective-calls.lisp',
+        await fs.readFile(new URL('./soundness-effective-calls.lisp', import.meta.url)));
+      assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
+        (load "/soundness-effective-calls.lisp"))`, {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-effective-calls::prepare)', {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-effective-calls::check-transitions)', {eof: true}).output, 'T\n');
       await generated.mountFile('/soundness-dispatch-working-set.lisp',
         await fs.readFile(new URL('./soundness-dispatch-working-set.lisp', import.meta.url), 'utf8'));
       assert.equal(generated.evaluate(`(let ((miricl-compiler:*compile-evaluations* t))
@@ -166,6 +172,7 @@ try {
       const saved = generated.saveImage(); generated.close(); generated = await Miricl.instantiate(saved);
       assert.equal(generated.evaluate('(soundness-dispatch-working-set::evicted-restored)',
         {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-effective-calls::check-held)', {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate('(soundness-instance-storage::check-restored)', {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate('(soundness-dispatch-scan::check-scans)',
         {eof: true}).output, 'T\n');

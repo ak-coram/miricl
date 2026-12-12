@@ -435,7 +435,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                   finally (when (and rest (not data)) (setq plain nil)))))))))
     (values size plain)))
 
-(defun hir-inline-cost (form constants depth)
+(defun hir-inline-cost (form constants depth &optional forwarding-info specials)
   ;; Approximate emitted bytes, not source nodes. Reserve space at each call
   ;; for import/helper/literal indices and adapters; assume its out-of-line
   ;; body remains. No speculative emission, expansion, or user computation.
@@ -482,12 +482,25 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     ((eq (car form) 'the)
      (+ 8 (hir-inline-cost (third form) constants (1- depth))))
     (t
-     (let ((cost (case (car form) (progn 0) (values 3) (otherwise 18))))
+     (let* ((operator (car form))
+            ;; An ordinary FUNCALL takes its operator from the first operand.
+            ;; There is no global function lookup or argument slot for it.
+            (designator (and forwarding-info (eq operator 'funcall) (cdr form)
+                             (not (hir-lexical-function-entry operator (hir-local-functions forwarding-info)))))
+            (cost (if designator 12 (case operator (progn 0) (values 3) (otherwise 18)))))
        (dolist (child (cdr form) cost)
-         ;; Local traffic, multiple-value assembly and wider LEB indices are
-         ;; charged even when later lowering may coalesce them.
-         (incf cost (+ (if (eq (car form) 'progn) 0 2)
-                       (hir-inline-cost child constants (1- depth)))))))))
+         (let ((local (and forwarding-info (symbolp child)
+                           (or (member child (second (hir-local-definition forwarding-info)))
+                               (let ((binding (cdr (assoc child (hir-local-variables forwarding-info)))))
+                                 (and binding (eq (hir-binding-owner binding) *hir-function*)
+                                      (not (hir-binding-assigned-p binding))
+                                      (not (hir-binding-special-p binding)))))
+                           (not (hir-special-p child specials)))))
+           ;; Forwarding an existing lexical value costs a local load. This is
+           ;; a size estimate only; the operand has no known constant value.
+           (incf cost (+ (if (or designator (eq operator 'progn)) 0 2)
+                         (if local 3 (hir-inline-cost child constants (1- depth)))))
+           (setq designator nil)))))))
 
 (defun hir-inline-limit (kind)
   ;; Growth is an emitted-cost estimate. Syntax and analysis effort have their
@@ -505,6 +518,27 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              ((= space speed) (if kind 160 24))
              (t (if kind 192 (+ 24 (* 8 (- speed space))))))))))
 
+(defun hir-inline-forwarding-call (forms)
+  ;; Reject ordinary non-forwarding definitions before scanning their trees
+  ;; or parsing declarations at each call site. Look through the small
+  ;; declaration prefix and explicit block of a prepared definition.
+  (let ((documentation t))
+    (loop repeat 16 while forms for form = (pop forms) do
+      (cond ((and documentation (stringp form) forms) (setq documentation nil))
+            ((and (consp form) (eq (car form) 'declare)))
+            (t
+             (when forms (return nil))
+             (when (and (consp form) (eq (car form) 'block)
+                        (consp (cdr form)) (consp (cddr form)) (null (cdddr form)))
+               (setq form (third form)))
+             (return
+               (and (consp form) (symbolp (car form)) (not (special-operator-p (car form)))
+                    (let ((operands (cdr form)))
+                      ;; The call form itself has yet to reach source validation.
+                      (loop repeat 16 while (and (consp operands) (atom (car operands)))
+                            do (pop operands))
+                      (and (null operands) form)))))))))
+
 (defun hir-inline-candidate (name arguments functions)
   (declare (type list arguments functions))
   ;; Return a binding to expand, or an observed decline reason for a call
@@ -520,26 +554,35 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              (policy (cdr (assoc binding *hir-inline-policy*)))
              (automatic (or (eq *hir-inline-small-functions* t)
                             (member binding *hir-inline-file-bindings*)))
-             (speed-inline (and (null policy) (not automatic)
-                                (eq *hir-inline-small-functions* :automatic)
-                                (plusp (hir-inline-limit :priority))))
+             (local-inline (and (null policy) (not automatic)
+                                (eq *hir-inline-small-functions* :automatic)))
+             (speed-inline (and local-inline (plusp (hir-inline-limit :priority))))
+             (rest-position nil) (forwarder nil)
              (reason
                (block decline
                  (when (or (>= *hir-debug-level* 2) (>= (hir-local-debug-level info) 2))
                    (return-from decline :debug-policy))
                  (when (eq policy 'notinline) (return-from decline :notinline))
-                 (unless (or (eq policy 'inline) automatic speed-inline)
+                 (unless (or (eq policy 'inline) automatic local-inline)
+                   (return-from decline :disabled-policy))
+                 (setq forwarder (hir-inline-forwarding-call (cddr definition)))
+                 (when (and local-inline (not speed-inline) (not forwarder))
                    (return-from decline :disabled-policy))
                  (when (or (nthcdr 24 *hir-inlining*) (nthcdr 24 *hir-source-path*))
                    (return-from decline :expansion-depth))
                  (when (member binding *hir-inlining*) (return-from decline :recursive-expansion))
+                 ;; The FLET/LABELS source boundary validated the ordinary
+                 ;; lambda list. Expand only required parameters and a final
+                 ;; rest binding, when the actual count satisfies that shape.
                  (unless (and (null (nthcdr 16 parameters)) (null (nthcdr 16 arguments))
-                              (= (length arguments) (length parameters))
+                              (progn (setq rest-position (position '&rest parameters))
+                                     (if rest-position
+                                         (and (= (+ rest-position 2) (length parameters))
+                                              (>= (length arguments) rest-position))
+                                         (= (length arguments) (length parameters))))
                               (every (lambda (parameter)
-                                       (and (symbolp parameter) parameter (not (eq parameter t))
-                                            (not (keywordp parameter)) (not (member parameter lambda-list-keywords))))
-                                parameters)
-                              (= (length parameters) (length (remove-duplicates parameters))))
+                                       (or (eq parameter '&rest) (not (member parameter lambda-list-keywords))))
+                                parameters))
                    (return-from decline :unsupported-signature))
                  (let ((*hir-macro-context* (hir-local-macro-context info)))
                    (when *hir-macro-context* (return-from decline :unsupported-syntax))
@@ -563,24 +606,38 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                      ;; original explicit block in HIR-INLINE-BODY.
                      (when (and (null (cdr body)) (consp (car body)) (eq (caar body) 'block))
                        (setq body (cddar body)))
-                     (let ((constants nil) (dynamic-cost 0))
-                       (loop for parameter in parameters for actual in arguments do
+                     (let ((constants nil) (binding-cost 0))
+                       (loop for parameter in parameters for actual in arguments
+                             until (eq parameter '&rest) do
                          (if (hir-special-p parameter specials)
                              ;; Binding and restoration remain observable even when
                              ;; the parameter's result is unused or constant.
-                             (incf dynamic-cost 24)
+                             (incf binding-cost 24)
                              (cond ((and (consp actual) (eq (car actual) 'quote))
                                     (push (cons parameter (second actual)) constants))
                                    ((or (null actual) (eq actual t) (keywordp actual) (numberp actual)
                                         (characterp actual) (stringp actual))
                                     (push (cons parameter actual) constants)))))
+                       (when rest-position
+                         (let ((name (nth (1+ rest-position) parameters))
+                               (count (- (length arguments) rest-position)))
+                           (cond ((hir-special-p name specials) (incf binding-cost 24))
+                                 ((zerop count) (push (cons name nil) constants)))
+                           ;; Each remaining value needs a cons, even when
+                           ;; constant. Do not count the rest list as a literal.
+                           (incf binding-cost (* 6 count))))
                        (let ((cost (catch 'hir-inline-cost
-                                     (hir-inline-cost (cons 'progn body) constants 24))))
+                                     (if forwarder (hir-inline-cost forwarder constants 24 info specials)
+                                         (hir-inline-cost (cons 'progn body) constants 24)))))
                          (when (keywordp cost) (return-from decline cost))
                          ;; Only the removed call and argument/result transfer get
                          ;; credit. The callee, helpers and adapters may remain.
-                         (let ((growth (max 0 (- (+ cost 8 dynamic-cost (* 2 (length parameters)))
-                                                (+ 12 (* 2 (length arguments)))))))
+                         ;; A forwarding body substitutes one call for another.
+                         ;; Credit their common dispatch and result traffic;
+                         ;; charge the residual operand loads and rest spine.
+                         (let ((growth (max 0 (- (+ cost 8 binding-cost
+                                                  (* 2 (if rest-position (1+ rest-position) (length parameters))))
+                                                (+ (if forwarder 26 12) (* 2 (length arguments)))))))
                            (when (> growth (hir-inline-limit
                                              (if speed-inline :speed-site (eq policy 'inline))))
                              (return-from decline :site-growth-budget))
@@ -633,13 +690,22 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (*hir-size-policy* (native-size-policy (cddr definition) (hir-local-size-policy info)))
          (*hir-inlining* (cons binding *hir-inlining*))
          (*hir-dynamic* *hir-dynamic*) (entry *hir-dynamic*))
+    (when (and *compilation-statistics* (hir-inline-forwarding-call (cddr definition)))
+      (compiler-statistic :optimization/lexical-forwarder-inline
+        (if (member '&rest (second definition)) :rest :fixed)))
     ;; Preserve the call's entry observation after argument evaluation and
     ;; before establishing callee bindings. INLINE and growth policy govern
     ;; expansion, independently of the scheduler's pending work.
     (hir-emit :poll nil nil nil :control)
     (multiple-value-bind (body specials types policy) (hir-declarations (cddr definition) t)
-      (loop for name in (second definition) for value in arguments do
-        (setq variables (hir-bind-value name value variables specials)))
+      (loop for parameters on (second definition) for name = (car parameters) do
+        (when (eq name '&rest)
+          (setq variables (hir-bind-value (second parameters)
+                            (if arguments (hir-emit :list arguments :single nil :allocation)
+                                (hir-constant nil))
+                            variables specials))
+          (return))
+        (setq variables (hir-bind-value name (pop arguments) variables specials)))
       (setq *hir-macro-context* (hir-body-declaration-base body variables functions))
       (setq variables (hir-shadow-specials variables specials))
       (let* ((*hir-types* (hir-type-environment variables types))
@@ -1577,8 +1643,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                  (or (eq *hir-inline-small-functions* t) *hir-inline-file-bindings*
                                      *hir-inline-policy* *compilation-statistics*
                                      (and (eq *hir-inline-small-functions* :automatic)
-                                          (< *hir-debug-level* 2)
-                                          (plusp (hir-inline-limit :priority))))
+                                          (< *hir-debug-level* 2)))
                                  (hir-inline-candidate name (cdr form) functions))))
              (if traversal (lower traversal variables functions targets)
                (arguments (cdr form) nil

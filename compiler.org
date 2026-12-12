@@ -424,11 +424,20 @@ also let a local speed-oriented region veto Wasm outlining.
 Prepared file calls use their resolved lexical bindings for inlining and
 retain their definition-time macro decisions. File block compilation enables
 automatic small-function inlining for the definitions collected in its outer
-LABELS group. Ordinary compilation also considers bounded lexical expansion
-when SPEED exceeds SPACE. Lexical expansion, including explicit INLINE,
-preserves the entry checkpoint after operand evaluation and before callee
-bindings. For a resolved fallthrough expression with
-no reference to the implicit block, this expansion lets callers use the
+LABELS group. Ordinary compilation considers a local forwarder whose body
+is a single call with atomic operands, subject to the caller's growth limit.
+The estimator credits the call and result traffic common to both forms and
+charges lexical loads for parameters and available caller locals. A held
+FUNCALL operator occupies the callee position in the residual call.
+Escaping functions and additional call sites can retain the out-of-line
+definition, so the estimate grants no credit for removing it. SPEED above
+SPACE also admits larger lexical expressions. Required parameters bind the
+evaluated primary values.
+A final =&rest= parameter binds NIL or a list of the remaining values in
+order, with its construction charged to the site. Lexical expansion,
+including explicit INLINE, preserves the entry checkpoint after operand
+evaluation and before callee bindings. For a resolved fallthrough expression
+with no reference to the implicit block, this expansion lets callers use the
 expression's original SSA result. Other expansions keep the callee's block
 scope. The estimator counts fallthrough forms where it can determine their
 growth.
@@ -689,13 +698,26 @@ intermediate at its original precision and uses ordinary numeric
 dispatch. Boxed float objects are used at the boundaries of the same-block
 transport.
 
-Ordinary non-tail dispatch passes up to four operands directly to a shared
-adapter and passes wider calls in an owned packet. This keeps the shared
-invocation frame compact when recursive calls have live continuations.
-Function lookup and operand producers keep their positions in HIR.
+Ordinary non-tail dispatch passes up to four operands to the fixed-call
+adapters. For five through eight operands the application compiler emits
+one call carrying the complete argument sequence. The runtime validates
+the target, count, actuals and padding, constructs an owned packet, and
+tail-transfers it to the result consumer. This releases the operand frame
+before the callee runs, including when a recursive caller has a live
+continuation. Larger calls use the public packet interface, which snapshots
+externally supplied storage before service. Function lookup and operand
+producers keep their positions in HIR.
+
 The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
-including overflow values.
+including overflow values. A checked packet with five through sixteen
+actuals can enter its held function's attached fixed worker. At exactly
+five actuals, a runtime-owned scalar entry can also enter its ordinary
+optional, rest or keyword binder. The selected entry and admitted slots
+remain current through a nonservicing checkpoint. A due service,
+debugger entry, symbolic designator or different target uses ordinary
+application with the owned packet. The invocation keeps the callee
+frame, dynamic cleanup and primary result check.
 
 For arities zero through four, an ordinary closure's direct-code descriptor
 records the typed worker, exact arity and argument-use mask. The JavaScript
@@ -714,22 +736,21 @@ frame is still visible. It restores scope and frame state across normal and
 nonlocal returns and retains the complete group for value-capture callers.
 These calls enter the worker through a shared indirect Wasm call site.
 
-The application compiler constructs wide packets after evaluating the
-operands in HIR order. A checked constructor installs five to eight
-operands in fresh storage, leaving a multiple of four slots to fill.
-Only the selected prefix is part of the call. Each subsequent group
+The checked packet constructor installs five to eight operands in fresh
+storage, leaving a multiple of four slots to fill. Each subsequent group
 checks the array type, span, empty slots and all four values before
-writing any slot. The shared
-packet entry unpacks arguments for a matching fixed worker. For a wide
-fixed worker, the entry
-validates exact arity, every slot and the worker attached to the function.
+writing any slot. For a wide fixed worker, the shared packet entry
+validates exact arity, every slot and the attached worker.
 It then tail-transfers an owned Wasm array packet to a private extractor
 that reads the slots used by the worker and supplies NIL for unused
 positions. The transfer and extraction run without an intervening
 checkpoint or callback. Narrow entries and list packets use positional
 accessors. Eligible lexical calls and tail dispatch can pass up to
-sixteen operands directly without retaining a wide dispatch frame. Native, HIR
-and generic entries can receive owned slots, while list consumers receive
+sixteen operands directly. At five through eight operands a dedicated
+tail adapter supplies the unused lanes and transfers to the wide
+dispatcher. It preserves the tail checkpoint, replacement of the caller's
+frame and the callee's complete result group. Native, HIR and generic
+entries can receive owned slots, while list consumers receive
 a fresh argument spine directly. The ordinary invocation owns frames and
 values after this selection. General application retains the
 binder for optional, rest and keyword arguments, debugger entry and arity
@@ -2382,6 +2403,15 @@ retain method combination, auxiliary methods and escaped CALL-NEXT-METHOD
 context. Method specializers supply no unchecked method-body type
 declaration. The narrow fixed selector leaves one worker slot for
 hidden context. Wider calls retain packet dispatch.
+
+When an effective method contains CALL-METHOD, expansion captures the
+specified method and its next-method chain in a unary function. Each call
+receives the current argument context and reads the selected method's
+function at that hop. MAKE-METHOD bodies receive the arguments supplied
+to the synthesized method, including replacements passed by CALL-NEXT-METHOD.
+An omitted next-method list forbids CALL-NEXT-METHOD. An explicitly empty
+list invokes NO-NEXT-METHOD on exhaustion. The surrounding effective form
+controls qualifier order, keyword validation and multiple values.
 
 Dispatch cache entries and protocol proofs carry a runtime-owned epoch.
 Selection and commit compare that epoch by reference identity. Class and

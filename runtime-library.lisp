@@ -21,9 +21,13 @@
                   (case (car form)
                 (quote (return-from lower-runtime-library form))
                 (miricl-compiler::compiler-statistic
-                 (unless *runtime-library-compiler-statistics*
-                   (return-from lower-runtime-library nil))
-                 form)
+                 (case *runtime-library-compiler-statistics*
+                   ((nil) (return-from lower-runtime-library nil))
+                   ;; Early CLOS code can run before the guest loads the
+                   ;; statistics macro, recorder and special variable.
+                   (:bootstrap `(when (fboundp 'miricl-compiler::record-compilation-statistic)
+                                  ,(macroexpand-1 form)))
+                   (t form)))
                 ((case ecase ccase typecase etypecase ctypecase)
                  ;; Clause keys and type specifiers are data. Recursing into
                  ;; them as calls would turn (NULL NOT) into (NOT NOT), or

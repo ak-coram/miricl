@@ -3578,7 +3578,7 @@
 
 (define-runtime-function $property-effective
     (($function :nullable-object) ($form :nullable-object) ($gf :nullable-object) ($args :nullable-object)) (:nullable-object)
-  (:locals ($method :nullable-object) ($body :nullable-object) ($scan :nullable-object) ($next :nullable-object)
+  (:locals ($method :nullable-object) ($item :nullable-object) ($body :nullable-object) ($scan :nullable-object) ($next :nullable-object)
            ($specialized :nullable-object) ($probe i32) ($keys i32))
   #@(local.set $probe (ref.is_null (local.get $function)))
   #@(if (local.get $probe)
@@ -3590,7 +3590,22 @@
     (br_if $ordinary (ref.is_null (call $cdr (call $cdr (local.get $form)))))
     (local.set $next (call $car (call $cdr (call $cdr (local.get $form)))))
     (local.set $method (call $car (call $cdr (local.get $form))))
-    (br_if $ordinary (i32.ne (call $tag (local.get $method)) (i32.const 23)))
+    ;; Accept precisely the method operands of this returned form. A custom
+    ;; combination can supply another method, a MAKE-METHOD, or its own list
+    ;; spine. Keep a private spine before any class or compilation callback.
+    (call $check-apply-list (local.get $next))
+    (local.set $next (call $copy-checked-spine (local.get $next)))
+    (local.set $scan (local.get $next))
+    (local.set $item (local.get $method))
+    (loop $methods
+      (br_if $ordinary (i32.ne (call $tag (local.get $item)) (i32.const 23)))
+      (if (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $item)))
+                           (call $named-class ,(clos-library-reference 'standard-method))))
+        (then (br_if $ordinary (i32.eqz (call $member-eq (call $named-class ,(clos-library-reference 'method))
+          (call $dispatch-ready-cpl (local.get $item)))))))
+      (if (i32.eqz (ref.is_null (local.get $scan)))
+        (then (local.set $item (call $car (local.get $scan)))
+          (local.set $scan (call $cdr (local.get $scan))) (br $methods))))
     (local.set $scan ,(wat-generic-property '$gf :lambda-list))
     (block $checked (loop $parameter (br_if $checked (ref.is_null (local.get $scan)))
       (if (i32.or
@@ -3599,50 +3614,44 @@
         (then (local.set $keys (i32.const 1)) (br $checked)))
       (local.set $scan (call $cdr (local.get $scan))) (br $parameter)))
     (local.set $body (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))) ,(clos-library-reference :function))))
-    (if (i32.and (i32.eqz (local.get $keys)) (ref.test (ref $direct-function) (local.get $body)))
-      (then
+    (block $checked-call
+      (br_if $checked-call (local.get $keys))
+      (br_if $checked-call (i32.eqz (ref.test (ref $direct-function) (local.get $body))))
+      ;; Only the generated property and accessor method functions can use a
+      ;; slot recipe. Other method functions keep live lookup at invocation.
+      (br_if $checked-call (i32.eqz (i32.or
+        (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 3))
+        (i32.le_u (i32.sub (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body)))
+          (i32.const 11)) (i32.const 1)))))
+      (br_if $checked-call (i32.eqz (ref.eq
+        (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method)))
+          ,(clos-library-reference :generic-function))) (local.get $gf))))
+      (br_if $checked-call (i32.eqz (ref.eq (call $car ,(wat-generic-property '$gf :method-combination-name))
+        ,(clos-library-reference 'standard))))
+      (br_if $checked-call (i32.eqz (call $generic-cache-permitted-p (local.get $gf))))
         (if (i32.or
               (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 11))
               (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 12)))
           (then
             ;; Generated accessors do not call their inherited primary methods.
-            ;; Keep the checked next-method boundary before trying a slot proof;
-            ;; synthesized methods retain the ordinary effective expansion.
-            (block $accessor
-              (if (i32.eqz (ref.is_null (local.get $next)))
-                (then
-                  (call $check-apply-list (local.get $next))
-                  (local.set $scan (local.get $next))
-                  (block $checked (loop $method
-                    (br_if $checked (ref.is_null (local.get $scan)))
-                    (br_if $accessor (i32.ne (call $tag (call $car (local.get $scan))) (i32.const 23)))
-                    (local.set $scan (call $cdr (local.get $scan))) (br $method)))))
-              (if (call $generic-cache-permitted-p (local.get $gf))
-                (then (local.set $specialized (call $specialize-accessor (local.get $function) (local.get $gf)
-                  (ref.cast (ref $direct-function) (local.get $body)) (local.get $args)))
-                  (if (i32.eqz (ref.is_null (local.get $specialized))) (then (return (local.get $specialized))))))
+              (local.set $specialized (call $specialize-accessor (local.get $function) (local.get $gf)
+                (ref.cast (ref $direct-function) (local.get $body)) (local.get $args)))
+              (if (i32.eqz (ref.is_null (local.get $specialized))) (then (return (local.get $specialized))))
               (if (ref.is_null (local.get $next))
                 (then (return (call $direct-function (local.get $function)
                   (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $body)))
                   (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $body)))
-                  (i32.add (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 2)))))))))
+                  (i32.add (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 2))))))))
         (if (i32.and (ref.is_null (local.get $next))
               (i32.eq (struct.get $direct-function $mode
                        (ref.cast (ref $direct-function) (local.get $body))) (i32.const 3)))
         (then (return (call $direct-function (local.get $function) (ref.null eq)
-          (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $body))) (i32.const 4)))))))
+          (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $body))) (i32.const 4))))))
     ;; A CALL-METHOD plan can invoke the primary directly. Its next-method
     ;; continuation is shared by the plan. The caller wraps the jointly
     ;; computed keyword contract when one is needed.
     (if (i32.eqz (ref.is_null (local.get $next)))
       (then
-        (call $check-apply-list (local.get $next))
-        (local.set $scan (local.get $next))
-        (block $checked (loop $method
-          (br_if $checked (ref.is_null (local.get $scan)))
-          ;; Synthesized MAKE-METHOD forms retain their general expansion.
-          (br_if $ordinary (i32.ne (call $tag (call $car (local.get $scan))) (i32.const 23)))
-          (local.set $scan (call $cdr (local.get $scan))) (br $method)))
         (return (call $apply ,(clos-library-reference '%primary-effective)
           (call $cons (local.get $function) (call $cons (local.get $gf)
             (call $cons (local.get $method) (call $cons (local.get $next) (ref.null eq)))))))))

@@ -1087,7 +1087,7 @@
           (if rest (lambda (newargs) (%primary gf rest newargs)) nil)))
       (apply 'no-applicable-method gf (%context-rest args 0))))
 (defun %auxiliary (gf methods args)
-  (%%while methods (%context-invoke-method gf (pop methods) nil args nil)) nil)
+  (%%while methods (%context-invoke-without-next gf (pop methods) args)) nil)
 (defun %qualified (methods qualifier)
   (if methods
       (if (if qualifier (%list-eq (%get (car methods) :qualifiers) (list qualifier))
@@ -1109,7 +1109,7 @@
     (when (eq (cadr combination) :most-specific-last) (setq primary (reverse primary)))
     (unless primary (apply 'no-applicable-method gf (%context-rest args 0)))
     (%%while (and primary (not finished))
-      (let ((value (%context-invoke-method gf (pop primary) nil args nil)))
+      (let ((value (%context-invoke-without-next gf (pop primary) args)))
         (cond (custom (push value collected))
               ((eq name 'list) (push value result))
               ((eq name 'progn) (setq result value))
@@ -1156,10 +1156,10 @@
           ;; Determine ordering once, when building the effective method.
           (when after
             (setq body (cons 'multiple-value-prog1 (cons body
-              (%map (lambda (method) (list 'call-method method nil)) after)))))
+              (%map (lambda (method) (list 'call-method method)) after)))))
           (when before
             (setq body (cons 'progn (append
-              (%map (lambda (method) (list 'call-method method nil)) before) (list body)))))
+              (%map (lambda (method) (list 'call-method method)) before) (list body)))))
           (if around
               (list '%around-plan (%quote gf) (%quote around)
                 (%quote (%compile-effective-function gf
@@ -1366,29 +1366,37 @@
         (unless (%native-selection-current-p observation gf args discriminator version token slot-token)
           (return-from %invoke-effective (%dispatch-generic gf args)))
         (if context (%apply-effective function context) (funcall function args)))))
-(defun %expand-effective-form (gf form)
-  (cond ((not (= (%%tag form) 7)) form)
-        ((eq (car form) 'quote) form)
-        ((eq (car form) 'call-method)
-         (let ((method (%effective-method-object gf (cadr form)))
-               (next (%map (lambda (method) (%effective-method-object gf method)) (caddr form))))
-           (cond ((not (cddr form))
-                  (list '%context-invoke-without-next (%quote gf) (%quote method) '%effective-context))
-                 ((not next) (list '%context-invoke-method (%quote gf) (%quote method) nil '%effective-context nil))
-                 (t (list '%effective-call (%quote gf) (%quote method) (%quote next) '%effective-context)))))
-        (t (%map (lambda (x) (%expand-effective-form gf x)) form))))
-(defun %effective-method-object (gf method)
-  (if (and (consp method) (eq (car method) 'make-method))
-      (let* ((context (let ((*gensym-counter* 0)) (gensym "METHOD-CONTEXT")))
-             (function (%compile-effective-function gf (list 'lambda (list '%effective-context context)
-               (%rewrite-next (%expand-effective-form gf (cadr method)) context)))))
-        (%%allocate (find-class 'standard-method)
-          (list :qualifiers nil :lambda-list (%generic-lambda-syntax (%get gf :lambda-list)) :specializers nil :generic-function gf
-            :function (lambda (args next) (funcall function (%make-argument-context args) %next-context)))))
-      method))
-(defun %effective-call (gf method next args)
-  (%context-invoke-method gf method next args
-    (if next (lambda (newargs) (%effective-call gf (car next) (cdr next) newargs)) nil)))
+(defun %expand-effective-form (gf form &optional enclosing)
+  (unless (consp form) (return-from %expand-effective-form form))
+  (when (%member form enclosing) (error "Circular effective method form."))
+  (let ((parts (%copy-checked-spine form "effective method form"))
+        (enclosing (cons form enclosing)))
+    (cond ((eq (car parts) 'quote) parts)
+          ((eq (car parts) 'call-method)
+           (unless (and (cdr parts) (not (cdddr parts))) (error 'program-error))
+           (let* ((method (%effective-method-object gf (cadr parts) enclosing))
+                  (next (mapcar (lambda (item) (%effective-method-object gf item enclosing))
+                                (%copy-checked-spine (caddr parts) "next-method list")))
+                  (adapter (cond (next (%primary-effective #'identity gf method next))
+                                 ((cddr parts) (%%structure-function #'identity gf method 8))
+                                 (t (%%structure-function #'identity gf method 24)))))
+             (miricl-compiler::compiler-statistic :optimization/effective-call-method
+               (cond (next :nonempty) ((cddr parts) :empty) (t :omitted)))
+             (list 'funcall (%quote adapter) '%effective-context)))
+          (t (mapcar (lambda (part) (%expand-effective-form gf part enclosing)) parts)))))
+(defun %effective-method-object (gf method enclosing)
+  (cond ((and (= (%%tag method) 23) (%instancep method (find-class 'method))) method)
+        ((and (consp method) (eq (car method) 'make-method)
+              (= (%proper-list-length method "MAKE-METHOD form") 2))
+         (let* ((context (let ((*gensym-counter* 0)) (gensym "METHOD-CONTEXT")))
+                (body (%expand-effective-form gf (cadr method) (cons method enclosing)))
+                (function (%compile-effective-function gf (list 'lambda (list '%effective-context context)
+                            (%rewrite-next body context)))))
+           (%%allocate (find-class 'standard-method)
+             (list :qualifiers nil :lambda-list (%generic-lambda-syntax (%get gf :lambda-list)) :specializers nil :generic-function gf
+               :function (lambda (args next) (funcall function (%make-argument-context args) %next-context))))))
+        (t (error 'simple-type-error :datum method :expected-type '(or method (cons (eql make-method) (cons t null)))
+                  :format-control "Invalid CALL-METHOD operand."))))
 (defun %primary-effective (function gf method next)
   ;; The next-method chain belongs to the cached effective method, not to an
   ;; invocation. Only the context's original arguments vary between calls.
