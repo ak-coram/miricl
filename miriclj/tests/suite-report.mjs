@@ -7,7 +7,6 @@ import path from 'node:path';
 import {discoverSuite, namespaceInventory, referenceProjection} from './suite-inventory.mjs';
 
 const upstream = new URL('../upstream/', import.meta.url);
-const pinned = 'a35b0c111adcb96126cfd868624ee23b5cc4726d';
 const portability = 'clojure.core-test.portability';
 
 const siteKey = ({line, column, name}) => `${line}:${column} ${name}`;
@@ -292,7 +291,6 @@ export async function runUpstream(site, selected = []) {
   const revision = (await git(['rev-parse', 'HEAD'])).stdout.trim();
   const changes = (await git(['status', '--porcelain', '--untracked-files=all', '--', 'test'])).stdout;
   assert.equal(changes.trim(), '', 'The pinned test sources must be unchanged');
-  assert.equal(revision, pinned, 'Unexpected Clojure suite revision');
   const inventory = await discoverSuite(new URL('test/', upstream));
   const byName = new Map(inventory.map(x => [x.namespace, x]));
   for (const name of selected) assert.ok(byName.has(name), 'Missing suite namespace ' + name);

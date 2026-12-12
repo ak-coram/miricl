@@ -28,11 +28,11 @@ export function portCoaltonSource(name, bytes) {
   if (name === '/coalton/coalton-compiler.asd')
     source = replace(source, '"trivial-gray-streams")', '#-miricl "trivial-gray-streams")');
   if (name === '/coalton/library/classes.ct') {
-    source = replace(source, '#-(or sbcl allegro ccl dotcl)', '#-(or miricl sbcl allegro ccl dotcl)');
-    source = replace(source, '#+sbcl', '#+miricl\n  (repr :native (cl:and cl:fixnum cl:unsigned-byte))\n\n  #+sbcl');
+    source = replace(source, '#-(or sbcl allegro ccl dotcl miser)', '#-(or miricl sbcl allegro ccl dotcl miser)');
+    source = replace(source, '#+dotcl', '#+(or miricl dotcl)');
   }
   if (name === '/coalton/library/hash.ct')
-    source = replace(source, '#+(or ccl dotcl)', '#+(or miricl ccl dotcl)');
+    source = replace(source, '#+(or ccl dotcl miser)', '#+(or miricl ccl dotcl miser)');
   if (name === '/coalton/library/math/num-defining-macros.lisp')
     source = replace(source, '#-sbcl (cl:1+ (cl:floor (cl:log cl:most-positive-fixnum 2)))',
       '#+miricl (cl:1+ (cl:integer-length cl:most-positive-fixnum))\n    #-(or sbcl miricl) (cl:1+ (cl:floor (cl:log cl:most-positive-fixnum 2)))');
@@ -48,9 +48,11 @@ export function portCoaltonSource(name, bytes) {
 (defmethod source-stream ((self source-file))
   ;; Native string streams count characters, including Unicode, rather than
   ;; the byte offsets of the underlying file. No Gray wrapper is necessary.
-  (let ((stream (make-string-input-stream
-                 (uiop:read-file-string (input-name self)
-                   :external-format (source-external-format)))))
+  (let* ((text (cached-source-text self))
+         (stream (make-string-input-stream
+                  (if text (source-text-string text)
+                      (uiop:read-file-string (input-name self)
+                        :external-format (source-external-format))))))
     (when (plusp (file-offset self)) (file-position stream (file-offset self)))
     stream))
 #-miricl (progn
