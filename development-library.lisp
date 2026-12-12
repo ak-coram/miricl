@@ -64,6 +64,8 @@
 (defparameter *features* '(:miricl :common-lisp :ansi-cl :ieee-floating-point :unicode))
 (defvar *trap-floating-point-underflow* t
   "When NIL, floating-point underflow returns the rounded IEEE result.")
+(defvar *trap-floating-point-overflow* t
+  "When NIL, floating-point overflow returns signed infinity.")
 (defparameter *load-pathname* nil)
 (defparameter *load-truename* nil)
 (defparameter *compile-file-pathname* nil)

@@ -18,6 +18,7 @@ try {
   await vm.evaluateAsync(`(load "/quicklisp/float-features/package.lisp")
     (load "/quicklisp/float-features/float-features.lisp") (values)`, {eof: true});
   const check = async source => assert.equal((await vm.evaluateAsync(source, {eof: true})).output, 'T\n', source);
+  await check(await fs.readFile(new URL('./coalton-float-traps.lisp', import.meta.url), 'utf8'));
   await check(`(and (= (float-features:single-float-bits 1.0f0) #x3f800000)
     (= (float-features:double-float-bits -1.0d0) #xbff0000000000000)
     (typep (float-features:bits-single-float #x3f800000) 'single-float)

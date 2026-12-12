@@ -875,21 +875,19 @@
       (i32.add (local.get $first) (i32.shl (local.get $middle) (local.get $shift)))
       (local.get $tail) (local.get $shift) (local.get $value)))))
 
-;; The descriptor admits all physical integer lane values. Character and
-;; float readers additionally check Unicode scalars and finite exponents.
-(define-runtime-function $packed-invalid-lanes (($kind i32) ($value v128)) (v128)
-  (:locals ($exponent v128))
+;; Every IEEE word is a valid lane. Character storage requires Unicode scalars.
+(define-runtime-function $packed-invalid-characters (($value v128)) (v128)
+  #@(v128.or
+    (i32x4.gt_u (local.get $value) (i32x4.splat (i32.const 1114111)))
+    (i32x4.lt_u (i32x4.sub (local.get $value) (i32x4.splat (i32.const 55296)))
+      (i32x4.splat (i32.const 2048)))))
+
+;; SINGLE-FLOAT EQL compares the promoted representation. NaN payloads
+;; can change on promotion, so let the scalar reader perform that comparison.
+(define-runtime-function $packed-scan-fallback-lanes (($kind i32) ($value v128)) (v128)
   #@(if (i32.eq (local.get $kind) (i32.const 1))
-    (then (return (v128.or
-      (i32x4.gt_u (local.get $value) (i32x4.splat (i32.const 1114111)))
-      (i32x4.lt_u (i32x4.sub (local.get $value) (i32x4.splat (i32.const 55296)))
-        (i32x4.splat (i32.const 2048)))))))
-  #@(if (i32.eq (local.get $kind) (i32.const 7))
-    (then
-      (local.set $exponent (i32x4.splat (i32.const 2139095040)))
-      (return (i32x4.eq (local.get $exponent) (v128.and (local.get $value) (local.get $exponent))))))
-  #@(local.set $exponent (i64x2.splat (i64.const 9218868437227405312)))
-  #@(i64x2.eq (local.get $exponent) (v128.and (local.get $value) (local.get $exponent))))
+    (then (return_call $packed-invalid-characters (local.get $value))))
+  #@(f32x4.ne (local.get $value) (local.get $value)))
 
 (defun wat-packed-lane-equal (scale left right)
   (list (ecase scale (3 'i8x16.eq) (4 'i16x8.eq) (5 'i32x4.eq) (6 'i64x2.eq))
@@ -971,9 +969,9 @@
         (br_if $absent (i32.ne (local.get $tag) (select (i32.const 3) (i32.const 4)
           (i32.eq (local.get $kind) (i32.const 7)))))
         (local.set $float (struct.get $obj $f (ref.cast (ref $obj) (local.get $item))))
-        (br_if $absent (i32.eqz (call $finite-float-value-p (local.get $float))))
         (if (i32.eq (local.get $kind) (i32.const 7))
           (then
+            (br_if $malformed (f64.ne (local.get $float) (local.get $float)))
             (local.set $single (f32.demote_f64 (local.get $float)))
             (br_if $absent (i64.ne (i64.reinterpret_f64 (local.get $float))
               (i64.reinterpret_f64 (f64.promote_f32 (local.get $single)))))
@@ -1047,7 +1045,7 @@
     ;; Equality to the validated needle proves validity for matching lanes.
     (if (i32.ne (local.get $hits) (i32.const 15))
       (then (if (i32.and (local.get $active)
-        (i32x4.bitmask (call $packed-invalid-lanes (i32.const 1) (local.get $value))))
+        (i32x4.bitmask (call $packed-invalid-characters (local.get $value))))
         (then (return (i32.const -2))))))
     (local.set $hits (i32.and (local.get $active) (i32.xor (local.get $hits) (local.get $invert))))
     (if (local.get $hits)
@@ -1067,7 +1065,7 @@
 
 ;; Both regions have passed structural checks. A nonnegative result is an
 ;; offset into A or a count, -1 means no hit, and -2 replays the checked path.
-;; An invalid float or character in an observed block may follow a decisive
+;; A single NaN or invalid character in an observed block may follow a decisive
 ;; lane. Replaying preserves the order of matches and signals. The worker
 ;; holds the backing only while scheduling and callbacks are inert.
 (define-runtime-function $packed-match-scan
@@ -1098,7 +1096,7 @@
   #@(local.set $lane-mask (i32.sub (local.get $lanes) (i32.const 1)))
   #@(local.set $offset (i32.sub (local.get $other-first) (local.get $first)))
   #@(local.set $validate (i32.or (i32.eq (local.get $kind) (i32.const 1))
-    (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7)))))
+    (i32.eq (local.get $kind) (i32.const 7))))
   #@(if (i32.eqz (local.get $validate))
     (then
       (if (local.get $absent)
@@ -1109,8 +1107,10 @@
             (select (i32.sub (local.get $remaining) (i32.const 1)) (i32.const 0)
               (i32.or (local.get $reverse) (local.get $last)))
             (local.get $count)))))
-      (local.set $logical (call $packed-logical-lanes (local.get $kind) (local.get $scale)))
-      (local.set $normalize (v128.any_true (v128.not (local.get $logical))))))
+      (if (i32.ne (local.get $kind) (i32.const 5))
+        (then
+          (local.set $logical (call $packed-logical-lanes (local.get $kind) (local.get $scale)))
+          (local.set $normalize (v128.any_true (v128.not (local.get $logical))))))))
   #@(local.set $cursor (select
     (i32.sub (i32.add (local.get $first) (local.get $remaining)) (i32.const 1))
     (local.get $first) (local.get $reverse)))
@@ -1143,10 +1143,10 @@
         (local.get $chunk) (local.get $shift)))))
     (if (local.get $validate)
       (then
-        (local.set $mask (call $packed-invalid-lanes (local.get $kind) (local.get $left)))
+        (local.set $mask (call $packed-scan-fallback-lanes (local.get $kind) (local.get $left)))
         (if (i32.eqz (ref.is_null (local.get $b)))
           (then (local.set $mask (v128.or (local.get $mask)
-            (call $packed-invalid-lanes (local.get $kind) (local.get $right))))))
+            (call $packed-scan-fallback-lanes (local.get $kind) (local.get $right))))))
         (if (v128.any_true (v128.and (local.get $mask) (local.get $fringe)))
           (then (return (i32.const -2))))))
     (if (local.get $normalize)
@@ -1346,8 +1346,7 @@
 (define-runtime-function $packed-payload-valid-p
     (($blocks (ref $array-blocks)) ($first i32) ($count i32) ($kind i32) ($shift i32)) (i32)
   (:locals ($lanes i32) ($edge i32) ($invalid v128))
-  #@(if (i32.eqz (i32.or (i32.eq (local.get $kind) (i32.const 1))
-    (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7)))))
+  #@(if (i32.ne (local.get $kind) (i32.const 1))
     (then (return (i32.const 1))))
   #@(local.set $lanes (i32.shl (i32.const 1) (local.get $shift)))
   #@(block $done (loop $next
@@ -1356,7 +1355,7 @@
       (i32.and (local.get $first) (i32.sub (local.get $lanes) (i32.const 1)))))
     (local.set $edge (select (local.get $count) (local.get $edge)
       (i32.lt_u (local.get $count) (local.get $edge))))
-    (local.set $invalid (call $packed-invalid-lanes (local.get $kind)
+    (local.set $invalid (call $packed-invalid-characters
       (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $first) (local.get $shift)))))
     (if (v128.any_true (local.get $invalid))
       (then
@@ -2516,7 +2515,7 @@
   ($array-check-raw-read-miss) ($array-shape-query) ($array-header-extent) ($array-storage-capacity) ($array-check-header-layout)
   ($array-region) ($packed-region) ($packed-bulk-inert-p) ($packed-region-parts)
   ($packed-low-word-mask) ($packed-block-mask) ($packed-fringe-mask) ($packed-write-fringe)
-  ($packed-fill-region) ($packed-invalid-lanes) ($packed-payload-valid-p)
+  ($packed-fill-region) ($packed-invalid-characters) ($packed-scan-fallback-lanes) ($packed-payload-valid-p)
   ($packed-match-lanes) ($packed-align-block) ($packed-logical-lanes) ($packed-eql-needle)
   ($packed-ascii-uppercase) ($packed-character-item-scan) ($packed-match-scan) ($packed-item-strip) ($try-packed-item-scan) ($packed-item-scan-strips) ($try-packed-compare) ($packed-compare-strips)
   ($packed-copy-fringe) ($packed-copy-shifted-region) ($packed-copy-region) ($packed-same-phase-p)

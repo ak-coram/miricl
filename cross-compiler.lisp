@@ -1,6 +1,13 @@
 ;;;; Host tools only. Do not include this adapter in distributed guest images.
 (in-package #:miricl-cross)
 
+;; Match the guest FLOAT-BITS extension when embedding physical IEEE literals.
+#+sbcl
+(defun miricl::float-bits (number)
+  (etypecase number
+    (double-float (ldb (byte 64 0) (sb-kernel:double-float-bits number)))
+    (single-float (ldb (byte 32 0) (sb-kernel:single-float-bits number)))))
+
 (defun require-target-macro-expansion (expander form environment)
   (declare (ignore expander environment))
   ;; A host expansion can silently call implementation-private functions,

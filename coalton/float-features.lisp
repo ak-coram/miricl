@@ -21,8 +21,16 @@
         (= (logand bits #x7fffffff) #x7f800000)
         (= (logand bits #x7fffffffffffffff) #x7ff0000000000000))))
 (defmacro with-float-traps-masked (traps &body body)
-  (declare (ignore traps))
-  `(let ((miricl:*trap-floating-point-underflow* nil)) ,@body))
+  ;; Only exponent traps can be enabled. All other masks are already in effect.
+  ;; Bind once per trap even if it is listed more than once.
+  (unless (or (eq traps t) (and (listp traps) (list-length traps)))
+    (error "WITH-FLOAT-TRAPS-MASKED expects T or a proper list of trap names."))
+  (let ((bindings nil))
+    (dolist (entry '((:overflow miricl:*trap-floating-point-overflow*)
+                     (:underflow miricl:*trap-floating-point-underflow*)))
+      (when (or (eq traps t) (member (first entry) traps))
+        (push (list (second entry) nil) bindings)))
+    `(let ,bindings ,@body)))
 (defmacro with-rounding-mode (mode &body body)
   (if (eq mode :nearest) `(progn ,@body)
     `(error "Wasm floating-point arithmetic supports round-to-nearest only.")))

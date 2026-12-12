@@ -266,7 +266,13 @@ an identity-keyed literal pool across the functions in a unit. For
 compiler-owned HIR, the emitter can alias a private unmodified cell
 to its initializer register. A read with its own scoped type information
 becomes a copy that carries the original metadata for native
-reconstruction. Uncaptured local exits can use
+reconstruction. At DEBUG below 2, copies of a checked single value can
+share its register. Checked argument extraction and reads of retained
+lexical cells establish this property. A read from a value group or an
+ordinary call result can still require the copy's Lisp-value check.
+An independent binding name, a scoped declaration or a stronger result
+type keeps the destination register. Public HIR emission retains explicit
+copy checks. Uncaptured local exits can use
 direct transfers without allocating a runtime target, while preserving
 required environment restoration. Captured bindings and control targets
 retain their runtime representation. Public loading copies executable
@@ -686,17 +692,43 @@ Larger values enter the ordinary bignum continuation. Stores check the full
 logical range before updating the selected slot after the entry checkpoint.
 For an index produced by checked CHAR-CODE, the compiler can use the i32
 index convention and keep its immediate integer materialization on a miss.
+Floating-point arithmetic uses the lexical safety of the operation.
+At safety 0 through 2, including the default 1, overflow and underflow
+produce IEEE results. Nonzero subnormal results remain representable.
+At safety 3, overflow and a nonzero result rounded to zero signal
+unless the corresponding variable =miricl:*trap-floating-point-overflow*=
+or =miricl:*trap-floating-point-underflow*= is dynamically bound to NIL.
+These bindings also affect previously compiled callees. Floating-point
+division by zero and invalid arithmetic produce IEEE infinities or NaNs at
+every safety level. Inexact rounding alone and denormal operands do not
+trap. Exact division by zero still signals.
+Storing or propagating an infinity or quiet NaN does not by itself raise
+a new exception.
+
 Binary addition, subtraction and multiplication can carry a float result
 to a single same-block consumer of its primary value. A precision hint
 selects a checked plan. Both operations inspect the actual boxed inputs
 before reading float payloads. The producer rounds single-float results
-at the operation, checks finiteness, and carries the binary payload in an
+at the operation and carries the binary payload in an
 i64 local with a separate status. Double-float results retain binary64
 precision. Each operation retains its entry checkpoint. A producer miss
 retains the evaluated Lisp result. A consumer miss materializes the
 intermediate at its original precision and uses ordinary numeric
 dispatch. Boxed float objects are used at the boundaries of the same-block
 transport.
+
+A structured loop can carry a checked floating-point packet across its
+backedge. At an eligible binary addition, subtraction or multiplication,
+the worker operates on two raw operands in their common precision. Finite
+literals can initialize these packets. At safety 3, a nonfinite
+result or a tiny product after rounding requires
+classification with the original operands. A boxed operand, an active
+debugger or an unpaid scheduling checkpoint also uses the ordinary float
+helper. The worker materializes the result
+where a Lisp object escapes. A loop plan competing with a same-block
+pair keeps priority only when the final worker admits direct arithmetic
+at its float calls. Unary negation retains its separate entry and APPLY
+checkpoints.
 
 Ordinary non-tail dispatch passes up to four operands to the fixed-call
 adapters. For five through eight operands the application compiler emits
@@ -1949,8 +1981,11 @@ the bottom value, charging every extra direct-call result to its work
 budgets. At most one stack value may leave a region. A singleton must
 have a known type. For each start position, discovery classifies local
 reads and writes in encounter order as prefixes pass the endpoint filters.
-Each group accumulates its potential byte saving from the
-encoded widths of the original locals and the first possible helper index.
+It charges the encoded local operand once per input and once per written
+local. Discovery builds or matches a helper only if the prefix fits the
+local role limits and saves bytes at the first possible helper index.
+Each group accumulates these potential savings. Each discovery phase
+ends when its work or retained-site budget runs out.
 Selection ranks groups stably by this upper bound, removes overlapping
 sites and prices the surviving calls at their assigned helper index. Each
 body receives its accepted edits in byte order. Helper, signature and
@@ -2008,7 +2043,11 @@ only when SPACE is 3 and SPEED is lower.
 The same policy admits constant pooling in stripped import-free cores.
 Repeated Wasm numeric and i31 reference constants can share a private
 immutable global when the encoded reads repay the initializer and section
-costs. The pass preserves exact floating-point bits, including NaN
+costs. For an i31 immediately converted to an external reference, the
+pass can store the non-null external result in a global. When both forms
+occur, it compares sharing the internal value across all sites with
+pooling the external result and pricing the remaining internal uses
+separately. The pass preserves exact floating-point bits, including NaN
 payloads and signed zero. Global layout can then shorten references to
 frequently used pooled values.
 

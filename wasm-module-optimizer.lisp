@@ -767,7 +767,7 @@ and the first appended helper index when outlining adds helpers."
       (#xfb (case (module-uleb input)
               ((0 1 6 7) (module-uleb input))
               (8 (module-uleb input) (module-uleb input))
-              (28 nil) ; ref.i31
+              ((27 28) nil) ; extern.convert_any, ref.i31
               (otherwise (unsupported-wasm-optimization))))
       (otherwise (unsupported-wasm-optimization)))))
 
@@ -1103,8 +1103,8 @@ and the first appended helper index when outlining adds helpers."
 (defstruct module-pooled-constant
   bytes key type (uses 0) index)
 
-(defun module-constant-sites (body signature types functions pool)
-  (let ((pending nil) (sites nil))
+(defun module-constant-sites (body signature types functions pool extensions)
+  (let ((pending nil) (i31 nil) (sites nil))
     (labels ((record-constant (start end type)
                (when (> (- end start) 3)
                  (let* ((bytes (subseq body start end))
@@ -1114,14 +1114,28 @@ and the first appended helper index when outlining adds helpers."
                                    (setf (gethash key pool)
                                          (make-module-pooled-constant :bytes bytes :key key :type type)))))
                    (incf (module-pooled-constant-uses entry))
-                   (push (list start end entry) sites)))))
+                   (push (list start entry) sites)
+                   entry))))
       (module-read-body body signature types functions nil nil
         (lambda (opcode operand start end)
           (declare (ignore operand))
-          (let ((i31 (and pending (= opcode #xfb) (= (aref body (1+ start)) 28))))
+          (let ((gc-op (and (= opcode #xfb) (aref body (1+ start)))))
+            ;; Match the canonical conversion only at the next instruction.
+            ;; Both choices start at the same i32.const and consume no inputs.
+            (when (and i31 (eql gc-op 27))
+              (let ((extended
+                      (or (gethash i31 extensions)
+                          (let ((bytes (subseq body (caar sites) end)))
+                            (setf (gethash i31 extensions)
+                                  (make-module-pooled-constant
+                                   :bytes bytes :key (map 'string #'code-char bytes)
+                                   :type '(#x64 #x6f)))))))
+                (incf (module-pooled-constant-uses extended))
+                (push extended (cddr (first sites)))))
+            (setf i31 nil)
             (when pending
-              (if i31
-                  (record-constant pending end '(#x64 #x6c))
+              (if (eql gc-op 28)
+                  (setf i31 (record-constant pending end '(#x64 #x6c)))
                   (record-constant pending start '(#x7f)))
               (setf pending nil))
             (case opcode
@@ -1130,6 +1144,12 @@ and the first appended helper index when outlining adds helpers."
               (#x43 (record-constant start end '(#x7d)))
               (#x44 (record-constant start end '(#x7c))))))))
     (nreverse sites)))
+
+(defun module-constant-pool-saving (entry uses)
+  ;; A global.get takes at most three bytes in the admitted index range.
+  ;; Later global layout can shorten the most frequently accessed ones.
+  (let ((size (length (module-pooled-constant-bytes entry))))
+    (- (* uses (- size 3)) (+ size (length (module-pooled-constant-type entry)) 2))))
 
 (defun module-pool-constants (bytes eligible-p)
   "Pool repeated immediate values in a validated, stripped and import-free core."
@@ -1147,6 +1167,7 @@ and the first appended helper index when outlining adds helpers."
                (bodies (make-array (length functions)))
                (sites (make-array (length functions) :initial-element nil))
                (pool (make-hash-table :test 'equal))
+               (extensions (make-hash-table :test 'eq))
                (global-section (assoc 6 sections))
                (global-input (wasm-input (cdr global-section)))
                (global-count (if global-section (module-uleb global-input) 0))
@@ -1161,17 +1182,28 @@ and the first appended helper index when outlining adds helpers."
               (setf (aref bodies i) body)
               (when (or (null eligible-p) (funcall eligible-p i))
                 (setf (aref sites i)
-                  (module-constant-sites body (aref types (aref functions i)) types functions pool)))))
+                  (module-constant-sites body (aref types (aref functions i)) types functions
+                                         pool extensions)))))
           (module-layout-check-end code-input)
           (maphash
            (lambda (key entry)
              (declare (ignore key))
-             ;; Charge two operand bytes even for small indices. Later
-             ;; global layout may shorten the most frequently accessed ones.
-             (let* ((size (length (module-pooled-constant-bytes entry)))
-                    (definition (+ size (length (module-pooled-constant-type entry)) 2)))
-               (when (> (* (module-pooled-constant-uses entry) (- size 3)) definition)
-                 (push entry selected))))
+             (let* ((uses (module-pooled-constant-uses entry))
+                    (saving (module-constant-pool-saving entry uses))
+                    (extended (gethash entry extensions)))
+               (when extended
+                 ;; Compare the shared prefix against pooling the full form
+                 ;; and, independently, the remaining internal uses.
+                 (let* ((external-uses (module-pooled-constant-uses extended))
+                        (internal-uses (- uses external-uses))
+                        (internal-saving (module-constant-pool-saving entry internal-uses)))
+                   (when (> (+ (module-constant-pool-saving extended external-uses)
+                               (max 0 internal-saving))
+                            (max 0 saving))
+                     (push extended selected)
+                     (setf (module-pooled-constant-uses entry) internal-uses
+                           saving internal-saving))))
+               (when (plusp saving) (push entry selected))))
            pool)
           (unless (and selected (<= (+ global-count (length selected)) 16384))
             (return-from module-pool-constants bytes))
@@ -1206,9 +1238,13 @@ and the first appended helper index when outlining adds helpers."
                 (wasm-u32 (length bodies))
                 (loop for body across bodies for edits across sites
                       for rewritten = (module-write-control-edits body
-                        (loop for (start end entry) in edits
+                        (loop for (start prefix extended) in edits
+                              for entry = (if (and extended (module-pooled-constant-index extended))
+                                              extended prefix)
                               for index = (module-pooled-constant-index entry)
-                              when index collect (list start end '(#x23) index)))
+                              when index collect
+                                (list start (+ start (length (module-pooled-constant-bytes entry)))
+                                      '(#x23) index)))
                       do (wasm-u32 (length rewritten)) (wasm-append rewritten))))
             (let ((result (with-wasm-bytes
                             (wasm-append bytes 0 8)

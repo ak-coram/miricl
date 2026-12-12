@@ -119,6 +119,7 @@
 
 (define-runtime-function $log-f64 (($x f64)) (f64)
   (:locals ($e i32) ($bits i64) ($m f64))
+  #@(if (i32.eqz (call $finite-float-value-p (local.get $x))) (then (return (local.get $x))))
   #@(if (f64.lt (local.get $x) (f64.const 2.2250738585072014e-308))
     (then (local.set $x (f64.mul (local.get $x) (f64.const 18014398509481984e0)))
       (local.set $e (i32.const -54))))
@@ -225,7 +226,7 @@
   #@(call $complex (call $float (local.get $kind) (local.get $magnitude))
     (call $float (local.get $kind) (local.get $angle))))
 
-(define-runtime-function $log-native (($number :nullable-object) ($base :nullable-object) ($supplied i32)) (:object)
+(define-runtime-function $log-native (($number :nullable-object) ($base :nullable-object) ($supplied i32) ($ieee i32)) (:object)
   (:locals ($z :object) ($b :object) ($kind i32))
   #@(local.set $z (call $number (local.get $number)))
   #@(local.set $b (local.get $z))
@@ -235,9 +236,12 @@
       (if (i32.eq (call $transcendental-kind (local.get $b)) (i32.const 4))
         (then (local.set $kind (i32.const 4))))
       (if (call $zero (local.get $b)) (then (return (call $float (local.get $kind) (f64.const 0)))))))
-  #@(local.set $z (call $natural-log (local.get $z) (local.get $kind)))
+  #@(if (i32.and (call $zero (local.get $z)) (i32.ge_u (call $tag (local.get $z)) (i32.const 3)))
+    (then
+      (local.set $z (call $float (local.get $kind) (f64.neg (f64.const inf)))))
+    (else (local.set $z (call $natural-log (local.get $z) (local.get $kind)))))
   #@(if (result (ref eq)) (local.get $supplied)
-    (then (call $op (i32.const 3) (local.get $z) (call $natural-log (local.get $b) (local.get $kind))))
+    (then (call $op-mode (i32.const 3) (local.get $z) (call $natural-log (local.get $b) (local.get $kind)) (local.get $ieee)))
     (else (local.get $z))))
 
 (define-runtime-function $log-hypot-f64 (($x f64) ($y f64)) (f64)

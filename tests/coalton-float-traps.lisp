@@ -1,0 +1,43 @@
+;; A mask must affect an already compiled callee and unwind on any exit.
+(let* ((multiply (miricl-compiler:compile-native
+                  '(lambda (x y) (declare (optimize (safety 3))) (* x y))))
+       (divide (miricl-compiler:compile-native
+                '(lambda (x y) (declare (optimize (safety 3))) (/ x y))))
+       (large most-positive-double-float)
+       (small least-positive-double-float))
+  (flet ((overflow-p ()
+           (handler-case (progn (funcall multiply large 2d0) nil)
+             (floating-point-overflow () t)))
+         (underflow-p ()
+           (handler-case (progn (funcall multiply small 0.5d0) nil)
+             (floating-point-underflow () t)))
+         (ieee-division-p ()
+           (and (float-features:float-nan-p (funcall divide 0d0 0d0))
+                (= #xfff0000000000000 (miricl:float-bits (funcall divide 1d0 -0d0))))))
+    (and (float-features:with-float-traps-masked ()
+           (and (overflow-p) (underflow-p) (ieee-division-p)))
+         (float-features:with-float-traps-masked (:overflow :inexact :overflow)
+           (and (= #xfff0000000000000 (miricl:float-bits (funcall multiply large -2d0)))
+                (underflow-p) (ieee-division-p)
+                (float-features:with-float-traps-masked (:underflow)
+                  (and (float-features:float-infinity-p (funcall multiply large 2d0))
+                       (zerop (funcall multiply small 0.5d0))))
+                (underflow-p)))
+         (float-features:with-float-traps-masked (:invalid :divide-by-zero)
+           (and (ieee-division-p) (overflow-p) (underflow-p)))
+         (float-features:with-float-traps-masked (:underflow :denormalized-operand)
+           (and (zerop (funcall multiply small 0.5d0))
+                (= #x8000000000000000 (miricl:float-bits (funcall multiply small -0.5d0)))
+                (overflow-p)))
+         (equal (multiple-value-list
+                 (catch 'done
+                   (float-features:with-float-traps-masked t
+                     (throw 'done
+                       (values (float-features:float-infinity-p (funcall multiply large 2d0))
+                               (float-features:float-nan-p (funcall divide 0d0 0d0))
+                               (float-features:float-infinity-p (funcall divide 1d0 0d0))
+                               (zerop (funcall multiply small 0.5d0))
+                               (handler-case (progn (funcall divide 1 0) nil)
+                                 (division-by-zero () t)))))))
+                '(t t t t t))
+         (overflow-p) (underflow-p) (ieee-division-p))))

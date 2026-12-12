@@ -194,7 +194,7 @@
           ;; These additional scalar opcodes are also outside the optimizer's
           ;; native stack model. Decode their extent and keep the raw body.
           ((member code '(#x01 #x6c #x6e #x73 #x74 #x76 #x77)) (setq preserve t))
-          ((not (member code '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa7 #xac #xad #xd1 #xd3)))
+          ((not (member code '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa0 #xa1 #xa2 #xa7 #xac #xad #xb6 #xbb #xbd #xbf #xd1 #xd3)))
            (error "Unexpected native instruction ~D." code)))
         (when (or (not references-only) (member code '(#x10 #x12 #xd2)))
           (push (make-native-op code argument start position) ops))))
@@ -368,10 +368,10 @@
     (case code
       ((#x20 #x23 #x41 #x42 #xd0 #xd2) (values 0 1))
       ((#x21 #x1a) (values 1 0))
-      ((#x22 #x45 #x50 #x79 #x7b #xa7 #xac #xad #xd1) (values 1 1))
+      ((#x22 #x45 #x50 #x79 #x7b #xa7 #xac #xad #xb6 #xbb #xbd #xbf #xd1) (values 1 1))
       (#xfb (case (native-op-argument op)
               (5 (values 2 0)) (#x0b (values 2 1)) (#x0e (values 3 0)) (otherwise (values 1 1))))
-      ((#x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xd3) (values 2 1))
+      ((#x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa0 #xa1 #xa2 #xd3) (values 2 1))
       ((#x10 #x12)
        (when (and *native-call-stack-effects* (< (native-op-argument op) (length *native-call-stack-effects*)))
          (let ((effect (svref *native-call-stack-effects* (native-op-argument op))))
@@ -1133,8 +1133,6 @@
     (dolist (index locals)
       (when (member index written) (push index output)))
     (setq output (nreverse output))
-    (unless (and (<= (length inputs) 6) (<= (length output) 4) (<= (length locals) 12))
-      (return-from native-outline-region nil))
     (let* ((temporaries (remove-if (lambda (index) (member index inputs)) locals))
            (order (append inputs temporaries))
            (parameters (mapcar (lambda (index) (aref types index)) inputs))
@@ -1185,13 +1183,6 @@
        (loop for type in results sum (length type))
        (wasm-u32-width (length parameters)) (wasm-u32-width (length results)) 16)))
 
-(defun native-outline-site-gain (region span call-width)
-  ;; Each GET and SET has a one-byte opcode and an unsigned local index.
-  ;; The same local can contribute once to each sum.
-  (- span call-width
-     (loop for local in (fifth region) sum (1+ (wasm-u32-width local)))
-     (loop for local in (sixth region) sum (1+ (wasm-u32-width local)))))
-
 (defun native-write-outline-site (region index)
   (dolist (local (fifth region)) (wasm-byte #x20) (wasm-u32 local))
   (wasm-byte #x10) (wasm-u32 index)
@@ -1200,14 +1191,23 @@
 (defun native-outline-local-roles (ops cursor end discovery)
   ;; Only describe locals for a prefix that passed the endpoint filters.
   ;; Successive endpoints for this start extend the same encounter order.
-  (unless discovery (setq discovery (list nil nil nil)))
+  (unless discovery (setq discovery (list nil nil nil 0)))
   (loop for i from cursor to end for op = (aref ops i) for code = (native-op-code op) do
     (when (<= #x20 code #x22)
-      (let ((index (native-op-argument op)))
-        (pushnew index (first discovery))
-        (if (= code #x20)
-            (unless (member index (third discovery)) (pushnew index (second discovery)))
-            (pushnew index (third discovery))))))
+      (let ((index (native-op-argument op)) (readp (= code #x20)))
+        (unless (member index (third discovery))
+          (let ((input (member index (second discovery))))
+            (unless input (push index (first discovery)))
+            (unless (and readp input)
+              ;; Each new input costs one GET and each first write one SET
+              ;; at this site. A read followed by a write incurs both.
+              (incf (fourth discovery) (1+ (wasm-u32-width index)))
+              ;; These roles cover every distinct local. Their union has
+              ;; at most ten entries and neither set shrinks with extension.
+              (when (if readp
+                        (> (length (push index (second discovery))) 6)
+                        (> (length (push index (third discovery))) 4))
+                (return-from native-outline-local-roles :over-limit))))))))
   discovery)
 
 (defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*))
@@ -1295,7 +1295,8 @@ Return replacement bodies and (body parameters results) helper records."
                           ;; fingerprints before allocating normalized groups:
                           ;; unique literal combinations would otherwise consume
                           ;; the group cap before common small helpers are found.
-                          (when (and (>= (- end start) (if short 2 15)) (<= depth 1)
+                          (when (and (not (eq discovery :over-limit))
+                                     (>= (- end start) (if short 2 15)) (<= depth 1)
                                      (>= (- (native-op-end op) start-byte) minimum)
                                      (or counting
                                          (and (or (null short)
@@ -1307,35 +1308,39 @@ Return replacement bodies and (body parameters results) helper records."
                                          (setq result-type (native-outline-result bottom body types signatures))))
                             (if counting
                                 (incf (gethash core-fingerprint frequencies 0))
-                                (multiple-value-bind (region matched)
-                                    (native-outline-region body ops types start (1+ end)
-                                      (when (plusp depth) (list result-type))
-                                      (setq discovery (native-outline-local-roles ops cursor end discovery))
-                                      (gethash core-fingerprint fingerprints))
-                                  (setq cursor (1+ end))
-                                  ;; Even the smallest possible helper index cannot
-                                  ;; make a nonshrinking site worth retaining. Final
-                                  ;; selection still prices the actual helper index.
-                                  (let ((gain (and region (native-outline-site-gain region
-                                                           (- (native-op-end op) start-byte) base-call-width))))
-                                    (when (and gain (plusp gain))
-                                      (let* ((key (first region)) (group (or matched (gethash key groups))))
-                                        (when (and (null group) (< group-count 4096))
-                                          ;; Representative, sites, fixed helper cost and net base-index saving.
-                                          (let ((cost (native-outline-helper-cost region)))
-                                            (setq group (list region nil cost (- cost))))
-                                          (setf (gethash key groups) group)
-                                          (incf group-count) (push group candidates)
-                                          ;; Bound collision comparisons. Further exact
-                                          ;; groups retain the ordinary full-key lookup.
-                                          (when (< (length (gethash core-fingerprint fingerprints)) 8)
-                                            (push group (gethash core-fingerprint fingerprints))))
-                                        (when (and group (< occurrences 32768))
-                                          ;; A site owns its local numbering, even when
-                                          ;; all normalized bytes match another function.
-                                          (push (list function start-byte (native-op-end op) region gain) (second group))
-                                          (incf (fourth group) gain)
-                                          (incf occurrences)))))))))))))))))))
+                                (progn
+                                  (setq discovery (native-outline-local-roles ops cursor end discovery)
+                                        cursor (1+ end))
+                                  (let ((gain (unless (eq discovery :over-limit)
+                                                (- (native-op-end op) start-byte base-call-width
+                                                   (fourth discovery)))))
+                                    (multiple-value-bind (region matched)
+                                        (when (and gain (plusp gain))
+                                          (native-outline-region body ops types start cursor
+                                            (when (plusp depth) (list result-type)) discovery
+                                            (gethash core-fingerprint fingerprints)))
+                                      (when region
+                                        (let* ((key (first region)) (group (or matched (gethash key groups))))
+                                          (when (and (null group) (< group-count 4096))
+                                            ;; Representative, sites, fixed helper cost and net base-index saving.
+                                            (let ((cost (native-outline-helper-cost region)))
+                                              (setq group (list region nil cost (- cost))))
+                                            (setf (gethash key groups) group)
+                                            (incf group-count) (push group candidates)
+                                            ;; Bound collision comparisons. Further exact
+                                            ;; groups retain the ordinary full-key lookup.
+                                            (when (< (length (gethash core-fingerprint fingerprints)) 8)
+                                              (push group (gethash core-fingerprint fingerprints))))
+                                          (when group
+                                            ;; A site owns its local numbering, even when
+                                            ;; all normalized bytes match another function.
+                                            (push (list function start-byte (native-op-end op) region gain) (second group))
+                                            (incf (fourth group) gain)
+                                            ;; Further sites cannot enter this phase's
+                                            ;; ranking. The next phase gets a fresh budget.
+                                            (when (= (incf occurrences) 32768)
+                                              (setq work 0)
+                                              (return)))))))))))))))))))))
     (let ((edits (make-array (length records) :initial-element nil))
           (index (length signatures)) (helper-count 0))
       ;; Every retained base gain is positive. Dropping overlapping sites or

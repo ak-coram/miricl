@@ -54,6 +54,12 @@
              (equal events '(1 0))
              (minusp (float-sign (funcall sum (vector negative-zero) 1 negative-zero observe)))
              (minusp (float-sign (funcall sum owned 0 negative-zero observe)))
+             ;; A zero-trip loop preserves the infinity and NaN bits supplied by BITS-FLOAT.
+             (loop for bits in (if (eq precision 'single-float)
+                                   '(#x7f800000 #x7fc00042)
+                                   '(#x7ff0000000000000 #x7ff8000000000042))
+                   for seed = (miricl:bits-float bits zero)
+                   always (= bits (miricl:float-bits (funcall sum owned 0 seed observe))))
              (loop for input in (list (vector one (- large))
                                      (make-array 2 :element-type precision
                                        :initial-contents (list one (- large))))

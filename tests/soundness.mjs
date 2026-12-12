@@ -1762,7 +1762,10 @@ try {
     rank1Equal(boxFloat(packet), exact);
     const negate = (...left) => floatFlow(3, ...left, 0n, 0, null);
     rejectPacketOperation(() => negate(0n, 0, rank1Private));
-    rejectPacketOperation(() => negate(0x7ff0000000000000n, 1, null));
+    rejectPacketOperation(() => negate(0x7ff0000000000000n, 1, exact));
+    rejectPacketOperation(() => floatFlow(7, ...packet, ...packet));
+    assert.deepEqual(negate(0x7ff0000000000000n, 1, null),
+      [BigInt.asIntN(64, 0xfff0000000000000n), 1, null]);
     rejectPacketOperation(() => floatFlow(3, ...packet, 0n, 0, exact));
     for (const [seed, result] of [['0.0', '-0.0'], ['-0.0', '0.0']]) {
       rank1Equal(boxFloat(negate(0n, 0, rank1Value(seed + marker + '0'))),
@@ -1919,9 +1922,9 @@ try {
     rank1Equal(rank1ReadRaw(result, 256n), rank1Index);
   }
 
-  // Malform one interior lane through the actual image wire accessors. The
-  // source prefix is still readable, including the good lanes in that block.
-  for (const [kind, value, sentinel, lane, wordsAreLanes, invalidBits] of [
+  // Inject one interior lane through the actual image wire accessors.
+  // A surrogate is malformed, while every IEEE word is a valid float.
+  for (const [kind, value, sentinel, lane, wordsAreLanes, bits] of [
     ['character', '#\\A', '#\\z', 18, false, 0xd800n],
     ['single-float', '1.0f0', '2.0f0', 18, false, 0x7f800000n],
     ['double-float', '1.0d0', '2.0d0', 17, true, 0x7ff8000000000000n],
@@ -1930,8 +1933,8 @@ try {
     const target = rank1Value(`(make-array 24 :element-type '${kind} :initial-element ${sentinel})`);
     const blocks = packedBlocks(source), type = vm.vm['core-object-type'](blocks);
     const word = wordsAreLanes ? lane : lane / 2;
-    const payload = wordsAreLanes ? invalidBits
-      : (vm.vm[`core-read:${type}`](blocks, word) & ~0xffffffffn) | invalidBits;
+    const payload = wordsAreLanes ? bits
+      : (vm.vm[`core-read:${type}`](blocks, word) & ~0xffffffffn) | bits;
     vm.vm[`core-set:${type}`](blocks, word, payload);
     const ordinaryElement = rank1Value(value), boxedLane = rank1Value(`${lane}`);
     const previousIndex = rank1Value(`${lane - 1}`);
@@ -1939,6 +1942,34 @@ try {
     rank1Equal(vm.vm['native-call4'](bulkPosition,
       ordinaryElement, source, rank1Value(':start'), previousIndex), previousIndex);
     rank1Equal(vm.vm['native-call4'](bulkCount, ordinaryElement, source, rank1Value(':end'), boxedLane), boxedLane);
+    if (kind !== 'character') {
+      const readLane = (vector, index = lane) => rank1ReadRaw(vector, BigInt(index));
+      const special = readLane(source);
+      rank1Equal(vm.vm['native-call1'](packetFunction("#'miricl:float-bits"), special), rank1Value(String(bits)));
+      rank1Equal(vm.vm['native-call2'](bulkCount, ordinaryElement, source), rank1Value('23'));
+      rank1Equal(vm.vm['native-call2'](bulkPosition, special, source), boxedLane);
+      assert.equal(vm.vm['native-call2'](bulkReplace, target, source), target);
+      rank1Equal(readLane(target), special);
+      assert.equal(vm.vm['native-call2'](bulkMismatch, target, source), null);
+      for (const reverse of [bulkReverse, bulkNreverse]) {
+        const copy = vm.vm['native-call1'](bulkCopy, source);
+        rank1Equal(readLane(vm.vm['native-call1'](reverse, copy), 23 - lane), special);
+      }
+      for (const name of ['remove', 'delete', 'substitute', 'nsubstitute']) {
+        const op = packetFunction("#'" + name);
+        const copy = vm.vm['native-call1'](bulkCopy, source);
+        if (name.endsWith('substitute')) {
+          const edited = vm.vm['native-call3'](op, rank1Value(sentinel), ordinaryElement, copy);
+          rank1Equal(readLane(edited), special);
+          rank1Equal(readLane(edited, lane - 1), rank1Value(sentinel));
+        } else {
+          const kept = vm.vm['native-call2'](op, ordinaryElement, copy);
+          rank1Equal(vm.vm['native-call1'](packetFunction("#'length"), kept), rank1Value('1'));
+          rank1Equal(readLane(kept, 0), special);
+        }
+      }
+      continue;
+    }
     for (const name of ['remove', 'delete']) {
       const op = packetFunction("#'" + name);
       rejectPacketOperation(() => vm.vm['native-call2'](op, ordinaryElement, source));
@@ -2129,7 +2160,10 @@ try {
     rejectPacketOperation(() => floatPair(0, 3, 0, 0n, invalid, singleHalf));
     rejectPacketOperation(() => floatPair(1, 3, 1, 0x3ff8000000000000n, null, invalid));
   }
-  rejectPacketOperation(() => floatPair(0, 4, 1, 0x7ff0000000000000n, null, singleOne));
+  rejectPacketOperation(() => floatPair(0, 4, 3, 0x7ff0000000000000n, null, singleOne));
+  const infinity = floatPair(0, 4, 1, 0x7ff0000000000000n, null, singleOne)[2];
+  rank1Equal(vm.vm['native-call1'](packetFunction("#'miricl:float-bits"), infinity),
+    rank1Value('#x7ff0000000000000'));
   rejectPacketOperation(() => floatPair(0, 1, 0, 0n, singleOne, singleHalf));
   rank1Equal(floatPair(1, 3, 1, 0x3ff8000000000000n, null, singleHalf)[2], singleOne);
   check(`(let ((worker (compile-native '(lambda (x next)
@@ -4119,10 +4153,12 @@ try {
       (list (load-hir-code exported) (compile-native-hir exported)
             (compile-native-hir (emit-hir-code rebuilt)))))`);
   console.log('Soundness: retained code preserves parallel loop transfers, effects and values, and rejects malformed metadata with recovery.');
+  check(await fs.readFile(new URL('./soundness-hir-call-inputs.lisp', import.meta.url), 'utf8'));
 
-  // Lower without the native optimizer to exercise the portable emitter used
-  // by COMPILE-FILE. The callback changes the captured original between reads.
-  check(`(let* ((wire (emit-hir-code-checked (lower-source-to-hir
+  // Both file-lowering paths retain the snapshot and its scoped declaration
+  // when a callback changes the captured original between reads.
+  for (const lower of ['lower-source-to-hir', 'compile-to-hir'])
+    check(`(let* ((wire (emit-hir-code-checked (${lower}
         '(lambda (x typed callback)
            (declare (optimize (safety 1) (debug 1)))
            (let ((snapshot x))
@@ -4380,6 +4416,7 @@ try {
   check(await fs.readFile(new URL('./soundness-bit-measures.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-predicates.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-double-flow.lisp', import.meta.url), 'utf8'));
+  check(await fs.readFile(new URL('./soundness-float-traps.lisp', import.meta.url), 'utf8'));
 
   // A character read remains an observation across the fixed call and a
   // callback. The caller uses the old character and the live destination.

@@ -5,28 +5,36 @@
 ;; Modes: FLOOR=0, CEILING=1, TRUNCATE=2, ROUND=3.
 (define-runtime-function $rounding-native
     (($a :object) ($b :object) ($mode i32) ($floating i32)) (:object :object)
+  #@(return_call $rounding-native-mode (local.get $a) (local.get $b) (local.get $mode)
+    (local.get $floating) (i32.const 0)))
+
+(define-runtime-function $rounding-native-mode
+    (($a :object) ($b :object) ($mode i32) ($floating i32) ($ieee i32)) (:object :object)
   (:locals ($an :object) ($bn :object) ($q :object) ($r :object)
            ($kind i32) ($sign i32) ($adjust i32) ($cmp i32) ($value f64))
-  #@(if (call $zero (local.get $b)) (then (call $division-error (local.get $a) (local.get $b))))
   #@(local.set $kind (select (call $tag (local.get $a)) (call $tag (local.get $b))
     (i32.gt_u (call $tag (local.get $a)) (call $tag (local.get $b)))))
+  ;; There is no IEEE representation for an infinite integer quotient.
+  #@(if (i32.and (call $zero (local.get $b))
+        (i32.or (i32.eqz (local.get $floating)) (i32.lt_u (local.get $kind) (i32.const 3))))
+    (then (call $division-error (local.get $a) (local.get $b))))
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
     (then
       ;; Contagion applies to both operands before quotient and remainder
       ;; arithmetic, including the integer-quotient operations.
       (if (i32.ne (call $tag (local.get $a)) (local.get $kind))
-        (then (local.set $a (call $float (local.get $kind) (call $coerce-float (local.get $a) (local.get $kind))))))
+        (then (local.set $a (call $float (local.get $kind) (call $coerce-float-mode (local.get $a) (local.get $kind) (local.get $ieee))))))
       (if (i32.ne (call $tag (local.get $b)) (local.get $kind))
-        (then (local.set $b (call $float (local.get $kind) (call $coerce-float (local.get $b) (local.get $kind))))))
-      (local.set $value (struct.get $obj $f (ref.cast (ref $obj) (call $real-op (i32.const 3) (local.get $a) (local.get $b)))))
+        (then (local.set $b (call $float (local.get $kind) (call $coerce-float-mode (local.get $b) (local.get $kind) (local.get $ieee))))))
+      (local.set $value (struct.get $obj $f (ref.cast (ref $obj) (call $real-op-mode (i32.const 3) (local.get $a) (local.get $b) (local.get $ieee)))))
       (if (i32.eq (local.get $mode) (i32.const 0)) (then (local.set $value (f64.floor (local.get $value)))))
       (if (i32.eq (local.get $mode) (i32.const 1)) (then (local.set $value (f64.ceil (local.get $value)))))
       (if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $value (f64.trunc (local.get $value)))))
       (if (i32.eq (local.get $mode) (i32.const 3)) (then (local.set $value (f64.nearest (local.get $value)))))
       (local.set $q (call $float (local.get $kind) (local.get $value)))
       (if (i32.eqz (local.get $floating)) (then (local.set $q (call $rational (local.get $q)))))
-      (return (local.get $q) (call $real-op (i32.const 1) (local.get $a)
-        (call $real-op (i32.const 2) (local.get $q) (local.get $b))))))
+      (return (local.get $q) (call $real-op-mode (i32.const 1) (local.get $a)
+        (call $real-op-mode (i32.const 2) (local.get $q) (local.get $b) (local.get $ieee)) (local.get $ieee)))))
   #@(local.set $an (call $numerator (local.get $a)))
   #@(local.set $bn (call $numerator (local.get $b)))
   #@(if (i32.eq (local.get $kind) (i32.const 2))
@@ -54,11 +62,15 @@
         (then (local.set $r (call $negative (local.get $r))))))
     (else (local.set $r (call $real-op (i32.const 1) (local.get $a)
       (call $real-op (i32.const 2) (local.get $q) (local.get $b))))))
-  #@(if (local.get $floating) (then (local.set $q (call $float (i32.const 3) (call $coerce-float (local.get $q) (i32.const 3))))))
+  #@(if (local.get $floating) (then (local.set $q (call $float (i32.const 3) (call $coerce-float-mode (local.get $q) (i32.const 3) (local.get $ieee))))))
   #@(local.get $q) #@(local.get $r))
 
 (define-runtime-function $rounding-remainder
     (($left (ref null any)) ($right (ref null any)) ($floor i32)) (:object)
+  #@(return_call $rounding-remainder-mode (local.get $left) (local.get $right) (local.get $floor) (i32.const 0)))
+
+(define-runtime-function $rounding-remainder-mode
+    (($left (ref null any)) ($right (ref null any)) ($floor i32) ($ieee i32)) (:object)
   (:locals ($a :object) ($b :object) ($remainder :object)
            ($av i32) ($bv i32) ($rem i32) ($kind-a i32) ($kind-b i32)
            ($sign-a i32) ($sign-b i32) ($negative-p i32))
@@ -105,18 +117,18 @@
       (if (local.get $negative-p)
         (then (return_call $negative (local.get $remainder))))
       (return (local.get $remainder))))
-  #@(call $rounding-native (local.get $a) (local.get $b)
-    (select (i32.const 0) (i32.const 2) (local.get $floor)) (i32.const 0))
+  #@(call $rounding-native-mode (local.get $a) (local.get $b)
+    (select (i32.const 0) (i32.const 2) (local.get $floor)) (i32.const 0) (local.get $ieee))
   #@(local.set $remainder) #@(drop)
   #@(local.get $remainder))
 
-(define-runtime-function $rounding-apply (($id i32) ($args :nullable-object)) (:nullable-object)
+(define-runtime-function $rounding-apply (($id i32) ($args :nullable-object) ($ieee i32)) (:nullable-object)
   (:locals ($a :object) ($b :object) ($q :object) ($r :object) ($mode i32) ($floating i32) ($floor i32))
   #@(local.set $floor (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'mod))))
   #@(if (i32.or (local.get $floor) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'rem))))
     (then ,(wat-arity 2)
-      (local.set $r (call $rounding-remainder (call $car (local.get $args))
-        (call $car (call $cdr (local.get $args))) (local.get $floor)))
+      (local.set $r (call $rounding-remainder-mode (call $car (local.get $args))
+        (call $car (call $cdr (local.get $args))) (local.get $floor) (local.get $ieee)))
       (call $clear-values)
       (return (local.get $r))))
   (wat-arity 1 2)
@@ -129,7 +141,7 @@
     ((truncate ftruncate) #@(local.set $mode (i32.const 2)))
     ((round fround) #@(local.set $mode (i32.const 3))))
   #@(local.set $floating (i32.le_u (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'ffloor))) (i32.const 3)))
-  #@(call $rounding-native (local.get $a) (local.get $b) (local.get $mode) (local.get $floating))
+  #@(call $rounding-native-mode (local.get $a) (local.get $b) (local.get $mode) (local.get $floating) (local.get $ieee))
   #@(local.set $r) #@(local.set $q)
   #@(call $two-values (local.get $q) (local.get $r)))
 
@@ -213,5 +225,5 @@
     (else (local.get $value))))
 
 (define-runtime-section rounding-runtime-wat ()
-  ($rounding-native) ($rounding-remainder) ($rounding-apply)
+  ($rounding-native) ($rounding-native-mode) ($rounding-remainder) ($rounding-remainder-mode) ($rounding-apply)
   ($rational-in-interval-cl) ($check-rational-interval) ($rational-in-interval) ($rationalize-native))

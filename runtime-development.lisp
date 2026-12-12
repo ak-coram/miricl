@@ -1189,7 +1189,8 @@
   #@(local.set $binding (call $lexical-function (local.get $name) (local.get $env)))
   #@(local.set $name (if (result (ref null eq)) (ref.is_null (local.get $binding))
     (then (call $fdefinition (local.get $name))) (else (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))
-  #@(return_call $eval-apply (local.get $name) (call $eval-list (local.get $args) (local.get $env))))
+  #@(return_call $eval-apply (local.get $name) (call $eval-list (local.get $args) (local.get $env))
+    (call $source-ieee-mode (local.get $env))))
 
 (define-runtime-function $fasl-cons-new
     (($index i32) ($records (ref $vector)) ($values (ref $vector)) ($states (ref $vector))) ()
@@ -1434,7 +1435,7 @@
   ;; Keep bootstrap replay behind that complete initialization boundary.
   (runtime-wat-forms
     (when *source-bootstrap-p*
-      (list '(return_call $eval (local.get $form) (local.get $env)))))
+      (list '(return_call $eval (local.get $form) (call $source-default-environment (local.get $env))))))
   #@(call $apply ,(clos-library-reference 'miricl-compiler::eval-hir-in-environment)
     (call $cons (local.get $form) (call $cons (local.get $env) (ref.null eq)))))
 
@@ -1595,16 +1596,10 @@
       (drop (call $source-environment-snapshot (local.get $a)))
       (call $require-symbol (local.get $b))
       (if (i32.eq (local.get $mode) (i32.const 53))
-        (then (return (call $cons (call $environment-binding (i32.const 33) (call $id (local.get $b))
-          (local.get $c) (ref.null eq) (ref.null eq) (local.get $b)) (local.get $a)))))
-      (block $declaration-done (loop $declaration-next
-        (br_if $declaration-done (ref.is_null (local.get $a)))
-        (local.set $compiled (call $car (local.get $a)))
-        (if (i32.eq (call $tag (local.get $compiled)) (i32.const 33))
-          (then (if (ref.eq (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $compiled))) (local.get $b))
-            (then (return (call $cons (local.get $b) (struct.get $obj $a (ref.cast (ref $obj) (local.get $compiled)))))))))
-        (local.set $a (call $cdr (local.get $a))) (br $declaration-next)))
-      (return (ref.null eq))))
+        (then (return_call $bind-declaration (local.get $a) (local.get $b) (local.get $c))))
+      (local.set $compiled (call $find-declaration (local.get $a) (local.get $b)))
+      (if (ref.is_null (local.get $compiled)) (then (return (ref.null eq))))
+      (return (call $cons (local.get $b) (struct.get $obj $a (ref.cast (ref $obj) (local.get $compiled)))))))
   #@(if (i32.eq (local.get $mode) (i32.const 55))
     (then
       (call $arity (local.get $args) (i32.const 2) (i32.const 2))
@@ -1679,7 +1674,17 @@
   #@(if (i32.eq (local.get $mode) (i32.const 52))
     (then (return (call $symbol-value ,(clos-library-reference '%size-default-policy)))))
   #@(if (i32.eq (local.get $mode) (i32.const 36))
-    (then (return (call $symbol-value ,(clos-library-reference '%safety-default-level)))))
+    (then
+      (if (i32.eqz (ref.is_null (local.get $a)))
+        (then
+          (drop (call $source-environment-snapshot (local.get $a)))
+          (local.set $compiled (call $find-declaration (local.get $a) ,(clos-library-reference '%optimize-safety-level)))
+          (if (i32.eqz (ref.is_null (local.get $compiled)))
+            (then
+              (local.set $b (struct.get $obj $a (ref.cast (ref $obj) (local.get $compiled))))
+              ,(wat-fail-when #@(i32.gt_u (call $natural-count (local.get $b)) (i32.const 3)) :malformed-form)
+              (return (local.get $b))))))
+      (return (call $symbol-value ,(clos-library-reference '%safety-default-level)))))
   #@(if (i32.eq (local.get $mode) (i32.const 37))
     (then (return (call $int
       (if (result i32) (call $symbolp (local.get $a))

@@ -140,6 +140,10 @@
       (then (return (call $unbound-value (local.get $x)))))
   #@(array.get $vector (local.get $cell) (i32.const 1)))
 
+(define-runtime-function $float-trapped (($id i32)) (i32)
+  ;; Resolve the active thread's binding only on an exceptional result.
+  #@(i32.eqz (ref.is_null (call $symbol-value (call $symbol (local.get $id))))))
+
 (define-runtime-function $set-symbol-value (($x :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($binding :nullable-object))
   #@(local.set $binding (call $checked-write-binding (local.get $x)))
@@ -875,7 +879,7 @@
   #@(global $unbound-symbol (mut i32) (i32.const 0))
   #@(func (export "unbound-symbol") (result i32) (global.get $unbound-symbol))
   ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($checked-write-binding) ($value-binding) ($boundp) ($symbol-value)
-  ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
+  ($float-trapped) ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($wrapper-source-function) ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)

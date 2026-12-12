@@ -199,11 +199,23 @@
       (global.set $backtrace-depth (local.get $backtrace-depth))))
   #@(i32.const 1))
 
+(define-runtime-function $ieee-dispatch-p (($name :nullable-object) ($ieee i32)) (i32)
+  (:locals ($id i32))
+  ;; Keep fixed arity calls for operations unaffected by the float policy.
+  #@(if (i32.eqz (local.get $ieee)) (then (return (i32.const 0))))
+  #@(local.set $id (call $id (local.get $name)))
+  #@(if (i32.lt_s (local.get $id) (i32.const 0))
+    (then (local.set $id (call $native-builtin-id (local.get $name)))))
+  (wat-symbol-branch '(local.get $id) (miricl-compiler::native-ieee-operations)
+    (wat-fragment #@(return (i32.const 1))))
+  #@(i32.const 0))
+
 (define-runtime-function $eval-apply
-    (($name :nullable-object) ($args :nullable-object)) (:nullable-object)
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($rest :nullable-object)
            ($arity i32) ($result :nullable-object) ($hit i32))
   #@(block $ordinary
+    (br_if $ordinary (call $ieee-dispatch-p (local.get $name) (local.get $ieee)))
     (br_if $ordinary (i32.ne (call $tag (local.get $args)) (i32.const 7)))
     (local.set $a (call $car (local.get $args)))
     (local.set $rest (call $cdr (local.get $args)))
@@ -217,7 +229,30 @@
     (call $eval-apply-fixed (local.get $name) (local.get $a) (local.get $b) (ref.null eq) (local.get $arity))
     (local.set $hit) (local.set $result)
     (if (local.get $hit) (then (return (local.get $result)))))
-  #@(return_call $apply (local.get $name) (local.get $args)))
+  #@(return_call $apply-mode (local.get $name) (local.get $args) (local.get $ieee)))
+
+(define-runtime-function $source-ieee-mode (($env :nullable-object)) (i32)
+  (:locals ($binding :nullable-object))
+  ;; The initial package forms precede installation of the library symbols.
+  #@(if (i32.eqz (array.len (global.get $clos-library-symbols))) (then (return (i32.const 0))))
+  #@(local.set $binding (call $find-declaration (local.get $env) ,(clos-library-reference '%optimize-safety-level)))
+  #@(if (ref.is_null (local.get $binding)) (then (return (i32.const 1))))
+  #@(i32.lt_u (call $natural-count (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))) (i32.const 3)))
+
+(define-runtime-function $source-default-environment (($env :nullable-object)) (:nullable-object)
+  (:locals ($level :nullable-object))
+  ;; No binding represents the default safety 1. Capture other proclamations
+  ;; at definition time so later changes cannot affect an existing closure.
+  #@(if (i32.eqz (ref.is_null (local.get $env))) (then (return (local.get $env))))
+  #@(if (array.len (global.get $clos-library-symbols))
+    (then
+      (if (call $boundp ,(clos-library-reference '%safety-default-level))
+        (then
+          (local.set $level (call $symbol-value ,(clos-library-reference '%safety-default-level)))
+          (if (i32.ne (call $natural-count (local.get $level)) (i32.const 1))
+            (then (return (call $bind-declaration (local.get $env) ,(clos-library-reference '%optimize-safety-level)
+              (local.get $level)))))))))
+  #@(local.get $env))
 
 (define-runtime-function $validate-params (($params :nullable-object)) ()
   (:locals ($seen :nullable-object) ($name :nullable-object) ($id i32))
@@ -389,7 +424,7 @@
 (define-runtime-function $eval1
     (($form :nullable-object) ($env :nullable-object) ($id i32))
     (:nullable-object)
-  (:locals ($values-count i32)
+  (:locals ($values-count i32) ($ieee i32)
            ($secondary :nullable-object) ($tertiary :nullable-object)
            ($index i32)
            ($args :nullable-object)
@@ -554,7 +589,7 @@
             (block $last (loop $next
               (br_if $last (ref.is_null (call $cdr (local.get $binding))))
               (local.set $binding (call $cdr (local.get $binding))) (br $next))))))
-      #@(return (call $apply (local.get $name) (local.get $bindings))))
+      #@(return (call $apply-mode (local.get $name) (local.get $bindings) (call $source-ieee-mode (local.get $env)))))
     (multiple-value-prog1
       (wat-arity 1 2147483647)
       #@(local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
@@ -706,7 +741,7 @@
       (wat-arity 1 2)
       ;; EVAL evaluates this form in the null lexical environment and returns
       ;; only its primary value. Dynamic bindings remain in effect.
-      #@(local.set $value (call $eval (call $car (local.get $args)) (ref.null eq)))
+      #@(local.set $value (call $evaluate-in-environment (call $car (local.get $args)) (ref.null eq)))
       #@(call $clear-values)
       #@(return (local.get $value)))
     (locally
@@ -719,6 +754,7 @@
   #@(if (call $symbolp (local.get $name))
     (then (if (i32.eq (call $tag (local.get $binding)) (i32.const 30))
       (then (local.set $name (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))))
+  #@(local.set $ieee (call $source-ieee-mode (local.get $env)))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'values)))
     (then
       (local.set $values-count (call $small-value-count (local.get $args)))
@@ -742,21 +778,23 @@
             (then (local.set $args (call $cons (local.get $secondary) (local.get $args)))))
           (if (local.get $values-count)
             (then (local.set $args (call $cons (local.get $value) (local.get $args)))))
-          (return_call $eval-apply (local.get $name) (local.get $args))))
+          (return_call $eval-apply (local.get $name) (local.get $args) (local.get $ieee))))
       (call $eval-overflow-values (local.get $args) (local.get $env))
       (local.set $values-count) (local.set $args))
     (else
       (call $eval-call-arguments (local.get $args) (local.get $env))
       (local.set $values-count) (local.set $args) (local.set $secondary) (local.set $value)
-      (call $eval-apply-fixed (local.get $name) (local.get $value) (local.get $secondary)
-        (local.get $args) (local.get $values-count))
-      (local.set $index) (local.set $tertiary)
-      (if (local.get $index) (then (return (local.get $tertiary))))
+      (if (i32.eqz (call $ieee-dispatch-p (local.get $name) (local.get $ieee)))
+        (then
+          (call $eval-apply-fixed (local.get $name) (local.get $value) (local.get $secondary)
+            (local.get $args) (local.get $values-count))
+          (local.set $index) (local.set $tertiary)
+          (if (local.get $index) (then (return (local.get $tertiary))))))
       (if (i32.gt_u (local.get $values-count) (i32.const 1))
         (then (local.set $args (call $cons (local.get $secondary) (local.get $args)))))
       (if (local.get $values-count)
         (then (local.set $args (call $cons (local.get $value) (local.get $args)))))
-      (return_call $apply (local.get $name) (local.get $args))))
+      (return_call $apply-mode (local.get $name) (local.get $args) (local.get $ieee))))
   ;; A direct VALUES call owns this freshly evaluated argument spine. Other
   ;; public calls snapshot their values because APPLY may share a user's list.
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'values)))
@@ -766,7 +804,7 @@
               (then (i32.eq (call $value-n (local.get $name)) (i32.const ,(1+ (runtime-symbol-id 'values)))))
               (else (i32.const 0)))
         (then (return (call $return-values-count (local.get $args) (local.get $values-count)))))))
-  #@(return_call $eval-apply (local.get $name) (local.get $args)))
+  #@(return_call $eval-apply (local.get $name) (local.get $args) (local.get $ieee)))
 
 (define-runtime-function $eval-setf
     (($place :nullable-object) ($form :nullable-object) ($env :nullable-object))
@@ -829,10 +867,10 @@
   ($validate-params)
   ($declared-special-p)
   ($eval0)
-  ($eval1) ($eval-call-arguments))
+  ($eval1) ($eval-call-arguments) ($source-ieee-mode) ($source-default-environment))
 
 (define-runtime-section eval-runtime-wat ()
   ($evaluate-form)
   ($operator)
-  ($eval-apply) ($eval-apply-fixed)
+  ($ieee-dispatch-p) ($eval-apply) ($eval-apply-fixed)
   (if *source-bootstrap-p* (source-eval-runtime-wat) ""))

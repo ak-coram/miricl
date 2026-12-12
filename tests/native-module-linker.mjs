@@ -888,11 +888,19 @@ if (mode === 'prepare') {
     ['integer', 'i32', 'i32.const 2147483647'],
     ['wide', 'i64', 'i64.const -9223372036854775808'],
     ['immediate', 'i32', 'i32.const -1073741824 ref.i31 i31.get_s'],
+    ['external-minimum', '(ref extern)', 'i32.const -1073741824 ref.i31 extern.convert_any'],
+    ['external-maximum', '(ref extern)', 'i32.const 1073741823 ref.i31 extern.convert_any'],
+    ['external-zero', '(ref extern)', 'i32.const 0 ref.i31 extern.convert_any'],
     ['f32-bits', 'i32', 'f32.const nan:0x412345 i32.reinterpret_f32'],
     ['f64-bits', 'i64', 'f64.const -nan:0x8123456789abc i64.reinterpret_f64'],
     ['negative-zero', 'f64', 'f64.const -0'],
   ];
   await fs.writeFile(pathname, `(module
+    (func (export "mixed") (param externref) (result externref i32)
+      local.get 0 any.convert_extern extern.convert_any
+      i32.const -1073741824 ref.i31 extern.convert_any
+      any.convert_extern ref.cast (ref i31)
+      i32.const -1073741824 ref.i31 ref.eq)
     ${constants.map(([entry, result, instructions]) => `
       (func (export "${entry}") (result ${Array(16).fill(result).join(' ')})
         ${(instructions + '\n').repeat(16)})`).join('\n')})`);
@@ -903,10 +911,16 @@ if (mode === 'prepare') {
     const entries = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
     for (const [entry, value] of [
       ['integer', 2147483647], ['wide', -(1n << 63n)], ['immediate', -1073741824],
+      ['external-minimum', -1073741824], ['external-maximum', 1073741823], ['external-zero', 0],
       ['f32-bits', 0x7fc12345], ['f64-bits', BigInt.asIntN(64, 0xfff8123456789abcn)],
       ['negative-zero', -0],
     ]) {
       assert.deepEqual(entries[entry](), Array(16).fill(value), entry);
+    }
+    for (const reference of [null, {}, 0, -17]) {
+      const [returned, equal] = entries.mixed(reference);
+      assert.equal(returned, reference);
+      assert.equal(equal, 1);
     }
   }
   console.log('Native module optimizer: pooled constants preserve integer values, i31 representation, signed zero, and NaN bits.');

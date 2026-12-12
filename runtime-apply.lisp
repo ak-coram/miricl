@@ -20,17 +20,27 @@
 (define-runtime-function $apply0
     (($name :nullable-object) ($args :nullable-object))
     (:nullable-object)
+  #@(return_call $apply0-mode (local.get $name) (local.get $args) (i32.const 0)))
+
+(define-runtime-function $apply0-mode
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32))
+    (:nullable-object)
   ;; Internal APPLY owns raw slot storage. Exported native/JS call adapters
   ;; snapshot foreign raw arrays before arriving here or reaching a checkpoint.
   #@(if (ref.test (ref $objects) (local.get $args))
     (then (call $native-validate-packet (ref.cast (ref $objects) (local.get $args)))))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  #@(return_call $apply0-ready (local.get $name) (local.get $args)))
+  #@(return_call $apply0-ready-mode (local.get $name) (local.get $args) (local.get $ieee)))
 
 ;; Only checked internal callers enter after raw admission and the application
 ;; checkpoint. Keeping the ordinary owner here also serves speculative misses.
 (define-runtime-function $apply0-ready
     (($name :nullable-object) ($args :nullable-object))
+    (:nullable-object)
+  #@(return_call $apply0-ready-mode (local.get $name) (local.get $args) (i32.const 0)))
+
+(define-runtime-function $apply0-ready-mode
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32))
     (:nullable-object)
   (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
            ($handlers :nullable-object) ($restarts :nullable-object)
@@ -51,7 +61,7 @@
           (else (call $native-checked-value
             (call $native-shared-entry (extern.convert_any (local.get $name))
               (extern.convert_any (local.get $args)))))))
-      (else (call $apply1 (local.get $name) (local.get $args))))))
+      (else (call $apply1-mode (local.get $name) (local.get $args) (local.get $ieee))))))
 
 ;; A runtime callback already has its operands in locals. Only a function
 ;; object that ordinary APPLY0 would send to the shared attached entry can
@@ -493,8 +503,24 @@
           (i32.const 0)) :malformed-form)))))
   #@(local.get $value))
 
+;; A nonempty sum or product starts at its first argument. In particular,
+;; adding an implicit positive zero could lose a negative zero.
+(define-runtime-function $short-arithmetic
+    (($op i32) ($count i32) ($value :nullable-object) ($ieee i32) ($args :nullable-object)) (:object)
+  #@(if (i32.eqz (local.get $count))
+    (then
+      ,(wat-fail-when #@(i32.and (local.get $op) (i32.const 1)) :wrong-arity)
+      (return (ref.i31 (i32.eq (local.get $op) (i32.const 2))))))
+  #@(drop (call $number (local.get $value)))
+  #@(if (i32.eq (local.get $op) (i32.const 1))
+    (then (return_call $negate-number (ref.as_non_null (local.get $value)))))
+  #@(if (i32.eq (local.get $op) (i32.const 3))
+    (then (return_call $op-mode-arguments (local.get $op) (ref.i31 (i32.const 1))
+      (local.get $value) (local.get $ieee) (local.get $args))))
+  #@(ref.as_non_null (local.get $value)))
+
 (define-runtime-function $packet-arithmetic
-    (($op i32) ($packet (ref $objects)) ($count i32)) (:object)
+    (($op i32) ($packet (ref $objects)) ($count i32) ($ieee i32)) (:object)
   (:locals ($index i32) ($value :nullable-object) ($result :nullable-object)
            ($word i64) ($term i64) ($next i64))
   ;; APPLY owns the named frame and all slots. Keep an exact scalar prefix
@@ -502,26 +528,18 @@
   ;; twice, including when a later argument introduces float contagion.
   #@(block $general
     (block $scalar-miss
-      (if (i32.and (local.get $op) (i32.const 1))
-        (then
-          ,(wat-arity 1 2147483647 #@(local.get $count))
-          (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))
-          (local.set $index (i32.const 1))
-          (if (i32.eq (local.get $count) (i32.const 1))
-            (then
-              (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
-              (if (i32.eq (local.get $op) (i32.const 1))
-                (then (return_call $negate-number (ref.as_non_null (local.get $result)))))
-              (return_call $op (local.get $op) (ref.i31 (i32.const 1)) (local.get $result))))
-          (block $decoded
-            (block $initial-miss
-              ,(wat-decode-scalar-integer '$value '$word '$initial-miss)
-              (br $decoded))
-            (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
-            (br $general)))
-        (else
-          ;; The identities must also take part in the first noninteger step.
-          (local.set $word (i64.extend_i32_u (i32.eq (local.get $op) (i32.const 2))))))
+      (if (local.get $count)
+        (then (local.set $value (array.get $objects (local.get $packet) (i32.const 0)))))
+      (if (i32.le_u (local.get $count) (i32.const 1))
+        (then (return_call $short-arithmetic (local.get $op) (local.get $count)
+          (call $checked-numeric-layout (local.get $value) (i32.const 5)) (local.get $ieee) (local.get $packet))))
+      (local.set $index (i32.const 1))
+      (block $decoded
+        (block $initial-miss
+          ,(wat-decode-scalar-integer '$value '$word '$initial-miss)
+          (br $decoded))
+        (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
+        (br $general))
       (loop $scalar
         (if (i32.eq (local.get $index) (local.get $count))
           (then (return_call $int64 (local.get $word))))
@@ -558,8 +576,9 @@
         (br $scalar)))
     (local.set $result (call $int64 (local.get $word))))
   #@(loop $next-operand
-    (local.set $result (call $op (local.get $op) (local.get $result)
-      (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index)) (i32.const 5))))
+    (local.set $result (call $op-mode-arguments (local.get $op) (local.get $result)
+      (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index)) (i32.const 5))
+      (local.get $ieee) (local.get $packet)))
     (local.set $index (i32.add (local.get $index) (i32.const 1)))
     (br_if $next-operand (i32.lt_u (local.get $index) (local.get $count))))
   #@(ref.as_non_null (local.get $result)))
@@ -628,6 +647,11 @@
 (define-runtime-function $apply1
     (($name :nullable-object) ($args :nullable-object))
     (:nullable-object)
+  #@(return_call $apply1-mode (local.get $name) (local.get $args) (i32.const 0)))
+
+(define-runtime-function $apply1-mode
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32))
+    (:nullable-object)
   (:locals ($code i32) ($id i32)
            ($n i32)
            ($op i32)
@@ -661,8 +685,8 @@
   #@(if (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'funcall))))
     (then
       (call $native-check-arguments (extern.convert_any (local.get $args)) (i32.const 1) (i32.const -1))
-      (return_call $apply (call $native-packet-ref-cl (local.get $args) (call $int (i32.const 0)))
-        (call $native-packet-tail (local.get $args) (i32.const 1)))))
+      (return_call $apply-mode (call $native-packet-ref-cl (local.get $args) (call $int (i32.const 0)))
+        (call $native-packet-tail (local.get $args) (i32.const 1)) (local.get $ieee))))
   #@(if (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'apply))))
     (then
       (call $native-check-arguments (extern.convert_any (local.get $args)) (i32.const 2) (i32.const -1))
@@ -672,7 +696,7 @@
       ;; A list splice shares its public tail and keeps the ordinary binder.
       (if (i32.and (ref.test (ref $objects) (local.get $b)) (ref.test (ref $native-scalar-function) (local.get $a)))
         (then (return_call $native-apply-list-selected (local.get $a) (local.get $b))))
-      (return_call $apply (local.get $a) (local.get $b))))
+      (return_call $apply-mode (local.get $a) (local.get $b) (local.get $ieee))))
   ;; HIR argument binders accept owned raw packets as well as Lisp lists.
   ;; APPLY0 has validated every raw slot before its checkpoint, independently
   ;; of whether the public HIR body contains CHECK-ARGUMENTS. A shared cons
@@ -695,7 +719,7 @@
             (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
           (if (i32.le_u (local.tee $op (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id '+))))
                         (i32.const 3))
-            (then (return_call $packet-arithmetic (local.get $op) (local.get $packet) (local.get $n))))
+            (then (return_call $packet-arithmetic (local.get $op) (local.get $packet) (local.get $n) (local.get $ieee))))
           (return_call $packet-comparison (local.get $id) (local.get $packet) (local.get $n)))))
       ,(wat-integer-branch '(local.get $code)
         (append (fixed-array-codes nil) (fixed-array-codes t))
@@ -813,7 +837,7 @@
       #@(return (call $upgraded-complex-part-type (call $car (local.get $args))
         (call $car (call $cdr (local.get $args))))))
     ((decode-float scale-float float-radix float-sign float-digits float-precision integer-decode-float)
-      #@(return (call $float-property-apply (local.get $id) (local.get $args))))
+      #@(return (call $float-property-apply (local.get $id) (local.get $args) (local.get $ieee))))
     ((make-concatenated-stream concatenated-stream-streams make-echo-stream echo-stream-input-stream echo-stream-output-stream
       make-broadcast-stream broadcast-stream-streams file-length file-position file-string-length stream-external-format read-byte write-byte
       make-two-way-stream two-way-stream-input-stream two-way-stream-output-stream
@@ -834,7 +858,7 @@
                 (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id 'sxhash))))
     (then (return (call $development-apply (local.get $id) (local.get $args)))))
   #@(if (i32.ge_s (local.get $id) (i32.const ,(runtime-symbol-id 'append)))
-      (then (return (call $sequence-apply (local.get $id) (local.get $args)))))
+      (then (return (call $sequence-apply (local.get $id) (local.get $args) (local.get $ieee)))))
   #@(if (i32.ge_s (local.get $id) (i32.const ,(runtime-symbol-id 'condition)))
       (then (return (call $condition-apply (local.get $id) (local.get $args)))))
   #@(if (i32.lt_s (local.get $code) (i32.const 0))
@@ -855,19 +879,15 @@
                (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id '/))))
       (then
         (local.set $op (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id '+))))
-        (if (i32.or (i32.eq (local.get $op) (i32.const 1)) (i32.eq (local.get $op) (i32.const 3)))
-            (then ,(wat-arity 1 2147483647 #@(local.get $n))
-                  (local.set $result (call $number (local.get $a)))
-                  (local.set $args (local.get $rest))
-                  (if (ref.is_null (local.get $args))
-                      (then
-                        (if (i32.eq (local.get $op) (i32.const 1))
-                          (then (return (call $negate-number (ref.as_non_null (local.get $result))))))
-                        (return (call $op (local.get $op) (call $int (i32.const 1)) (local.get $result))))))
-            (else (local.set $result (call $int (select (i32.const 0) (i32.const 1) (i32.eqz (local.get $op)))))))
-        (block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
-          (local.set $result (call $op (local.get $op) (local.get $result) (call $car (local.get $args))))
-          (local.set $args (call $cdr (local.get $args))) (br $next))) (return (local.get $result))))
+        (if (i32.le_u (local.get $n) (i32.const 1))
+          (then (return_call $short-arithmetic (local.get $op) (local.get $n)
+            (local.get $a) (local.get $ieee) (local.get $args))))
+        (local.set $result (call $number (local.get $a)))
+        ;; Keep the original argument list available to arithmetic conditions.
+        (block $done (loop $next (br_if $done (ref.is_null (local.get $rest)))
+          (local.set $result (call $op-mode-arguments (local.get $op) (local.get $result)
+            (call $car (local.get $rest)) (local.get $ieee) (local.get $args)))
+          (local.set $rest (call $cdr (local.get $rest))) (br $next))) (return (local.get $result))))
   #@(if (i32.and (i32.ge_s (local.get $id) (i32.const ,(runtime-symbol-id '=)))
                (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
       (then
@@ -899,7 +919,7 @@
       (wat-arity 1 1 #@(local.get $n))
       #@(drop (call $number (local.get $a)))
       #@(if (i32.eq (call $tag (local.get $a)) (i32.const 5))
-          (then (return (call $complex-absolute (ref.as_non_null (local.get $a))))))
+          (then (return (call $complex-absolute (ref.as_non_null (local.get $a)) (local.get $ieee)))))
       #@(if (i32.ge_u (call $tag (local.get $a)) (i32.const 3))
           (then (return (call $float (call $tag (local.get $a)) (f64.abs (struct.get $obj $f (ref.cast (ref $obj) (local.get $a))))))))
       #@(return (if (result (ref eq)) (i32.lt_s (call $compare (local.get $a) (call $int (i32.const 0))) (i32.const 0))
@@ -915,7 +935,7 @@
     (complex
       (wat-arity 1 2 #@(local.get $n))
       #@(if (ref.is_null (local.get $rest)) (then (local.set $b (call $int (i32.const 0)))))
-      #@(return (call $complex (call $real (local.get $a)) (call $real (local.get $b))))))
+      #@(return (call $complex-mode (call $real (local.get $a)) (call $real (local.get $b)) (local.get $ieee)))))
   #@(if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'realpart)))
               (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'imagpart))))
       (then ,(wat-arity 1 1 #@(local.get $n))
@@ -931,7 +951,7 @@
       #@(if (i32.eqz (ref.is_null (local.get $rest)))
           (then ,(wat-fail-when #@(i32.eqz (call $typep (local.get $b) (call $symbol (i32.const ,(runtime-symbol-id 'float))))) :expected-number)
                 (local.set $op (call $tag (local.get $b)))))
-      #@(return (call $float (local.get $op) (call $coerce-float (ref.as_non_null (local.get $a)) (local.get $op)))))
+      #@(return (call $float (local.get $op) (call $coerce-float-mode (ref.as_non_null (local.get $a)) (local.get $op) (local.get $ieee)))))
     (typep
       (wat-arity 2 3 #@(local.get $n))
       #@(return (call $bool (call $typep-environment (local.get $a) (local.get $b)
@@ -983,44 +1003,48 @@
         (then
           (if (call $zero (ref.as_non_null (local.get $b)))
             (then (return (call $expt-one (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
+          ;; Nonfinite powers cannot be decomposed into an exact rational.
+          (if (i32.eqz (call $finite-number-p (ref.as_non_null (local.get $b))))
+            (then (return (call $expt-transcendental
+              (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee)))))
           (if (call $zero (ref.as_non_null (local.get $a)))
             (then (if (i32.gt_s (call $compare (call $part (ref.as_non_null (local.get $b)) (i32.const 0))
               (call $int (i32.const 0))) (i32.const 0))
-              (then (return (call $op (i32.const 2) (local.get $a) (local.get $b)))))))
+              (then (return (call $op-mode (i32.const 2) (local.get $a) (local.get $b) (local.get $ieee)))))))
           (if (i32.gt_u (i32.sub (call $tag (local.get $b)) (i32.const 3)) (i32.const 1))
             (then (return (call $expt-transcendental
-              (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
+              (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee)))))
           (local.set $power (call $rational (ref.as_non_null (local.get $b))))
           (if (i32.ne (call $tag (local.get $power)) (i32.const 1))
             (then (return (call $expt-transcendental
-              (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
+              (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee)))))
           ;; Float integral powers retain contagion while using exact integer
           ;; exponent bits. Convert the base before squaring to bound storage.
-          (local.set $a (call $op (i32.const 2) (local.get $a)
-            (call $float (call $tag (local.get $b)) (f64.const 1))))
+          (local.set $a (call $op-mode (i32.const 2) (local.get $a)
+            (call $float (call $tag (local.get $b)) (f64.const 1)) (local.get $ieee)))
           (local.set $b (local.get $power))))
       #@(if (i32.le_u (i32.sub (call $tag (local.get $a)) (i32.const 3)) (i32.const 1))
         (then (return (call $expt-float-integer (ref.as_non_null (local.get $a))
-          (ref.as_non_null (local.get $b)) (local.get $args)))))
+          (ref.as_non_null (local.get $b)) (local.get $args) (local.get $ieee)))))
       #@(local.set $negative (i32.lt_s (call $value-n (local.get $b)) (i32.const 0)))
       #@(local.set $power (call $iabs (ref.as_non_null (local.get $b))))
       #@(local.set $result (call $expt-one (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))
       #@(block $done (loop $next
         (br_if $done (call $zero (local.get $power)))
         (call $idiv (local.get $power) (call $int (i32.const 2))) (local.set $r) (local.set $power)
-        (if (i32.eqz (call $zero (local.get $r))) (then (local.set $result (call $op (i32.const 2) (local.get $result) (local.get $a)))))
-        (if (i32.eqz (call $zero (local.get $power))) (then (local.set $a (call $op (i32.const 2) (local.get $a) (local.get $a)))))
+        (if (i32.eqz (call $zero (local.get $r))) (then (local.set $result (call $op-mode (i32.const 2) (local.get $result) (local.get $a) (local.get $ieee)))))
+        (if (i32.eqz (call $zero (local.get $power))) (then (local.set $a (call $op-mode (i32.const 2) (local.get $a) (local.get $a) (local.get $ieee)))))
         (br $next)))
-      #@(if (local.get $negative) (then (local.set $result (call $op (i32.const 3) (call $int (i32.const 1)) (local.get $result)))))
+      #@(if (local.get $negative) (then (local.set $result (call $op-mode (i32.const 3) (call $int (i32.const 1)) (local.get $result) (local.get $ieee)))))
       #@(return (local.get $result))))
   (wat-fail :undefined-function)
   #@(ref.null eq))
 
 (define-runtime-section apply-runtime-wat ()
-  ($apply0) ($apply0-ready) ($fixed-byte-apply) ($fixed-byte-apply-framed)
+  ($apply0) ($apply0-mode) ($apply0-ready) ($apply0-ready-mode) ($fixed-byte-apply) ($fixed-byte-apply-framed)
   ($callback-entry) ($callback0) ($callback1) ($callback2) ($callback3) ($callback4)
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
   ($native-short-apply-tail-p) ($native-prefixed-apply-ready)
-  ($array-packet-result) ($checked-numeric-layout) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison) ($apply1))
+  ($array-packet-result) ($checked-numeric-layout) ($short-arithmetic) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison) ($apply1) ($apply1-mode))

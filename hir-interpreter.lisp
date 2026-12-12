@@ -72,12 +72,36 @@
                     (list (hir-code-name (hir-binding-name identity)) (if (hir-binding-local identity) 1 0))
                     (list (hir-target-name identity) 2))) 'simple-vector)))
 
+(defun hir-code-alias-root (id aliases)
+  (let ((remaining (length aliases)))
+    (loop while (>= (svref aliases id) 0) do
+      (when (minusp (decf remaining)) (hir-code-error id "circular HIR value aliases"))
+      (setq id (svref aliases id)))
+    id))
+
+(defun hir-code-checked-copy-source-p (value aliases)
+  ;; COPY itself admits its operand. Reuse an earlier COPY by induction on
+  ;; SSA definitions, whether that COPY survives or has a proved source.
+  ;; PRIMARY can read a field of an externally supplied cons, and a call
+  ;; can return such a field. Neither establishes Lisp-value ingress.
+  (let ((producer (hir-value-producer value)))
+    (and (%hir-instruction-p producer)
+         (case (hir-instruction-opcode producer)
+           ((:argument :argument-present :rest-argument :dynamic-rest-argument
+             :keyword-argument :keyword-present :value-ref :checked-argument
+             :truth :list :values-list :closure :cell-write :global-write :copy) t)
+           ((:cell-new :cell-read)
+            ;; An omitted cell operation did not validate the initializer.
+            ;; A retained read checks the cell's value or emits a scoped COPY.
+            (minusp (svref aliases (hir-value-id value))))))))
+
 (defun hir-code-cell-aliases (function captured scoped-copies-p)
   ;; Prove from actual uses that a cell has no observable identity and
   ;; never changes. Retain each stronger scoped assertion at its read.
   (let* ((count (hir-function-value-count function))
          (candidates (make-array count :initial-element nil))
-         (aliases (make-array count :initial-element -1)))
+         (aliases (make-array count :initial-element -1))
+         (copies nil))
     (when (>= (hir-function-debug-level function) 3) (return-from hir-code-cell-aliases aliases))
     (dolist (value (hir-function-values function))
       (let ((producer (hir-value-producer value)))
@@ -89,6 +113,9 @@
     (dolist (block (hir-function-blocks function))
       (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
         (let ((output (hir-instruction-output instruction)))
+          (when (and (eq (hir-instruction-opcode instruction) :copy) scoped-copies-p
+                     (< (hir-function-debug-level function) 2))
+            (push output copies))
           (loop for input in (hir-instruction-inputs instruction) for position from 0 do
             (unless (and (zerop position) (eq (hir-instruction-opcode instruction) :cell-read)
                          output (eq (hir-value-kind output) :single))
@@ -108,15 +135,28 @@
                            ((not scoped-copies-p)
                             (setf (svref candidates cell-id) :keep-cell
                                   (svref aliases cell-id) -1))))))))))
+    (when copies
+      ;; An initializer of a substituted cell can already carry that
+      ;; binding's name. Preserve each such register in the debug table.
+      (dolist (binding (hir-function-bindings function))
+        (let ((cell (hir-binding-cell binding)))
+          (when cell
+            (setf (svref candidates (hir-code-alias-root (hir-value-id cell) aliases)) :named))))
+      (dolist (value copies)
+        (let ((input (first (hir-instruction-inputs (hir-value-producer value))))
+              (id (hir-value-id value)))
+          (when (and (not (eq (svref candidates id) :named))
+                     (eq (hir-value-kind value) :single) (eq (hir-value-kind input) :single)
+                     (not (hir-value-declaration value))
+                     (or (eq (hir-value-type value) t)
+                         (equal (hir-value-type value) (hir-value-type input)))
+                     (hir-code-checked-copy-source-p input aliases))
+            (setf (svref aliases id) (hir-value-id input))))))
     aliases))
 
 (defun hir-code-register (value plans)
-  (let* ((function (hir-value-owner value)) (plan (gethash function plans))
-         (aliases (svref plan 0)) (indices (svref plan 1)) (id (hir-value-id value)) (remaining (length aliases)))
-    (loop while (>= (svref aliases id) 0) do
-      (when (minusp (decf remaining)) (hir-code-error id "circular HIR value aliases"))
-      (setq id (svref aliases id)))
-    (svref indices id)))
+  (let ((plan (gethash (hir-value-owner value) plans)))
+    (svref (svref plan 1) (hir-code-alias-root (hir-value-id value) (svref plan 0)))))
 
 (defun hir-code-single-calls (function)
   ;; A call may return arbitrary values. Avoid materializing the value group
@@ -361,17 +401,20 @@
     (unless (and (consp source) (eq (car source) 'lambda))
       (compiler-input-fail "lambda expression" source "expected a lambda expression"))
     (compiler-function-name name "function name")
-    (when source-environment (compiler-primitive 48 source-environment))
+    ;; Primitive 36 checks the environment before reading its lexical policy.
+    ;; Debugger expressions retain the debugger's checked default.
     (unless (and (simple-vector-p registers) (simple-vector-p captures))
       (hir-code-error scope "invalid live debug registers"))
-    (let* ((scope (svref (svref (copy-hir-debug-sites
+    (let* ((safety (or (compiler-primitive 36 source-environment) 1))
+           (scope (svref (svref (copy-hir-debug-sites
                      (vector (vector 0 nil 0 0 scope 0 nil)) (length registers) (length captures)) 0) 4))
            (arguments nil) (variables nil) (functions nil) (targets nil) (factory nil) (macros nil)
            (*hir-unit* (make-hir-unit-record)) (*hir-specials* nil)
            (*hir-debug-level* (if debugger-p 2 (or (compiler-primitive 33 nil) 1)))
            (*hir-size-policy* (or (compiler-primitive 52 nil) 25))
            (*hir-macro-context* (hir-import-macro-context source-environment nil nil)) (*hir-debug-write-types* t)
-           (*hir-safety-level* 3) (*hir-types* nil) (*hir-inline-policy* nil) (*hir-inlining* nil)
+           (*hir-safety-level* (if debugger-p 3 safety))
+           (*hir-types* nil) (*hir-inline-policy* nil) (*hir-inlining* nil)
            (*hir-function-index* nil)
            (*hir-inline-small-functions* nil) (*hir-debug-info-enabled* (not debugger-p)) (*hir-debug-sites* nil)
            (*hir-source-path* nil) (*hir-origin* nil)

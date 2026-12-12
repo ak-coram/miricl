@@ -20,13 +20,18 @@
 (defun hir-list-inputs (start &optional groups)
   `(call $hir-input-list (local.get $registers) (local.get $decoded) (i32.const ,start) (local.get $count)
      (i32.const ,(if groups 1 0))))
+(defun hir-ieee-mode ()
+  ;; Both decoders retain the instruction's two high SAFETY bits.
+  '(i32.lt_u (local.get $header) (i32.const 192)))
+
 (defun hir-primary-call-wat (&optional arity)
   ;; Reuse the native backend's checked, redefinition-aware small-call entries.
   ;; Only CALL-PRIMARY may discard additional values. Debugger evaluation and
   ;; larger calls retain the general application path.
-  (let ((fallback `(call $eval-apply ,(hir-input 1) ,(hir-list-inputs 2))))
+  (let ((fallback `(call $eval-apply ,(hir-input 1) ,(hir-list-inputs 2) ,(hir-ieee-mode))))
     (if arity
-      `(if (result (ref null eq)) (global.get $debug-evaluating)
+      `(if (result (ref null eq)) (i32.or (global.get $debug-evaluating)
+                                    (call $ieee-dispatch-p ,(hir-input 1) ,(hir-ieee-mode)))
          (then ,fallback)
          (else ,(apply #'hir-native (intern (format nil "$NATIVE-CALL~D" arity) :miricl)
            (hir-input 1) (loop for i below arity collect (hir-input (+ 2 i))))))
@@ -444,7 +449,7 @@
        (push `(array.set $vector (call $require-cell ,(hir-input 0)) (i32.const 1)
                 (local.tee $value ,(hir-input 1))) effects)
        (setf result '(local.get $value)))
-      (:call (setf result `(call $value-list (call $eval-apply ,(hir-input 1) ,(hir-list-inputs 2)))))
+      (:call (setf result `(call $value-list ,(hir-primary-call-wat))))
       (:call-primary (setf result (hir-primary-call-wat call-arity)))
       (:capture (setf result '(array.get $vector (local.get $captures) (local.get $a))))
       (:closure (setf result `(call $hir-function (local.get $payload) (local.get $a)
@@ -464,8 +469,8 @@
          (extern.convert_any ,(hir-input 2))))))
       (:restart-signal (setf result (native-object `(call $native-restart-signal ,(hir-context-input)
         (local.get $a) (extern.convert_any ,(hir-list-inputs 2)) (extern.convert_any ,(hir-input 1))))))
-      (:multiple-value-call (setf result (native-object `(call $native-multiple-value-call ,(hir-context-input)
-        (extern.convert_any ,(hir-input 1)) (extern.convert_any ,(hir-list-inputs 2 t))))))
+      (:multiple-value-call (setf result (native-object `(call $native-multiple-value-call-mode ,(hir-context-input)
+        (extern.convert_any ,(hir-input 1)) (extern.convert_any ,(hir-list-inputs 2 t)) ,(hir-ieee-mode)))))
       (:branch
        (push `(local.set $block (select (local.get $a) (local.get $b)
          (i32.eqz (ref.is_null ,(hir-input 0))))) effects)

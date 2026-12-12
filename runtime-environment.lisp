@@ -208,6 +208,25 @@
     (local.set $body (call $cdr (local.get $body))) (br $next)))
   #@(i32.const 0))
 
+(define-runtime-function $bind-declaration
+    (($env :nullable-object) ($name :nullable-object) ($value :nullable-object)) (:object)
+  #@(call $cons (call $environment-binding (i32.const 33) (call $id (local.get $name))
+    (local.get $value) (ref.null eq) (ref.null eq) (local.get $name)) (local.get $env)))
+
+(define-runtime-function $find-declaration
+    (($env :nullable-object) ($name :nullable-object)) (:nullable-object)
+  (:locals ($binding :nullable-object))
+  ;; As in FIND, this is a private environment or a checked snapshot input.
+  #@(block $done (loop $next
+    (br_if $done (ref.is_null (local.get $env)))
+    (local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (local.get $env))))
+    (if (i32.eq (call $tag (local.get $binding)) (i32.const 33))
+      (then (if (ref.eq (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $binding)))
+                    (local.get $name))
+              (then (return (local.get $binding))))))
+    (local.set $env (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $env)))) (br $next)))
+  #@(ref.null eq))
+
 (define-runtime-function $declare
     (($specs :nullable-object) ($env :nullable-object) ($stop :nullable-object))
     (:nullable-object)
@@ -220,7 +239,19 @@
     (br_if $done (ref.is_null (local.get $specs)))
     (local.set $spec (call $car (local.get $specs)))
     (local.set $id (call $id (call $car (local.get $spec))))
-    ,(wat-symbol-branch '(local.get $id) '(optimize ftype inline notinline ignore ignorable dynamic-extent)
+    (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'optimize)))
+      (then
+        ;; Use a declaration binding so the policy survives closure capture
+        ;; without exposing a mutable value cell to user code or the debugger.
+        (local.set $names (call $cdr (local.get $spec)))
+        (call $check-apply-list (local.get $names))
+        (local.set $binding (call $optimization-quality-level-cl (local.get $names) (ref.null eq)
+          ,(clos-library-reference 'safety) ,(clos-library-reference '%optimization-quality-error)))
+        (if (i32.eqz (ref.is_null (local.get $binding)))
+          (then (local.set $env (call $bind-declaration (local.get $env)
+            ,(clos-library-reference '%optimize-safety-level) (local.get $binding)))))
+        (local.set $specs (call $cdr (local.get $specs))) (br $next)))
+    ,(wat-symbol-branch '(local.get $id) '(ftype inline notinline ignore ignorable dynamic-extent)
       (runtime-wat-sequence #@(local.set $specs (call $cdr (local.get $specs))) #@(br $next)))
     (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'special)))
         (then (local.set $env (call $declare-special (call $cdr (local.get $spec)) (local.get $env) (local.get $stop)))
@@ -281,5 +312,6 @@
   ($lookup)
   ($assign)
   ($declare-special)
+  ($bind-declaration) ($find-declaration)
   ($custom-body-declarations-p)
   ($declare))

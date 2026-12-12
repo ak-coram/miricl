@@ -16,6 +16,12 @@ const ioDefinition = ioSource.slice(ioStart, ioSource.indexOf('(defun ld-acl2-cu
 const check = (vm, form) => assert.equal(vm.evaluate(form, {eof: true}).output, 'T\n');
 let vm = await Miricl.instantiate(image);
 try {
+  const fpStart = ioSource.lastIndexOf('#+miricl\n', ioSource.indexOf('(defmacro df-signal?'));
+  const fpEnd = ioSource.indexOf('(defun-one-output check-acl2-initialization', fpStart);
+  assert.ok(fpStart >= 0 && fpEnd > fpStart);
+  vm.mountFile('/fp.lisp', ioSource.slice(fpStart, fpEnd));
+  check(vm, '(load "/fp.lisp")');
+  check(vm, fs.readFileSync(new URL('./acl2-float.lisp', import.meta.url), 'utf8'));
   vm.mountFile('/cache.lisp', Buffer.from(definition));
   check(vm, `(progn (load "/cache.lisp")
     (defparameter *saved-cache* *ev-fncall-w-guard1-cache-init*)

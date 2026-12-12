@@ -101,7 +101,7 @@
       (call $float (i32.const 3) (f64.copysign (f64.const 1.5707963267948966) (local.get $sign)))))))
   #@(call $float (i32.const 3) (local.get $value)))
 
-(define-runtime-function $inverse-native (($id i32) ($args :nullable-object)) (:object)
+(define-runtime-function $inverse-native (($id i32) ($args :nullable-object) ($ieee i32)) (:object)
   (:locals ($z :object) ($rotated :object) ($kind i32) ($complex i32) ($side i32)
            ($x f64) ($y f64) ($r f64) ($c f64) ($i f64) ($a f64) ($distance f64))
   #@(local.set $z (call $number (call $car (local.get $args))))
@@ -157,7 +157,8 @@
         (else
           (local.set $a (f64.abs (local.get $x)))
           (if (f64.eq (local.get $a) (f64.const 1))
-            (then (call $elementary-error (i32.const ,(runtime-symbol-id 'division-by-zero)) (local.get $id) (local.get $args))))
+            (then
+              (return (call $float (local.get $kind) (f64.copysign (f64.const inf) (local.get $x))))))
           (if (f64.gt (local.get $a) (f64.const 1))
             (then (local.set $complex (i32.const 1))
               (local.set $r (f64.copysign (f64.mul (f64.const 0.5)
@@ -170,9 +171,9 @@
                   (call $log1p-f64 (f64.div (f64.mul (f64.const 2) (local.get $a))
                     (f64.sub (f64.const 1) (local.get $a))))) (local.get $x)))))))))))
   #@(if (result (ref eq)) (local.get $complex)
-    (then (call $complex (call $elementary-float (local.get $kind) (local.get $r) (local.get $id) (local.get $args))
-      (call $elementary-float (local.get $kind) (local.get $i) (local.get $id) (local.get $args))))
-    (else (call $elementary-float (local.get $kind) (local.get $r) (local.get $id) (local.get $args)))))
+    (then (call $complex (call $elementary-float (local.get $kind) (local.get $r) (local.get $id) (local.get $args) (local.get $ieee))
+      (call $elementary-float (local.get $kind) (local.get $i) (local.get $id) (local.get $args) (local.get $ieee))))
+    (else (call $elementary-float (local.get $kind) (local.get $r) (local.get $id) (local.get $args) (local.get $ieee)))))
 
 (define-runtime-section inverse-functions-runtime-wat ()
   ($asinh-f64) ($acosh-f64) ($inverse-real-distance) ($asin-acos-f64)

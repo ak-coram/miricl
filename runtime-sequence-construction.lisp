@@ -422,7 +422,7 @@
   #@(call $apply ,(clos-library-reference '%concatenate) (local.get $args)))
 
 (define-runtime-function $coerce-native
-    (($object :nullable-object) ($type :nullable-object)) (:nullable-object)
+    (($object :nullable-object) ($type :nullable-object) ($ieee i32)) (:nullable-object)
   (:locals ($type-id i32) ($kind i32) ($expanded :nullable-object) ($args :nullable-object)
            ($real :object) ($imaginary :object) ($result :nullable-object))
   ;; Numeric loops should reach the existing correctly rounded conversion
@@ -441,7 +441,7 @@
       (if (i32.eq (call $tag (local.get $object)) (local.get $kind))
         (then (return (local.get $object))))
       (return (call $float (local.get $kind)
-        (call $coerce-float (call $real (local.get $object)) (local.get $kind))))))
+        (call $coerce-float-mode (call $real (local.get $object)) (local.get $kind) (local.get $ieee))))))
   ;; Atomic sequence targets use the checked native copying kernel. COERCE
   ;; must retain an object already of the requested type, including list spines
   ;; and specialized or displaced vectors; validate only actual conversions.
@@ -463,20 +463,20 @@
       (return (local.get $result))))
   #@(local.set $expanded (call $expand-derived-type (local.get $type) (ref.null eq)))
   #@(if (i32.eqz (ref.eq (local.get $type) (local.get $expanded)))
-    (then (return (call $coerce-native (local.get $object) (local.get $expanded)))))
+    (then (return (call $coerce-native (local.get $object) (local.get $expanded) (local.get $ieee)))))
   #@(if (i32.eq (call $tag (local.get $type)) (i32.const 23))
     (then (local.set $expanded (call $subtype-class (local.get $type)))
       (if (i32.eqz (ref.is_null (local.get $expanded)))
       (then (return (call $coerce-native (local.get $object)
         (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $expanded)))
-          ,(clos-library-reference :name)))))))))
+          ,(clos-library-reference :name))) (local.get $ieee)))))))
   ;; Expanded DEFTYPEs may spell a float format with interval bounds rather
   ;; than its atomic name. Convert in that format and retain the bounds check.
   #@(local.set $type-id (call $operator (local.get $type)))
   (wat-symbol-case #@(local.get $type-id)
     ((float short-float single-float double-float long-float)
       #@(if (call $typep (local.get $object) (local.get $type)) (then (return (local.get $object))))
-      #@(local.set $result (call $coerce-native (local.get $object) (call $car (local.get $type))))
+      #@(local.set $result (call $coerce-native (local.get $object) (call $car (local.get $type)) (local.get $ieee)))
       #@(if (i32.eqz (call $typep (local.get $result) (local.get $type)))
         (then (call $type-fail (local.get $object) (local.get $type)
           (i32.const ,(runtime-error-code :expected-designator)))))
@@ -498,9 +498,9 @@
       (if (ref.is_null (local.get $expanded))
         (then (call $type-fail (local.get $object) (local.get $type)
           (i32.const ,(runtime-error-code :expected-designator)))))
-      (local.set $real (ref.as_non_null (call $coerce-native (local.get $real) (local.get $expanded))))
-      (local.set $imaginary (ref.as_non_null (call $coerce-native (local.get $imaginary) (local.get $expanded))))
-      (return (call $complex (local.get $real) (local.get $imaginary)))))
+      (local.set $real (ref.as_non_null (call $coerce-native (local.get $real) (local.get $expanded) (local.get $ieee))))
+      (local.set $imaginary (ref.as_non_null (call $coerce-native (local.get $imaginary) (local.get $expanded) (local.get $ieee))))
+      (return (call $complex-mode (local.get $real) (local.get $imaginary) (local.get $ieee)))))
   #@(call $apply ,(clos-library-reference '%coerce)
     (call $cons (local.get $object) (call $cons (local.get $type) (ref.null eq)))))
 

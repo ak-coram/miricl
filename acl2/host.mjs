@@ -7,7 +7,10 @@ import {iterativeGuardHolders, iterativeGuardHolderLists} from './guard-holders.
 import {iterativeLevelNumbers} from './level-numbers.mjs';
 import {iterativeOneify} from './oneify.mjs';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+const dfSignal = readFileSync(new URL('./df-signal.lisp', import.meta.url), 'utf8');
 export const acl2Adaptations = [
+  'DF-SIGNAL?: reject nonfinite results from IEEE arithmetic in raw Lisp',
   ':UNIX for the POSIX-style guest filesystem',
   'SYSTEM-CALL+: unavailable external processes return status 1 and empty output',
   'WITHOUT-INTERRUPTS/WITH-INTERRUPTS: preserve and restore scheduler interrupt masks',
@@ -153,6 +156,9 @@ export function portAcl2Source(name, bytes, {revision} = {}) {
       'ccacc80b010fe61a0394d869328076fba74609fa24cbbd5e1e54b231d0936138',
       iterativeAdjacentDuplicates('remove-adjacent-duplicates-eq', 'eq'), 'adjacent EQ duplicate traversal');
   } else if (name === 'interface-raw.lisp') {
+    const dfMacro = '(defmacro df-signal? (form op)';
+    source = replaceOnce(source, dfMacro, '#+miricl\n' + dfSignal + '\n#-miricl\n' + dfMacro,
+      'floating-point exceptions');
     const start = '(mutual-recursion\n\n(defun-one-output oneify-flet-bindings (';
     const end = '\n(defun-one-output select-stobj';
     const original = source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));

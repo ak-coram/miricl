@@ -1218,7 +1218,39 @@
         (call $pow2 (i32.sub (i32.const 0) (local.get $exp))) (ref.null eq)))))
 
 ;; Round exact rationals once, to nearest/even, including subnormal results.
-(define-runtime-function $coerce-float
+(define-runtime-function $coerce-float (($x :object) ($kind i32)) (f64)
+  ;; Decimal I/O and private reductions round subnormal approximations as
+  ;; part of their algorithms. Only Lisp conversions trap loss of precision
+  ;; below the normal range. Keep overflow checked in this internal entry.
+  (:locals ($f f64))
+  #@(local.set $f (call $coerce-float-raw (local.get $x) (local.get $kind)))
+  #@(if (i32.eqz (call $finite-float-value-p (local.get $f)))
+    (then (if (call $finite-number-p (local.get $x))
+      (then (call $float-error (i32.const 0) (i32.const ,(runtime-symbol-id 'floating-point-overflow))
+        (i32.const ,(runtime-symbol-id 'float)) (call $cons (local.get $x) (ref.null eq)))))))
+  #@(local.get $f))
+
+(define-runtime-function $coerce-float-mode (($x :object) ($kind i32) ($ieee i32)) (f64)
+  (:locals ($f f64) ($type i32))
+  #@(if (i32.eq (call $tag (local.get $x)) (local.get $kind))
+    (then (return (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))
+  #@(local.set $f (call $coerce-float-raw (local.get $x) (local.get $kind)))
+  #@(if (local.get $ieee) (then (return (local.get $f))))
+  #@(if (i32.eqz (call $finite-float-value-p (local.get $f)))
+    (then
+      (if (i32.ge_u (call $tag (local.get $x)) (i32.const 3))
+        (then (if (i32.eqz (call $finite-float-value-p (struct.get $obj $f (ref.cast (ref $obj) (local.get $x)))))
+          (then (return (local.get $f))))))
+      (local.set $type (i32.const ,(runtime-symbol-id 'floating-point-overflow))))
+    (else (if (f64.eq (local.get $f) (f64.const 0))
+      (then (if (i32.eqz (call $zero (local.get $x)))
+        (then (local.set $type (i32.const ,(runtime-symbol-id 'floating-point-underflow)))))))))
+  #@(if (local.get $type)
+    (then (call $float-error (local.get $ieee) (local.get $type) (i32.const ,(runtime-symbol-id 'float))
+      (call $cons (local.get $x) (call $cons (call $float (local.get $kind) (f64.const 1)) (ref.null eq))))))
+  #@(local.get $f))
+
+(define-runtime-function $coerce-float-raw
     (($x :object) ($kind i32))
     (f64)
   (:locals ($a :object)
@@ -1255,14 +1287,16 @@
   #@(local.set $max (select (i32.const 127) (i32.const 1023) (i32.eq (local.get $kind) (i32.const 3))))
   #@(local.set $precision (select (i32.const 24) (i32.const 53) (i32.eq (local.get $kind) (i32.const 3))))
   #@(local.set $e (i32.sub (call $bitlength (local.get $a)) (call $bitlength (local.get $b))))
-  (wat-fail-when #@(i32.gt_s (local.get $e) (i32.add (local.get $max) (i32.const 1))) :invalid-float)
+  #@(if (i32.gt_s (local.get $e) (i32.add (local.get $max) (i32.const 1)))
+    (then (return (f64.copysign (f64.const inf) (f64.convert_i32_s (local.get $sign))))))
   #@(if (i32.lt_s (local.get $e) (i32.sub (local.get $min) (local.get $precision)))
       (then (return (f64.mul (f64.const 0) (f64.convert_i32_s (local.get $sign))))))
   #@(local.set $cmp (if (result i32) (i32.ge_s (local.get $e) (i32.const 0))
     (then (call $cmpabs (local.get $a) (call $imul (local.get $b) (call $pow2 (local.get $e)))))
     (else (call $cmpabs (call $imul (local.get $a) (call $pow2 (i32.sub (i32.const 0) (local.get $e)))) (local.get $b)))))
   #@(if (i32.lt_s (local.get $cmp) (i32.const 0)) (then (local.set $e (i32.sub (local.get $e) (i32.const 1)))))
-  (wat-fail-when #@(i32.gt_s (local.get $e) (local.get $max)) :invalid-float)
+  #@(if (i32.gt_s (local.get $e) (local.get $max))
+    (then (return (f64.copysign (f64.const inf) (f64.convert_i32_s (local.get $sign))))))
   #@(local.set $scale (i32.sub (i32.sub (local.get $precision) (i32.const 1))
     (select (local.get $e) (local.get $min) (i32.gt_s (local.get $e) (local.get $min)))))
   #@(if (i32.ge_s (local.get $scale) (i32.const 0))
@@ -1281,15 +1315,13 @@
         (then (i64.shl (i64.extend_i32_s (i32.add (local.get $e) (i32.const 1023))) (i64.const 52)))
         (else (i64.shl (i64.const 1) (i64.extend_i32_s (i32.add (local.get $e) (i32.const 1074))))))))
   #@(local.set $f (f64.mul (call $to-float (local.get $q)) (local.get $factor)))
-  #@(f64.mul (local.get $f) (f64.convert_i32_s (local.get $sign))))
+  #@(call $checked-float (local.get $kind) (f64.mul (local.get $f) (f64.convert_i32_s (local.get $sign)))))
 
 (define-runtime-function $checked-float
     (($kind i32) ($f f64))
     (f64)
   #@(if (i32.eq (local.get $kind) (i32.const 3))
       (then (local.set $f (f64.promote_f32 (f32.demote_f64 (local.get $f))))))
-  (wat-fail-when #@(i64.eq (i64.and (i64.reinterpret_f64 (local.get $f)) (i64.const 9218868437227405312))
-              (i64.const 9218868437227405312)) :invalid-float)
   #@(local.get $f))
 
 (define-runtime-function $float
@@ -1297,6 +1329,89 @@
     (:object)
   (wat-new-object #@(local.get $kind)
                   :f #@(call $checked-float (local.get $kind) (local.get $f))))
+
+;; IEEE nonfinite values are ordinary stored values. Only the operation that
+;; creates an exception knows whether its inputs were already nonfinite.
+(define-runtime-function $float-trap-type (($type i32)) (i32)
+  (wat-symbol-case #@(local.get $type)
+    (floating-point-overflow
+      #@(if (call $float-trapped (i32.const ,(runtime-symbol-id '*trap-floating-point-overflow*)))
+        (then (return (local.get $type)))))
+    (floating-point-underflow
+      #@(if (call $float-trapped (i32.const ,(runtime-symbol-id '*trap-floating-point-underflow*)))
+        (then (return (local.get $type))))))
+  #@(i32.const 0))
+
+(define-runtime-function $float-error
+    (($ieee i32) ($type i32) ($operation i32) ($args :nullable-object)) ()
+  #@(if (i32.eqz (local.get $ieee))
+    (then (if (call $float-trap-type (local.get $type))
+      (then (call $elementary-error (local.get $type) (local.get $operation) (local.get $args)))))))
+
+(define-runtime-function $float-exception
+    (($op i32) ($x f64) ($y f64) ($r f64)) (i32)
+  #@(if (i32.eqz (call $finite-float-value-p (local.get $r)))
+    (then
+      ;; Only finite inputs and a nonzero divisor can overflow. Other
+      ;; nonfinite results, including 0/0 and infinity - infinity, propagate.
+      (if (i32.and (call $finite-float-value-p (local.get $x)) (call $finite-float-value-p (local.get $y)))
+        (then (if (i32.or (i32.ne (local.get $op) (i32.const 3)) (f64.ne (local.get $y) (f64.const 0)))
+          (then (return (i32.const ,(runtime-symbol-id 'floating-point-overflow)))))))
+      (return (i32.const 0))))
+  ;; The format includes subnormals. Only multiplication and division
+  ;; can round a nonzero exact result to zero with same-format operands.
+  #@(if (i32.and (i32.ge_u (local.get $op) (i32.const 2)) (f64.eq (local.get $r) (f64.const 0)))
+    (then (if (i32.and (f64.ne (local.get $x) (f64.const 0))
+                       (call $finite-float-value-p (local.get $y)))
+      (then (if (f64.ne (local.get $y) (f64.const 0))
+        (then (return (i32.const ,(runtime-symbol-id 'floating-point-underflow)))))))))
+  #@(i32.const 0))
+
+(define-runtime-function $float-op-mode
+    (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)) (f64)
+  #@(return_call $float-op (local.get $op) (local.get $kind) (local.get $x) (local.get $y)
+    (local.get $ieee) (ref.null eq) (ref.null eq) (ref.null eq)))
+
+;; The unboxed lane reconstructs operands only when a handler needs them.
+;; EXPT supplies its argument list instead of the intermediate factors.
+(define-runtime-function $float-op
+    (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)
+     ($a :nullable-object) ($b :nullable-object) ($args :nullable-object)) (f64)
+  (:locals ($r f64) ($type i32) ($id i32))
+  #@(block $done
+    (if (i32.eqz (local.get $op))
+      (then (local.set $r (f64.add (local.get $x) (local.get $y))) (br $done)))
+    (if (i32.eq (local.get $op) (i32.const 1))
+      (then (local.set $r (f64.sub (local.get $x) (local.get $y))) (br $done)))
+    (if (i32.eq (local.get $op) (i32.const 2))
+      (then (local.set $r (f64.mul (local.get $x) (local.get $y))) (br $done)))
+    (local.set $r (if (result f64) (i32.eq (local.get $kind) (i32.const 3))
+      (then (f64.promote_f32 (f32.div (f32.demote_f64 (local.get $x)) (f32.demote_f64 (local.get $y)))))
+      (else (f64.div (local.get $x) (local.get $y))))))
+  #@(local.set $r (call $checked-float (local.get $kind) (local.get $r)))
+  #@(if (local.get $ieee) (then (return (local.get $r))))
+  #@(local.set $type (call $float-exception (local.get $op)
+    (local.get $x) (local.get $y) (local.get $r)))
+  #@(if (local.get $type)
+    (then (if (call $float-trap-type (local.get $type))
+      (then
+        (if (i32.and (ref.is_null (local.get $a)) (i32.eqz (ref.is_null (local.get $args))))
+          (then (local.set $id (i32.const ,(runtime-symbol-id 'expt))))
+          (else
+            (if (ref.is_null (local.get $a))
+              (then (local.set $a (call $float (local.get $kind) (local.get $x)))
+                    (local.set $b (call $float (local.get $kind) (local.get $y)))))
+            (if (ref.is_null (local.get $args))
+              (then (local.set $args (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq)))))
+              (else (if (ref.test (ref $objects) (local.get $args))
+                (then (local.set $args (call $native-arguments-list (local.get $args)))))))
+            (local.set $id (select
+              (select (i32.const ,(runtime-symbol-id '+)) (i32.const ,(runtime-symbol-id '-)) (i32.eqz (local.get $op)))
+              (select (i32.const ,(runtime-symbol-id '*)) (i32.const ,(runtime-symbol-id '/))
+                (i32.eq (local.get $op) (i32.const 2)))
+              (i32.lt_u (local.get $op) (i32.const 2))))))
+        (call $elementary-error (local.get $type) (local.get $id) (local.get $args))))))
+  #@(local.get $r))
 
 (define-runtime-section float-runtime-wat ()
   ($number-tag)
@@ -1309,7 +1424,9 @@
   ($bitlength)
   ($uint64)
   ($rational)
-  ($coerce-float)
+  ($coerce-float) ($coerce-float-mode) ($coerce-float-raw)
+  ($float-trap-type) ($float-error)
+  ($float-exception) ($float-op-mode) ($float-op)
   ($checked-float)
   ($float))
 
@@ -1363,15 +1480,17 @@
   #@(local.set $ratio (f64.div (f64.min (local.get $x) (local.get $y)) (local.get $scale)))
   #@(f64.mul (local.get $scale) (f64.sqrt (f64.add (f64.const 1) (f64.mul (local.get $ratio) (local.get $ratio))))))
 
-(define-runtime-function $complex-absolute (($z :object)) (:object)
+(define-runtime-function $complex-absolute (($z :object) ($ieee i32)) (:object)
   (:locals ($a :object) ($b :object) ($kind i32))
   #@(local.set $a (ref.as_non_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $b (ref.as_non_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $kind (select (i32.const 4) (i32.const 3) (i32.eq (call $tag (local.get $a)) (i32.const 4))))
-  #@(call $float (local.get $kind) (call $hypotenuse
-    (call $coerce-float (local.get $a) (i32.const 4)) (call $coerce-float (local.get $b) (i32.const 4)))))
+  #@(call $elementary-float (local.get $kind) (call $hypotenuse
+    (call $coerce-float-mode (local.get $a) (i32.const 4) (local.get $ieee))
+    (call $coerce-float-mode (local.get $b) (i32.const 4) (local.get $ieee)))
+    (i32.const ,(runtime-symbol-id 'abs)) (call $cons (local.get $z) (ref.null eq)) (local.get $ieee)))
 
-(define-runtime-function $root-signum-native (($number :nullable-object) ($signum i32)) (:nullable-object)
+(define-runtime-function $root-signum-native (($number :nullable-object) ($signum i32) ($ieee i32)) (:nullable-object)
   (:locals ($z :object) ($a :object) ($b :object) ($scale-object :object)
            ($kind i32) ($x f64) ($y f64) ($scale f64) ($norm f64) ($root f64) ($real f64) ($imag f64))
   #@(local.set $z (call $number (local.get $number)))
@@ -1382,13 +1501,15 @@
       (if (i32.and (local.get $signum) (i32.le_u (call $tag (local.get $z)) (i32.const 2)))
         (then (return (call $int (call $value-n (call $numerator (local.get $z)))))))
       (local.set $kind (select (i32.const 4) (i32.const 3) (i32.eq (call $tag (local.get $z)) (i32.const 4))))
-      (local.set $x (call $coerce-float (local.get $z) (i32.const 4)))
+      (local.set $x (call $coerce-float-mode (local.get $z) (i32.const 4) (local.get $ieee)))
       (if (local.get $signum)
         (then (return (call $float (local.get $kind) (f64.copysign (f64.const 1) (local.get $x))))))
       (if (f64.lt (local.get $x) (f64.const 0))
         (then (return (call $complex (call $float (local.get $kind) (f64.const 0))
-          (call $float (local.get $kind) (f64.sqrt (f64.neg (local.get $x))))))))
-      (return (call $float (local.get $kind) (f64.sqrt (local.get $x))))))
+          (call $elementary-float (local.get $kind) (f64.sqrt (f64.neg (local.get $x)))
+            (i32.const ,(runtime-symbol-id 'sqrt)) (call $cons (local.get $z) (ref.null eq)) (local.get $ieee))))))
+      (return (call $elementary-float (local.get $kind) (f64.sqrt (local.get $x))
+        (i32.const ,(runtime-symbol-id 'sqrt)) (call $cons (local.get $z) (ref.null eq)) (local.get $ieee)))))
   #@(local.set $a (ref.as_non_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $b (ref.as_non_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $kind (select (i32.const 4) (i32.const 3) (i32.eq (call $tag (local.get $a)) (i32.const 4))))
@@ -1406,11 +1527,11 @@
       (if (i32.lt_s (call $compare (local.get $scale-object) (local.get $b)) (i32.const 0))
         (then (local.set $scale-object (local.get $b))))
       (local.set $b (ref.as_non_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $z)))))
-      (local.set $x (call $coerce-float (call $real-op (i32.const 3) (local.get $a) (local.get $scale-object)) (i32.const 4)))
-      (local.set $y (call $coerce-float (call $real-op (i32.const 3) (local.get $b) (local.get $scale-object)) (i32.const 4))))
+      (local.set $x (call $coerce-float-mode (call $real-op (i32.const 3) (local.get $a) (local.get $scale-object)) (i32.const 4) (local.get $ieee)))
+      (local.set $y (call $coerce-float-mode (call $real-op (i32.const 3) (local.get $b) (local.get $scale-object)) (i32.const 4) (local.get $ieee))))
     (else
-      (local.set $x (call $coerce-float (local.get $a) (i32.const 4)))
-      (local.set $y (call $coerce-float (local.get $b) (i32.const 4)))))
+      (local.set $x (call $coerce-float-mode (local.get $a) (i32.const 4) (local.get $ieee)))
+      (local.set $y (call $coerce-float-mode (local.get $b) (i32.const 4) (local.get $ieee)))))
   #@(local.set $scale (f64.max (f64.abs (local.get $x)) (f64.abs (local.get $y))))
   #@(if (f64.eq (local.get $scale) (f64.const 0))
     (then (return (call $complex (call $float (local.get $kind) (f64.const 0))
@@ -1433,8 +1554,17 @@
       (local.set $imag (f64.copysign (local.get $root) (local.get $y)))))
   #@(call $complex (call $float (local.get $kind) (local.get $real)) (call $float (local.get $kind) (local.get $imag))))
 
-(define-runtime-function $real-op
-    (($op i32) ($a :object) ($b :object))
+(define-runtime-function $real-op (($op i32) ($a :object) ($b :object)) (:object)
+  #@(return_call $real-op-mode (local.get $op) (local.get $a) (local.get $b) (i32.const 0)))
+
+(define-runtime-function $real-op-mode
+    (($op i32) ($a :object) ($b :object) ($ieee i32))
+    (:object)
+  #@(return_call $real-op-mode-arguments (local.get $op) (local.get $a) (local.get $b)
+    (local.get $ieee) (ref.null eq)))
+
+(define-runtime-function $real-op-mode-arguments
+    (($op i32) ($a :object) ($b :object) ($ieee i32) ($args :nullable-object))
     (:object)
   (:locals ($kind i32)
            ($x f64)
@@ -1447,14 +1577,14 @@
            ($negative i32))
   #@(local.set $kind (select (call $tag (local.get $a)) (call $tag (local.get $b))
                           (i32.gt_u (call $tag (local.get $a)) (call $tag (local.get $b)))))
-  (wat-fail-when #@(i32.and (i32.eq (local.get $op) (i32.const 3)) (call $zero (local.get $b))) :division-by-zero)
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
-      (then
-        (local.set $x (call $coerce-float (local.get $a) (local.get $kind))) (local.set $y (call $coerce-float (local.get $b) (local.get $kind)))
-        (if (i32.eq (local.get $op) (i32.const 0)) (then (return (call $float (local.get $kind) (f64.add (local.get $x) (local.get $y))))))
-        (if (i32.eq (local.get $op) (i32.const 1)) (then (return (call $float (local.get $kind) (f64.sub (local.get $x) (local.get $y))))))
-        (if (i32.eq (local.get $op) (i32.const 2)) (then (return (call $float (local.get $kind) (f64.mul (local.get $x) (local.get $y))))))
-        (return (call $float (local.get $kind) (f64.div (local.get $x) (local.get $y))))))
+    (then
+      (local.set $x (call $coerce-float-mode (local.get $a) (local.get $kind) (local.get $ieee)))
+      (local.set $y (call $coerce-float-mode (local.get $b) (local.get $kind) (local.get $ieee)))
+      (return (call $float (local.get $kind) (call $float-op (local.get $op) (local.get $kind)
+        (local.get $x) (local.get $y) (local.get $ieee) (local.get $a) (local.get $b) (local.get $args))))))
+  #@(if (i32.and (i32.eq (local.get $op) (i32.const 3)) (call $zero (local.get $b)))
+    (then (call $division-error (local.get $a) (local.get $b))))
   #@(if (i32.eq (local.get $kind) (i32.const 1))
       (then (if (i32.eq (local.get $op) (i32.const 3)) (then (return_call $ratio (local.get $a) (local.get $b))))
             (if (i32.eq (local.get $op) (i32.const 2)) (then (return (call $imul (local.get $a) (local.get $b)))))
@@ -1531,11 +1661,14 @@
                     (then (struct.get $obj $b (ref.cast (ref $obj) (local.get $x)))) (else (struct.get $obj $a (ref.cast (ref $obj) (local.get $x)))))))))
   #@(if (result (ref eq)) (local.get $imaginary)
       (then (if (result (ref eq)) (i32.ge_u (call $tag (local.get $x)) (i32.const 3))
-                (then (call $float (call $tag (local.get $x)) (f64.mul (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))) (f64.const 0))))
+                (then (call $float (call $tag (local.get $x)) (f64.copysign (f64.const 0) (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))
                 (else (call $int (i32.const 0))))) (else (local.get $x))))
 
-(define-runtime-function $complex
-    (($a :object) ($b :object))
+(define-runtime-function $complex (($a :object) ($b :object)) (:object)
+  #@(return_call $complex-mode (local.get $a) (local.get $b) (i32.const 0)))
+
+(define-runtime-function $complex-mode
+    (($a :object) ($b :object) ($ieee i32))
     (:object)
   (:locals ($kind i32))
   #@(drop (call $real (local.get $a)))
@@ -1545,14 +1678,40 @@
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
       (then
         (if (i32.ne (call $tag (local.get $a)) (local.get $kind))
-          (then (local.set $a (call $float (local.get $kind) (call $coerce-float (local.get $a) (local.get $kind))))))
+          (then (local.set $a (call $float (local.get $kind) (call $coerce-float-mode (local.get $a) (local.get $kind) (local.get $ieee))))))
         (if (i32.ne (call $tag (local.get $b)) (local.get $kind))
-          (then (local.set $b (call $float (local.get $kind) (call $coerce-float (local.get $b) (local.get $kind)))))))
+          (then (local.set $b (call $float (local.get $kind) (call $coerce-float-mode (local.get $b) (local.get $kind) (local.get $ieee)))))))
       (else (if (call $zero (local.get $b)) (then (return (local.get $a))))))
   #@(call $node (i32.const 5) (i32.const 0) (local.get $a) (local.get $b) (ref.null eq)))
 
-(define-runtime-function $op
-    (($op i32) ($a :nullable-object) ($b :nullable-object))
+(define-runtime-function $complex-quotient-part
+    (($kind i32) ($ieee i32) ($a :nullable-object) ($b :nullable-object) ($value f64)) (:object)
+  #@(local.set $value (call $checked-float (local.get $kind) (local.get $value)))
+  #@(if (i32.eqz (call $finite-float-value-p (local.get $value)))
+    (then (if (i32.and (call $finite-number-p (ref.as_non_null (local.get $a)))
+                       (call $finite-number-p (ref.as_non_null (local.get $b))))
+      (then (call $float-error (local.get $ieee) (i32.const ,(runtime-symbol-id 'floating-point-overflow))
+        (i32.const ,(runtime-symbol-id '/)) (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq))))))))
+  #@(call $float (local.get $kind) (local.get $value)))
+
+(define-runtime-function $finite-number-p (($x :object)) (i32)
+  #@(if (i32.lt_u (call $tag (local.get $x)) (i32.const 3)) (then (return (i32.const 1))))
+  #@(if (i32.eq (call $tag (local.get $x)) (i32.const 5))
+    (then (return (i32.and (call $finite-number-p (call $part (local.get $x) (i32.const 0)))
+      (call $finite-number-p (call $part (local.get $x) (i32.const 1)))))))
+  #@(call $finite-float-value-p (struct.get $obj $f (ref.cast (ref $obj) (local.get $x)))))
+
+(define-runtime-function $op (($op i32) ($a :nullable-object) ($b :nullable-object)) (:object)
+  #@(return_call $op-mode (local.get $op) (local.get $a) (local.get $b) (i32.const 0)))
+
+(define-runtime-function $op-mode
+    (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32))
+    (:object)
+  #@(return_call $op-mode-arguments (local.get $op) (local.get $a) (local.get $b)
+    (local.get $ieee) (ref.null eq)))
+
+(define-runtime-function $op-mode-arguments
+    (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32) ($args :nullable-object))
     (:object)
   (:locals ($ar :object)
            ($ai :object)
@@ -1580,11 +1739,10 @@
         (then (return (call $imul (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))))
   #@(drop (call $number (local.get $a)))
   #@(drop (call $number (local.get $b)))
-  #@(if (i32.and (i32.eq (local.get $op) (i32.const 3)) (call $zero (ref.as_non_null (local.get $b))))
-      (then (call $division-error (local.get $a) (local.get $b))))
   #@(if (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 5))
                (i32.ne (call $tag (local.get $b)) (i32.const 5)))
-      (then (return (call $real-op (local.get $op) (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
+      (then (return_call $real-op-mode-arguments (local.get $op)
+        (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee) (local.get $args))))
   #@(local.set $ar (call $part (ref.as_non_null (local.get $a)) (i32.const 0)))
   #@(local.set $ai (call $part (ref.as_non_null (local.get $a)) (i32.const 1)))
   #@(local.set $br (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
@@ -1596,14 +1754,18 @@
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
       (then
         ,@(loop for part in '($ar $ai $br $bi) collect
-            `(local.set ,part (call $float (local.get $kind) (call $coerce-float (local.get ,part) (local.get $kind)))))
+            `(local.set ,part (call $float (local.get $kind) (call $coerce-float-mode (local.get ,part) (local.get $kind) (local.get $ieee)))))
         ;; Scale floating complex division to avoid squaring large/small components.
         (if (i32.eq (local.get $op) (i32.const 3))
             (then
               (local.set $x (struct.get $obj $f (ref.cast (ref $obj) (local.get $br))))
               (local.set $y (struct.get $obj $f (ref.cast (ref $obj) (local.get $bi))))
               (local.set $scale (f64.max (f64.abs (local.get $x)) (f64.abs (local.get $y))))
-              ,(wat-fail-when #@(f64.eq (local.get $scale) (f64.const 0)) :division-by-zero)
+              (if (f64.eq (local.get $scale) (f64.const 0))
+                (then
+                  (return (call $complex
+                    (call $float (local.get $kind) (f64.div (call $to-float (local.get $ar)) (local.get $x)))
+                    (call $float (local.get $kind) (f64.div (call $to-float (local.get $ai)) (local.get $x)))))))
               (local.set $x (f64.div (local.get $x) (local.get $scale)))
               (local.set $y (f64.div (local.get $y) (local.get $scale)))
               (local.set $d (f64.add (f64.mul (local.get $x) (local.get $x)) (f64.mul (local.get $y) (local.get $y))))
@@ -1614,18 +1776,35 @@
                         (local.set $v (f64.div (f64.div (local.get $v) (local.get $scale)) (local.get $d))))
                   (else (local.set $u (f64.div (f64.div (local.get $u) (local.get $d)) (local.get $scale)))
                         (local.set $v (f64.div (f64.div (local.get $v) (local.get $d)) (local.get $scale)))))
+              ;; An overflowing intermediate can still cancel or multiply
+              ;; by zero. Recompute from the finite, already coerced inputs
+              ;; using exact division before rounding the two components.
+              (if (i32.eqz (i32.and (call $finite-float-value-p (local.get $u))
+                                    (call $finite-float-value-p (local.get $v))))
+                (then
+                  (if (i32.and (i32.and (call $finite-number-p (local.get $ar)) (call $finite-number-p (local.get $ai)))
+                               (i32.and (call $finite-number-p (local.get $br)) (call $finite-number-p (local.get $bi))))
+                    (then
+                      (local.set $den (call $op (i32.const 3)
+                        (call $complex (call $rational (local.get $ar)) (call $rational (local.get $ai)))
+                        (call $complex (call $rational (local.get $br)) (call $rational (local.get $bi)))))
+                      (return (call $complex
+                        (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b)
+                          (call $coerce-float-raw (call $part (local.get $den) (i32.const 0)) (local.get $kind)))
+                        (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b)
+                          (call $coerce-float-raw (call $part (local.get $den) (i32.const 1)) (local.get $kind)))))))))
               (return (call $complex
-                (call $float (local.get $kind) (f64.add (f64.mul (local.get $u) (local.get $x)) (f64.mul (local.get $v) (local.get $y))))
-                (call $float (local.get $kind) (f64.sub (f64.mul (local.get $v) (local.get $x)) (f64.mul (local.get $u) (local.get $y))))))))))
+                (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b) (f64.add (f64.mul (local.get $u) (local.get $x)) (f64.mul (local.get $v) (local.get $y))))
+                (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b) (f64.sub (f64.mul (local.get $v) (local.get $x)) (f64.mul (local.get $u) (local.get $y))))))))))
   #@(if (i32.le_u (local.get $op) (i32.const 1))
-      (then (return (call $complex (call $real-op (local.get $op) (local.get $ar) (local.get $br))
-                                  (call $real-op (local.get $op) (local.get $ai) (local.get $bi))))))
+      (then (return (call $complex (call $real-op-mode (local.get $op) (local.get $ar) (local.get $br) (local.get $ieee))
+                                  (call $real-op-mode (local.get $op) (local.get $ai) (local.get $bi) (local.get $ieee))))))
   #@(if (i32.eq (local.get $op) (i32.const 2))
       (then (return (call $complex
-        (call $real-op (i32.const 1) (call $real-op (i32.const 2) (local.get $ar) (local.get $br))
-                                   (call $real-op (i32.const 2) (local.get $ai) (local.get $bi)))
-        (call $real-op (i32.const 0) (call $real-op (i32.const 2) (local.get $ar) (local.get $bi))
-                                   (call $real-op (i32.const 2) (local.get $ai) (local.get $br)))))))
+        (call $real-op-mode (i32.const 1) (call $real-op-mode (i32.const 2) (local.get $ar) (local.get $br) (local.get $ieee))
+                                   (call $real-op-mode (i32.const 2) (local.get $ai) (local.get $bi) (local.get $ieee)) (local.get $ieee))
+        (call $real-op-mode (i32.const 0) (call $real-op-mode (i32.const 2) (local.get $ar) (local.get $bi) (local.get $ieee))
+                                   (call $real-op-mode (i32.const 2) (local.get $ai) (local.get $br) (local.get $ieee)) (local.get $ieee))))))
   #@(local.set $den (call $real-op (i32.const 0) (call $real-op (i32.const 2) (local.get $br) (local.get $br))
                                             (call $real-op (i32.const 2) (local.get $bi) (local.get $bi))))
   #@(call $complex
@@ -1760,12 +1939,12 @@
   ($zero)
   ($negate-number) ($lcm-native-cl) ($lcm-native) ($isqrt-native-cl) ($isqrt-native)
   ($hypotenuse) ($complex-absolute) ($root-signum-native)
-  ($real-op)
+  ($real-op) ($real-op-mode) ($real-op-mode-arguments)
   ($part)
-  ($complex)
-  ($op) ($expt-one)
+  ($complex) ($complex-mode) ($complex-quotient-part)
+  ($op) ($op-mode) ($op-mode-arguments) ($expt-one)
   ($comparison-floatp)
   ($compare-rationally)
   ($compare-reals-tagged)
   ($compare)
-  ($finite-float-value-p) ($numeric-equal-tagged) ($equal) ($extremum) ($oddp-native))
+  ($finite-number-p) ($finite-float-value-p) ($numeric-equal-tagged) ($equal) ($extremum) ($oddp-native))

@@ -2011,7 +2011,9 @@
     (($op i32) ($left i64) ($left-status i32) ($left-object externref)
      ($right i64) ($right-status i32) ($right-object externref)) (i64 i32 externref)
   (:export-raw "native-integer-flow")
-  (:locals ($a :nullable-object) ($b :nullable-object) ($wide i32) ($computed i64))
+  (:locals ($a :nullable-object) ($b :nullable-object) ($wide i32) ($computed i64) ($ieee i32))
+  #@(local.set $ieee (i32.and (local.get $op) (i32.const 4)))
+  #@(local.set $op (i32.xor (local.get $op) (local.get $ieee)))
   (wat-fail-when #@(i32.gt_u (local.get $op) (i32.const 1)) :malformed-form)
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
@@ -2035,6 +2037,10 @@
     (local.get $left) (local.get $left-status) (local.get $left-object)))
   #@(local.set $b (call $native-integer-flow-object
     (local.get $right) (local.get $right-status) (local.get $right-object)))
+  #@(if (local.get $ieee)
+    (then (return (i64.const 0) (i32.const 0) (call $native-ieee-binary
+      (i32.add (local.get $op) (i32.const ,(1+ (runtime-symbol-id '+))))
+      (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))))))
   #@(i64.const 0)
   #@(i32.const 0)
   #@(call $native-call2-checked (call $native-checked-value (extern.convert_any
@@ -3021,6 +3027,11 @@
       (local.get $a) (local.get $b) (local.get $c) (local.get $d))) (i32.const 1)))
 
 (define-runtime-function $native-tail-dispatch (($function externref) ($arguments externref) ($ready i32)) (externref)
+  #@(return_call $native-tail-dispatch-mode
+    (local.get $function) (local.get $arguments) (local.get $ready) (i32.const 0)))
+
+(define-runtime-function $native-tail-dispatch-mode
+    (($function externref) ($arguments externref) ($ready i32) ($ieee i32)) (externref)
   (:locals ($name :nullable-object) ($args :nullable-object) ($id i32))
   #@(local.set $name (call $native-checked-value (local.get $function)))
   #@(local.set $args (call $native-checked-object (local.get $arguments)))
@@ -3059,7 +3070,7 @@
           (i32.eq (local.get $id) (i32.const 2147483644)))
       (then (return_call $native-generic-tail-call
         (extern.convert_any (local.get $name)) (extern.convert_any (local.get $args)))))
-    (return (extern.convert_any (call $apply (local.get $name) (local.get $args)))))
+    (return (extern.convert_any (call $apply-mode (local.get $name) (local.get $args) (local.get $ieee)))))
   #@(unreachable))
 
 ;; Checked packet ingress shares the guarded selector and worker entry below.
@@ -3071,7 +3082,12 @@
   #@(local.set $args ,(native-object '(local.get $arguments)))
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
-    (br_if $ordinary (ref.test (ref $objects) (local.get $args)))
+    ;; APPLY can spread an owned packet. Keep small generic calls in tail
+    ;; position by feeding the same checked spine to the fixed selector.
+    (if (ref.test (ref $objects) (local.get $args))
+      (then
+        (br_if $ordinary (i32.gt_u (array.len (ref.cast (ref $objects) (local.get $args))) (i32.const 4)))
+        (local.set $args (call $native-arguments-list (local.get $args)))))
     ;; Read the mutable spine only after the dispatcher's checkpoint.
     (local.set $scan (local.get $args))
     (block $arguments (loop $argument
@@ -4684,12 +4700,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       #@(local.set $a (call $number (local.get $a)))
       #@(local.set $direct-result
         (if (result (ref eq)) (i32.eq (local.get $tag) (i32.const 5))
-          (then (call $complex-absolute (ref.as_non_null (local.get $a))))
+          (then (call $complex-absolute (ref.as_non_null (local.get $a)) (i32.const 0)))
           (else (call $real-absolute (ref.as_non_null (local.get $a))))))
       #@(call $clear-values)
       #@(return (extern.convert_any (local.get $direct-result))))
     (signum
-      #@(local.set $direct-result (call $root-signum-native (local.get $a) (i32.const 1)))
+      #@(local.set $direct-result (call $root-signum-native (local.get $a) (i32.const 1) (i32.const 0)))
       #@(call $clear-values)
       #@(return (extern.convert_any (local.get $direct-result))))
     ((floor ceiling truncate round)
@@ -5485,6 +5501,38 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (call $native-checked-value (extern.convert_any (call $standard-function-code (local.get $code))))
     (local.get $a) (local.get $b)))
 
+(define-runtime-function $native-ieee-binary
+    (($code i32) ($left externref) ($right externref)) (externref)
+  (:export-raw "native-ieee-binary")
+  (:locals ($function :nullable-object) ($a :nullable-object) ($b :nullable-object))
+  #@(if ,(wat-i31-pair-p '$left '$right t)
+    (then (return_call $native-standard-call2 (local.get $code) (local.get $left) (local.get $right))))
+  #@(local.set $function (call $native-checked-value
+    (extern.convert_any (call $standard-function-code (local.get $code)))))
+  #@(local.set $a (call $native-checked-value (local.get $left)))
+  #@(local.set $b (call $native-checked-value (local.get $right)))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(return_call $native-ieee-binary-ready (local.get $function) (local.get $a) (local.get $b)
+    (call $native-builtin-id (local.get $function))))
+
+(define-runtime-function $native-ieee-binary-ready
+    (($function :nullable-object) ($a :nullable-object) ($b :nullable-object) ($id i32)) (externref)
+  (:locals ($result :nullable-object))
+  (wat-symbol-branch '(local.get $id) '(+ - * /)
+    ;; Keep the ordinary builtin frame for a type error.
+    (wat-fragment #@(if (i32.and (i32.eqz (ref.test (ref $native-function) (local.get $function)))
+              (i32.and (i32.lt_u (i32.sub (call $tag (local.get $a)) (i32.const 1)) (i32.const 5))
+                       (i32.lt_u (i32.sub (call $tag (local.get $b)) (i32.const 1)) (i32.const 5))))
+      (then
+        (local.set $result (call $op-mode
+          (select (i32.const 3) (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id '+)))
+            (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '/))))
+          (call $checked-numeric-layout (local.get $a) (i32.const 5))
+          (call $checked-numeric-layout (local.get $b) (i32.const 5)) (i32.const 1)))
+        (call $clear-values)
+        (return (extern.convert_any (local.get $result)))))))
+  #@(return_call $native-call2-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))
+
 (define-runtime-function $native-float-pair
     (($op i32) ($kind i32) ($mode i32) ($bits i64) ($left externref) ($right externref))
     (i64 i32 externref)
@@ -5557,11 +5605,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
      ($right-bits i64) ($input-mask i32))
     (i64 i32 externref)
   (:locals ($id i32) ($function :nullable-object) ($a :nullable-object) ($b :nullable-object)
-           ($raw-a i32) ($raw-b i32)
+           ($raw-a i32) ($raw-b i32) ($ieee i32)
            ($x f64) ($y f64) ($result f64) ($tag-a i32) ($tag-b i32))
   ;; Mode 0 produces a snapshot, mode 1 consumes its raw left operand, and
   ;; mode 2 consumes its boxed miss. Even a native caller supplies untrusted
   ;; ingress. Validate the mode and precision independently of the compiler.
+  #@(local.set $ieee (i32.and (local.get $op) (i32.const 4)))
+  #@(local.set $op (i32.xor (local.get $op) (local.get $ieee)))
   (wat-fail-when #@(i32.or (i32.gt_u (local.get $op) (i32.const 2))
     (i32.or (i32.gt_u (local.get $mode) (i32.const 2))
       (i32.or (i32.gt_u (local.get $input-mask) (i32.const 3))
@@ -5569,8 +5619,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $id (i32.add (local.get $op) (i32.const ,(runtime-symbol-id '+))))
   #@(if (i32.eq (local.get $mode) (i32.const 2))
     (then (return (i64.const 0) (i32.const 0)
-      (call $native-standard-call2 (i32.add (local.get $id) (i32.const 1))
-        (local.get $left) (local.get $right)))))
+      (if (result externref) (local.get $ieee)
+        (then (call $native-ieee-binary (i32.add (local.get $id) (i32.const 1))
+          (local.get $left) (local.get $right)))
+        (else (call $native-standard-call2 (i32.add (local.get $id) (i32.const 1))
+          (local.get $left) (local.get $right)))))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
   ;; Validate omitted payloads before polling or calling Lisp. Keep their
@@ -5630,16 +5683,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (else
             (br_if $miss (i32.ne (local.get $tag-a) (local.get $kind)))
             (local.set $x (call $coerce-float (ref.as_non_null (local.get $a)) (local.get $kind)))))))
-    (local.set $result (if (result f64) (i32.eqz (local.get $op))
-      (then (f64.add (local.get $x) (local.get $y)))
-      (else (if (result f64) (i32.eq (local.get $op) (i32.const 1))
-        (then (f64.sub (local.get $x) (local.get $y)))
-        (else (f64.mul (local.get $x) (local.get $y)))))))
+    (local.set $result (call $float-op-mode (local.get $op) (local.get $kind)
+      (local.get $x) (local.get $y) (i32.ne (local.get $ieee) (i32.const 0))))
     (if (local.get $mode)
       (then (return (i64.const 0) (i32.const 0)
         (extern.convert_any (call $float (local.get $kind) (local.get $result))))))
     ;; The producer rounds and signals before the consumer's operands run.
-    (return (i64.reinterpret_f64 (call $checked-float (local.get $kind) (local.get $result)))
+    (return (i64.reinterpret_f64 (local.get $result))
       (i32.const 1) (ref.null extern)))
   #@(if (local.get $mode)
     (then (local.set $a (call $float (local.get $kind) (local.get $x)))))
@@ -5647,6 +5697,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (then (local.set $a (call $float (local.get $kind) (f64.reinterpret_i64 (local.get $bits))))))
   #@(if (local.get $raw-b)
     (then (local.set $b (call $float (local.get $kind) (f64.reinterpret_i64 (local.get $right-bits))))))
+  #@(if (local.get $ieee)
+    (then (return (i64.const 0) (i32.const 0)
+      (call $native-ieee-binary-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))))
   #@(i64.const 0)
   #@(i32.const 0)
   #@(call $native-call2-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))
@@ -6220,11 +6273,44 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-multiple-value-call
     (($environment externref) ($function externref) ($groups externref)) (externref)
   (:export-raw "native-multiple-value-call")
+  #@(return_call $native-multiple-value-call-mode
+    (local.get $environment) (local.get $function) (local.get $groups) (i32.const 0)))
+
+(define-runtime-function $native-multiple-value-call-mode
+    (($environment externref) ($function externref) ($groups externref) ($ieee i32)) (externref)
   (:locals ($values :nullable-object))
-  #@(local.set $values (call $value-list (call $apply ,(native-object '(local.get $function))
-    (call $native-value-arguments (local.get $groups)))))
+  #@(local.set $values (call $value-list (call $apply-mode (call $native-checked-value (local.get $function))
+    (call $native-value-arguments (local.get $groups)) (local.get $ieee))))
   #@(call $clear-values)
   #@(extern.convert_any (local.get $values)))
+
+;; Bit 2 selects MULTIPLE-VALUE-CALL groups. Other calls supply an argument
+;; packet. A fixed standard identity replaces only the dropped designator.
+(define-runtime-function $native-ieee-call
+    (($function externref) ($arguments externref) ($code i32) ($flags i32)) (externref)
+  (:export-raw "native-ieee-call")
+  (:locals ($name :nullable-object) ($args :nullable-object) ($result :nullable-object))
+  (wat-fail-when #@(i32.or (i32.gt_u (local.get $flags) (i32.const 6))
+    (i32.eq (local.get $flags) (i32.const 3))) :malformed-form)
+  #@(local.set $name (call $native-checked-value (local.get $function)))
+  #@(if (local.get $code)
+    (then (local.set $name (call $native-checked-value
+      (extern.convert_any (call $standard-function-code (local.get $code)))))))
+  #@(local.set $args (if (result (ref null eq)) (i32.and (local.get $flags) (i32.const 4))
+    (then (call $native-value-arguments (local.get $arguments)))
+    (else ,(native-object '(call $native-ingress-arguments (local.get $arguments))))))
+  #@(if (i32.and (local.get $flags) (i32.const 2))
+    (then (return_call $native-tail-dispatch-mode (extern.convert_any (local.get $name))
+      (extern.convert_any (local.get $args)) (i32.const 0) (i32.const 1))))
+  ;; A computed call retains the fixed adapter's entry checkpoint after
+  ;; ingress. APPLY supplies its own checkpoint before invoking the target.
+  #@(if (i32.and (global.get $thread-active) (i32.eqz (local.get $code)))
+    (then (call $thread-checkpoint)))
+  #@(local.set $result (call $apply-mode (local.get $name) (local.get $args) (i32.const 1)))
+  #@(if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))
+    (then (local.set $result (call $value-list (local.get $result)))))
+  #@(call $clear-values)
+  #@(extern.convert_any (local.get $result)))
 
 (define-runtime-function $native-tail-multiple-value-call
     (($environment externref) ($function externref) ($groups externref)) (externref)
@@ -6325,6 +6411,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-compact-result) ($native-compact-call) ($native-compact-tail)
   ($native-compact-capture) ($native-compact-call-captured)
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)
+  ($native-multiple-value-call-mode) ($native-ieee-call) ($native-tail-dispatch-mode)
   ($native-return) ($native-return1) ($native-return2) ($native-return3)
   ($native-return-counted8) ($native-check-result-spine) ($native-captured-result-ref) ($native-captured-extra-list)
   ($native-int64) ($native-unbox-int64) ($native-check-int64) ($native-add-int64) ($native-sub-int64) ($native-mul-int64)
@@ -6371,6 +6458,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply) ($native-call3) ($native-call3-dispatch) ($native-call3-ready) ($native-call4) ($native-call4-dispatch) ($native-call4-ready)
   ($native-ranked-coordinate-p) ($native-ranked-arguments-p) ($native-function-header-code) ($native-fixed-array-result)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
+  ($native-ieee-binary) ($native-ieee-binary-ready)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
   ($native-scalar-box)
   ($native-byte-literals) ($native-word-field) ($native-literal-byte-extract)
