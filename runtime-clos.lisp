@@ -592,7 +592,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(local.set $slots (array.get $vector (local.get $data) (i32.const 1)))
   #@(local.set $bindings (call $vector-data (array.get $vector (local.get $data) (i32.const 2))))
   (wat-fail-when #@(i32.ne (call $vector-length (local.get $bindings))
-    (call $natural-count (call $checked-apply-list-length (local.get $slots)))) :malformed-form)
+    (call $checked-apply-count (local.get $slots))) :malformed-form)
   #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
   ;; Only the installer accepts a layout supplied by the class. A caller
   ;; cannot replace the plan's layout after the callable has been published.
@@ -671,7 +671,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (i32.eqz (ref.eq (call $dispatch-class (local.get $descriptor))
       (call $named-class ,(clos-library-reference 'standard-object))))) :malformed-form)
   #@(local.set $plist (struct.get $obj $b (ref.cast (ref $obj) (local.get $descriptor))))
-  (wat-fail-when #@(i32.and (call $natural-count (call $checked-apply-list-length (local.get $plist)))
+  (wat-fail-when #@(i32.and (i32.wrap_i64 (call $checked-spine-count (local.get $plist) (i32.const 1)))
     (i32.const 1)) :malformed-form)
   #@(local.set $name (call $property-cell (local.get $plist) ,(clos-library-reference :name)))
   (wat-fail-when #@(ref.is_null (local.get $name)) :malformed-form)
@@ -996,7 +996,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (local.set $names (call $vector-data (local.get $installed-names)))
           ,(wat-fail-when #@(i32.ne (call $vector-length (ref.as_non_null (local.get $names)))
             (array.len (local.get $prepared))) :malformed-form)
-          ,(wat-fail-when #@(i32.ne (call $natural-count (call $checked-apply-list-length (local.get $layout)))
+          ,(wat-fail-when #@(i32.ne (call $checked-apply-count (local.get $layout))
             (array.len (local.get $prepared))) :malformed-form)))
       (local.set $tail (call $cons (local.get $layout) (ref.null eq)))
       (local.set $storage (call $cons ,(clos-library-reference '%layout) (local.get $tail))))
@@ -1232,7 +1232,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
                       (clos-primitive-op '%%js-available))))
     (then (return_call $javascript-library-call (local.get $op) (local.get $args))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-class-precedence-list)))
-    (then (call $check-apply-list (local.get $args)) ,(wat-arity 1)
+    (then ,(wat-arity 1 1 #@(call $checked-apply-count (local.get $args)))
       (local.set $a (call $car (local.get $args)))
       (call $require-cpl-class (local.get $a))
       (local.set $a (call $clos-class-precedence-cl (local.get $a) (call $clos-method-metadata-function)))
@@ -1441,16 +1441,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eqz (ref.is_null (local.get $class))) (then (call $check-type-name (local.get $name))))
   #@(call $symbol-index-set (global.get $class-bindings) (call $id (local.get $name)) (local.get $class)))
 
-(define-runtime-function $clos-find-class (($name :nullable-object)) (:nullable-object)
-  (wat-symbol-case #@(call $id (local.get $name))
+(define-runtime-function $clos-find-class (($id i32)) (:nullable-object)
+  (wat-symbol-case #@(local.get $id)
     ((number integer rational real float single-float double-float short-float long-float
       fixnum bignum ratio complex symbol package string base-string simple-string boolean
       null character keyword function cons restart)
      #@(return (ref.null eq))))
-  #@(if (i32.eqz (ref.is_null (call $condition-class (local.get $name))))
-    (then (return (ref.null eq))))
-  #@(if (result (ref null eq)) (call $symbolp (local.get $name))
-    (then (call $named-class (local.get $name))) (else (ref.null eq))))
+  #@(return_call $symbol-index-get (global.get $class-bindings) (local.get $id)))
 
 (define-runtime-function $class-subclassp (($class :nullable-object) ($superclass :nullable-object)) (i32)
   ;; Finalization can run user MOP methods. Only the already finalized CPL

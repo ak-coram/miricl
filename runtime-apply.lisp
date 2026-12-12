@@ -191,13 +191,13 @@
 ;; copy the public tail in one nonpolling interval, before the selected call.
 (define-runtime-function $native-spread-list
     (($source (ref null $objects)) ($prefix i32) ($tail :nullable-object)) (:nullable-object)
-  (:locals ($tail-count :nullable-object) ($total i32))
+  (:locals ($tail-count i32) ($total i32))
   ;; Reuse the proper-list walk's count immediately, before any callback or
   ;; checkpoint can mutate the public final spine. A cycle keeps the same
   ;; CHECK-APPLY-LIST condition; dotted tails fail inside the checked walker.
-  #@(local.set $tail-count (call $checked-apply-list-length (local.get $tail)))
-  #@(local.set $total (i32.add (local.get $prefix) (call $natural-count (local.get $tail-count))))
-  (wat-fail-when #@(i32.ge_u (local.get $total) (i32.const 65536)) :malformed-form)
+  #@(local.set $tail-count (call $checked-apply-count (local.get $tail)))
+  (wat-fail-when #@(i32.ge_u (local.get $tail-count) (i32.sub (i32.const 65536) (local.get $prefix))) :malformed-form)
+  #@(local.set $total (i32.add (local.get $prefix) (local.get $tail-count)))
   #@(return_call $copy-apply-arguments
     (local.get $source) (local.get $prefix) (local.get $tail) (local.get $total)))
 
@@ -227,7 +227,7 @@
 (define-runtime-function $native-apply-list-selected
     (($name :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($function (ref $native-function)) ($data (ref null $objects))
-           ($scan :nullable-object) ($item :nullable-object) ($count :nullable-object) ($index i32) ($size i32)
+           ($scan :nullable-object) ($item :nullable-object) ($count i64) ($index i32) ($size i32)
            ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
   #@(if (global.get $debug-evaluating)
     (then (return_call $apply (local.get $name) (local.get $args))))
@@ -276,17 +276,17 @@
     (then
       ;; The postcheckpoint boundary admits finite dotted private REST tails.
       ;; The packet copy below declines those tails and keeps the original.
-      (local.set $count (call $native-checked-spine-length (local.get $args)))
+      (local.set $count (call $checked-spine-count (local.get $args) (i32.const 3)))
       (block $ordinary-spine
         (br_if $ordinary-spine (global.get $debug-evaluating))
         (br_if $ordinary-spine (i64.gt_u
-          (call $scalar-integer-value (local.get $count)) (i64.const 8)))
+          (local.get $count) (i64.const 8)))
         (br_if $ordinary-spine (i32.eqz (ref.test (ref $native-function) (local.get $name))))
         (br_if $ordinary-spine (ref.test (ref $native-debug-function) (local.get $name)))
         (br_if $ordinary-spine (i32.eqz (ref.is_null
           (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $name))))))
         (local.set $data (call $copy-apply-arguments (ref.null $objects) (i32.const 0)
-          (local.get $args) (call $natural-count (local.get $count))))
+          (local.get $args) (i32.wrap_i64 (local.get $count))))
         (br_if $ordinary-spine (ref.is_null (local.get $data)))
         (local.set $args (local.get $data)))))
   #@(return_call $apply0-ready (local.get $name) (local.get $args)))
@@ -479,7 +479,7 @@
   #@(if (i32.eq (local.get $code) (i32.const 2147483641))
     (then
       (if (ref.test (ref $cons) (local.get $args))
-        (then (drop (call $native-checked-spine-length (local.get $args)))))
+        (then (drop (call $checked-spine-count (local.get $args) (i32.const 3)))))
       (return_call $hir-apply (local.get $name) (local.get $args))))
   #@(if (ref.test (ref $objects) (local.get $args))
     (then

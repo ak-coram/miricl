@@ -369,6 +369,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-scan-call" (:object :i32 :object :object :i32 :i32 :i32) :i32)
     ("native-i31-bit-mask" (:object :i32 :i32) (:object :i32))
     ("native-args-prefix" (:i32 :object :object :object :object :object :object :object :object) :object)
+    ("native-byte-literals" (:i32 :i32) :object)
+    ("native-word-field" (:i32 :object :object) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -2871,6 +2873,21 @@ An inverted endpoint pair denotes an empty intersection."
               (compiler-statistic :optimization/typep-integer-range)
               t)))))))
 
+(defun emit-native-byte-field (name inputs)
+  (when (and (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+             (= (length inputs) 4) (member name '(byte ldb ldb-test mask-field))
+             (eq name (native-scalar-call-name inputs)))
+    (let ((width (and (eq name 'byte) (native-i31-literal (third inputs))))
+          (position (and (eq name 'byte) (native-i31-literal (fourth inputs)))))
+      (cond ((and width position (not (minusp width)) (not (minusp position)))
+             (wasm-integer width) (wasm-integer position)
+             (wasm-call "native-byte-literals"))
+            (t
+             (wasm-integer (native-canonical-builtin-code name))
+             (wasm-get (third inputs)) (wasm-get (fourth inputs))
+             (wasm-call "native-word-field")))
+      t)))
+
 (defun emit-native-literal-bit (name inputs)
   (when (and (null *wasm-fixed-call-emitter*) (= (length inputs) 4)
              (native-binary-bit-name-p name)
@@ -5117,7 +5134,8 @@ An inverted endpoint pair denotes an empty intersection."
                           (t
                            (let ((name (native-standard-operation (second inputs))))
                              (unless (or (and (eq name 'typep) (emit-native-integer-typep inputs))
-                                         (emit-native-literal-bit name inputs))
+                                         (emit-native-literal-bit name inputs)
+                                         (emit-native-byte-field name inputs))
                                (wasm-integer (native-canonical-builtin-code name))
                                (dolist (input (cddr inputs)) (wasm-get input))
                                ;; The fixed ABI also serves NOTINLINE and

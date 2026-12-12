@@ -135,20 +135,34 @@
 (defun var-at (qualified)
   (or (find-var qualified) (raise-clj :resolution "Unbound Var ~A" qualified)))
 
-(defun var-at-key (key)
-  (or (gethash key *vars*) (raise-clj :resolution "Unbound Var ~A" (symbol-name key))))
+(defmacro lookup-var-key (key)
+  (let ((name (gensym)))
+    `(let ((,name ,key))
+       (or (gethash ,name *vars*) (raise-clj :resolution "Unbound Var ~A" (symbol-name ,name))))))
+
+(defun var-at-key (key) (lookup-var-key key))
 
 (defun require-var (value)
   (unless (clj-var-p value) (raise-clj :type "Expected a Var"))
   value)
 
-(defun var-value (var)
-  (let ((binding (and *var-bindings* (assoc var *var-bindings*))))
-    (if binding (cdr binding) (clj-var-root var))))
+(defmacro current-var-value (form)
+  (let ((var (gensym)))
+    `(let* ((,var ,form)
+            (bindings *var-bindings*)
+            ;; An ordinary submission has a single binding for *assert*.
+            (binding (when bindings
+                       (let ((first (car bindings)))
+                         (if (eq ,var (car first)) first
+                             (let ((rest (cdr bindings)))
+                               (when rest (assoc ,var rest :test #'eq))))))))
+       (if binding (cdr binding) (clj-var-root ,var)))))
+
+(defun var-value (var) (current-var-value var))
 
 (defun read-var (qualified) (var-value (var-at qualified)))
 
-(defun read-var-key (key) (var-value (var-at-key key)))
+(defun read-var-key (key) (current-var-value (lookup-var-key key)))
 
 (defun current-math-context ()
   ;; The reader also accepts decimals while the core library is bootstrapping.
@@ -884,11 +898,6 @@
                        (core-call-worker plan arity))
                   core)))))
 
-(defun core-worker-callable-p (callable key)
-  ;; NAMED-CALL-TARGET verifies the primitive slot before emitting this
-  ;; guard. The packaged core initializer establishes it before library code.
-  (eq callable (symbol-value key)))
-
 (defun original-core-function-p (callable key)
   ;; A primitive link holds its registering callable. Clojure definitions
   ;; have entry vectors. Before core initialization use the primitive registry.
@@ -941,8 +950,10 @@
                           (direct (miriclj.hir::invoke callable arguments))
                           (t (ordinary))))
               (worker
+               ;; The core initializer supplies the primitive slot. Read it
+               ;; after the operands, comparing with the captured operator.
                (miriclj.hir::conditional
-                (named-hir 'core-worker-callable-p callable (constant-hir core))
+                (named-hir 'eq callable (miriclj.hir::hir-read-variable core nil))
                 #'positional #'ordinary))
               (t (ordinary)))))))
 

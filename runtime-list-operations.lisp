@@ -4,15 +4,23 @@
 
 (define-runtime-function $check-apply-list (($args :nullable-object)) ()
   ;; Match APPLY's proper-list validation before checking the lambda's arity.
-  #@(drop (call $checked-apply-list-length (local.get $args))))
+  #@(drop (call $checked-spine-count (local.get $args) (i32.const 1))))
 
-(define-runtime-function $checked-apply-list-length (($args :nullable-object)) (:nullable-object)
-  (:locals ($count :nullable-object))
-  #@(local.set $count (call $checked-list-length (local.get $args) (i32.const 1)))
-  #@(if (i64.lt_s (call $scalar-integer-value (local.get $count)) (i64.const 0))
+(define-runtime-function $checked-spine-count (($args :nullable-object) ($mode i32)) (i64)
+  (:locals ($count i64))
+  #@(local.set $count (call $checked-list-length (local.get $args) (local.get $mode)))
+  #@(if (i64.lt_s (local.get $count) (i64.const 0))
     (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(local.get $count))
+
+(define-runtime-function $checked-apply-count (($args :nullable-object)) (i32)
+  (:locals ($count i64))
+  #@(local.set $count (call $checked-spine-count (local.get $args) (i32.const 1)))
+  ;; Arity and array bounds admit at most INT32_MAX.
+  ;; Preserve an out-of-range count across narrowing.
+  #@(if (result i32) (i64.gt_u (local.get $count) (i64.const 2147483647))
+    (then (i32.const -1)) (else (i32.wrap_i64 (local.get $count)))))
 
 (define-runtime-function $check-apply-arguments (($args :nullable-object) ($count i32)) (:nullable-object)
   ;; ARITY counts through the checked proper-list walker before comparing.
@@ -125,19 +133,32 @@
 ;; Saturation is useful for finite list lengths. NTHCDR separately retains
 ;; large counters because its input can also be circular.
 (define-runtime-function $natural-count (($x :nullable-object)) (i32)
-  (:locals ($value i32) ($wide i64))
-  ;; Immediate nonnegative integers need neither magnitude limbs nor a
-  ;; saturation check. Other representations retain checked handling below.
+  (:locals ($value i32) ($wide i64) ($digits (ref $digits)))
+  ;; Immediate counts dominate indexing. Preserve the single shape test.
   #@(if (ref.test (ref i31) (local.get $x))
     (then (local.set $value (i31.get_s (ref.cast (ref i31) (local.get $x))))
       (if (i32.ge_s (local.get $value) (i32.const 0)) (then (return (local.get $value))))))
-  ;; Native scalar arithmetic can retain boxed i64 values even for small
-  ;; indices. Validate that representation before extracting and saturating.
-  #@(if (ref.test (ref $fixnum) (local.get $x))
-    (then (local.set $wide (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $x))))
-      (if (i64.ge_s (local.get $wide) (i64.const 0))
-        (then (return (if (result i32) (i64.gt_s (local.get $wide) (i64.const 2147483647))
-          (then (i32.const 2147483647)) (else (i32.wrap_i64 (local.get $wide)))))))))
+  #@(block $checked
+    (br_if $checked (i32.eqz (ref.test (ref $fixnum) (local.get $x))))
+    ,(wat-decode-scalar-integer '$x '$wide '$checked)
+    (if (i64.ge_s (local.get $wide) (i64.const 0))
+      (then (return (if (result i32) (i64.gt_s (local.get $wide) (i64.const 2147483647))
+        (then (i32.const 2147483647)) (else (i32.wrap_i64 (local.get $wide))))))))
+  ;; The slow CL kernel may call Lisp. Validate all storage before handing it
+  ;; an object, and retain cooperative limb validation for large magnitudes.
+  #@(call $check-integer-layout (local.get $x) (i32.const 1))
+  #@(if (i32.and (i32.eq (call $tag (local.get $x)) (i32.const 1))
+                 (i32.eqz (call $scalar-integer-p (local.get $x))))
+    (then
+      (if (i32.gt_s (call $value-n (local.get $x)) (i32.const 0))
+        (then
+          (local.set $digits (ref.as_non_null
+            (struct.get $obj $digits (ref.cast (ref $obj) (local.get $x)))))
+          ;; Four normalized base-32768 limbs already exceed the limit.
+          (if (i32.gt_u (array.len (local.get $digits)) (i32.const 3))
+            (then (return (i32.const 2147483647))))
+          ;; The checked boundary also accepts a short digit representation.
+          (local.set $x (call $integer (i32.const 1) (local.get $digits)))))))
   #@(i32.wrap_i64 (call $scalar-integer-value
     (call $natural-count-cl (local.get $x) (call $int (i32.const 2147483647))))))
 
@@ -161,7 +182,7 @@
     (($source :nullable-object)) (:nullable-object i32)
   (:locals ($count i64))
   ;; No checkpoints between checked traversal and the raw reads.
-  #@(local.set $count (call $scalar-integer-value (call $checked-list-length (local.get $source) (i32.const 1))))
+  #@(local.set $count (call $checked-list-length (local.get $source) (i32.const 1)))
   #@(if (i64.lt_s (local.get $count) (i64.const 0))
     (then (return (ref.null eq) (i32.wrap_i64 (i64.sub (i64.const 0) (local.get $count))))))
   #@(call $copy-checked-spine (local.get $source)) #@(i32.const 0))
@@ -748,7 +769,7 @@
            ($result :nullable-object))
   ;; Modes 0..5 take a designator followed by sources. MAP also takes a
   ;; result type. Only the argument slots are private; source sequences stay live.
-  #@(call $arity-count (i32.wrap_i64 (call $scalar-integer-value (call $checked-apply-list-length (local.get $args))))
+  #@(call $arity-count (call $checked-apply-count (local.get $args))
     (select (i32.const 3) (i32.const 2) (i32.eq (local.get $mode) (i32.const 6))) (i32.const 2147483647))
   #@(if (i32.eq (local.get $mode) (i32.const 6))
     (then (local.set $type (call $car (local.get $args)))
@@ -1140,11 +1161,11 @@
 
 (define-runtime-function $check-keywords-native
     (($args :nullable-object) ($allowed :nullable-object) ($allow i32)) (:nullable-object)
-  (:locals ($count :nullable-object))
-  #@(local.set $count (call $checked-apply-list-length (local.get $args)))
+  (:locals ($count i32))
+  #@(local.set $count (call $checked-apply-count (local.get $args)))
   #@(call $check-apply-list (local.get $allowed))
   #@(if (ref.is_null (local.get $args)) (then (return (ref.null eq))))
-  #@(if (ref.eq (local.get $count) (ref.i31 (i32.const 2)))
+  #@(if (i32.eq (local.get $count) (i32.const 2))
     (then (if (call $keyword-single-pair-valid-p (call $car (local.get $args))
                 (local.get $allowed) (local.get $allow))
             (then (return (ref.null eq))))))
@@ -1371,7 +1392,7 @@
   #@(ref.null eq))
 
 (define-runtime-section list-operations-runtime-wat ()
-  ($check-apply-list) ($checked-apply-list-length) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
+  ($check-apply-list) ($checked-spine-count) ($checked-apply-count) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
   ($check-generic-arguments) ($check-generic-arity)
   ($check-keyword-pairs) ($keyword-single-pair-valid-p) ($check-keywords-native)
   ($list-type-error) ($require-list-cl) ($require-list) ($natural-count-cl) ($natural-count) ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)

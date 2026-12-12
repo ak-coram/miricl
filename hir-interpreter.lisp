@@ -348,7 +348,9 @@
     (hir-unit-function unit)))
 
 (defun hir-debug-check-write (value type)
-  (unless (typep value type) (error 'type-error :datum value :expected-type type))
+  ;; A literal FIXNUM lets native TYPEP use its checked scalar interval.
+  (unless (if (eq type 'fixnum) (typep value 'fixnum) (typep value type))
+    (error 'type-error :datum value :expected-type type))
   value)
 
 (defun compile-hir-in-scope (source scope registers captures &optional name debugger-p source-environment)

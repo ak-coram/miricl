@@ -152,6 +152,7 @@
   (when (collection-p coll)
     (let ((storage (collection-storage coll)))
       (case (collection-kind coll)
+        ((:seq :list) :cursor)
         (:vector
          (when (subvector-p coll) (setf storage (collection-storage storage)))
          (and (typep storage 'fset:wb-seq) storage))
@@ -159,13 +160,21 @@
         (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))))
 
 (defun reduce-storage (f init coll storage)
-  (let ((step (binary-callable f)))
+  (let* ((cursor (when (eq storage :cursor) (seq-value coll)))
+         (step (binary-callable f)))
     (flet ((advance (acc item)
              (let ((result (funcall step acc item)))
                (if (clj-reduced-p result)
                    (return-from reduce-storage (clj-reduced-value result))
                    result))))
-      (cond ((subvector-p coll)
+      (cond ((eq storage :cursor)
+             ;; FIRST and NEXT each normalize the current value. A lazy seq
+             ;; can delegate to an effectful Seqable whose result is deferred.
+             (loop while (truthy-p cursor)
+                   do (setf init (advance init (clj-first cursor))
+                            cursor (clj-next cursor))
+                   finally (return init)))
+            ((subvector-p coll)
              ;; Subvector seq reads the base by index, exposing its raw elements.
              (fset:reduce #'advance storage :initial-value init
                           :start (subvector-start coll) :end (subvector-end coll)))

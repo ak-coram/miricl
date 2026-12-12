@@ -221,8 +221,7 @@
   #@(local.set $args (call $cdr (local.get $form)))
   (wat-arity 1 2147483647)
   #@(local.set $binding (call $car (local.get $args)))
-  #@(call $check-apply-list (local.get $binding))
-  #@(call $arity (local.get $binding) (i32.const 1) (i32.const 2147483647))
+  (wat-arity 1 2147483647 #@(call $checked-apply-count (local.get $binding)))
   #@(call $check-variable (call $car (local.get $binding)))
   #@(call $output-string-expansion-cl (local.get $form) ,(clos-library-reference '%%string-stream)))
 
@@ -1449,8 +1448,7 @@
            ($length i32) ($count i32) ($offset i32) ($kind i32) ($tag i32) ($id i32) ($duplicate i32) ($cell-state i32))
   ;; The compiler primitive is public. Validate the whole spine before walking
   ;; private binding records or allocating register storage from its length.
-  #@(call $check-apply-list (local.get $env))
-  #@(local.set $length (call $length (local.get $env)))
+  #@(local.set $length (call $checked-apply-count (local.get $env)))
   #@(if (i32.gt_u (local.get $length) (i32.const 536870911))
     (then (call $hir-invalid (local.get $env) ,(wat-text-literal "lexical environment is too large"))))
   #@(local.set $scope (array.new_default $objects (i32.mul (local.get $length) (i32.const 4))))

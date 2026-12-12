@@ -284,8 +284,7 @@
     (then (local.set $packet (ref.cast (ref $objects) (local.get $args)))
       (call $native-validate-packet (ref.as_non_null (local.get $packet))))
     (else
-      (call $check-apply-list (local.get $args))
-      (local.set $count (call $natural-count (call $list-length-native (local.get $args))))
+      (local.set $count (call $checked-apply-count (local.get $args)))
       ,(wat-fail-when #@(i32.ge_u (local.get $count) (i32.const 65536)) :malformed-form)
       (local.set $packet (array.new_default $objects (local.get $count)))
       (local.set $scan (local.get $args))
@@ -373,8 +372,7 @@
            ($next :nullable-object) ($start :nullable-object) ($keys :nullable-object)
            ($allow i32) ($mode i32))
   #@(local.set $plan (struct.get $direct-function $slot (local.get $function)))
-  #@(call $check-apply-list (local.get $plan))
-  #@(call $arity (local.get $plan) (i32.const 4) (i32.const 4))
+  (wat-arity 4 4 #@(call $checked-apply-count (local.get $plan)))
   #@(local.set $inner (call $car (local.get $plan)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $direct-function) (local.get $inner))) :malformed-form)
   #@(local.set $mode (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $inner))))
@@ -392,8 +390,7 @@
   #@(local.set $method (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $inner))))
   #@(if (i32.eq (local.get $mode) (i32.const 9))
     (then
-      (call $check-apply-list (local.get $method))
-      (call $arity (local.get $method) (i32.const 3) (i32.const 3))
+      ,(wat-arity 3 3 #@(call $checked-apply-count (local.get $method)))
       (local.set $next (call $car (call $cdr (local.get $method))))
       (call $check-apply-list (local.get $next))
       (local.set $method (call $car (local.get $method)))))
@@ -812,8 +809,7 @@
   #@(global.get $generic-dispatch-metadata-function))
 
 (define-runtime-function $generic-dispatch-metadata-call (($args :nullable-object)) (:nullable-object)
-  #@(call $check-apply-list (local.get $args))
-  (wat-arity 3)
+  (wat-arity 3 3 #@(call $checked-apply-count (local.get $args)))
   #@(return_call $generic-dispatch-metadata-value (call $car (local.get $args))
     (call $car (call $cdr (local.get $args))) (call $car (call $cdr (call $cdr (local.get $args))))))
 
@@ -2036,12 +2032,11 @@
            ($object :nullable-object) ($cell :nullable-object) ($methods :nullable-object)
            ($flags i32) ($count i32) ($bits i32) ($tokens i32))
   #@(block $invalid
-    (br_if $invalid (i64.ne (call $scalar-integer-value (call $checked-list-length (local.get $entry) (i32.const 1))) (i64.const 6)))
+    (br_if $invalid (i64.ne (call $checked-list-length (local.get $entry) (i32.const 1)) (i64.const 6)))
     (local.set $copy (call $copy-checked-spine (local.get $entry)))
     (local.set $cell (call $cdr (local.get $copy)))
     (local.set $key (call $car (local.get $cell)))
-    (local.set $object (call $checked-list-length (local.get $key) (i32.const 1)))
-    (br_if $invalid (i64.gt_u (call $scalar-integer-value (local.get $object)) (i64.const 131072)))
+    (br_if $invalid (i64.gt_u (call $checked-list-length (local.get $key) (i32.const 1)) (i64.const 131072)))
     (local.set $key (call $copy-checked-spine (local.get $key)))
     (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $key))
     (local.set $cell (call $cdr (local.get $cell)))
@@ -2054,7 +2049,7 @@
     (local.set $mode (i32.and (i32.wrap_i64 (call $scalar-integer-value (local.get $object))) (i32.const 4095)))
     (local.set $cell (call $cdr (local.get $cell)))
     (local.set $methods (call $car (local.get $cell)))
-    (br_if $invalid (i64.le_s (call $scalar-integer-value (call $checked-list-length (local.get $methods) (i32.const 1))) (i64.const 0)))
+    (br_if $invalid (i64.le_s (call $checked-list-length (local.get $methods) (i32.const 1)) (i64.const 0)))
     (local.set $methods (call $copy-checked-spine (local.get $methods)))
     (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $methods))
     (block $methods-done (loop $method

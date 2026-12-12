@@ -35,6 +35,32 @@ try {
   check('(load "/soundness-constructor-callback.lisp")');
   check('(soundness-constructor-callback::check-writer)');
   check('(soundness-constructor-callback::check-initfunction)');
+  check('(soundness-constructor-callback::check-default-redefinition)');
+  check('(soundness-constructor-callback::check-shared-arguments)');
+  const coreFields = object => {
+    const type = vm.vm['core-object-type'](object);
+    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
+    return {type, signature: reader.split(':')[2], values: vm.vm[reader](object)};
+  };
+  {
+    const warm = '(soundness-constructor-callback::warm-constant-slot)';
+    const initfunction = lispFunction(vm, "#'soundness-constructor-callback::constant-slot-function");
+    check(warm);
+    const thunk = vm.vm['native-call0'](initfunction);
+    const {type, signature, values} = coreFields(thunk);
+    const privateArray = coreFields(vm.javascript.makeText('slot')).values[3];
+    const setCapture = value => vm.vm[`core-set:${type}`](thunk,
+      ...values.map((original, i) => i === 4 ? value : original)
+        .filter((_, i) => signature[i] === signature[i].toUpperCase()));
+    assert.equal(vm.javascript.integer(values[4]), 37n);
+    for (const shared of ['t', 'nil']) {
+      try {
+        setCapture(privateArray);
+        check(`(soundness-constructor-callback::rejects-private-constant ${shared})`);
+      } finally {setCapture(values[4]);}
+      check(warm);
+    }
+  }
   evaluate('(in-package :miricl-compiler) (setq *compile-evaluations* nil) (ensure-compiler) (values)');
   check(await fs.readFile(new URL('./soundness-outlining.lisp', import.meta.url), 'utf8'));
   await checkPollImports(image);
@@ -1323,6 +1349,18 @@ try {
     rejectPacketOperation(() => callStandard3(dpbCode, integerOne, malformed, byteInput));
     assert.equal(vm.javascript.integer(callStandard3(dpbCode, integerOne, byteSpec, byteInput)), 2n);
   }
+  const wordField = vm.vm['native-word-field'];
+  const literalByte = vm.vm['native-byte-literals'];
+  for (const invalid of [-1, 0x40000000]) {
+    rejectPacketOperation(() => literalByte(invalid, 0));
+    rejectPacketOperation(() => literalByte(0, invalid));
+  }
+  rejectPacketOperation(() => wordField(identityCode, byteSpec, byteInput));
+  for (const invalid of [privateArray, foreign]) {
+    rejectPacketOperation(() => wordField(ldbCode, invalid, byteInput));
+    rejectPacketOperation(() => wordField(ldbCode, byteSpec, invalid));
+  }
+  assert.equal(vm.javascript.integer(wordField(ldbCode, literalByte(3, 1), byteInput)), 7n);
   const byteWidth64 = vm.javascript.makeInteger(64n), byteOrigin = vm.javascript.makeInteger(0n);
   const byteSpec64 = callStandard2(canonicalCode('byte'), byteWidth64, byteOrigin);
   const signedMax = (1n << 63n) - 1n, unsignedMax = (1n << 64n) - 1n;
@@ -2239,11 +2277,6 @@ try {
   console.log('Soundness: fixed native transport checks ingress, retains complete values and recovers from fallback errors.');
   // A loader proof belongs to one actual code object. Image constructors
   // cannot restore authority from an integer supplied by a saved payload.
-  const coreFields = object => {
-    const type = vm.vm['core-object-type'](object);
-    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
-    return {type, signature: reader.split(':')[2], values: vm.vm[reader](object)};
-  };
   evaluate(`(defgeneric soundness-fixed-dispatch (function value))
     (defvar *soundness-fixed-dispatch-events* nil)
     (funcall (compile-native '(lambda ()
@@ -2655,6 +2688,18 @@ try {
     rejectPacketOperation(() => vm.vm['native-check-arguments'](dotted, 1, 1));
     vm.vm['native-check-arguments'](dotted, 1, -1);
     assert.equal(vm.vm['native-rest-argument'](dotted, 1), terminal);
+  }
+  // A raw binder can observe a private array in an unselected CAR. REST
+  // returns a shared tail, so validate its contents before exposing it.
+  {
+    const last = vm.vm['native-cons'](digits, null);
+    let args = last;
+    for (let i = 0; i < 24; i++) args = vm.vm['native-cons'](elements[0], args);
+    rejectPacketOperation(() => vm.vm['native-argument'](args, 0));
+    rejectPacketOperation(() => vm.vm['native-rest-argument'](args, 1));
+    vm.vm['native-set-list-path'](null, last, 2);
+    assert.equal(vm.vm['native-argument'](args, 0), elements[0]);
+    assert.equal(vm.vm['native-rest-argument'](args, 1), vm.javascript.link(1, args));
   }
   // Private binder packets admit finite dotted spines, but cycles must fail
   // even when the requested slot occurs before the cycle. Repair the same
@@ -3189,6 +3234,21 @@ try {
   };
   rejectBitOperands(wrongSign);
   rejectBitOperands(malformedInteger);
+  const byteCode = canonicalCode('byte');
+  const rejectByteCount = invalid => {
+    for (const apply of [callStandard2, wordField]) {
+      rejectPacketOperation(() => apply(byteCode, invalid, integerOne));
+      rejectPacketOperation(() => apply(byteCode, byteSize, invalid));
+      for (const spec of [vm.vm['native-cons'](invalid, integerOne),
+        vm.vm['native-cons'](byteSize, invalid)]) {
+        rejectPacketOperation(() => apply(ldbCode, spec, byteInput));
+      }
+      const spec = apply(byteCode, byteSize, boxedOne);
+      assert.equal(vm.javascript.integer(apply(ldbCode, spec, byteInput)), 7n);
+    }
+  };
+  for (const invalid of [wrongSign, malformedInteger, privateArray])
+    rejectByteCount(invalid);
   const indexed = publicVectors.make(2, null);
   rejectPacketOperation(() => vm.vm['native-svref'](indexed, malformedInteger));
   rejectPacketOperation(() => vm.vm['native-set-svref'](boxedOne, indexed, malformedInteger));
@@ -3242,6 +3302,7 @@ try {
   // An integer must have one consistent representation even when the
   // requested field uses none of the malformed digits.
   const mixedInteger = rank1Clone(integerSample, fields => {fields[magnitude] = bigintFields.values[magnitude];});
+  rejectByteCount(mixedInteger);
   const literalField = packetFunction(`(compile-native '(lambda (x)
     (declare (optimize (safety 1) (debug 0))) (values (ldb (byte 8 4) x) :tail)))`);
   for (const invalid of [mixedInteger, wrongSign, privateArray])
@@ -3251,6 +3312,7 @@ try {
   const interiorIndex = 5, interiorOriginal = readDigit(bigintDigits, interiorIndex);
   try {
     setDigit(bigintDigits, interiorIndex, 32768);
+    rejectByteCount(aValue);
     for (const code of [ldbCode, fieldCode, predicateCode]) {
       rejectPacketOperation(() => callStandard2(code, byteSpec64, aValue));
       rejectPacketOperation(() => callStandard2(code, byteSpec, mixedInteger));
@@ -3279,7 +3341,10 @@ try {
       bigintFields.signature[i] === bigintFields.signature[i].toLowerCase()));
     vm.vm[`core-set:${bigintFields.type}`](forged, ...fields.filter((_, i) =>
       bigintFields.signature[i] !== bigintFields.signature[i].toLowerCase()));
-    if (replacement === null) rejectBitOperands(forged);
+    if (replacement === null) {
+      rejectBitOperands(forged);
+      rejectByteCount(forged);
+    }
     for (const read of [vm.vm['native-svref'], (v, i) => call2(readSvref, v, i)])
       rejectPacketOperation(() => read(indexed, forged));
     for (const write of [vm.vm['native-set-svref'], (x, v, i) => vm.vm['native-call3'](writeSvref, x, v, i)])

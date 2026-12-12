@@ -109,7 +109,7 @@
   #@(throw $transfer))
 
 (define-runtime-function $complex-type-mask-native (($type :nullable-object) ($env :nullable-object)) (i32)
-  (:locals ($args :nullable-object) ($part :nullable-object) ($class :nullable-object))
+  (:locals ($part-id i32) ($args :nullable-object) ($part :nullable-object) ($class :nullable-object))
   #@(local.set $class (call $subtype-class (local.get $type)))
   #@(if (i32.eqz (ref.is_null (local.get $class)))
     (then (local.set $type (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
@@ -128,7 +128,8 @@
   #@(if (i32.eq (call $id (local.get $part)) (i32.const ,(runtime-symbol-id '*)))
     (then (return (i32.const 7))))
   #@(local.set $part (call $upgraded-complex-part-type (local.get $part) (local.get $env)))
-  (wat-symbol-case #@(call $id (local.get $part))
+  #@(local.set $part-id (call $id (local.get $part)))
+  (wat-symbol-case #@(local.get $part-id)
     ((nil) #@(return (i32.const 8)))
     (rational #@(return (i32.const 1)))
     (single-float #@(return (i32.const 2)))
@@ -182,8 +183,9 @@
   #@(i32.const 0))
 
 (define-runtime-function $upgraded-complex-part-native (($type :nullable-object) ($env :nullable-object)) (:nullable-object)
-  (:locals ($expanded :nullable-object) ($class :nullable-object) ($name :nullable-object) ($result :nullable-object))
-  (wat-symbol-case #@(call $id (local.get $type))
+  (:locals ($type-id i32) ($expanded :nullable-object) ($class :nullable-object) ($name :nullable-object) ($result :nullable-object))
+  #@(local.set $type-id (call $id (local.get $type)))
+  (wat-symbol-case #@(local.get $type-id)
     ((nil) #@(return (ref.null eq)))
     ((integer rational ratio fixnum bignum bit signed-byte unsigned-byte)
       #@(return (call $symbol (i32.const ,(runtime-symbol-id 'rational)))))
@@ -204,7 +206,8 @@
         (then (return (call $upgraded-complex-part-native (local.get $name) (local.get $env)))))))
   ;; Bounded numeric types use the same exact emptiness and representation
   ;; proofs as SUBTYPEP. In particular, a FLOAT interval can exclude one format.
-  (wat-symbol-case #@(call $operator (local.get $type))
+  #@(local.set $type-id (call $operator (local.get $type)))
+  (wat-symbol-case #@(local.get $type-id)
     ((integer rational ratio fixnum bignum bit signed-byte unsigned-byte mod
       real float short-float single-float double-float long-float)
       (apply #'runtime-wat-sequence

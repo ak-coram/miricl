@@ -410,8 +410,10 @@
       (array.get $vector (local.get $functions) (i32.const 5)) (ref.null eq))))
 
 (define-runtime-function $concatenate-apply (($args :nullable-object)) (:nullable-object)
+  (:locals ($type-id i32))
   (wat-arity 1 2147483647)
-  (wat-symbol-case #@(call $id (call $car (local.get $args)))
+  #@(local.set $type-id (call $id (call $car (local.get $args))))
+  (wat-symbol-case #@(local.get $type-id)
     (list #@(return (call $concatenate-native (call $cdr (local.get $args)) (call $symbol (i32.const ,(runtime-symbol-id 'list))))))
     ((vector simple-vector) #@(return (call $concatenate-native (call $cdr (local.get $args)) (call $symbol (i32.const ,(runtime-symbol-id t))))))
     ((string base-string simple-string simple-base-string)
@@ -421,11 +423,12 @@
 
 (define-runtime-function $coerce-native
     (($object :nullable-object) ($type :nullable-object)) (:nullable-object)
-  (:locals ($kind i32) ($expanded :nullable-object) ($args :nullable-object)
+  (:locals ($type-id i32) ($kind i32) ($expanded :nullable-object) ($args :nullable-object)
            ($real :object) ($imaginary :object) ($result :nullable-object))
   ;; Numeric loops should reach the existing correctly rounded conversion
   ;; directly, without interpreting the general sequence/type dispatch.
-  (wat-symbol-case #@(call $id (local.get $type))
+  #@(local.set $type-id (call $id (local.get $type)))
+  (wat-symbol-case #@(local.get $type-id)
     ((short-float single-float) #@(local.set $kind (i32.const 3)))
     ((double-float long-float) #@(local.set $kind (i32.const 4)))
     (float
@@ -442,7 +445,7 @@
   ;; Atomic sequence targets use the checked native copying kernel. COERCE
   ;; must retain an object already of the requested type, including list spines
   ;; and specialized or displaced vectors; validate only actual conversions.
-  (wat-symbol-case #@(call $id (local.get $type))
+  (wat-symbol-case #@(local.get $type-id)
     ((list null cons) #@(local.set $kind (i32.const ,(runtime-symbol-id 'list))))
     ((string base-string simple-string simple-base-string) #@(local.set $kind (i32.const ,(runtime-symbol-id 'character))))
     ((vector simple-vector) #@(local.set $kind (i32.const ,(runtime-symbol-id t))))
@@ -469,7 +472,8 @@
           ,(clos-library-reference :name)))))))))
   ;; Expanded DEFTYPEs may spell a float format with interval bounds rather
   ;; than its atomic name. Convert in that format and retain the bounds check.
-  (wat-symbol-case #@(call $operator (local.get $type))
+  #@(local.set $type-id (call $operator (local.get $type)))
+  (wat-symbol-case #@(local.get $type-id)
     ((float short-float single-float double-float long-float)
       #@(if (call $typep (local.get $object) (local.get $type)) (then (return (local.get $object))))
       #@(local.set $result (call $coerce-native (local.get $object) (call $car (local.get $type))))
@@ -477,7 +481,7 @@
         (then (call $type-fail (local.get $object) (local.get $type)
           (i32.const ,(runtime-error-code :expected-designator)))))
       #@(return (local.get $result))))
-  #@(if (i32.eq (call $operator (local.get $type)) (i32.const ,(runtime-symbol-id 'complex)))
+  #@(if (i32.eq (local.get $type-id) (i32.const ,(runtime-symbol-id 'complex)))
     (then
       (local.set $args (call $cdr (local.get $type)))
       (call $arity (local.get $args) (i32.const 0) (i32.const 1))

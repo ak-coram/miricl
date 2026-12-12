@@ -36,3 +36,59 @@
                   (= (slot-value object 'computed) 99)
                   (eq (slot-value object 'written-slot) 'computed))))
       (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method)))))
+
+(defclass default-parent ()
+  ((payload :initarg :payload) (serial :initarg :serial))
+  (:default-initargs :serial (funcall *compute*)))
+(defclass default-child (default-parent) ())
+
+(defun check-default-redefinition ()
+  (let ((calls 0) (class (find-class 'default-child)))
+    (let ((*compute* (lambda () :warm)))
+      (dotimes (i 3) (make-instance class :payload i)))
+    (let* ((*compute*
+             (lambda ()
+               (incf calls)
+               (eval '(defclass default-parent ()
+                        ((added :initform 81) (serial :initarg :serial) (payload :initarg :payload))
+                        (:default-initargs :serial :next)))
+               :current))
+           (current (make-instance class :payload 17))
+           (next (make-instance class :payload 19)))
+      (and (= calls 1)
+           (= (slot-value current 'added) 81) (= (slot-value current 'payload) 17)
+           (eq (slot-value current 'serial) :current)
+           (= (slot-value next 'payload) 19) (eq (slot-value next 'serial) :next)))))
+
+(defclass shared-arguments () ((payload :initarg :original :initarg :alias)))
+(defvar *replace-arguments* nil)
+(defmethod shared-initialize :around ((object shared-arguments) slots &rest args)
+  (declare (ignore args))
+  (if *replace-arguments*
+      (call-next-method object slots :alias :changed :original :ignored)
+      (call-next-method)))
+
+(defun check-shared-arguments ()
+  (let ((class (find-class 'shared-arguments)))
+    (dotimes (i 3)
+      (make-instance class :alias i :original nil)
+      (make-instance class :original i))
+    (let ((*replace-arguments* t))
+      (eq (slot-value (make-instance class :original :caller) 'payload) :changed))))
+
+(defclass constant-slot () ((payload :initform 37)))
+
+(defun constant-slot-function ()
+  (miricl-mop:slot-definition-initfunction
+   (find 'payload (miricl-mop:class-slots (find-class 'constant-slot))
+         :key #'miricl-mop:slot-definition-name)))
+
+(defun warm-constant-slot ()
+  (dotimes (i 3) (make-instance 'constant-slot))
+  (= (slot-value (make-instance 'constant-slot) 'payload) 37))
+
+(defun rejects-private-constant (shared)
+  (let ((object (when shared (allocate-instance (find-class 'constant-slot)))))
+    (handler-case
+        (progn (if shared (shared-initialize object t) (make-instance 'constant-slot)) nil)
+      (error () (or (null object) (not (slot-boundp object 'payload)))))))

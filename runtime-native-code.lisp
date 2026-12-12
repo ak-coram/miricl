@@ -414,16 +414,6 @@
     ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next))))
 
-(define-runtime-function $native-checked-spine-length (($args :nullable-object)) (:nullable-object)
-  (:locals ($count :nullable-object))
-  ;; Private REST can receive a dotted tail. The shared walker checks each
-  ;; slot, the terminal atom and finiteness without polling.
-  #@(local.set $count (call $checked-list-length (local.get $args) (i32.const 3)))
-  #@(if (i64.lt_s (call $scalar-integer-value (local.get $count)) (i64.const 0))
-    (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-      (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.get $count))
-
 (define-runtime-function $native-ingress-arguments (($args externref)) (externref)
   (:export-raw "native-ingress-arguments")
   (:locals ($value :nullable-object) ($source (ref null $objects))
@@ -432,7 +422,7 @@
   #@(if (i32.eqz (ref.test (ref $objects) (local.get $value)))
     (then
       (if (ref.test (ref $cons) (local.get $value))
-        (then (drop (call $native-checked-spine-length (local.get $value)))))
+        (then (drop (call $checked-spine-count (local.get $value) (i32.const 3)))))
       (return (local.get $args))))
   #@(local.set $source (ref.cast (ref $objects) (local.get $value)))
   #@(local.set $count (array.len (local.get $source)))
@@ -518,9 +508,14 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$native-private-spine-count-cl 'miricl-runtime:private-argument-spine-count))))
 
 (define-runtime-function $native-check-private-spine (($value :nullable-object)) ()
-  ;; %%APPLY also implements destructuring: unlike public APPLY, a private
-  ;; REST binder can return an atomic tail. Validate finiteness independently.
-  #@(drop (call $native-private-spine-count-cl (local.get $value) (ref.null eq))))
+  (:locals ($size i64))
+  ;; Raw exports can receive a list without ingress, or after a default mutated
+  ;; it. Admit a Lisp atomic tail and check every CAR, including skipped slots.
+  #@(local.set $size (call $checked-list-length (local.get $value) (i32.const 3)))
+  (wat-fail-when #@(i64.eq (local.get $size) (i64.const -1)) :malformed-form)
+  ;; Replay a cycle at its original root for the portable TYPE-ERROR datum.
+  #@(if (i64.eq (local.get $size) (i64.const -2))
+    (then (drop (call $native-private-spine-count-cl (local.get $value) (ref.null eq))))))
 
 (defun $native-rest-argument-cl ()
   (runtime-function-definition '$native-rest-argument-cl
@@ -576,14 +571,53 @@
   #@(ref.cast (ref null eq) (any.convert_extern
     (call $native-rest-argument (extern.convert_any (local.get $args)) (i32.const 0)))))
 
+(define-runtime-function $native-positional-suffix
+    (($tail :nullable-object) ($index i32) ($prefix i32) ($value :nullable-object)) (:nullable-object i32)
+  (:locals ($size i64))
+  ;; The bounded prefix has already checked its cells. A cycle reachable from
+  ;; that prefix remains reachable from the suffix. This boundary cannot poll.
+  #@(local.set $size (call $checked-list-length (local.get $tail) (i32.const 1)))
+  #@(if (i64.gt_u (local.get $size) (i64.extend_i32_u (i32.sub (i32.const 2147483647) (local.get $prefix))))
+    (then (return (ref.null eq) (i32.const -1))))
+  #@(local.set $size (i64.add (local.get $size) (i64.extend_i32_u (local.get $prefix))))
+  ;; Presence and arity pass -1. Only a selected suffix cell needs a second
+  ;; traversal. Its proven proper path has no callback or scheduler boundary.
+  #@(if (i32.and (i32.ge_s (local.get $index) (local.get $prefix))
+                 (i32.lt_u (local.get $index) (i32.wrap_i64 (local.get $size))))
+    (then (local.set $value (call $native-argument-cl (local.get $tail)
+      (call $int (i32.sub (local.get $index) (local.get $prefix)))))))
+  #@(local.get $value) #@(i32.wrap_i64 (local.get $size)))
+
+;; Count and select in one bounded observation of the current list. Keep the
+;; error path rooted at the original call argument. Nothing survives this call.
+(define-runtime-function $native-positional-list
+    (($tail :nullable-object) ($index i32)) (:nullable-object i32)
+  (:locals ($cell (ref $cons)) ($size i32) ($item :nullable-object) ($value :nullable-object))
+  #@(block $other (loop $next
+    (if (ref.is_null (local.get $tail)) (then (return (local.get $value) (local.get $size))))
+    (if (i32.eq (local.get $size) (i32.const 16)) (then
+      (return_call $native-positional-suffix (local.get $tail) (local.get $index) (local.get $size) (local.get $value))))
+    (br_if $other (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+    (local.set $cell (ref.cast (ref $cons) (local.get $tail)))
+    (local.set $item (struct.get $cons $car (local.get $cell)))
+    ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
+    (if (i32.eq (local.get $size) (local.get $index)) (then (local.set $value (local.get $item))))
+    (local.set $tail (struct.get $cons $cdr (local.get $cell)))
+    (local.set $size (i32.add (local.get $size) (i32.const 1))) (br $next)))
+  #@(ref.null eq) #@(i32.const -1))
+
 (define-runtime-function $native-argument-present (($args externref) ($index i32)) (externref)
   (:export-raw "native-argument-present")
-  (:locals ($value :nullable-object))
+  (:locals ($value :nullable-object) ($size i32))
   (wat-fail-when #@(i32.lt_s (local.get $index) (i32.const 0)) :malformed-form)
   #@(local.set $value (call $native-checked-object (local.get $args)))
   #@(if (ref.test (ref $objects) (local.get $value))
     (then (return (extern.convert_any (call $bool
       (i32.lt_u (local.get $index) (array.len (ref.cast (ref $objects) (local.get $value)))))))))
+  #@(call $native-positional-list (local.get $value) (i32.const -1))
+  #@(local.set $size) #@(drop)
+  #@(if (i32.ge_s (local.get $size) (i32.const 0)) (then
+    (return (extern.convert_any (call $bool (i32.lt_u (local.get $index) (local.get $size)))))))
   #@(call $native-check-private-spine (local.get $value))
   #@(extern.convert_any (call $bool (i32.eqz (ref.is_null (call $native-list-tail (local.get $value) (local.get $index)))))))
 
@@ -593,7 +627,7 @@
 
 (define-runtime-function $native-argument (($args externref) ($index i32)) (externref)
   (:export-raw "native-argument")
-  (:locals ($value :nullable-object))
+  (:locals ($value :nullable-object) ($selected :nullable-object) ($size i32))
   (wat-fail-when #@(i32.lt_s (local.get $index) (i32.const 0)) :malformed-form)
   #@(local.set $value (call $native-checked-object (local.get $args)))
   #@(if (ref.test (ref $objects) (local.get $value))
@@ -603,6 +637,11 @@
         (then (return (ref.null extern))))
       (local.set $value (array.get $objects (ref.cast (ref $objects) (local.get $value)) (local.get $index))))
     (else
+      (call $native-positional-list (local.get $value) (local.get $index))
+      (local.set $size)
+      (local.set $selected)
+      (if (i32.ge_s (local.get $size) (i32.const 0))
+        (then (return (extern.convert_any (local.get $selected)))))
       (call $native-check-private-spine (local.get $value))
       (local.set $value (call $native-argument-cl (local.get $value) (call $int (local.get $index))))))
   ;; The container's shape does not establish the shape of its slots.
@@ -615,7 +654,7 @@
 
 (define-runtime-function $native-check-arguments (($args externref) ($count i32) ($maximum i32)) ()
   (:export-raw "native-check-arguments")
-  (:locals ($value (ref null any)) ($data (ref null $objects)) ($size i32))
+  (:locals ($value :nullable-object) ($data (ref null $objects)) ($size i32))
   #@(local.set $value (call $native-checked-object (local.get $args)))
   (wat-fail-when #@(i32.or (i32.lt_s (local.get $count) (i32.const 0))
     (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
@@ -624,14 +663,18 @@
     (then
       (local.set $data (ref.cast (ref $objects) (local.get $value)))
       (call $native-validate-packet (ref.as_non_null (local.get $data)))
-      (local.set $size (array.len (local.get $data)))
-      ,(wat-fail-when #@(i32.or (i32.lt_u (local.get $size) (local.get $count))
-        (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
-          (i32.gt_u (local.get $size) (local.get $maximum)))) :wrong-arity)
-      (return)))
-  (wat-fail-when #@(i32.eqz (ref.test (ref null eq) (local.get $value))) :malformed-form)
-  (wat-fail-when #@(i32.eqz (call $native-check-arguments-cl
-    (ref.cast (ref null eq) (local.get $value)) (call $int (local.get $count)) (call $int (local.get $maximum)))) :wrong-arity))
+      (local.set $size (array.len (local.get $data))))
+    (else
+      (call $native-positional-list (local.get $value) (i32.const -1))
+      (local.set $size) (drop)
+      (if (i32.lt_s (local.get $size) (i32.const 0)) (then
+        (call $native-check-private-spine (local.get $value))
+        ,(wat-fail-when #@(i32.eqz (call $native-check-arguments-cl
+          (local.get $value) (call $int (local.get $count)) (call $int (local.get $maximum)))) :wrong-arity)
+        (return)))))
+  (wat-fail-when #@(i32.or (i32.lt_u (local.get $size) (local.get $count))
+    (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
+      (i32.gt_u (local.get $size) (local.get $maximum)))) :wrong-arity))
 
 (defun $native-keyword-find-cl ()
   (runtime-function-definition '$native-keyword-find-cl
@@ -750,7 +793,7 @@
   #@(local.set $short (ref.is_null (local.get $scan)))
   #@(if (i32.eqz (local.get $short))
     (then
-      (if (i64.lt_s (call $scalar-integer-value (call $checked-list-length (local.get $scan) (i32.const 1)))
+      (if (i64.lt_s (call $checked-list-length (local.get $scan) (i32.const 1))
                     (i64.const 0))
         (then (call $type-fail (local.get $names) (call $symbol-value ,(clos-library-reference '%proper-list-type))
           (i32.const ,(runtime-error-code :expected-designator)))))
@@ -1322,7 +1365,7 @@
 
 (define-runtime-function $native-check-result-spine (($list :nullable-object) ($count i32)) ()
   (wat-fail-when #@(i64.ne
-    (call $scalar-integer-value (call $checked-list-length (local.get $list) (i32.const 1)))
+    (call $checked-list-length (local.get $list) (i32.const 1))
     (i64.extend_i32_u (i32.sub (local.get $count) (i32.const 1)))) :malformed-form))
 
 (define-runtime-function $native-captured-result-ref
@@ -4918,6 +4961,45 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     #@(call $clear-values)
     #@(return (extern.convert_any (call $int64 ,(native-low-field-mask-wat value))))))
 
+(define-runtime-function $native-byte-literals (($width i32) ($position i32)) (externref)
+  (:export-raw "native-byte-literals")
+  (:locals ($bindings (ref $objects)) ($binding :nullable-object))
+  (wat-fail-when #@(i32.gt_u (i32.or (local.get $width) (local.get $position))
+                             (i32.const 1073741823)) :malformed-form)
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (local.set $bindings (struct.get $symbol-index $dense (global.get $standard-function-bindings)))
+    ,(native-canonical-binding-wat 'byte)
+    ,(native-bounded-work-debit-wat '(i32.const 2))
+    (call $clear-values)
+    (return (extern.convert_any (call $cons (ref.i31 (local.get $width))
+                                            (ref.i31 (local.get $position))))))
+  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'byte)))
+    (extern.convert_any (ref.i31 (local.get $width))) (extern.convert_any (ref.i31 (local.get $position)))))
+
+(define-runtime-function $native-word-field (($code i32) ($left externref) ($right externref)) (externref)
+  (:export-raw "native-word-field")
+  (:locals ($a :nullable-object) ($b :nullable-object) ($binding :nullable-object) ($id i32))
+  #@(local.set $id (i32.sub (local.get $code) (i32.const 1)))
+  #@(block $valid
+    ,(wat-symbol-branch '(local.get $id) '(byte ldb ldb-test mask-field) (wat-fragment #@(br $valid)))
+    ,(wat-fail :malformed-form))
+  #@(local.set $a (call $native-checked-value (local.get $left)))
+  #@(local.set $b (call $native-checked-value (local.get $right)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (local.set $binding (array.get $objects
+      (struct.get $symbol-index $dense (global.get $standard-function-bindings)) (local.get $id)))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $binding))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $binding)
+      (array.get $objects (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+    (br_if $miss (i32.ne (call $native-builtin-id (local.get $binding)) (local.get $id)))
+    ;; Service and debugging retain the ordinary CALL2 frame. On a silent
+    ;; CALL2, fixed APPLY owns its original checkpoint and reads the live slots.
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    (return_call $fixed-byte-apply (local.get $binding) (local.get $id) (local.get $a) (local.get $b)))
+  #@(return_call $native-standard-call2 (local.get $code) (local.get $left) (local.get $right)))
+
 (define-runtime-function $native-literal-byte-extract
     (($width i32) ($position i32) ($raw-value externref)) (externref)
   (:export-raw "native-literal-byte-extract")
@@ -5468,9 +5550,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-positional-value) ($native-ordinary-apply) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
-  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-checked-spine-length) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
+  ($native-checked-object) ($native-checked-value) ($native-arguments) ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
-  ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
+  ($native-positional-suffix) ($native-positional-list) ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
   ($native-keyword-symbol-p) ($native-keyword-names-tail) ($native-short-keyword-pairs-p)
   ($native-keyword-find) ($native-keyword-present) ($native-keyword-argument) ($native-check-keywords)
   ($native-two-arguments) ($native-packed-argument) ($native-list-tail-cl) ($native-list-tail) ($native-private-spine-count-cl) ($native-check-private-spine) ($native-argument-cl) ($native-argument) ($native-rest-argument-cl) ($native-rest-argument) ($native-prepare-dynamic-rest) ($native-dynamic-rest-length) ($native-check-arguments-cl) ($native-check-arguments) ($native-check-apply-arguments) ($native-check-apply-list) ($native-environment)
@@ -5531,7 +5613,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
   ($native-scalar-box)
-  ($native-literal-byte-extract)
+  ($native-byte-literals) ($native-word-field) ($native-literal-byte-extract)
   ($native-canonical-aref-p) ($native-check-aref-miss) ($native-primary-apply-ready)
   ($native-aref-low-word) ($native-aref-low-word64) ($native-aref-snapshot) ($native-aref-snapshot64)
   ($native-aref-snapshot-worker) ($native-aref-float-snapshot) ($native-set-aref-int64)

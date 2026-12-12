@@ -3,14 +3,14 @@
 (named-readtables:in-readtable :miricl-wat)
 
 (define-runtime-function $javascript-library-call (($op i32) ($args :nullable-object)) (:nullable-object)
-  (:locals ($a :nullable-object) ($b :nullable-object) ($c :nullable-object))
-  #@(call $check-apply-list (local.get $args))
+  (:locals ($a :nullable-object) ($b :nullable-object) ($count i32))
+  #@(local.set $count (call $checked-apply-count (local.get $args)))
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   (apply #'runtime-wat-sequence
     (loop for (name primitive operation minimum maximum) in *native-javascript-functions* collect
       #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op primitive)))
-        (then ,(wat-arity minimum (or maximum 2147483647))
+        (then ,(wat-arity minimum (or maximum 2147483647) #@(local.get $count))
           ,@(when (eq name 'miricl-js:callback)
               (list (wat-fragment #@(call $check-type (local.get $a) (call $symbol (i32.const ,(runtime-symbol-id 'function)))))))
           (call $clear-values)

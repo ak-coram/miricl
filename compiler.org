@@ -333,6 +333,13 @@ and debugger evaluation keep their normal checks. Lambda-list initializers
 keep their ordinary declaration checking. Portable and native file
 execution share the same lowered assignment.
 
+The shared checked-write function tests a =FIXNUM= declaration with a
+literal =TYPEP=. Native compilation can then use the checked integer
+interval operation for both immediate and boxed fixnums. Other declarations
+pass their original type specifier to =TYPEP=, including named types and
+=SATISFIES= predicates. A successful check returns the assigned value.
+A failed check reports it and the declared type before the cell changes.
+
 A bounded audit of private integer cells joins the successful result ranges
 of the initializer and every store. A literal-initialized counter that
 advances by one toward a literal limit also bounds the number of updates to
@@ -379,7 +386,11 @@ representations use the ordinary TYPEP operation, as do calls under the
 debugger or at a checkpoint that could service pending work. Both paths
 preserve operand evaluation and the single Boolean result. Branches on
 SUBTYPEP use the runtime answer, whose certainty depends on the runtime
-subtype procedure. Successful-return type, value count and primary-value
+subtype procedure. Runtime type dispatch reuses the checked representation
+tag or symbol ID of a type designator across tests in the same decision.
+Compound designators require a separate observation of their operator.
+After type expansion or a callback, dispatch on the result starts with a
+fresh observation. Successful-return type, value count and primary-value
 demand remain distinct.
 
 *** Simplification and inlining
@@ -735,8 +746,11 @@ list walker to validate every argument value and any private dotted
 REST tail. Executable HIR observes a shared spine after the application
 checkpoint. The debugger selects its path before the entry
 checkpoint, and the ordinary frame dispatches after it. Public binder
-entries perform their own validation. Individual
-positional reads from list and vector transports also validate the
+entries perform their own validation. On a shared list, arity, presence
+and positional reads check every argument value. A bounded walk counts
+and selects from short lists in one pass. Longer lists use the shared
+spine validator on the remaining cells. Each binder observes the list
+afresh after an initializer or callback. Vector reads validate the
 physical representation of the selected value. Ordinary REST
 bindings materialize a fresh list where required. Proven private
 observations may use the packet.
@@ -850,7 +864,9 @@ Supported tail calls, including eligible FUNCALL, APPLY and
 MULTIPLE-VALUE-CALL, use Wasm tail operations with their checks, complete
 result groups, polling and unwind behavior. The bounded list APPLY path
 validates its argument spine and elements before private reads. The
-shared-list route observes the current spine after the callee entry
+validator returns the full spine length. Primitive dispatchers reuse this
+count for arity checks and packet sizing within the same callback-free,
+nonpolling interval. The shared-list route observes the current spine after the callee entry
 checkpoint. For a short proper list and an ordinary boxed native entry,
 it copies the arguments into indexed storage so optional, rest and keyword
 binding can reuse that observation. Other targets retain the ordinary list
@@ -2258,12 +2274,19 @@ before committing the store.
 
 Fixed native calls to BYTE, LDB, LDB-TEST and MASK-FIELD keep the call
 and application checkpoints and authenticate the captured builtin after
-both. BYTE with immediate nonnegative counts returns a fresh bytespec
+both. Eligible direct binary calls pass the two operands to a shared field
+entry at the original call site. A direct BYTE with two nonnegative i31
+literals passes the counts as immediates. When both checkpoints can
+proceed without service, the entry accounts for them before allocating
+the bytespec. Each consumer reads its actual bytespec after its own
+checkpoints. BYTE with immediate nonnegative counts returns a fresh bytespec
 without an application frame. The three extraction operations return a
 single value without a frame when the live bytespec and integer pass
 the word extractor's checks and the magnitude has at most six limbs.
 Larger magnitudes undergo full validation in the framed worker before
-word extraction. Other misses enter the general kernel with dynamic cleanup. General MASK-FIELD rereads the
+word extraction. The general BYTE kernel validates boxed counts and
+digit storage before retaining the original integers in the bytespec.
+Other misses enter the general kernel with dynamic cleanup. General MASK-FIELD rereads the
 bytespec position when extraction can call back into Lisp. Debugger
 evaluation and dispatch misses follow general application.
 
@@ -2436,9 +2459,12 @@ The standard MAKE-INSTANCE primary caches allocation plans by finalized
 standard class and ordered initarg keys. A plan maps each instance slot to
 its leftmost supplied initarg, including aliases and duplicates. The
 bounded lookup admits keys accepted by the effective slots and
-:ALLOW-OTHER-KEYS. Method-specific keywords, class default initargs and
-larger argument lists use ordinary construction. Each hit checks the
-current layout and allocates fresh slot cells and a location index.
+:ALLOW-OTHER-KEYS. Method-specific keywords and larger argument lists
+use ordinary construction. When the class has defaults, the ordinary
+default merger computes the effective arguments once. Plan lookup then
+uses their actual keys and rechecks the class binding, finalized layout
+and initialization protocol. A miss continues with those same arguments.
+Each hit allocates fresh slot cells and a location index.
 Inherited initialization methods and class-allocated slots can share
 this allocation path. They retain live initialization dispatch or the
 standard shared initializer, respectively.
@@ -2450,9 +2476,16 @@ thunks for other initforms. The constructor reads a constant function's
 actual captured value and checks supplied and default values against the
 effective slot types. If any slot requires a callback or a general type
 check, the standard initializer starts with the instance slots unbound.
-It preserves slot order, effects, and conditions. The standard shared
-initializer also checks individual metadata readers and slot operations,
-so accesses before and after a user initfunction use the current protocol.
+It preserves slot order, effects, and conditions.
+
+The selected standard SHARED-INITIALIZE primary can use the same plan
+when the slot selector is T. After its entry checkpoint it matches the
+actual arguments, verifies the live slot metadata and checks that every
+instance slot still has its original unbound cell. It gathers and
+validates values before writing any cells. Prebound or shared slots,
+arbitrary initfunctions, custom slot operations and other misses run
+the ordinary initializer. That initializer checks individual metadata
+readers and slot operations across callbacks.
 
 These shortcuts depend on the live generic functions, their
 discriminators, method combinations, and executable method bodies.

@@ -314,47 +314,47 @@
 ;; its context and signals COMPILER-INPUT-ERROR. Floyd's algorithm allocates
 ;; nothing while traversing and never follows an unchecked dotted tail.
 (define-runtime-function $compiler-list-length (($fast :nullable-object)) (:nullable-object)
-  #@(return_call $checked-list-length (local.get $fast) (i32.const 0)))
+  #@(call $int64 (call $checked-list-length (local.get $fast) (i32.const 0))))
 
 ;; A shared representation boundary counts the complete spine without polling.
 ;; Public APPLY also admits every argument value; compiler structure queries
 ;; inspect only the spine. Bit one admits an ordinary terminal atom for private
 ;; REST binding. Ordinary LIST-LENGTH remains a portable CL kernel.
-(define-runtime-function $checked-list-length (($fast :nullable-object) ($elements i32)) (:nullable-object)
+(define-runtime-function $checked-list-length (($fast :nullable-object) ($elements i32)) (i64)
   (:locals ($slow :nullable-object) ($item :nullable-object) ($count i64))
   #@(local.set $slow (local.get $fast))
   #@(loop $next
-    (if (ref.is_null (local.get $fast)) (then (return (call $int64 (local.get $count)))))
+    (if (ref.is_null (local.get $fast)) (then (return (local.get $count))))
     (if (i32.eqz (ref.test (ref $cons) (local.get $fast)))
       (then
         (if (i32.and (i32.ne (i32.and (local.get $elements) (i32.const 2)) (i32.const 0))
                      (call $lisp-value-p (local.get $fast)))
-          (then (return (call $int64 (local.get $count)))))
-        (return (call $int (i32.const -1)))))
+          (then (return (local.get $count))))
+        (return (i64.const -1))))
     (if (i32.and (local.get $elements) (i32.const 1))
       (then
         (local.set $item (struct.get $cons $car (ref.cast (ref $cons) (local.get $fast))))
         (if (i32.eqz (call $lisp-value-p (local.get $item)))
-          (then (return (call $int (i32.const -1)))))))
+          (then (return (i64.const -1))))))
     (local.set $fast (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $fast))))
     (local.set $count (i64.add (local.get $count) (i64.const 1)))
-    (if (ref.is_null (local.get $fast)) (then (return (call $int64 (local.get $count)))))
+    (if (ref.is_null (local.get $fast)) (then (return (local.get $count))))
     (if (i32.eqz (ref.test (ref $cons) (local.get $fast)))
       (then
         (if (i32.and (i32.ne (i32.and (local.get $elements) (i32.const 2)) (i32.const 0))
                      (call $lisp-value-p (local.get $fast)))
-          (then (return (call $int64 (local.get $count)))))
-        (return (call $int (i32.const -1)))))
+          (then (return (local.get $count))))
+        (return (i64.const -1))))
     (if (i32.and (local.get $elements) (i32.const 1))
       (then
         (local.set $item (struct.get $cons $car (ref.cast (ref $cons) (local.get $fast))))
         (if (i32.eqz (call $lisp-value-p (local.get $item)))
-          (then (return (call $int (i32.const -1)))))))
+          (then (return (i64.const -1))))))
     (local.set $fast (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $fast))))
     (local.set $slow (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $slow))))
     (local.set $count (i64.add (local.get $count) (i64.const 1)))
     (if (ref.eq (local.get $fast) (local.get $slow))
-      (then (return (call $int (i32.const -2)))))
+      (then (return (i64.const -2))))
     (br $next))
   #@(unreachable))
 

@@ -179,19 +179,19 @@
 
 (define-runtime-function $finite-subtype-target-p
     (($type :nullable-object) ($class :nullable-object)) (i32)
-  (:locals ($name :nullable-object))
+  (:locals ($id i32))
   #@(if (i32.eqz (ref.is_null (local.get $class))) (then (return (i32.const 1))))
-  #@(local.set $name (local.get $type))
   #@(if (i32.eq (call $tag (local.get $type)) (i32.const 7))
-    (then (local.set $name (call $car (local.get $type))))
+    (then (local.set $id (call $id (call $car (local.get $type)))))
     (else
-      ,(wat-symbol-case #@(call $id (local.get $name))
+      (local.set $id (call $id (local.get $type)))
+      ,(wat-symbol-case #@(local.get $id)
          ((nil atom boolean keyword compiled-function base-char standard-char extended-char
            simple-array simple-vector simple-string base-string simple-base-string simple-bit-vector)
           #@(return (i32.const 1))))))
   ;; These operands are bounds, widths, or literal objects, rather than
   ;; embedded type expressions that could evaluate a SATISFIES predicate.
-  (wat-symbol-case #@(call $id (local.get $name))
+  (wat-symbol-case #@(local.get $id)
     ((integer rational real float short-float single-float double-float long-float
       signed-byte unsigned-byte bit mod eql member) #@(return (i32.const 1))))
   #@(i32.const 0))
