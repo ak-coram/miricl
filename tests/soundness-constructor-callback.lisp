@@ -37,6 +37,57 @@
                   (eq (slot-value object 'written-slot) 'computed))))
       (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method)))))
 
+(defclass paired-record ()
+  ((left :initform (funcall *compute*))
+   (right :initform (funcall *compute*))))
+
+(defun check-compiled-initfunction-writer ()
+  (let ((worker (miricl-compiler:compile-native
+                 '(lambda () (values (make-instance 'paired-record))))))
+    (let ((*compute* (lambda () :warm)))
+      (dotimes (i 12) (funcall worker)))
+    (let ((calls 0) (method nil))
+      (unwind-protect
+           (let* ((*compute*
+                    (lambda ()
+                      (incf calls)
+                      (setf method
+                            (eval '(defmethod (setf miricl-mop:slot-value-using-class) :after
+                                     ((value (eql nil)) class (object paired-record) slot)
+                                     (declare (ignore value class))
+                                     (let ((other (ecase (miricl-mop:slot-definition-name slot)
+                                                    (left 'right) (right 'left))))
+                                       (setf (slot-value object other)
+                                             (if (slot-boundp object other) :replayed :written))))))
+                      (values nil :secondary)))
+                  (object (funcall worker))
+                  (left (slot-value object 'left))
+                  (right (slot-value object 'right)))
+             ;; Whichever initform ran first, its writer bound the other slot.
+             (and (= calls 1) (or (and (null left) (eq right :written))
+                                  (and (null right) (eq left :written)))))
+        (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method))))))
+
+(defclass changing-record (computed-record) ())
+
+(defun check-compiled-initfunction-redefinition ()
+  (let ((worker (miricl-compiler:compile-native
+                 '(lambda (p) (values (make-instance 'changing-record :payload p))))))
+    (let ((*compute* (lambda () 1)))
+      (dotimes (i 12) (funcall worker i)))
+    (unwind-protect
+         (let* ((calls 0)
+                (*compute* (lambda ()
+                             (when (= (incf calls) 1)
+                               (eval '(defclass changing-record (computed-record)
+                                        ((added :initform :new)))))
+                             42))
+                (object (funcall worker :supplied)))
+           (and (= calls 1) (= (slot-value object 'computed) 42)
+                (eq (slot-value object 'payload) :supplied)
+                (eq (slot-value object 'added) :new)))
+      (eval '(defclass changing-record (computed-record) ())))))
+
 (defclass default-parent ()
   ((payload :initarg :payload) (serial :initarg :serial))
   (:default-initargs :serial (funcall *compute*)))
@@ -92,3 +143,105 @@
     (handler-case
         (progn (if shared (shared-initialize object t) (make-instance 'constant-slot)) nil)
       (error () (or (null object) (not (slot-boundp object 'payload)))))))
+
+(defclass site-record () ((payload :initarg :p) (q :initarg :q :initform (list 1))))
+(defclass site-child (site-record) ((serial :initarg :serial))
+  (:default-initargs :serial 4))
+(defvar *site-calls* 0)
+
+(defclass wide-record (site-child)
+  ((a :initarg :a) (b :initarg :b) (c :initarg :c) (d :initarg :d) (e :initarg :e)))
+
+(defun check-compiled-site-arities ()
+  (let ((keys '(:p :p :q :a :b :c :d :e))
+        (slots '(payload payload q a b c d e)))
+    (dolist (pairs '(0 3 7 8) t)
+      (let ((worker (miricl-compiler:compile-native
+                     `(lambda (probe)
+                        (values (make-instance (funcall probe 0)
+                                  ,@(loop for key in keys for i from 1 to pairs
+                                          append (list key `(funcall probe ,i))))))))
+            (previous nil))
+        (dotimes (trial 3)
+          (let* ((order nil)
+                 (object (funcall worker
+                                  (lambda (i)
+                                    (push i order)
+                                    (if (zerop i) 'wide-record (+ (* trial 10) i))))))
+            (assert (and (equal order (loop for i from pairs downto 0 collect i))
+                         (= (slot-value object 'serial) 4)))
+            (if (zerop pairs)
+                (let ((q (slot-value object 'q)))
+                  (assert (and (equal q '(1)) (not (eq q previous))
+                               (not (slot-boundp object 'payload))))
+                  (setf previous q))
+                (loop for slot in slots for i from 1 to pairs
+                      do (assert (= (slot-value object slot)
+                                    (+ (* trial 10) (if (= i 2) 1 i))))))))))))
+
+(defun check-compiled-sites ()
+  (let* ((class (find-class 'site-record))
+         (child (find-class 'site-child))
+         (literal (miricl-compiler:compile-native
+                    '(lambda (p) (values (make-instance 'site-record :q :fixed :p p)))))
+         (dynamic (miricl-compiler:compile-native
+                    '(lambda (probe)
+                       (values (make-instance (funcall probe 0)
+                                              :p (funcall probe 1) :p (funcall probe 2))))))
+         (with-unknown (miricl-compiler:compile-native
+                         '(lambda (class allow)
+                            (values (make-instance class :unknown 1 :allow-other-keys allow)))))
+         (seen nil) (*site-calls* 0))
+    (dotimes (i 6)
+      (let* ((events nil)
+             (results (multiple-value-list
+                       (funcall dynamic
+                                (lambda (step)
+                                  (push step events)
+                                  (values (case step (0 (if (evenp i) 'site-record child))
+                                                     (1 i) (2 :ignored))
+                                          :secondary)))))
+             (object (first results))
+             (q (slot-value object 'q)))
+        (assert (and (equal events '(2 1 0)) (= (length results) 1)
+                     (eq (class-of object) (if (evenp i) class child))
+                     (= (slot-value object 'payload) i)
+                     (equal q '(1)) (not (member q seen))))
+        (push q seen))
+      (let ((object (funcall literal i)))
+        (assert (and (eq (class-of object) class) (= (slot-value object 'payload) i)
+                     (eq (slot-value object 'q) :fixed))))
+      (assert (eq (class-of (funcall with-unknown class t)) class)))
+    (assert (handler-case (progn (funcall with-unknown class nil) nil) (error () t)))
+    (assert (eq (class-of (funcall with-unknown class t)) class))
+    (unwind-protect
+         (flet ((probe (step) (if (zerop step) 'site-alias 17)))
+           (setf (find-class 'site-alias) class)
+           (dotimes (i 3) (assert (eq (class-of (funcall dynamic #'probe)) class)))
+           (setf (find-class 'site-alias) child)
+           (let ((object (funcall dynamic #'probe)))
+             (assert (and (eq (class-of object) child) (= (slot-value object 'serial) 4)))))
+      (setf (find-class 'site-alias) nil))
+    (dotimes (i 3) (funcall literal i))
+    (let ((method (eval '(defmethod shared-initialize :after
+                             ((object site-record) (slots (eql t)) &key p)
+                           (incf *site-calls*)
+                           (setf (slot-value object 'q) p)))))
+      (unwind-protect
+           (assert (and (= (slot-value (funcall literal 19) 'q) 19)
+                        (= *site-calls* 1)))
+        (remove-method #'shared-initialize method)))
+    (assert (and (eq (slot-value (funcall literal 20) 'q) :fixed) (= *site-calls* 1)))
+    (let ((designator (funcall literal 21))
+          (full (miricl-compiler:compile-native
+                 '(lambda (object) (make-instance object :p 23))))
+          (method (eval '(defmethod make-instance ((object site-record) &key p)
+                           (incf *site-calls*)
+                           (values p (slot-value object 'payload))))))
+      (unwind-protect
+           (and (equal (multiple-value-list
+                        (funcall dynamic (lambda (step) (if (zerop step) designator step))))
+                       '(1))
+                (equal (multiple-value-list (funcall full designator)) '(23 21))
+                (= *site-calls* 3))
+        (remove-method #'make-instance method)))))

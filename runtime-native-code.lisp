@@ -3014,7 +3014,11 @@
                 ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
                 ($result :nullable-object))
        #@(local.set $arity (i32.and (local.get $flags) (i32.const 31)))
-       (wat-fail-when #@(i32.or (i32.gt_u (local.get $flags) (i32.const 80))
+       ;; Bit 128 requests a constructor probe only for an odd primary call.
+       ;; Every other flag combination retains its ordinary validation.
+       (wat-fail-when #@(i32.or
+         (i32.and (i32.gt_u (local.get $flags) (i32.const 80))
+           (i32.ne (i32.and (local.get $flags) (i32.const -31)) (i32.const 161)))
          (i32.or (i32.lt_u (local.get $arity) (i32.const 5))
                  (i32.gt_u (local.get $arity) (i32.const 16)))) :malformed-form)
        #@(local.set $name (call $native-checked-value (local.get $function)))
@@ -3057,6 +3061,9 @@
                  (when (>= index 5)
                    (list `(br_if $packet-ready (i32.eq (local.get $arity) (i32.const ,index)))))
                  collect `(array.set $objects (local.get $args) (i32.const ,index) (ref.cast (ref null eq) (any.convert_extern ,operand)))))
+       (if (i32.and (local.get $flags) (i32.const 128)) (then
+         (local.set $result (call $constructor-site-call (local.get $name) (local.get $args)))
+         (br_if $wide-result (i32.eqz (ref.is_null (local.get $result))))))
        (if (local.get $tail)
          (then (return_call $native-tail-dispatch (extern.convert_any (local.get $name))
            (extern.convert_any (local.get $args)) (i32.const 1))))
@@ -3378,8 +3385,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (wat-fail-when
       (if captured
           #@(i32.gt_u (local.get $flags) (i32.const 4))
-          #@(i32.or (i32.gt_u (local.get $flags) (i32.const 12))
-            (i32.gt_u (i32.and (local.get $flags) (i32.const 7)) (i32.const 4))))
+          #@(i32.and (i32.ne (i32.and (local.get $flags) (i32.const -3)) (i32.const 137))
+            (i32.or (i32.gt_u (local.get $flags) (i32.const 12))
+              (i32.gt_u (i32.and (local.get $flags) (i32.const 7)) (i32.const 4)))))
       :malformed-form)
     #@(local.set $name (call $native-checked-value (local.get $function)))
     #@(local.set $left (call $native-checked-value (local.get $a)))
@@ -3387,6 +3395,14 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     #@(local.set $third (call $native-checked-value (local.get $arg-c)))
     #@(local.set $fourth (call $native-checked-value (local.get $d)))
     #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+    (if captured ""
+        #@(if (i32.and (local.get $flags) (i32.const 128)) (then
+          (local.set $result (call $constructor-site-call (local.get $name)
+            (if (result (ref $objects)) (i32.and (local.get $flags) (i32.const 2))
+              (then (array.new_fixed $objects 3 (local.get $left) (local.get $right) (local.get $third)))
+              (else (array.new_fixed $objects 1 (local.get $left))))))
+          (if (i32.eqz (ref.is_null (local.get $result))) (then
+            (call $clear-values) (return (extern.convert_any (local.get $result))))))))
     #@(local.set $result (call $native-fixed-apply-ready (local.get $name)
       (local.get $left) (local.get $right) (local.get $third) (local.get $fourth)
       ,(if captured '(local.get $flags) '(i32.and (local.get $flags) (i32.const 7)))

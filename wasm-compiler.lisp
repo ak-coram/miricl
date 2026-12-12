@@ -2577,7 +2577,20 @@ exhausted work budgets keep every incoming value group."
   (when (emit-native-scoped-call inputs) (return-from emit-native-fixed-call nil))
   (compiler-statistic :lowering/ordinary-call (length (cddr inputs)))
   (let ((arity (length (cddr inputs))))
-    (cond ((<= arity 4)
+    (cond ((and instruction (oddp arity) (<= arity 16)
+                (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)
+                (not *wasm-debug*)
+                (not (native-value-slot *wasm-full-groups* (hir-instruction-output instruction)))
+                (eq (native-scalar-call-name inputs) 'cl:make-instance)
+                (loop for pair on (cdddr inputs) by #'cddr
+                      always (keywordp (hir-primary-constant (car pair)))))
+           ;; Arity delimits the operands, including literal NIL values.
+           ;; The hint asks the dispatcher to try its live constructor plan.
+           (dolist (input (cdr inputs)) (wasm-get input))
+           (dotimes (i (- (native-worker-width arity) arity)) (wasm-null))
+           (wasm-integer (logior arity 128 (if (<= arity 4) 8 32)))
+           (wasm-call (if (<= arity 4) "native-fixed-call" "native-wide-call")))
+          ((<= arity 4)
            (emit-native-call-operands inputs)
            (wasm-call
              (if (and (= arity 3) (not *wasm-closed-worker-functions*)

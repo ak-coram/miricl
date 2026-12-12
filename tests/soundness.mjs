@@ -35,8 +35,12 @@ try {
   check('(load "/soundness-constructor-callback.lisp")');
   check('(soundness-constructor-callback::check-writer)');
   check('(soundness-constructor-callback::check-initfunction)');
+  check('(soundness-constructor-callback::check-compiled-initfunction-writer)');
+  check('(soundness-constructor-callback::check-compiled-initfunction-redefinition)');
   check('(soundness-constructor-callback::check-default-redefinition)');
   check('(soundness-constructor-callback::check-shared-arguments)');
+  check('(soundness-constructor-callback::check-compiled-sites)');
+  check('(soundness-constructor-callback::check-compiled-site-arities)');
   const coreFields = object => {
     const type = vm.vm['core-object-type'](object);
     const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
@@ -2280,6 +2284,32 @@ try {
   rejectPacketOperation(() => knownCall(null, []));
   assert.equal(knownCall(knownWorker, [manyValues, elements[0]], true), elements[0]);
   console.log('Soundness: fixed native transport checks ingress, retains complete values and recovers from fallback errors.');
+  {
+    const make = packetFunction("#'make-instance");
+    const record = rank1Value("(find-class 'soundness-constructor-callback::site-record)");
+    const key = rank1Value(':p');
+    const payload = packetFunction("(lambda (object) (slot-value object 'soundness-constructor-callback::payload))");
+    const hint = 128;
+    for (const [width, arity, primary] of [[4, 3, 8], [16, 15, 32]]) {
+      const call = vm.vm[width === 4 ? 'native-fixed-call' : 'native-wide-call'];
+      const args = Array.from({length: width}, (_, i) =>
+        i === 0 ? record : i >= arity ? null : i % 2 ? key : scalarExpected);
+      const flags = hint | primary | arity;
+      const construct = () => checkScalarResult(vm.vm['native-call1'](payload, call(make, ...args, flags)));
+      for (let i = 0; i < 3; i++) construct();
+      for (const invalid of [foreign, rank1Private]) {
+        // A later duplicate value and an unused padding lane still cross the raw boundary.
+        for (const index of [arity - 1, width - 1])
+          rejectPacketOperation(() => call(make, ...args.with(index, invalid), flags));
+      }
+      // LIST accepts these argument counts, so it cannot hide a guard that accepted bad flags.
+      for (const bad of [hint | arity, hint | primary | (arity - 1), flags | 256])
+        rejectPacketOperation(() => call(scalarList, ...args, bad));
+      if (width === 16)
+        rejectPacketOperation(() => call(scalarList, ...args, hint | 64 | arity));
+      construct();
+    }
+  }
   // A loader proof belongs to one actual code object. Image constructors
   // cannot restore authority from an integer supplied by a saved payload.
   evaluate(`(defgeneric soundness-fixed-dispatch (function value))

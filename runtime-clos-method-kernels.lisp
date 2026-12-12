@@ -96,31 +96,44 @@
      done)
     (values result)))
 
-(defun clos-shared-initialize-value (object slot-names arguments metadata)
+(defun clos-shared-initialize-value (object slot-names arguments metadata resume)
   "Fill supplied slots, then selected unbound slots with initfunctions."
   (declare (type function metadata) (optimize (safety 0) (debug 0))
            (inline car cdr cons eq rplacd make-array svref (setf svref)
                    clos-initarg-cell-value))
-  (funcall metadata 10 arguments nil)
-  (if (eq slot-names t) nil (funcall metadata 9 slot-names nil))
-  (let* ((class (funcall metadata 11 object nil))
-         (slots (funcall metadata 3 class nil))
+  (unless resume
+    (funcall metadata 10 arguments nil)
+    (if (eq slot-names t) nil (funcall metadata 9 slot-names nil)))
+  (let* ((class (if resume (car resume) (funcall metadata 11 object nil)))
+         (slots (if resume (car (cdr resume)) (funcall metadata 3 class nil)))
          (slot nil) (name nil) (keys nil) (cell nil) (function nil)
          (value nil) (scan nil) (packet (make-array 3)))
     (declare (type simple-vector packet))
-    (funcall metadata 9 slots nil)
-    (setq slots (let ((copy-scan slots) (copy-head nil) (copy-tail nil) (copy-cell nil))
-       ;; The complete spine was validated immediately above this copy.
-       (tagbody copy-next
-          (if copy-scan nil (go copy-done))
-          (setq copy-cell (cons (car copy-scan) nil))
-          (if copy-tail (rplacd (the cons copy-tail) copy-cell) (setq copy-head copy-cell))
-          (setq copy-tail copy-cell copy-scan (cdr copy-scan)) (go copy-next)
-        copy-done)
-       copy-head))
+    (unless resume
+      (funcall metadata 9 slots nil)
+      (setq slots
+            (let ((copy-scan slots) (copy-head nil) (copy-tail nil) (copy-cell nil))
+              ;; The complete spine was validated immediately above this copy.
+              (tagbody copy-next
+                 (if copy-scan nil (go copy-done))
+                 (setq copy-cell (cons (car copy-scan) nil))
+                 (if copy-tail (rplacd (the cons copy-tail) copy-cell)
+                     (setq copy-head copy-cell))
+                 (setq copy-tail copy-cell copy-scan (cdr copy-scan))
+                 (go copy-next)
+               copy-done)
+              copy-head)))
     (setf (svref packet 0) class)
     (setf (svref packet 1) object)
-    (tagbody slot
+    (tagbody
+       ;; RESUME contains the original class, the remaining private slot
+       ;; spine, and optionally the current slot's already computed primary.
+       ;; Presence of the third cell distinguishes a pending NIL value.
+       (when (and resume (cdr (cdr resume)))
+         (setf (svref packet 2) (car slots))
+         (setq value (car (cdr (cdr resume))))
+         (go store))
+     slot
        (if slots nil (go done))
        (setq slot (car slots) name (funcall metadata 4 slot nil)
              keys (funcall metadata 5 slot nil)
@@ -142,6 +155,7 @@
              (if function nil (go skip))
              (if (funcall metadata 14 function nil) nil (funcall metadata 12 slot nil))
              (setq value (funcall function))))
+     store
        (funcall metadata 8 packet value)
      skip
        (setq slots (cdr slots)) (go slot)
