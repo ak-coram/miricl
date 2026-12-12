@@ -63,6 +63,8 @@
                 (i32.ne (call $tag (local.get $object)) (i32.const 17)))
     (then (call $type-fail (local.get $object) (call $symbol (i32.const ,(runtime-symbol-id 'standard-object)))
       (i32.const ,(runtime-error-code :expected-designator)))))
+  #@(if (ref.test (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
+    (then (return_call $instance-property-value (ref.cast (ref $obj) (local.get $object)) (local.get $key) (ref.null eq))))
   #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $key))))
 
 (define-runtime-function $instance-slot-storage (($object :nullable-object)) (:nullable-object)
@@ -312,9 +314,71 @@
                     (then (return (call $simple-predicate-value (i32.const ,(runtime-symbol-id predicate)) (local.get $value)))))))
   #@(i32.const 0))
 
+;; Runtime metaobjects have separately owned property storage for dispatch.
+;; A bounded, callback-free CPL walk admits ordinary standard classes only.
+(define-runtime-function $ordinary-dense-class-p (($class :nullable-object)) (i32)
+  (:locals ($scan :nullable-object) ($ancestor :nullable-object) ($count i32))
+  #@(block $miss
+    (br_if $miss (i32.ne (call $constructor-class-match (call $dispatch-class-known (local.get $class))
+      (call $named-class ,(clos-library-reference 'standard-class))) (i32.const 1)))
+    (local.set $scan (call $constructor-property (local.get $class) ,(clos-library-reference :cpl)))
+    (br_if $miss (ref.is_null (local.get $scan)))
+    (loop $ancestor-loop
+      (if (ref.is_null (local.get $scan)) (then (return (i32.const 1))))
+      (br_if $miss (i32.eq (local.get $count) (i32.const 64)))
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $ancestor (call $car (local.get $scan)))
+      ,@(loop for name in '(class method generic-function slot-definition method-combination specializer)
+              collect `(br_if $miss (ref.eq (local.get $ancestor) (call $named-class ,(clos-library-reference name)))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $scan (call $cdr (local.get $scan))) (br $ancestor-loop)))
+  #@(i32.const 0))
+
+;; Standard slot operations resolve a shared cell or a local 1-based array
+;; index immediately before use, after any extensible metadata operations.
+(define-runtime-function $slot-location-value (($object :nullable-object) ($location :nullable-object)) (:nullable-object)
+  #@(call $checked-vector-value
+    (if (result (ref null eq)) (ref.test (ref i31) (local.get $location))
+      (then (array.get $objects (call $checked-location-values (local.get $object) (local.get $location))
+        (i31.get_u (ref.cast (ref i31) (local.get $location)))))
+      (else (call $car (local.get $location))))))
+
+(define-runtime-function $checked-location-values (($object :nullable-object) ($location :nullable-object)) ((ref $objects))
+  (:locals ($values (ref null $objects)) ($index i32))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $object))) :malformed-form)
+  #@(local.set $values (call $dense-values (ref.cast (ref $obj) (local.get $object))))
+  (wat-fail-when #@(ref.is_null (local.get $values)) :malformed-form)
+  #@(local.set $index (i31.get_u (ref.cast (ref i31) (local.get $location))))
+  (wat-fail-when #@(i32.or (i32.eqz (local.get $index)) (i32.ge_u (local.get $index) (array.len (local.get $values)))) :malformed-form)
+  #@(ref.as_non_null (local.get $values)))
+
+(define-runtime-function $checked-slot-cell (($cell :nullable-object)) (:nullable-object)
+  ;; A shared-cell reference or property-list tail cannot supply a packed
+  ;; slot index, including when it comes from a restored accessor.
+  (wat-fail-when #@(i32.eqz (ref.test (ref null $cons) (local.get $cell))) :malformed-form)
+  #@(local.get $cell))
+
+(define-runtime-function $store-slot-location (($object :nullable-object) ($location :nullable-object) ($value :nullable-object)) ()
+  #@(drop (call $checked-vector-value (local.get $value)))
+  #@(if (ref.test (ref i31) (local.get $location))
+    (then (array.set $objects (call $checked-location-values (local.get $object) (local.get $location))
+      (i31.get_u (ref.cast (ref i31) (local.get $location))) (local.get $value)) (return)))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $location))) :malformed-form)
+  #@(struct.set $cons $car (ref.cast (ref $cons) (local.get $location)) (local.get $value)))
+
+(define-runtime-function $instance-slot-location (($object :nullable-object) ($name :nullable-object)) (:nullable-object)
+  (:locals ($offset i32))
+  #@(if (ref.test (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
+    (then
+      (drop (call $dense-values (ref.cast (ref $obj) (local.get $object))))
+      (local.set $offset (call $dense-slot-index (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))) (local.get $name)))
+      (if (local.get $offset) (then (return (ref.i31 (local.get $offset)))))
+      (return (ref.null eq))))
+  #@(call $checked-slot-cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name))))
+
 (define-runtime-function $initialization-slot-cell
     (($class :nullable-object) ($object :nullable-object) ($slot :nullable-object) ($needed i32)) (:nullable-object)
-  (:locals ($index (ref $objects)) ($layout :nullable-object) ($name :nullable-object))
+  (:locals ($descriptor (ref $objects)) ($layout :nullable-object) ($name :nullable-object))
   #@(block $miss
     (br_if $miss (i32.eqz (call $exact-clos-instance-p (local.get $class) ,(clos-library-reference 'standard-class))))
     (br_if $miss (i32.eqz (call $exact-clos-instance-p (local.get $slot) ,(clos-library-reference 'standard-effective-slot-definition))))
@@ -323,17 +387,16 @@
     (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))) (local.get $class))))
     (br_if $miss (i32.eqz (call $initialization-protocol-p (local.get $needed) (local.get $class))))
     (br_if $miss (ref.is_null ,(clos-default-get #@(local.get $class) :finalized)))
-    (br_if $miss (i32.eqz (ref.test (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))))))
-    (local.set $index (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
-    (br_if $miss (i32.eqz (array.len (local.get $index))))
+    (br_if $miss (ref.is_null (call $dense-values (ref.cast (ref $obj) (local.get $object)))))
+    (local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))))
     (local.set $layout ,(clos-default-get #@(local.get $class) :slots))
     (br_if $miss (ref.is_null (local.get $layout)))
-    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $index) (i32.const 0)) (local.get $layout))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $descriptor) (i32.const 0)) (local.get $layout))))
     (br_if $miss (i32.eqz (ref.eq ,(clos-default-get #@(local.get $slot) :allocation) ,(clos-library-reference :instance))))
     ;; A caller may present another class's slot. The standard operation uses
     ;; the supplied slot's name, never its unauthenticated ordinal location.
     (local.set $name ,(clos-default-get #@(local.get $slot) :name))
-    (return (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name))))
+    (return (call $instance-slot-location (local.get $object) (local.get $name))))
   #@(ref.null eq))
 
 (define-runtime-function $standard-slot-cell
@@ -346,12 +409,12 @@
   #@(local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
   #@(if (ref.eq (local.get $allocation) ,(clos-library-reference :class))
     (then (local.set $owner ,(clos-default-get #@(local.get $slot) :owner))
-      (return (call $property-cell ,(clos-default-get #@(local.get $owner) :shared-slots) (local.get $name)))))
-  #@(call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name)))
+      (return (call $checked-slot-cell (call $property-cell ,(clos-default-get #@(local.get $owner) :shared-slots) (local.get $name))))))
+  #@(call $instance-slot-location (local.get $object) (local.get $name)))
 
 (define-runtime-function $standard-slot-call (($op i32) ($args :nullable-object) ($count i32)) (:nullable-object)
   (:locals ($class :nullable-object) ($object :nullable-object) ($slot :nullable-object)
-           ($cell :nullable-object) ($name :nullable-object) ($value :nullable-object) ($result :nullable-object))
+           ($storage :nullable-object) ($cell :nullable-object) ($name :nullable-object) ($value :nullable-object) ($result :nullable-object))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-set-slot-value)))
     (then ,(wat-arity 4 4 #@(local.get $count))
       (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args))))
@@ -362,31 +425,32 @@
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-set-slot-value)))
     (then (call $check-type (local.get $value)
       ,(clos-default-call 'slot-definition-type (list #@(local.get $slot))))))
+  #@(local.set $storage (call $instance-slot-storage (local.get $object)))
   #@(local.set $cell (call $standard-slot-cell (local.get $object) (local.get $slot)))
   #@(block $done
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-value)))
       (then
         (if (i32.or (ref.is_null (local.get $cell))
-              (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker)))
+              (ref.eq (call $slot-location-value (local.get $storage) (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker)))
           (then (return ,(clos-default-call 'slot-unbound
             (list #@(local.get $class) #@(local.get $object)
               (clos-default-call 'slot-definition-name (list #@(local.get $slot))))))))
-        (local.set $result (call $car (local.get $cell))) (br $done)))
+        (local.set $result (call $slot-location-value (local.get $storage) (local.get $cell))) (br $done)))
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-boundp)))
       (then (local.set $result (call $bool (i32.and (i32.eqz (ref.is_null (local.get $cell)))
-        (i32.eqz (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker))))))
+        (i32.eqz (ref.eq (call $slot-location-value (local.get $storage) (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker))))))
         (br $done)))
     (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%standard-slot-makunbound)))
       (then
         (if (i32.eqz (ref.is_null (local.get $cell)))
-          (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell))
+          (then (call $store-slot-location (local.get $storage) (local.get $cell)
             ,(clos-library-reference '%slot-unbound-marker))))
         (local.set $result (local.get $object)) (br $done)))
     (if (ref.is_null (local.get $cell))
       (then
         (local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
         (drop ,(clos-default-call '%%put (list #@(call $instance-slot-storage (local.get $object)) #@(local.get $name) #@(local.get $value)))))
-      (else (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))))
+      (else (call $store-slot-location (local.get $storage) (local.get $cell) (local.get $value))))
     (local.set $result (local.get $value)))
   #@(call $clear-values)
   #@(local.get $result))
@@ -394,8 +458,8 @@
 (define-runtime-function $standard-allocate-storage (($class :nullable-object)) (:nullable-object)
   (:locals ($slots :nullable-object) ($slot :nullable-object) ($storage :nullable-object)
            ($tail :nullable-object) ($pair :nullable-object) ($name :nullable-object)
-           ($layout :nullable-object) ($object :nullable-object) ($metaclass :nullable-object)
-           ($locations (ref $objects)) ($location i32) ($indexed i32) ($count i32))
+           ($layout :nullable-object) ($object :nullable-object) ($candidate (ref $objects)) ($packed i32)
+           ($locations (ref null $objects)) ($location i32) ($indexed i32) ($count i32))
   #@(call $check-type (local.get $class) ,(clos-library-reference 'class))
   #@(local.set $slots ,(clos-default-call 'class-slots (list #@(local.get $class))))
   #@(local.set $count (call $checked-apply-count (local.get $slots)))
@@ -406,33 +470,57 @@
   ;; Slot metadata methods may run Lisp. Keep their callbacks from changing
   ;; the validated iteration spine or exceeding the index allocation.
   #@(local.set $slots (call $copy-checked-spine (local.get $slots)))
-  #@(local.set $locations (array.new_default $objects (i32.add (i32.const 1) (local.get $count))))
-  #@(array.set $objects (local.get $locations) (i32.const 0) (local.get $layout))
   #@(local.set $indexed (i32.const 1))
-  #@(local.set $tail (call $cons (local.get $layout) (ref.null eq)))
-  #@(local.set $storage (call $cons ,(clos-library-reference '%layout) (local.get $tail)))
+  #@(local.set $packed (call $ordinary-dense-class-p (local.get $class)))
+  #@(if (local.get $packed)
+    (then (local.set $locations (array.new_default $objects (i32.add (i32.const 1) (local.get $count))))
+      (array.set $objects (local.get $locations) (i32.const 0) (local.get $layout)))
+    (else (local.set $tail (call $cons (local.get $layout) (ref.null eq)))
+      (local.set $storage (call $cons ,(clos-library-reference '%layout) (local.get $tail)))))
   (wat-list-loop ($slots)
     #@(local.set $slot (call $car (local.get $slots)))
     #@(if (ref.eq ,(clos-default-call 'slot-definition-allocation (list #@(local.get $slot)))
           ,(clos-library-reference :instance))
       (then
         (local.set $name ,(clos-default-call 'slot-definition-name (list #@(local.get $slot))))
-        (local.set $pair (call $cons ,(clos-library-reference '%slot-unbound-marker) (ref.null eq)))
-        ;; A metaclass may reorder effective slots after locations were
-        ;; assigned. Keep the ordinary protocol when ordinal indexing is
-        ;; not justified by the stored locations.
-        (if (i32.eqz (call $eql ,(clos-default-get #@(local.get $slot) :location) (call $int (local.get $location))))
-          (then (local.set $indexed (i32.const 0))))
-        (local.set $location (i32.add (local.get $location) (i32.const 1)))
-        (array.set $objects (local.get $locations) (local.get $location) (local.get $pair))
-        (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (call $cons (local.get $name) (local.get $pair)))
-        (local.set $tail (local.get $pair)))))
-  ;; The index refers to the canonical value cells; it duplicates no values.
-  ;; Borrowing or structurally replacing the plist clears the index.
+        (if (local.get $packed)
+          (then
+            (if (i32.eqz (call $eql ,(clos-default-get #@(local.get $slot) :location) (call $int (local.get $location))))
+              (then (local.set $indexed (i32.const 0))))
+            (local.set $location (i32.add (local.get $location) (i32.const 1)))
+            (array.set $objects (local.get $locations) (local.get $location) (local.get $name)))
+          (else
+            (local.set $pair (call $cons ,(clos-library-reference '%slot-unbound-marker) (ref.null eq)))
+            (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (call $cons (local.get $name) (local.get $pair)))
+            (local.set $tail (local.get $pair)))))))
   #@(if (i32.eq (call $tag (local.get $layout)) (i32.const 7))
     (then (call $check-apply-list (local.get $layout))))
+  ;; The effective slots may include shared slots. Save precisely the names
+  ;; returned by the allocation protocol; metadata accessors can run Lisp.
+  #@(if (local.get $packed)
+    (then
+      (local.set $candidate (ref.as_non_null (local.get $locations)))
+      (if (i32.ne (local.get $count) (local.get $location))
+        (then
+          (local.set $candidate (array.new_default $objects (i32.add (local.get $location) (i32.const 1))))
+          (array.copy $objects $objects (local.get $candidate) (i32.const 0) (local.get $locations) (i32.const 0)
+            (array.len (local.get $candidate)))))
+      ;; The MOP may give an effective slot another name, allocation, or
+      ;; location, or change the class while a getter runs. Use the captured
+      ;; names for that object without publishing an ordinal layout.
+      (block $named
+        (br_if $named (i32.eqz (local.get $indexed)))
+        (br_if $named (i32.eqz (call $ordinary-dense-class-p (local.get $class))))
+        (br_if $named (i32.eqz (call $dense-layout-names-match (local.get $candidate)
+          ,(clos-library-reference :name) ,(clos-library-reference :allocation)
+          ,(clos-library-reference :instance) ,(clos-library-reference :class))))
+        (local.set $candidate (call $publish-dense-descriptor (local.get $class) (local.get $candidate)))
+        (call $clear-values) (return (call $new-dense-instance (local.get $class) (local.get $candidate))))
+      (local.set $object (call $new-dense-instance (local.get $class) (local.get $candidate)))
+      (drop (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $object))))
+      (call $clear-values) (return (local.get $object))))
   #@(local.set $object (call $node (i32.const 23) (i32.const 0) (local.get $class) (local.get $storage)
-    (if (result (ref null eq)) (local.get $indexed) (then (local.get $locations)) (else (ref.null eq)))))
+    (ref.null eq)))
   #@(call $clear-values)
   #@(local.get $object))
 
@@ -556,14 +644,14 @@
                 (i32.const ,(initialization-mask 'class-slots 'class-finalized-p 'slot-definition-name
                                 'slot-definition-allocation 'slot-definition-type '(setf slot-value-using-class)))
                 (i32.eq (local.get $selector) (i32.const 6)))))
-      (if (ref.test (ref $cons) (local.get $cell))
+      (if (i32.eqz (ref.is_null (local.get $cell)))
         (then
           (if (i32.eq (local.get $selector) (i32.const 6))
-            (then (return (call $bool (i32.eqz (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker)))))))
+            (then (return (call $bool (i32.eqz (ref.eq (call $slot-location-value (array.get $vector (local.get $data) (i32.const 1)) (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker)))))))
           ;; A type predicate may run Lisp and replace the layout. Choose the
           ;; normal checked setter before evaluating any such predicate.
           (if (call $initialization-value-proven-p (local.get $extra) ,(clos-default-get #@(array.get $vector (local.get $data) (i32.const 2)) :type))
-            (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $extra))
+            (then (call $store-slot-location (array.get $vector (local.get $data) (i32.const 1)) (local.get $cell) (local.get $extra))
               (return (local.get $extra))))))
       (if (i32.eq (local.get $selector) (i32.const 6))
         (then (return ,(clos-default-call 'slot-boundp-using-class
@@ -628,7 +716,7 @@
   (:locals ($class :nullable-object) ($plan (ref $constructor-plan)) ($hit (ref null $constructor-plan))
            ($count i32) ($index i32) ($locations (ref $objects)) ($values (ref $objects))
            ($record (ref $objects)) ($keys :nullable-object) ($actual :nullable-object) ($position i32) ($best i32) ($remaining i32)
-           ($layout :nullable-object) ($slots :nullable-object) ($slot :nullable-object) ($storage :nullable-object) ($cell :nullable-object))
+           ($layout :nullable-object) ($slots :nullable-object) ($slot :nullable-object))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $object))))
     (br_if $miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))
@@ -649,17 +737,11 @@
     (br_if $miss (ref.is_null (local.get $layout)))
     (br_if $miss (i32.eqz (ref.eq (local.get $layout) (struct.get $constructor-plan $layout (local.get $plan)))))
     (local.set $slots (local.get $layout))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (struct.get $constructor-plan $descriptor (local.get $plan)))))
     (br_if $miss (i32.eqz (ref.test (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))))))
     (local.set $locations (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
     (br_if $miss (i32.ne (array.len (local.get $locations)) (i32.add (local.get $count) (i32.const 1))))
-    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $locations) (i32.const 0)) (local.get $layout))))
-    (local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
-    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $storage))))
-    (br_if $miss (i32.eqz (ref.eq (call $car (local.get $storage)) ,(clos-library-reference '%layout))))
-    (local.set $storage (call $cdr (local.get $storage)))
-    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $storage))))
-    (br_if $miss (i32.eqz (ref.eq (call $car (local.get $storage)) (local.get $layout))))
-    (local.set $storage (call $cdr (local.get $storage)))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $locations) (i32.const 0)) (struct.get $constructor-plan $descriptor (local.get $plan)))))
     (local.set $actual (local.get $args))
     (block $checked (loop $values-loop
       (br_if $checked (ref.is_null (local.get $actual)))
@@ -700,23 +782,14 @@
       (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $record) (i32.const 1))
         (if (result (ref null eq)) (i32.eq (local.get $best) (i32.const 4))
           (then (ref.null eq)) (else (ref.i31 (local.get $best)))))))
-      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $storage))))
-      (br_if $miss (i32.eqz (ref.eq (call $car (local.get $storage)) (array.get $objects (local.get $record) (i32.const 0)))))
-      (local.set $cell (call $cdr (local.get $storage)))
-      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
-      (br_if $miss (i32.eqz (ref.eq (call $car (local.get $cell)) ,(clos-library-reference '%slot-unbound-marker))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $locations) (local.get $index)) (local.get $cell))))
-      (local.set $storage (call $cdr (local.get $cell))) (local.set $slots (call $cdr (local.get $slots))) (br $next)))
+      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $locations) (local.get $index)) ,(clos-library-reference '%slot-unbound-marker))))
+      (local.set $slots (call $cdr (local.get $slots))) (br $next)))
     (br_if $miss (i32.eqz (ref.is_null (local.get $slots))))
-    (br_if $miss (i32.eqz (ref.is_null (local.get $storage))))
     (local.set $values (array.new_default $objects (array.len (local.get $locations))))
     (br_if $miss (i32.eqz (call $constructor-fill-values (local.get $plan) (local.get $args) (local.get $values))))
-    (loop $commit
-      (if (i32.eqz (local.get $index)) (then (return (i32.const 1))))
-      (struct.set $cons $car (ref.cast (ref $cons) (array.get $objects (local.get $locations) (local.get $index)))
-                             (array.get $objects (local.get $values) (local.get $index)))
-      (local.set $index (i32.sub (local.get $index) (i32.const 1))) (br $commit)))
+    (array.copy $objects $objects (local.get $locations) (i32.const 1) (local.get $values) (i32.const 1) (local.get $count))
+    (return (i32.const 1)))
   #@(i32.const 0))
 
 (define-runtime-function $standard-shared-initialize
@@ -899,8 +972,8 @@
 (define-runtime-function $constructor-fill-values
     (($plan (ref $constructor-plan)) ($args :nullable-object) ($locations (ref $objects))) (i32)
   (:locals ($index i32) ($slot (ref $objects)) ($item :nullable-object) ($function :nullable-object) ($scan :nullable-object) ($position i32))
-  ;; No slot store or Lisp callback occurs until the complete proof succeeds.
-  ;; The same scratch array becomes the finished instance's location index.
+  ;; Store into a fresh private array. Its caller discards or clears a partial
+  ;; fill before the instance is observable.
   #@(block $miss (loop $slot
     (if (i32.eq (local.get $index) (struct.get $constructor-plan $count (local.get $plan))) (then (return (i32.const 1))))
     (local.set $slot (ref.cast (ref $objects)
@@ -973,6 +1046,9 @@
     (br_if $miss (i32.ne (call $tag (local.get $object)) (i32.const 23)))
     (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))) (local.get $class))))
     (br_if $miss (i32.eqz (ref.test (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))))))
+    (br_if $miss (i32.eqz (ref.test (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))))
+    (drop (call $dense-values (ref.cast (ref $obj) (local.get $object))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))) (i32.const 0)) (local.get $layout))))
     (local.set $fields (array.new_default $objects (i32.const 64)))
     (local.set $shape (array.new_default $objects (local.get $arity)))
     (local.set $scan (local.get $args))
@@ -1023,6 +1099,8 @@
         (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br $key-loop)))
       (if (ref.eq (local.get $allocation) ,(clos-library-reference :instance))
         (then
+          (br_if $miss (i32.ge_u (i32.add (local.get $count) (i32.const 1)) (array.len (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))))))
+          (br_if $miss (i32.eqz (ref.eq (array.get $objects (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))) (i32.add (local.get $count) (i32.const 1))) (local.get $name))))
           (array.set $objects (local.get $fields) (local.get $count)
             (array.new_fixed $objects 4 (local.get $name) (local.get $supplied)
               (call $constructor-property (local.get $slot) ,(clos-library-reference :type))
@@ -1031,6 +1109,7 @@
       (local.set $total (i32.add (local.get $total) (i32.const 1)))
       (local.set $slots (call $cdr (local.get $slots))) (br $slot-loop)))
     (br_if $miss (i32.ne (local.get $accepted) (i32.sub (i32.shl (i32.const 1) (local.get $arity)) (i32.const 1))))
+    (br_if $miss (i32.ne (array.len (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))) (i32.add (local.get $count) (i32.const 1))))
     (local.set $init (call $constructor-default-binding ,(clos-library-reference 'initialize-instance)
       (local.get $class) (i32.const 0)
       (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%standard-initialize-instance)))))
@@ -1056,13 +1135,12 @@
           (struct.get $constructor-plan $keys (ref.cast (ref $constructor-plan) (local.get $entry))) (local.get $args)))))
       (local.set $position (i32.add (local.get $position) (i32.const 1))) (br $probe)))
     (array.set $objects (ref.as_non_null (global.get $constructor-plans)) (i32.add (local.get $base) (local.get $position))
-      (struct.new $constructor-plan (local.get $class) (local.get $shape) (local.get $layout)
+      (struct.new $constructor-plan (local.get $class) (local.get $shape) (local.get $layout) (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
         (local.get $fields) (local.get $count) (local.get $shared-storage)
         (ref.cast (ref null $objects) (local.get $init)) (ref.cast (ref null $objects) (local.get $shared))))))
 
 (define-runtime-function $constructor-plan-call (($class :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($hit (ref null $constructor-plan)) ($plan (ref $constructor-plan)) ($layout :nullable-object)
-           ($index i32) ($storage :nullable-object) ($tail :nullable-object) ($cell :nullable-object)
            ($locations (ref $objects)) ($object :nullable-object) ($direct i32) ($fill i32))
   #@(block $miss
     (local.set $hit (call $constructor-find-plan (local.get $class) (local.get $args)))
@@ -1081,23 +1159,15 @@
       (then (local.set $direct (i32.and
         (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $init (local.get $plan))))
         (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $shared (local.get $plan))))))))
-    (local.set $locations (array.new_default $objects (i32.add (struct.get $constructor-plan $count (local.get $plan)) (i32.const 1))))
+    (local.set $object (call $new-dense-instance (local.get $class) (struct.get $constructor-plan $descriptor (local.get $plan))))
+    (local.set $locations (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
     (if (i32.and (local.get $direct) (i32.eqz (struct.get $constructor-plan $shared-storage (local.get $plan))))
-      (then (local.set $fill (call $constructor-fill-values (local.get $plan) (local.get $args) (local.get $locations)))))
-    (array.set $objects (local.get $locations) (i32.const 0) (struct.get $constructor-plan $layout (local.get $plan)))
-    (local.set $tail (call $cons (struct.get $constructor-plan $layout (local.get $plan)) (ref.null eq)))
-    (local.set $storage (call $cons ,(clos-library-reference '%layout) (local.get $tail)))
-    (block $done (loop $slots
-      (br_if $done (i32.eq (local.get $index) (struct.get $constructor-plan $count (local.get $plan))))
-      (local.set $cell (call $cons
-        (if (result (ref null eq)) (local.get $fill)
-          (then (array.get $objects (local.get $locations) (i32.add (local.get $index) (i32.const 1)))) (else ,(clos-library-reference '%slot-unbound-marker))) (ref.null eq)))
-      (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail))
-        (call $cons (array.get $objects (ref.cast (ref $objects)
-          (array.get $objects (struct.get $constructor-plan $slots (local.get $plan)) (local.get $index))) (i32.const 0)) (local.get $cell)))
-      (array.set $objects (local.get $locations) (i32.add (local.get $index) (i32.const 1)) (local.get $cell))
-      (local.set $tail (local.get $cell)) (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $slots)))
-    (local.set $object (call $node (i32.const 23) (i32.const 0) (local.get $class) (local.get $storage) (local.get $locations)))
+      (then
+        (local.set $fill (call $constructor-fill-values (local.get $plan) (local.get $args) (local.get $locations)))
+        ;; A declined fill may have written a prefix into the fresh array.
+        (if (i32.eqz (local.get $fill)) (then
+          (array.fill $objects (local.get $locations) (i32.const 1) ,(clos-library-reference '%slot-unbound-marker)
+            (struct.get $constructor-plan $count (local.get $plan)))))))
     (if (local.get $direct)
       (then (if (i32.eqz (local.get $fill))
         (then (drop (call $shared-initialize-general (local.get $object) (call $symbol (i32.const 1)) (local.get $args))))))
@@ -1288,7 +1358,7 @@
 (define-runtime-function $specialized-slot-operation
     (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($plan (ref $objects)) ($cell :nullable-object) ($scan :nullable-object) ($name :nullable-object)
-           ($slot :nullable-object) ($locations (ref null $objects)) ($writer i32) ($offset i32))
+           ($slot :nullable-object) ($descriptor :nullable-object) ($locations (ref null $objects)) ($writer i32) ($offset i32))
   #@(local.set $writer (i32.eq (struct.get $direct-function $mode (local.get $function)) (i32.const 16)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (struct.get $direct-function $slot (local.get $function)))) :malformed-form)
   #@(local.set $plan (ref.cast (ref $objects) (struct.get $direct-function $slot (local.get $function))))
@@ -1299,20 +1369,22 @@
     (br_if $general (i32.ne (call $tag (local.get $object)) (i32.const 23)))
     (br_if $general (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))
       (array.get $objects (local.get $plan) (i32.const 1)))))
-    (local.set $cell (array.get $objects (local.get $plan) (i32.const 6)))
+    (local.set $cell (call $checked-slot-cell (array.get $objects (local.get $plan) (i32.const 6))))
     (if (ref.is_null (local.get $cell))
       (then
-        (br_if $general (i32.eqz (ref.test (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))))))
-        (local.set $locations (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
-        (br_if $general (i32.eqz (array.len (local.get $locations))))
-        (br_if $general (i32.eqz (ref.eq (array.get $objects (local.get $locations) (i32.const 0))
+        (local.set $locations (call $dense-values (ref.cast (ref $obj) (local.get $object))))
+        (br_if $general (ref.is_null (local.get $locations)))
+        (local.set $descriptor (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
+        (br_if $general (i32.eqz (ref.eq
+          (array.get $objects (ref.cast (ref $objects) (local.get $descriptor)) (i32.const 0))
           (array.get $objects (local.get $plan) (i32.const 2)))))
         (local.set $offset (call $natural-count (array.get $objects (local.get $plan) (i32.const 4))))
         (br_if $general (i32.ge_u (local.get $offset) (i32.const 4096)))
         (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
         (br_if $general (i32.ge_u (local.get $offset) (array.len (local.get $locations))))
-        (local.set $cell (array.get $objects (local.get $locations) (local.get $offset)))))
-    (br_if $general (ref.is_null (local.get $cell)))
+        (br_if $general (i32.eqz (ref.eq (array.get $objects (ref.cast (ref $objects) (local.get $descriptor)) (local.get $offset))
+                                         (local.get $name))))
+        (local.set $cell (ref.i31 (local.get $offset)))))
     (if (local.get $writer)
       (then
         (call $check-type (local.get $value) (array.get $objects (local.get $plan) (i32.const 5)))
@@ -1321,8 +1393,10 @@
         (if (i32.or
               (i32.eqz (ref.eq (array.get $objects (local.get $plan) (i32.const 0)) (global.get $slot-access-token)))
               (if (result i32) (ref.is_null (array.get $objects (local.get $plan) (i32.const 6)))
-                (then (i32.eqz (ref.eq (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))
-                  (local.get $locations)))) (else (i32.const 0))))
+                (then (i32.or
+                  (i32.eqz (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $descriptor)))
+                  (i32.eqz (ref.eq (struct.get $obj $c (ref.cast (ref $obj) (local.get $object))) (local.get $locations)))))
+                (else (i32.const 0))))
           (then
             (local.set $slot (array.get $objects (local.get $plan) (i32.const 7)))
             (local.set $cell (call $standard-slot-cell (local.get $object) (local.get $slot)))
@@ -1332,10 +1406,9 @@
                 (drop ,(clos-default-call '%%put (list #@(call $instance-slot-storage (local.get $object))
                   #@(local.get $name) #@(local.get $value))))
                 (call $clear-values) (return (local.get $value))))))
-        (drop (call $car (local.get $cell)))
-        (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value))
+        (call $store-slot-location (local.get $object) (local.get $cell) (local.get $value))
         (call $clear-values) (return (local.get $value))))
-    (local.set $value (call $car (local.get $cell)))
+    (local.set $value (call $slot-location-value (local.get $object) (local.get $cell)))
     (if (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker))
       (then (local.set $value ,(clos-default-call 'slot-unbound
         (list (wat-fragment #@(array.get $objects (local.get $plan) (i32.const 1))) #@(local.get $object) #@(local.get $name))))))
@@ -1343,15 +1416,15 @@
   #@(return_call $instance-slot-operation-general (local.get $writer) (local.get $object) (local.get $name) (local.get $value)))
 
 (define-runtime-function $raw-instance-access (($op i32) ($args :nullable-object)) (:nullable-object)
-  (:locals ($object :nullable-object) ($storage :nullable-object) ($location :nullable-object)
-           ($value :nullable-object) ($cell :nullable-object) ($owned :nullable-object)
+  (:locals ($object :nullable-object) ($storage :nullable-object) ($class :nullable-object) ($location :nullable-object)
+           ($value :nullable-object) ($descriptor (ref $objects))
            ($protocol :nullable-object) ($function :nullable-object)
            ($locations (ref null $objects)) ($writer i32) ($index i32))
   #@(local.set $writer (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-raw-instance-access))))
   #@(call $arity (local.get $args) (i32.add (i32.const 2) (local.get $writer))
     (i32.add (i32.const 2) (local.get $writer)))
   #@(if (local.get $writer)
-    (then (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))))
+    (then (local.set $value (call $checked-vector-value (call $car (local.get $args)))) (local.set $args (call $cdr (local.get $args)))))
   #@(local.set $object (call $car (local.get $args)))
   #@(local.set $location (call $car (call $cdr (local.get $args))))
   #@(local.set $storage (call $instance-slot-storage (local.get $object)))
@@ -1362,27 +1435,31 @@
     (br_if $ordinary (i32.eqz (ref.eq (local.get $function) (call $car (local.get $protocol)))))
     (br_if $ordinary (i32.eqz (call $standard-property-generic-p (local.get $function) (call $cdr (local.get $protocol)))))
     (br_if $ordinary (i32.ne (call $tag (local.get $storage)) (i32.const 23)))
-    (local.set $owned (struct.get $obj $c (ref.cast (ref $obj) (local.get $storage))))
-    (br_if $ordinary (i32.eqz (ref.test (ref $objects) (local.get $owned))))
-    (local.set $locations (ref.cast (ref $objects) (local.get $owned)))
-    (br_if $ordinary (i32.eqz (array.len (local.get $locations))))
-    (br_if $ordinary (i32.eqz (ref.eq (array.get $objects (local.get $locations) (i32.const 0))
-      ,(clos-default-get #@(struct.get $obj $a (ref.cast (ref $obj) (local.get $storage))) :slots))))
+    (local.set $class (struct.get $obj $a (ref.cast (ref $obj) (local.get $storage))))
+    ;; DEFSTRUCT shares the array representation. Raw MOP locations apply
+    ;; only to standard instances with a finalized, current slot protocol.
+    (br_if $ordinary (i32.eqz (call $exact-clos-instance-p (local.get $class) ,(clos-library-reference 'standard-class))))
+    (br_if $ordinary (i32.eqz (call $initialization-protocol-p
+      (i32.const ,(initialization-mask 'class-slots 'class-finalized-p 'slot-definition-allocation)) (ref.null eq))))
+    (br_if $ordinary (ref.is_null (call $constructor-property (local.get $class) ,(clos-library-reference :finalized))))
+    (local.set $locations (call $dense-values (ref.cast (ref $obj) (local.get $storage))))
+    (br_if $ordinary (ref.is_null (local.get $locations)))
+    (local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $storage)))))
+    (br_if $ordinary (i32.eqz (ref.eq (array.get $objects (local.get $descriptor) (i32.const 0))
+      (call $constructor-property (local.get $class) ,(clos-library-reference :slots)))))
     (local.set $index (call $natural-count (local.get $location)))
     (br_if $ordinary (i32.ge_u (local.get $index) (i32.sub (array.len (local.get $locations)) (i32.const 1))))
-    (local.set $cell (array.get $objects (local.get $locations) (i32.add (local.get $index) (i32.const 1))))
-    (br_if $ordinary (ref.is_null (local.get $cell)))
-    (drop (call $car (local.get $cell)))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
     (if (local.get $writer)
-      (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $cell)) (local.get $value)))
+      (then (array.set $objects (local.get $locations) (local.get $index) (local.get $value)))
       (else
-        (local.set $value (call $car (local.get $cell)))
+        (local.set $value (call $checked-vector-value (array.get $objects (local.get $locations) (local.get $index))))
         (br_if $ordinary (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))))
     (call $clear-values) (return (local.get $value)))
   #@(if (local.get $writer)
     (then (return ,(clos-default-call '%set-raw-instance-access-general
       (list #@(local.get $value) #@(local.get $object) #@(local.get $location))))))
-  #@(return ,(clos-default-call '%raw-instance-access-general (list #@(local.get $object) #@(local.get $location)))))
+  #@(return_call $checked-vector-value ,(clos-default-call '%raw-instance-access-general (list #@(local.get $object) #@(local.get $location)))))
 
 ;; This bounded cache is derived process state, deliberately absent from the
 ;; saved core roots. Only this runtime owns its array and entries. Epoch changes
@@ -1855,7 +1932,7 @@
   ;; These roots are absent from saved Lisp roots. Restoring an image starts
   ;; with no executable constructor permissions, just like the slot-read cache.
   #@(type $constructor-plan (struct (field $class (ref null eq)) (field $keys (ref $objects))
-    (field $layout (ref null eq)) (field $slots (ref $objects)) (field $count i32) (field $shared-storage i32)
+    (field $layout (ref null eq)) (field $descriptor (ref $objects)) (field $slots (ref $objects)) (field $count i32) (field $shared-storage i32)
     (field $init (ref null $objects)) (field $shared (ref null $objects))))
   #@(global $constructor-plans (mut (ref null $objects)) (ref.null $objects))
   #@(global $constructor-plan-version (mut (ref null eq)) (ref.null eq))
@@ -1865,6 +1942,8 @@
   #@(global $initialization-scopes (mut (ref null $objects)) (ref.null $objects))
   #@(global $initialization-standard (mut i32) (i32.const 0))
   ($initialization-value-proven-p) ($initialization-sole-method) ($initialization-method-p) ($initialization-certify)
+  ($ordinary-dense-class-p) ($instance-slot-location) ($checked-slot-cell)
+  ($checked-location-values) ($slot-location-value) ($store-slot-location)
   ($initialization-scoped-headers) ($initialization-protocol-p) ($exact-clos-instance-p) ($initialization-slot-cell)
   ($constructor-property) ($constructor-symbol-p) ($constructor-class-match) ($constructor-default-binding) ($constructor-binding-current)
   ($constructor-arguments-match-p) ($constructor-fill-values) ($constructor-plan-base) ($constructor-find-plan) ($constructor-plan-build) ($constructor-plan-call)

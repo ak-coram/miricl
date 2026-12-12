@@ -3873,7 +3873,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (then (return_call $fixed-structure-apply (local.get $reader) (local.get $a)
         (struct.get $direct-function $mode (local.get $reader)))))
     (drop (br_if $other (local.get $reader) (struct.get $direct-function $mode (local.get $reader))))
-    (if (i32.eqz (ref.is_null (struct.get $obj $c (local.get $reader))))
+    (if (i32.eqz (ref.test (ref null i31) (struct.get $obj $c (local.get $reader))))
       (then (drop (call $tag (local.get $a)))))
     (local.set $a (call $structure-accessor-call (local.get $reader) (local.get $a) (ref.null eq)))
     (call $clear-values)

@@ -147,8 +147,7 @@
 (define-runtime-function $subtype-class (($type :nullable-object)) (:nullable-object)
   #@(if (call $symbolp (local.get $type)) (then (return (call $named-class (local.get $type)))))
   #@(if (i32.eq (call $tag (local.get $type)) (i32.const 23))
-    (then (if (i32.eqz (ref.is_null (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $type)))
-        ,(clos-library-reference :class-metaobject)))))
+    (then (if (i32.eqz (ref.is_null (call $class-metaobject-flag (local.get $type))))
       (then (return (local.get $type))))))
   #@(ref.null eq))
 

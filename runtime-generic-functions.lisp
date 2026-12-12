@@ -95,9 +95,17 @@
 ;; Snapshot both views at one observation, after layout work and before
 ;; ALLOCATE-INSTANCE or slot callbacks. Values keep their identities.
 (define-runtime-function $copy-instance-storage (($storage (ref $obj))) (:object)
-  (:locals ($root :nullable-object) ($scan :nullable-object) ($slow :nullable-object)
+  (:locals ($source-values (ref $objects)) ($dest-values (ref $objects)) ($root :nullable-object) ($scan :nullable-object) ($slow :nullable-object)
            ($pair (ref $cons)) ($copy :nullable-object) ($tail :nullable-object)
            ($key-cell (ref $cons)) ($value-cell (ref $cons)) ($advance i32))
+  #@(if (ref.test (ref $objects) (struct.get $obj $b (local.get $storage)))
+    (then
+      (local.set $source-values (ref.as_non_null (call $dense-values (local.get $storage))))
+      (local.set $dest-values (array.new_default $objects (array.len (local.get $source-values))))
+      (array.copy $objects $objects (local.get $dest-values) (i32.const 0) (local.get $source-values) (i32.const 0)
+        (array.len (local.get $source-values)))
+      (return (call $node (i32.const 23) (i32.const 0) (struct.get $obj $a (local.get $storage))
+        (struct.get $obj $b (local.get $storage)) (local.get $dest-values)))))
   #@(local.set $scan (struct.get $obj $b (local.get $storage)))
   #@(local.set $slow (local.get $scan))
   #@(block $done (loop $next
@@ -179,7 +187,7 @@
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $backing))
     (struct.get $obj $a (ref.cast (ref $obj) (local.get $fresh))))
   #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $backing))
-    (struct.get $obj $b (ref.cast (ref $obj) (local.get $fresh))))
+    (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $fresh))))
   #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $backing)) (ref.null eq))
   #@(local.get $wrapper))
 
@@ -3083,13 +3091,13 @@
     (local.set $function (call $fdefinition (call $symbol (i32.const ,(runtime-symbol-id 'class-slots)))))
     (br_if $general (i32.eqz (call $standard-property-generic-p (local.get $function)
       (call $symbol-value ,(clos-library-reference '%standard-class-slots-method)))))
-    (local.set $layout (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) ,(clos-library-reference '%layout)))
+    (local.set $layout (call $instance-property-value (ref.cast (ref $obj) (local.get $object)) ,(clos-library-reference '%layout) (ref.null eq)))
     (br_if $general (ref.is_null (local.get $layout)))
     (local.set $expected (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots))))
     (if (ref.is_null (local.get $expected))
       (then (local.set $expected (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
         ,(clos-library-reference :empty-layout))))))
-    (br_if $general (i32.eqz (ref.eq (call $car (local.get $layout)) (local.get $expected))))
+    (br_if $general (i32.eqz (ref.eq (local.get $layout) (local.get $expected))))
     (return (local.get $object)))
   #@(call $apply ,(clos-library-reference '%ensure-layout-general) (call $cons (local.get $object) (ref.null eq))))
 

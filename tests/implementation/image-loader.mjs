@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 15;
+const coreImageVersion = 16;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -465,6 +465,76 @@ function checkScalarWords(vm, assign = false) {
   }
 }
 
+async function rejectMalformedInstanceImages(vm) {
+  const fixture = await fs.readFile(new URL('../soundness-instance-storage.lisp', import.meta.url));
+  vm.mountFile('/soundness-instance-storage.lisp', fixture);
+  assert.equal((await vm.evaluateAsync('(load "/soundness-instance-storage.lisp")', {eof: true})).output, 'T\n');
+  const prepare = '(soundness-instance-storage::prepare)';
+  assert.equal(vm.evaluate(prepare, {eof: true}).output, 'T\n');
+  const record = fixtureValue(vm, 'soundness-instance-storage::*record*');
+  const link = fixtureValue(vm, 'soundness-instance-storage::*link*');
+  const core = vm.vm;
+  const recordValues = core['core-instance-values'](record);
+  const linkValues = core['core-instance-values'](link);
+  assert.ok(recordValues && linkValues);
+  const type = core['core-object-type'](linkValues);
+  const read = core[`core-read:${type}`], write = core[`core-set:${type}`];
+  const descriptor = read(linkValues, 0);
+  const check = '(eq (soundness-instance-storage::link-target soundness-instance-storage::*link*) soundness-instance-storage::*record*)';
+  const owner = fixtureValue(vm, "(find-class 'soundness-instance-storage::child-link)");
+  const roots = core[Object.keys(core).find(name => name.startsWith('core-roots:'))]();
+  const slotSymbols = core['core-slot-symbol-roots']().map(index => roots[index]);
+  const checkDescriptor = words => {
+    const candidate = core[`core-new:${type}`](words.length);
+    words.forEach((value, i) => write(candidate, i, value));
+    return core['core-check-slot-layout'](candidate, owner, ...slotSymbols);
+  };
+  const layout = read(descriptor, 0), first = read(descriptor, 1), second = read(descriptor, 2);
+  assert.equal(checkDescriptor([layout, first, second]), 1);
+  assert.equal(checkDescriptor([layout, first]), 0);
+  assert.equal(checkDescriptor([layout, second, first]), 0);
+  // Matching names at both positions still cannot make one effective slot
+  // occupy two locations. The class's current effective list stays intact.
+  const repeated = fixtureValue(vm, `(let ((slot (first (miricl-mop:class-slots
+    (find-class 'soundness-instance-storage::child-link))))) (list slot slot))`);
+  assert.equal(checkDescriptor([repeated, first, first]), 0);
+  const payload = fixtureValue(vm, "'soundness-instance-storage::payload");
+  const names = read(recordValues, 0), length = core[`core-array:${type}:r`](names);
+  const position = Array.from({length: length - 1}, (_, i) => read(names, i + 1)).indexOf(payload);
+  assert.ok(position >= 0);
+  const instance = 'soundness-instance-storage::*record*';
+  const raw = `(miricl-mop:standard-instance-access ${instance} ${position})`;
+  const reject = form => `(handler-case (progn ${form} nil) (error () t))`;
+  const structure = 'soundness-instance-storage::*link*';
+  assert.equal(vm.evaluate(reject(`(miricl-mop:standard-instance-access ${structure} 0)`),
+    {eof: true}).output, 'T\n');
+  const previous = read(recordValues, position + 1);
+  try {
+    write(recordValues, position + 1, descriptor);
+    for (const form of [raw, `(slot-value ${instance} 'soundness-instance-storage::payload)`])
+      assert.equal(vm.evaluate(reject(form), {eof: true}).output, 'T\n');
+  } finally {
+    write(recordValues, position + 1, previous);
+    // The general MOP accessor may have materialized named storage.
+    vm.evaluate(`(progn (setf (slot-value ${instance} 'soundness-instance-storage::payload) ${structure}) (values))`, {eof: true});
+  }
+  const writer = fixtureValue(vm, `(lambda (box) ${reject(`(setf ${raw} (car box))`)})`);
+  assert.equal(core['native-call1'](writer, core['native-cons'](descriptor, null)), vm.javascript.true);
+  assert.equal(vm.evaluate(`(eq ${raw} ${structure})`, {eof: true}).output, 'T\n');
+  // Save with a foreign header, a private array exposed as a Lisp value,
+  // or a valid symbol at the wrong position in the descriptor.
+  for (const [array, index, invalid] of [
+    [linkValues, 0, read(recordValues, 0)], [linkValues, 1, descriptor], [descriptor, 1, second],
+  ]) {
+    const previous = read(array, index);
+    let saved;
+    try {write(array, index, invalid); saved = vm.saveImage();}
+    finally {write(array, index, previous);}
+    await assert.rejects(loadMiricl(saved), /Invalid instance storage/u);
+    assert.equal(vm.evaluate(check, {eof: true}).output, 'T\n');
+  }
+}
+
 async function rejectAliasedHashImages(vm) {
   vm.evaluate(`(progn
     (defparameter *hash-image-alias-fixture*
@@ -630,6 +700,7 @@ for (const filename of [image, scripting]) {
         'Nested compiled LOAD preserves the outer reconstruction context and shared literal graph.');
       await rejectMalformedFunctionIndexes(vm, original);
       await rejectAliasedHashImages(vm);
+      await rejectMalformedInstanceImages(vm);
     }
     await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, [[3], [0, 2]])), /Invalid immutable reference/u);
     await assert.rejects(loadMiricl(malformedImmutableImage(vm, original, [[1]])), /Invalid object reference/u);

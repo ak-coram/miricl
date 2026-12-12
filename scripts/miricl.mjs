@@ -1,4 +1,4 @@
-const coreImageVersion = 15;
+const coreImageVersion = 16;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
   //~ EQUALP can descend into an ordinary table and invoke its callbacks.
@@ -1299,7 +1299,7 @@ function le(w,t,e,tables){
       pending.push(id);
     }
   });
-  const incoming = new Uint8Array(m + 1);
+  const incoming = new Uint8Array(m + 1), overflow = new Map();
   const l = new Uint32Array(m + 1), g = new Uint32Array(m + 1), x = [null], A = new Array(m + 1), E = new Map();
   //~ Later validation revisits individual records in dependency order. Materialize
   //~ only their field values, with absolute references, in an indexed scratch buffer.
@@ -1419,9 +1419,7 @@ function le(w,t,e,tables){
         const packed = data.take(length);
         if (native) {
           nativeBytes.set(id, packed);
-          //~ Other incoming counts saturate at three. Only a native entry's
-          //~ module field may reference this private array.
-          incoming[id] = 4;
+          incoming[id] = 255;
         }
         //~ Bound transient linear memory independently of the module length.
         if ((native || layout.type === digitsType) && scratch && length <= maxScratchBytes) {
@@ -1612,10 +1610,11 @@ function le(w,t,e,tables){
       if (word & 1) return R(word >>> 1);
       const index = word >>> 1, value = A[index];
       if (value === undefined) throw new Error('Invalid object reference in Miricl image.');
-      if (incoming[index] === 4) {
+      if (incoming[index] === 255) {
         if (slot !== layout?.entry - 1) throw new Error('Invalid native code reference in Miricl image.');
-      } else if (incoming[index] < 3 && (layout?.type !== scanType || (slot !== 1 && slot !== 2))) {
-        incoming[index]++;
+      } else if (layout?.type !== scanType || (slot !== 1 && slot !== 2)) {
+        if (incoming[index] < 254) incoming[index]++;
+        else if (isSlots(x[g[index]].type)) overflow.set(index, (overflow.get(index) ?? 254) + 1);
       }
       return value;
     }
@@ -1693,6 +1692,9 @@ function le(w,t,e,tables){
       c.needsSet = c.mutableData;
     }
   }
+  const roots = d.map((value, index) => T(s.signature[index], value));
+  const slotSymbols = w["core-slot-symbol-roots"]().map(index => roots[index]);
+  const instanceStorage = new Map();
   const packedType = w["core-packed-type"].value;
   const owners = new Set();
   const backing = new Set();
@@ -1717,6 +1719,27 @@ function le(w,t,e,tables){
         }
       } catch (cause) {
         throw new Error(`Invalid array header at object ${index} in Miricl image.`, {cause});
+      }
+    }
+    if ((R(layout.prefix ?? 0) & 63) === 23 && layout.signature.startsWith("iIlrRRR")) {
+      try {
+        const values = w["core-instance-values"](A[index]);
+        if (values !== null) {
+          const [, , , , owner, descriptor] = layout.read(A[index]);
+          const claim = instanceStorage.get(descriptor);
+          if (claim) {
+            if (claim.owner !== owner) throw new Error("Descriptor shared across classes.");
+            claim.edges += 2;
+          } else {
+            if (!w["core-check-slot-layout"](descriptor, owner, ...slotSymbols))
+              throw new Error("Invalid historical layout or slot names.");
+            instanceStorage.set(descriptor, {owner, edges: 2});
+          }
+          if (instanceStorage.has(values)) throw new Error("Shared slot values.");
+          instanceStorage.set(values, {edges: 1});
+        }
+      } catch (cause) {
+        throw new Error(`Invalid instance storage at object ${index} in Miricl image.`, {cause});
       }
     }
     if (layout.type === packedType) {
@@ -1765,7 +1788,6 @@ function le(w,t,e,tables){
     }
     for (const view of seen) targets.delete(view);
   }
-  const roots = d.map((value, index) => T(s.signature[index], value));
   const functionNames = ["function", "SETF function", "standard function", "standard SETF function"];
   const bindingStorage = new Map();
   for (const [position, index] of functionRoots.entries()) {
@@ -1792,6 +1814,9 @@ function le(w,t,e,tables){
         (backing.has(A[index]) && incoming[index] !== 1)) {
       throw new Error(`Invalid packed vector storage ownership at object ${index} in Miricl image.`);
     }
+    const instance = instanceStorage.get(A[index]);
+    if (instance && (overflow.get(index) ?? incoming[index]) !== instance.edges)
+      throw new Error(`Aliased instance storage at object ${index} in Miricl image.`);
     const claim = privateStorage.get(A[index]);
     if (claim && incoming[index] !== claim.edges) {
       throw new Error(`Invalid hash table at object ${claim.index} in Miricl image: aliased private storage.`);
@@ -1807,7 +1832,7 @@ function le(w,t,e,tables){
       const [owner, storage, source] = layout.read(A[index]);
       for (const root of [storage, source]) {
         const claim = privateStorage.get(root);
-        if (owners.has(root) || backing.has(root) || bindingStorage.has(root) ||
+        if (owners.has(root) || backing.has(root) || bindingStorage.has(root) || instanceStorage.has(root) ||
             (claim && (!claim.descriptor || claim.table !== owner))) {
           throw new Error(`Invalid hash table cursor at object ${index} in Miricl image: foreign private storage.`);
         }

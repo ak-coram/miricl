@@ -10,7 +10,7 @@
 (define-runtime-function $source-replace-label
     (($root :nullable-object) ($placeholder :nullable-object)) ()
   (:locals ($stack :nullable-object) ($seen :nullable-object) ($value :nullable-object) ($part :nullable-object)
-           ($data (ref $vector)) ($storage :nullable-object) ($i i32) ($tag i32))
+           ($data (ref $vector)) ($values (ref null $objects)) ($storage :nullable-object) ($i i32) ($tag i32))
   #@(local.set $seen (call $make-scratch-hash-table (call $symbol (i32.const ,(runtime-symbol-id 'eq)))))
   #@(local.set $stack (call $cons (local.get $root) (ref.null eq)))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $stack)))
@@ -22,7 +22,21 @@
         (then
           (drop (call $puthash-native (local.get $value) (local.get $seen) (ref.null eq)))
           (if (i32.eq (local.get $tag) (i32.const 23))
-            (then (local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $value))))
+            (then
+              (local.set $values (call $dense-values (ref.cast (ref $obj) (local.get $value))))
+              (if (i32.eqz (ref.is_null (local.get $values)))
+                (then
+                  (local.set $i (i32.const 1))
+                  (block $scanned (loop $slot
+                    (br_if $scanned (i32.eq (local.get $i) (array.len (local.get $values))))
+                    (local.set $part (array.get $objects (local.get $values) (local.get $i)))
+                    (if (ref.eq (local.get $part) (local.get $placeholder))
+                      (then (array.set $objects (local.get $values) (local.get $i) (local.get $root)))
+                      (else (if (call $source-aggregate-p (local.get $part))
+                        (then (local.set $stack (call $cons (local.get $part) (local.get $stack)))))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $slot)))
+                  (br $next)))
+              (local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $value))))
               (block $slots-done (loop $slots
                 (br_if $slots-done (ref.is_null (local.get $storage)))
                 (if (i32.eqz (ref.eq (call $car (local.get $storage)) ,(clos-library-reference '%layout)))

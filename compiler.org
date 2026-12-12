@@ -2193,7 +2193,8 @@ counts again before the kernel reads them after a possible poll.
 
 A DEFSTRUCT accessor retains its owner and effective slot descriptor. When
 creating the accessor, the runtime checks that the descriptor belongs to
-the owner's slot list. For an ordinary structure it records the slot name.
+the owner's slot list. For an ordinary structure it records the slot name
+and an offset hint that the reader checks against the receiver's layout.
 For a typed structure it records the sequence representation and position.
 Fixed native calls and APPLY use this metadata from the selected callable.
 
@@ -2210,18 +2211,27 @@ classes with no eligible candidate signal inconsistent precedence. The
 graph belongs to one computation, including during class bootstrap and
 redefinition.
 
+Ordinary structures and ordinary standard-class instances can share a
+dense slot representation. The instance retains its nominal class and a
+private array of Lisp values. A descriptor shared across instances records
+the effective layout at allocation and the names of the local slots in
+array order. This lets a layout change recover values by their original
+names. Class-allocated CLOS slots retain their shared locations. Operations
+that borrow mutable property-list storage materialize it on the instance
+and subsequent accesses observe that storage.
+
 An ordinary reader checks the receiver's physical header and structure
 tag before loading its class. An exact class match admits the read.
 An inherited read checks the actual class's precedence list, finalizing
-the class if necessary. Both cases look up the value by slot name and
-invoke SLOT-UNBOUND for an unbound slot. An ordinary structure retains
+the class if necessary. A dense reader checks the slot name at the
+expected offset and resolves the name in the receiver's descriptor when
+the offsets differ. An unbound slot invokes SLOT-UNBOUND. An ordinary structure retains
 its :INCLUDE overrides as direct slot declarations. Finalization keeps
 the inherited location and uses the most specific type and default.
 A parent writer checks the child's effective type and resolves it again
-if a predicate replaces the layout. Writers look up the cell
+if a predicate replaces the layout. Writers resolve the current storage
 after the type check, so a user type predicate can initialize a previously
-absent BOA slot before the assignment completes. If the slot is still
-absent, the writer creates its cell. Typed accessors read and write the
+unbound BOA slot before the assignment completes. Typed accessors read and write the
 underlying list or vector, preserving sharing with sequence operations.
 
 Generated structure predicates retain the defining class or the named
@@ -2242,10 +2252,9 @@ a supplied NIL from an omitted argument. Structure and standard-object
 slot operations recognize unbound storage by the image's private marker.
 
 EQUALP compares ordinary structures of the same class by their
-corresponding effective slots. It walks aligned storage in order and
-looks up a slot by name when a sparse BOA constructor and later writes
-have placed it elsewhere. COPY-STRUCTURE and generated ordinary copiers
-copy the storage spine and share the slot values with the original
+corresponding effective slots, including after a sparse BOA construction
+and later writes. COPY-STRUCTURE and generated ordinary copiers create
+independent slot storage and share the slot values with the original
 instance. A parent copier checks membership and preserves the actual
 class and its descendant bindings. Typed copiers check the declared
 representation and use COPY-SEQ on the supplied sequence.
@@ -2464,7 +2473,7 @@ use ordinary construction. When the class has defaults, the ordinary
 default merger computes the effective arguments once. Plan lookup then
 uses their actual keys and rechecks the class binding, finalized layout
 and initialization protocol. A miss continues with those same arguments.
-Each hit allocates fresh slot cells and a location index.
+Each hit allocates private slot storage for the new instance.
 Inherited initialization methods and class-allocated slots can share
 this allocation path. They retain live initialization dispatch or the
 standard shared initializer, respectively.
@@ -2481,8 +2490,8 @@ It preserves slot order, effects, and conditions.
 The selected standard SHARED-INITIALIZE primary can use the same plan
 when the slot selector is T. After its entry checkpoint it matches the
 actual arguments, verifies the live slot metadata and checks that every
-instance slot still has its original unbound cell. It gathers and
-validates values before writing any cells. Prebound or shared slots,
+instance slot still holds the unbound marker. It gathers and
+validates values before writing the slots. Prebound or shared slots,
 arbitrary initfunctions, custom slot operations and other misses run
 the ordinary initializer. That initializer checks individual metadata
 readers and slot operations across callbacks.
@@ -2495,11 +2504,11 @@ cannot by itself exclude an EQL-specialized method. Runtime-owned caches
 track the dispatch and slot protocol versions and backing roots. Restored
 images establish these permissions from the restored definitions.
 
-Construction still uses the general Lisp call convention and maintains
-both the name-based slot cells and their location index. Removing this
-work would require a different instance representation or a compiler
-call-site constructor that can reestablish its assumptions when the class
-or initialization protocol changes.
+Compiled MAKE-INSTANCE calls use the general Lisp calling convention and
+reach constructor plans through generic dispatch. A plan records local
+slot positions for its effective class layout. A direct slot access also
+requires the applicable protocol checks. A matching layout alone grants
+no permission to bypass an accessor method or a user initfunction.
 
 *** Hash tables
 

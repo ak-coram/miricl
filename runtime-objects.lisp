@@ -294,6 +294,11 @@
     (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
     (field $owner (ref null eq)))))
+  ;; Class records own a transient cache of their latest instance layout.
+  #@(type $class-storage (sub final $obj (struct
+    (field $tag i32) (field $n (mut i32)) (field $f f64) (field $digits (ref null $digits))
+    (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
+    (field $descriptor (mut (ref null $objects))))))
   ;; The wrapper's A is ordinary instance storage. Its B holds this
   ;; separate semantic store, with derived metadata in C.
   #@(type $generic-state (sub final $obj (struct

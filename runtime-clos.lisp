@@ -377,6 +377,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (named-readtables:in-readtable :miricl-wat)
 
+(define-runtime-function $check-structure-representation (($representation :nullable-object)) ()
+  #@(if (i32.ne (call $id (local.get $representation)) (i32.const ,(runtime-symbol-id 'list)))
+    (then (call $arity (local.get $representation) (i32.const 2) (i32.const 2))
+      ,(wat-fail-when #@(i32.ne (call $id (call $car (local.get $representation)))
+        (i32.const ,(runtime-symbol-id 'vector))) :malformed-form))))
+
 (define-runtime-function $structure-access-metadata
     (($class :nullable-object) ($slot :nullable-object)) (:nullable-object :nullable-object)
   (:locals ($storage :nullable-object) ($layout :nullable-object) ($representation :nullable-object)
@@ -393,7 +399,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (call $value-n (local.get $class))
     (then (local.set $representation (call $car (call $property-cell (local.get $storage)
       ,(clos-library-reference :representation))))
-      ,(wat-fail-when #@(ref.is_null (local.get $representation)) :malformed-form)))
+      (call $check-structure-representation (local.get $representation))))
   #@(local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
   #@(call $check-apply-list (local.get $storage))
   #@(local.set $cell (call $property-cell (local.get $storage)
@@ -402,7 +408,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (wat-fail-when #@(ref.is_null (local.get $cell)) :malformed-form)
   #@(local.set $key (call $car (local.get $cell)))
   #@(if (ref.is_null (local.get $representation))
-    (then ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $key))) :malformed-form))
+    (then ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $key))) :malformed-form)
+      ;; This is an offset hint. A child can order its effective slots
+      ;; differently, and re-finalization can replace the layout.
+      (local.set $representation (call $car (call $property-cell
+        (local.get $storage) ,(clos-library-reference :location))))
+      ,(wat-fail-when #@(i32.eqz (ref.test (ref i31) (local.get $representation))) :malformed-form))
     (else (drop (call $natural-count (local.get $key)))))
   #@(local.get $key) #@(local.get $representation))
 
@@ -537,7 +548,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (call $arity (local.get $args) (i32.const 1) (i32.const 1))
       (return_call $method-property-read (local.get $function) (call $car (local.get $args)))))
   #@(if (i32.eq (local.get $mode) (i32.const 2))
-    (then (return (call $structure-make (local.get $class)
+    (then ,(wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
+      (return (call $structure-make (local.get $class)
       (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots)))
       (local.get $args)))))
   #@(if (local.get $mode)
@@ -685,10 +697,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (i32.ge_s (call $compare (ref.as_non_null (local.get $index)) (ref.as_non_null (local.get $size)))
       (i32.const 0))) :malformed-form)
   #@(local.set $representation (call $car (call $property-cell (local.get $plist) ,(clos-library-reference :representation))))
-  #@(if (i32.ne (call $id (local.get $representation)) (i32.const ,(runtime-symbol-id 'list)))
-    (then (call $arity (local.get $representation) (i32.const 2) (i32.const 2))
-      ,(wat-fail-when #@(i32.ne (call $id (call $car (local.get $representation)))
-        (i32.const ,(runtime-symbol-id 'vector))) :malformed-form)))
+  #@(call $check-structure-representation (local.get $representation))
   #@(local.get $name) #@(local.get $index) #@(local.get $representation))
 
 (define-runtime-function $typed-structure-p (($object :nullable-object) ($descriptor :nullable-object)) (:nullable-object)
@@ -806,11 +815,22 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (local.set $checked (i32.const 1))
     (br $resolve)))
 
+(define-runtime-function $structure-slot-index
+    (($descriptor (ref $objects)) ($name :nullable-object) ($hint :nullable-object)) (i32)
+  (:locals ($index i32))
+  #@(if (ref.test (ref i31) (local.get $hint))
+    (then (local.set $index (i32.add (i32.const 1) (i31.get_u (ref.cast (ref i31) (local.get $hint)))))
+      (if (i32.lt_u (local.get $index) (array.len (local.get $descriptor)))
+        (then (if (ref.eq (local.get $name) (array.get $objects (local.get $descriptor) (local.get $index)))
+          (then (return (local.get $index))))))))
+  #@(return_call $dense-slot-index (local.get $descriptor) (local.get $name)))
+
 (define-runtime-function $structure-access-resolved
     (($object :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($name :nullable-object)
      ($representation :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($cell :nullable-object) ($instance (ref $obj)) ($actual-class :nullable-object))
-  #@(if (i32.eqz (ref.is_null (local.get $representation)))
+  (:locals ($cell :nullable-object) ($instance (ref $obj)) ($actual-class :nullable-object)
+           ($values (ref null $objects)) ($index i32))
+  #@(if (i32.eqz (ref.test (ref null i31) (local.get $representation)))
     (then
       (if (local.get $write)
         (then (call $check-type (local.get $value)
@@ -843,6 +863,15 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (else (call $check-included-structure-write (local.get $instance) (local.get $class)
           (local.get $name) (local.get $value))))
       ;; Type predicates can call Lisp. Resolve the current storage after checking.
+      (local.set $values (call $dense-values (local.get $instance)))
+      (if (i32.eqz (ref.is_null (local.get $values)))
+        (then
+          (local.set $index (call $structure-slot-index
+            (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation)))
+          (if (local.get $index)
+            (then (array.set $objects (local.get $values) (local.get $index) (call $checked-vector-value (local.get $value)))
+              (call $clear-values) (return (local.get $value))))
+          (drop (call $materialize-instance-slots (local.get $instance)))))
       (local.set $cell (call $property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
       ;; A BOA &AUX variable without an initializer leaves its slot unbound.
       ;; Its first assignment creates the cell, just as SLOT-VALUE does.
@@ -859,10 +888,18 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (then (call $type-fail (local.get $object) (local.get $class)
           (i32.const ,(runtime-error-code :expected-designator)))))
       (local.set $actual-class (struct.get $obj $a (local.get $instance)))))
-  #@(local.set $cell (call $property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
-  #@(local.set $value (call $car (local.get $cell)))
-  #@(if (i32.or (ref.is_null (local.get $cell))
-                 (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))
+  #@(local.set $values (call $dense-values (local.get $instance)))
+  #@(if (ref.is_null (local.get $values))
+    (then (local.set $cell (call $property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
+      (if (ref.is_null (local.get $cell))
+        (then (local.set $value ,(clos-library-reference '%slot-unbound-marker)))
+        (else (local.set $value (call $car (local.get $cell))))))
+    (else (local.set $index (call $structure-slot-index
+      (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation)))
+      (if (local.get $index)
+        (then (local.set $value (call $checked-vector-value (array.get $objects (local.get $values) (local.get $index)))))
+        (else (local.set $value ,(clos-library-reference '%slot-unbound-marker))))))
+  #@(if (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker))
     (then (return (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'slot-unbound)))
       (call $cons (local.get $actual-class) (call $cons (local.get $object) (call $cons (local.get $name) (ref.null eq))))))))
   #@(call $clear-values)
@@ -907,7 +944,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $copy-structure-instance (($object :nullable-object) ($class :nullable-object)) (:nullable-object)
   (:locals ($actual :nullable-object) ($source :nullable-object) ($anchor :nullable-object)
            ($head :nullable-object) ($tail (ref null $cons)) ($cell (ref $cons))
-           ($item :nullable-object) ($count i64))
+           ($item :nullable-object) ($count i64) ($instance (ref $obj))
+           ($cells (ref null $objects)) ($copied (ref $objects)) ($i i32))
   #@(if (i32.ne (call $tag (local.get $object)) (i32.const 23))
     (then (call $type-fail (local.get $object) (local.get $class)
       (i32.const ,(runtime-error-code :expected-designator)))))
@@ -919,7 +957,26 @@ Generate only source forms here; the compiler-free guest needs no contract table
     ;; Finalization can call Lisp before the actual class and its storage are copied.
     (br_if $resolve (i32.eqz (ref.eq (local.get $actual)
       (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))))))
-  #@(local.set $source (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
+  #@(local.set $instance (ref.cast (ref $obj) (local.get $object)))
+  #@(local.set $cells (call $dense-values (local.get $instance)))
+  #@(if (i32.eqz (ref.is_null (local.get $cells)))
+    (then
+      (local.set $copied (array.new_default $objects (array.len (local.get $cells))))
+      ;; Snapshot before polling. Hooks can expose the source's backing plist
+      ;; or replace its storage while the copied elements are being checked.
+      (array.copy $objects $objects (local.get $copied) (i32.const 0)
+        (local.get $cells) (i32.const 0) (array.len (local.get $cells)))
+      (local.set $i (i32.const 1))
+      (block $done (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $cells))))
+        (drop (call $checked-vector-value (array.get $objects (local.get $copied) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (if (i32.eqz (i32.and (local.get $i) (i32.const 255))) (then (call $thread-checkpoint)))
+        (br $next)))
+      (call $clear-values)
+      (return (call $node (i32.const 23) (i32.const 0) (local.get $actual)
+        (array.get $objects (local.get $copied) (i32.const 0)) (local.get $copied)))))
+  #@(local.set $source (struct.get $obj $b (local.get $instance)))
   #@(local.set $anchor (local.get $source))
   ;; Copy the live binding spine, including sparse and inherited bindings.
   ;; Keeping a cycle-detection anchor at powers of two avoids following an
@@ -953,6 +1010,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $structure-make
     (($class :nullable-object) ($slots :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($allowed :nullable-object) ($scan :nullable-object) ($name :nullable-object) ($allow i32))
+  (wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
+  #@(call $check-apply-list (local.get $args))
+  #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
   #@(local.set $allowed (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
     ,(clos-library-reference :struct-initargs))))
   #@(local.set $allow (i32.eqz (ref.is_null (call $car (call $property-cell (local.get $args)
@@ -969,21 +1029,61 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(return_call $structure-build (local.get $class) (local.get $slots) (local.get $args)
     (ref.null $vector) (ref.null eq)))
 
+(define-runtime-function $structure-descriptor (($class :nullable-object) ($slots :nullable-object)) ((ref $objects))
+  (:locals ($layout :nullable-object) ($desc (ref null $objects)) ($count i32) ($i i32)
+           ($slot :nullable-object) ($name :nullable-object) ($cell :nullable-object))
+  #@(local.set $layout (local.get $slots))
+  #@(if (ref.is_null (local.get $layout))
+    (then (local.set $layout (call $car (call $property-cell
+      (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :empty-layout))))))
+  ;; Standard classes can have an identically shaped cache. The constructor
+  ;; still requires a structure class on every path from its Lisp boundary.
+  (wat-fail-when #@(i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $class)))
+    (call $named-class ,(clos-library-reference 'structure-class)))) :malformed-form)
+  #@(local.set $desc (call $dense-descriptor (local.get $class) (local.get $layout)))
+  #@(if (i32.eqz (ref.is_null (local.get $desc))) (then (return (ref.as_non_null (local.get $desc)))))
+  #@(call $require-cpl-class (local.get $class))
+  #@(local.set $count (call $checked-apply-count (local.get $slots)))
+  (wat-fail-when #@(i32.ge_u (local.get $count) (i32.const 2147483647)) :malformed-form)
+  #@(local.set $desc (array.new_default $objects (i32.add (local.get $count) (i32.const 1))))
+  #@(array.set $objects (local.get $desc) (i32.const 0) (local.get $layout))
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $i) (local.get $count)))
+    (local.set $slot (call $car (local.get $slots)))
+    ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
+    (local.set $cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
+    (call $check-apply-list (local.get $cell))
+    (local.set $cell (call $property-cell (local.get $cell) ,(clos-library-reference :name)))
+    ,(wat-fail-when #@(ref.is_null (local.get $cell)) :malformed-form)
+    (local.set $name (call $car (local.get $cell)))
+    (call $require-symbol (local.get $name))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (array.set $objects (local.get $desc) (local.get $i) (local.get $name))
+    (local.set $slots (call $cdr (local.get $slots))) (br $next)))
+  (wat-fail-when #@(i32.eqz (ref.is_null (local.get $slots))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (call $dense-layout-names-match (ref.as_non_null (local.get $desc))
+    ,(clos-library-reference :name) ,(clos-library-reference :allocation)
+    ,(clos-library-reference :instance) ,(clos-library-reference :class))) :malformed-form)
+  #@(return_call $publish-dense-descriptor (local.get $class) (ref.as_non_null (local.get $desc))))
+
 (define-runtime-function $structure-build
     (($class :nullable-object) ($slots :nullable-object) ($args :nullable-object)
      ($prepared (ref null $vector)) ($installed-names :nullable-object)) (:nullable-object)
   (:locals ($scan :nullable-object) ($slot :nullable-object)
            ($name :nullable-object) ($keys :nullable-object) ($cell :nullable-object)
-           ($value :nullable-object) ($function :nullable-object) ($storage :nullable-object)
-           ($tail :nullable-object) ($pair :nullable-object) ($bound i32) ($index i32) ($layout :nullable-object) ($properties :nullable-object)
+           ($value :nullable-object) ($function :nullable-object) ($instance (ref null $obj))
+           ($desc (ref null $objects)) ($cells (ref null $objects)) ($ordinal i32)
+           ($remaining i32) ($bound i32) ($index i32) ($layout :nullable-object) ($properties :nullable-object)
            ($representation :nullable-object) ($size :nullable-object) ($markers :nullable-object)
            ($sequence :nullable-object) ($sequence-tail :nullable-object) ($location :nullable-object)
            ($kind i32) ($position i32) ($target i32) ($names (ref null $vector)))
+  #@(local.set $remaining (call $checked-apply-count (local.get $slots)))
   #@(if (i32.eqz (ref.is_null (local.get $prepared)))
     (then (call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))))
   #@(if (call $value-n (local.get $class))
     (then (local.set $representation (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
-      ,(clos-library-reference :representation))))))
+      ,(clos-library-reference :representation))))
+      (call $check-structure-representation (local.get $representation))))
   #@(if (ref.is_null (local.get $representation))
     (then
       (local.set $layout (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots))))
@@ -998,8 +1098,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (array.len (local.get $prepared))) :malformed-form)
           ,(wat-fail-when #@(i32.ne (call $checked-apply-count (local.get $layout))
             (array.len (local.get $prepared))) :malformed-form)))
-      (local.set $tail (call $cons (local.get $layout) (ref.null eq)))
-      (local.set $storage (call $cons ,(clos-library-reference '%layout) (local.get $tail))))
+      (local.set $desc (call $structure-descriptor (local.get $class) (local.get $layout)))
+      (local.set $instance (call $new-dense-instance (local.get $class) (ref.as_non_null (local.get $desc))))
+      (local.set $cells (ref.cast (ref $objects) (struct.get $obj $c (local.get $instance)))))
     (else
       (local.set $size (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
         ,(clos-library-reference :size))))
@@ -1019,16 +1120,17 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (call $car (call $cdr (local.get $markers))) (i32.const 1) (i32.eq (local.get $kind) (i32.const 1))))
         (local.set $markers (call $cdr (call $cdr (local.get $markers)))) (br $mark)))))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $slots)))
+    ,(wat-fail-when #@(i32.eqz (local.get $remaining)) :malformed-form)
+    (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
     (local.set $slot (call $car (local.get $slots)))
     (local.set $slots (call $cdr (local.get $slots)))
+    ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
     (if (i32.eqz (ref.is_null (local.get $prepared)))
       (then
         ;; A default or earlier slot type predicate can alter caller-owned metadata.
-        ,(wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $prepared))) :malformed-form)
-        ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)))
+        ,(wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $prepared))) :malformed-form)))
     (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-    (if (i32.eqz (ref.is_null (local.get $prepared)))
-      (then (call $check-apply-list (local.get $properties))))
+    (call $check-apply-list (local.get $properties))
     (local.set $name (call $car (call $property-cell (local.get $properties) ,(clos-library-reference :name))))
     (if (i32.eqz (ref.is_null (local.get $names)))
       (then
@@ -1077,9 +1179,16 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :type))))))
     (if (i32.eqz (local.get $kind))
       (then
-        (local.set $pair (call $cons (local.get $value) (ref.null eq)))
-        (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (call $cons (local.get $name) (local.get $pair)))
-        (local.set $tail (local.get $pair)))
+        (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+        (local.set $target (local.get $ordinal))
+        (block $located
+          (if (i32.lt_u (local.get $target) (array.len (local.get $desc)))
+            (then (br_if $located (ref.eq (local.get $name)
+              (array.get $objects (local.get $desc) (local.get $target))))))
+          ;; Complex BOA lambda lists may omit individual initialized positions.
+          (local.set $target (call $dense-slot-index (ref.as_non_null (local.get $desc)) (local.get $name)))
+          ,(wat-fail-when #@(i32.eqz (local.get $target)) :malformed-form))
+        (array.set $objects (local.get $cells) (local.get $target) (call $checked-vector-value (local.get $value))))
       (else (if (local.get $bound)
         (then
           (local.set $location (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot)))
@@ -1097,7 +1206,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then ,(wat-fail-when #@(i32.ne (local.get $index) (array.len (local.get $prepared))) :malformed-form)))
   #@(call $clear-values)
   #@(if (local.get $kind) (then (return (local.get $sequence))))
-  #@(call $node (i32.const 23) (i32.const 0) (local.get $class) (local.get $storage) (ref.null eq)))
+  #@(ref.as_non_null (local.get $instance)))
 
 ;; Canonical properties have a fixed key inventory. The private store is
 ;; never passed to CLOS slot operations or instance-layout helpers.
@@ -1170,9 +1279,197 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $clos-protocol-owner-changed (ref.cast (ref $obj) (local.get $owner)))
   #@(local.get $value))
 
+(define-runtime-function $distinct-slot-ids
+    (($ids (ref $digits)) ($start i32) ($end i32) ($bit i32)) (i32)
+  (:locals ($split i32) ($index i32) ($id i32))
+  ;; Partition symbol IDs one bit at a time. Neither a sparse ID nor a
+  ;; very wide user-defined class requires a table indexed by symbol ID.
+  #@(loop $partition
+    (if (i32.le_u (i32.sub (local.get $end) (local.get $start)) (i32.const 1))
+      (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $bit)) (then (return (i32.const 0))))
+    (local.set $split (local.get $start))
+    (local.set $index (local.get $start))
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $index) (local.get $end)))
+      (local.set $id (array.get $digits (local.get $ids) (local.get $index)))
+      (if (i32.and (local.get $id) (local.get $bit))
+        (then
+          (array.set $digits (local.get $ids) (local.get $index)
+            (array.get $digits (local.get $ids) (local.get $split)))
+          (array.set $digits (local.get $ids) (local.get $split) (local.get $id))
+          (local.set $split (i32.add (local.get $split) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
+    (local.set $bit (i32.shl (local.get $bit) (i32.const 1)))
+    (if (i32.eqz (call $distinct-slot-ids (local.get $ids) (local.get $start) (local.get $split) (local.get $bit)))
+      (then (return (i32.const 0))))
+    (local.set $start (local.get $split)) (br $partition))
+  #@(unreachable))
+
+(define-runtime-function $dense-layout-names-match
+    (($descriptor (ref $objects)) ($name-key :nullable-object) ($allocation-key :nullable-object)
+     ($instance-symbol :nullable-object) ($class-symbol :nullable-object)) (i32)
+  (:locals ($slots :nullable-object) ($slot :nullable-object) ($properties :nullable-object)
+           ($key :nullable-object) ($cell :nullable-object) ($name-cell :nullable-object)
+           ($name :nullable-object) ($allocation-cell :nullable-object) ($allocation :nullable-object)
+           ($length i64) ($i i32) ($ids (ref $digits)) ($n i32))
+  ;; Read only the historical effective slot list. Each slot's allocation
+  ;; determines whether it contributes a word to the per-instance storage.
+  #@(block $invalid
+    (br_if $invalid (i32.eqz (array.len (local.get $descriptor))))
+    (local.set $slots (array.get $objects (local.get $descriptor) (i32.const 0)))
+    (local.set $i (i32.const 1))
+    ;; Finalization installs a fresh uninterned token for each empty layout.
+    ;; During initialization, the empty token can still be NIL.
+    (if (call $symbolp (local.get $slots))
+      (then
+        (br_if $invalid (i32.ne (array.len (local.get $descriptor)) (local.get $i)))
+        (if (ref.is_null (local.get $slots)) (then (return (i32.const 1))))
+        (return (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $slots)))))))
+    (local.set $length (call $checked-list-length (local.get $slots) (i32.const 1)))
+    (br_if $invalid (i64.gt_u (local.get $length) (i64.const 2147483647)))
+    (local.set $ids (array.new_default $digits (i32.wrap_i64 (local.get $length))))
+    (block $done (loop $next
+      (br_if $done (ref.is_null (local.get $slots)))
+      (local.set $slot (call $car (local.get $slots)))
+      (br_if $invalid (i32.ne (call $tag (local.get $slot)) (i32.const 23)))
+      (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
+      (local.set $length (call $checked-list-length (local.get $properties) (i32.const 1)))
+      (br_if $invalid (i32.wrap_i64 (i64.and (local.get $length) (i64.const 1))))
+      ;; No callback or poll may invalidate the checked spines before use.
+      ;; As with GETF, keep the first cell for each property.
+      (local.set $name-cell (ref.null eq))
+      (local.set $allocation-cell (ref.null eq))
+      (block $read (loop $property
+        (br_if $read (ref.is_null (local.get $properties)))
+        (local.set $key (call $car (local.get $properties)))
+        (local.set $cell (call $cdr (local.get $properties)))
+        (if (i32.and (ref.is_null (local.get $name-cell)) (ref.eq (local.get $key) (local.get $name-key)))
+          (then (local.set $name-cell (local.get $cell))))
+        (if (i32.and (ref.is_null (local.get $allocation-cell)) (ref.eq (local.get $key) (local.get $allocation-key)))
+          (then (local.set $allocation-cell (local.get $cell))))
+        (local.set $properties (call $cdr (local.get $cell))) (br $property)))
+      (br_if $invalid (ref.is_null (local.get $name-cell)))
+      (local.set $name (call $car (local.get $name-cell)))
+      (br_if $invalid (i32.eqz (call $symbolp (local.get $name))))
+      (array.set $digits (local.get $ids) (local.get $n) (call $id (local.get $name)))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $invalid (ref.is_null (local.get $allocation-cell)))
+      (local.set $allocation (call $car (local.get $allocation-cell)))
+      (if (ref.eq (local.get $allocation) (local.get $instance-symbol))
+        (then
+          (br_if $invalid (i32.ge_u (local.get $i) (array.len (local.get $descriptor))))
+          (br_if $invalid (i32.eqz (ref.eq (local.get $name)
+            (array.get $objects (local.get $descriptor) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))))
+        (else (br_if $invalid (i32.eqz (ref.eq (local.get $allocation) (local.get $class-symbol))))))
+      (local.set $slots (call $cdr (local.get $slots))) (br $next)))
+    (br_if $invalid (i32.ne (array.len (local.get $descriptor)) (local.get $i)))
+    (return_call $distinct-slot-ids (local.get $ids) (i32.const 0) (local.get $n) (i32.const 1)))
+  #@(i32.const 0))
+
+;; The first word of the shared descriptor identifies the historical effective
+;; layout. The remaining words are the instance-allocated names in value order.
+;; A class's process-local descriptor cache is independent of its own slots.
+(define-runtime-function $dense-descriptor (($class :nullable-object) ($layout :nullable-object)) ((ref null $objects))
+  (:locals ($cache (ref null $objects)))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $class-storage) (local.get $class))))
+    (local.set $cache (struct.get $class-storage $descriptor (ref.cast (ref $class-storage) (local.get $class))))
+    (br_if $miss (ref.is_null (local.get $cache)))
+    (if (ref.eq (local.get $layout) (array.get $objects (local.get $cache) (i32.const 0)))
+      (then (return (local.get $cache)))))
+  #@(ref.null $objects))
+
+(define-runtime-function $publish-dense-descriptor
+    (($class :nullable-object) ($candidate (ref $objects))) ((ref $objects))
+  (:locals ($cached (ref null $objects)) ($i i32) ($name :nullable-object))
+  (wat-fail-when #@(i32.eqz (array.len (local.get $candidate))) :malformed-form)
+  #@(local.set $cached (call $dense-descriptor (local.get $class) (array.get $objects (local.get $candidate) (i32.const 0))))
+  #@(if (i32.eqz (ref.is_null (local.get $cached)))
+    (then (if (i32.ne (array.len (local.get $candidate)) (array.len (local.get $cached)))
+      (then (local.set $cached (ref.null $objects))))))
+  #@(local.set $i (i32.const 1))
+  #@(block $done (loop $names
+    (br_if $done (i32.eq (local.get $i) (array.len (local.get $candidate))))
+    (local.set $name (array.get $objects (local.get $candidate) (local.get $i)))
+    (call $require-symbol (local.get $name))
+    (if (i32.eqz (ref.is_null (local.get $cached)))
+      (then (if (i32.eqz (ref.eq (local.get $name) (array.get $objects (local.get $cached) (local.get $i))))
+        (then (local.set $cached (ref.null $objects))))))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $names)))
+  #@(if (i32.eqz (ref.is_null (local.get $cached))) (then (return (ref.as_non_null (local.get $cached)))))
+  #@(if (ref.test (ref $class-storage) (local.get $class))
+    (then (struct.set $class-storage $descriptor (ref.cast (ref $class-storage) (local.get $class)) (local.get $candidate))))
+  #@(local.get $candidate))
+
+(define-runtime-function $new-dense-instance
+    (($class :nullable-object) ($descriptor (ref $objects))) ((ref $obj))
+  (:locals ($values (ref $objects)))
+  #@(local.set $values (array.new $objects ,(clos-library-reference '%slot-unbound-marker)
+    (array.len (local.get $descriptor))))
+  #@(array.set $objects (local.get $values) (i32.const 0) (local.get $descriptor))
+  #@(ref.cast (ref $obj) (call $node (i32.const 23) (i32.const 0)
+    (local.get $class) (local.get $descriptor) (local.get $values))))
+
+(define-runtime-function $dense-values (($object (ref $obj))) ((ref null $objects))
+  (:locals ($descriptor (ref $objects)) ($values (ref $objects)))
+  #@(if (i32.eqz (ref.test (ref $objects) (struct.get $obj $b (local.get $object))))
+    (then (return (ref.null $objects))))
+  #@(local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (local.get $object))))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (struct.get $obj $c (local.get $object)))) :malformed-form)
+  #@(local.set $values (ref.cast (ref $objects) (struct.get $obj $c (local.get $object))))
+  (wat-fail-when #@(i32.or (i32.eqz (array.len (local.get $values)))
+    (i32.ne (array.len (local.get $descriptor)) (array.len (local.get $values)))) :malformed-form)
+  (wat-fail-when #@(i32.eqz (ref.eq (array.get $objects (local.get $values) (i32.const 0))
+    (local.get $descriptor))) :malformed-form)
+  #@(local.get $values))
+
+(define-runtime-function $dense-slot-index (($descriptor (ref $objects)) ($name :nullable-object)) (i32)
+  (:locals ($index i32))
+  #@(local.set $index (i32.const 1))
+  #@(block $absent (loop $next
+    (br_if $absent (i32.ge_u (local.get $index) (array.len (local.get $descriptor))))
+    (if (ref.eq (local.get $name) (array.get $objects (local.get $descriptor) (local.get $index)))
+      (then (return (local.get $index))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
+  #@(i32.const 0))
+
+(define-runtime-function $instance-property-value
+    (($object (ref $obj)) ($name :nullable-object) ($default :nullable-object)) (:nullable-object)
+  (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($index i32))
+  #@(local.set $values (call $dense-values (local.get $object)))
+  #@(if (ref.is_null (local.get $values))
+    (then (return_call $property-value (struct.get $obj $b (local.get $object)) (local.get $name) (local.get $default))))
+  #@(local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (local.get $object))))
+  #@(if (ref.eq (local.get $name) ,(clos-library-reference '%layout))
+    (then (return (array.get $objects (local.get $descriptor) (i32.const 0)))))
+  #@(local.set $index (call $dense-slot-index (local.get $descriptor) (local.get $name)))
+  #@(if (i32.eqz (local.get $index)) (then (return (local.get $default))))
+  #@(array.get $objects (local.get $values) (local.get $index)))
+
+(define-runtime-function $materialize-instance-slots (($object (ref $obj))) (:nullable-object)
+  (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($i i32) ($plist :nullable-object))
+  #@(local.set $values (call $dense-values (local.get $object)))
+  #@(if (ref.is_null (local.get $values)) (then (return (struct.get $obj $b (local.get $object)))))
+  #@(local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (local.get $object))))
+  #@(local.set $i (array.len (local.get $descriptor)))
+  #@(block $done (loop $slot
+    (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $done (i32.eqz (local.get $i)))
+    (local.set $plist (call $cons (array.get $objects (local.get $descriptor) (local.get $i))
+      (call $cons (array.get $objects (local.get $values) (local.get $i)) (local.get $plist))))
+    (br $slot)))
+  #@(local.set $plist (call $cons ,(clos-library-reference '%layout)
+    (call $cons (array.get $objects (local.get $descriptor) (i32.const 0)) (local.get $plist))))
+  #@(struct.set $obj $b (local.get $object) (local.get $plist))
+  #@(struct.set $obj $c (local.get $object) (ref.null eq))
+  #@(local.get $plist))
+
 (define-runtime-function $class-metaobject-flag (($object :nullable-object)) (:nullable-object)
   ;; During bootstrap the class marker exists before the metaclass does.
   #@(if (i32.ne (call $tag (local.get $object)) (i32.const 23)) (then (return (ref.null eq))))
+  #@(if (ref.test (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
+    (then (return (ref.null eq))))
   #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
     ,(clos-library-reference :class-metaobject))))
 
@@ -1183,7 +1480,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (define-runtime-function $clos-primitive (($op i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($cell :nullable-object) ($value :nullable-object)
-           ($start i32) ($column i32) ($owner :nullable-object))
+           ($start i32) ($column i32) ($owner :nullable-object) ($dense (ref null $objects)) ($index i32))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%output-string-expander)))
     (then ,(wat-arity 2)
       (return_call $output-string-expansion (call $car (local.get $args)))))
@@ -1349,10 +1646,20 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (else (local.set $a (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))))
       ,(wat-fail-when #@(i32.ne (call $tag (local.get $a)) (i32.const 23)) :expected-designator)
       (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%get)))
-        (then ,(wat-arity 2) (return (call $car (call $property-cell
-          (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b))))))
+        (then ,(wat-arity 2) (return_call $instance-property-value (ref.cast (ref $obj) (local.get $a))
+          (local.get $b) (ref.null eq))))
       ,(wat-arity 3)
       (local.set $value (call $car (call $cdr (call $cdr (local.get $args)))))
+      (local.set $dense (call $dense-values (ref.cast (ref $obj) (local.get $a))))
+      (if (i32.eqz (ref.is_null (local.get $dense)))
+        (then
+          (local.set $index (call $dense-slot-index
+            (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $a)))) (local.get $b)))
+          (if (local.get $index)
+            (then ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
+              (array.set $objects (local.get $dense) (local.get $index) (local.get $value))
+              (return (local.get $value))))
+          (drop (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $a))))))
       ;; A saved graph can contain the private state as a separate reference.
       ;; All writes, including those through an alias, use its current owner.
       (if (ref.test (ref $generic-state) (local.get $a))
@@ -1377,6 +1684,21 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (return (local.get $value))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%allocate)))
     (then ,(wat-arity 2 3)
+      ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $b))) :malformed-form)
+      ;; Bootstrap and ENSURE-CLASS initially allocate (:name name :class-metaobject t ...).
+      ;; Other callers can pass an arbitrary spine, including an incomplete one.
+      (block $ordinary-record
+        (br_if $ordinary-record (i32.eqz (ref.test (ref $cons) (local.get $b))))
+        (br_if $ordinary-record (i32.eqz (ref.eq (call $car (local.get $b)) ,(clos-library-reference :name))))
+        (local.set $cell (call $cdr (local.get $b)))
+        (br_if $ordinary-record (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+        (local.set $cell (call $cdr (local.get $cell)))
+        (br_if $ordinary-record (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+        (br_if $ordinary-record (i32.eqz (ref.eq (call $car (local.get $cell)) ,(clos-library-reference :class-metaobject))))
+        (br_if $ordinary-record (i32.eqz (ref.is_null (call $cdr (call $cdr (local.get $args))))))
+        (return (struct.new $class-storage
+          (call $allocate-object-tag (i32.const 23)) (i32.const 0) (f64.const 0)
+          (ref.null $digits) (local.get $a) (local.get $b) (ref.null eq) (ref.null $objects))))
       ;; A private descriptor uses N=1 while retaining a valid Lisp class.
       ;; Ordinary instances and class metaobjects keep their existing N=0.
       (return (call $node (i32.const 23)
@@ -1410,6 +1732,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then ,(wat-arity 1) (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%raw-slots)))
     (then ,(wat-arity 1)
+      (if (i32.eq (call $tag (local.get $a)) (i32.const 23))
+        (then (drop (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $a))))))
       ;; Borrowed storage can subsequently be modified through ordinary cons
       ;; operations. Only exclusively owned storage admits fixed slot offsets.
       (if (i32.eq (call $tag (local.get $a)) (i32.const 23))
@@ -1420,6 +1744,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (else (struct.set $obj $c (ref.cast (ref $obj) (local.get $a)) (ref.null eq))))))
       (return (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))))))
   (wat-arity 2)
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $b))) :malformed-form)
+  #@(if (i32.eq (call $tag (local.get $a)) (i32.const 23))
+    (then (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-raw-class)))
+      (then (drop (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $a))))))))
   #@(if (i32.eq (call $tag (local.get $a)) (i32.const 23))
     (then
       (if (i32.and (ref.test (ref $method-initarg-profile) (struct.get $obj $c (ref.cast (ref $obj) (local.get $a))))
@@ -1800,9 +2128,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global $class-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   #@(global $clos-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   ($direct-function) ($direct-function-call) ($method-property-read) ($boa-binding-position) ($boa-plan-data) ($boa-constructor-call)
-  ($structure-sequence-element) ($typed-predicate-metadata) ($typed-structure-p)
+  ($structure-sequence-element) ($check-structure-representation) ($typed-predicate-metadata) ($typed-structure-p)
   ($typed-structure-marker-p) ($structure-class-matches) ($structure-predicate-call)
-  ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-build)
+  ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($structure-slot-index) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-descriptor) ($structure-build)
+  ($distinct-slot-ids) ($dense-layout-names-match) ($dense-descriptor) ($publish-dense-descriptor) ($new-dense-instance) ($dense-values) ($dense-slot-index)
+  ($instance-property-value) ($materialize-instance-slots)
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($read-library-code) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

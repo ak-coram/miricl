@@ -153,11 +153,16 @@ try {
       assert.equal(generated.evaluate(`(let ((cycle (list nil)))
         (setf (cdr cycle) cycle)
         (soundness-dispatch-working-set::rejects-history cycle))`, {eof: true}).output, 'T\n');
+      await generated.mountFile('/soundness-instance-storage.lisp',
+        await fs.readFile(new URL('./soundness-instance-storage.lisp', import.meta.url)));
+      assert.equal(generated.evaluate('(load "/soundness-instance-storage.lisp")', {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-instance-storage::prepare)', {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate('(soundness-dispatch-working-set::evicted-warm)',
         {eof: true}).output, 'T\n');
       const saved = generated.saveImage(); generated.close(); generated = await Miricl.instantiate(saved);
       assert.equal(generated.evaluate('(soundness-dispatch-working-set::evicted-restored)',
         {eof: true}).output, 'T\n');
+      assert.equal(generated.evaluate('(soundness-instance-storage::check-restored)', {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate('(soundness-dispatch-scan::check-scans)',
         {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate(`(and
