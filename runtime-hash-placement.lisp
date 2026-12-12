@@ -191,6 +191,9 @@
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
   #@(local.get $hash) #@(local.get $budget))
 
+(define-runtime-function $placement-spine-word (($hash i32) ($word i32)) (i32)
+  #@(call $placement-mix-atom (call $hash-mix (local.get $hash) (i32.const 0x434f4e53)) (local.get $word)))
+
 (define-runtime-function $placement-identity-prefix
     (($key :nullable-object) ($hash i32) ($budget i32)) (:nullable-object i32 i32)
   (:locals ($tag i32) ($cons (ref $cons)) ($item :nullable-object) ($word i32))
@@ -210,7 +213,7 @@
         (else
           (br_if $general (i32.eqz (ref.test (ref null i31) (local.get $item))))
           (local.set $word (call $placement-identity-word (local.get $item)))))
-      (local.set $hash (call $placement-mix-atom (call $hash-mix (local.get $hash) (i32.const 0x434f4e53)) (local.get $word)))
+      (local.set $hash (call $placement-spine-word (local.get $hash) (local.get $word)))
       (local.set $budget (i32.sub (local.get $budget) (i32.const 2)))
       (local.set $key (struct.get $cons $cdr (local.get $cons)))
       (br $spine)))
@@ -323,4 +326,4 @@
   ($next-identity-word) ($vector-identity-word) ($cons-identity-word) ($placement-identity-word)
   ($placement-scalar-integer-word) ($placement-character-word) ($placement-check-key)
   ($placement-atom-word) ($placement-number-part-word) ($placement-mix-atom) ($placement-array-walk)
-  ($placement-identity-prefix) ($placement-walk) ($placement-string-word) ($strong-hash-placement-code))
+  ($placement-spine-word) ($placement-identity-prefix) ($placement-walk) ($placement-string-word) ($strong-hash-placement-code))

@@ -36,6 +36,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-body-keys*)
 (defvar *wasm-function-plans* nil)
 (defvar *wasm-direct-workers* nil)
+(defvar *wasm-scalar-entries* nil) ; packet function -> scalar worker
+(defvar *wasm-scalar-origins* nil) ; scalar worker -> packet function
+(defvar *wasm-scalar-locals* nil) ; first temporary parameter number during emission
+(defconstant +native-scalar-width+ 5)
 (defvar *wasm-local-call-functions* nil)
 (defvar *wasm-reference-enabled* t)
 (defvar *wasm-reference-image-unit* nil)
@@ -90,6 +94,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-forwarded-arguments* nil)
 (defvar *wasm-keyword-start* nil)
 (defvar *wasm-keyword-layout* nil)
+(defvar *wasm-supplied-sites* nil)
+(defvar *wasm-keyword-position* nil)
 (defvar *wasm-integer-widths* nil)
 (defvar *wasm-inferred-types* nil)
 (defvar *wasm-type-guards* nil)
@@ -258,6 +264,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-argument-set" (:object :i32 :object) :object)
     ("native-ingress-arguments" (:object) :object)
     ("native-argument-present" (:object :i32) :object)
+    ("native-scalar-ingress" (:i32 :object :object :object :object :object :i32) :object)
+    ("native-scalar-key-lookup" (:object :object :object :i32 :i32) :object)
+    ("native-scalar-literal-lookup" (:object :i32 :object :object :i32 :i32) :object)
+    ("native-scalar-check-key" (:object :i32 :i32 :object :object) nil)
+    ("native-close-scalar" (:function :function :object :object :i32) :object)
     ("native-keyword-present" (:object :i32 :object) :object)
     ("native-keyword-argument" (:object :i32 :object) :object)
     ("native-check-keywords" (:object :i32 :object :i32) nil)
@@ -374,6 +385,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-byte-literals" (:i32 :i32) :object)
     ("native-word-field" (:i32 :object :object) :object)
     ("native-keyword-layout" (:object :i32) :i32)
+    ("native-keyword-position" (:object :i32 :object) :i32)
     ("native-keyword-lookup" (:object :i32 :object :i32 :i32) :object)
     ))
 
@@ -499,12 +511,6 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (declare (type simple-vector previous))
     (setf (svref previous 0) *wasm-bytes* (svref previous 1) (length *wasm-bytes*)
           (svref previous 2) index (svref previous 3) start (svref previous 4) kind)))
-
-(defun emit-native-integer-box (value)
-  (declare (type simple-vector value) (ignore value))
-  ;; A mathematical result range does not recover the tier of raw arithmetic
-  ;; or a private cell snapshot. Materialization preserves the i64 tier.
-  (wasm-call "native-int64"))
 
 (defun wasm-get (value)
   (declare (type simple-vector value *wasm-locals*) (type (or null simple-vector) *wasm-last-local*))
@@ -773,6 +779,12 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ;; ARRAY-BLOCKS and PACKED-VECTOR are independent final canonical types.
     (dolist (byte '(#x5e #x7b 1 #x5f 4 #x7f 1 #x7f 0 #x7f 0 #x64 5 0))
       (wasm-byte byte))))
+(defun wasm-literal-operands (value)
+  (wasm-local 0)
+  (wasm-integer
+    (or (gethash value *wasm-literal-index*)
+        (setf (gethash value *wasm-literal-index*) (vector-push-extend value *wasm-literals*)))))
+
 (defun wasm-literal (value)
   (cond ((null value) (wasm-null))
     ((and (integerp value) (<= -1073741824 value 1073741823))
@@ -782,11 +794,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ((and *wasm-literal-locals* (gethash value *wasm-literal-locals*))
      (wasm-local (gethash value *wasm-literal-locals*)))
     ((eq value t) (wasm-integer 1) (wasm-call "native-boolean"))
-    (t
-      (let ((index (multiple-value-bind (index found) (gethash value *wasm-literal-index*)
-                     (if found index (setf (gethash value *wasm-literal-index*)
-                                      (vector-push-extend value *wasm-literals*))))))
-        (wasm-local 0) (wasm-integer index) (wasm-call "native-literal")))))
+    (t (wasm-literal-operands value) (wasm-call "native-literal"))))
 (defun wasm-list (values tailp)
   (declare (type list values))
   (dolist (value values) (wasm-get value))
@@ -2124,6 +2132,9 @@ exhausted work budgets keep every incoming value group."
       functions)))
 
 (defun native-result-signature (function)
+  (when (and *wasm-scalar-origins* (gethash function *wasm-scalar-origins*))
+    (return-from native-result-signature
+      '((:object :i32 :object :object :object :object :object) :object)))
   (let ((plan (and *wasm-reference-workers* (gethash function *wasm-reference-workers*))))
     (when (and plan (eq (first plan) function))
       (return-from native-result-signature
@@ -2812,7 +2823,9 @@ exhausted work budgets keep every incoming value group."
   (when (and (= (length inputs) 3) (/= opcode #x50))
     (wasm-byte #x42) (wasm-s32 (cond ((member opcode '(#x7c #x7d)) 1) ((= opcode #x85) -1) (t 0))))
   (wasm-byte opcode)
-  (unless raw (wasm-call (if (< opcode #x60) "native-boolean" "native-int64"))))
+  (unless raw
+    (if (< opcode #x60) (wasm-call "native-boolean")
+        (emit-native-canonical-integer-box 64))))
 
 (defun native-i31-literal (value)
   ;; A literal is emitted in the target's immediate representation. Types
@@ -4090,9 +4103,7 @@ An inverted endpoint pair denotes an empty intersection."
           (progn (wasm-byte #x42) (wasm-s32 (if (= opcode #x85) -1 1)))))
     (wasm-byte (if narrow (if (= opcode #x7c) #x6a #x6b) opcode))
     (when narrow (wasm-byte #xac))
-    (unless raw
-      (if shift (emit-native-canonical-integer-box (svref proof 1))
-          (wasm-call "native-int64")))
+    (unless raw (emit-native-canonical-integer-box (svref proof 1)))
     ;; One proof belongs to one HIR call, even when worker construction
     ;; emits the arithmetic in more than one body.
     (when *native-integer-arithmetic-emissions*
@@ -4463,6 +4474,193 @@ An inverted endpoint pair denotes an empty intersection."
         (return-from native-fixed-arity
           (and (= (first limits) (second limits)) (<= 0 (first limits) 16) (first limits)))))))
 
+(defun native-scalar-key-start (function)
+  ;; Arbitrary validated HIR can contain several binder observations. One
+  ;; checked suffix serves all observations only when their starts agree.
+  (let ((start nil))
+    (dolist (block (hir-function-blocks function))
+      (dolist (instruction (hir-block-instructions block))
+        (when (member (hir-instruction-opcode instruction)
+                      '(:keyword-present :keyword-argument :check-keywords))
+          (let ((index (first (hir-instruction-attributes instruction))))
+            (when (and start (/= start index)) (return-from native-scalar-key-start :mixed))
+            (setq start index)))))
+    start))
+
+(defun native-scalar-slot (index)
+  (if (< index +native-scalar-width+) (wasm-local (+ *wasm-scalar-locals* 1 index))
+      (wasm-null)))
+
+(defun native-scalar-present (index)
+  (wasm-local *wasm-scalar-locals*) (wasm-integer index) (wasm-byte #x4a))
+
+(defun emit-native-scalar-rest (index)
+  ;; A rest binding can escape. Construct the supplied suffix at its
+  ;; original observation, independently of any later rest or keyword read.
+  (if (>= index +native-scalar-width+) (wasm-null)
+      (progn
+        (native-scalar-present index) (wasm-byte #x04) (wasm-type :object)
+        (native-scalar-slot index) (emit-native-scalar-rest (1+ index)) (wasm-call "native-cons")
+        (wasm-byte #x05) (wasm-null) (wasm-byte #x0b))))
+
+(defun native-supplied-sites (function blocks)
+  ;; VERIFY-HIR reconstructs predecessors from every terminator. Captured
+  ;; nonlocal entries and block-entry environment restores require live reads.
+  (unless (or *wasm-dynamic-bindings* (>= (hir-function-debug-level function) 2) *wasm-fixed-call-emitter*)
+    (let* ((scalar (and *wasm-scalar-entries* (gethash function *wasm-scalar-entries*)))
+           (keys (member '&key (hir-function-parameters function)))
+           (sites nil) (position-p nil) (fuel 4096))
+      (unless (or keys (and scalar (member '&optional (hir-function-parameters function))))
+        (return-from native-supplied-sites nil))
+      (dolist (block blocks (when sites (cons sites position-p)))
+        (when (minusp (decf fuel)) (return-from native-supplied-sites nil))
+        (let* ((read (first (hir-block-instructions block))) (incoming (hir-block-predecessors block))
+               (probe (and read (case (hir-instruction-opcode read)
+                                  (:keyword-argument (and keys :keyword-present))
+                                  (:argument (and scalar :argument-present)))))
+               (pred (first incoming)) (end (and pred (hir-block-terminator pred))))
+          (when (and probe
+                     pred (null (rest incoming)) (not (eq block (hir-function-entry function)))
+                     (eq (hir-instruction-opcode end) :branch))
+            (let* ((targets (hir-instruction-attributes end)) (test (first (hir-instruction-inputs end)))
+                   (presence (hir-value-producer test)))
+              ;; Both arms must be forward: even a backward false edge can
+              ;; insert a servicing poll BEFORE the actual branch. The sole
+              ;; incoming edge also rules out loop headers and their hoists.
+              (when (and (eq (first targets) block) (not (eq block (second targets)))
+                         (< (hir-block-id pred) (hir-block-id block))
+                         (< (hir-block-id pred) (hir-block-id (second targets)))
+                         (%hir-instruction-p presence)
+                         (eq (hir-instruction-opcode presence) probe)
+                         (equal (hir-instruction-attributes read) (hir-instruction-attributes presence))
+                         (not (nth-value 1 (native-proven-truth test (hir-instruction-safety-level end))))
+                         (not (native-active-branch-test end))
+                         (loop for tail on (hir-block-instructions pred) do
+                           (when (minusp (decf fuel)) (return-from native-supplied-sites nil))
+                           when (eq (car tail) presence) return (null (cdr tail))))
+                (unless sites (setq sites (make-hash-table :test 'eq)))
+                (when (eq probe :keyword-present) (setq position-p t))
+                (setf (gethash presence sites) t (gethash read sites) t)))))))))
+
+(defun emit-native-packet-key-read (index name present paired)
+  (when (and paired (not present))
+    ;; A positive slot belongs to the ingress snapshot. A shared lookup can
+    ;; service callbacks, so re-resolve its literal and search at this read.
+    (wasm-local *wasm-keyword-position*) (wasm-integer 0) (wasm-byte #x4a)
+    (wasm-byte #x04) (wasm-type :object)
+    (wasm-local 1) (wasm-local *wasm-keyword-position*) (wasm-call "native-argument")
+    (wasm-byte #x05))
+  (wasm-local 1) (wasm-integer index) (wasm-literal name)
+  (cond ((and paired present)
+         (wasm-call "native-keyword-position")
+         (wasm-byte #x22) (wasm-u32 *wasm-keyword-position*) (wasm-call "native-boolean"))
+        ((and (not paired) (eql index *wasm-keyword-start*))
+         (wasm-local *wasm-keyword-layout*) (wasm-integer (if present 1 0))
+         (wasm-call "native-keyword-lookup"))
+        (t (wasm-call (if present "native-keyword-present" "native-keyword-argument"))))
+  (when (and paired (not present)) (wasm-byte #x0b)))
+
+(defun emit-native-binding (instruction)
+  (let* ((attributes (hir-instruction-attributes instruction))
+         (index (first attributes)) (op (hir-instruction-opcode instruction))
+         (paired (and *wasm-supplied-sites* (gethash instruction *wasm-supplied-sites*)))
+         ;; A binding observes the current literal bank, even if ordinary
+         ;; uses of the same symbol were cached for a loop in the body.
+         (*wasm-literal-locals* nil))
+    (when *wasm-scalar-locals*
+      (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
+      (wasm-byte #x04)
+      (if (member op '(:check-arguments :check-keywords)) (wasm-byte #x40) (wasm-type :object))
+      (case op
+        (:argument
+         (if paired (native-scalar-slot index)
+             (progn
+               (native-scalar-present index) (wasm-byte #x04) (wasm-type :object)
+               (native-scalar-slot index) (wasm-byte #x05) (wasm-null) (wasm-byte #x0b))))
+        (:argument-present (native-scalar-present index) (wasm-call "native-boolean"))
+        ((:rest-argument :dynamic-rest-argument) (emit-native-scalar-rest index))
+        ((:keyword-argument :keyword-present)
+         (if (and paired (eq op :keyword-argument))
+             (native-scalar-slot (1+ index))
+             (let* ((name (second attributes)) (bank (not (member name '(nil t)))))
+               (if bank (wasm-literal-operands name) (wasm-literal name))
+               (native-scalar-slot index) (native-scalar-slot (1+ index))
+               (native-scalar-present index) (wasm-integer (if (eq op :keyword-present) 1 0))
+               (wasm-call (if bank "native-scalar-literal-lookup" "native-scalar-key-lookup")))))
+        (:check-keywords
+         (wasm-literal (second attributes)) (wasm-integer (if (third attributes) 1 0))
+         (native-scalar-present index) (native-scalar-slot index) (native-scalar-slot (1+ index))
+         (wasm-call "native-scalar-check-key"))
+        (:check-arguments
+         (wasm-local *wasm-scalar-locals*) (wasm-integer index)
+         (if (minusp (second attributes)) (wasm-byte #x49)
+             (progn (wasm-byte #x6b) (wasm-integer (- (second attributes) index)) (wasm-byte #x4b)))
+         (wasm-byte #x04) (wasm-byte #x40)
+         (wasm-null) (wasm-integer 1) (wasm-integer 1) (wasm-call "native-check-arguments")
+         (wasm-byte #x0b)))
+      (wasm-byte #x05))
+    (case op
+      ((:argument :rest-argument :dynamic-rest-argument :argument-present)
+       (wasm-local 1) (wasm-integer (first attributes))
+       (wasm-call (case (hir-instruction-opcode instruction)
+                    (:argument "native-argument") (:argument-present "native-argument-present")
+                    (:dynamic-rest-argument
+                     (let ((plan (and *wasm-dynamic-rests* (gethash instruction *wasm-dynamic-rests*))))
+                       (if (and plan (or (null (cdr plan))
+                                         (native-value-slot *wasm-local-cells* (cdr plan))))
+                           "native-prepare-dynamic-rest" "native-rest-argument")))
+                    (otherwise "native-rest-argument")))
+       )
+      ((:keyword-present :keyword-argument)
+       (emit-native-packet-key-read index (second attributes) (eq op :keyword-present) paired))
+      (:check-keywords
+       (wasm-local 1) (wasm-integer (first attributes)) (wasm-literal (second attributes))
+       (wasm-integer (if (third attributes) 1 0)) (wasm-call "native-check-keywords"))
+      (:check-arguments
+       (wasm-local 1) (wasm-integer (first attributes)) (wasm-integer (second attributes))
+       (wasm-call "native-check-arguments")))
+    (when *wasm-scalar-locals* (wasm-byte #x0b))))
+
+(defun native-unobserved-first-scalar-p (function)
+  ;; The scalar ABI overloads slot zero with the packet on the -1 entry.
+  ;; Look for each binder that can inspect its VALUE. Presence observes count.
+  (let ((fuel 4096))
+    (and (not *wasm-forwarded-arguments*)
+         (loop for block in (hir-function-blocks function)
+               always (and (plusp (decf fuel))
+                 (loop for instruction in (hir-block-instructions block)
+                       always (and (plusp (decf fuel))
+                         (or (not (member (hir-instruction-opcode instruction)
+                                     '(:argument :rest-argument :dynamic-rest-argument
+                                       :keyword-argument :keyword-present :check-keywords)))
+                             (plusp (first (hir-instruction-attributes instruction)))
+                             (and (native-removable-p instruction)
+                                  (not (native-value-slot *wasm-live-values*
+                                         (hir-instruction-output instruction))))))))))))
+
+(defun emit-native-scalar-ingress (function)
+  (let* ((start (min (or (native-scalar-key-start function) +native-scalar-width+)
+                     +native-scalar-width+))
+         (limits (hir-instruction-attributes
+                   (first (hir-block-instructions (hir-function-entry function)))))
+         (counts (if (native-unobserved-first-scalar-p function)
+                     (loop for count from (max 1 (first limits)) to +native-scalar-width+
+                           when (and (or (minusp (second limits)) (<= count (second limits)))
+                                     (or (<= count start) (= count (+ 2 start))))
+                             sum (ash 1 count))
+                     0)))
+    (wasm-local *wasm-scalar-locals*)
+    (dotimes (index +native-scalar-width+) (native-scalar-slot index))
+    (wasm-integer (logior start (ash counts 3)))
+    (wasm-call "native-scalar-ingress") (wasm-byte #x21) (wasm-u32 1)
+    (when (< start +native-scalar-width+)
+      ;; Before any initializer, switch other suffix lengths to the full
+      ;; binder. An optional parameter can consume a keyword-looking value.
+      (native-scalar-present start) (wasm-local *wasm-scalar-locals*)
+      (wasm-integer (+ 2 start)) (wasm-byte #x47) (wasm-byte #x71)
+      (wasm-byte #x04) (wasm-byte #x40)
+      (wasm-integer -1) (wasm-byte #x21) (wasm-u32 *wasm-scalar-locals*) (wasm-byte #x0b))))
+
 (defun native-worker-width (arity)
   (if (<= arity 4) 4 16))
 
@@ -4692,14 +4890,11 @@ An inverted endpoint pair denotes an empty intersection."
       (progn (wasm-integer 1) (wasm-null) (wasm-call "native-integer-flow-box"))))
 
 (defun emit-native-raw-result-box (raw)
-  ;; Ordinary arithmetic snapshots keep the i64 tier. Construct i31 only
-  ;; for a producer with a direct or checked canonical materialization.
+  ;; The raw local holds the integer bits themselves. Its signed result
+  ;; width can justify constructing an immediate, even when the operation
+  ;; originally read boxed operands. Wide results use a checked conversion.
   (declare (type simple-vector raw))
-  (cond ((native-immediate-integer-result-p raw)
-         (wasm-byte #xa7) (wasm-gc #x1c) (wasm-gc #x1b))
-        ((or (native-canonical-integer-result-p raw) (native-proven-shift-result-p raw))
-         (emit-native-canonical-integer-box (svref raw 2)))
-        (t (wasm-call "native-int64"))))
+  (emit-native-canonical-integer-box (svref raw 2)))
 
 (defun emit-native-unused-context (value)
   ;; Global access uses the active runtime state, but HIR retains its context
@@ -4852,30 +5047,9 @@ An inverted endpoint pair denotes an empty intersection."
       (:copy
        (let ((locals (and *wasm-multiple-result-locals* (native-value-slot *wasm-multiple-result-locals* output))))
          (if locals (emit-native-results (first inputs) (length locals)) (wasm-get (first inputs)))))
-      ((:argument :rest-argument :dynamic-rest-argument :argument-present)
-       (wasm-local 1) (wasm-integer (first attributes))
-       (wasm-call (case (hir-instruction-opcode instruction)
-                    (:argument "native-argument") (:argument-present "native-argument-present")
-                    (:dynamic-rest-argument
-                     (let ((plan (and *wasm-dynamic-rests* (gethash instruction *wasm-dynamic-rests*))))
-                       (if (and plan (or (null (cdr plan))
-                                         (native-value-slot *wasm-local-cells* (cdr plan))))
-                           "native-prepare-dynamic-rest" "native-rest-argument")))
-                    (otherwise "native-rest-argument")))
-       )
-      ((:keyword-present :keyword-argument)
-       (wasm-local 1) (wasm-integer (first attributes)) (wasm-literal (second attributes))
-       (let ((present (eq (hir-instruction-opcode instruction) :keyword-present)))
-         (if (eql (first attributes) *wasm-keyword-start*)
-             (progn (wasm-local *wasm-keyword-layout*) (wasm-integer (if present 1 0))
-                    (wasm-call "native-keyword-lookup"))
-             (wasm-call (if present "native-keyword-present" "native-keyword-argument")))))
-      (:check-keywords
-       (wasm-local 1) (wasm-integer (first attributes)) (wasm-literal (second attributes))
-       (wasm-integer (if (third attributes) 1 0)) (wasm-call "native-check-keywords"))
-      (:check-arguments
-       (wasm-local 1) (wasm-integer (first attributes)) (wasm-integer (second attributes))
-       (wasm-call "native-check-arguments"))
+      ((:argument :rest-argument :dynamic-rest-argument :argument-present
+        :keyword-argument :keyword-present :check-keywords :check-arguments)
+       (emit-native-binding instruction))
       (:poll (wasm-call "native-poll"))
       (:check-apply-arguments
        (wasm-get (first inputs)) (wasm-integer (first attributes))
@@ -5413,21 +5587,23 @@ An inverted endpoint pair denotes an empty intersection."
          (push (list (length *wasm-bytes*) (first attributes))
                (gethash *wasm-current-function* *wasm-function-relocations*)))
        (wasm-u32 (+ (native-import-count) (gethash (first attributes) *native-function-indices*)))
-       (wasm-local 0) (wasm-list inputs nil)
-       (let ((arity (native-fixed-arity (first attributes))))
-         (if (and *wasm-static-closures*
-                  (every (lambda (input)
-                           (let ((producer (hir-value-producer input)))
-                             (and (%hir-instruction-p producer) (eq (hir-instruction-opcode producer) :capture)))) inputs))
-             (progn
-               ;; Existing captures retain the same lexical binding instances
-               ;; on every invocation of this parent function object.
-               (wasm-integer (or arity -1))
-               (wasm-integer (or (gethash (first attributes) *wasm-static-closures*)
-                 (setf (gethash (first attributes) *wasm-static-closures*) (hash-table-count *wasm-static-closures*))))
-               (wasm-call "native-close-cached"))
-             (if arity (progn (wasm-integer arity) (wasm-call "native-close-fixed"))
-                 (wasm-call "native-close"))))
+       (let* ((target (first attributes))
+              (scalar (and *wasm-scalar-entries* (gethash target *wasm-scalar-entries*)))
+              (arity (native-fixed-arity target))
+              (cached (and *wasm-static-closures*
+                           (every (lambda (input)
+                                    (let ((producer (hir-value-producer input)))
+                                      (and (%hir-instruction-p producer)
+                                           (eq (hir-instruction-opcode producer) :capture)))) inputs)))
+              (slot (and cached (or (gethash target *wasm-static-closures*)
+                                    (setf (gethash target *wasm-static-closures*)
+                                          (hash-table-count *wasm-static-closures*))))))
+         (when scalar (emit-native-reference-edge scalar t))
+         (wasm-local 0) (wasm-list inputs nil)
+         (cond (scalar (wasm-integer (or slot -1)) (wasm-call "native-close-scalar"))
+               (cached (wasm-integer (or arity -1)) (wasm-integer slot) (wasm-call "native-close-cached"))
+               (arity (wasm-integer arity) (wasm-call "native-close-fixed"))
+               (t (wasm-call "native-close"))))
        (let ((worker (and *wasm-direct-workers*
                           (or (gethash (first attributes) *wasm-boxed-result-workers*)
                               (gethash (first attributes) *wasm-direct-workers*)))))
@@ -6264,7 +6440,7 @@ An inverted endpoint pair denotes an empty intersection."
                 (wasm-byte kind)))
        (unless (svref record 6)
          (if (and (integerp kind) (>= kind #x60))
-             (emit-native-integer-box (hir-instruction-output (svref record 0)))
+             (emit-native-canonical-integer-box 64)
              (wasm-call "native-boolean"))))
       ((and (eq kind :eq) (every #'native-reference-value-p arguments))
        (dolist (input arguments)
@@ -8548,14 +8724,18 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   *wasm-single-calls* *wasm-locals* *wasm-label-depths*)
             (type (unsigned-byte 32) count)
             (type hash-table *wasm-literal-locals*))
-   (let ((*wasm-keyword-start*
+   (let* ((supplied (native-supplied-sites function blocks))
+          (*wasm-supplied-sites* (car supplied))
+          (*wasm-keyword-position* nil)
+          (*wasm-keyword-start*
            ;; A second lookup can reuse the packet scan. Restrict start so
            ;; adding the bounded suffix offsets never wraps an i32.
            (when (member '&key (hir-function-parameters function))
              (let ((start nil))
                (loop for block in blocks thereis
                  (loop for instruction in (hir-block-instructions block)
-                       when (member (hir-instruction-opcode instruction) '(:keyword-present :keyword-argument))
+                       when (and (member (hir-instruction-opcode instruction) '(:keyword-present :keyword-argument))
+                                 (not (and *wasm-supplied-sites* (gethash instruction *wasm-supplied-sites*))))
                          do (let ((index (first (hir-instruction-attributes instruction))))
                               (when (<= index 16)
                                 (if (eql index start) (return index) (setq start index)))))))))
@@ -8617,6 +8797,11 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
      (dolist (value (hir-function-values function))
        (let ((locals (native-value-slot *wasm-captured-result-locals* value)))
          (when locals (incf (fifth locals) (+ (if direct 2 3) raw-count wide-count count))))))
+   ;; All admitted edges end at the first read in the true block, so their
+   ;; positions have disjoint live ranges in this activation.
+   (when (cdr supplied)
+     (setq *wasm-keyword-position* (+ (if direct 2 3) raw-count wide-count count captured-count))
+     (incf captured-count))
    (setq *wasm-extra-i32-locals-p* (or (plusp captured-count) *wasm-keyword-start*))
    (setq tiered-count (native-assign-tiered-locals *wasm-tiered-values* *wasm-tiered-comparisons*
                         (+ (if direct 2 3) raw-count wide-count count captured-count)))
@@ -8630,6 +8815,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
    (when *wasm-unboxed-values*
      (loop for record across *wasm-unboxed-values* when record do (setf (svref record 3) nil)))
    (when *native-tail-decisions* (native-observe-tail-candidates function blocks))
+   (let ((*wasm-scalar-locals*
+           (and *wasm-scalar-entries* (gethash function *wasm-scalar-entries*)
+                (+ (if direct 2 3) raw-count wide-count count captured-count (* 4 tiered-count)
+                   (if scoped-calls 1 0) (if *wasm-keyword-start* 1 0)))))
    (with-wasm-bytes
     (wasm-u32 (+ (if (or (not direct) (plusp raw-count)) 2 1)
                  (if (plusp wide-count) 1 0) (if (plusp captured-count) 1 0)
@@ -8653,13 +8842,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; foreign slot storage before initializers, literal resolution or callbacks.
     ;; Internal fixed workers remove this prologue when replacing packet reads
     ;; with their already evaluated scalar Wasm parameters.
-    (wasm-local 1)
-    (when *wasm-forwarded-arguments*
-      (wasm-byte #x22) (wasm-u32 (car *wasm-forwarded-arguments*)))
-    (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1)
+    (if *wasm-scalar-locals* (emit-native-scalar-ingress function)
+        (progn
+          (wasm-local 1)
+          (when *wasm-forwarded-arguments*
+            (wasm-byte #x22) (wasm-u32 (car *wasm-forwarded-arguments*)))
+          (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1)))
     (when *wasm-keyword-start*
+      (when *wasm-scalar-locals*
+        (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x48)
+        (wasm-byte #x04) (wasm-byte #x40))
       (wasm-local 1) (wasm-integer *wasm-keyword-start*) (wasm-call "native-keyword-layout")
-      (wasm-byte #x21) (wasm-u32 *wasm-keyword-layout*))
+      (wasm-byte #x21) (wasm-u32 *wasm-keyword-layout*)
+      (when *wasm-scalar-locals* (wasm-byte #x0b)))
     (dolist (literal (svref plan 12))
       (let ((*wasm-literal-locals* nil)) (wasm-literal literal))
       (wasm-byte #x21) (wasm-u32 (gethash literal *wasm-literal-locals*)))
@@ -8731,7 +8926,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b))
       (wasm-byte #x08) (wasm-u32 0) ; propagate foreign transfers unchanged
       (wasm-byte #x0b) (wasm-byte #x00))
-    (wasm-byte #x0b)))))
+    (wasm-byte #x0b))))))
 
 (defun native-literal-groups (entries)
   (let ((groups (make-hash-table :test 'eq)))
@@ -8867,6 +9062,48 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (maphash (lambda (target usage)
                (when usage
                  (dolist (caller (gethash target callers)) (remhash caller *wasm-function-plans*)))) pending)))
+
+(defun native-scalar-workers (functions)
+  (let ((entries (make-hash-table :test 'eq)) (origins (make-hash-table :test 'eq)) (workers nil))
+    (unless (or *compiler-bootstrapping* *wasm-fixed-call-emitter* *wasm-closed-worker-functions*)
+      (dolist (function functions)
+        (let ((check (first (hir-block-instructions (hir-function-entry function)))))
+          (when (and (< (hir-function-debug-level function) 2)
+                     check (eq :check-arguments (hir-instruction-opcode check))
+                     (not (native-fixed-arity function))
+                     (<= (first (hir-instruction-attributes check)) +native-scalar-width+)
+                     (not (eq (native-scalar-key-start function) :mixed)))
+            (let ((worker (copy-seq function)))
+              (setf (gethash function entries) worker (gethash worker origins) function)
+              (push worker workers))))))
+    (values entries origins (nreverse workers))))
+
+(defun native-scalar-worker-body (body)
+  ;; HIR planning still numbers temporaries above the two packet parameters.
+  ;; The binder uses six fresh indices beyond the last local. Install these
+  ;; as Wasm parameters, with the packet (local 1) sharing scalar slot A.
+  (multiple-value-bind (ops offset locals) (native-read-ops body)
+    (let ((base (+ offset locals)) (cursor 0))
+      (with-wasm-bytes
+        (loop for op across ops for code = (native-op-code op)
+              when (member code '(#x20 #x21 #x22)) do
+          (let ((index (native-op-argument op)))
+            (wasm-append body cursor (native-op-start op))
+            (wasm-byte code)
+            (wasm-u32 (cond ((>= index base) (+ 1 (- index base)))
+                            ((zerop index) 0) ((= index 1) 2)
+                            (t (+ index +native-scalar-width+))))
+            (setq cursor (native-op-end op))))
+        (wasm-append body cursor)))))
+
+(defun native-scalar-wrapper (function worker)
+  (with-wasm-bytes
+    (wasm-u32 0) (wasm-local 0) (wasm-integer -1) (wasm-local 1)
+    (dotimes (i (1- +native-scalar-width+)) (wasm-null))
+    (wasm-byte #x12)
+    (push (list (length *wasm-bytes*) worker) (gethash function *wasm-function-relocations*))
+    (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
+    (wasm-byte #x0b)))
 
 (defun native-direct-workers (functions)
   ;; These entries are private to this module. Public entries and exported
@@ -9195,7 +9432,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (wasm-gc #x1b) (wasm-call "native-return1")))
     (wasm-byte #x0b)))
 
-(defun native-optimize-typed-body (body parameters)
+(defun native-optimize-typed-body (body parameters &optional integer-parameter)
   ;; Mixed scalar/reference locals need exact types during coloring. This
   ;; also supplies the direct worker's exact parameter signature.
   (let ((position 0) (groups nil) (locals nil) (count 0))
@@ -9207,6 +9444,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (incf count size) (incf position)))
     (let ((types (make-array (+ parameters count) :initial-element '(#x6f))) (index parameters))
 
+      (when integer-parameter (setf (aref types integer-parameter) '(#x7f)))
       (dolist (group (nreverse locals))
         (dotimes (i (car group)) (setf (aref types index) (cdr group)) (incf index)))
       (native-optimize-body body (native-read-ops body) parameters count types))))
@@ -9326,15 +9564,16 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (full (make-hash-table :test 'eq)) (workers (make-hash-table :test 'eq))
          ;; Initial indices follow this list, including multiple-result adapters.
          ;; Share their inverse while rewriting bodies, before any renumbering.
-         (relocation-functions (and *wasm-worker-origins*
-                                   (plusp (hash-table-count *wasm-worker-origins*))
+         (relocation-functions (and (or (plusp (hash-table-count *wasm-worker-origins*))
+                                        (plusp (hash-table-count *wasm-scalar-origins*)))
                                    (coerce *native-functions* 'simple-vector)))
          (original
            (progn
              (dolist (function *native-functions*)
-               (unless (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))
+               (unless (or (gethash function *wasm-worker-origins*) (gethash function *wasm-scalar-origins*))
                  (setf (gethash function full)
-                       (emit-native-function function (gethash function *wasm-direct-workers*)))))
+                       (emit-native-function function (or (gethash function *wasm-direct-workers*)
+                                                          (gethash function *wasm-scalar-entries*))))))
              (when *wasm-reference-candidates*
                (let* ((callers (native-plan-reference-calls (cdr *wasm-reference-candidates*)))
                       (*wasm-reference-candidates* nil))
@@ -9343,7 +9582,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (dolist (caller callers)
                      (remhash caller *wasm-function-plans*)
                      (setf (gethash caller full)
-                           (emit-native-function caller (gethash caller *wasm-direct-workers*)))))))
+                           (emit-native-function caller (or (gethash caller *wasm-direct-workers*)
+                                                          (gethash caller *wasm-scalar-entries*))))))))
              (dolist (function *native-functions*)
                (let ((source (and *wasm-worker-origins* (gethash function *wasm-worker-origins*))))
                  (when source
@@ -9391,6 +9631,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                        (setf (gethash source *wasm-function-relocations*) nil
                              (gethash source full) (native-direct-wrapper source
                                (or (gethash source *wasm-boxed-result-workers*) function))))))))
+             (maphash
+               (lambda (source worker)
+                 (let* ((*wasm-current-function* worker)
+                        (raw (native-scalar-worker-body (gethash source *wasm-direct-raw-bodies*))))
+                   (setf (gethash worker *wasm-function-relocations*)
+                         (native-direct-relocations raw relocation-functions)
+                         (gethash worker workers)
+                         (native-optimize-typed-body raw (+ 2 +native-scalar-width+) 1)
+                         (gethash source *wasm-function-relocations*) nil
+                         (gethash source full) (native-scalar-wrapper source worker))))
+               *wasm-scalar-entries*)
              (mapcar (lambda (function)
                        (or (gethash function workers)
                            (let ((packet (gethash function full)))
@@ -9402,11 +9653,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                      (gethash function *wasm-direct-raw-bodies*) packet))
                                  packet))))
                      *native-functions*)))
-        (signatures (mapcar (lambda (function)
-                              (if (gethash function *wasm-worker-origins*)
-                                  (native-result-signature function)
-                                  '((:object :object) :object)))
-                            *native-functions*))
+        (signatures (mapcar #'native-result-signature *native-functions*))
         (original-indices *native-function-indices*)
         (*wasm-body-keys* (make-hash-table :test 'eq)))
     (loop
@@ -9741,8 +9988,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   ;; Kernel linking has its own ABI. In application code, start from the
   ;; established fusions so their savings cannot pay for a new index import.
   (let* ((box (native-import-position "native-int64"))
+         (canonical (native-import-position "native-integer-flow-box"))
          (size (length used)))
-    (unless (and box (aref used box) (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)
+    (unless (and (or (and box (aref used box)) (and canonical (aref used canonical)))
+                 (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)
                  (<= (+ size (length functions)) #x100000000))
       (return-from native-fuse-vector-indices nil))
     (let ((targets
@@ -9758,11 +10007,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
               (actual (make-array size :initial-element 0))
               (replacements (make-hash-table :test 'eq)) (removed (make-hash-table :test 'eq))
               (signatures nil))
-          (loop for body in bodies for ops across decoded for i from 0 when (aref live i) do
+          (loop for body in bodies for ops across decoded for i from 0
+                for instructions = nil for cursor = 0 when (aref live i) do
             (loop for op across ops for position from 0 for code = (native-op-code op)
                   for index = (native-op-argument op) when code do
               (when (< index size) (incf (aref actual index)))
-              (when (and (eql index box) (eql code #x10) (< (1+ position) (length ops)))
+              (when (and (or (eql index box) (eql index canonical))
+                         (eql code #x10) (< (1+ position) (length ops)))
                 (let* ((consumer (aref ops (1+ position)))
                        (access (native-op-argument consumer)) (target (cdr (assoc access targets))))
                   ;; VECTOR-SET has the stored object last. An adjacent box
@@ -9771,8 +10022,25 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                              (if (eql access write)
                                  (native-pure-write-operand-p body (native-op-end op) (native-op-start consumer))
                                  (= (native-op-end op) (native-op-start consumer))))
-                    (setf (gethash op removed) 0 (gethash consumer replacements) target)
-                    (pushnew target signatures))))))
+                    ;; Only the canonical status-1 conversion can lose its
+                    ;; extra operands. Decode their instruction boundaries
+                    ;; once per candidate body, as the linker scan indexes
+                    ;; references alone. Other statuses retain their checks.
+                    (let ((prefix
+                            (cond ((eql index box) 0)
+                                  ((<= (length body) 8192)
+                                   (unless instructions (setq instructions (native-read-ops body)))
+                                   (loop while (< (native-op-start (aref instructions cursor))
+                                                  (native-op-start op)) do (incf cursor))
+                                   (when (>= cursor 2)
+                                     (let ((status (aref instructions (- cursor 2)))
+                                           (object (aref instructions (1- cursor))))
+                                       (when (and (eql (native-op-code status) #x41) (eql (native-op-argument status) 1)
+                                                  (eql (native-op-code object) #xd0) (eql (native-op-argument object) #x6f))
+                                         (- (native-op-start op) (native-op-start status)))))))))
+                      (when prefix
+                        (setf (gethash op removed) prefix (gethash consumer replacements) target)
+                        (pushnew target signatures))))))))
           (when (and signatures (native-apply-runtime-fusions bodies decoded live functions used entries actual
                                   replacements removed signatures))
             (compiler-statistic :optimization/raw-vector-index nil (hash-table-count removed))
@@ -10592,6 +10860,10 @@ the named-entry format for hosts that translate individual Wasm workers."
          (references (remove-duplicates
                        (mapcar (lambda (function) (+ offset (gethash function *native-function-indices*)))
                                *wasm-referenced-functions*)))
+         (scalar (loop for entry in (or entries (list (first *native-functions*))) for i from 0
+                       for worker = (and *wasm-scalar-entries* (gethash entry *wasm-scalar-entries*))
+                       when worker collect (cons (if entries (format nil "scalar-entry~D" i) "scalar-entry")
+                                                (+ offset (gethash worker *native-function-indices*)))))
          (named
            (with-wasm-bytes
              (when argument-usages
@@ -10601,12 +10873,14 @@ the named-entry format for hosts that translate individual Wasm workers."
                    (wasm-type :i32) (wasm-byte 0) (wasm-integer (second usage)) (wasm-byte #x0b)))))
              (wasm-section 7 (with-wasm-bytes
                (wasm-u32 (+ (if entries (length entries) 1) (length direct-exports)
-                            (length argument-usages)))
+                            (length argument-usages) (length scalar)))
                (if entries
                    (loop for entry in entries for index from 0 do
                      (wasm-name (format nil "entry~D" index)) (wasm-byte 0)
                      (wasm-u32 (+ offset (gethash entry *native-function-indices*))))
                    (progn (wasm-name "entry") (wasm-byte 0) (wasm-u32 offset)))
+               (dolist (entry scalar)
+                 (wasm-name (car entry)) (wasm-byte 0) (wasm-u32 (cdr entry)))
                (dolist (entry direct-exports)
                  (wasm-name (first entry)) (wasm-byte 0)
                  (wasm-u32 (+ offset (gethash (second entry) *native-function-indices*))))
@@ -10626,8 +10900,10 @@ the named-entry format for hosts that translate individual Wasm workers."
            (compact
              (with-wasm-bytes
                (wasm-section 7 (with-wasm-bytes
-                 (wasm-u32 1)
-                 (wasm-name "entries") (wasm-byte 1) (wasm-u32 0)))
+                 (wasm-u32 (1+ (length scalar)))
+                 (wasm-name "entries") (wasm-byte 1) (wasm-u32 0)
+                 (dolist (entry scalar)
+                   (wasm-name (car entry)) (wasm-byte 0) (wasm-u32 (cdr entry)))))
                (wasm-section 9 (with-wasm-bytes
                  (wasm-u32 (if references 2 1))
                  (wasm-u32 0) (wasm-byte #x41) (wasm-s32 0) (wasm-byte #x0b) (wasm-u32 size)
@@ -10955,9 +11231,11 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-boxed-result-workers* (make-hash-table :test 'eq))
          (*wasm-local-call-functions* nil)
          (*wasm-scoped-call-functions* nil)
+         (scalar (multiple-value-list (native-scalar-workers *native-functions*)))
+         (*wasm-scalar-entries* (first scalar)) (*wasm-scalar-origins* (second scalar))
          (direct (multiple-value-list (native-direct-workers *native-functions*)))
          (*wasm-direct-workers* (first direct)) (*wasm-worker-origins* (second direct))
-         (*native-functions* (append *native-functions* (third direct)))
+         (*native-functions* (append *native-functions* (third direct) (third scalar)))
          (*native-function-indices* (native-function-indices *native-functions*))
          (*native-imports* *native-imports*)
          (*native-import-layout* (native-import-layout))
@@ -10966,7 +11244,9 @@ the named-entry format for hosts that translate individual Wasm workers."
              (svref *native-import-layout* 2)
              (mapcar (lambda (function)
                        (let ((source (gethash function *wasm-worker-origins*)))
-                         (if source (+ 3 (* 2 (native-worker-width (native-fixed-arity source)))) 5)))
+                         (cond (source (+ 3 (* 2 (native-worker-width (native-fixed-arity source)))))
+                               ((gethash function *wasm-scalar-origins*) (+ 1 (* 2 (+ 2 +native-scalar-width+))))
+                               (t 5))))
                      *native-functions*)))
          (*wasm-function-relocations* (make-hash-table :test 'eq))
          (*wasm-import-counts* (make-hash-table :test 'equal))
@@ -11107,6 +11387,9 @@ the named-entry format for hosts that translate individual Wasm workers."
            (maphash (lambda (worker source) (declare (ignore source))
              (let ((index (gethash worker *native-function-indices*)))
                (when index (setf (aref body-types index) (native-result-signature worker))))) *wasm-worker-origins*)
+           (maphash (lambda (worker source) (declare (ignore source))
+             (let ((index (gethash worker *native-function-indices*)))
+               (when index (setf (aref body-types index) (native-result-signature worker))))) *wasm-scalar-origins*)
            (with-wasm-bytes
            (dolist (byte '(0 97 115 109 1 0 0 0)) (wasm-byte byte))
            (wasm-section 1 (with-wasm-bytes

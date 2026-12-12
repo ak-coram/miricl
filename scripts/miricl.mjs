@@ -1025,15 +1025,49 @@ S(ae,"captureCore");function H(w,t){const e=WebAssembly.Module.customSections(w,
   return 0;
 },E=new Set,T=new Set;if(t){let y=t.count;for(const I of t.descriptors)I&&(A(g[y],(I&31)-1)&&T.add(y),y++)}else for(const[y,I]of l){const f=/^direct-entry(?:[0-9]+)?-([0-9]|1[0-6])$/.exec(y);f&&A(I,Number(f[1]))&&E.add(y)}
 const projections = new Map();
+const scalarPackets = new Map();
 for (let worker = 0; worker < m.length && e > 0; worker++) {
   const signature = a[k[worker]];
+  if (x(signature, 2)) {
+    // The packet entry must forward its actual owner and packet to this
+    // particular worker, with the sentinel count and all padding intact.
+    const body = r(m[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
+    if (m[worker].length > prefix.length && prefix.every((b, j) => m[worker][j] === b)) {
+      body.take(prefix.length);
+      const target = body.word();
+      if (body.byte() === 11 && body.position === body.bytes.length && m[target - d.length]) {
+        const mask = scalarDiscardCounts(r(m[target - d.length]), d);
+        if (mask) scalarPackets.set(d.length + worker, {target, mask});
+      }
+    }
+  }
   const width = x(signature, 5) ? 4 : x(signature, 17) ? 16 : 0;
   if (!width) continue;
   const index = d.length + worker, origin = A(index, width);
   if (origin) projections.set(index, {width, origin});
 }
-return {named:E,compact:T,projections,functionExports:l}}catch{return null}}S(ce,"nativeDirectProofs");function V(w,t,e,s){if(!w)return null;const r=t.exports.entries;if(!(r instanceof WebAssembly.Table)||r.length!==w.size)throw new Error("Invalid native entry metadata: exported table does not match its layout.");const i=[],n=[],signatures=w.descriptors.filter(a=>a).map(a=>(a&31)<=5?1:2);for(let a=0;a<r.length;a++){const d=r.get(a);if(typeof d!="function"||!e["native-entry-valid"](d,a<w.count?0:signatures[a-w.count]))throw new Error(`Invalid native entry metadata: entry ${a} has the wrong function signature.`);i.push(d)}let o=w.count;for(const a of w.descriptors)n.push(a?{certified:s?.compact.has(o)??!1,entry:i[o++],arity:(a&31)-1,usage:a>>>5?(a>>>5)-1:void 0}:null);return{functions:i.slice(0,w.count),direct:n}}S(V,"bindCompactNativeEntries");
+return {named:E,compact:T,projections,scalarPackets,functionExports:l}}catch{return null}}S(ce,"nativeDirectProofs");function V(w,t,e,s){if(!w)return null;const r=t.exports.entries;if(!(r instanceof WebAssembly.Table)||r.length!==w.size)throw new Error("Invalid native entry metadata: exported table does not match its layout.");const i=[],n=[],signatures=w.descriptors.filter(a=>a).map(a=>(a&31)<=5?1:2);for(let a=0;a<r.length;a++){const d=r.get(a);if(typeof d!="function"||!e["native-entry-valid"](d,a<w.count?0:signatures[a-w.count]))throw new Error(`Invalid native entry metadata: entry ${a} has the wrong function signature.`);i.push(d)}let o=w.count;for(const a of w.descriptors)n.push(a?{certified:s?.compact.has(o)??!1,entry:i[o++],arity:(a&31)-1,usage:a>>>5?(a>>>5)-1:void 0}:null);return{functions:i.slice(0,w.count),direct:n}}S(V,"bindCompactNativeEntries");
 const projectionAuthorities = new WeakMap();
+const scalarPacketAuthorities = new WeakMap();
+function scalarDiscardCounts(reader, imports) {
+  for (let groups = reader.word(); groups--; ) {
+    if (groups > 31) return 0;
+    reader.word();
+    if (![127,126,125,124,111,109].includes(reader.byte())) return 0;
+  }
+  // No instruction may use or copy any operand before checked ingress.
+  // After the store, arbitrary subsequent code can see only its result.
+  for (let slot = 1; slot <= 6; slot++)
+    if (reader.byte() !== 32 || reader.word() !== slot) return 0;
+  if (reader.byte() !== 65) return 0;
+  const mode = reader.word();
+  if (mode < 8 || mode > 509 || reader.byte() !== 16) return 0;
+  const check = imports[reader.word()];
+  if (check?.module !== 'm' || check.name !== 'scalar-ingress' ||
+      ![33,34].includes(reader.byte()) || reader.word() !== 2) return 0;
+  const start = mode & 7;
+  return ((2 ** (start + 1) - 1) | (1 << (start + 2))) & (mode >>> 3) & 62;
+}
 const projectionBridge = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,112,127,1,127,2,16,1,4,104,111,115,116,7,115,101,114,118,105,99,101,0,0,7,11,1,7,115,101,114,118,105,99,101,0,0]));
 const arityBridge = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,5,112,112,111,127,127,1,111,2,16,1,4,104,111,115,116,7,115,101,114,118,105,99,101,0,0,7,11,1,7,115,101,114,118,105,99,101,0,0]));
 function attachRoot(vm, fn, entry, arity, usage, certified) {
@@ -1044,6 +1078,36 @@ function attachRoot(vm, fn, entry, arity, usage, certified) {
   }
   const attached = vm[certified ? "core-native-attach-certified-root" : "native-attach-direct-root"](fn, entry, arity);
   return certified && typeof usage === "number" ? vm["native-set-argument-usage"](attached, usage) : attached;
+}
+const scalarOwnerBridge = new WebAssembly.Module(new Uint8Array([
+  0,97,115,109,1,0,0,0,1,7,1,96,2,111,127,1,127,
+  2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0,
+]));
+function bindScalarOwners(vm) {
+  const table = vm['core-scalar-services'];
+  if (!table) return;
+  const owners = new WeakSet();
+  table.set(0, new WebAssembly.Instance(scalarOwnerBridge, {host:{service(fn, install) {
+    if (install) owners.add(fn);
+    return owners.has(fn) ? 1 : 0;
+  }}}).exports.service);
+  const packets = new WeakMap();
+  scalarPacketAuthorities.set(vm, packets);
+  const bridge = new WebAssembly.Module(new Uint8Array([
+    0,97,115,109,1,0,0,0,1,7,1,96,2,112,112,1,127,
+    2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0,
+  ]));
+  table.set(1, new WebAssembly.Instance(bridge, {host:{service(packet, worker) {
+    const proof = packets.get(packet);
+    return proof?.worker === worker ? proof.mask : 0;
+  }}}).exports.service);
+}
+function attachScalarRoot(vm, fn, loaded, entryName) {
+  const worker = loaded.instance.exports[`scalar-${entryName}`];
+  if (worker === undefined) return fn;
+  if (typeof worker !== 'function' || !vm['native-entry-valid'](worker, 4))
+    throw new Error(`Invalid scalar signature for ${entryName}.`);
+  return vm['core-native-attach-scalar-root'](fn, worker);
 }
 function bindArityDescriptors(vm) {
   const table = vm['core-arity-services'];
@@ -1187,8 +1251,11 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
   const proofs = ce(bytes, compact);
   const known = projectionAuthorities.get(vm);
   const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
+  const packets = scalarPacketAuthorities.get(vm);
+  const scalars = packets && imports.m['scalar-ingress'] === vm['native-scalar-ingress'] && proofs?.scalarPackets;
   const targets = new Set(requested);
   if (candidates) for (const index of candidates.keys()) targets.add(index);
+  if (scalars) for (const [packet, {target}] of scalars) { targets.add(packet); targets.add(target); }
   const names = new Map(), missing = new Set();
   if (targets.size) {
     for (const [name, index] of proofs?.functionExports ?? []) {
@@ -1210,6 +1277,8 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
   const instance = instantiateNative(module, bytes, vm, imports);
   const entry = index => instance.exports[names.get(index)];
   if (candidates) for (const [index, proof] of candidates) known.set(entry(index), proof);
+  if (scalars) for (const [packet, {target, mask}] of scalars)
+    packets.set(entry(packet), {worker:entry(target), mask});
   const entries = V(compact, instance, vm, requested ? null : proofs);
   const bindings = requested && new Map([...requested].map(index => [index, entry(index)]));
   return {instance, entries, proofs, bindings};
@@ -1856,7 +1925,7 @@ if (imageBase && this.vm["core-object-type"]) {
   this.imageBase = imageBase;
   this.#nameRecords = nameRecords;
 }
-this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindArityDescriptors(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(E,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return h}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return h}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
+this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(E,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
 if(e?.dev)try{await a.connectDevelopment(e.dev)}catch(error){a.close();throw error}
 if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}async connectDevelopment(options = true) {
   if (this.dev && !this.dev.closed) throw new Error("Development REPL already connected.");

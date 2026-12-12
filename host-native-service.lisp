@@ -283,6 +283,8 @@
              (entries (host-native-module-entries compiled))
              (count (length (host-native-module-descriptors compiled)))
              (entry-name (if (minusp index) "entry" (format nil "entry~D" index)))
+             (scalar-name (concatenate 'string "scalar-" entry-name))
+             (scalar-export (assoc scalar-name (host-native-module-exports compiled) :test #'string=))
              (entry (if entries
                         (progn (unless (< -1 index count) (host-native-fail "entry index exceeds table bounds"))
                                (aref entries index))
@@ -295,12 +297,21 @@
                (multiple-value-bind (direct arity usage owned)
                    (host-native-direct-entry interpreter compiled index entry-name)
                  (unwind-protect
-                      (if direct
+                      (cond
+                        ((and direct scalar-export) (host-native-fail "conflicting scalar and fixed entry for ~A" entry-name))
+                        (direct
                           (with-host-native-results (attached interpreter
                               (if usage "core-attach-direct-root-usage" "native-attach-direct-root")
                               (list* function direct (cons 0 arity) (when usage (list (cons 0 usage)))) 1)
-                            (wt::wasmtime-val-clone attached results))
-                          (wt::wasmtime-val-clone function results))
+                            (wt::wasmtime-val-clone attached results)))
+                        (scalar-export
+                          (let ((scalar (host-native-module-entry interpreter compiled scalar-name 4)))
+                            (unwind-protect
+                                 (with-host-native-results (attached interpreter "core-native-attach-scalar-root"
+                                     (list function scalar) 1)
+                                   (wt::wasmtime-val-clone attached results))
+                              (host-native-free scalar))))
+                        (t (wt::wasmtime-val-clone function results)))
                    (when owned (host-native-free direct))))
                (wt:write-value (host-native-value results 1) 0 0))
           (unless entries (host-native-free entry)))))))

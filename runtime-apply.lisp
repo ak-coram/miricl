@@ -239,7 +239,8 @@
     (br_if $ordinary (i32.eqz (ref.test (ref $native-function) (local.get $name))))
     (br_if $ordinary (ref.test (ref $native-debug-function) (local.get $name)))
     (local.set $function (ref.cast (ref $native-function) (local.get $name)))
-    (br_if $ordinary (ref.is_null (struct.get $native-function $direct (local.get $function))))
+    (br_if $ordinary (i32.and (ref.is_null (struct.get $native-function $direct (local.get $function)))
+      (i32.eqz (ref.test (ref $native-scalar-function) (local.get $function)))))
     (if (ref.test (ref $objects) (local.get $args))
       (then
         (local.set $data (ref.cast (ref $objects) (local.get $args)))
@@ -263,6 +264,15 @@
           (else (if (i32.eq (local.get $index) (i32.const 2)) (then (local.set $c (local.get $item)))
             (else (local.set $d (local.get $item))))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $extract)))
+    (if (ref.test (ref $native-scalar-function) (local.get $function))
+      (then
+        (br_if $ordinary (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $function)))))
+        (br_if $ordinary (i32.eqz (call $native-scalar-owner-p
+          (ref.cast (ref $native-scalar-function) (local.get $function)))))
+        (return (ref.cast (ref null eq) (any.convert_extern
+          (call $native-scalar-apply-ready (ref.cast (ref $native-scalar-function) (local.get $function))
+            (local.get $index) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+            (ref.null eq) (i32.const 0)))))))
     (br_if $ordinary (f64.ne (struct.get $obj $f (local.get $function))
       (f64.convert_i32_u (i32.add (local.get $index) (i32.const 2)))))
     ;; No callback or poll separates extraction, current-entry admission and
@@ -290,6 +300,35 @@
         (br_if $ordinary-spine (ref.is_null (local.get $data)))
         (local.set $args (local.get $data)))))
   #@(return_call $apply0-ready (local.get $name) (local.get $args)))
+
+(define-runtime-function $native-short-apply-tail-p (($tail :nullable-object)) (i32)
+  (:locals ($count i32) ($cell (ref $cons)))
+  #@(block $miss (loop $next
+    (if (ref.is_null (local.get $tail)) (then (return (i32.const 1))))
+    (br_if $miss (i32.eq (local.get $count) (i32.const 5)))
+    (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+    (local.set $cell (ref.cast (ref $cons) (local.get $tail)))
+    (br_if $miss (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
+    (local.set $tail (struct.get $cons $cdr (local.get $cell)))
+    (local.set $count (i32.add (local.get $count) (i32.const 1)))
+    (br $next)))
+  #@(i32.const 0))
+
+(define-runtime-function $native-prefixed-apply-ready
+    (($name :nullable-object) ($target :nullable-object) ($first :nullable-object) ($second :nullable-object)
+     ($tail :nullable-object) ($two i32)) (externref)
+  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
+           ($handlers :nullable-object) ($restarts :nullable-object)
+           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
+           ($backtrace-frame :nullable-object) ($result :nullable-object))
+  ;; The fixed caller owns P1 and the nonservicing P2. Retain the shared
+  ;; final spine for P3 and all subsequent observations by the callee.
+  #@(drop ,(wat-apply-frame #@(call $apply (local.get $target)
+    (call $cons (local.get $first) (if (result (ref null eq)) (local.get $two)
+      (then (call $cons (local.get $second) (local.get $tail))) (else (local.get $tail)))))))
+  #@(call $clear-values)
+  #@(extern.convert_any (local.get $result)))
 
 ;; No-prefix APPLY has two existing transport observations: fixed CALL2 shares
 ;; its public tail and supplies P1; generic packet calls snapshot it without P1.
@@ -470,8 +509,13 @@
   #@(if (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'apply))))
     (then
       (call $native-check-arguments (extern.convert_any (local.get $args)) (i32.const 2) (i32.const -1))
-      (return_call $apply (call $native-packet-ref-cl (local.get $args) (call $int (i32.const 0)))
-        (call $native-spread-arguments (local.get $args)))))
+      (local.set $a (call $native-packet-ref-cl (local.get $args) (call $int (i32.const 0))))
+      (local.set $b (call $native-spread-arguments (local.get $args)))
+      ;; Raw outer packets have already captured every final-spine slot.
+      ;; A list splice shares its public tail and keeps the ordinary binder.
+      (if (i32.and (ref.test (ref $objects) (local.get $b)) (ref.test (ref $native-scalar-function) (local.get $a)))
+        (then (return_call $native-apply-list-selected (local.get $a) (local.get $b))))
+      (return_call $apply (local.get $a) (local.get $b))))
   ;; HIR argument binders accept owned raw packets as well as Lisp lists.
   ;; APPLY0 has validated every raw slot before its checkpoint, independently
   ;; of whether the public HIR body contains CHECK-ARGUMENTS. A shared cons
@@ -824,4 +868,5 @@
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
+  ($native-short-apply-tail-p) ($native-prefixed-apply-ready)
   ($array-packet-result) ($apply1))

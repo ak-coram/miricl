@@ -18,5 +18,62 @@
 
 (defun later-index (pool) (position :later pool))
 
+(defun test-entry (lambda-form)
+  (multiple-value-bind (bytes literals)
+      (miricl-compiler:emit-native-module (miricl-compiler:compile-to-hir lambda-form))
+    (cons (miricl-compiler::compiler-primitive 17 bytes literals nil) bytes)))
+
+(defun optional-entry ()
+  (test-entry '(lambda (x &optional (y x)) y)))
+
+(defun discarded-entry ()
+  (test-entry '(lambda (context first second &key (step first))
+                 (declare (ignore context second)) step)))
+
+(defun captured-entry ()
+  (test-entry '(lambda (context first second &key step)
+                 (declare (ignore first second step)) (lambda () context))))
+
 (js:define-import change-key ("soundness-live-key" "change") () :void)
 (defun change-key-default () (change-key) 11)
+
+(defun check-final-descriptor ()
+  (multiple-value-bind (bytes literals)
+      (miricl-compiler:emit-native-module
+       (miricl-compiler:compile-to-hir
+        '(lambda (hook &key (later (funcall hook :default) supplied)
+                           &aux (ignored (funcall hook :aux)))
+           (declare (ignore ignored))
+           (list later supplied))))
+    ;; Give this instance a fresh descriptor so the hook can mutate its CAR or
+    ;; CDR without modifying a source literal. The separate key slot stays live.
+    (let* ((pool (copy-seq literals))
+           (names (list :later))
+           (index (position '(:later) pool :test #'equal))
+           (events nil))
+      (assert index)
+      (setf (aref pool index) names)
+      (let ((fn (miricl-compiler::compiler-primitive 17 bytes pool nil)))
+        (flet ((run (mutation supplied)
+                 (let ((hook (lambda (phase)
+                               (push phase events)
+                               (when (eq phase :aux) (funcall mutation))
+                               37)))
+                   (if supplied (funcall fn hook :later nil) (funcall fn hook))))
+               (keep () nil))
+          (dolist (supplied '(t nil))
+            (setq events nil)
+            (assert
+             (handler-case
+                 (progn (run (lambda ()
+                               (if supplied (rplaca names :other) (rplacd names names)))
+                             supplied)
+                        nil)
+               (error () t)))
+            (assert (equal events (if supplied '(:aux) '(:aux :default))))
+            (rplaca names :later)
+            (rplacd names nil)
+            (setq events nil)
+            (assert (equal (run #'keep supplied) (if supplied '(nil t) '(37 nil))))
+            (assert (equal events (if supplied '(:aux) '(:aux :default)))))))))
+  t)

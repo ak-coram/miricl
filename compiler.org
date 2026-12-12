@@ -741,12 +741,41 @@ variables use the presence check and conditional initializer. Native
 packet ingress checks representation, bounds and elements,
 and snapshots mutable storage before defaults or callbacks. Ordinary
 native packet adapters reuse that private checked snapshot at the
-application entry. For small =&key= binders, the entry indexes up to four
-complete keyword pairs by symbol identity hash. A lookup reads its key
-literal at the original binding step and compares the indexed name by EQ.
-Collisions and shared argument containers use the ordinary lookup. The
-first matching pair supplies the value, and final keyword validation
-still follows the initializers.
+application entry. Each keyword binding reads its current expected symbol
+and uses the leftmost complete pair with an EQ name. When its presence
+test branches directly to the matching value read, the private packet
+binder retains that pair's position. A shared list or vector keeps both
+live observations, including any traversal checkpoints. Repeated
+independent lookups can index up to four complete private pairs by
+symbol identity hash and check the indexed name. Collisions use the
+ordinary lookup. Final keyword validation follows the initializers.
+
+Ordinary native functions with variable arity and at most five required
+parameters can expose a scalar entry. The entry receives an argument count
+and five checked references. The count distinguishes an omitted argument
+from a supplied NIL. A packet adapter reaches the same function body with
+the original container. Each binder operation selects its representation
+at the original observation, so defaults can still affect later reads of
+a shared spine or the closure's keyword literals. A scalar keyword suffix
+of zero or one pair needs no packet. Its lookup checks the expected
+symbol and the scalar operands together. On the true edge of a matching
+optional or keyword presence test, the binder can read the supplied
+scalar slot directly. The edge must have a single predecessor and reach
+the value read without an intervening operation, callback or poll. Longer
+or odd keyword suffixes enter the general binder in a private packet
+before the first initializer. A materialized scalar rest
+binding contains exactly the supplied suffix. Debugger entries at DEBUG 2
+and above and the bootstrap compiler retain the packet binder.
+
+The scalar ingress helper validates each physical operand. For admitted
+counts, it can replace the first operand with NIL when no live positional,
+rest or keyword binding reads it. It keeps the original operand in the
+packet binder. The native loader checks the final worker instructions for
+the trusted ingress call and overwrite, and the packet entry for exact
+forwarding to that worker. The runtime binds the resulting count mask to
+the installed closure's immutable pair of entries. A generic method call
+can omit its private lexical context only for counts certified by that
+pair. Saved images carry the ordinary function and packet entry.
 
 Cons spines keep their sharing and use the checked
 list walker to validate every argument value and any private dotted
@@ -772,12 +801,12 @@ from the values it already bound. Both paths retain the operand effects,
 ordinary target lookup, call checkpoints and multiple-value return.
 
 Ordinary HIR, native method binders and generic effective adapters share
-the packet keyword validator. A bounded, nonpolling check admits a short
-proper descriptor of symbolic names, then validates every name and value
-in a short packet suffix. The same check handles an empty suffix after
-the descriptor has been validated. It compares names by identity and
-honors the first supplied allowance. Keyword lookup still binds the
-leftmost matching value. For wider descriptors, the proper-list and symbol
+the packet keyword validator. A bounded, nonpolling check validates the
+actual pairs and records which names still require a match. One traversal
+of the current descriptor checks its entire structure and resolves those
+names by identity. This also checks the descriptor for an empty suffix
+and when the first supplied allowance suppresses unknown-name errors.
+For wider descriptors, the proper-list and symbol
 checks resume at the first unread cell. A malformed prefix restarts validation
 at the descriptor root to preserve error precedence. Wider descriptors retain
 native acceptance for empty suffixes and eligible single pairs. Wider suffixes
@@ -1004,6 +1033,12 @@ iterations. A boxed observation materializes a Lisp integer, using an
 immediate when the value fits and a heap fixnum otherwise. Internal
 operations that require the heap representation retain their applicable
 lowering.
+When an exact arithmetic result crosses an ordinary Lisp object boundary,
+the compiler constructs an immediate directly if its signed result width
+fits i31. Wider raw results use the shared conversion that tests the full
+i64 value before selecting an immediate or a heap fixnum. This conversion
+acts on computed bits. An existing integer object still requires a physical
+representation check before extraction.
 Speed-oriented policy can also select guarded arithmetic or tiered storage
 for some private counters. The ordinary numeric path handles unsupported
 representations and overflow. Broad REAL declarations establish no
@@ -2384,18 +2419,21 @@ specializers. Identity, scalar integers, characters and floating-point
 values can use the callback-free test. Comparisons requiring arithmetic
 outside that proof keep ordinary dispatch. Long final scans check
 scheduler credit and abandon the speculative result if service may run
-Lisp. The complete-profile route checks arity and passes the effective
-function one ordinary Lisp list containing every argument. A changed
-discriminator can take over on a miss.
+Lisp. The complete-profile route checks arity and retains every argument
+for effective method invocation. A changed discriminator can take over on a
+miss.
 
-For a single constrained argument, the runtime reads an instance's class
-directly or resolves the built-in class from its representation. When
-the scheduler establishes that the hash entry checkpoint cannot run
-Lisp, a bounded EQ hit can carry this class observation back to the
-selector. The owner and history checks made before the lookup still
-hold through that interval. The selector checks
-the current discriminator, protocol eligibility, plan epoch and target
-before invoking it.
+For class-only dispatch with up to four required arguments, the selector
+resolves the class of each constrained operand once. These observations
+can confirm a recent plan or select a row from the live table. For a
+multi-class key the selector computes the ordinary EQUAL placement hash directly
+from the classes and compares each identity with the stored key. A hit
+allocates no temporary key list. The same observations check the public
+row key and any private plan within the bounded interval protected by
+scheduler credit. Both scalar callers and callers with a checked argument
+packet use this lookup. An active migration or a longer collision chain
+uses the full table reader. The selector checks the current discriminator,
+protocol eligibility, plan epoch and target before invocation.
 
 For a single constrained instance argument, each generic function can
 remember the physical key offset of a completed EQ lookup. Fixed callers
@@ -2424,11 +2462,33 @@ function. When the selected function is a runtime property reader or
 slot accessor of matching arity, the caller passes its checked operands
 directly to the same property or slot operation as the public adapter.
 The effective call retains its application frame and dynamic cleanup.
-Other effective functions receive their public argument list. For a short variable lambda list, a bounded walk
-checks the supplied argument count against the current required,
-optional, rest and keyword parameters.
-The effective function receives the complete argument list and performs
-its ordinary keyword checks. Longer lists use the ordinary arity checker.
+Custom effective functions receive their public argument list. Standard
+primary, combination and keyword adapters can consume the complete checked
+packet directly. A native method with up to four public arguments can
+receive those operands and its lexical method context in scalar slots.
+The checked packet remains available to methods with larger argument lists.
+
+On a short variable-arity call, a recent hash hit can establish a private
+plan for standard unqualified primary methods. The runtime verifies the
+method order and continuations against the current generic function. It
+checks the keyword start position, accepted keyword names and permission
+for other keys against the generic function and all applicable methods.
+A hit still checks the actual argument count and supplied keys. The
+selected method performs its ordinary binding and evaluates its defaults.
+Only a verified executable worker that ignores its context at the supplied
+arity can omit it. Other workers receive the original arguments, method
+and continuation, including for a lexical next-method call that escapes.
+
+The private plan belongs to a specific generic function, table and row.
+The runtime checks its registration, live method function, native entry,
+epochs and dispatch protocol at invocation. A bounded array holds recent
+registrations. When the adapter provides weak identity membership, a
+displaced plan can recover its registration on its next use while its
+owner still retains it. A recent lookup can reuse its
+key projection while the table roots and mutation version remain current
+and the actual classes and positive EQL specializers still match. When a
+checkpoint can run Lisp, live dispatch repeats selection. Larger or
+unsupported cases use the checked public operation.
 
 A positive EQL specializer can identify a method before the first call
 with its literal. Reusing an effective method from the definition alone

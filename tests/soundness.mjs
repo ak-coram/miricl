@@ -2996,7 +2996,36 @@ try {
     await vm.mountFile('/soundness-keyword-observations.lisp',
       await fs.readFile(new URL('./soundness-keyword-observations.lisp', import.meta.url), 'utf8'));
     check('(load "/soundness-keyword-observations.lisp")');
+    check('(soundness-keyword-observations::check-final-descriptor)');
     const fixture = name => packetFunction("#'soundness-keyword-observations::" + name);
+    // Exercise the generated raw entry with its real owner. Unused scalar
+    // padding must reject private GC objects before they can become bindings.
+    const optional = vm.vm['native-call0'](fixture('optional-entry'));
+    const [, owner, bytes] = coreFields(optional).values;
+    const scalar = vm.nativeModules.get(bytes).instance.exports['scalar-entry'];
+    const slots = Array(scalar.length - 2).fill(null);
+    slots[0] = elements[0];
+    for (let i = 0; i < slots.length; i++)
+      rejectPacketOperation(() => scalar(owner, 1, ...slots.with(i, packets.empty())));
+    rejectPacketOperation(() => scalar(owner, slots.length + 1, ...slots));
+    assert.equal(scalar(owner, 1, ...slots), elements[0]);
+    assert.equal(scalar(owner, 2, ...slots), null);
+    const scalarPair = name => {
+      const result = vm.vm['native-call0'](fixture(name));
+      const [, fn, code] = coreFields(result).values;
+      const entries = vm.nativeModules.get(code).instance.exports;
+      return {fn, packet:entries.entry, worker:entries['scalar-entry']};
+    };
+    const unused = scalarPair('discarded-entry'), captured = scalarPair('captured-entry');
+    const counts = vm.vm['core-scalar-services'].get(1);
+    assert.equal(counts(unused.packet, unused.worker), (1 << 3) | (1 << 5));
+    assert.equal(counts(captured.packet, captured.worker), 0);
+    assert.equal(counts(captured.packet, unused.worker), 0);
+    assert.equal(counts(unused.packet, captured.worker), 0);
+    rejectPacketOperation(() => unused.worker(unused.fn, 3, packets.empty(), 17, 19, null, null));
+    assert.equal(unused.worker(unused.fn, 3, elements[0], 17, 19, null, null), 17);
+    const callback = captured.worker(captured.fn, 3, elements[0], 17, 19, null, null);
+    assert.equal(vm.vm['native-call0'](callback), elements[0]);
     const early = vm.vm['native-call0'](fixture('early-worker'));
     const entry = packetEntry(early);
     const emptyPool = vm.vm['native-make-vector-inline'](0, null);
@@ -3478,9 +3507,12 @@ try {
   for (const number of [-1073741825n, -1n, 0n, 5n, 9n, 10n, 1073741823n, 1073741824n]) {
     const expected = number >= 0n && number < 10n ? number + 1n : number;
     for (const value of [vm.vm['native-int64'](number), boxedInteger(number)]) {
+      // Exercise range-based arithmetic with an actual heap operand, even
+      // for small values. A newly computed result can use either scalar tier.
+      assert.equal(typeof value, 'object');
       const result = vm.vm['native-call1'](narrowedInteger, value);
       assert.equal(vm.javascript.integer(result), expected);
-      if (number >= 0n && number < 10n) wideInteger(result, expected);
+      assert.equal(vm.javascript.integer(value), number);
     }
   }
   const provenInteger = packetFunction(`(compile-native '(lambda (x)
