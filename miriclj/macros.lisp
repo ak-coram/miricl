@@ -155,7 +155,8 @@
           (lambda ()
             (let ((callable (lower-fn form cases environment)))
               (predeclare-var qualified)
-              (named-hir 'define-var (constant-hir qualified) (constant-hir meta) callable (constant-hir t)))))))))
+              (named-hir 'define-var (constant-hir qualified)
+                         (lower-definition-metadata form meta environment t) callable (constant-hir t)))))))))
 
 (defun install-frontend-macro (name operator)
   (install-qualified-var (qualified-name "clojure.core" name)

@@ -79,6 +79,11 @@
 (define-primitive-array "char-array" (unsigned-byte 16))
 (define-primitive-array "boolean-array" bit)
 
+(defcore "bytes" (1 1) (value)
+  (cond ((clj-nil-p value) nil)
+        ((and (vectorp value) (equal (array-element-type value) '(signed-byte 8))) value)
+        (t (raise-clj :type "Expected a byte array"))))
+
 (defun checked-reference-element (component value)
   (unless (or (clj-nil-p value) (builtin-instance-p component value))
     (raise-clj :type "Array element is incompatible with ~A" component))

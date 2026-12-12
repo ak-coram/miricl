@@ -279,9 +279,23 @@
                (identical? ns (find-ns (ns-name ns)))
                (identical? v (ns-resolve ns 'eval-name)) (:name (meta v))
                (:macro (meta #'expansion-a))])" "[true true true true eval-name true]")
+    (check "(let [outer *ns* inner (create-ns 'language.resolve-inner)
+                  v (intern inner 'only-in-inner 73)]
+              [(binding [*ns* inner]
+                 [(identical? inner *ns*) (identical? v (resolve 'only-in-inner))
+                  (eval 'only-in-inner)])
+               (identical? outer *ns*) (nil? (resolve 'only-in-inner))])"
+           "[[true true 73] true true]")
     (check "(let [f (fn [x & xs] [x (first xs)]) g (with-meta f {:tag :test})]
               [(nil? (meta f)) (:tag (meta g)) (apply g (range)) (fn? g)
                ((with-meta inc {}) 2)])" "[true :test [0 1] true 3]")
+    (check "(let [visits (atom 0)
+                  v (defn sample {:label (do (swap! visits inc) :first)
+                                  :test (fn [] (swap! visits inc))}
+                      [x] x)]
+              [(:label (meta v)) @visits (test v) @visits
+               (= '([x]) (:arglists (meta v))) (test #'inc)])"
+           "[:first 1 :ok 2 true :no-test]")
     (reject "(eval '(let [42 1] 0))")
     (reject "(let [only-local 1] (eval 'only-local))")
     (evaluate "(defmacro stable-expansion [] '(stable-expansion))

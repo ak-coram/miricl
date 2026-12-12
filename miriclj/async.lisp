@@ -17,6 +17,26 @@
   #+sbcl (sb-thread:signal-semaphore waiter)
   #-sbcl (miricl-threads:signal-semaphore waiter))
 
+(defvar *monitor-registry-state* (make-reference-state))
+(defvar *active-monitors* nil)
+
+(defun invoke-with-monitor (object thunk)
+  (unless object (raise-clj :type "Cannot lock nil"))
+  ;; Each holder or waiter keeps the monitor live until it leaves. Register
+  ;; before waiting so overlapping calls always select the same recursive lock.
+  (let ((entry (cons object nil)))
+    (unwind-protect
+         (progn
+           (with-reference-lock (*monitor-registry-state*)
+             (setf (cdr entry) (or (cdr (assoc object *active-monitors* :test #'identical-value-p))
+                                   (make-reference-state)))
+             (push entry *active-monitors*))
+           (with-reference-lock ((cdr entry)) (invoke-value-0 thunk)))
+      (with-reference-lock (*monitor-registry-state*)
+        (setf *active-monitors* (delete entry *active-monitors* :test #'eq))))))
+
+(install-var "miriclj.internal" "invoke-with-monitor" #'invoke-with-monitor)
+
 (defstruct (clj-delay (:constructor new-delay (thunk)))
   thunk value failure (state (make-reference-state)))
 

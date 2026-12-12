@@ -150,7 +150,7 @@
   (let ((var (gensym)))
     `(let* ((,var ,form)
             (bindings *var-bindings*)
-            ;; An ordinary submission has a single binding for *assert*.
+            ;; Check the most recent binding before searching the rest.
             (binding (when bindings
                        (let ((first (car bindings)))
                          (if (eq ,var (car first)) first
@@ -178,6 +178,10 @@
   (if (clj-namespace-p designator) designator
       (let ((name (require-symbol-text designator)))
         (or (gethash name *namespaces*) (raise-clj :resolution "No such namespace ~A" name)))))
+
+(defun namespace-binding-name (value)
+  (unless (clj-namespace-p value) (raise-clj :type "Expected a namespace for *ns*"))
+  (named-value-text (clj-namespace-name value)))
 
 (defcore "find-ns" (1 1) (name) (gethash (require-symbol-text name) *namespaces*))
 (defcore "create-ns" (1 1) (name) (intern-namespace (require-symbol-text name)))
@@ -230,6 +234,8 @@
     (unless binding (raise-clj :state "No thread binding for ~A" (clj-var-qualified-name var)))
     (when (member binding *conveyed-bindings* :test #'eq)
       (raise-clj :state "Cannot set ~A from a different thread" (clj-var-qualified-name var)))
+    (when (eq var (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
+      (setf *current-namespace* (namespace-binding-name value)))
     (setf (cdr binding) value)))
 
 (defcore-forward "var-set" (2 2) set-bound-var)
@@ -247,7 +253,11 @@
       (unless (clj-var-dynamic-p var)
         (raise-clj :state "Cannot dynamically bind non-dynamic Var ~A" (clj-var-qualified-name var)))
       (validate-reference (reference-state-validator (clj-var-state var)) (cdr pair))))
-  (let ((*var-bindings* (append pairs *var-bindings*))) (invoke-value-0 thunk)))
+  (let ((*var-bindings* (append pairs *var-bindings*))
+        (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
+    (if ns
+        (let ((*current-namespace* (namespace-binding-name (cdr ns)))) (invoke-value-0 thunk))
+        (invoke-value-0 thunk))))
 
 (defun invoke-with-bindings (map thunk)
   (call-with-var-bindings (binding-pairs map) thunk))
@@ -762,7 +772,9 @@
 
 (defun enter-namespace (namespace aliases refers meta)
   (let ((owner (intern-namespace namespace)))
-    (when meta (setf (clj-namespace-meta owner) meta)))
+    (when meta (setf (clj-namespace-meta owner) meta))
+    (let ((ns (gethash 'miriclj.user::|clojure.core/*ns*| *vars*)))
+      (when (assoc ns *var-bindings*) (set-bound-var ns owner))))
   (dolist (pair aliases)
     (setf (gethash (qualified-name namespace (car pair)) *namespace-aliases*) (cdr pair)))
   (dolist (pair refers)
@@ -820,6 +832,25 @@
       (values body (assoc-pair meta (keyword-value "arglists")
                                (make-data :list (mapcar #'quoted-value params)))))))
 
+(defun lower-definition-metadata (form meta environment functionp)
+  ;; DEF evaluates metadata expressions in the defining lexical environment.
+  ;; DEFN and DEFMACRO supply their parameter lists as quoted data.
+  (let ((arglists (keyword-value "arglists")))
+    (flet ((expression-p (value)
+             (or (collection-p value) (binding-symbol-p value) (js-literal-code-p value))))
+      (if (loop for entry in (data-items meta)
+                for key = (entry-part entry 0)
+                thereis (or (expression-p key)
+                            (and (not (and functionp (value-equal key arglists)))
+                                 (expression-p (entry-part entry 1)))))
+          (lower-expression
+           (value-form (if functionp
+                           (assoc-pair meta arglists (binding-call "quote" (value-get meta arglists)))
+                           meta)
+                       form)
+           environment nil)
+          (constant-hir meta)))))
+
 (defun lower-def (form args environment functionp)
   (check-arity form args (if functionp 2 1) (unless functionp 3))
   (let* ((name (first args)) (symbol (binding-name name))
@@ -837,7 +868,8 @@
             (*native-disassembly* (region-option name attributes "miriclj/native-disassembly" *native-disassembly*)))
         (at-expression form form environment
           (lambda ()
-            (let ((var (constant-hir qualified)) (meta (constant-hir attributes)))
+            (let ((var (constant-hir qualified))
+                  (meta (lower-definition-metadata form attributes environment functionp)))
               (if body
                   (let ((value (if functionp (lower-fn form body environment)
                                    (lower-expression (first body) environment nil))))
@@ -1237,6 +1269,9 @@
          (*debug-source-text* source) (*debug-source-ranges* (make-hash-table :test 'eq))
          ;; A submission, like clojure.main, binds the compiler switch around
          ;; reading and evaluating successive forms. Nested eval sees its cell.
+         (ns-var (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
+         (*var-bindings* (if (and ns-var (not (assoc ns-var *var-bindings*)))
+                             (acons ns-var (intern-namespace *current-namespace*) *var-bindings*) *var-bindings*))
          (assert-var (gethash 'miriclj.user::|clojure.core/*assert*| *vars*))
          (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
                              (acons assert-var (clj-var-root assert-var) *var-bindings*) *var-bindings*)))

@@ -58,6 +58,7 @@
 (def ^:dynamic *out* miriclj.internal/standard-output)
 (def ^:dynamic *flush-on-newline* true)
 (def ^:dynamic *assert* true)
+(def ^:dynamic *ns* (find-ns 'user))
 (def ^:dynamic *compiler-options* {})
 (def ^:dynamic *agent* nil)
 (def ^:dynamic *math-context* nil)
@@ -117,6 +118,11 @@
 
 (defn some? [x] (not (nil? x)))
 
+(defn test [v]
+  (if-let [check (:test (meta v))]
+    (do (check) :ok)
+    :no-test))
+
 (defmacro -> [x & forms]
   (miriclj.internal/thread-forms x forms false))
 
@@ -140,6 +146,7 @@
 
 (defmacro delay [& body] `(miriclj.internal/delay (fn [] ~@body)))
 (defmacro future [& body] `(future-call (fn [] ~@body)))
+(defmacro locking [x & body] `(miriclj.internal/invoke-with-monitor ~x (fn [] ~@body)))
 (defmacro sync [flags & body] `(miriclj.internal/transaction (fn [] ~@body)))
 (defmacro dosync [& body] `(sync nil ~@body))
 
@@ -501,6 +508,18 @@
 (defn take-last [n coll]
   (loop [s (seq coll) ahead (seq (drop n coll))]
     (if ahead (recur (next s) (next ahead)) s)))
+
+(defn pmap [f coll & colls]
+  (let [jobs (if (seq colls)
+               (apply map (fn [& args] (future (apply f args))) coll colls)
+               (map (fn [x] (future (f x))) coll))
+        step (fn step [pending ahead]
+               (lazy-seq
+                 (if-let [s (seq ahead)]
+                   (cons (deref (first pending)) (step (rest pending) (rest s)))
+                   (map deref pending))))]
+    ;; Start two more futures ahead of the next result, even for infinite inputs.
+    (step jobs (drop 2 jobs))))
 
 (defn drop-last
   ([coll] (drop-last 1 coll))
@@ -895,5 +914,16 @@
 
 (defmacro defmethod [multi dispatch & fn-tail]
   `(miriclj.internal/add-method ~multi ~dispatch (fn ~@fn-tail)))
+
+(ns clojure.set)
+
+(defn difference
+  ([s] s)
+  ([s other]
+   (if (< (count s) (count other))
+     (reduce (fn [result x] (if (contains? other x) (disj result x) result)) s s)
+     (reduce disj s other)))
+  ([s other & more]
+   (reduce difference (difference s other) more)))
 
 (ns user)

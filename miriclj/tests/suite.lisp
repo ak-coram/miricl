@@ -58,9 +58,15 @@
                       (if exists "supported" "missing"))
          (if exists (apply #'suite-call form "do" (rest args)) (suite-form form :literal nil))))
       ((equal qualified "clojure.test/deftest")
-       (suite-call form "miriclj.test/register" (suite-form form :literal (form-value (first args)))
-                   (suite-form form :literal (form-line form)) (suite-form form :literal (form-column form))
-                   (apply #'suite-call form "fn" (suite-form form :vector nil) (rest args))))
+       (let ((name (first args)))
+         ;; A test is a namespace Var. Macros in its body may resolve that
+         ;; very Var, so execute its declaration before expanding the body.
+         (suite-call form "do"
+           (suite-call form "def" name)
+           (suite-call form "miriclj.test/register" (suite-form form :literal (form-value name))
+                       (suite-form form :literal (form-line form)) (suite-form form :literal (form-column form))
+                       (suite-call form "def" name (apply #'suite-call form "clojure.core/fn"
+                                                         (suite-form form :vector nil) (rest args)))))))
       ((equal qualified "clojure.test/testing") (apply #'suite-call form "do" (rest args)))
       ((equal qualified "clojure.test/is")
        (let* ((position (list (form-file form) (form-line form) (form-column form)))
@@ -101,11 +107,13 @@
                                (suite-form form :symbol "exception") (suite-form form :literal t))))
       (t form))))
 
-(defun suite-register (name line column thunk)
+(defun suite-register (name line column var)
   (suite-event "registered" line column name)
   (when (assoc name *suite-tests* :test #'equal) (error "Duplicate test ~A" name))
-  (push (list name line column thunk) *suite-tests*)
-  nil)
+  (let ((test (var-value var)) (state (clj-var-state var)))
+    (setf (reference-state-meta state) (assoc-pair (reference-state-meta state) (keyword-value "test") test))
+    (push (list name line column test) *suite-tests*))
+  var)
 
 (defun suite-condition-category (condition)
   (when (typep condition 'clj-error) (symbol-name (clj-error-category condition))))
