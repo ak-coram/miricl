@@ -36,7 +36,7 @@
   #@(struct.get $packed-vector $dimension (ref.cast (ref $packed-vector) (local.get $x))))
 
 (define-runtime-function $packed-valid-p (($x :nullable-object)) (i32)
-  #@(i32.ge_s (call $array-numeric-capacity (call $packed-kind (local.get $x)) (local.get $x))
+  #@(i32.ge_s (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $x)))
     (i32.const 0)))
 
 (define-runtime-function $header-tag-valid-p (($x (ref $obj)) ($kind i32)) (i32)
@@ -74,9 +74,13 @@
 
 ;; Check the physical representation before any unchecked tag or slot read.
 (define-runtime-function $lisp-value-p (($x (ref null any))) (i32)
-  (:locals ($object (ref $obj)))
   #@(if (ref.test (ref null i31) (local.get $x)) (then (return (i32.const 1))))
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
+  #@(return_call $heap-lisp-value-p (local.get $x)))
+
+;; Both callers have already classified NIL, i31 integers and conses.
+(define-runtime-function $heap-lisp-value-p (($x (ref null any))) (i32)
+  (:locals ($object (ref $obj)))
   #@(block $non-header (result (ref null any))
     (local.set $object (br_on_cast_fail $non-header (ref null any) (ref $obj) (local.get $x)))
     (return_call $header-tag-valid-p (local.get $object)
@@ -316,7 +320,7 @@
       ,(if wasi '(throw $guest-error) '(unreachable)))
   ($error-code)
   ($vector-shape-length) ($vector-shape-p) ($packed-kind) ($packed-length) ($packed-valid-p) ($header-tag-valid-p) ($tag)
-  ($lisp-value-p) ($checked-consp)
+  ($lisp-value-p) ($heap-lisp-value-p) ($checked-consp)
   ($value-n)
   ($allocate-object-tag)
   ($node)

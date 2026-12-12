@@ -1826,7 +1826,13 @@ try {
     rejectPacketOperation(() => vm.vm['native-call3'](rank1Write, rank1New, rank1Numeric, invalid));
   }
   const rank1Updated = rank1Value('9223372036854775807');
-  for (const invalid of [foreign, packets.empty(), rank1Private, pair, ...rank1FalseHeaders,
+  const rank1BadKind = rank1Clone(rank1FlatBits, fields => {fields[2] = -1;});
+  const rank1ChangedHash = rank1Clone(rank1FlatBits, () => {});
+  const savedPackedHash = vm.vm[packedReader](rank1ChangedHash)[0];
+  const setPackedHash = vm.vm[`core-set:${packedType}`];
+  const firstPackedBit = rank1ReadRaw(rank1ChangedHash, 0n);
+  setPackedHash(rank1ChangedHash, -1);
+  for (const invalid of [foreign, packets.empty(), rank1Private, pair, rank1BadKind, rank1ChangedHash, ...rank1FalseHeaders,
     rank1BrokenString, rank1BrokenBits, rank1ShortBits, rank1BrokenNumeric, rank1WrongNumericBacking,
     ...rank1BadTargets, rank1Cycle]) {
     rejectPacketOperation(() => rank1ReadRaw(invalid, 0n));
@@ -1834,6 +1840,8 @@ try {
     rejectPacketOperation(() => rank1ReadI32(invalid, 0));
     rank1Equal(rank1ReadI32(rank1Numeric, 1), rank1Updated);
   }
+  setPackedHash(rank1ChangedHash, savedPackedHash);
+  rank1Equal(rank1ReadRaw(rank1ChangedHash, 0n), firstPackedBit);
   rank1Equal(vm.vm['native-call2'](rank1Read, rank1Numeric, rank1Index), rank1Value('9223372036854775807'));
   console.log('Soundness: fixed rank-one array access preserves live dimensions, backing, element checks and rejection recovery.');
 
@@ -2381,6 +2389,33 @@ try {
     }
   } finally {setGenericMetadata(genericFields.values[genericMetadata]);}
   console.log('Soundness: fixed generic calls retain effective-method values, effects and checked metadata recovery.');
+  let entryHook;
+  vm.javascript.imports['soundness-entry'] = {service() { entryHook(); }};
+  evaluate('(js:define-import soundness-entry-service ("soundness-entry" "service") () :void) (values)');
+  const acrossEntryInterrupt = (service, call) => {
+    let deliveries = 0;
+    entryHook = () => { deliveries++; service(); };
+    evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
+                     (thread (funcall primitive 0 nil nil)))
+      (funcall primitive 16 nil nil)
+      (funcall primitive 12 thread #'soundness-entry-service)
+      (funcall primitive 13 0 nil)
+      (values))`);
+    assert.equal(deliveries, 0);
+    vm.vm['thread-enter'](0);
+    vm.vm['thread-main-state'](0);
+    vm.vm['thread-active'].value = 1;
+    try {
+      const result = call();
+      assert.equal(deliveries, 1, 'The call delivers its pending entry interrupt.');
+      return result;
+    } finally {
+      vm.vm['thread-active'].value = 0;
+      vm.vm['thread-save']();
+      vm.vm['thread-main-state'](1);
+      entryHook = undefined;
+    }
+  };
   const provedRoot = packetFunction(`(compile-native '(lambda (x)
     (declare (optimize (debug 1))) x) :name 'soundness-proof-replay)`);
   const checkedRoot = packetFunction(`(compile-native '(lambda (x)
@@ -2400,6 +2435,15 @@ try {
   const setDirect = direct => vm.vm[`core-set:${provedFields.type}`](provedRoot,
     ...provedFields.values.map((value, index) => index === directSlot ? direct : value)
       .filter((_, index) => provedFields.signature[index] !== provedFields.signature[index].toLowerCase()));
+  // A queued interrupt replaces an audited identity worker with CAR on
+  // the same held function. Use the live attachment after service returns.
+  const heldPair = vm.vm['native-cons'](elements[0], null);
+  const callHeld = () => vm.vm['native-call1'](provedRoot, heldPair);
+  assert.equal(callHeld(), heldPair);
+  try {
+    assert.equal(acrossEntryInterrupt(() => setDirect(clonedCode), callHeld), elements[0]);
+  } finally {setDirect(provedCode);}
+  assert.equal(callHeld(), heldPair);
   try {
     setDirect(clonedCode);
     for (const invoke of [() => vm.vm['native-call1'](provedRoot, elements[0]),
@@ -2877,37 +2921,12 @@ try {
   assert.equal(vm.vm['native-primary'](sharedValues[1]), changedFirst,
     'Changes to an argument object remain visible through the original argument.');
   const changedClass = vm.javascript.makeText('new argument class');
-  let interruptedPacket, interruptCount = 0;
-  vm.javascript.imports['soundness-next-packet'] = {mutate() {
-    interruptCount++;
-    packets.set(interruptedPacket, 0, changedClass);
-    packets.set(interruptedPacket, 1, changedFirst);
-  }};
-  evaluate(`(js:define-import soundness-next-packet-mutate ("soundness-next-packet" "mutate") () :void)
-    (values)`);
-  const threads = vm.vm;
   const callAcrossPacketInterrupt = (call, function_, packet) => {
-    interruptedPacket = packet;
-    const before = interruptCount;
-    evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
-                     (thread (funcall primitive 0 nil nil)))
-      (funcall primitive 16 nil nil)
-      (funcall primitive 12 thread #'soundness-next-packet-mutate)
-      (funcall primitive 13 0 nil)
-      (values))`);
-    assert.equal(interruptCount, before);
-    threads['thread-enter'](0);
-    threads['thread-main-state'](0);
-    threads['thread-active'].value = 1;
-    let result;
-    try { result = call(function_, interruptedPacket); }
-    finally {
-      threads['thread-active'].value = 0;
-      threads['thread-save']();
-      threads['thread-main-state'](1);
-    }
-    assert.equal(interruptCount, before + 1, 'Packet application services the pending interrupt.');
-    assert.equal(vm.vm['native-argument'](interruptedPacket, 0), changedClass);
+    const result = acrossEntryInterrupt(() => {
+      packets.set(packet, 0, changedClass);
+      packets.set(packet, 1, changedFirst);
+    }, () => call(function_, packet));
+    assert.equal(vm.vm['native-argument'](packet, 0), changedClass);
     return result;
   };
   for (const call of nativePacketCalls) {

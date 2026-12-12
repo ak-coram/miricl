@@ -731,7 +731,7 @@ five actuals, a runtime-owned scalar entry can also enter its ordinary
 optional, rest or keyword binder. The selected entry and admitted slots
 remain current through a nonservicing checkpoint. A due service,
 debugger entry, symbolic designator or different target uses ordinary
-application with the owned packet. The invocation keeps the callee
+application with the owned packet. An ordinary worker keeps the callee
 frame, dynamic cleanup and primary result check.
 
 For arities zero through four, an ordinary closure's direct-code descriptor
@@ -742,14 +742,22 @@ closure, which owns its captures and literals. Updating its argument-use
 mask replaces that closure's descriptor. Image restoration checks the arity,
 mask and module before interning descriptors with the restored entry identities.
 
-The positional primary adapters and unary value-capture adapter admit an
-ordinary attached worker of the supplied arity after checking the operands
-and debugger state. A serviceable checkpoint transfers to ordinary dispatch
-or runs before worker selection. The shared invocation publishes the callee
-frame, snapshots dynamic state and validates the primary result while the
-frame is still visible. It restores scope and frame state across normal and
-nonlocal returns and retains the complete group for value-capture callers.
-These calls enter the worker through a shared indirect Wasm call site.
+The positional primary adapters and unary value-capture adapter admit the
+held closure's attached worker after checking the arity, operands and
+debugger state. A due checkpoint runs before selection or transfers to
+ordinary dispatch. An ordinary narrow descriptor supplies its typed worker
+directly. A base descriptor can carry a runtime-owned certificate for the
+installed executable and its arity. A certified projection still invokes
+the actual worker, passing the held closure and the supplied operands.
+Its final single-value return normalizes the result group.
+
+An ordinary worker, including one whose certificate has expired, runs
+inside a callee frame. The runtime snapshots dynamic state, validates the
+primary result with the frame visible and restores scope and frame across
+normal and nonlocal returns. Value-capture callers retain the complete
+group. The raw operand and result checker admits NIL, immediate integers
+and conses by physical type. Other values pass the shared object-header,
+packed-array or vector layout checks.
 
 A held runtime primitive with a fixed operand recipe can receive one to
 four checked operands directly. Ordinary list calls validate the complete
@@ -771,7 +779,12 @@ validates exact arity, every slot and the attached worker.
 It then tail-transfers an owned Wasm array packet to a private extractor
 that reads the slots used by the worker and supplies NIL for unused
 positions. The transfer and extraction run without an intervening
-checkpoint or callback. Narrow entries and list packets use positional
+checkpoint or callback. For a wide projection, a live certificate for
+the selected executable and exact arity permits the same direct
+invocation as the narrow positional adapter. The extractor still passes
+the actual closure and selected slots to its worker. Its single-value
+return serves primary, full and counted packet consumers. Other workers
+use the framed invocation. Narrow entries and list packets use positional
 accessors. Eligible lexical calls and tail dispatch can pass up to
 sixteen operands directly. At five through eight operands a dedicated
 tail adapter supplies the unused lanes and transfers to the wide
@@ -1250,8 +1263,12 @@ including after an intermediate target changes backing or displacement.
 When a primary-value call to AREF or its setter has a single boxed subscript,
 native code can check for an immediate integer at the operation itself.
 Flat general vectors validate the physical extent and the observed or stored
-Lisp value. Flat packed vectors validate the element kind, block extent and
-logical index before passing the slot to the shared element converter.
+Lisp value. A physically identified packed vector supplies its own element
+kind to the shared capacity check. The check validates the kind, current
+hash word, logical dimension and backing block count. An operation that
+requires a particular element kind also compares it with the stored kind.
+Scalar access then checks the index before passing the slot to the shared
+element converter.
 For array headers the check uses the rank-one dimension, including elements
 past a fill pointer, and resolves the current backing on every access. The
 setter checks the evaluated callable against the canonical setter. A valid
@@ -2982,9 +2999,16 @@ candidates examined.
 A directory lists the logical column ordinal, encoding and byte length of
 each payload in physical order. A column dominated by one byte can store
 its decoded length, that byte and the positions and values of the exceptions.
-The writer limits the total decoded size to twice the group's stored payload.
-The loader enforces that limit before allocation and checks that exceptions
-advance within the column and differ from its default byte.
+The writer reserves space for these sparse columns first. For other columns
+containing a complete stream of canonical unsigned 32-bit LEB128 words with
+frequent multibyte values, it can group the digits by position. The fourth
+lane also holds fifth digits. The loader follows each continuation bit,
+checks lane bounds and reconstructs complete words. A column with a
+frequent default byte can instead use one bitmap bit per position followed
+by the exception bytes. Sparse columns and bitmaps share an expansion
+budget that limits total decoded bytes to twice the group's stored payload.
+The loader checks the budget before expansion, validates exception positions
+and values, and rejects nonzero bitmap padding.
 The loader checks the group size, ordinal
 uniqueness and range, and payload extents. It opens columns in their
 original logical order and requires every directory entry to be used.

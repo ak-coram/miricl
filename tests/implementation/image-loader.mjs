@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 16;
+const coreImageVersion = 17;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -37,7 +37,7 @@ const graphImage = (vm, bytes, count, headers, columns) => {
   for (let i = 0; i < logical.length; i += 3) {
     const physical = logical.slice(i, i + 3).map((data, index) => ({data, index})).reverse();
     wire.push(...word(physical.length));
-    for (const {data, index} of physical) wire.push(...word(2 * index), ...word(data.length));
+    for (const {data, index} of physical) wire.push(...word(4 * index), ...word(data.length));
     for (const {data} of physical) wire.push(...data);
   }
   return graphWire(vm, bytes, count, wire);
@@ -223,9 +223,9 @@ async function rejectMalformedDirectories(vm, original) {
   await reject([...word(1025), ...Array(2 * 1025).fill(0)], /Invalid column count/u);
   await reject([2, 0, 0], /Invalid column count/u);
   await reject([2, 0, 0, 1, 0], /Invalid column index/u);
-  await reject([1, 2, 0], /Invalid column index/u);
-  await reject([2, 0, 2, 2, 1, 0, 0], /Truncated Miricl image/u);
-  const sparse = frame => [2, 1, frame.length, 2, 16, ...frame, ...Array(16).fill(5)];
+  await reject([1, 4, 0], /Invalid column index/u);
+  await reject([2, 0, 2, 4, 1, 0, 0], /Truncated Miricl image/u);
+  const encoded = (kind, frame) => [2, kind, frame.length, 4, 16, ...frame, ...Array(16).fill(5)];
   const sizeError = /Invalid sparse column size/u, gapError = /Invalid sparse column exception/u;
   for (const [frame, error] of [
     [[...word(0xffffffff), 0], sizeError], [[2, 0], sizeError],
@@ -233,15 +233,28 @@ async function rejectMalformedDirectories(vm, original) {
     [[12, 0, 13, 1], gapError], [[12, 0, 2, 0], gapError],
     [[12, 0, 128], /Truncated Miricl image/u], [[12, 0, 1], /Truncated Miricl image/u],
     [[12, 0, 129, 0, 1], /Noncanonical column word/u],
-  ]) await reject(sparse(frame), error);
+  ]) await reject(encoded(1, frame), error);
+  const digits = (a, b, c, ...payload) => [a, 0, 0, 0, b, 0, 0, 0, c, 0, 0, 0, ...payload];
+  for (const frame of [
+    [], digits(255, 0, 0, 1), digits(1, 1, 0, 1, 2), // short header, oversized lane, unused lane
+    digits(1, 0, 0, 128), digits(1, 1, 0, 128, 0), // unterminated or redundant digit
+    digits(1, 1, 1, 128, 128, 128, 128, 16), // outside u32
+  ]) await reject(encoded(2, frame), /Invalid digit lanes/u);
+  for (const frame of [
+    [], [255, 255, 255, 255, 0], [8, 0, 0, 0, 0, 0, 1, 2], // truncated, excessive or zero expansion
+    [17, 0, 0, 0, 0, 0, 0, 2, 1], // set bit past the last position
+    [16, 0, 0, 0, 0, 1, 0], [16, 0, 0, 0, 0, 0, 0, 1], [16, 0, 0, 0, 0, 1, 0, 0],
+  ]) await reject(encoded(3, frame), /Invalid column bitmap/u);
   const [, type] = vm.vm['core-function-binding-layout']();
   // Both claims fit separately against the six physical bytes. Opening the
   // array length column consumes the credit remaining after the header.
-  await reject([2, 1, 4, 3, 2, 6, 0, 2, type, 7, 0], sizeError);
+  await reject([2, 1, 4, 5, 2, 6, 0, 2, type, 7, 0], sizeError);
+  // The bitmap shares its expansion budget with the preceding sparse header.
+  await reject([2, 1, 4, 7, 7, 14, 0, 2, type, 16, 0, 0, 0, 0, 0, 0], /Invalid column bitmap/u);
   const header = [0, ...word(type)];
-  const valid = [2, 2, 1, 0, ...word(header.length), 0, ...header];
+  const valid = [2, 4, 1, 0, ...word(header.length), 0, ...header];
   // An unused empty column inside the final group or following it is trailing data.
-  await reject([3, 4, 0, ...valid.slice(1)], /Unexpected data after Miricl image/u);
+  await reject([3, 8, 0, ...valid.slice(1)], /Unexpected data after Miricl image/u);
   await reject([...valid, 1, 0, 0], /Unexpected data after Miricl image/u);
   checkBindings(vm);
 }

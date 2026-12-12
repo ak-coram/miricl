@@ -690,7 +690,7 @@
     (if (ref.test (ref $packed-vector) (local.get $output))
       (then
         (local.set $kind (call $packed-kind (local.get $output)))
-        (local.set $count (call $array-numeric-capacity (local.get $kind) (local.get $output))))
+        (local.set $count (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $output)))))
       (else
         (br_if $miss (i32.eqz (ref.test (ref $vector) (local.get $output))))
         (local.set $count (call $vector-shape-length (ref.cast (ref $vector) (local.get $output))))))
