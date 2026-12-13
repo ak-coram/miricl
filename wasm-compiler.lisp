@@ -395,6 +395,16 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-compact-tail" (:object :object :object :object :object :object :object :object :object :i32) :object)
     ("native-ieee-call" (:object :object :i32 :i32) :object)
     ("native-ieee-binary" (:i32 :object :object) :object)
+    ("native-args0" nil :object)
+    ("native-args1" (:object) :object)
+    ("native-args2" (:object :object) :object)
+    ("native-args3" (:object :object :object) :object)
+    ("native-args4" (:object :object :object :object) :object)
+    ("native-ieee0" (:object :i32) :object)
+    ("native-ieee1" (:object :object :i32) :object)
+    ("native-ieee2" (:object :object :object :i32) :object)
+    ("native-ieee3" (:object :object :object :object :i32) :object)
+    ("native-ieee4" (:object :object :object :object :object :i32) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -818,30 +828,34 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (oddp count) (wasm-call "native-cons"))))
 
 (defun wasm-arguments (values &optional usage)
-  ;; Operand effects already ran left to right. A fresh packet starts with a
-  ;; checked prefix. Only complete groups of four remain for the checked fill.
+  ;; Operand effects already ran left to right. Materialize used values in
+  ;; the same order, even when one checked call builds the entire packet.
   (declare (type list values))
-  (let* ((count (length values))
-         (prefix (if (and (>= count 5) (not *wasm-closed-worker-functions*)
-                          (not *wasm-fixed-call-emitter*))
-                     (+ 5 (rem (- count 5) 4)) 0))
-         (cursor values))
+  (let ((count (length values)) (cursor values))
     (labels ((operand (index)
                (let ((value (pop cursor)))
                  (if (or (null usage) (logbitp index usage)) (wasm-get value) (wasm-null)))))
-      (wasm-integer count)
-      (cond ((plusp prefix)
-             (dotimes (index prefix) (operand index))
-             (dotimes (index (- 8 prefix)) (wasm-null))
-             (wasm-call "native-args-prefix")
-             (loop for index from prefix below count by 4 do
-               (wasm-integer index)
-               (dotimes (offset 4) (operand (+ index offset)))
-               (wasm-call "native-argument-fill4")))
-            (t
+      (cond ((or *wasm-closed-worker-functions* *wasm-fixed-call-emitter*)
+             ;; Kernel workers translate only the incremental packet ABI.
+             (wasm-integer count)
              (wasm-call "native-arguments")
              (dotimes (index count)
-               (wasm-integer index) (operand index) (wasm-call "native-argument-set")))))))
+               (wasm-integer index) (operand index) (wasm-call "native-argument-set")))
+            ((<= count 4)
+             (dotimes (index count) (operand index))
+             (wasm-call (nth count '("native-args0" "native-args1" "native-args2"
+                                     "native-args3" "native-args4"))))
+            (t
+             ;; Leave only complete groups of four for the checked fill.
+             (let ((prefix (+ 5 (rem (- count 5) 4))))
+               (wasm-integer count)
+               (dotimes (index prefix) (operand index))
+               (dotimes (index (- 8 prefix)) (wasm-null))
+               (wasm-call "native-args-prefix")
+               (loop for index from prefix below count by 4 do
+                 (wasm-integer index)
+                 (dotimes (offset 4) (operand (+ index offset)))
+                 (wasm-call "native-argument-fill4"))))))))
 
 (defun native-call-usage (inputs)
   ;; Cached before final liveness; never recursively plan a callee here.
@@ -4831,25 +4845,46 @@ An inverted endpoint pair denotes an empty intersection."
 
 (defvar *wasm-float-pairs* nil)
 
+(defun native-scalar-arguments-p (arguments groups limit)
+  ;; Kernel workers use incremental packets. For MULTIPLE-VALUE-CALL,
+  ;; scalar storage alone also admits a primary NIL from zero values.
+  (and (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+       (null (nthcdr limit arguments))
+       (or (not groups) (null arguments)
+           (and *wasm-result-arities*
+                (every (lambda (group)
+                         (and (native-value-slot *wasm-scalar-groups* group)
+                              (eql (native-result-arity group *wasm-result-arities*) 1)))
+                       arguments)))))
+
 (defun emit-native-ieee-call (instruction inputs output &optional standard)
   ;; A standard-call plan has dropped the designator and expects a scalar.
   ;; Otherwise preserve the ordinary value group, primary or tail ABI.
-  (let ((tail (and (null standard) (member instruction *wasm-tail-calls* :test #'eq)))
-        (groups (eq (hir-instruction-opcode instruction) :multiple-value-call)))
+  (let* ((tail (and (null standard) (member instruction *wasm-tail-calls* :test #'eq)))
+         (arguments (cddr inputs))
+         (groups (eq (hir-instruction-opcode instruction) :multiple-value-call))
+         (exact (and (null standard) (native-scalar-arguments-p arguments groups 4))))
     (if standard (wasm-null) (wasm-get (second inputs)))
-    (cond (groups
-           (dolist (group (cddr inputs))
+    ;; Only the runtime can select the live descriptor and its usage mask.
+    (cond (exact (dolist (argument arguments) (wasm-get argument)))
+          (groups
+           (dolist (group arguments)
              (wasm-get group)
              (when (native-value-slot *wasm-scalar-groups* group) (wasm-null) (wasm-call "native-cons")))
-           (wasm-null) (dotimes (i (length (cddr inputs))) (wasm-call "native-cons")))
-          (tail (emit-native-tail-arguments instruction (cddr inputs)))
-          (t (wasm-arguments (cddr inputs))))
-    (wasm-integer (if standard (native-canonical-builtin-code standard) 0))
-    (wasm-integer (+ (if groups 4 0)
-                     (cond (tail 2) ((or standard (native-value-slot *wasm-scalar-groups* output)) 1)
+           (wasm-null) (dotimes (i (length arguments)) (wasm-call "native-cons")))
+          (tail (emit-native-tail-arguments instruction arguments))
+          (t (wasm-arguments arguments)))
+    (unless exact (wasm-integer (if standard (native-canonical-builtin-code standard) 0)))
+    (wasm-integer (+ (if (and groups (not exact)) 4 0)
+                     (cond (tail 2)
+                           ((or standard (native-value-slot *wasm-scalar-groups* output)
+                                (not (native-value-slot *wasm-live-values* output))) 1)
                            (t 0))))
     (let ((start (length *wasm-bytes*)))
-      (wasm-call "native-ieee-call")
+      (wasm-call (if exact
+                     (nth (length arguments) '("native-ieee0" "native-ieee1" "native-ieee2"
+                                               "native-ieee3" "native-ieee4"))
+                     "native-ieee-call"))
       (cond (tail
              (setf (aref *wasm-bytes* start) #x12)
              (when *native-tail-decisions*
@@ -5624,15 +5659,7 @@ An inverted endpoint pair denotes an empty intersection."
        (when (native-ieee-call-p instruction)
          (emit-native-ieee-call instruction inputs output)
          (return-from emit-native-instruction nil))
-       ;; Scalar storage alone also admits a primary NIL from zero values.
-       ;; Require exact counts before passing the stored operands to the
-       ;; dispatcher that owns the application's checkpoint and frame.
-       (when (and *wasm-result-arities* (not *wasm-fixed-call-emitter*)
-                  (not *wasm-closed-worker-functions*) (null (nthcdr 16 (cddr inputs)))
-                  (every (lambda (group)
-                           (and (native-value-slot *wasm-scalar-groups* group)
-                                (eql (native-result-arity group *wasm-result-arities*) 1)))
-                         (cddr inputs)))
+       (when (native-scalar-arguments-p (cddr inputs) t 16)
          (cond ((member instruction *wasm-tail-calls* :test #'eq)
                 (emit-native-tail-dispatch inputs instruction))
                ((emit-native-fixed-value-call inputs output) (wasm-set output))
@@ -5684,7 +5711,13 @@ An inverted endpoint pair denotes an empty intersection."
                                     (setf (gethash target *wasm-static-closures*)
                                           (hash-table-count *wasm-static-closures*))))))
          (when scalar (emit-native-reference-edge scalar t))
-         (wasm-local 0) (wasm-list inputs nil)
+         (wasm-local 0)
+         ;; Preserve every binding. Kernel lowering and captures beyond the
+         ;; argument packet limit retain the list convention.
+         (if (and inputs (not *wasm-closed-worker-functions*) (not *wasm-fixed-call-emitter*)
+                  (< (length inputs) 65536))
+             (wasm-arguments inputs)
+             (wasm-list inputs nil))
          (cond (scalar (wasm-integer (or slot -1)) (wasm-call "native-close-scalar"))
                (cached (wasm-integer (or arity -1)) (wasm-integer slot) (wasm-call "native-close-cached"))
                (arity (wasm-integer arity) (wasm-call "native-close-fixed"))

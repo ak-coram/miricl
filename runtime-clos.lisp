@@ -394,8 +394,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
   (wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
   #@(local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
-  #@(call $check-apply-list (local.get $storage))
-  #@(local.set $layout (call $car (call $property-cell (local.get $storage) ,(clos-library-reference :slots))))
+  #@(local.set $layout (call $car (call $checked-property-cell (local.get $storage) ,(clos-library-reference :slots))))
   #@(call $check-apply-list (local.get $layout))
   (wat-fail-when #@(i32.eqz (call $member-eq (local.get $slot) (local.get $layout))) :malformed-form)
   #@(if (call $value-n (local.get $class))
@@ -403,8 +402,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       ,(clos-library-reference :representation))))
       (call $check-structure-representation (local.get $representation))))
   #@(local.set $storage (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-  #@(call $check-apply-list (local.get $storage))
-  #@(local.set $cell (call $property-cell (local.get $storage)
+  #@(local.set $cell (call $checked-property-cell (local.get $storage)
     (if (result (ref null eq)) (ref.is_null (local.get $representation))
       (then ,(clos-library-reference :name)) (else ,(clos-library-reference :location)))))
   (wat-fail-when #@(ref.is_null (local.get $cell)) :malformed-form)
@@ -625,12 +623,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(local.set $bindings (call $vector-data (array.get $vector (local.get $data) (i32.const 2))))
   (wat-fail-when #@(i32.ne (call $vector-length (local.get $bindings))
     (call $checked-apply-count (local.get $slots))) :malformed-form)
-  #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
   ;; Only the installer accepts a layout supplied by the class. A caller
   ;; cannot replace the plan's layout after the callable has been published.
   #@(if (local.get $install)
-    (then (local.set $installed-slots (call $car (call $property-cell
-      (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots))))))
+    (then (local.set $installed-slots (call $car (call $checked-property-cell
+      (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))) ,(clos-library-reference :slots)))))
+    (else (call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))))
   (wat-fail-when #@(i32.eqz (ref.eq (local.get $slots) (local.get $installed-slots))) :malformed-form)
   ;; Reject malformed installers before publishing the entry. Invocation validates
   ;; the mutable slot and binding components again at their use sites.
@@ -642,9 +640,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (br_if $done (i32.eq (local.get $index) (call $vector-length (local.get $bindings))))
         (local.set $slot (call $car (local.get $cursor)))
         ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
-        (call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-        (array.set $vector (local.get $names) (local.get $index) (call $clos-meta-value
-          (local.get $slot) ,(clos-library-reference :name)))
+        (array.set $vector (local.get $names) (local.get $index) (call $car (call $checked-property-cell
+          (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))) ,(clos-library-reference :name))))
         (drop (call $boa-binding-position (array.get $vector (local.get $bindings) (local.get $index)) (local.get $count)))
         (local.set $cursor (call $cdr (local.get $cursor)))
         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
@@ -1031,12 +1028,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (($class :nullable-object) ($slots :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($allowed :nullable-object) ($scan :nullable-object) ($name :nullable-object) ($allow i32))
   (wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
-  #@(call $check-apply-list (local.get $args))
-  #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
-  #@(local.set $allowed (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
-    ,(clos-library-reference :struct-initargs))))
-  #@(local.set $allow (i32.eqz (ref.is_null (call $car (call $property-cell (local.get $args)
+  #@(local.set $allow (i32.eqz (ref.is_null (call $car (call $checked-property-cell (local.get $args)
     (call $symbol (i32.const ,(runtime-symbol-id :allow-other-keys))))))))
+  #@(local.set $allowed (call $car (call $checked-property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
+    ,(clos-library-reference :struct-initargs))))
   #@(local.set $scan (local.get $args))
   #@(block $checked (loop $check (br_if $checked (ref.is_null (local.get $scan)))
     ,(wat-fail-when #@(ref.is_null (call $cdr (local.get $scan))) :wrong-arity)
@@ -1072,8 +1067,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (local.set $slot (call $car (local.get $slots)))
     ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
     (local.set $cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-    (call $check-apply-list (local.get $cell))
-    (local.set $cell (call $property-cell (local.get $cell) ,(clos-library-reference :name)))
+    (local.set $cell (call $checked-property-cell (local.get $cell) ,(clos-library-reference :name)))
     ,(wat-fail-when #@(ref.is_null (local.get $cell)) :malformed-form)
     (local.set $name (call $car (local.get $cell)))
     (call $require-symbol (local.get $name))
@@ -1150,8 +1144,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         ;; A default or earlier slot type predicate can alter caller-owned metadata.
         ,(wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $prepared))) :malformed-form)))
     (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-    (call $check-apply-list (local.get $properties))
-    (local.set $name (call $car (call $property-cell (local.get $properties) ,(clos-library-reference :name))))
+    (local.set $name (call $car (call $checked-property-cell (local.get $properties) ,(clos-library-reference :name))))
     (if (i32.eqz (ref.is_null (local.get $names)))
       (then
         ,(wat-fail-when #@(i32.eqz (ref.eq (local.get $name)
@@ -1163,8 +1156,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (local.set $slot (call $car (local.get $scan)))
           ,(wat-fail-when #@(i32.ne (call $tag (local.get $slot)) (i32.const 23)) :malformed-form)
           (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $slot))))
-          (call $check-apply-list (local.get $properties))
-          (br_if $found (ref.eq (local.get $name) (call $car (call $property-cell
+          (br_if $found (ref.eq (local.get $name) (call $car (call $checked-property-cell
             (local.get $properties) ,(clos-library-reference :name)))))
           (local.set $scan (call $cdr (local.get $scan)))
           (local.set $position (i32.add (local.get $position) (i32.const 1)))

@@ -451,8 +451,7 @@
   #@(if (i32.eqz (ref.eq (local.get $class) (call $named-class ,(clos-library-reference 'standard-method))))
     (then
       (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $class))))
-      (call $check-apply-list (local.get $properties))
-      (call $check-apply-list (call $car (call $property-cell (local.get $properties) ,(clos-library-reference :cpl))))
+      (call $check-apply-list (call $car (call $checked-property-cell (local.get $properties) ,(clos-library-reference :cpl))))
       ,(wat-fail-when #@(i32.eqz (call $class-subclassp (local.get $class)
                             (call $named-class ,(clos-library-reference 'method)))) :malformed-form)))
   #@(local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
@@ -1163,8 +1162,7 @@
   #@(local.set $context (struct.new $method-context
     (call $allocate-object-tag (i32.const 53)) (local.get $forbidden) (f64.const 0) (ref.null $digits)
     (local.get $gf) (local.get $method) (local.get $rest) (local.get $args) (local.get $continuation)))
-  #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
-  #@(local.set $function (call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method)))
+  #@(local.set $function (call $car (call $checked-property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method)))
     ,(clos-library-reference :function))))
   ;; Method bodies receive their lexical next-method context as an
   ;; explicit operand. No dynamic binding or restoration is needed here.

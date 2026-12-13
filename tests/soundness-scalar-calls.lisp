@@ -15,6 +15,12 @@
            (declare (ignore a b c d) (optimize (debug 1) (safety 1))) 42))))
 (values)
 
+(defparameter *soundness-packet-values*
+  (compile-native
+    '(lambda (a b c d e)
+       (declare (ignore b c d) (optimize (debug 1)))
+       (if a (values e nil a) (values)))))
+
 (defun soundness-forwarded-second (owner bound &rest others)
   (declare (ignore owner others))
   bound)
@@ -28,6 +34,29 @@
          (soundness-forwarded-second ,@parameters)))))
 
 (defun check-wide-native-calls ()
+  ;; A computed call captures the designator first and evaluates even the
+  ;; ignored operand once. Nested calls supply only their primary values.
+  (let ((caller (compile-native
+                  '(lambda (observe)
+                     (declare (optimize (safety 1)))
+                     (multiple-value-list
+                       (funcall (funcall observe :function)
+                                (funcall observe :first) (funcall observe :ignored)
+                                (funcall observe :third) (funcall observe :last))))))
+        (worker (compile-native
+                  '(lambda (a b c d)
+                     (declare (ignore b))
+                     (values d c a))))
+        (events nil))
+    (flet ((observe (key)
+             (push key events)
+             (case key
+               (:function worker)
+               (:first (values 17 :extra))
+               (:third (values))
+               (otherwise key))))
+      (assert (equal (funcall caller #'observe) '(:last nil 17)))
+      (assert (equal (reverse events) '(:function :first :ignored :third :last)))))
   (dolist (arity '(5 8 16 17) t)
     (let* ((parameters (loop repeat arity collect (gensym)))
            (arguments (loop for index below arity collect index))
@@ -95,6 +124,33 @@
     (multiple-value-bind (bytes literals) (emit-native-module unit :entries (list entry))
       (let ((worker (compiler-primitive 17 (cons bytes 0) (first literals) nil)))
         (assert (= 16 (funcall worker 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))))))
+  ;; Computed tail calls preserve the full result group across deep recursion.
+  (let ((worker (compile-native
+                  '(lambda (self n result)
+                     (declare (optimize (safety 1) (debug 1)))
+                     (if (zerop n)
+                         (case result
+                           (:none (values))
+                           (:one nil)
+                           (t (values result nil 3 4 5 6)))
+                         (funcall self self (1- n) result)))))
+        (collect (compile-native
+                   '(lambda (fn n result)
+                      (declare (optimize (safety 1)))
+                      (multiple-value-list (funcall fn fn n result))))))
+    (assert (equal (funcall collect worker 100000 :many) '(:many nil 3 4 5 6)))
+    (assert (null (funcall collect worker 0 :none)))
+    (assert (equal (funcall collect worker 0 :one) '(nil))))
+  ;; A zero-value group contributes no argument. A single NIL contributes one.
+  (let ((collect (compile-native
+                   '(lambda (fn)
+                      (declare (optimize (safety 1)))
+                      (list (multiple-value-call fn)
+                            (multiple-value-call fn :first nil :last)
+                            (multiple-value-call fn :first (values) :last)
+                            (multiple-value-call fn :first (values nil :middle) :last))))))
+    (assert (equal (funcall collect #'list)
+                   '(nil (:first nil :last) (:first :last) (:first nil :middle :last)))))
   ;; A wide call can forward one value through an indirect tail position.
   (let ((worker (compile-native
                   '(lambda (n self a b c)

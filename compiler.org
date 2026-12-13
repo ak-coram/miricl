@@ -598,6 +598,13 @@ ordinary unary application and preserve its value protocol.
 
 Uncaptured lexical bindings can use mutable locals, and a captured binding
 with no assignments can carry its value without a separate cell.
+Native application code passes nonempty captures in argument packets
+when they fit the packet limit. Kernel code and larger capture groups
+use lists. The runtime validates the entire group even on a cache hit.
+A new closure owns a separate vector of references, so replacing a packet
+slot cannot redirect a binding. Closures that capture the same mutable
+binding still share its cell.
+
 Closures with only inherited captures, or no captures, can reuse a cached
 function object for the same parent and child site. The inherited bindings
 remain live. Fresh local capture cells and literal-group initializers use
@@ -767,9 +774,9 @@ one call carrying the complete argument sequence. The runtime validates
 the target, count, actuals and padding. Ordinary dispatch constructs an
 owned packet and tail-transfers it to the result consumer. This releases
 the operand frame before the callee runs, including when a recursive
-caller has a live continuation. Larger calls use the public packet interface, which snapshots
-externally supplied storage before service. Function lookup and operand
-producers keep their positions in HIR.
+caller has a live continuation. Larger calls use the public packet
+interface. Function lookup and operand producers keep their positions
+in HIR.
 
 Checked calls to the standard arithmetic functions can reduce three through
 eight already evaluated immediate integers before entering an application
@@ -788,14 +795,22 @@ separate result flag admits a false comparison as a completed call.
 
 The adapters support primary and discard demand, full result lists, and
 counted value capture. Counted capture preserves the exact result group,
-including overflow values. A checked packet with five through sixteen
-actuals can enter its held function's attached fixed worker. At exactly
-five actuals, a runtime-owned scalar entry can also enter its ordinary
-optional, rest or keyword binder. The selected entry and admitted slots
-remain current through a nonservicing checkpoint. A due service,
-debugger entry, symbolic designator or different target uses ordinary
-application with the owned packet. An ordinary worker keeps the callee
-frame, dynamic cleanup and primary result check.
+including overflow values. Ordinary packet calls and computed non-tail
+IEEE packet calls can invoke a held function's attached fixed worker
+with zero through sixteen arguments. The runtime checks the exact arity
+and every slot, including unused operands. Ordinary calls have one
+application checkpoint. Computed IEEE calls have an additional call
+checkpoint. When none can service work, the runtime charges them together
+and extracts individual arguments without copying the external packet.
+No callback or poll intervenes between validation and extraction.
+
+If service is due, the runtime snapshots the slots before polling and
+selects the current entry and argument usage after service. Debugger
+entry and symbolic designators also use ordinary application with owned
+storage. At exactly five arguments an ordinary call can enter a
+runtime-owned scalar binder for optional, rest or keyword parameters.
+This path takes ownership of the slots before checking the binder's
+identity, since that check can call the host.
 
 For arities zero through four, an ordinary closure's direct-code descriptor
 records the typed worker, exact arity and argument-use mask. The JavaScript
@@ -834,21 +849,48 @@ cleanup on return and nonlocal exit. The result consumer retains the full
 value group or projects its primary value. A different callable, arity or
 operand convention uses ordinary application.
 
-The checked packet constructor installs five to eight operands in fresh
-storage, leaving a multiple of four slots to fill. Each subsequent group
-checks the array type, span, empty slots and all four values before
-writing any slot. For a wide fixed worker, the shared packet entry
-validates exact arity, every slot and the attached worker.
-It then tail-transfers an owned Wasm array packet to a private extractor
-that reads the slots used by the worker and supplies NIL for unused
-positions. The transfer and extraction run without an intervening
-checkpoint or callback. For a wide projection, a live certificate for
-the selected executable and exact arity permits the same direct
-invocation as the narrow positional adapter. The extractor still passes
+For computed IEEE calls with up to four individual arguments, the
+application compiler passes the evaluated designator and operands
+directly to an adapter of the corresponding arity. MULTIPLE-VALUE-CALL
+can use this form when every input group has scalar storage and is
+proved to contain exactly one value. A discarded result uses the
+primary-value convention. Tail calls preserve the full result group.
+
+The adapter checks every operand, including ignored ones. A non-tail
+call to a held fixed worker can avoid an argument packet when both
+checkpoints can be charged together. It applies the live usage mask
+only to the worker arguments and retains the ordinary callee frame.
+Otherwise it packs all original arguments into fresh storage before
+service and dispatch. Tail calls always take this path so the tail
+dispatcher can enter the actual wrapper.
+
+When the application compiler emits an explicit argument packet, the
+caller evaluates the operands left to right before packing them. For
+zero through four arguments, a constructor of the exact arity checks
+each value and returns
+a fresh, fully initialized array. For larger packets the constructor
+installs five to eight checked operands in fresh storage, leaving a
+multiple of four slots to fill. Each subsequent group checks the array
+type, span, empty slots and all four values before writing any slot.
+
+Packets remain mutable. For narrow and wide fixed workers, the shared entry
+checks exact arity and validates every raw array slot or list element,
+including unused arguments. It limits the usage mask to supplied
+arguments, treating unknown usage as requiring all of them. With no
+intervening checkpoint or callback, it reads selected array slots directly
+or walks only as far as each selected list element. Unused positions and
+padding receive NIL. Lisp vectors retain checked positional access.
+
+The adapter checks the attached worker before transferring control.
+For a wide raw array it tail-transfers the packet to a private extractor.
+For an ordinary wide projection, a live certificate for the selected
+executable and exact arity permits the same direct invocation as the
+narrow positional adapter. The extractor still passes
 the actual closure and selected slots to its worker. Its single-value
-return serves primary, full and counted packet consumers. Other workers
-use the framed invocation. Narrow entries and list packets use positional
-accessors. Eligible lexical calls and tail dispatch can pass up to
+return serves primary, full and counted packet consumers. Other packet
+calls to fixed workers, including computed IEEE calls, retain the
+callee frame, dynamic cleanup and primary result check.
+Eligible lexical calls and tail dispatch can pass up to
 sixteen operands directly. At five through eight operands a dedicated
 tail adapter supplies the unused lanes and transfers to the wide
 dispatcher. It preserves the tail checkpoint, replacement of the caller's
@@ -861,11 +903,10 @@ errors. An optional or keyword parameter with a NIL default and no
 supplied-p variable can bind the result of one checked read. An absent
 argument already reads as NIL. Optional binding keeps the initializer's
 step when DEBUG 3 stepping is enabled. Other defaults and supplied-p
-variables use the presence check and conditional initializer. Native
-packet ingress checks representation, bounds and elements,
-and snapshots mutable storage before defaults or callbacks. Ordinary
-native packet adapters reuse that private checked snapshot at the
-application entry. Each keyword binding reads its current expected symbol
+variables use the presence check and conditional initializer. The native
+binder checks packet representation, bounds and elements and snapshots
+mutable storage before defaults or callbacks.
+Each keyword binding reads its current expected symbol
 and uses the leftmost complete pair with an EQ name. When its presence
 test branches directly to the matching value read, the private packet
 binder retains that pair's position. A shared list or vector keeps both
@@ -995,10 +1036,15 @@ retains the original name. Each mode retains its
 original lookup point and saved function objects retain identity after
 rebinding. Each live function index stores the current callable directly.
 Restoring an image validates the index storage and slots before publishing
-the roots. The native fused lookup checks the physical types of the owner
-and its literal pool before reading their fields. Failed type checks and
-out-of-range indices share the malformed-form path. Each successful lookup
-resolves the current literal through the live function bindings. Native
+the roots.
+
+Native literal and capture reads share validation with their fused
+operations. Each read checks the physical owner type, the shape of the
+current vector and the index against its logical length. A failed check
+signals a malformed form. Plain reads validate the slot as a Lisp value.
+Fused operations check the slot according to its use, such as a function
+name or binding cell. Function lookup resolves the current literal
+through the live function bindings. Native
 standard references also have a dense installed-entry table indexed by exact
 ANSI identities. Signed linkage codes are validated against the inventory
 before indexing. The source evaluator's fixed-call selector reads its cached
@@ -1007,9 +1053,9 @@ generic extensions, callbacks and live protocols still use their required
 dispatch; NOTINLINE keeps the call out of line.
 
 When a native closure reads a captured binding cell, adjacent capture
-and cell reads can share one runtime call. The helper validates the owner,
-capture vector, slot index and binding cell, then reads the cell's current
-value. A later mutation through another closure is visible on the next read.
+and cell reads can share one runtime call. The helper validates the cell
+and reads its current value. A later mutation through another closure is
+visible on the next read.
 The compiler prices the substitution together with literal lookup fusion,
 including import declarations, relocated instructions and module roots.
 
@@ -1026,10 +1072,16 @@ and live function lookup fallbacks.
 Supported tail calls, including eligible FUNCALL, APPLY and
 MULTIPLE-VALUE-CALL, use Wasm tail operations with their checks, complete
 result groups, polling and unwind behavior. The bounded list APPLY path
-validates its argument spine and elements before private reads. The
-validator returns the full spine length. Primitive dispatchers reuse this
-count for arity checks and packet sizing within the same callback-free,
-nonpolling interval. The shared-list route observes the current spine after the callee entry
+validates its argument spine and elements before private reads. Primitive
+dispatchers reuse the full length for arity checks and packet sizing
+within the same callback-free, nonpolling interval. When only validation
+is needed, a bounded walk checks each cons and argument value without
+counting the list. The general validator checks any remaining suffix for
+invalid elements, dotted tails and cycles. A cycle that reaches back into
+the prefix remains reachable from the suffix. Errors identify the original
+list.
+
+The shared-list route observes the current spine after the callee entry
 checkpoint. For a short proper list and an ordinary boxed native entry,
 it copies the arguments into indexed storage so optional, rest and keyword
 binding can reuse that observation. Other targets retain the ordinary list
@@ -2478,6 +2530,14 @@ returns the validated destination. Wider operands or a field that reaches
 the sign bit use the arbitrary-precision kernel. Fallback validates the
 destination, replacement and bytespec in order. It checks the live byte
 counts again before the kernel reads them after a possible poll.
+
+Structure and method operations that validate a property list immediately
+before lookup can search for the key while checking the list. A bounded
+walk retains the first EQ match's value cell, even when the value is NIL,
+and validates all later keys and values before returning it. For longer
+lists the runtime validates the remaining suffix and searches it only
+if the prefix had no match. Callers check pair counts and nested lists
+separately where required.
 
 A DEFSTRUCT accessor retains its owner and effective slot descriptor. When
 creating the accessor, the runtime checks that the descriptor belongs to

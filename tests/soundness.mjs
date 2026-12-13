@@ -200,7 +200,7 @@ try {
       assert.equal(generated.evaluate('(soundness-dispatch-scan::check-scans)',
         {eof: true}).output, 'T\n');
       assert.equal(generated.evaluate(`(and
-        (ref-framed-match nil nil) (check-ref-live-observer)
+        (ref-framed-match nil nil) (check-ref-live-observer) (check-ref-wide-captures)
         (= (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 2))
            (1+ *soundness-shared-serial*))
         (equal (multiple-value-list (funcall *soundness-shared-next*)) '(42 :retained)))`,
@@ -2279,6 +2279,39 @@ try {
   const checkScalarResult = value =>
     assert.notEqual(vm.vm['native-call2'](scalarEql, value, scalarExpected), null);
   for (const [arity, worker] of scalarWorkers.entries()) {
+    const exact = vm.vm[`native-ieee${arity}`];
+    const pack = vm.vm[`native-args${arity}`];
+    const operands = [null, 7, pair, elements[0]].slice(0, arity);
+    for (const index of operands.keys())
+      for (const invalid of [foreign, packets.empty()])
+        rejectPacketOperation(() => pack(...operands.with(index, invalid)));
+    // Every exact call checks even ignored operands before dispatch.
+    for (const flags of [-1, 3, 4])
+      rejectPacketOperation(() => exact(worker, ...operands, flags));
+    for (const index of operands.keys())
+      rejectPacketOperation(() => exact(worker, ...operands.with(index, packets.empty()), 1));
+    checkScalarResult(exact(worker, ...operands, 1));
+    checkScalarResult(exact(worker, ...operands, 2));
+    const group = vm.javascript.list(exact(worker, ...operands, 0), value => value);
+    assert.equal(group.length, 1);
+    checkScalarResult(group[0]);
+    const packet = pack(...operands);
+    vm.vm['native-check-arguments'](packet, arity, arity);
+    assert.equal(vm.vm['native-argument-present'](packet, arity), null);
+    for (const [index, value] of operands.entries()) {
+      rejectPacketOperation(() => vm.vm['native-argument-set'](packet, index, 1));
+      assert.ok(vm.vm['native-argument-present'](packet, index));
+      assert.equal(vm.vm['native-argument'](packet, index), value);
+    }
+    // A caller can mutate even a complete packet through a separate module.
+    // Public entry must recheck the ignored slot without affecting another call.
+    const other = pack(...operands);
+    assert.notEqual(packet, other);
+    if (arity) {
+      packets.set(packet, arity - 1, packets.empty());
+      rejectPacketOperation(() => vm.vm['native-primary-call'](null, worker, packet));
+    }
+    checkScalarResult(vm.vm['native-primary-call'](null, worker, other));
     const call = (function_, args) => vm.vm[`native-call${arity}`](function_, ...args);
     const tail = (function_, args) => vm.vm[`native-tail-call${arity}`](function_, ...args);
     const valid = Array(arity).fill(null);
@@ -2426,13 +2459,14 @@ try {
   let entryHook;
   vm.javascript.imports['soundness-entry'] = {service() { entryHook(); }};
   evaluate('(js:define-import soundness-entry-service ("soundness-entry" "service") () :void) (values)');
-  const acrossEntryInterrupt = (service, call) => {
+  const acrossEntryInterrupt = (service, call, second) => {
     let deliveries = 0;
-    entryHook = () => { deliveries++; service(); };
+    entryHook = () => { (++deliveries === 1 ? service : second)(); };
     evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
                      (thread (funcall primitive 0 nil nil)))
       (funcall primitive 16 nil nil)
       (funcall primitive 12 thread #'soundness-entry-service)
+      ${second ? "(funcall primitive 12 thread #'soundness-entry-service)" : ""}
       (funcall primitive 13 0 nil)
       (values))`);
     assert.equal(deliveries, 0);
@@ -2441,7 +2475,7 @@ try {
     vm.vm['thread-active'].value = 1;
     try {
       const result = call();
-      assert.equal(deliveries, 1, 'The call delivers its pending entry interrupt.');
+      assert.equal(deliveries, second ? 2 : 1, 'The call delivers its pending interrupts.');
       return result;
     } finally {
       vm.vm['thread-active'].value = 0;
@@ -2476,11 +2510,15 @@ try {
   assert.equal(callHeld(), heldPair);
   try {
     assert.equal(acrossEntryInterrupt(() => setDirect(clonedCode), callHeld), elements[0]);
+    setDirect(provedCode);
+    assert.equal(acrossEntryInterrupt(() => setDirect(clonedCode),
+      () => vm.vm['native-ieee1'](provedRoot, heldPair, 1)), elements[0]);
   } finally {setDirect(provedCode);}
   assert.equal(callHeld(), heldPair);
   try {
     setDirect(clonedCode);
     for (const invoke of [() => vm.vm['native-call1'](provedRoot, elements[0]),
+      () => vm.vm['native-ieee1'](provedRoot, elements[0], 1),
       () => knownCall(provedRoot, [elements[0]])]) {
       assert.throws(() => {
         try {invoke();}
@@ -2517,7 +2555,18 @@ try {
   for (const invalid of [-1, 4])
     rejectPacketOperation(() => vm.vm['native-attach-direct-usage'](pending, rawEntries.direct, invalid));
   assert.equal(vm.vm['native-attach-direct-usage'](pending, rawEntries.first, 1), pending);
-  assert.equal(vm.vm['native-shared-entry'](pending, args), elements[0]);
+  // The worker ignores its second operand, but the packet must still supply
+  // a valid Lisp value there.
+  const invokePending = packet => vm.vm['native-shared-entry'](pending, packet);
+  packets.set(args, 1, packets.empty());
+  rejectPacketOperation(() => invokePending(args));
+  packets.set(args, 1, elements[1]);
+  rejectPacketOperation(() => invokePending(packets.empty()));
+  for (const malformed of [vm.vm['native-list2'](elements[0], packets.empty()),
+    vm.vm['native-cons2'](...elements, integerOne)])
+    rejectPacketOperation(() => invokePending(malformed));
+  assert.equal(invokePending(vm.vm['native-list2'](...elements)), elements[0]);
+  assert.equal(invokePending(args), elements[0]);
   assert.equal(vm.vm['native-call2'](copied, ...elements), elements[0]);
   assert.equal(vm.vm['native-set-argument-usage'](copied, 0), copied);
   assert.equal(vm.vm['native-shared-entry'](copied, args), null);
@@ -2682,6 +2731,20 @@ try {
   const literalOwner = pool => vm.vm['core-native-function'](rawEntries.entry, pool, null, 0, null);
   const lookupStandard = vm.vm['native-literal-standard-function'];
   {
+    const read = vm.vm['native-literal'];
+    // The hash trailer must be valid even for an in-range read, and is
+    // never itself a literal.
+    const pool = publicVectors.make(2, 1), owner = literalOwner(pool);
+    publicVectors.set(pool, elements[0]);
+    assert.equal(read(owner, 0), elements[0]);
+    for (const index of [-1, 1]) rejectPacketOperation(() => read(owner, index));
+    rejectPacketOperation(() => read(literalOwner(publicVectors.make(2, 0)), 0));
+    publicVectors.set(pool, digits);
+    rejectPacketOperation(() => read(owner, 0));
+    publicVectors.set(pool, null);
+    assert.equal(read(owner, 0), null);
+  }
+  {
     const read = vm.vm['native-literal-symbol-read'], write = vm.vm['native-literal-symbol-write'];
     const pool = vm.vm['native-call0'](packetFunction('(lambda () (vector (make-symbol "A") (make-symbol "B")))'));
     const owner = literalOwner(pool), setSlot = vm.vm[`core-set:${vectorType}`];
@@ -2801,6 +2864,8 @@ try {
   for (const invalid of [packets.empty(), digits]) {
     const badTail = vm.vm['native-cons'](elements[0], invalid);
     const badElement = vm.vm['native-cons'](invalid, null);
+    rejectPacketOperation(() => vm.vm['native-check-apply-list'](badTail));
+    rejectPacketOperation(() => vm.vm['native-check-apply-list'](badElement));
     for (const mode of [0, 1, 2, 3]) {
       rejectPacketOperation(() => vm.vm['native-apply-list'](provedRoot, badTail, mode));
       rejectPacketOperation(() => vm.vm['native-apply-list'](provedRoot, badElement, mode));
@@ -2834,20 +2899,28 @@ try {
   }
   // A raw binder can observe a private array in an unselected CAR. REST
   // returns a shared tail, so validate its contents before exposing it.
-  {
-    const last = vm.vm['native-cons'](digits, null);
+  vm.vm['native-check-apply-list'](null);
+  for (const [length, path] of [[25, 2], [64, 3], [65, 2], [129, 3]]) {
+    const last = path === 2 ? vm.vm['native-cons'](digits, null) : vm.vm['native-cons'](null, digits);
     let args = last;
-    for (let i = 0; i < 24; i++) args = vm.vm['native-cons'](elements[0], args);
+    for (let i = 1; i < length; i++) args = vm.vm['native-cons'](elements[0], args);
+    rejectPacketOperation(() => vm.vm['native-check-apply-list'](args));
     rejectPacketOperation(() => vm.vm['native-argument'](args, 0));
     rejectPacketOperation(() => vm.vm['native-rest-argument'](args, 1));
-    vm.vm['native-set-list-path'](null, last, 2);
+    vm.vm['native-set-list-path'](null, last, path);
+    // A dotted integer tail is valid for REST but invalid for APPLY.
+    vm.vm['native-set-list-path'](integerOne, last, 3);
+    rejectPacketOperation(() => vm.vm['native-check-apply-list'](args));
+    assert.equal(vm.vm['native-rest-argument'](args, length), integerOne);
+    vm.vm['native-set-list-path'](null, last, 3);
+    vm.vm['native-check-apply-list'](args);
     assert.equal(vm.vm['native-argument'](args, 0), elements[0]);
     assert.equal(vm.vm['native-rest-argument'](args, 1), vm.javascript.link(1, args));
   }
   // Private binder packets admit finite dotted spines, but cycles must fail
   // even when the requested slot occurs before the cycle. Repair the same
   // object to check that rejection leaves its storage and the runtime usable.
-  for (const [length, entry] of [[1, 0], [3, 1], [4, 0]]) {
+  for (const [length, entry] of [[1, 0], [3, 1], [4, 0], [65, 0], [128, 64], [137, 70]]) {
     const fixture = vm.javascript.link(0, vm.vm['native-call'](null,
       packetFunction(`(lambda ()
         (let* ((items (make-list ${length})) (end (last items)))
@@ -2855,12 +2928,14 @@ try {
           (cons items (lambda () (setf (cdr end) nil) items))))`), packets.empty()));
     const cyclic = vm.javascript.link(0, fixture), repair = vm.javascript.link(1, fixture);
     for (const operation of [
+      () => vm.vm['native-check-apply-list'](cyclic),
       () => vm.vm['native-argument'](cyclic, 0),
       () => vm.vm['native-argument-present'](cyclic, 0),
       () => vm.vm['native-rest-argument'](cyclic, 0),
       () => vm.vm['native-check-arguments'](cyclic, 0, -1),
     ]) rejectPacketOperation(operation);
     assert.equal(vm.javascript.link(0, vm.vm['native-call'](null, repair, packets.empty())), cyclic);
+    vm.vm['native-check-apply-list'](cyclic);
     vm.vm['native-check-arguments'](cyclic, length, length);
     assert.deepEqual(vm.javascript.list(vm.vm['native-rest-argument'](cyclic, 0), value => value),
       Array(length).fill(null), 'Repair preserves every original argument slot.');
@@ -2922,6 +2997,15 @@ try {
     const close = cell => vm.vm['native-close'](rawEntries.entry, parent, vm.vm['native-cons'](cell, null));
     const location = vm.vm['native-cell'](originalFirst);
     const owner = close(location);
+    const capture = vm.vm['native-capture'];
+    assert.equal(capture(owner, 0), location);
+    rejectPacketOperation(() => capture(foreign, 0));
+    rejectPacketOperation(() => capture(owner, -1));
+    const slots = coreFields(owner).values[5];
+    publicVectors.set(slots, digits);
+    rejectPacketOperation(() => capture(owner, 0));
+    rejectPacketOperation(() => readCapture(owner, 0));
+    publicVectors.set(slots, location);
     assert.equal(readCapture(owner, 0), originalFirst);
     for (const invalid of [null, foreign, digits, parent, close(sharedOperand), close(emptyVector)]) {
       rejectPacketOperation(() => readCapture(invalid, 0));
@@ -2932,6 +3016,7 @@ try {
     vm.vm[`core-set:${vectorType}`](location, 1, originalFirst);
     assert.equal(readCapture(owner, 0), originalFirst);
     vm.vm['native-cell-write'](location, changedFirst);
+    assert.equal(capture(owner, 0), location);
     assert.equal(readCapture(owner, 0), changedFirst);
   }
   for (const invalid of [null, sharedOperand, digits, emptyVector, ...invalidVectors]) {
@@ -2963,6 +3048,94 @@ try {
     assert.equal(vm.vm['native-argument'](packet, 0), changedClass);
     return result;
   };
+  {
+    const ieee = vm.vm['native-ieee-call'];
+    const packetOf = operands => {
+      const packet = vm.vm['native-arguments'](operands.length);
+      operands.forEach((value, i) => packets.set(packet, i, value));
+      return packet;
+    };
+    const five = packetFunction('*soundness-packet-values*');
+    const many = () => packetOf([heldPair, null, null, null, elements[0]]);
+    const none = packetOf(Array(5).fill(null));
+    for (const full of [packet => ieee(five, packet, 0, 0),
+      packet => vm.vm['native-call'](null, five, packet)]) {
+      const values = vm.javascript.list(full(many()), value => value);
+      assert.equal(values.length, 3);
+      assert.equal(values[0], elements[0]);
+      assert.equal(values[1], null);
+      assert.equal(values[2], heldPair);
+      assert.equal(full(none), null);
+    }
+    assert.equal(ieee(five, none, 0, 1), null);
+    assert.equal(vm.vm['native-call-captured'](null, five, none)[4], 0);
+    // The tail wrapper returns NIL even though its attached worker returns A.
+    assert.equal(ieee(sibling, args, 0, 2), null);
+    const badResult = vm.vm['native-attach-direct-root'](uncheckedResult, rawEntries.direct, 2);
+    const exact = vm.vm['native-ieee2'];
+    for (const flags of [0, 1, 2]) {
+      for (const invalid of [foreign, packets.empty(), digits]) {
+        rejectPacketOperation(() => exact(invalid, ...elements, flags));
+        rejectPacketOperation(() => exact(copied, elements[0], invalid, flags));
+      }
+    }
+    assert.equal(exact(sibling, ...elements, 2), null);
+    for (const flags of [0, 1]) {
+      rejectPacketOperation(() => exact(mismatched, ...elements, flags));
+      rejectPacketOperation(() => exact(scalarWorkers[1], ...elements, flags));
+      rawResult.value = packets.empty();
+      rejectPacketOperation(() => exact(badResult, ...elements, flags));
+      rawResult.value = elements[0];
+      const result = fn => {
+        const value = exact(fn, ...elements, flags);
+        if (flags) return value;
+        const group = vm.javascript.list(value, item => item);
+        assert.equal(group.length, 1);
+        return group[0];
+      };
+      assert.equal(result(badResult), elements[0]);
+      assert.equal(result(sibling), elements[0]);
+      assert.equal(result(copied), null);
+      // The application checkpoint can change usage again after call entry.
+      try {
+        assert.equal(acrossEntryInterrupt(() => vm.vm['native-set-argument-usage'](copied, 2),
+          () => result(copied), () => vm.vm['native-set-argument-usage'](copied, 1)), elements[0]);
+      } finally {vm.vm['native-set-argument-usage'](copied, 0);}
+    }
+    for (const call of [...nativePacketCalls, (fn, packet) => ieee(fn, packet, 0, 1),
+      (fn, packet) => vm.javascript.link(0, ieee(fn, packet, 0, 0))]) {
+      checkScalarResult(call(scalarWorkers[0], packets.empty()));
+      checkScalarResult(call(scalarWorkers[4], packetOf(Array(4).fill(null))));
+      const fiveArgs = many();
+      assert.equal(call(five, fiveArgs), elements[0]);
+      assert.equal(acrossEntryInterrupt(() => packets.set(fiveArgs, 4, changedClass),
+        () => call(five, fiveArgs)), elements[0]);
+      assert.equal(call(five, fiveArgs), changedClass);
+      const wide = packetOf(wideArgs);
+      packets.set(wide, 14, packets.empty());
+      rejectPacketOperation(() => call(wideWorker, wide));
+      packets.set(wide, 14, null);
+      assert.equal(call(wideWorker, wide), elements[0]);
+      rejectPacketOperation(() => call(mismatched, args));
+      rejectPacketOperation(() => call(sibling, packets.empty()));
+      rejectPacketOperation(() => call(copied, packets.make(null, packets.empty())));
+      for (const invalid of [foreign, packets.empty()]) {
+        rawResult.value = invalid;
+        rejectPacketOperation(() => call(badResult, args));
+      }
+      rawResult.value = elements[0];
+      assert.equal(call(badResult, args), elements[0]);
+      assert.equal(call(copied, args), null);
+      const packet = packets.make(...elements);
+      assert.equal(acrossEntryInterrupt(() => {
+        packets.set(packet, 0, changedClass);
+        vm.vm['native-set-argument-usage'](copied, 1);
+      }, () => call(copied, packet)), elements[0]);
+      assert.equal(call(copied, packet), changedClass);
+      vm.vm['native-set-argument-usage'](copied, 0);
+      assert.equal(call(sibling, args), elements[0]);
+    }
+  }
   for (const call of nativePacketCalls) {
     const escaped = callAcrossPacketInterrupt(call, nextGeneric, packets.wide(...originalOperands));
     const values = vm.vm['native-call'](null, escaped, packets.empty());
@@ -3100,6 +3273,41 @@ try {
       return {fn, packet:entries.entry, worker:entries['scalar-entry']};
     };
     const unused = scalarPair('discarded-entry'), captured = scalarPair('captured-entry');
+    // Canonically typed packets can be mutated by another module. Own the
+    // slots before returning a closure, while retaining the actual cells.
+    for (const close of [
+      (parent, args) => vm.vm['native-close'](rawEntries.entry, parent, args),
+      (parent, args) => vm.vm['native-close-fixed'](rawEntries.entry, parent, args, 0),
+      (parent, args) => vm.vm['native-close-cached'](rawEntries.entry, parent, args, 0, 0),
+      ...[-1, 0].map(slot => (parent, args) =>
+        vm.vm['native-close-scalar'](unused.packet, unused.worker, parent, args, slot)),
+    ]) {
+      const parent = literalOwner(null), cell = vm.vm['native-cell'](originalFirst);
+      const args = packets.make(cell, digits);
+      rejectPacketOperation(() => close(parent, args));
+      packets.set(args, 1, sharedOperand);
+      const owner = close(parent, args);
+      packets.set(args, 0, null);
+      packets.set(args, 1, packets.empty());
+      rejectPacketOperation(() => close(parent, args));
+      vm.vm['native-cell-write'](cell, changedFirst);
+      assert.equal(vm.vm['native-capture-cell'](owner, 0), changedFirst);
+      assert.equal(vm.vm['native-capture'](owner, 1), sharedOperand);
+      packets.set(args, 0, cell);
+      packets.set(args, 1, sharedOperand);
+      assert.equal(vm.vm['native-capture'](close(parent, args), 0), cell);
+    }
+    {
+      const close = vm.vm['native-close-cached'], parent = literalOwner(null);
+      const args = vm.vm['native-arguments'](1);
+      rejectPacketOperation(() => close(rawEntries.entry, parent, args, 0, 0));
+      vm.vm['native-argument-set'](args, 0, sharedOperand);
+      const owner = close(rawEntries.entry, parent, args, 0, 0);
+      rejectPacketOperation(() => close(rawEntries.direct, parent, args, 0, 0));
+      rejectPacketOperation(() => close(rawEntries.entry, foreign, args, 0, 0));
+      close(rawEntries.entry, owner, packets.empty(), 0, 0);
+      assert.equal(vm.vm['native-capture'](owner, 0), sharedOperand);
+    }
     const counts = vm.vm['core-scalar-services'].get(1);
     assert.equal(counts(unused.packet, unused.worker), (1 << 3) | (1 << 5));
     assert.equal(counts(captured.packet, captured.worker), 0);

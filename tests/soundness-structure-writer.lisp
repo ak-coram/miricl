@@ -105,6 +105,21 @@
          (cycle (list (car slots)))
          (left (soundness-full :x "a" :y 42))
          (right (soundness-full :x "A" :y 42)))
+    ;; An early :NAME match must not hide a private array in a later value.
+    ;; Repair the same descriptor and retry the accessor installation.
+    (let ((allocate (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%ALLOCATE")))
+          (maker (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%STRUCTURE-FUNCTION"))))
+      (dolist (padding '(0 64))
+        (let* ((properties (list* :name 'x :location 0 (make-list padding)))
+               (end (last properties))
+               (slot (funcall allocate (class-of (car slots)) properties))
+               (owner (funcall allocate (class-of class) (list :slots (list slot)))))
+          (flet ((install () (funcall maker (lambda (x) x) owner slot 0)))
+            (setf (cdr end) (cons :extra foreign-slots))
+            (assert (handler-case (progn (install) nil)
+                      (type-error (condition) (eq properties (type-error-datum condition)))))
+            (setf (cdr end) nil)
+            (assert (functionp (install)))))))
     (setf (cdr cycle) cycle)
     (dolist (invalid (list foreign-slots cycle) t)
       (assert (unwind-protect

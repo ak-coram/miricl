@@ -303,16 +303,26 @@
         (sequence-node (lambda () item)
                        (lambda () (hash-map-seq storage map-p (1+ index) size)))))))
 
-(defun seq-value (value)
-  ;; A lazy seq can produce another lazy seq, an empty collection, or nil.
+(defun realize-deferred-sequence (state)
   ;; Cache each successful realization and release its captured inputs.
-  (loop while (kindp value :seq) do
-        (let ((state (collection-storage value)))
-          (unless (deferred-sequence-p state) (return-from seq-value value))
-          (when (deferred-sequence-thunk state)
-            (setf (deferred-sequence-value state) (invoke-value-0 (deferred-sequence-thunk state))
-                  (deferred-sequence-thunk state) nil))
-          (setf value (deferred-sequence-value state))))
+  (when (deferred-sequence-thunk state)
+    (setf (deferred-sequence-value state) (invoke-value-0 (deferred-sequence-thunk state))
+          (deferred-sequence-thunk state) nil))
+  (deferred-sequence-value state))
+
+(defmacro with-seq-storage ((value state) concrete fallback)
+  ;; Unwrap lazy seqs in the caller's local VALUE. A concrete cursor can
+  ;; answer directly using the storage we just inspected. Other values
+  ;; still go through the ordinary conversion, including user Seqable.
+  `(loop while (kindp ,value :seq) do
+         (let ((,state (collection-storage ,value)))
+           ;; Concrete cursors are closures. Skip the structure test for them.
+           (when (or (functionp ,state) (not (deferred-sequence-p ,state)))
+             (return ,concrete))
+           (setf ,value (realize-deferred-sequence ,state)))
+         finally (return ,fallback)))
+
+(defun seq-from-collection (value)
   (setf value (array-elements value))
   (cond ((null value) nil)
         ((kindp value :list) (when (collection-storage value) value))
@@ -330,6 +340,9 @@
         ((record-value-p value) (record-seq value))
         ((implements-owner-p value "clojure.lang.Seqable") (call-interface "clojure.lang.Seqable" "seq" value))
         (t (raise-clj :type "Expected a seqable value"))))
+
+(defun seq-value (value)
+  (with-seq-storage (value state) value (seq-from-collection value)))
 
 (defun seq-first (seq)
   (cond ((null seq) nil)
@@ -1326,9 +1339,15 @@
         (unless (<= 0 size (1- array-dimension-limit)) (raise-clj :bounds "Invalid array size ~D" size))
         (make-array size :initial-element nil))
       (if (simple-vector-p v) (copy-seq v) (object-array-from v))))
-(defun clj-first (v) (seq-first (seq-value v)))
-(defun clj-rest (v) (or (seq-tail (seq-value v)) *empty-list*))
-(defun clj-next (v) (seq-next (seq-value v)))
+(defun clj-first (v)
+  (with-seq-storage (v state) (funcall state :first) (seq-first (seq-from-collection v))))
+
+(defun clj-tail (v)
+  (with-seq-storage (v state) (funcall state :rest) (seq-tail (seq-from-collection v))))
+
+;; REST preserves an unforced tail. NEXT asks whether it is nonempty.
+(defun clj-rest (v) (or (clj-tail v) *empty-list*))
+(defun clj-next (v) (seq-value (clj-tail v)))
 (defcore-forward "first" (1 1) clj-first)
 (defcore-forward "rest" (1 1) clj-rest)
 (defcore-forward "next" (1 1) clj-next)

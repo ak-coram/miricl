@@ -2,16 +2,69 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+(defun wat-invalid-spine (datum)
+  `(call $type-fail ,datum (call $symbol-value ,(clos-library-reference '%proper-list-type))
+     (i32.const ,(runtime-error-code :expected-designator))))
+
 (define-runtime-function $check-apply-list (($args :nullable-object)) ()
-  ;; Match APPLY's proper-list validation before checking the lambda's arity.
-  #@(drop (call $checked-spine-count (local.get $args) (i32.const 1))))
+  (:locals ($cursor :nullable-object) ($cell (ref $cons)) ($remaining i32))
+  ;; Check a bounded prefix without counting or testing for cycles. A cycle
+  ;; remains reachable from the suffix, even if it includes prefix cells.
+  ;; Neither walk polls. Report the original argument on every failure.
+  #@(local.set $cursor (local.get $args))
+  #@(local.set $remaining (i32.const 64))
+  #@(block $invalid
+    (block $end (result (ref null eq))
+      (loop $next
+        (local.set $cell (br_on_cast_fail $end (ref null eq) (ref $cons) (local.get $cursor)))
+        (br_if $invalid (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
+        (local.set $cursor (struct.get $cons $cdr (local.get $cell)))
+        (br_if $next (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
+      (local.get $cursor))
+    (if (ref.is_null) (then (return)))
+    (if (i64.ge_s (call $checked-list-length (local.get $cursor) (i32.const 1)) (i64.const 0))
+      (then (return))))
+  (wat-string (wat-invalid-spine '(local.get $args))))
+
+;; Keep the first matching value cons, even when its CAR is NIL. A final
+;; unpaired indicator has no value cons. Validate past any hit without
+;; polling or invoking user code, just like mode 1 of $checked-list-length.
+(define-runtime-function $checked-property-cell
+    (($root :nullable-object) ($key :nullable-object)) (:nullable-object)
+  (:locals ($cursor :nullable-object) ($remaining i32) ($link (ref $cons))
+           ($indicator :nullable-object) ($found :nullable-object))
+  #@(local.set $cursor (local.get $root))
+  #@(local.set $remaining (i32.const 32))
+  #@(block $invalid
+    (block $end (result (ref null eq))
+      (loop $next
+        (local.set $link (br_on_cast_fail $end (ref null eq) (ref $cons) (local.get $cursor)))
+        (local.set $indicator (struct.get $cons $car (local.get $link)))
+        (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $indicator))))
+        (local.set $link (br_on_cast_fail $end (ref null eq) (ref $cons)
+          (struct.get $cons $cdr (local.get $link))))
+        (br_if $invalid (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $link)))))
+        (if (i32.and (ref.eq (local.get $indicator) (local.get $key)) (ref.is_null (local.get $found)))
+          (then (local.set $found (local.get $link))))
+        (local.set $cursor (struct.get $cons $cdr (local.get $link)))
+        (br_if $next (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
+      (local.get $cursor))
+    (if (ref.is_null) (then (return (local.get $found))))
+    ;; At the pair limit any cycle remains reachable from the suffix.
+    ;; A non-NIL cast failure also leaves a malformed spine at CURSOR.
+    (br_if $invalid (i64.lt_s
+      (call $checked-list-length (local.get $cursor) (i32.const 1)) (i64.const 0)))
+    (if (ref.is_null (local.get $found))
+      (then (return_call $property-cell (local.get $cursor) (local.get $key))))
+    (return (local.get $found)))
+  (wat-string (wat-invalid-spine '(local.get $root)))
+  #@(unreachable))
 
 (define-runtime-function $checked-spine-count (($args :nullable-object) ($mode i32)) (i64)
   (:locals ($count i64))
   #@(local.set $count (call $checked-list-length (local.get $args) (local.get $mode)))
   #@(if (i64.lt_s (local.get $count) (i64.const 0))
-    (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-      (i32.const ,(runtime-error-code :expected-designator)))))
+    (then ,(wat-invalid-spine '(local.get $args))))
   #@(local.get $count))
 
 (define-runtime-function $checked-apply-count (($args :nullable-object)) (i32)
@@ -1473,7 +1526,7 @@
   #@(ref.null eq))
 
 (define-runtime-section list-operations-runtime-wat ()
-  ($check-apply-list) ($checked-spine-count) ($checked-apply-count) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
+  ($check-apply-list) ($checked-property-cell) ($checked-spine-count) ($checked-apply-count) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
   ($check-generic-arguments) ($check-generic-arity)
   ($check-keyword-pairs) ($keyword-single-pair-valid-p) ($check-keywords-native)
   ($list-type-error) ($require-list-cl) ($require-list) ($natural-count-cl) ($natural-count) ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)

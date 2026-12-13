@@ -71,6 +71,27 @@
     (assert (eq (third first) (third (funcall a 30))))))
 (values)
 
+;; A wide environment spans the initial argument packet and two further
+;; fills. Warm the nested closure before saving, then mutate its sibling's
+;; shared cell across both old and newly obtained readers after restore.
+(defparameter *ref-wide-captures*
+  (let ((factory
+          (miricl-compiler:compile-native
+           '(lambda (a b c d e f g h i j k l counter)
+              (declare (optimize (debug 0)))
+              (list (lambda () (lambda () (list a b c d e f g h i j k l counter)))
+                    (lambda () (incf counter)))))))
+    (let* ((pair (funcall factory 1 2 3 4 nil 6 7 8 9 10 11 12 0))
+           (reader (funcall (first pair))))
+      (assert (equal (funcall reader) '(1 2 3 4 nil 6 7 8 9 10 11 12 0)))
+      (cons reader pair))))
+
+(defun check-ref-wide-captures ()
+  (destructuring-bind (reader make-reader advance) *ref-wide-captures*
+    (and (= (funcall advance) 1)
+         (equal (funcall reader) '(1 2 3 4 nil 6 7 8 9 10 11 12 1))
+         (equal (funcall (funcall make-reader)) (funcall reader)))))
+
 (defvar *ref-scope* :outside)
 
 (let ((entries

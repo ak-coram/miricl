@@ -85,13 +85,48 @@
                       item)]
   (assert (= [3 1 4] (reduce-kv #'*kv-step* nil [3 4 5]))))
 
-(doseq [view? [false true]]
+(doseq [view [:vector :subvec :seq]]
   (let [a (object-array [0 1 2 3]) v (vec a)
-        coll (if view? (subvec v 1 3) v)]
-    (assert (= (if view? [1 42] [0 1 42 3])
+        coll (if (= view :seq) (seq a) (if (= view :subvec) (subvec v 1 3) v))]
+    (assert (= (if (= view :subvec) [1 42] [0 1 42 3])
                (reduce (fn [result item]
                          (when (= item 1) (aset a 2 42))
-                         (conj result item)) [] coll)))))
+                         (conj result item)) [] coll)))
+    (when (= view :seq)
+      (aset a 0 7)
+      (assert (= 7 (first coll))))))
+
+(let [calls (atom 0)
+      xs (cons 4 (lazy-seq (swap! calls inc) '(8)))
+      tail (rest xs)]
+  (assert (= 4 (reduce (fn [_ x] (reduced x)) nil xs)))
+  (assert (= 0 @calls))
+  (assert (= 12 (reduce + 0 xs)))
+  (assert (= 8 (first tail)))
+  (assert (= 12 (reduce + 0 xs)))
+  (assert (= 1 @calls)))
+
+(let [calls (atom 0)
+      a (object-array [2 3])
+      xs (lazy-seq
+           (if (= 1 (swap! calls inc))
+             (throw (ex-info "retry" {}))
+             (with-meta (seq a) {:live true})))]
+  (assert (= :caught (try (reduce + 0 xs) (catch ExceptionInfo e :caught))))
+  (assert (not (realized? xs)))
+  (assert (= 5 (reduce + 0 xs)))
+  (aset a 0 7)
+  (assert (= 10 (reduce + 0 xs)))
+  (assert (= 2 @calls)))
+
+;; FIRST and NEXT independently ask for the seq behind a deferred cursor.
+(let [calls (atom 0)
+      inner (reify clojure.lang.Seqable
+              (seq [_] (if (= 1 (swap! calls inc)) '(4 5) '(7 8))))
+      outer (reify clojure.lang.Seqable
+              (seq [_] (lazy-seq inner)))]
+  (assert (= [4 8] (reduce conj [] (lazy-seq outer))))
+  (assert (= 2 @calls)))
 
 (let [events (atom [])
       xs (reify clojure.lang.Seqable
