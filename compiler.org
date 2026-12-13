@@ -3029,12 +3029,15 @@ removed requires a saved graph at initialization. The loader
 validates field layouts, reference bounds and graphs against exported
 runtime descriptors. A header stream identifies each object's layout, present
 fields and short scalar prefix. Columns group values from the same field
-and descriptor. During restoration, reference arrays and records with one
-mutable integer followed by mutable references keep their decoded words
-in a shared temporary buffer. This lets the loader fill those objects
-after their targets exist without encoding and decoding the references
-again. The loader records symbol indexes and page directories during
-discovery and validates their typed edges in object ID order before
+and descriptor. During restoration, the loader indexes reference arrays
+and decoded records by word offset in a shared temporary buffer. Records
+with one mutable integer followed by mutable references use fixed slot
+offsets. Other records store only present fields, using two words for
+each 64-bit value. This lets the loader revisit fields in dependency
+order without encoding and decoding them again. The initial capacity
+estimate uses four words per object, capped at 2^24 words. The buffer
+grows as needed. The loader records symbol indexes and page directories
+during discovery and validates their typed edges in object ID order before
 constructing dependent objects. The writer collects successive columns, starting with the
 header, in groups of up to 1024. To improve outer compression, the writer
 can choose the next column by comparing the byte distribution at the end
@@ -3140,9 +3143,12 @@ value explicitly. Variable-length distance codes group the first byte of
 each code in one column, the second bytes in another, and so on. The loader
 checks the expansion limit, each run's extent, populated cache ranks and
 the distance against the bytes already produced. It verifies exact
-input and output coverage before allocating the decoded stream. Overlapping
-copies read the newly produced bytes in order. Each array retains its own length and
-identity, and decoded native modules go through normal entry validation.
+input and output coverage before allocating the decoded stream. The decoder
+tracks positions in each distance and operand lane directly. It copies short
+runs with indexed accesses and uses bulk copies for longer independent
+runs. Overlapping matches read the newly produced bytes in order. Each
+array retains its own length and identity, and decoded native modules go
+through normal entry validation.
 
 The writer assigns an ID to each distinct heap object at first discovery.
 Roots carry absolute IDs. Each reference field column carries one tag byte
@@ -3190,7 +3196,10 @@ packed descriptor shape, character and float payloads, and block ownership
 before publishing roots. During the initial scan the loader allocates
 arrays and structs with no immutable fields. Numeric arrays have no graph
 dependencies, so the loader fills them directly from their columns. For
-byte-encoded storage it can copy a bounded input through linear memory.
+byte-encoded native code and integer digits, the loader checks the entire
+input extent and stages at most 1 MiB at a time in linear memory. Larger
+arrays receive successive chunks directly in the final WasmGC array.
+The runtime checks its physical type and both ranges before writing.
 Native functions, direct entries and debugger wrappers share a private
 WasmGC byte array for their module. Ordinary digit arrays retain their
 32-bit elements. The loader checks the module's byte encoding, the size
@@ -3204,6 +3213,15 @@ fields all have omitted defaults, it validates those defaults through the
 runtime setter before reusing the constructor defaults on later instances.
 Transient scheduler, decoder and executable-permission state is rebuilt
 or falls back after restoration.
+
+The browser adapter shares the validated module's import and export
+descriptors between native metadata checks, proof queries and installation.
+The bounded proof reader accounts for the encoded name lengths and uses
+the engine's exact names. For worker signatures it records the arity only
+when all parameters and the single result are externrefs. Restoration
+skips direct-entry certificates that only fresh installation consumes.
+It still checks compact entry metadata and establishes projection and
+scalar packet permissions against the installed functions.
 
 During live native installation the browser and host adapters can reuse a
 validated module instance and entry table for matching guest code storage.

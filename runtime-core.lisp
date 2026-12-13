@@ -434,13 +434,31 @@
                   append
                   `((global ,global i32 (i32.const ,id))
                     (export ,type-export (global ,global))
+                    ;; Snapshots and small arrays pass null and a linear source address.
+                    ;; For a staged chunk START is the destination offset. Consume the
+                    ;; JavaScript buffer at CURSOR before any further runtime calls.
                     (func (export ,copy-export) (param $storage externref) (param $start i32) (param $size i32)
-                      (result externref) (local $data (ref ,array)) (local $index i32)
-                      (local.set $data (array.new_default ,array (local.get $size)))
+                      (result externref) (local $data (ref null ,array)) (local $index i32)
+                      (local $source i32) (local $offset i32)
+                      (local.set $source (select (local.get $start) (global.get $cursor)
+                                           (ref.is_null (local.get $storage))))
+                      ,(wat-fail-when #@(i64.gt_u
+                        (i64.add (i64.extend_i32_u (local.get $source)) (i64.extend_i32_u (local.get $size)))
+                        (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16))) :malformed-form)
+                      (if (ref.is_null (local.get $storage))
+                        (then (local.set $data (array.new_default ,array (local.get $size))))
+                        (else
+                          (if (i32.eqz (ref.test (ref ,array) (any.convert_extern (local.get $storage))))
+                            (then ,(wat-fail :malformed-form)))
+                          (local.set $data (ref.cast (ref ,array) (any.convert_extern (local.get $storage))))
+                          (local.set $offset (local.get $start))
+                          ,(wat-fail-when #@(i64.gt_u
+                            (i64.add (i64.extend_i32_u (local.get $offset)) (i64.extend_i32_u (local.get $size)))
+                            (i64.extend_i32_u (array.len (local.get $data)))) :malformed-form)))
                       (block $done (loop $copy
                         (br_if $done (i32.ge_u (local.get $index) (local.get $size)))
-                        (array.set ,array (local.get $data) (local.get $index)
-                          (i32.load8_u (i32.add (local.get $start) (local.get $index))))
+                        (array.set ,array (local.get $data) (i32.add (local.get $offset) (local.get $index))
+                          (i32.load8_u (i32.add (local.get $source) (local.get $index))))
                         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
                       (extern.convert_any (local.get $data))))))
         (loop for (name kind . fields) in types for id from 0

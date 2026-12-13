@@ -308,20 +308,26 @@ function splitCoreOperands(bytes) {
 
 function joinCoreOperands(bytes) {
   const frame = new $(bytes);
-  const lanes = Array.from({length: 4}, () => new $(frame.take(frame.word())));
+  const lanes = Array.from({length: 4}, () => frame.take(frame.word()));
   if (frame.position !== bytes.length) throw new Error('Invalid byte filter extent in Miricl image.');
-  const size = lanes.reduce((total, lane) => total + lane.bytes.length, 0);
+  const size = lanes.reduce((total, lane) => total + lane.length, 0);
+  const main = lanes[0], positions = [0, 0, 0, 0];
   const output = new Uint8Array(size);
   //~ Every output byte consumes one bounded lane byte. Filling the output
   //~ therefore exhausts all four lanes, including a partial operand at EOF.
-  for (let index = 0; index < size;) {
-    const byte = output[index++] = lanes[0].byte();
+  for (let index = 0, cursor = 0; index < size;) {
+    if (cursor === main.length) throw new Error('Truncated Miricl image.');
+    const byte = output[index++] = main[cursor++];
     const lane = coreOperandLane(byte);
     if (!lane) continue;
+    const data = lanes[lane];
+    let pos = positions[lane];
     for (let digit = 0; digit < 3 && index < size; digit++) {
-      const next = output[index++] = lanes[lane].byte();
+      if (pos === data.length) throw new Error('Truncated Miricl image.');
+      const next = output[index++] = data[pos++];
       if (next < 128) break;
     }
+    positions[lane] = pos;
   }
   return output;
 }
@@ -708,39 +714,42 @@ function unpackCoreBytes(frame, group) {
   const columns = Array.from({length: 8}, () => frame.take(frame.word()));
   if (frame.position !== frame.bytes.length || (!group && size > 4 * columns.reduce((n, c) => n + c.length, 0))) fail();
   //~ Validate exact coverage and each backward reference before allocating the output.
+  const [literals, runData, lengthData, ...distances] = columns;
   function walk(bytes) {
-    const [literals, runs, lengths, ...distances] = columns.map(column => new $(column));
+    const runs = new $(runData), lengths = new $(lengthData);
+    const positions = [0, 0, 0, 0, 0];
     const recent = [0, 0, 0, 0];
-    function readDistance() {
-      let code = 0;
-      for (let i = 0; i < 5; i++) {
-        const b = distances[i].byte();
-        if ((i === 4 && b > 15) || (i > 0 && b === 0)) fail();
-        code += (b & 127) * 2 ** (7 * i);
-        if (b < 128) break;
-      }
-      const value = code < 4 ? recent[code] : code - 4;
-      rememberDistance(recent, code < 4 ? code : 3, value);
-      return value;
-    }
-    let out = 0;
+    let out = 0, pos = 0;
     for (;;) {
       const run = runs.word();
-      if (run > size - out) fail();
-      if (run > literals.bytes.length - literals.position) fail();
-      if (bytes && run) bytes.set(literals.take(run), out);
-      else literals.position += run;
+      if (run > size - out || run > literals.length - pos) fail();
+      if (bytes) {
+        if (run >= 64) bytes.set(literals.subarray(pos, pos + run), out);
+        else for (let j = 0; j < run; j++) bytes[out + j] = literals[pos + j];
+      }
+      pos += run;
       out += run;
-      if (lengths.position === lengths.bytes.length) break;
-      const count = lengths.word() + coreMatchMinimum, distance = readDistance();
+      if (lengths.position === lengthData.length) break;
+      const count = lengths.word() + coreMatchMinimum;
+      let code = 0;
+      for (let i = 0; ; i++) {
+        const b = distances[i][positions[i]++];
+        if (b === undefined || (i === 4 && b > 15) || (i && !b)) fail();
+        code |= (b & 127) << (7 * i);
+        if (b < 128) break;
+      }
+      code >>>= 0;
+      const distance = code < 4 ? recent[code] : code - 4;
+      rememberDistance(recent, code < 4 ? code : 3, distance);
       if (!distance || distance > out || count > coreMatchLimit || count > size - out) fail();
       if (bytes) {
-        if (count <= distance) bytes.copyWithin(out, out - distance, out - distance + count);
+        if (count >= 32 && count <= distance) bytes.copyWithin(out, out - distance, out - distance + count);
         else for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
       }
       out += count;
     }
-    if (out !== size || [literals, runs, ...distances].some(c => c.position !== c.bytes.length)) fail();
+    if (out !== size || pos !== literals.length || runs.position !== runData.length ||
+        distances.some((d, i) => positions[i] !== d.length)) fail();
   }
   walk();
   const bytes = new Uint8Array(size);
@@ -1130,72 +1139,237 @@ function ae(vm, base, weakTables, tables, coldSize) {
   image.set(roots.result(), base.length + framing.position);
   return image;
 }
-S(ae,"captureCore");function H(w,t){const e=WebAssembly.Module.customSections(w,"miricl.entries"),s=S(l=>{throw new Error(`Invalid native entry metadata: ${l}.`)},"fail");if(!e.length)return WebAssembly.Module.exports(w).some(l=>l.name==="entries"&&l.kind==="table")&&s("missing section for entries table"),null;e.length!==1&&s("duplicate section");const r=new $(new Uint8Array(e[0])),i=S(()=>{const l=r.position,g=r.word();return r.position>l+1&&r.bytes[r.position-1]===0&&s("noncanonical integer"),g},"word");i()!==2&&s("unsupported version");const n=i(),o=r.take(1)[0];(!n||n>t.length)&&s("entry count exceeds module bounds"),o>1&&s("unknown descriptor mode");const a=o?Array.from({length:n},i):new Uint8Array(n);r.position!==r.bytes.length&&s("descriptor extent");let d=0;for(const l of a){const g=l&31,x=l>>>5;if(!g){l&&s("usage without direct entry");continue}g>17&&s("direct arity exceeds sixteen arguments"),x&&x-1>=2**(g-1)&&s("argument usage exceeds arity"),d++}const k=n+d;k>t.length&&s("table size exceeds module bounds");let m;for(const l of q(t)){if(l.kind===8&&s("start function is not permitted"),l.kind!==4)continue;m&&s("duplicate table section");const g=new $(l.payload);(g.word()!==1||g.take(1)[0]!==112||g.word()!==1||g.word()!==k||g.word()!==k||g.position!==g.bytes.length)&&s("expected one fixed funcref table matching the entries"),m=!0}return(!m||WebAssembly.Module.imports(w).some(l=>l.kind==="table"))&&s("entry table must be defined by the module"),WebAssembly.Module.exports(w).some(l=>l.name==="entries"&&l.kind==="table")||s("missing entries table export"),{count:n,size:k,descriptors:a}}S(H,"compactNativeEntries");function ce(w,t){try{if(w.length>1048576)return null;let e=16384;const s=S((y=1)=>{if((e-=y)<0)throw 0},"spend"),r=S(y=>new $(y),"read"),i=S(y=>{const I=y.word();return s(I),I},"count"),n=S(y=>new TextDecoder("utf-8",{fatal:!0}).decode(y.take(i(y))),"text"),o=S(y=>{if(y.position!==y.bytes.length)throw 0},"complete"),a=[],d=[],k=[],m=[],l=new Map;let g=null;for(const{kind:y,payload:I}of q(w)){s();const f=r(I);if(y===1){for(let h=i(f);h--;){const form=f.take(1)[0];if(form!==96){const prefix=form===94&&a.length===0?[127,1]:form===80&&a.length===2?[0,95,3,127,1,109,1,109,1]:form===80&&a.length===3?[0,94,109,1]:form===79&&a.length===4?[1,3,94,109,1]:form===78&&a.length===1?[1,80,0,95,7,127,0,127,1,124,0,99,0,0,109,1,109,1,109,1]:null;if(!prefix||!f.take(prefix.length).every((v,j)=>v===prefix[j]))throw 0;a.push(null);continue}const c=[...f.take(i(f))],p=[...f.take(i(f))];if(![...c,...p].every(u=>[127,126,125,124,123,112,111,109].includes(u)))throw 0;a.push({parameters:c,results:p})}o(f)}else if(y===2){for(let h=i(f);h--;){const c=n(f),p=n(f),u=f.take(1)[0];if(u===3&&c==="p"){f.take(2);continue}if(u===4&&c==="m"){f.take(1);f.word();continue}if(u!==0)throw 0;d.push({module:c,name:p,type:f.word()})}o(f)}else if(y===3){for(let h=i(f);h--;)k.push(f.word());o(f)}else if(y===7){for(let h=i(f);h--;){const c=n(f),p=f.take(1)[0],u=f.word();p===0&&l.set(c,u)}o(f)}else{if(y===8)throw 0;if(y===9&&t){for(let h=i(f);h--;){const c=f.word();if(c===0&&g===null){if(f.take(3).some((p,u)=>p!==[65,0,11][u]))throw 0;g=[];for(let p=i(f);p--;)g.push(f.word())}else if(c===3){if(f.take(1)[0]!==0)throw 0;for(let p=i(f);p--;)f.word()}else throw 0}o(f)}else if(y===10){for(let h=i(f);h--;)m.push(f.take(f.word()));o(f)}}}if(k.length!==m.length||t&&g?.length!==t.size)return null;const x=S((y,I)=>y&&y.parameters.length===I&&y.parameters.every(f=>f===111)&&y.results.length===1&&y.results[0]===111,"signature"),A=(index, arity) => {
-  //~ 0 is unknown, 1 is NIL, and 2+n is Lisp argument n. The closure
-  //~ and padding arguments cannot authorize a returned value.
+S(ae,"captureCore");
+function compactNativeEntries(module, bytes, imports, exports) {
+  const sections = WebAssembly.Module.customSections(module, 'miricl.entries');
+  const fail = reason => { throw new Error(`Invalid native entry metadata: ${reason}.`); };
+  const exported = exports.some(entry => entry.name === 'entries' && entry.kind === 'table');
+  if (!sections.length) {
+    if (exported) fail('missing section for entries table');
+    return null;
+  }
+  if (sections.length !== 1) fail('duplicate section');
+  const reader = new $(new Uint8Array(sections[0]));
+  function word() {
+    const start = reader.position, value = reader.word();
+    if (reader.position > start + 1 && reader.bytes[reader.position - 1] === 0) fail('noncanonical integer');
+    return value;
+  }
+  if (word() !== 2) fail('unsupported version');
+  const count = word(), mode = reader.byte();
+  if (!count || count > bytes.length) fail('entry count exceeds module bounds');
+  if (mode > 1) fail('unknown descriptor mode');
+  const descriptors = mode ? Array.from({length: count}, word) : new Uint8Array(count);
+  if (reader.position !== reader.bytes.length) fail('descriptor extent');
+  let size = count;
+  for (const descriptor of descriptors) {
+    const width = descriptor & 31, usage = descriptor >>> 5;
+    if (!width) {
+      if (usage) fail('usage without direct entry');
+      continue;
+    }
+    if (width > 17) fail('direct arity exceeds sixteen arguments');
+    if (usage && usage - 1 >= 2 ** (width - 1)) fail('argument usage exceeds arity');
+    size++;
+  }
+  if (size > bytes.length) fail('table size exceeds module bounds');
+  let table = false;
+  for (const {kind, payload} of q(bytes)) {
+    if (kind === 8) fail('start function is not permitted');
+    if (kind !== 4) continue;
+    if (table) fail('duplicate table section');
+    const section = new $(payload);
+    if (section.word() !== 1 || section.byte() !== 112 || section.word() !== 1 ||
+        section.word() !== size || section.word() !== size || section.position !== payload.length)
+      fail('expected one fixed funcref table matching the entries');
+    table = true;
+  }
+  if (!table || imports.some(entry => entry.kind === 'table')) fail('entry table must be defined by the module');
+  if (!exported) fail('missing entries table export');
+  return {count, size, descriptors};
+}
+
+function nativeDirectProofs(bytes, compact, imports, exports, saved) {
   try {
-    const body = m[index - d.length], width = arity <= 4 ? 4 : 16;
-    if (!body || body.length > 1024 || !x(a[k[index - d.length]], width + 1)) return 0;
-    const reader = r(body), locals = [0], stack = [];
-    for (let arg = 0; arg < width; arg++) locals.push(arg < arity ? arg + 2 : 0);
-    for (let groups = i(reader); groups--; ) {
-      const count = i(reader);
-      if (locals.length + count > 64 || reader.take(1)[0] !== 111) return 0;
-      locals.push(...Array(count).fill(1)); // externref locals initialize to NIL
+    if (bytes.length > 1048576) return null;
+    let budget = 16384;
+    function spend(n = 1) {
+      if ((budget -= n) < 0) throw 0;
     }
-    for (let steps = 0; steps < 256; steps++) {
-      s();
-      const opcode = reader.take(1)[0];
-      if (opcode === 32) {
-        const origin = locals[reader.word()];
-        if (!origin) return 0;
-        stack.push(origin);
-      } else if (opcode === 33 || opcode === 34) {
-        const local = reader.word();
-        if (!local || local >= locals.length || !stack.length) return 0;
-        locals[local] = stack.pop();
-        if (opcode === 34) stack.push(locals[local]);
-      } else if (opcode === 26) {
-        if (!stack.length) return 0;
-        stack.pop();
-      } else if (opcode === 208) {
-        if (reader.take(1)[0] !== 111) return 0;
-        stack.push(1);
-      } else if (opcode === 16 || opcode === 18) {
-        const target = d[reader.word()];
-        if (stack.length !== 1 || target?.module !== 'm' || target.name !== 'return1' ||
-            !x(a[target.type], 1)) return 0;
-        let end = reader.take(1)[0];
-        if (end === 15) end = reader.take(1)[0];
-        return end === 11 && reader.position === body.length ? stack[0] : 0;
-      } else return 0;
+    function count(reader) {
+      const n = reader.word();
+      spend(n);
+      return n;
     }
-  } catch {}
-  return 0;
-},E=new Set,T=new Set;if(t){let y=t.count;for(const I of t.descriptors)I&&(A(g[y],(I&31)-1)&&T.add(y),y++)}else for(const[y,I]of l){const f=/^direct-entry(?:[0-9]+)?-([0-9]|1[0-6])$/.exec(y);f&&A(I,Number(f[1]))&&E.add(y)}
-const projections = new Map();
-const scalarPackets = new Map();
-for (let worker = 0; worker < m.length && e > 0; worker++) {
-  const signature = a[k[worker]];
-  if (x(signature, 2)) {
-    // The packet entry must forward its actual owner and packet to this
-    // particular worker, with the sentinel count and all padding intact.
-    const body = r(m[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
-    if (m[worker].length > prefix.length && prefix.every((b, j) => m[worker][j] === b)) {
-      body.take(prefix.length);
-      const target = body.word();
-      if (body.byte() === 11 && body.position === body.bytes.length && m[target - d.length]) {
-        const mask = scalarDiscardCounts(r(m[target - d.length]), d);
-        if (mask) scalarPackets.set(d.length + worker, {target, mask});
+    function skipName(reader) {
+      const n = count(reader);
+      reader.position += n;
+      if (reader.position > reader.bytes.length) throw 0;
+    }
+    //~ Only (externref ...) -> externref can certify a worker. Consume both
+    //~ vectors and reject encodings outside the supported one-byte types.
+    function externCount(reader) {
+      let extern = true;
+      const n = count(reader);
+      for (let j = 0; j < n; j++) {
+        const type = reader.byte();
+        if (type !== 111) {
+          extern = false;
+          if (![127,126,125,124,123,112,109].includes(type)) throw 0;
+        }
+      }
+      return extern ? n : -1;
+    }
+    const arities = [], functions = [], types = [], bodies = [], functionExports = new Map();
+    let entries = null;
+    for (const {kind, payload} of q(bytes)) {
+      spend();
+      const section = new $(payload);
+      if (kind === 1) {
+        for (let n = count(section); n--; ) {
+          const form = section.byte();
+          if (form === 96) {
+            const parameters = externCount(section);
+            arities.push(externCount(section) === 1 ? parameters : -1);
+            continue;
+          }
+          //~ Recognize only the fixed GC prefix, preserving type indices.
+          const prefix = form === 94 && arities.length === 0 ? [127,1] :
+            form === 80 && arities.length === 2 ? [0,95,3,127,1,109,1,109,1] :
+            form === 80 && arities.length === 3 ? [0,94,109,1] :
+            form === 79 && arities.length === 4 ? [1,3,94,109,1] :
+            form === 78 && arities.length === 1 ? [1,80,0,95,7,127,0,127,1,124,0,99,0,0,109,1,109,1,109,1] : null;
+          if (!prefix || !section.take(prefix.length).every((v, j) => v === prefix[j])) throw 0;
+          arities.push(-1);
+        }
+      } else if (kind === 2) {
+        for (let n = count(section), j = 0; n--; ) {
+          const {module, name} = imports[j++];
+          skipName(section);
+          skipName(section);
+          const tag = section.byte();
+          if (tag === 3 && module === 'p') section.take(2);
+          else if (tag === 4 && module === 'm') {
+            section.byte();
+            section.word();
+          } else if (tag === 0) functions.push({module, name, type: section.word()});
+          else throw 0;
+        }
+      } else if (kind === 3) {
+        for (let n = count(section); n--; ) types.push(section.word());
+      } else if (kind === 7) {
+        for (let n = count(section), j = 0; n--; ) {
+          const name = exports[j++].name;
+          skipName(section);
+          const tag = section.byte(), index = section.word();
+          if (tag === 0) functionExports.set(name, index);
+        }
+      } else if (kind === 8) throw 0;
+      else if (kind === 9 && compact) {
+        for (let n = count(section); n--; ) {
+          const flags = section.word();
+          if (flags === 0 && !entries) {
+            if (section.take(3).some((b, j) => b !== [65,0,11][j])) throw 0;
+            entries = [];
+            for (let j = count(section); j--; ) entries.push(section.word());
+          } else if (flags === 3) {
+            if (section.byte() !== 0) throw 0;
+            for (let j = count(section); j--; ) section.word();
+          } else throw 0;
+        }
+      } else if (kind === 10) {
+        for (let n = count(section); n--; ) bodies.push(section.take(section.word()));
+      } else continue;
+      if (section.position !== payload.length) throw 0;
+    }
+    if (types.length !== bodies.length || compact && entries?.length !== compact.size) return null;
+    function projection(index, arity) {
+      //~ 0 is unknown, 1 is NIL, and 2+n is Lisp argument n. The closure
+      //~ and padding arguments cannot authorize a returned value.
+      try {
+        const body = bodies[index - functions.length], width = arity <= 4 ? 4 : 16;
+        if (!body || body.length > 1024 || arities[types[index - functions.length]] !== width + 1) return 0;
+        const reader = new $(body), locals = [0], stack = [];
+        for (let arg = 0; arg < width; arg++) locals.push(arg < arity ? arg + 2 : 0);
+        for (let groups = count(reader); groups--; ) {
+          const n = count(reader);
+          if (locals.length + n > 64 || reader.byte() !== 111) return 0;
+          locals.push(...Array(n).fill(1)); // externref locals initialize to NIL
+        }
+        for (let steps = 0; steps < 256; steps++) {
+          spend();
+          const opcode = reader.byte();
+          if (opcode === 32) {
+            const origin = locals[reader.word()];
+            if (!origin) return 0;
+            stack.push(origin);
+          } else if (opcode === 33 || opcode === 34) {
+            const local = reader.word();
+            if (!local || local >= locals.length || !stack.length) return 0;
+            locals[local] = stack.pop();
+            if (opcode === 34) stack.push(locals[local]);
+          } else if (opcode === 26) {
+            if (!stack.length) return 0;
+            stack.pop();
+          } else if (opcode === 208) {
+            if (reader.byte() !== 111) return 0;
+            stack.push(1);
+          } else if (opcode === 16 || opcode === 18) {
+            const target = functions[reader.word()];
+            if (stack.length !== 1 || target?.module !== 'm' || target.name !== 'return1' ||
+                arities[target.type] !== 1) return 0;
+            let end = reader.byte();
+            if (end === 15) end = reader.byte();
+            return end === 11 && reader.position === body.length ? stack[0] : 0;
+          } else return 0;
+        }
+      } catch {}
+      return 0;
+    }
+    const named = new Set(), certified = new Set();
+    //~ Saved bindings never consume direct certifications. Recheck the
+    //~ independent projection and packet authorities on every install.
+    if (!saved) {
+      if (compact) {
+        let index = compact.count;
+        for (const descriptor of compact.descriptors) {
+          if (!descriptor) continue;
+          if (projection(entries[index], (descriptor & 31) - 1)) certified.add(index);
+          index++;
+        }
+      } else for (const [name, index] of functionExports) {
+        const match = /^direct-entry(?:[0-9]+)?-([0-9]|1[0-6])$/.exec(name);
+        if (match && projection(index, Number(match[1]))) named.add(name);
       }
     }
+    const projections = new Map();
+    const scalarPackets = new Map();
+    for (let worker = 0; worker < bodies.length && budget > 0; worker++) {
+      const signature = arities[types[worker]];
+      if (signature === 2) {
+        // The packet entry must forward its actual owner and packet to this
+        // particular worker, with the sentinel count and all padding intact.
+        const body = new $(bodies[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
+        if (bodies[worker].length > prefix.length && prefix.every((b, j) => bodies[worker][j] === b)) {
+          body.take(prefix.length);
+          const target = body.word();
+          if (body.byte() === 11 && body.position === body.bytes.length && bodies[target - functions.length]) {
+            const mask = scalarDiscardCounts(new $(bodies[target - functions.length]), functions);
+            if (mask) scalarPackets.set(functions.length + worker, {target, mask});
+          }
+        }
+      }
+      const width = signature === 5 ? 4 : signature === 17 ? 16 : 0;
+      if (!width) continue;
+      const index = functions.length + worker, origin = projection(index, width);
+      if (origin) projections.set(index, {width, origin});
+    }
+    return {named, compact: certified, projections, scalarPackets, functionExports};
+  } catch {
+    return null;
   }
-  const width = x(signature, 5) ? 4 : x(signature, 17) ? 16 : 0;
-  if (!width) continue;
-  const index = d.length + worker, origin = A(index, width);
-  if (origin) projections.set(index, {width, origin});
 }
-return {named:E,compact:T,projections,scalarPackets,functionExports:l}}catch{return null}}S(ce,"nativeDirectProofs");function V(w,t,e,s){if(!w)return null;const r=t.exports.entries;if(!(r instanceof WebAssembly.Table)||r.length!==w.size)throw new Error("Invalid native entry metadata: exported table does not match its layout.");const i=[],n=[],signatures=w.descriptors.filter(a=>a).map(a=>(a&31)<=5?1:2);for(let a=0;a<r.length;a++){const d=r.get(a);if(typeof d!="function"||!e["native-entry-valid"](d,a<w.count?0:signatures[a-w.count]))throw new Error(`Invalid native entry metadata: entry ${a} has the wrong function signature.`);i.push(d)}let o=w.count;for(const a of w.descriptors)n.push(a?{certified:s?.compact.has(o)??!1,entry:i[o++],arity:(a&31)-1,usage:a>>>5?(a>>>5)-1:void 0}:null);return{functions:i.slice(0,w.count),direct:n}}S(V,"bindCompactNativeEntries");
+function V(w,t,e,s){if(!w)return null;const r=t.exports.entries;if(!(r instanceof WebAssembly.Table)||r.length!==w.size)throw new Error("Invalid native entry metadata: exported table does not match its layout.");const i=[],n=[],signatures=w.descriptors.filter(a=>a).map(a=>(a&31)<=5?1:2);for(let a=0;a<r.length;a++){const d=r.get(a);if(typeof d!="function"||!e["native-entry-valid"](d,a<w.count?0:signatures[a-w.count]))throw new Error(`Invalid native entry metadata: entry ${a} has the wrong function signature.`);i.push(d)}let o=w.count;for(const a of w.descriptors)n.push(a?{certified:s?.compact.has(o)??!1,entry:i[o++],arity:(a&31)-1,usage:a>>>5?(a>>>5)-1:void 0}:null);return{functions:i.slice(0,w.count),direct:n}}S(V,"bindCompactNativeEntries");
 const projectionAuthorities = new WeakMap();
 const scalarPacketAuthorities = new WeakMap();
 function scalarDiscardCounts(reader, imports) {
@@ -1290,8 +1464,7 @@ function bindProjectionAuthority(vm) {
     return p && p.width === (arity <= 4 ? 4 : 16) && p.origin <= arity + 1 ? p.origin : 0;
   }}}).exports.service);
 }
-function instantiateNative(module, bytes, vm, imports) {
-  const descriptors = WebAssembly.Module.imports(module);
+function instantiateNative(module, bytes, vm, imports, descriptors) {
   //~ WebAssembly ref.eq accepts eqref operands. Compare the actual exported
   //~ Wasm functions here, preserving identity across every module instance.
   if (descriptors.some(entry => entry.module === "m" && entry.name === "same-entry"))
@@ -1396,8 +1569,11 @@ function exposeNativeEntries(bytes, indices, aliases) {
 }
 
 function loadNativeInstance(module, bytes, vm, imports, requested) {
-  const compact = H(module, bytes);
-  const proofs = ce(bytes, compact);
+  //~ Read exact names from the validated module once. The proof reader
+  //~ still accounts for every name byte against its existing work limit.
+  const descriptors = WebAssembly.Module.imports(module), exports = WebAssembly.Module.exports(module);
+  const compact = compactNativeEntries(module, bytes, descriptors, exports);
+  const proofs = nativeDirectProofs(bytes, compact, descriptors, exports, requested);
   const known = projectionAuthorities.get(vm);
   const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
   const packets = scalarPacketAuthorities.get(vm);
@@ -1410,7 +1586,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
     for (const [name, index] of proofs?.functionExports ?? []) {
       if (targets.has(index)) names.set(index, name);
     }
-    const used = new Set(WebAssembly.Module.exports(module).map(entry => entry.name));
+    const used = new Set(exports.map(entry => entry.name));
     for (const index of targets) {
       if (names.has(index)) continue;
       let alias = 'core-entry-' + index;
@@ -1423,7 +1599,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
     bytes = exposeNativeEntries(bytes, missing, names);
     module = new WebAssembly.Module(bytes);
   }
-  const instance = instantiateNative(module, bytes, vm, imports);
+  const instance = instantiateNative(module, bytes, vm, imports, descriptors);
   const entry = index => instance.exports[names.get(index)];
   if (candidates) for (const [index, proof] of candidates) known.set(entry(index), proof);
   if (scalars) for (const [packet, {target, mask}] of scalars)
@@ -1454,34 +1630,41 @@ function le(w,t,e,tables){
   const isPages = id => id === pagesType || id === functionPagesType;
   //~ Only binding indices and page directories have typed edges to prevalidate.
   const typedObjects = [];
+  const wide = kind => kind === 'l' || kind === 'L';
   function descriptor(layout, mask, prefix) {
     const {signature, entry} = layout;
     if (entry >= 0 && !(mask & 1 << entry)) throw new Error("Missing native entry in Miricl image.");
     const slots = [], immutable = [], mutable = [], references = [];
+    let width = 0;
     for (let slot = 0; slot < signature.length; slot++) {
       const field = signature[slot];
-      if (mask & 1 << slot) slots.push(slot);
+      if (mask & 1 << slot) {
+        slots.push(slot);
+        width += wide(field) ? 2 : 1;
+      }
       if (field === field.toLowerCase()) immutable.push(slot);
       else mutable.push(slot);
       if (field === "r") references.push(slot);
     }
-    return {...layout, prefix, slots, immutable, mutable, references,
+    return {...layout, prefix, slots, width, immutable, mutable, references,
       typedStorage: layout.type === indexType || layout.type === functionIndexType || isPages(layout.type),
       rowWidth: !layout.array && /^IR+$/.test(signature) ? signature.length : 0,
-      values: Array.from(signature, field => field.toLowerCase() === "l" ? 0n : 0),
+      values: Array.from(signature, field => wide(field) ? 0n : 0),
       mutableData: mutable.some(slot => mask & 1 << slot), needsSet: mutable.length > 0};
   }
   //~ Each visit overwrites every serialized slot. The others retain their
   //~ wire defaults. A suspended immutable visit rereads its record on return.
-  function fields({signature, values, slots, prefix, rowWidth}) {
+  function fields({signature, values, slots, rowWidth}, pos) {
     if (rowWidth) {
-      for (let slot = 0; slot < rowWidth; slot++) values[slot] = words[i.position + slot];
+      for (let slot = 0; slot < rowWidth; slot++) values[slot] = words[pos + slot];
       return values;
     }
     for (const slot of slots) {
-      values[slot] = i.field(signature[slot]);
+      if (wide(signature[slot])) {
+        values[slot] = view.getBigInt64(pos * 4, true);
+        pos += 2;
+      } else values[slot] = words[pos++];
     }
-    if (prefix !== undefined) values[0] = values[0] * 128 + prefix;
     return values;
   }
   if (wire.word() !== coreImageVersion) throw new Error("Unsupported Miricl image format.");
@@ -1526,18 +1709,21 @@ function le(w,t,e,tables){
   const l = new Uint32Array(m + 1), g = new Uint32Array(m + 1), x = [null], A = new Array(m + 1), E = new Map();
   //~ Later validation revisits individual records in dependency order. Materialize
   //~ only their field values, with absolute references, in an indexed scratch buffer.
-  const records = new C();
-  //~ Reference arrays and fully mutable scalar-plus-reference records replay
-  //~ decoded words directly. Each record's layout determines the offset unit.
-  let words = new Uint32Array(0), wordCount = 0;
+  //~ Dense mutable rows keep slot offsets. Other records pack only present
+  //~ fields, storing wide values in two words in wire byte order.
+  let words = new Uint32Array(0), wordCount = 0, byteView;
   function reserveWords(count) {
     const start = wordCount, end = start + count;
     if (end > 0xffffffff) throw new Error('Miricl image buffer exceeds the 32-bit size limit.');
     if (end > words.length) {
-      const capacity = Math.min(0xffffffff, Math.max(end, 1024, 2 * words.length));
+      //~ Budget a common three-word row plus one extra word per object.
+      //~ Bound the initial estimate even for very large header streams.
+      const estimate = words.length ? Math.ceil(words.length * 1.5) : Math.min(m * 4, 1 << 24);
+      const capacity = Math.min(0xffffffff, Math.max(end, estimate));
       const grown = new Uint32Array(capacity);
       grown.set(words);
       words = grown;
+      byteView = new Uint8Array(words.buffer);
     }
     wordCount = end;
     return start;
@@ -1617,17 +1803,6 @@ function le(w,t,e,tables){
       if (!(id >= 1 && id <= discovered)) throw new Error('Missing or undiscovered object reference in Miricl image.');
       return 2 * id;
     }
-    if (kind.toLowerCase() === 'l') {
-      const mask = column.byte();
-      records.byte(mask ? 1 : 0);
-      if (mask) {
-        records.reserve(8);
-        //~ Omitted bytes in the growing record buffer start at zero.
-        wideBytes(column, mask, records.bytes, records.position);
-        records.position += 8;
-      }
-      return;
-    }
     return scalar(column);
   }
   function numericArray(id, layout, length) {
@@ -1645,9 +1820,17 @@ function le(w,t,e,tables){
           incoming[id] = 255;
         }
         //~ Bound transient linear memory independently of the module length.
-        if ((native || layout.type === digitsType) && scratch && length <= maxScratchBytes) {
+        if ((native || layout.type === digitsType) && scratch) {
           const make = native ? w['core-native-code'] : w['core-digits-from-bytes'];
-          return make(null, stageBytes(packed), length);
+          if (length <= maxScratchBytes) return make(null, stageBytes(packed), length);
+          const array = layout.create(length);
+          for (let offset = 0; offset < length; offset += maxScratchBytes) {
+            const chunk = packed.subarray(offset, offset + maxScratchBytes);
+            //~ With a destination, make reads from the current scratch cursor.
+            stageBytes(chunk);
+            make(array, offset, chunk.length);
+          }
+          return array;
         }
         const array = layout.create(length);
         for (let j = 0; j < length; j++) layout.set(array, j, packed[j]);
@@ -1711,7 +1894,6 @@ function le(w,t,e,tables){
     const origin = g[id];
     g[id] = header;
     if (layout.typedStorage) typedObjects.push(id);
-    l[id] = records.position;
     if (layout.array) {
       const length = coreColumn(cols, 0, open).word();
       if (length > 0x7fffffff || (layout.type === blocksType && (length & 1)))
@@ -1758,13 +1940,19 @@ function le(w,t,e,tables){
     } else if (layout.rowWidth) {
       decodeMutableRow(id, layout);
     } else {
+      let pos = l[id] = reserveWords(layout.width);
       for (const slot of layout.slots) {
-        const column = coreColumn(cols, slot, open);
-        const high = slot === 0 && layout.prefix !== undefined;
-        const value = high ? highWord(column) :
-          unpack(column, layout.signature[slot], coreFieldOrigin(layout.type, slot));
-        if (value !== undefined) records.word(value);
-        layout.values[slot] = value;
+        const column = coreColumn(cols, slot, open), kind = layout.signature[slot];
+        if (wide(kind)) {
+          const mask = column.byte();
+          //~ Fresh words already contain zero for all omitted bytes.
+          if (mask) wideBytes(column, mask, byteView, pos * 4);
+          pos += 2;
+        } else {
+          words[pos++] = layout.values[slot] = slot === 0 && layout.prefix !== undefined ?
+            highWord(column) * 128 + layout.prefix :
+            unpack(column, kind, coreFieldOrigin(layout.type, slot));
+        }
       }
       if (layout.entry >= 0) {
         const entry = layout.entry, code = layout.values[entry - 1];
@@ -1786,7 +1974,7 @@ function le(w,t,e,tables){
   if (wire.position !== t.length || group.next !== group.bounds.length ||
       streams.some(column => column.position !== column.bytes.length))
     throw new Error("Unexpected data after Miricl image.");
-  const i = new $(records.result());
+  const view = new DataView(words.buffer);
   function readArrayReferences(offset, visit) {
     const length = words[offset];
     for (let slot = 0; slot < length; slot++) visit(slot, words[offset + 1 + slot]);
@@ -1797,8 +1985,7 @@ function le(w,t,e,tables){
   for (const index of typedObjects) {
     const layout = x[g[index]];
     if (layout.type === indexType || layout.type === functionIndexType) {
-      i.position = l[index];
-      const [dense, pages] = fields(layout);
+      const [dense, pages] = fields(layout, l[index]);
       if (!isSlots(storageType(dense)) || !isPages(storageType(pages)))
         throw new Error(`Invalid symbol index storage at object ${index} in Miricl image.`);
     } else if (isPages(layout.type)) {
@@ -1856,8 +2043,7 @@ function le(w,t,e,tables){
     while (stack.length) {
       const owner = stack[stack.length - 1], layout = x[g[owner]];
       y[owner] = 1;
-      i.position = l[owner];
-      const values = fields(layout);
+      const values = fields(layout, l[owner]);
       let dependency = 0;
       for (const slot of layout.references) {
         const word = values[slot];
@@ -1883,7 +2069,6 @@ function le(w,t,e,tables){
   }
   for (let h = 1; h <= m; h++) {
     const c = x[g[h]], p = A[h];
-    i.position = l[h];
     if (c.array) {
       if (O(c.signature)) {
         const start = l[h], length = words[start];
@@ -1904,7 +2089,7 @@ function le(w,t,e,tables){
         c.needsSet = c.mutableData;
         continue;
       }
-      const values = fields(c);
+      const values = fields(c, l[h]);
       args.length = c.mutable.length;
       for (let j = 0; j < args.length; j++) {
         const slot = c.mutable[j];
@@ -2084,7 +2269,7 @@ if (imageBase && this.vm["core-object-type"]) {
   this.imageBase = imageBase;
   this.#nameRecords = nameRecords;
 }
-this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(E,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
+this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(null,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
 if(e?.dev)try{await a.connectDevelopment(e.dev)}catch(error){a.close();throw error}
 if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}async connectDevelopment(options = true) {
   if (this.dev && !this.dev.closed) throw new Error("Development REPL already connected.");

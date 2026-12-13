@@ -301,6 +301,7 @@ async function checkBytePackets(vm, original) {
     [...packet(17, [33], [1, 0], [0], [5]), 0], // trailing frame data
   ]) await assert.rejects(loadMiricl(array(17, frame)), invalid);
   await assert.rejects(loadMiricl(array(2, [0, 33])), /Truncated Miricl image/u);
+  await assert.rejects(loadMiricl(array(1024 * 1024 + 1, [0, 33])), /Truncated Miricl image/u);
   await assert.rejects(loadMiricl(array(1, [0, 33, 34])), /Unexpected data after Miricl image/u);
   await assert.rejects(loadMiricl(array(1, [0, 1, 2, 3], 2)), /Truncated Miricl image/u);
   await assert.rejects(loadMiricl(array(1, [0, 1, 2, 3, 4, 5], 2)), /Unexpected data after Miricl image/u);
@@ -739,6 +740,8 @@ for (const filename of [image, scripting]) {
       await rejectMalformedDirectories(vm, original);
       await checkReferenceDictionaries(vm, original);
       await checkReferenceRows(vm, original);
+      const integer = await fs.readFile(new URL('../fixtures/image-large-integer.lisp', import.meta.url), 'utf8');
+      await vm.evaluateAsync(integer, {eof: true});
     }
     if (filename === image) await checkBytePackets(vm, original);
     await vm.evaluateAsync(wideValues, {eof: true});
@@ -775,6 +778,9 @@ for (const filename of [image, scripting]) {
       assert.equal(vm.evaluate('(funcall *image-native-adder* 40)').output, '42\n',
         'The restored native closure runs its saved entry with its original captured value.');
     checkScalarWords(vm);
+    if (filename === scripting)
+      assert.equal(vm.evaluate('(check-image-large-integer)').output, 'T\n',
+        'Packed integer digits survive both transfer boundaries and a short final chunk.');
     assert.equal(vm.evaluate('(check-image-short-strings)').output, 'T\n',
       'Independent restores retain ordinary strings and their mutable aliases.');
     assert.equal(vm.evaluate('(check-image-wide-values)').output, 'T\n',
