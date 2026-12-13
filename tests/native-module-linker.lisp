@@ -31,6 +31,39 @@
         (miricl-compiler::*wasm-optimization-barriers* (make-hash-table :test 'eq)))
     (assert (null (miricl-compiler::native-scoped-call-functions unit)))))
 
+;; Regroup interleaved local types around an unused slot. Both arms update
+;; the same local, while parameters and default-initialized slots stay distinct.
+(let* ((wat "(module (type $box (struct (field i32)))
+               (func (export \"mixed\") (param $x i32) (param $y i32) (result i32 i64 i32 i32)
+                 (local $zero i64) (local $value i32) (local f32) (local $saved i64)
+                 (local $boxref (ref $box)) (local $copy i32) (local $empty (ref null $box))
+                 local.get $y i64.extend_i32_s local.set $saved
+                 local.get $x struct.new $box local.set $boxref
+                 local.get $x local.tee $copy local.set $y
+                 local.get $x if
+                   local.get $copy i32.const 32 i32.add local.set $value
+                 else
+                   i32.const 34 local.tee $value local.set $x
+                 end
+                 local.get $value local.get $y i32.sub
+                 local.get $saved local.get $zero i64.add
+                 local.get $boxref struct.get $box 0 local.get $x i32.add
+                 local.get $empty ref.is_null))")
+       (bytes (miricl::wasm-without-debug-names (wasmtime:wat-to-wasm wat))))
+  (wasmtime:with-engine (engine)
+    (miricl::native-link-validate engine bytes)
+    (let ((compact (miricl::compact-runtime-code engine bytes nil :compact-storage-p t)))
+      (assert (< (length compact) (length bytes)))
+      (wasmtime:with-store ((store context) engine)
+        (let ((module (wasmtime:compile-module engine compact)))
+          (unwind-protect
+               (wasmtime:with-instance (instance context module)
+                 (flet ((mixed (x y)
+                          (multiple-value-list (wasmtime:instance-call context instance "mixed" x y))))
+                   (assert (equal (mixed 3 -7) '(32 -7 6 1)))
+                   (assert (equal (mixed 0 11) '(34 11 34 1)))))
+            (wasmtime::wasmtime-module-delete module)))))))
+
 (let* ((root (asdf:system-source-directory :miricl))
        (directory (merge-pathnames
                    (format nil "miricl-native-linker-~D-~D/" (get-universal-time)

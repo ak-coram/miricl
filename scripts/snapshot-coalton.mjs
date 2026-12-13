@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {createCoalton} from './coalton.mjs';
+import {gzipSnapshot} from './wasm-size.mjs';
 
 const [runtimePath = 'miricl.wasm', corePath = 'build/coalton/coalton.wasm',
   output = 'build/coalton/coalton-image.wasm'] = process.argv.slice(2);
@@ -33,7 +34,7 @@ try {
   session.close(); session = null;
   await fs.writeFile(output, snapshot);
   report.snapshotSha256 = hash(snapshot); report.snapshotBytes = snapshot.length;
-  report.snapshotDownloadBytes = gzipSync(snapshot, {level: 9}).length;
+  report.snapshotDownloadBytes = gzipSnapshot(snapshot).length;
   console.log(`Saved Coalton image: ${snapshot.length} bytes; restoring in a fresh VM.`);
   started = performance.now();
   session = await createCoalton(snapshot, null, {progress: message => console.log(message)});

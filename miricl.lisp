@@ -128,8 +128,9 @@
   (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
                    :layout-globals compact-storage-p)))
     (unless (eq bytes compact) (native-link-validate engine compact))
-    (dolist (rewrite '(miricl-compiler::module-terminal-branches
-                       miricl-compiler::module-untargeted-scopes)
+    (dolist (rewrite `(miricl-compiler::module-terminal-branches
+                       miricl-compiler::module-untargeted-scopes
+                       ,@(when compact-storage-p '(miricl-compiler::module-compact-locals)))
                     compact)
       (let ((candidate (miricl-compiler::rewrite-linked-wasm-control compact rewrite)))
         ;; Admit fallthrough with its original frames. Removing the frames

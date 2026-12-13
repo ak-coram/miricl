@@ -1046,8 +1046,49 @@ and the first appended helper index when outlining adds helpers."
       ;; Events follow instruction order, including multi-target immediates.
       (module-write-control-edits body (nreverse edits)))))
 
+(defun module-compact-locals (body signature types functions)
+  (let* ((input (wasm-input body)) (parameters (aref signature 4))
+         (count parameters) (locals nil))
+    (dotimes (i (module-uleb input))
+      (let ((size (module-uleb input)) (type (module-value-type input)))
+        ;; Bound declaration expansion and the search for equal type groups.
+        (when (> (incf count size) 512) (return-from module-compact-locals body))
+        (dotimes (j size) (push type locals))))
+    (unless locals (return-from module-compact-locals body))
+    (let ((local-types (coerce (append (aref signature 1) (nreverse locals)) 'vector))
+          (frequency (make-array count :initial-element 0))
+          (indices (make-array count)) (next parameters)
+          (order nil) (groups nil) (edits nil))
+      ;; Include writes even without reads. A reference clear must retain
+      ;; its own slot and its exact position in the instruction stream.
+      (module-read-body body signature types functions nil nil
+        (lambda (opcode index start end)
+          (when (and (<= #x20 opcode #x22) (>= index parameters))
+            (when (zerop (aref frequency index)) (push index order))
+            (incf (aref frequency index))
+            (push (list (1+ start) end nil index) edits))))
+      ;; Favor short indices, breaking ties by first use. Put each exact
+      ;; encoded type in one declaration run, ranked by its busiest slot.
+      (dolist (index (stable-sort (nreverse order) #'> :key (lambda (i) (aref frequency i))))
+        (let* ((type (aref local-types index)) (group (assoc type groups :test #'equal)))
+          (if group (push index (cdr group)) (push (list type index) groups))))
+      (let ((header
+              (with-wasm-bytes
+                (wasm-u32 (length groups))
+                (dolist (group (nreverse groups))
+                  (wasm-u32 (length (cdr group)))
+                  (mapc #'wasm-byte (car group))
+                  (dolist (index (nreverse (cdr group)))
+                    (setf (aref indices index) next)
+                    (incf next))))))
+        (dolist (edit edits)
+          (setf (fourth edit) (aref indices (fourth edit))))
+        (let* ((declarations (list 0 (wasm-input-position input) (coerce header 'list)))
+               (result (module-write-control-edits body (cons declarations (nreverse edits)))))
+          (if (<= (length result) (length body)) result body))))))
+
 (defun rewrite-linked-wasm-control (bytes rewrite-body &optional eligible-p)
-  "Propose a control-flow rewrite of validated, stripped and fully linked core code."
+  "Propose a body rewrite of validated, stripped and fully linked core code."
   (handler-case
       (let* ((sections (module-linked-code-sections bytes))
              (function-section (assoc 3 sections)) (code-section (assoc 10 sections)))

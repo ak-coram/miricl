@@ -10984,13 +10984,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
     (when *native-decision-statistics*
       (record-native-checked-call-sites decoded live used))
-    ;; Emit once against the complete ABI, then choose compact import indices
-    ;; from the actual surviving instructions. Frequency order keeps common
-    ;; calls within the one-byte LEB tier, including in large application units.
+    ;; Preserve ABI order across modules for compression when every surviving
+    ;; import index fits in one byte. Fusion pricing only depends on widths.
+    ;; Otherwise give the short indices to frequently called imports.
     (let ((order (loop for i below old-count when (aref used i) collect i))
           (all-imports (svref *native-import-layout* 0)))
-      (setq order (stable-sort order #'>
-                    :key (lambda (i) (gethash (first (aref all-imports i)) *wasm-import-counts* 0))))
+      (when (> (length order) 128)
+        (setq order (stable-sort order #'>
+                      :key (lambda (i) (gethash (first (aref all-imports i)) *wasm-import-counts* 0)))))
       (dolist (i order)
         (setf (aref mapping i) next) (incf next) (push (aref all-imports i) imports)))
     (when (< next old-count)

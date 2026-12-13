@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 18;
+const coreImageVersion = 25;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -171,10 +171,10 @@ async function checkReferenceDictionaries(vm, original) {
   const [, , pagesType] = vm.vm['core-function-binding-layout']();
   // Every child is an empty page directory. Valid reference streams reach
   // typed page validation, which rejects a directory used as one of its pages.
-  const check = (count, tags, delta, error) => {
+  const check = (count, tags, delta, error, side = []) => {
     const headers = [0, ...word(pagesType), ...Array(count - 1).fill(1)];
     const lengths = [...word(tags.length), ...Array(count - 1).fill(0)];
-    return assert.rejects(loadMiricl(graphImage(vm, original, count, headers, [lengths, tags, delta])), error);
+    return assert.rejects(loadMiricl(graphImage(vm, original, count, headers, [lengths, [...tags, ...side], delta])), error);
   };
   const pageError = /Invalid symbol index page/u;
   const lengthError = /Invalid .*dictionary length/u, entryError = /Invalid .*dictionary entry/u;
@@ -188,8 +188,11 @@ async function checkReferenceDictionaries(vm, original) {
   await check(2, [4], [1, 2, 0], undiscovered);
   await check(1, [5], [1, 1, 0], rankError);
   await check(1, [3], [1, 1, 0, 2], /Duplicate reference dictionary miss/u);
-  await check(1, [4], [1, 1, 1], /Truncated Miricl image/u);
-  await check(1, [4], [1, 1, 1, 0], trailing);
+  // The suffix cannot overlap a consumed tag, even when it fits the entire column.
+  const sideError = /Invalid reference rank payload length/u;
+  await check(1, [4], [1, 1, 1], sideError);
+  await check(1, [4], [1, 1, ...word(0xffffffff)], sideError);
+  await check(1, [4], [1, 1, 1], trailing, [0]);
   await check(1, [4], [1, 1, 0, 0], trailing);
   await check(1, [4], [1, 1, 0], pageError);
 
@@ -205,15 +208,18 @@ async function checkReferenceDictionaries(vm, original) {
   const n = 494, direct = [3, ...Array(235).fill(1)];
   const table = [...word(n), ...direct, 1, 1, ...word(237), ...Array(255).fill(1)];
   const edges = Array(n - 1).fill(1);
-  const lane = (...lowBytes) => [...table, ...word(lowBytes.length), ...lowBytes];
-  await check(n, [...edges, 239, 240, 241, 4, 240], lane(255, 0, 0), pageError);
-  await check(n, [...edges, 241], lane(2), rankError);
-  await check(n, [...edges, 255], lane(255), rankError);
-  await check(n, [...edges, 240], lane(), /Truncated Miricl image/u);
-  await check(n, [...edges, 240], lane(0, 0), trailing);
+  const ranked = (tags, side, error) => check(n, [...edges, ...tags], [...table, ...word(side.length)], error, side);
+  await ranked([239, 240, 241, 4, 240], [255, 0, 0], pageError);
+  await ranked([241], [2], rankError);
+  await ranked([255], [255], rankError);
+  await ranked([240], [], /Truncated Miricl image/u);
+  await ranked([240], [0, 0], trailing);
+  // A suffix cannot supply missing tags, nor can unused tags supply low bytes.
+  await check(n, [...edges, 240, 0], [...table, 1], /Truncated Miricl image/u);
+  await check(n, [...edges, 240], [...table, 0], /Truncated Miricl image/u, [0]);
   await check(n, [...edges, 4], [...word(n), ...direct, 3, ...Array(n - direct.length - 1).fill(1), 0], entryError);
-  await check(n, [...edges, 3], [...lane(), 2], /Duplicate reference dictionary miss/u);
-  await check(n, [241, ...edges], lane(0), undiscovered);
+  await check(n, [...edges, 3], [...table, 0, 2], /Duplicate reference dictionary miss/u);
+  await check(n, [241, ...edges], [...table, 1], undiscovered, [0]);
   checkBindings(vm);
 }
 
@@ -248,8 +254,9 @@ async function rejectMalformedDirectories(vm, original) {
   // A zero bitmap size introduces an unfiltered byte packet. One literal
   // followed by a distance-one copy fills the column with 255. At the group
   // limit decoding succeeds and the header reader rejects the invalid ULEB.
-  const repeated = size => [0, 0, 0, 0, size, 1, 255, 2, 1, 0, 1, size - 17, 1, 5, 0, 0, 0, 0];
-  const limit = 2 * repeated(17).length + 16;
+  const repeated = size => [0, 0, 0, 0, size, 1, 255, 1,
+    ...(size < 48 ? [1 + (size - 17) * 8, 1, 0] : [249, 2, size - 48, 0]), 1, 2, 0, 0, 0, 0];
+  const limit = 2 * repeated(48).length + 16;
   await reject(encoded(3, repeated(limit)), /Invalid integer in Miricl image/u);
   for (const frame of [[0, 0, 0, 0, 0], [0, 0, 0, 0, 1], repeated(17), repeated(limit + 1)])
     await reject(encoded(3, frame), /Invalid byte array compression/u);
@@ -273,33 +280,43 @@ async function checkBytePackets(vm, original) {
   const wordType = vm.vm['core-digits-type'].value;
   const [, nativeType, signature] = layouts.find(([kind, , signature]) =>
     kind === 'core-read' && signature?.includes('reiR'));
-  const packet = (size, literals, runs, lengths, first, ...higher) => {
+  const packet = (size, literals, tokens, extras, first, ...higher) => {
     const planes = Array.from({length: 4}, (_, i) => higher[i] ?? []);
-    return [...word(size), ...[literals, runs, lengths, first, ...planes].flatMap(data => [...word(data.length), ...data])];
+    return [...word(size), ...[literals, tokens, extras, first, ...planes].flatMap(data => [...word(data.length), ...data])];
   };
   const array = (size, frame, mode = 1) => graphImage(vm, original, 1, [0, ...word(wordType)],
     [word(size), [mode], frame]);
   const invalid = /Invalid byte array compression|Truncated Miricl image/u;
+  // Two literals keep a minimum match within the fourfold expansion bound.
+  const pair = [33, 34], long = Array(16).fill(33);
   for (const frame of [
-    [17, 1, 33, 2, 1], // truncated subcolumn
-    packet(17, [33], [1, 0], [0], [3]), // unused cache rank
-    packet(17, [33], [1, 0], [0], [4]), // zero miss distance
-    packet(17, [33], [1, 0], [0], [6]), // before beginning of output
-    packet(17, [33], [1, 0], [1], [5]), // match exceeds remaining output
-    packet(5597, Array(1500).fill(33), [...word(1500), 0], word(4097 - 16), [5]),
-    packet(17, [33], [2, 0], [0], [5]), // literal run exceeds input
-    packet(20, [33, 34, 35, 36], [4], [0], [5]), // missing final literal run
-    packet(17, [33], [1, 0, 0], [0], [5]), // unused run
-    packet(17, [33], [1, 0], [0], [5], [1]), // unused higher plane
-    packet(17, [33], [1, 0], [0], [133]), // missing second plane byte
-    packet(17, [33], [1, 0], [0], [133], [128], [128], [128]), // missing fifth byte
-    packet(17, [33], [1, 0], [0], [133], [128], [128], [128], [16]), // exceeds u32
-    packet(17, [33], [1, 0], [0], [133], [0]), // redundant continuation
-    packet(17, [33, 34], [1, 0], [0], [5]), // unused literal
-    packet(18, [33], [1, 0], [0], [5]), // incomplete output
-    packet(0xffffffff, [33], [1, 0], [0], [5]), // expansion limit
-    [...packet(17, [33], [1, 0], [0], [5]), 0], // trailing frame data
-  ]) await assert.rejects(loadMiricl(array(17, frame)), invalid);
+    [18, 2, 33, 34, 2, 2], // truncated subcolumn
+    packet(18, pair, [2], [0], [1]), // negative initial distance
+    packet(18, pair, [2], [0], [0]), // zero initial distance
+    packet(18, pair, [2], [0], [6]), // before beginning of output
+    packet(48, long, [7, 0], [9, 0], [2, 31]), // 1 - 16 is negative
+    packet(48, long, [7, 0], [9, 0], [32, 31]), // 16 - 16 is zero
+    packet(18, pair, [2], [0], ...word(0xffffffff).map(byte => [byte])), // maximum absolute code
+    packet(18, pair, [10], [0], [2]), // match exceeds remaining output
+    packet(5597, Array(1500).fill(33), [255], [...word(1500 - 7), ...word(4097 - 16 - 31), 0], [2]),
+    packet(18, pair, [3], [0], [2]), // literal run exceeds input
+    packet(32, long, [7], [], [2]), // missing long literal count
+    packet(63, long, [255], [9], [2]), // missing long match count
+    packet(63, long, [255], [9, 128], [2]), // truncated match count
+    packet(63, long, [255], [9, ...word(0xffffffff), 0], [2]), // overflow on adding the minimum
+    packet(20, [33, 34, 35, 36], [4], [], [2]), // missing final literal run
+    packet(18, pair, [2], [0, 0], [2]), // unused extra
+    packet(18, pair, [2, 0], [0], [2]), // unused token
+    packet(18, pair, [2], [0], [2], [1]), // unused higher plane
+    packet(18, pair, [2], [0], [130]), // missing second plane byte
+    packet(18, pair, [2], [0], [130], [128], [128], [128]), // missing fifth byte
+    packet(18, pair, [2], [0], [130], [128], [128], [128], [16]), // exceeds u32
+    packet(18, pair, [2], [0], [130], [0]), // redundant continuation
+    packet(18, [33, 34, 35], [2], [0], [2]), // unused literal
+    packet(19, pair, [2], [0], [2]), // incomplete output
+    packet(0xffffffff, pair, [2], [0], [2]), // expansion limit
+    [...packet(18, pair, [2], [0], [2]), 0], // trailing frame data
+  ]) await assert.rejects(loadMiricl(array(18, frame)), invalid);
   await assert.rejects(loadMiricl(array(2, [0, 33])), /Truncated Miricl image/u);
   await assert.rejects(loadMiricl(array(1024 * 1024 + 1, [0, 33])), /Truncated Miricl image/u);
   await assert.rejects(loadMiricl(array(1, [0, 33, 34])), /Unexpected data after Miricl image/u);
@@ -308,7 +325,7 @@ async function checkBytePackets(vm, original) {
   await assert.rejects(loadMiricl(array(1, [0], 3)), /Invalid array encoding/u);
 
   // Include a maximum-length overlapping copy in a custom section. The type
-  // section uses a two-byte miss distance and three rank-one hits.
+  // section alternates a two-byte absolute distance with distance one.
   const pad = 1500, max = 4096, parameters = 4 * 16;
   // The distant bytes alternate between valid parameter types and zeros.
   // Taking the far distance on the second copy selects invalid zero bytes.
@@ -321,19 +338,31 @@ async function checkBytePackets(vm, original) {
   const native = (mode, frame, size = bytes.length, codeSize = size, type = nativeBytesType) =>
     graphImage(vm, original, 2, [0, ...word(Number(nativeType)), ...word(mask), 0, ...word(type)],
       [[1], [0], word(codeSize * 4), word(size), [mode], frame]);
-  const far = word(middle.length + 4);
+  const far = word(middle.length + 32);
   const compressed = source => packet(bytes.length, [...prefix, ...source, 0],
-    [...word(prefix.length), ...word(middle.length), 0, 0, 0, 1],
-    [...word(max - 16), 0, 0, 0, 0], [5, far[0], 1, 1, 1], [far[1]]);
+    [255, 7, 0, 0, 0], [...word(prefix.length - 7), ...word(max - 16 - 31), ...word(middle.length - 7), 1],
+    [2, far[0], 33, far[0], 33], [far[1], far[1]]);
   // The missing export is diagnosed only after decoding the overlapping copies
   // and validating the reconstructed Wasm, including every parameter type.
   for (const frame of [[0, ...bytes], compressed(middle)])
     await assert.rejects(loadMiricl(native(1, frame)), /no export section/u);
-  // The third copy requires the previous hit to have promoted distance one.
-  // Its distant source now starts with an invalid Wasm parameter type.
+  // The third parameter copy now starts with an invalid Wasm type.
   const badType = middle.slice();
   badType[32] = 0;
   await assert.rejects(loadMiricl(native(1, compressed(badType))), WebAssembly.CompileError);
+  // The six parameter copies read from offsets 0, 0, 32, 31, 64 and 80.
+  // Changes of +16 and -16 use deltas, +17 and -17 use absolute distances,
+  // and a zero delta repeats the previous distance.
+  const table = Array(lookup.length).fill(0);
+  for (const offset of [0, 32, 31, 64, 80]) table.fill(0x7f, offset, offset + 16);
+  const source = [...prefix, ...Array(max).fill(0), ...table, 1, 100, 1, 0x60, 96];
+  const farther = word(middle.length + 17 + 32);
+  const changing = () => native(1, packet(source.length + 97, [...source, 0],
+    [7, 0, 0, 0, 0, 0], [...word(source.length - 7), 1],
+    [far[0], 32, 31, farther[0], far[0], 0], [far[1], farther[1], far[1]]), source.length + 97);
+  await assert.rejects(loadMiricl(changing()), /no export section/u);
+  source[prefix.length + max + 95] = 0;
+  await assert.rejects(loadMiricl(changing()), WebAssembly.CompileError);
   const fixedWords = bytes.flatMap(byte => [byte, 0, 0, 0]);
   await assert.rejects(loadMiricl(native(2, [0, ...fixedWords])), /Native code must use packed byte storage/u);
   await assert.rejects(loadMiricl(native(0, [0])), /Native code must use packed byte storage/u);
@@ -346,29 +375,87 @@ async function checkBytePackets(vm, original) {
     /Invalid native code reference/u);
 
   const framedLanes = (...lanes) => lanes.flatMap(lane => [...word(lane.length), ...lane]);
-  const filtered = lanes => [1, ...packet(lanes.length, lanes, word(lanes.length), [], [])];
+  const filtered = (data, marker = 1) => [marker, ...packet(data.length, data, [], word(data.length), [])];
   // Marker bytes occur as type arities, arbitrary data and operand bytes.
   // A fourth high byte starts a new marker position. The final operand
   // ends at EOF with its continuation bit set.
-  const arities = [16, 65, 32, 33, 34];
+  const arities = [16, 18, 65, 32, 33, 34];
   const types = arities.flatMap(n => [0x60, n, ...Array(n - 1).fill(127), 0]);
   const sectionSize = types.length + arities.length + 1;
   const plain = [...header, 1, ...word(sectionSize), arities.length, ...types,
     0, 13, 0, 65, 32, 16, 255, 34];
-  const call = [127, 128, 129, 130], constant = [127, 16], local = [127, 127, 127, 65, 128, 255];
-  const outputSize = plain.length + call.length + constant.length + local.length;
-  const nativeFilter = localBytes => native(1, filtered(framedLanes(plain, call, constant, localBytes)), outputSize);
+  const call = [127, 127, 128], constant = [127, 16], local = [127, 127, 127, 65, 128];
+  const nativeFilter = localBytes => {
+    const lanes = [plain, call, constant, localBytes, [], [129, 130], [], [255], []];
+    const data = framedLanes(...lanes);
+    // Repeat the first 127 in the main lane with a minimum-length filtered
+    // copy. The first parameter of the type itself comes from the call lane.
+    const start = word(plain.length).length + plain.indexOf(127) + 1;
+    const literals = [...data.slice(0, start), ...data.slice(start + 12)];
+    const extras = [...word(start - 7), ...word(literals.length - start)];
+    return native(1, [1, ...packet(data.length, literals, [7], extras, [2])],
+      lanes.reduce((sum, lane) => sum + lane.length, 0));
+  };
   await assert.rejects(loadMiricl(nativeFilter(local)), /no export section/u);
   await assert.rejects(loadMiricl(nativeFilter([0, ...local.slice(1)])), WebAssembly.CompileError);
+
+  // Use marker bytes as custom section sizes. For short sections the
+  // operand is a padded name length. For 0xd2 it completes the section
+  // size itself. The 0xff padding makes a short reconstruction invalid.
+  const named = size => [0, size, ...Array(size - 2).fill(97)];
+  const padded = size => [0, 0xd2, 0, ...Array(size - 1).fill(255)];
+  // Each family has a distinct first digit followed by zero. The next
+  // name lengths step down to one, wrapping modulo 128. The intervening
+  // three-digit operand has second byte 128 and its own history.
+  const main = [...header, ...named(16), ...named(65), ...named(32), ...padded(338),
+    ...padded(210), ...named(18), ...named(65), ...named(34), ...padded(210)];
+  for (const tail of [[], [42], [255], [255, 255]]) {
+    const lanes = [[...main, 0, 2 + tail.length, 0, 0xd2], [131, 254], [132, 253], [133, 252],
+      [130, 129, 255, ...tail.slice(0, 1)], [0, 0], [0, 0], [0, 0], [0, 128, 0, 0, ...tail.slice(1)]];
+    const size = lanes.reduce((sum, lane) => sum + lane.length, 0);
+    await assert.rejects(loadMiricl(native(1, filtered(framedLanes(...lanes)), size)), /no export section/u);
+  }
+
+  // The 65-byte function precedes its 64-byte caller in the module, but
+  // follows it in the body stream. Preserve the padded count and first
+  // length, the NOPs in both bodies and the trailing custom section.
+  const before = [...header, 1, 5, 1, 96, 0, 1, 127, 3, 3, 2, 0, 0, 10, ...word(134)];
+  const metadata = [...before, 130, 0, 193, 0, 64, 0, 1, 0];
+  const bodies = target => framedLanes(
+    [0, ...Array(60).fill(1), 16, 11, 0, ...Array(61).fill(1), 65, 11], [target], [42], [], [], [], [], [], []);
+  const grouped = (map, meta, pivot, lanes) => filtered([...framedLanes(map, meta), ...word(pivot), ...lanes], 2);
+  const moduleImage = target => native(1, grouped([before.length], metadata, 64, bodies(target)), metadata.length + 129);
+  await assert.rejects(loadMiricl(moduleImage(0)), /no export section/u);
+  await assert.rejects(loadMiricl(moduleImage(2)), WebAssembly.CompileError);
+  for (const [map, meta, code, pivot = code.length] of [
+    [[], [1], []], // no code sections
+    [[3], [1, 1], [11]], // literal gap exceeds metadata
+    [[0], [0], []], // empty section
+    [[0], [1, 0], []], // empty body
+    [[0], [1, 128], [11]], // truncated length
+    [[0], word(0xffffffff), [11]], // impossible function count
+    [[0], [1, 2], [11]], // body overrun
+    [[0], [1, 1], [11, 11]], // unclaimed short bytes
+    [[0], [1, 1], [11, 11], 1], // unclaimed long bytes
+    [[0], [1, 1], [11], 2], // pivot exceeds the entire body stream
+    [[0], [1, 1], [11], 0], // short body in the long partition
+    [[0], [1, 65], Array(65).fill(11), 1], // long body one byte short
+  ]) {
+    const frame = grouped(map, meta, pivot, framedLanes(code, [], [], [], [], [], [], [], []));
+    await assert.rejects(loadMiricl(array(meta.length + code.length, frame)), invalid);
+  }
 
   const filterError = /Invalid .*byte|Truncated Miricl image/u;
   for (const frame of [
     [1, 0], [1, 1], // no raw or nested filtered inner frame
-    [1, ...packet(0xffffffff, [], [0], [], [])], // inner expansion limit
-    filtered([0xff, 0xff, 0xff, 0xff, 15]), // lane exceeds inner payload
-    filtered([...framedLanes([16], [], [], []), 0]), // trailing data after four lanes
-    filtered(framedLanes([65, 0], [9], [], [])), // operand in the wrong lane
-    filtered(framedLanes([16], [1, 2], [], [])), // unused operand after terminator
+    [1, ...packet(0xffffffff, [], [], [0], [])], // inner expansion limit
+    filtered([0xff, 0xff, 0xff, 0xff, 15, 0, 0, 0, 0]), // lane exceeds inner payload
+    filtered([...framedLanes([16], [], [], [], [], [], [], [], []), 0]), // trailing data
+    filtered(framedLanes([65, 0], [9], [], [], [], [], [], [], [])), // operand in the wrong lane
+    filtered(framedLanes([16], [1, 2], [], [], [], [], [], [], [])), // unused operand after terminator
+    filtered(framedLanes([18], [128], [], [], [], [], [1], [], [])), // return_call continuation in constant lane
+    filtered(framedLanes([65], [], [128], [], [], [], [128], [1], [])), // missing third constant byte
+    filtered(framedLanes([0xd2, 0], [], [], [], [255], [], [], [], [])), // missing second byte before EOF
   ]) await assert.rejects(loadMiricl(array(3, frame)), filterError);
   checkBindings(vm);
 }
@@ -467,6 +554,25 @@ function fixtureValue(vm, variable) {
   } finally {vm.javascript.callback = callback;}
   assert.ok(lookup, 'The callback supplied the fixture lookup.');
   return vm.javascript.link(3, lookup);
+}
+
+function checkOpaqueString(vm, assign = false) {
+  // Mix instruction markers into ordinary data. A long repetitive suffix
+  // exercises the expansion limit while preserving a partial final operand.
+  const bytes = Buffer.alloc(300001, 18);
+  let state = 1;
+  for (let i = 0; i < 60000; i++) {
+    state = Math.imul(state, 1664525) + 1013904223;
+    bytes[i] = state >>> 24;
+  }
+  for (let i = 0; i < 60000; i += 23)
+    bytes.set([18, 3, 16, 128, 129, 1, 65, 255, 0, 32, 1, 33, 128, 2, 34, 0], i);
+  bytes.set([65, 255], bytes.length - 2);
+  const text = bytes.toString('latin1');
+  const box = fixtureValue(vm, '*embedded-image-bytes*');
+  const type = vm.vm['core-object-type'](box);
+  if (assign) vm.vm[`core-set:${type}`](box, 0, vm.javascript.makeText(text));
+  assert.equal(vm.javascript.text(vm.vm[`core-read:${type}`](box, 0)), text);
 }
 
 function checkScalarWords(vm, assign = false) {
@@ -690,6 +796,7 @@ for (const filename of [image, scripting]) {
     checkBindings(vm);
     vm.evaluate(`(progn (defparameter *embedded-image-value* 42)
       (defparameter *embedded-image-key* (list :retained-key))
+      (defparameter *embedded-image-bytes* (vector nil))
       (defparameter *embedded-image-graph*
         (let* ((shared (list :shared))
                (graph (vector shared shared *embedded-image-key* nil)))
@@ -746,6 +853,7 @@ for (const filename of [image, scripting]) {
     if (filename === image) await checkBytePackets(vm, original);
     await vm.evaluateAsync(wideValues, {eof: true});
     checkScalarWords(vm, true);
+    if (filename === scripting) checkOpaqueString(vm, true);
     const saved = vm.saveImage();
     const savedModule = await WebAssembly.compile(saved);
     assert.deepEqual(WebAssembly.Module.customSections(savedModule, sectionName), sections,
@@ -772,6 +880,7 @@ for (const filename of [image, scripting]) {
     const again = await Adapter.instantiate(vm.saveImage());
     try {
       assert.equal(again.evaluate('*embedded-image-value*').output, '42\n');
+      if (filename === scripting) checkOpaqueString(again);
       assert.deepEqual(again.imageBase, savedBase, 'A second save preserves the reduced executable.');
     } finally {again.close();}
     if (filename === image)

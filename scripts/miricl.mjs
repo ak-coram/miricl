@@ -1,4 +1,4 @@
-const coreImageVersion = 18;
+const coreImageVersion = 25;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
   //~ EQUALP can descend into an ordinary table and invoke its callbacks.
@@ -136,7 +136,9 @@ function finishCoreReferences(column) {
     previousMiss = id;
   }
   if (side) {
-    writeCoreFrame(delta, side.result());
+    //~ Keep the delta column entirely varints for byte-position packing.
+    delta.word(side.position);
+    column.append(side.result());
     delta.append(misses.result());
   }
   column.targets = null;
@@ -173,7 +175,10 @@ function readCoreRanks(column, delta, objectCount, streams) {
     ids[rank] = previous = id;
   }
   if (count) {
-    column.side = new $(delta.take(delta.word()));
+    const end = column.bytes.length - delta.word();
+    if (end < column.position) throw new Error('Invalid reference rank payload length in Miricl image.');
+    column.side = new $(column.bytes.subarray(end));
+    column.bytes = column.bytes.subarray(0, end);
     streams.push(column.side);
   }
   column.delta = delta;
@@ -227,7 +232,8 @@ function coreArrayColumns(columns, origin, signature, length) {
 }
 
 const coreShortReferenceLength = 7, coreLongNarrowLength = 24;
-const coreMatchMinimum = 16, coreMatchLimit = 4096;
+const coreMatchLimit = 4096, coreOperandLanes = 9;
+function coreMatchMinimum(filtered) { return filtered ? 12 : 16; }
 
 //~ Each collision replaces the predictor. Only the same payload column and
 //~ exact length can reuse an earlier row's already discovered references.
@@ -259,8 +265,9 @@ function coreColumnBytes(stream) {
   }
   if (!stream.opaqueBytes) return bytes;
   if (useCoreOperandLanes(bytes)) {
-    const filtered = packCoreBytes(splitCoreOperands(bytes), true);
-    if (filtered) return filtered;
+    const native = stream.modules && splitCoreModules(bytes, stream.modules);
+    const filtered = packCoreBytes(native || splitCoreOperands(bytes), native ? 2 : 1);
+    if (filtered && filtered.length < bytes.length) return filtered;
   }
   const coded = packCoreBytes(bytes);
   if (coded) return coded;
@@ -269,17 +276,91 @@ function coreColumnBytes(stream) {
   return raw;
 }
 
-//~ Wasm call (0x10), i32.const (0x41) and local access (0x20..0x22)
+//~ Only the native storage layout supplies module lengths. Keep short
+//~ wrappers near each other without storing a permutation.
+const coreShortBodyLimit = 64;
+
+function splitCoreModules(bytes, modules) {
+  const gaps = new C(), metadata = new C(), short = new C(), long = new C();
+  let base = 0, start = 0;
+  try {
+    for (const length of modules) {
+      for (const {kind, payload, end} of q(bytes.subarray(base, base + length))) {
+        if (kind !== 10) continue;
+        const offset = base + end - payload.length;
+        const section = new $(payload);
+        const count = section.word();
+        if (!count) continue;
+        gaps.word(offset - start);
+        for (let i = 0; i < count; i++) {
+          const size = section.word();
+          if (!size) return;
+          metadata.append(bytes.subarray(start, offset + section.position));
+          (size <= coreShortBodyLimit ? short : long).append(section.take(size));
+          start = offset + section.position;
+        }
+        if (section.position !== payload.length) return;
+      }
+      base += length;
+    }
+  } catch {
+    //~ Unsupported section framing can still use the ordinary byte filter.
+    return;
+  }
+  if (base !== bytes.length || !gaps.position ||
+      bytes.length + gaps.position + 5 * (3 + coreOperandLanes) > 0xffffffff) return;
+  metadata.append(bytes.subarray(start));
+  const output = new C();
+  writeCoreFrame(output, gaps.result());
+  writeCoreFrame(output, metadata.result());
+  output.word(short.position);
+  short.append(long.result());
+  output.append(splitCoreOperands(short.result()));
+  return output.result();
+}
+
+function joinCoreModules(frame, fail) {
+  const gaps = new $(frame.take(frame.word())), metadata = new $(frame.take(frame.word()));
+  const pivot = frame.word();
+  const long = new $(joinCoreOperands(frame.bytes.subarray(frame.position)));
+  const short = new $(long.take(pivot));
+  const output = new Uint8Array(metadata.bytes.length + long.bytes.length);
+  let at = 0;
+  function copy(bytes) {
+    output.set(bytes, at);
+    at += bytes.length;
+  }
+  //~ Preserve the original count and length bytes, including padded LEBs.
+  function copyWord() {
+    const start = metadata.position, n = metadata.word();
+    if (!n) fail();
+    copy(metadata.bytes.subarray(start, metadata.position));
+    return n;
+  }
+  do {
+    copy(metadata.take(gaps.word()));
+    for (let i = copyWord(); i; i--) {
+      const length = copyWord();
+      copy((length <= coreShortBodyLimit ? short : long).take(length));
+    }
+  } while (gaps.position < gaps.bytes.length);
+  if (short.position !== pivot || long.position !== long.bytes.length) fail();
+  copy(metadata.bytes.subarray(metadata.position));
+  return output;
+}
+
+//~ Wasm call and return_call, i32.const, local access and ref.func
 //~ predict different following bytes. These contexts operate on arbitrary
 //~ bytes, including incomplete operands and data outside instructions.
 function coreOperandLane(byte) {
-  if (byte === 0x10) return 1;
+  if (byte === 0x10 || byte === 0x12) return 1;
   if (byte === 0x41) return 2;
+  if (byte === 0xd2) return 4;
   return byte >= 0x20 && byte <= 0x22 ? 3 : 0;
 }
 
 function useCoreOperandLanes(bytes) {
-  if (bytes.length < 262144 || bytes.length > 0xffffffff - 20) return false;
+  if (bytes.length < 262144 || bytes.length > 0xffffffff - 5 * coreOperandLanes) return false;
   const stride = Math.ceil(bytes.length / 4096);
   let hits = 0;
   for (let i = 0; i + 1 < bytes.length; i += stride) {
@@ -289,15 +370,24 @@ function useCoreOperandLanes(bytes) {
 }
 
 function splitCoreOperands(bytes) {
-  const lanes = Array.from({length: 4}, () => new C());
+  const lanes = Array.from({length: coreOperandLanes}, () => new C());
+  const previous = new Uint8Array(4 * 256);
   for (let index = 0; index < bytes.length;) {
     const byte = bytes[index++];
     lanes[0].byte(byte);
     const lane = coreOperandLane(byte);
     if (!lane) continue;
     for (let digit = 0; digit < 3 && index < bytes.length; digit++) {
-      const next = bytes[index++];
-      lanes[lane].byte(next);
+      let next = bytes[index++];
+      //~ Nearby indices often share a second byte. Keep the continuation
+      //~ bit so the reader can identify deltas before peeking at that byte.
+      if (!digit && next >= 128 && index < bytes.length) {
+        const key = (lane - 1) * 256 + bytes[index];
+        const first = next;
+        next = 128 | ((first - previous[key]) & 127);
+        previous[key] = first;
+      }
+      lanes[digit ? lane + 4 : lane].byte(next);
       if (next < 128) break;
     }
   }
@@ -308,26 +398,32 @@ function splitCoreOperands(bytes) {
 
 function joinCoreOperands(bytes) {
   const frame = new $(bytes);
-  const lanes = Array.from({length: 4}, () => frame.take(frame.word()));
+  const lanes = Array.from({length: coreOperandLanes}, () => frame.take(frame.word()));
   if (frame.position !== bytes.length) throw new Error('Invalid byte filter extent in Miricl image.');
   const size = lanes.reduce((total, lane) => total + lane.length, 0);
-  const main = lanes[0], positions = [0, 0, 0, 0];
+  const main = lanes[0], positions = new Uint32Array(coreOperandLanes);
+  const previous = new Uint8Array(4 * 256);
   const output = new Uint8Array(size);
   //~ Every output byte consumes one bounded lane byte. Filling the output
-  //~ therefore exhausts all four lanes, including a partial operand at EOF.
+  //~ therefore exhausts all lanes, including a partial operand at EOF.
   for (let index = 0, cursor = 0; index < size;) {
     if (cursor === main.length) throw new Error('Truncated Miricl image.');
     const byte = output[index++] = main[cursor++];
     const lane = coreOperandLane(byte);
     if (!lane) continue;
-    const data = lanes[lane];
-    let pos = positions[lane];
     for (let digit = 0; digit < 3 && index < size; digit++) {
-      if (pos === data.length) throw new Error('Truncated Miricl image.');
-      const next = output[index++] = data[pos++];
+      const source = digit ? lane + 4 : lane;
+      let next = lanes[source][positions[source]++];
+      if (next === undefined) throw new Error('Truncated Miricl image.');
+      if (!digit && next >= 128 && index + 1 < size) {
+        const second = lanes[lane + 4][positions[lane + 4]];
+        if (second === undefined) throw new Error('Truncated Miricl image.');
+        const key = (lane - 1) * 256 + second;
+        next = previous[key] = 128 | ((next + previous[key]) & 127);
+      }
+      output[index++] = next;
       if (next < 128) break;
     }
-    positions[lane] = pos;
   }
   return output;
 }
@@ -535,11 +631,12 @@ function writeCoreColumns(output, streams) {
     //~ Reserve all bitmap savings first. Charge only the additional saving
     //~ when a long-match frame (including its marker) beats a bitmap.
     for (const row of rows) {
-      if (row.source) {
+      if (row.source && budget) {
         const size = row.source.length;
-        const packed = packCoreBytes(row.source, false, true);
+        const credit = row.encoding === 3 ? size - row.bytes.length : 0;
+        const packed = packCoreBytes(row.source, false, budget + credit);
         if (packed && size - packed.length - 4 >= size / 4) {
-          const saving = (row.encoding === 3 ? row.bytes.length : size) - packed.length - 4;
+          const saving = size - packed.length - 4 - credit;
           if (saving > 0 && saving <= budget) {
             budget -= saving;
             row.bytes = new Uint8Array(4 + packed.length);
@@ -599,30 +696,29 @@ function unpackCoreColumn(group, bytes) {
   return output;
 }
 
-function rememberDistance(recent, index, value) {
-  for (let i = index; i > 0; i--) recent[i] = recent[i - 1];
-  recent[0] = value;
-}
-
-//~ Keep literal runs, match lengths and backward distances in separate streams
+//~ Separate literals, length tokens, overflow values and backward distances
 //~ for the outer image compressor. Hashes only select candidates for comparison.
-function packCoreBytes(bytes, filtered = false, column = false) {
+function packCoreBytes(bytes, filtered = false, columnBudget = 0) {
   const size = bytes.length;
   if (size < 4096) return null;
   const bits = Math.ceil(Math.log2(size));
-  const heads = new Uint32Array(2 ** Math.min(bits, 18));
-  const windowSize = 2 ** Math.min(bits - 1, 18);
+  const cap = filtered ? 20 : 18, probes = filtered ? 128 : 16;
+  const minimum = coreMatchMinimum(filtered);
+  //~ On large columns, reserve the expansion budget for longer copies.
+  const threshold = columnBudget && size > 1048576 ? 48 : minimum;
+  const heads = new Uint32Array(2 ** Math.min(bits, cap));
+  const windowSize = 2 ** Math.min(bits - 1, cap);
   const links = new Uint32Array(windowSize);
-  const literals = new C(), runs = new C(), lengths = new C();
-  const distances = Array.from({length: 5}, () => new C()), recent = [0, 0, 0, 0];
+  const literals = new C(), tokens = new C(), extras = new C();
+  const distances = Array.from({length: 5}, () => new C());
   const view = new DataView(bytes.buffer, bytes.byteOffset, size);
-  const shift = 32 - Math.min(bits, 18);
+  const shift = 32 - Math.min(bits, cap);
   function hash(index) {
-    const key = view.getInt32(index, true) ^ Math.imul(view.getInt32(index + 12, true), 0x9e3779b1);
+    const key = view.getInt32(index, true) ^ Math.imul(view.getInt32(index + minimum - 4, true), 0x9e3779b1);
     return Math.imul(key, 0x85ebca77) >>> shift;
   }
   function insert(index) {
-    if (index + coreMatchMinimum > size) return;
+    if (index + minimum > size) return;
     const bucket = hash(index);
     links[index & (links.length - 1)] = heads[bucket];
     heads[bucket] = index + 1;
@@ -632,11 +728,11 @@ function packCoreBytes(bytes, filtered = false, column = false) {
     best = 0;
     const limit = Math.min(coreMatchLimit, size - index);
     let candidate = heads[hash(index)] - 1;
-    for (let probe = 0; probe < 16 && candidate >= 0; probe++) {
+    for (let probe = 0; probe < probes && candidate >= 0; probe++) {
       if (bytes[candidate + best] === bytes[index + best]) {
         let count = 0;
         while (count < limit && bytes[candidate + count] === bytes[index + count]) count++;
-        if (count > best && index - candidate <= 0xfffffffb) {
+        if (count > best && index - candidate <= 0xffffffdf) {
           best = count;
           distance = index - candidate;
           if (best === limit) break;
@@ -648,11 +744,11 @@ function packCoreBytes(bytes, filtered = false, column = false) {
       candidate = links[candidate & (links.length - 1)] - 1;
     }
   }
-  let index = 0, start = 0, pending = false;
-  while (index + coreMatchMinimum <= size) {
+  let index = 0, start = 0, distanceBytes = 0, previous = 0, pending = false;
+  while (index + minimum <= size) {
     if (!pending) find(index);
     pending = false;
-    if (best < (column ? 64 : coreMatchMinimum)) {
+    if (best < threshold) {
       insert(index++);
       continue;
     }
@@ -670,28 +766,37 @@ function packCoreBytes(bytes, filtered = false, column = false) {
     let left = index;
     while (left > start && left > back && end - left < coreMatchLimit &&
            bytes[left - 1] === bytes[left - back - 1]) left--;
+    //~ Leave a literal suffix if the next copy could exceed the expansion
+    //~ budget. Ignore the next token and frame overhead for an upper bound.
+    const run = left - start, length = end - left - minimum;
+    const saving = end - run - literals.position - tokens.position - extras.position - distanceBytes;
+    if (columnBudget ? saving > columnBudget : filtered && saving > 3 * size / 4) break;
     literals.append(bytes.subarray(start, left));
-    runs.word(left - start);
-    lengths.word(end - left - coreMatchMinimum);
-    const rank = recent.indexOf(back);
-    let code = rank < 0 ? 4 + back : rank;
-    rememberDistance(recent, rank < 0 ? 3 : rank, back);
+    tokens.byte(Math.min(run, 7) | Math.min(length, 31) << 3);
+    if (run >= 7) extras.word(run - 7);
+    if (length >= 31) extras.word(length - 31);
+    //~ Codes 0..32 encode signed changes of up to 16. Larger changes
+    //~ carry the absolute distance above that range.
+    const delta = back - previous;
+    let code = Math.abs(delta) <= 16 ? D(delta) : back + 32;
+    previous = back;
     let plane = 0;
     while (code >= 128) {
       distances[plane++].byte(128 | (code & 127));
       code >>>= 7;
     }
     distances[plane].byte(code);
+    distanceBytes += plane + 1;
     while (index < end) insert(index++);
     start = index;
   }
   literals.append(bytes.subarray(start));
-  runs.word(size - start);
-  const columns = [literals, runs, lengths, ...distances];
+  extras.word(size - start);
+  const columns = [literals, tokens, extras, ...distances];
   const coded = columns.reduce((total, column) => total + column.position, 0);
-  if ((!column && size > 4 * coded) || coded + 5 * (1 + columns.length) >= size) return null;
+  if ((!columnBudget && size > 4 * coded) || coded + 5 * (1 + columns.length) >= size) return null;
   const frame = new C();
-  if (filtered) frame.word(1);
+  if (filtered) frame.word(filtered);
   frame.word(size);
   for (const column of columns) writeCoreFrame(frame, column.result());
   return frame.result();
@@ -706,22 +811,25 @@ function unpackCoreBytes(frame, group) {
     group.budget -= expansion;
   }
   if (!size) return frame.take(frame.bytes.length - frame.position);
-  const filtered = size === 1;
+  const filtered = size <= 2 ? size : 0;
   if (filtered) {
     size = frame.word();
-    if (size < 4) fail();
+    if (size < coreOperandLanes) fail();
   }
   const columns = Array.from({length: 8}, () => frame.take(frame.word()));
   if (frame.position !== frame.bytes.length || (!group && size > 4 * columns.reduce((n, c) => n + c.length, 0))) fail();
   //~ Validate exact coverage and each backward reference before allocating the output.
-  const [literals, runData, lengthData, ...distances] = columns;
+  const minimum = coreMatchMinimum(filtered);
+  const [literals, tokens, extraData, ...distances] = columns;
   function walk(bytes) {
-    const runs = new $(runData), lengths = new $(lengthData);
+    const extras = new $(extraData);
     const positions = [0, 0, 0, 0, 0];
-    const recent = [0, 0, 0, 0];
-    let out = 0, pos = 0;
-    for (;;) {
-      const run = runs.word();
+    let out = 0, pos = 0, previous = 0;
+    for (let index = 0; ; index++) {
+      const last = index === tokens.length;
+      const token = last ? 0 : tokens[index];
+      let run = token & 7;
+      if (last || run === 7) run += extras.word();
       if (run > size - out || run > literals.length - pos) fail();
       if (bytes) {
         if (run >= 64) bytes.set(literals.subarray(pos, pos + run), out);
@@ -729,8 +837,9 @@ function unpackCoreBytes(frame, group) {
       }
       pos += run;
       out += run;
-      if (lengths.position === lengthData.length) break;
-      const count = lengths.word() + coreMatchMinimum;
+      if (last) break;
+      const length = token >> 3;
+      const count = minimum + length + (length === 31 ? extras.word() : 0);
       let code = 0;
       for (let i = 0; ; i++) {
         const b = distances[i][positions[i]++];
@@ -739,25 +848,26 @@ function unpackCoreBytes(frame, group) {
         if (b < 128) break;
       }
       code >>>= 0;
-      const distance = code < 4 ? recent[code] : code - 4;
-      rememberDistance(recent, code < 4 ? code : 3, distance);
-      if (!distance || distance > out || count > coreMatchLimit || count > size - out) fail();
+      const distance = code <= 32 ? previous + R(code) : code - 32;
+      if (distance <= 0 || distance > out || count > coreMatchLimit || count > size - out) fail();
+      previous = distance;
       if (bytes) {
         if (count >= 32 && count <= distance) bytes.copyWithin(out, out - distance, out - distance + count);
         else for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
       }
       out += count;
     }
-    if (out !== size || pos !== literals.length || runs.position !== runData.length ||
+    if (out !== size || pos !== literals.length || extras.position !== extraData.length ||
         distances.some((d, i) => positions[i] !== d.length)) fail();
   }
   walk();
   const bytes = new Uint8Array(size);
   walk(bytes);
+  if (filtered === 2) return joinCoreModules(new $(bytes), fail);
   return filtered ? joinCoreOperands(bytes) : bytes;
 }
 
-function writeCoreIntegerArray(layout, object, length, columns, open) {
+function writeCoreIntegerArray(layout, object, length, columns, open, native) {
   const flags = coreColumn(columns, 2, open), data = coreColumn(columns, 3, open);
   data.opaqueBytes = true;
   const start = data.position;
@@ -769,6 +879,7 @@ function writeCoreIntegerArray(layout, object, length, columns, open) {
     data.bytes[data.position++] = value;
   }
   if (j === length) {
+    if (native) (data.modules ??= []).push(length);
     flags.byte(1);
     return true;
   }
@@ -934,11 +1045,12 @@ function readNarrowCoreArray(mode, columns, length, open, preset, streams) {
   return bytes;
 }
 
-//~ Reverse only the fresh children for element-order visitation. Move the
-//~ children of a non-positional array to a lower-priority stack in that order.
+//~ Visit fresh children in element order. Queue long arrays' children
+//~ behind earlier batches and keep short arrays on the depth-first stack.
 function scheduleCoreChildren(pending, start, deferred) {
   if (deferred) {
-    while (pending.length > start) deferred.push(pending.pop());
+    for (let j = start; j < pending.length; j++) deferred.push(pending[j]);
+    pending.length = start;
     return;
   }
   for (let left = start, right = pending.length - 1; left < right; left++, right--) {
@@ -1062,8 +1174,9 @@ function ae(vm, base, weakTables, tables, coldSize) {
     else if (kind.toLowerCase() === 'l') roots.wide(value);
     else roots.word(D(value));
   });
-  while (pending.length || deferred.length) {
-    const object = pending.length ? pending.pop() : deferred.pop(), packed = ids.get(object);
+  let head = 0;
+  while (pending.length || head < deferred.length) {
+    const object = pending.length ? pending.pop() : deferred[head++], packed = ids.get(object);
     const owner = Math.floor(packed / coreOriginCount);
     const layout = layouts.types[vm['core-object-type'](object)];
     if (!layout) throw new Error('The image contains a thread or a host object that cannot be restored.');
@@ -1073,7 +1186,8 @@ function ae(vm, base, weakTables, tables, coldSize) {
       coreColumn(cols, 0, open).word(length);
       if (layout.type === vm['core-vector-type'].value)
         coreColumn(cols, 1, open).word(vm['core-vector-word'](object));
-      if (signature === 'i' && writeCoreIntegerArray(layout, object, length, cols, open)) continue;
+      if (signature === 'i' && writeCoreIntegerArray(layout, object, length, cols, open,
+          layout.type === vm['core-native-bytes-type'].value)) continue;
       if (signature === 'l' && writeNarrowCoreArray(layout, object, length, cols, open, preset)) continue;
       const positional = O(signature) && length <= coreShortReferenceLength;
       const origin = packed % coreOriginCount;
@@ -1694,7 +1808,7 @@ function le(w,t,e,tables){
   if (m > maxCoreId || m > headers.bytes.length) throw new Error("Invalid object count in Miricl image.");
   const rows = [];
   const highWord = coreHighWords();
-  let discovered = 0;
+  let discovered = 0, head = 0;
   const pending = [], deferred = [];
   d.forEach((value, slot) => {
     if (!O(s.signature[slot]) || !value || value & 1) return;
@@ -1876,7 +1990,7 @@ function le(w,t,e,tables){
     return array;
   }
   for (let index = 0; index < m; index++) {
-    const id = pending.length ? pending.pop() : deferred.pop();
+    const id = pending.length ? pending.pop() : deferred[head++];
     if (id === undefined) throw new Error('Unreachable object in Miricl image.');
     let header = headers.word();
     if (!header) {

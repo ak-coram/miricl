@@ -1953,9 +1953,12 @@ selected by the preceding pass.
 Factory and table layouts are chosen by encoded cost. Equal bodies with
 the same Wasm signature can share code while retaining separate function
 and literal identities.
-Generated modules assign short function and import indices to heavily
-referenced entries. Relocation follows body sharing and the final import
-selection, keeping references bound to the same targets.
+Generated modules favor short function indices for heavily referenced
+entries. With at most 128 surviving function imports, all import indices
+fit in one byte. Keeping ABI order then gives compressors similar import
+sequences across modules. Larger import sets use frequency order to give
+common calls short indices. Relocation follows body sharing and the final
+import selection, keeping references bound to the same targets.
 The emitter indexes the default runtime ABI once for name and index lookup
 and reuses its signature stack effects. Each module owns its call counts
 and the extended effects table for its local functions. A custom ABI is
@@ -2082,6 +2085,14 @@ blocks with matching signatures, adjusting branch and catch depths.
 The compact pipeline also runs on the stripped cold and compiler-free
 browser cores. Control and local-value rewrites keep the previous bytes
 when validation rejects a candidate.
+
+At packaging SPACE 3, the final pass groups nonparameter locals by exact
+encoded type. It orders groups by their most frequently referenced local
+and slots within each group by frequency, breaking ties by first use.
+It drops only unreferenced declarations and preserves all instructions,
+including explicit reference clears. Parameter indices stay fixed. The
+pass skips functions with more than 512 slots including parameters, rejects
+individual body growth and requires the complete module to shrink.
 
 ** Runtime optimization and extensions
 
@@ -3056,10 +3067,13 @@ frequent default byte can instead use one bitmap bit per position followed
 by the exception bytes. A zero bitmap length introduces a frame of literal
 runs and backward copies using the byte stream codec described below.
 The writer tries this encoding on large columns without their own byte
-codec. It requires matches of at least 64 bytes and a saving of at least
-one quarter of the original column to limit extra decoding work and leave
-short repetitions to the outer compressor. The writer reserves space for
-sparse and bitmap expansion first. A frame replaces a bitmap only if the
+codec. It requires a saving of at least one quarter of the original column.
+For columns over 1 MiB it raises the minimum match length from 16 to 48
+bytes to reserve the expansion budget for longer copies and leave short
+repetitions to the outer compressor. The writer reserves space for
+sparse and bitmap expansion first. It leaves a literal suffix when another
+copy could exceed the remaining budget plus any saving already reserved
+for this column's bitmap. A frame replaces a bitmap only if the
 frame including its marker is smaller and the remaining budget covers
 the difference. Sparse columns, bitmaps and backward copies share
 an expansion budget that limits total decoded column bytes to twice the
@@ -3120,29 +3134,68 @@ and preserve sharing through the ordinary graph references.
 Packed bytes and fixed-width words share a byte stream per integer array
 layout. Longer 64-bit arrays whose halves fit in bytes have their own
 byte stream. Each stream can store raw bytes or literal runs interleaved
-with backward copies of 16 to 4096 bytes. For large streams the writer
+with backward copies of up to 4096 bytes. For large streams the writer
 samples pairs of adjacent bytes. When the sample contains enough short
 operands following common Wasm instruction bytes, it tries separating
 the operands before encoding the literal runs and copies. One substream
-retains the marker bytes and all other unclassified bytes. Three more
-hold the bytes following call, =i32.const= and local access markers.
+retains the marker bytes and all other unclassified bytes. Each marker
+family has two substreams, one for first operand bytes and one for the
+remaining bytes. The families are =call= and =return_call= together,
+=i32.const=, local accesses and =ref.func=.
 Each operand ends after a byte with its high bit clear, after three bytes
 or at the end of the stream. These rules apply to arbitrary bytes,
-including markers inside ordinary data. The loader restores the original
-order from the four length-framed substreams, checking their extents and
-consumption. This transformation can occur once per compressed stream.
-If the filtered stream fails the size or expansion checks, the writer
-tries ordinary compression and can retain the original bytes verbatim.
+including markers inside ordinary data. When a second operand byte
+exists, the writer preserves the first byte's continuation bit and
+encodes its low seven bits as a difference modulo 128 from the previous
+first byte with the same family and full second byte, initially zero.
+The loader uses the next continuation byte to reverse this prediction.
+It restores the original order from the nine length-framed substreams,
+checking their extents and consumption. This transformation can occur
+once per compressed stream.
+
+For native byte arrays the writer uses the array boundaries to read
+each module's code section. It groups bodies of at most 64 bytes before
+larger bodies, preserving module and function order within each group.
+This keeps short wrappers close together. The writer records the byte
+length of the first group and applies operand separation to the two
+groups concatenated. A separate stream retains all other bytes,
+including the original encodings of function counts and body sizes.
+For each nonempty code section a gap gives the number of literal bytes
+before its function count since the previous section ended or the
+stream began. The loader copies those literals, counts and sizes while
+selecting each body from its group by length. It bounds every copy,
+requires exact consumption of both groups and appends the remaining
+literal suffix. This layout conveys no authority over native execution.
+
+The writer accepts matches of at least 12 bytes in filtered streams and
+16 bytes in ordinary streams. It searches a larger window and more
+candidates for filtered streams, where separating operands exposes
+recurring instruction sequences. It keeps a literal suffix if another
+copy could exceed the fourfold expansion limit. If filtering fails the
+size checks, the writer tries ordinary compression and can retain the
+original bytes verbatim.
 
 The writer indexes each possible match start in a hash table. A ring
 retains links between recent candidates in the same bucket. The writer
 compares the input bytes at each candidate it visits, bounds the number
-of probes and can start a longer match one byte later. A backward distance
-names one of the four most recently used distances by rank or gives its
-value explicitly. Variable-length distance codes group the first byte of
-each code in one column, the second bytes in another, and so on. The loader
-checks the expansion limit, each run's extent, populated cache ranks and
-the distance against the bytes already produced. It verifies exact
+of probes and can start a longer match one byte later.
+
+Each copy has a one-byte token. Its low three bits give the preceding
+literal count and its high five bits give the copy length above the stream
+minimum. An all-ones field adds an unsigned LEB128 value from a shared
+overflow stream, in literal then copy order. The overflow stream ends
+with the final literal count, even when zero. Literal bytes occupy their
+own stream.
+
+Each frame starts with a previous backward distance of zero. Codes 0
+through 32 encode a change from the previous distance using zigzag
+encoding, covering changes from -16 through 16. For larger changes the
+writer stores the absolute distance plus 32. Each copy updates the
+previous distance. The first bytes of the unsigned LEB128 codes occupy
+one column, the second bytes another, and so on. The loader checks the
+expansion limit and each run's extent. Every reconstructed distance must
+be positive and at most the number of bytes already produced in the
+frame. The loader verifies exact
 input and output coverage before allocating the decoded stream. The decoder
 tracks positions in each distance and operand lane directly. It copies short
 runs with indexed accesses and uses bulk copies for longer independent
@@ -3166,18 +3219,20 @@ changed positions and a separate reference column carries their values.
 The loader checks the selector, bitmap length, padding, change count and
 available tags. It copies unchanged absolute references into the new
 array's record, preserving edge validation, identity and sharing.
-Both writer and
-loader visit first discoveries with two depth-first work stacks. Children
-discovered in a nonpositional reference array go on the lower-priority
-stack in reverse element order, so its first new child is visited first
-once higher-priority work drains. Shared objects enter the worklist once.
+The writer and loader visit first discoveries depth first, except that
+reference arrays longer than seven elements enqueue their new children
+in element order. When the depth-first stack empties, traversal resumes
+with the oldest queued child. Shared objects enter the worklist once.
 
 The writer records repeated target IDs temporarily per column, then uses
 a bounded Misra–Gries frequency estimate to select up to 4096 targets.
 Each of two tiers lists its IDs in increasing order as positive gaps.
 The first 236 ranks each have an inline tag. Each remaining tag selects
 a bank of 256 ranks in the second tier, and one side-stream byte selects
-the target within that bank. A dictionary miss stores a wrapped difference
+the target within that bank. For a nonempty dictionary, the side stream
+occupies the tail of the tag column. Its byte length follows the dictionary
+in the delta column, keeping that column eligible for LEB128 digit grouping.
+A dictionary miss stores a wrapped difference
 from the previous miss in that column, starting from zero.
 When the dictionary is empty, the column uses a direct-mapped cache of
 252 targets. A cache hit names its slot and a miss replaces the slot
@@ -3188,8 +3243,9 @@ use a separate payload column.
 The loader bounds the dictionary against the object count, format limit
 and remaining bytes before allocating it. It rejects duplicate or out-of-range
 IDs, invalid ranks, redundant misses and unpopulated cache slots.
-Each repeat must name an already-discovered object. The framed rank
-payload and remaining delta bytes must both be consumed exactly.
+Each repeat must name an already-discovered object. The rank payload
+must fit in the unread tag bytes. The loader checks exact consumption
+of the tags, rank payload and deltas independently.
 The loader consumes each column to its declared end and indexes decoded
 records by ID so it can revisit references in dependency order. It validates
 packed descriptor shape, character and float payloads, and block ownership

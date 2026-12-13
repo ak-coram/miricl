@@ -7,6 +7,7 @@ import {gzipSync} from 'node:zlib';
 import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {versionAssets} from './version-assets.mjs';
+import {gzipSnapshot} from './wasm-size.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/acl2/acl2-native.wasm',
@@ -52,7 +53,7 @@ await Promise.all(['miricl.js', 'miricl.mjs'].map(name => fs.rm(path.join(output
 const assets = ['index.html', 'examples.mjs', 'worker.mjs', 'app.mjs', 'session-store.mjs',
   'miricl-loader.mjs', 'acl2.mjs', 'filesystem-archive.mjs'];
 assets.push('acl2-books.mjs', 'dev-filesystem.mjs');
-const data = checkpoint ? {'acl2-image.wasm.gz': gzipSync(checkpoint, {level: 9})} : {
+const data = checkpoint ? {'acl2-image.wasm.gz': gzipSnapshot(checkpoint)} : {
   'miricl.wasm.gz': gzipSync(image, {level: 9}), 'filesystem.bin.gz': gzipSync(encodeFilesystem(files), {level: 9}),
   ...(core ? {'acl2.wasm.gz': gzipSync(core, {level: 9})} : {}),
 };

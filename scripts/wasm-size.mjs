@@ -11,6 +11,13 @@ const sectionNames = ['custom', 'type', 'import', 'function', 'table', 'memory',
 const componentSectionNames = ['custom', 'core-module', 'core-instance', 'core-type',
   'component', 'component-instance', 'alias', 'type', 'canonical', 'start', 'import', 'export'];
 
+// Smaller deflate blocks help some snapshots, so compare both zlib outputs.
+export function gzipSnapshot(bytes) {
+  const standard = gzipSync(bytes, {level: 9});
+  const smallerBlocks = gzipSync(bytes, {level: 9, memLevel: 6});
+  return smallerBlocks.length < standard.length ? smallerBlocks : standard;
+}
+
 function readPayload(file) {
   const download = fs.readFileSync(file);
   return {download, bytes: file.endsWith('.gz') ? gunzipSync(download) : download};

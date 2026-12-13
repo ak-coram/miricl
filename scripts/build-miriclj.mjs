@@ -2,10 +2,10 @@
 import fs from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
 import {parseArgs} from 'node:util';
 import path from 'node:path';
 import {versionAssets} from './version-assets.mjs';
+import {gzipSnapshot} from './wasm-size.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {initializeMiriclj} from './snapshot-miriclj.mjs';
 import {examples} from '../miriclj/examples.mjs';
@@ -101,7 +101,7 @@ await Promise.all([
   ...shared.map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
   ...worksheet.map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(site, name))),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(site, 'LICENSE')),
-  fs.writeFile(path.join(site, imageName), gzipSync(image, {level: 9})),
+  fs.writeFile(path.join(site, imageName), gzipSnapshot(image)),
 ]);
 const dependencies = await fs.readdir(path.join(app, 'quicklisp'));
 const notices = [];

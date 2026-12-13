@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {examples, documentationSource} from '../coalton/examples.mjs';
 import {versionAssets} from './version-assets.mjs';
+import {gzipSnapshot} from './wasm-size.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/coalton/coalton.wasm',
   output = 'build/coalton/site', ...options] = process.argv.slice(2);
@@ -23,8 +24,9 @@ const optimization = JSON.parse(await fs.readFile(path.join(path.dirname(corePat
 if (optimization.backend !== 'native-wasm' || optimization.scope !== 'full' || optimization.coreSha256 !== sha256(core)
     || optimization.imageSha256 !== sha256(image) || optimization.revision !== revision)
   throw new Error('Expected a native Coalton core built for this runtime and source revision.');
-let checkpoint, snapshotReport;
+let checkpoint;
 if (initialized) {
+  let snapshotReport;
   [checkpoint, snapshotReport] = await Promise.all([
     fs.readFile(options[1]), fs.readFile(options[2], 'utf8').then(JSON.parse)]);
   if (!snapshotReport.passed || snapshotReport.revision !== revision
@@ -52,8 +54,9 @@ await Promise.all([
   fs.copyFile(path.join(root, 'vendor/coalton/LICENSE.txt'), path.join(output, 'LICENSE.txt')),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE')),
 ]);
+const compressedCheckpoint = checkpoint && gzipSnapshot(checkpoint);
 for (const name of ['miricl.wasm.gz', 'coalton.wasm.gz', 'coalton-image.wasm.gz']) {
-  const data = name === 'coalton-image.wasm.gz' ? (checkpoint && gzipSync(checkpoint, {level: 9}))
+  const data = name === 'coalton-image.wasm.gz' ? compressedCheckpoint
     : checkpoint ? null : gzipSync(name === 'miricl.wasm.gz' ? image : core, {level: 9});
   if (data) await fs.writeFile(path.join(output, name), data);
   else await fs.rm(path.join(output, name), {force: true});
@@ -76,6 +79,6 @@ await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision, as
   imageSha256: sha256(image), coreSha256: sha256(core), coreBytes: core.length,
   backend: 'native-wasm', initializedImage: Boolean(checkpoint),
   ...(checkpoint ? {snapshotSha256: sha256(checkpoint), snapshotBytes: checkpoint.length,
-    snapshotDownloadBytes: snapshotReport.snapshotDownloadBytes} : {}),
+    snapshotDownloadBytes: compressedCheckpoint.length} : {}),
   examples: examples.length, documentationSha256: sha256(markdown)}, null, 2) + '\n');
 console.log(`Built Lisp/Coalton REPL: ${examples.length} documentation examples (${output}).`);
