@@ -1,6 +1,29 @@
 ;;;; Ignored operands still cross the checked scalar native call boundary.
 (in-package :miricl-compiler)
 
+;; The fixed adapters must retain a SLOT-UNBOUND transfer or value group,
+;; including a NIL primary, without retrying a completed read.
+(defstruct (soundness-cell (:constructor soundness-cell (&aux data))) data)
+(defvar *soundness-missing* nil)
+(defmethod slot-unbound (class (object soundness-cell) name)
+  (declare (ignore class name))
+  (if *soundness-missing* (funcall *soundness-missing*) (values nil object)))
+
+(let ((tail (compile-native '(lambda (reader object) (funcall reader object))))
+      (object (soundness-cell))
+      (visits 0))
+  (flet ((read-data ()
+           (multiple-value-list (funcall tail #'soundness-cell-data object))))
+    (let ((*soundness-missing* (lambda () (incf visits) (values nil 42))))
+      (assert (eq :left
+                  (catch 'leave
+                    (let ((*soundness-missing* (lambda () (incf visits) (throw 'leave :left))))
+                      (read-data)))))
+      (assert (equal (read-data) '(nil 42))))
+    (let ((*soundness-missing* (lambda () (incf visits) (values))))
+      (assert (null (read-data))))
+    (assert (= visits 3))))
+
 (defparameter *soundness-scalar-workers*
   (map 'vector #'compile-native
        '((lambda ()
@@ -14,6 +37,12 @@
          (lambda (a b c d)
            (declare (ignore a b c d) (optimize (debug 1) (safety 1))) 42))))
 (values)
+
+(defparameter *soundness-scalar-values*
+  (compile-native
+    '(lambda (a b c d)
+       (declare (ignore b c) (optimize (debug 1)))
+       (if a (values d nil a) (values)))))
 
 (defparameter *soundness-packet-values*
   (compile-native

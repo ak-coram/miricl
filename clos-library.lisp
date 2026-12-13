@@ -394,7 +394,8 @@
       (%subclassp (class-of class) (find-class 'standard-class))))
 (defun %make-slot (class plist direct)
   (let* ((name-cell (%cell plist :name)) (name (car name-cell))
-         (allocation (if (%cell plist :allocation) (car (%cell plist :allocation)) :instance))
+         (cell (%cell plist :allocation))
+         (allocation (if cell (car cell) :instance))
          (meta (if direct (apply 'direct-slot-definition-class class plist)
                    (apply 'effective-slot-definition-class class plist)))
          (slot (%%allocate meta nil)))
@@ -402,7 +403,11 @@
                  (or (and name (not (keywordp name)))
                      (eq (class-of class) (find-class 'structure-class)))) (error 'program-error))
     (unless (%member allocation '(:instance :class)) (error 'program-error))
-    (%%set-raw-slots slot (append plist (list :allocation allocation :type t)))
+    ;; Copy the live initargs after slot class selection. Only missing keys
+    ;; need defaults in private storage, even when the supplied type is NIL.
+    (%%set-raw-slots slot
+      (append plist (unless (%cell plist :allocation) (list :allocation allocation))
+                    (unless (%cell plist :type) (list :type t))))
     (setf (%get slot :owner) class)
     (unless %booting
       (let ((scan plist) (extensions nil))
@@ -714,9 +719,13 @@
       (unwind-protect
         (progn
           (%%set-raw-class class meta)
-          (%%set-raw-slots class (append (list :name name :class-metaobject t :direct-superclasses supers
-              :direct-slots nil :finalized nil :prototype nil
-              :direct-default-initargs (car (%cell initargs :direct-default-initargs))) old))
+          ;; The fresh allocation contains only the two leading properties.
+          ;; Redefinitions can carry additional state, including subclass links.
+          (%%set-raw-slots class
+            (list* :name name :class-metaobject t :direct-superclasses supers
+                   :direct-slots nil :finalized nil :prototype nil
+                   :direct-default-initargs (car (%cell initargs :direct-default-initargs))
+                   (unless new old)))
           (apply (if new 'initialize-instance 'reinitialize-instance) class initargs)
           (let ((scan supers))
             (%%while scan

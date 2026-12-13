@@ -63,9 +63,9 @@
               (extern.convert_any (local.get $args)))))))
       (else (call $apply1-mode (local.get $name) (local.get $args) (local.get $ieee))))))
 
-;; A runtime callback already has its operands in locals. Only a function
-;; object that ordinary APPLY0 would send to the shared attached entry can
-;; elide its argument spine. Symbol designators keep APPLY1's live lookup.
+;; Fixed callbacks can use their local operands for direct structure calls
+;; and shared attached native entries. Symbol designators keep APPLY1's
+;; live lookup and frame.
 (define-runtime-function $callback-entry
     (($name :nullable-object) ($count i32)) ((ref null $native-function))
   (:locals ($function (ref $native-function)))
@@ -90,6 +90,8 @@
       #@(block $ordinary
         (br_if $ordinary (local.get $debug))
         (if (global.get $thread-active) (then (call $thread-checkpoint)))
+        ,@(when (member (length arguments) '(1 2))
+            (list (fixed-structure-call-wat '(local.get $name) (list 'i32.const (length arguments)) 0)))
         (local.set $function (br_on_null $ordinary
           (call $callback-entry (local.get $name) (i32.const ,(length arguments)))))
         ;; A fixed count does not authenticate private or restored slots.

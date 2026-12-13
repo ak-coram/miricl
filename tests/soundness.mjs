@@ -1694,6 +1694,10 @@ try {
   const hashKey = rank1Value('10');
   const hashValue = rank1Value('20');
   rawHashSet(hashValue, hashKey, hashTable);
+  // A physical table can pass value ingress with an ordinary non-table tag.
+  const wrongTable = rank1Clone(hashTable, fields => {fields[0] = (fields[0] & ~63) | 6;});
+  rejectPacketOperation(() => rawHashPrimary(hashKey, wrongTable));
+  rank1Equal(rawHashPrimary(hashKey, hashTable), hashValue);
   for (const invalid of [foreign, privateArray, rank1Private]) {
     for (const reject of [
       () => rawHashPrimary(invalid, hashTable),
@@ -2484,6 +2488,41 @@ try {
       entryHook = undefined;
     }
   };
+  {
+    const reader = packetFunction("#'soundness-cell-data");
+    const writer = packetFunction("(fdefinition '(setf soundness-cell-data))");
+    const cell = rank1Value('(soundness-cell)');
+    const read = vm.vm['native-ieee1'], write = vm.vm['native-ieee2'];
+    const checkResult = (value, flags, expected) => {
+      if (flags) return assert.equal(value, expected);
+      const group = vm.javascript.list(value, item => item);
+      assert.equal(group.length, 1);
+      assert.equal(group[0], expected);
+    };
+    const store = value => vm.vm['native-call2'](writer, value, cell);
+    const [first, second, , , count] = vm.vm['native-call-captured1'](reader, cell);
+    assert.equal(count, 2);
+    assert.equal(first, null);
+    assert.equal(second, cell);
+    // Change the slot at the application checkpoint after call entry.
+    // A speculative read would see NIL and an early write would be lost.
+    for (const flags of [0, 1, 2]) {
+      store(null);
+      checkResult(acrossEntryInterrupt(() => {}, () => read(reader, cell, flags),
+        () => store(elements[0])), flags, elements[0]);
+      checkResult(acrossEntryInterrupt(() => {}, () => write(writer, null, cell, flags),
+        () => store(pair)), flags, null);
+      assert.equal(knownCall(reader, [cell], true), null);
+      checkResult(write(writer, elements[0], cell, flags), flags, elements[0]);
+      checkResult(read(reader, cell, flags), flags, elements[0]);
+    }
+    rejectPacketOperation(() => read(writer, cell, 1));
+    rejectPacketOperation(() => write(reader, cell, null, 0));
+    rejectPacketOperation(() => knownCall(writer, [rank1Private, cell]));
+    assert.equal(read(reader, cell, 1), elements[0]);
+    assert.equal(knownCall(writer, [null, cell], true), null);
+    assert.deepEqual(vm.vm['native-call-values1'](reader, cell), [null, null, null, null, 1]);
+  }
   const provedRoot = packetFunction(`(compile-native '(lambda (x)
     (declare (optimize (debug 1))) x) :name 'soundness-proof-replay)`);
   const checkedRoot = packetFunction(`(compile-native '(lambda (x)
@@ -2816,6 +2855,16 @@ try {
         assert.equal(lookup(setterName), lookupFunctions[0]);
       }
     }
+    // A reserved kind on a real header must still signal malformed input
+    // when the header is nested in either position of a SETF name.
+    const malformedCode = rejectPacketOperation(() => lookup(privateArray));
+    for (const badHeader of rank1FalseHeaders) {
+      for (const name of [vm.vm['native-list2'](badHeader, targetSymbol),
+                          vm.vm['native-list2'](setfSymbol, badHeader)]) {
+        assert.equal(rejectPacketOperation(() => lookup(name)), malformedCode);
+      }
+      assert.equal(lookup(setterName), lookupFunctions[0]);
+    }
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
     installLookup(setterName, lookupFunctions[1]);
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[1]);
@@ -3055,6 +3104,24 @@ try {
       operands.forEach((value, i) => packets.set(packet, i, value));
       return packet;
     };
+    // Named IEEE calls must snapshot even small integer packets before service.
+    const plus = canonicalCode('+'), divide = canonicalCode('/');
+    const terms = packetOf([1, 2, 3, 4, 5, 6, 7, 8]);
+    const sum = () => ieee(null, terms, plus, 1);
+    vm.vm['native-return2'](originalFirst, changedFirst);
+    assert.deepEqual(vm.javascript.list(ieee(null, terms, plus, 0), value => value), [36]);
+    assert.equal(acrossEntryInterrupt(() => packets.set(terms, 7, 9), sum), 36);
+    assert.equal(sum(), 37);
+    packets.set(terms, 7, packets.empty());
+    rejectPacketOperation(sum);
+    packets.set(terms, 7, vm.vm['native-int64'](1n << 40n));
+    assert.equal(vm.javascript.integer(sum()), (1n << 40n) + 28n);
+    const factors = packetOf([120, 2, 3, 4, 0]);
+    const quotient = () => ieee(null, factors, divide, 1);
+    rejectPacketOperation(quotient);
+    packets.set(factors, 4, 5);
+    assert.equal(quotient(), 1);
+    assert.equal(ieee(null, packetOf([1, 2, 3, 4, 5, 6, 7, 8, 9]), plus, 1), 45);
     const five = packetFunction('*soundness-packet-values*');
     const many = () => packetOf([heldPair, null, null, null, elements[0]]);
     const none = packetOf(Array(5).fill(null));
@@ -3069,6 +3136,19 @@ try {
     }
     assert.equal(ieee(five, none, 0, 1), null);
     assert.equal(vm.vm['native-call-captured'](null, five, none)[4], 0);
+    // Exact calls must distinguish zero values from a NIL primary with more values.
+    const four = packetFunction('*soundness-scalar-values*');
+    const exact4 = (a, d, flags) => vm.vm['native-ieee4'](four, a, null, null, d, flags);
+    for (const last of [null, elements[0]]) {
+      const group = vm.javascript.list(exact4(heldPair, last, 0), value => value);
+      assert.equal(group.length, 3);
+      assert.equal(group[0], last);
+      assert.equal(group[1], null);
+      assert.equal(group[2], heldPair);
+      assert.equal(exact4(heldPair, last, 1), last);
+      assert.equal(exact4(null, last, 0), null);
+      assert.equal(exact4(null, last, 1), null);
+    }
     // The tail wrapper returns NIL even though its attached worker returns A.
     assert.equal(ieee(sibling, args, 0, 2), null);
     const badResult = vm.vm['native-attach-direct-root'](uncheckedResult, rawEntries.direct, 2);

@@ -784,6 +784,10 @@ frame. The runtime verifies the selected function against its current
 canonical entry and, for a named call, the live standard binding. Each
 actual operand must be a physical i31. Calls reaching a debugger or a
 serviceable checkpoint use ordinary dispatch with the captured arguments.
+For non-tail IEEE calls to named +, -, * and /, the runtime can read
+a checked argument packet directly. It finishes reading all operands
+before charging the application checkpoint. A miss takes the ordinary
+snapshot before service. Grouped arguments still require flattening.
 Addition and subtraction accumulate exactly in signed i64 and box the final
 result at the target integer width. Products use bounded integer prefixes.
 Quotients require each divisor to be nonzero and each intermediate quotient
@@ -858,11 +862,21 @@ primary-value convention. Tail calls preserve the full result group.
 
 The adapter checks every operand, including ignored ones. A non-tail
 call to a held fixed worker can avoid an argument packet when both
-checkpoints can be charged together. It applies the live usage mask
-only to the worker arguments and retains the ordinary callee frame.
-Otherwise it packs all original arguments into fresh storage before
-service and dispatch. Tail calls always take this path so the tail
-dispatcher can enter the actual wrapper.
+checkpoints can be charged together. For a typed descriptor the adapter
+reads the argument-use mask and worker together and checks the worker's
+arity against the function. It applies the live mask only to the worker
+arguments and retains the ordinary callee frame, including for errors
+from mismatched descriptors. A tail call to a native worker passes
+the original arguments to its actual wrapper.
+
+Fixed calls to structure readers, writers, predicates and copiers can
+pass the operands directly to the ordinary structure operations. This
+also works for tail calls, callbacks and calls that require all values.
+The adapter checks the current function header, operation, arity and
+operands. It enters the ordinary application frame only if no remaining
+checkpoint needs service. The frame preserves dynamic cleanup and any
+values supplied by SLOT-UNBOUND. A miss uses the original arguments
+and ordinary dispatch, including debugger entry and pending service.
 
 When the application compiler emits an explicit argument packet, the
 caller evaluates the operands left to right before packing them. For
@@ -2928,6 +2942,13 @@ and other MOP callbacks, return independent keyword spines, and recheck
 ownership before consuming descriptors. Mutation, borrowing and
 replacement can revoke ownership. Restored descriptors must reestablish
 transient proofs.
+
+Slot definitions copy the initarg list after slot class selection and
+add defaults only for missing allocation and type keys. An explicit NIL
+type remains present. This keeps the metadata that constructors validate
+short without changing the arguments passed to initialization methods.
+Fresh classes store their name and class marker once. Redefinition retains
+the previous properties, including subclass links.
 
 The standard MAKE-INSTANCE primary caches allocation plans by finalized
 standard class and ordered initarg keys. A plan maps each instance slot to
