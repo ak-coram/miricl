@@ -2760,6 +2760,14 @@ ordered set of applicable methods. A bounded check handles ordinary fixed
 generic functions and the live applicability protocol handles other cases.
 List contexts use the Lisp method protocol.
 
+CLASS-OF and generic dispatch share a class lookup. Instances supply
+their class directly. For built-in values a table dispatches on the
+validated representation tag. Where a tag covers several classes, the
+runtime also examines the value, array shape or stream kind. It resolves
+the selected symbol against the current class bindings on each lookup.
+A cache probe that encounters an uninitialized condition class defers to
+ordinary dispatch, which can create the class.
+
 Dispatch cache entries and protocol proofs carry a runtime-owned epoch.
 Selection and commit compare that epoch by reference identity. Class and
 protocol changes can renew both the dispatch and slot-access epochs in one

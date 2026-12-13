@@ -1752,14 +1752,22 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $a)) (local.get $b))))
   #@(local.get $b))
 
+;; REQUIRE-SYMBOL checks the immutable tag and physical header for non-NIL
+;; names. Read the actual ID here, after any type-name checks, even for
+;; symbols loaded from the bootstrap table.
+(defun checked-class-name-id-wat ()
+  (wat-fragment #@(if (result i32) (ref.is_null (local.get $name))
+    (then (i32.const 0))
+    (else (struct.get $obj $n (ref.cast (ref $obj) (local.get $name)))))))
+
 (define-runtime-function $named-class (($name :nullable-object)) (:nullable-object)
   #@(call $require-symbol (local.get $name))
-  #@(call $symbol-index-get (global.get $class-bindings) (call $id (local.get $name))))
+  #@(call $symbol-index-get (global.get $class-bindings) ,(checked-class-name-id-wat)))
 
 (define-runtime-function $set-named-class (($name :nullable-object) ($class :nullable-object)) ()
   #@(call $require-symbol (local.get $name))
   #@(if (i32.eqz (ref.is_null (local.get $class))) (then (call $check-type-name (local.get $name))))
-  #@(call $symbol-index-set (global.get $class-bindings) (call $id (local.get $name)) (local.get $class)))
+  #@(call $symbol-index-set (global.get $class-bindings) ,(checked-class-name-id-wat) (local.get $class)))
 
 (define-runtime-function $clos-find-class (($id i32)) (:nullable-object)
   (wat-symbol-case #@(local.get $id)

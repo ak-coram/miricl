@@ -159,6 +159,14 @@
         (:map (and (typep storage '(or fset:wb-map fset:ch-map)) storage))
         (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))))
 
+(defun reduce-vector-storage (step init coll storage)
+  ;; Persistent vectors store language values directly, including NaNs.
+  ;; A subvector shares its base's storage and has flattened bounds.
+  (if (subvector-p coll)
+      (fset:reduce step storage :initial-value init
+                   :start (subvector-start coll) :end (subvector-end coll))
+      (fset:reduce step storage :initial-value init)))
+
 (defun reduce-storage (f init coll storage)
   (let* ((cursor (when (eq storage :cursor) (seq-value coll)))
          (step (binary-callable f)))
@@ -174,10 +182,8 @@
                    do (setf init (advance init (clj-first cursor))
                             cursor (clj-next cursor))
                    finally (return init)))
-            ((subvector-p coll)
-             ;; Subvector seq reads the base by index, exposing its raw elements.
-             (fset:reduce #'advance storage :initial-value init
-                          :start (subvector-start coll) :end (subvector-end coll)))
+            ((kindp coll :vector)
+             (reduce-vector-storage #'advance init coll storage))
             ((typep storage 'fset:map)
              (fset:reduce (if (kindp coll :map)
                               (lambda (acc key val)
@@ -195,8 +201,20 @@
       (reduce-keyed-items f result coll)))
 
 (defun reduce-keyed-items (f result coll)
-  (let ((vector-p (and (kindp coll :vector) (not (map-entry-p coll))))
-        (step (ternary-callable f)))
+  (let* ((vector-p (and (kindp coll :vector) (not (map-entry-p coll))))
+         (step (ternary-callable f))
+         (storage (and vector-p (reducible-storage coll))))
+    (when storage
+      ;; Keys are relative to the view, even when its base starts elsewhere.
+      (let ((index 0))
+        (flet ((advance (acc item)
+                 (let ((next (funcall step acc index item)))
+                   (when (clj-reduced-p next)
+                     (return-from reduce-keyed-items (clj-reduced-value next)))
+                   (incf index)
+                   next)))
+          (return-from reduce-keyed-items
+            (reduce-vector-storage #'advance result coll storage)))))
     (loop for s = (seq-value coll) then (seq-next s) while s for i from 0
           for item = (seq-first s) do
       (setf result (if vector-p (funcall step result i item)

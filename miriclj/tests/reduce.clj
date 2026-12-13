@@ -40,6 +40,22 @@
   (assert (reduce (fn [_ entry] (and (NaN? (key entry)) (NaN? (val entry))))
                   nil (hash-map x x))))
 
+(let [x ##NaN
+      v (persistent! (-> (transient [:left nil x false nil :stop])
+                         (assoc! 4 (get (hash-map :n x) :n))
+                         (conj! x)))
+      view (subvec (subvec v 1) 1 6)
+      item (fn [x] (if (number? x) (NaN? x) x))
+      seen (atom []) stop (reduced :done)]
+  (assert (= [:left nil true false true :stop true]
+             (reduce (fn [acc x] (conj acc (item x))) [] v)))
+  (assert (identical? stop
+            (reduce-kv (fn [acc i x]
+                         (swap! seen conj [i (item x)])
+                         (if (= x :stop) (reduced stop) acc))
+                       nil view)))
+  (assert (= [[0 true] [1 false] [2 true] [3 :stop]] @seen)))
+
 (let [stop (reduced :done)
       inputs [nil false :stop :unused]
       seen (atom [])]
@@ -92,6 +108,12 @@
                (reduce (fn [result item]
                          (when (= item 1) (aset a 2 42))
                          (conj result item)) [] coll)))
+    (when (not= view :seq)
+      (aset a 2 2)
+      (assert (= (if (= view :subvec) [[0 1] [1 42]] [[0 0] [1 1] [2 42] [3 3]])
+                 (reduce-kv (fn [result i item]
+                              (when (= item 1) (aset a 2 42))
+                              (conj result [i item])) [] coll))))
     (when (= view :seq)
       (aset a 0 7)
       (assert (= 7 (first coll))))))

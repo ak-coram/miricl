@@ -1221,49 +1221,49 @@
 ;; A cache probe cannot create classes or call user code. An uninitialized
 ;; condition class supplies no proof and must use ordinary dispatch.
 (define-runtime-function $dispatch-class-known (($object :nullable-object)) (:nullable-object)
-  (:locals ($tag i32) ($id i32) ($length i32) ($high i32))
+  (:locals ($tag i32) ($id i32) ($kind i32))
   #@(local.set $tag (call $tag (local.get $object)))
-  #@(if (i32.eq (local.get $tag) (i32.const 47))
-    (then (return (call $named-class ,(clos-library-reference 'miricl-js:value)))))
   #@(if (i32.eq (local.get $tag) (i32.const 23))
     (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 17))
-    (then (return (call $named-class (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 8))
-    (then (if (i32.eq (call $value-n (local.get $object)) (i32.const 2147483645))
-      (then (return (struct.get $obj $a (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 35))
-    (then
-      (local.set $id (i32.const ,(runtime-symbol-id 'array)))
-      (if (i32.eq (call $array-rank-value (local.get $object)) (i32.const 1))
-        (then
-          (local.set $high (call $array-kind (local.get $object)))
-          (local.set $id (if (result i32) (i32.or (i32.eq (local.get $high) (i32.const 1)) (i32.eq (local.get $high) (i32.const 3)))
-            (then (i32.const ,(runtime-symbol-id 'string)))
-            (else (if (result i32) (i32.eq (local.get $high) (i32.const 2))
-              (then (i32.const ,(runtime-symbol-id 'bit-vector))) (else (i32.const ,(runtime-symbol-id 'vector)))))))))
-      (return (call $named-class (call $symbol (local.get $id))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 28))
-    (then (return (call $named-class (call $symbol
-      (select (i32.const ,(runtime-symbol-id 'logical-pathname)) (i32.const ,(runtime-symbol-id 'pathname))
-        (call $value-n (local.get $object))))))))
+  ;; The table selects a name. Resolve it against live class bindings below.
   #@(local.set $id (i32.const ,(runtime-symbol-id t)))
-  (runtime-wat-forms
-    (loop for (tag name) in '((0 null) (2 ratio) (3 single-float) (4 double-float) (5 complex)
-                            (6 symbol) (7 cons) (8 function) (10 string) (12 package)
-                            (16 character) (19 restart) (29 hash-table)
-                            (34 vector) (36 bit-vector) (37 readtable) (39 string-stream)
-                            (40 two-way-stream) (41 synonym-stream) (42 random-state) (43 broadcast-stream) (44 file-stream) (45 concatenated-stream) (46 echo-stream))
-      collect `(if (i32.eq (local.get $tag) (i32.const ,tag))
-        (then (return (call $named-class (call $symbol (i32.const ,(runtime-symbol-id name)))))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 22))
-    (then (local.set $id (if (result i32) (call $console-stream-p (local.get $object))
-      (then (i32.const ,(runtime-symbol-id 'stream))) (else (i32.const ,(runtime-symbol-id 'string-stream)))))))
-  #@(if (i32.eq (local.get $tag) (i32.const 1))
-    (then
-      (local.set $id (i32.const ,(runtime-symbol-id 'bignum)))
-      (if (call $scalar-integer-p (local.get $object))
-        (then (local.set $id (i32.const ,(runtime-symbol-id 'fixnum)))))))
+  (wat-integer-dispatch '(local.get $tag)
+    (list*
+      (cons '(1) (wat-fragment
+        #@(local.set $id (select (i32.const ,(runtime-symbol-id 'fixnum))
+          (i32.const ,(runtime-symbol-id 'bignum)) (call $scalar-integer-p (local.get $object))))))
+      (cons '(8) (runtime-wat-sequence
+        #@(if (i32.eq (call $value-n (local.get $object)) (i32.const 2147483645))
+          (then (return (struct.get $obj $a (ref.cast (ref $obj)
+            (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))))
+        #@(local.set $id (i32.const ,(runtime-symbol-id 'function)))))
+      (cons '(17) (wat-fragment
+        #@(return (call $named-class (struct.get $obj $a (ref.cast (ref $obj) (local.get $object)))))))
+      (cons '(22) (wat-fragment
+        #@(local.set $id (select (i32.const ,(runtime-symbol-id 'stream))
+          (i32.const ,(runtime-symbol-id 'string-stream)) (call $console-stream-p (local.get $object))))))
+      (cons '(28) (wat-fragment
+        #@(local.set $id (select (i32.const ,(runtime-symbol-id 'logical-pathname))
+          (i32.const ,(runtime-symbol-id 'pathname)) (call $value-n (local.get $object))))))
+      (cons '(35) (runtime-wat-sequence
+        #@(local.set $id (i32.const ,(runtime-symbol-id 'array)))
+        #@(if (i32.eq (call $array-rank-value (local.get $object)) (i32.const 1))
+          (then
+            (local.set $kind (call $array-kind (local.get $object)))
+            (local.set $id (if (result i32) (i32.or (i32.eq (local.get $kind) (i32.const 1))
+                                                    (i32.eq (local.get $kind) (i32.const 3)))
+              (then (i32.const ,(runtime-symbol-id 'string)))
+              (else (select (i32.const ,(runtime-symbol-id 'bit-vector))
+                (i32.const ,(runtime-symbol-id 'vector)) (i32.eq (local.get $kind) (i32.const 2))))))))))
+      (cons '(47) (wat-fragment
+        #@(return (call $named-class ,(clos-library-reference 'miricl-js:value)))))
+      (loop for (tag name) in '((0 null) (2 ratio) (3 single-float) (4 double-float) (5 complex)
+                                (6 symbol) (7 cons) (10 string) (12 package) (16 character)
+                                (19 restart) (29 hash-table) (34 vector) (36 bit-vector)
+                                (37 readtable) (39 string-stream) (40 two-way-stream)
+                                (41 synonym-stream) (42 random-state) (43 broadcast-stream)
+                                (44 file-stream) (45 concatenated-stream) (46 echo-stream))
+        collect (cons (list tag) (wat-fragment #@(local.set $id (i32.const ,(runtime-symbol-id name))))))))
   #@(call $named-class (call $symbol (local.get $id))))
 
 ;; CLASS-OF and ordinary dispatch retain lazy condition class creation.
