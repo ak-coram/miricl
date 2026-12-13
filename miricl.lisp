@@ -124,22 +124,27 @@
 (defparameter *interpreter-wasm-compact* nil)
 (defparameter *interpreter-native-compiler-wasm* nil)
 (defparameter *interpreter-only-wasm* nil)
-(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p)
+(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p policies)
+  (flet ((admit (candidate)
+           (unless (eq candidate bytes)
+             (handler-case
+                 (progn (native-link-validate engine candidate) (setf bytes candidate))
+               (miricl-compiler::compiler-input-error () nil)))))
+    ;; Admit fallthrough with its original frames. Removing the frames
+    ;; first can make a previously rejected operand stack validate with
+    ;; a different result. Each stage falls back independently.
+    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-terminal-branches))
+    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-untargeted-scopes))
+    ;; Scope removal exposes more two-arm branches. Recheck before index
+    ;; layout can move a function away from its policy slot.
+    (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies))
+    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-invert-ifs))
+    (when compact-storage-p
+      (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-compact-locals))))
   (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
                    :layout-globals compact-storage-p)))
     (unless (eq bytes compact) (native-link-validate engine compact))
-    (dolist (rewrite `(miricl-compiler::module-terminal-branches
-                       miricl-compiler::module-untargeted-scopes
-                       ,@(when compact-storage-p '(miricl-compiler::module-compact-locals)))
-                    compact)
-      (let ((candidate (miricl-compiler::rewrite-linked-wasm-control compact rewrite)))
-        ;; Admit fallthrough with its original frames. Removing the frames
-        ;; first can make a previously rejected operand stack validate with
-        ;; a different result. Each stage falls back independently.
-        (unless (eq candidate compact)
-          (handler-case
-              (progn (native-link-validate engine candidate) (setf compact candidate))
-            (miricl-compiler::compiler-input-error () nil)))))))
+    compact))
 
 (defun compact-packaged-runtime-code (engine raw first-helper &key (space 3))
   (let ((stripped (wasm-without-debug-names raw)))
@@ -166,14 +171,10 @@
                      (setf first-helper (or first-helper first-new))))))
           (outline eligible-p)
           (when policies (outline eligible-p policies)))
-        (admit (miricl-compiler::module-reconstruct-linked-ifs stripped policies))))
-    (compact-runtime-code engine stripped first-helper :compact-storage-p t)))
-
-(defun compact-interpreter-code (raw)
-  (wt:with-engine (engine)
-    (let ((raw (coerce raw '(simple-array (unsigned-byte 8) (*)))))
-      (native-link-validate engine raw)
-      (compact-packaged-runtime-code engine raw nil))))
+        ;; Capture joins before fallthrough simplification removes their
+        ;; explicit exits. The later pass sees newly adjacent blocks.
+        (admit (miricl-compiler::module-reconstruct-linked-ifs stripped policies)))
+      (compact-runtime-code engine stripped first-helper :compact-storage-p t :policies policies))))
 
 (defun compact-outlined-runtime-code (engine outlined first-helper)
   (let ((compact (compact-packaged-runtime-code engine outlined first-helper)))
@@ -211,6 +212,11 @@
                   raw))))
         (miricl-compiler::optimize-wasm-module bytes :default-outline-policy 25))))
 
+(defun package-import-free-runtime (wat)
+  (let ((miricl-compiler::*native-outlining-minimum-saving* 16)
+        (miricl-compiler::*native-outlining-helper-limit* 192))
+    (optimize-runtime-wat wat :layout-functions t :runtime-call-pairs t)))
+
 (defun interpreter-wasm (&key wasi native-compiler debug-names (compiler t))
   "Return the interpreter binary. NATIVE-COMPILER includes the bootstrapped
 compiler. COMPILER NIL keeps minimal HIR compilation without the Wasm backend.
@@ -220,8 +226,8 @@ DEBUG-NAMES retains native debugging names."
   (cond
     ((not compiler)
       (unless *interpreter-only-wasm*
-        (let ((raw (optimize-runtime-wat (interpreter-wat :compiler nil))))
-          (setf *interpreter-only-wasm* (list raw (compact-interpreter-code raw)))))
+        (setf *interpreter-only-wasm*
+              (multiple-value-list (package-import-free-runtime (interpreter-wat :compiler nil)))))
       (copy-seq (if debug-names (first *interpreter-only-wasm*) (second *interpreter-only-wasm*))))
     (wasi
       (let* ((image (ensure-native-compiler-image))
@@ -233,21 +239,17 @@ DEBUG-NAMES retains native debugging names."
         ;; The standalone image and the Node core embedded in the REPL share
         ;; these bytes. Invalidate the cache when the bootstrap image changes.
         (unless (eq image (car *interpreter-native-compiler-wasm*))
-          (let* ((*native-compiler-image* image)
-                 (wat (interpreter-wat))
-                 (miricl-compiler::*native-outlining-minimum-saving* 16)
-                 (miricl-compiler::*native-outlining-helper-limit* 192))
-            (multiple-value-bind (raw compact)
-                (optimize-runtime-wat wat :layout-functions t :runtime-call-pairs t)
+          (let ((*native-compiler-image* image))
+            (multiple-value-bind (raw compact) (package-import-free-runtime (interpreter-wat))
               (setf *interpreter-native-compiler-wasm* (list image raw compact)))))
         (copy-seq (if debug-names (second *interpreter-native-compiler-wasm*)
                                 (third *interpreter-native-compiler-wasm*)))))
-    (t (let* ((*native-compiler-image* nil)
-             (raw (or *interpreter-wasm* (setf *interpreter-wasm*
-                    (optimize-runtime-wat (interpreter-wat))))))
-        (copy-seq (if debug-names raw
-          (cdr (if (eq raw (car *interpreter-wasm-compact*)) *interpreter-wasm-compact*
-            (setf *interpreter-wasm-compact* (cons raw (compact-interpreter-code raw)))))))))))
+    (t
+      (unless (and *interpreter-wasm* (eq *interpreter-wasm* (car *interpreter-wasm-compact*)))
+        (let ((*native-compiler-image* nil))
+          (multiple-value-bind (raw compact) (package-import-free-runtime (interpreter-wat))
+            (setf *interpreter-wasm* raw *interpreter-wasm-compact* (cons raw compact)))))
+      (copy-seq (if debug-names *interpreter-wasm* (cdr *interpreter-wasm-compact*))))))
 (defun write-interpreter-wasm (pathname &key wasi native-compiler debug-names (compiler t))
   "Write a standalone interpreter image or the WASI 0.3 terminal command.
 NATIVE-COMPILER includes the bootstrapped compiler in the import-free image.

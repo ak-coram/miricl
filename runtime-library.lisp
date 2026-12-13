@@ -459,7 +459,9 @@ bytes with a little-endian two-byte backward distance. Distances are nonzero."
                      (when (plusp position)
                        (let* ((start (aref literal-starts (logand head 63)))
                               (cost (+ (literal-cost start) position 1)))
-                         (when (< cost (aref costs slot))
+                         ;; On ties prefer literals. Their context model can
+                         ;; encode them more cheaply than a match distance.
+                         (when (<= cost (aref costs slot))
                            (setf (aref costs slot) cost
                                  (aref tokens position) (1- (- position start))))
                          (when (= (- position start) 64)

@@ -203,7 +203,8 @@
                             "verify-call-pairs" (namestring plain) (namestring shared))
                       :output *standard-output* :error-output *error-output*))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage"
-                     "linked-constants" "linked-gc-reads" "linked-call-suffixes" "linked-table" "linked-ifs"))
+                     "linked-constants" "linked-gc-reads" "linked-gc-conversions"
+                     "linked-call-suffixes" "linked-table" "linked-ifs"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
           (optimized (merge-pathnames (format nil "~A-optimized.wasm" fixture) directory)))
@@ -223,11 +224,15 @@
                            (assert (< (length candidate) (length bytes)))))
                        (cond
                          ((string= fixture "linked-ifs")
-                          (let* ((policies (miricl-compiler::linked-module-function-policies named))
-                                 (candidate (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
-                            (miricl::native-link-validate engine candidate)
-                            (assert (< (length candidate) (length bytes)))
-                            (dolist (policy '(0 25 31))
+                          (let ((policies (miricl-compiler::linked-module-function-policies named)))
+                            ;; Check inversion independently of reconstruction.
+                            (dolist (candidate
+                                     (list (miricl-compiler::rewrite-linked-wasm-control
+                                             bytes #'miricl-compiler::module-invert-ifs)
+                                           (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+                              (miricl::native-link-validate engine candidate)
+                              (assert (< (length candidate) (length bytes))))
+                            (dolist (policy '(0 25 26 27 31))
                               (assert (eq bytes (miricl-compiler::module-reconstruct-linked-ifs
                                                   bytes (make-array (length policies) :initial-element policy)))))
                             (miricl::compact-packaged-runtime-code engine named nil)))
@@ -242,7 +247,8 @@
                                 (setf (gethash "loop" miricl-compiler::*wasm-outline-policies*) 0)
                                 (assert (equalp (disabled) (pack)))
                                 enabled))))
-                         ((member fixture '("linked-storage" "linked-constants" "linked-gc-reads" "linked-table")
+                         ((member fixture '("linked-storage" "linked-constants" "linked-gc-reads"
+                                            "linked-gc-conversions" "linked-table")
                                   :test #'string=)
                           (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
                           (miricl::compact-packaged-runtime-code engine bytes nil :space 3))

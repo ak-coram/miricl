@@ -227,11 +227,12 @@ identity. The output module contains the original initializer. Units
 with stored or newly discovered load-time recipes index ordinary literal
 identities so that a recipe alias preserves the ordinary object's sharing.
 
-Bootstrap source and symbol-name tables use a separate bounded LZ
-encoding. The host searches a bounded hash chain for nearby one-byte
+Bootstrap source, character properties and all three symbol-name tables
+use a separate bounded LZ encoding. The host searches a bounded hash chain for nearby one-byte
 distances and longer or farther two-byte matches. It minimizes the packed
 size across the resulting match prefixes and literal runs, including
-their token headers. A greedy parse handles streams beyond the size or
+their token headers. On a tie it prefers a literal run over a match
+to avoid encoding a distance. A greedy parse handles streams beyond the size or
 work budget. An adaptive range coder then encodes the tokens, literal
 bytes and distance bytes. The preceding token selects the token model,
 the preceding reconstructed byte selects the literal model, and each
@@ -1965,7 +1966,7 @@ and the extended effects table for its local functions. A custom ABI is
 indexed for that emission. Final wrapper and edge checks resolve the
 compacted imports in their relocated order.
 
-When packaging the browser image with the precompiled compiler, the host
+When packaging the compiler-free, cold and precompiled browser images, the host
 lays out live function definitions to fit the most referenced functions
 into one-byte Wasm indices. The WAT reachability pass counts symbolic
 calls, tail calls and function references from retained definitions and
@@ -2001,9 +2002,8 @@ pass with the resulting bodies and emitted helpers. It excludes section
 framing, signatures and subsequent module passes.
 
 The host uses a lower minimum saving per helper and a larger helper
-limit when outlining the final import-free image with the precompiled
-compiler. Discovery retains its work bounds and caller policies. A second pass
-in that image shares adjacent direct calls to two runtime transport
+limit when outlining import-free runtime images. Discovery retains its
+work bounds and caller policies. A second pass shares adjacent direct calls to two runtime transport
 entries when the first result exactly matches the last parameter of the
 second call. Both the caller and the copied first body must admit outlining.
 The first body must be short, straight-line and read-only, including its
@@ -2014,7 +2014,12 @@ and helper costs limit site selection. The host validates the finished
 Wasm module before packaging. The Node core embedded in the WASI REPL uses
 the same image.
 
-For the stripped precompiled image, the host tries one more local
+Private helpers reached only by direct calls reuse the lowest type index
+with exactly matching parameter and result encodings. This includes
+reference nullability and concrete heap type indices. The packager keeps
+the original type definitions and recursive groups intact.
+
+For stripped import-free images, the host tries one more local
 optimization pass on the outlined code. It accepts that pass when the
 final compact module validates and shrinks.
 The compact layout assigns short function indices to frequently called
@@ -2054,15 +2059,17 @@ separately. The pass preserves exact floating-point bits, including NaN
 payloads and signed zero. Global layout can then shorten references to
 frequently used pooled values.
 
-The same packaging policy can outline adjacent reference casts and GC
-reads, optionally including the preceding conversion from an external
-reference. Small private helpers consume the original stack operand and
-return the precise unpacked field, packed integer, array length, or i31
-result type. Complete instruction encodings identify shareable sites.
-The helper keeps the original cast and read order, preserving checked
-traps and mutable field reads.
+The same packaging policy can share a conversion from an external
+reference followed by a type test or cast. It can also share a cast and
+GC read, including a preceding conversion when present. A field read
+can include its following conversion between internal and external
+references. An i31 construction can likewise include conversion to an
+external reference. Overlapping sequences compete on the estimated bytes
+saved after calls. Complete instruction encodings identify shareable
+sites. Private helpers preserve result types and nullability and keep
+the original order of checks, traps and mutable field reads.
 
-The stripped precompiled image also shares repeated calls whose trailing
+Stripped import-free images also share repeated calls whose trailing
 operands use identical constants, references or global reads. A typed helper
 takes the remaining operands, evaluates the shared suffix in its original
 order and tail-calls the original entry. The caller keeps
@@ -2074,19 +2081,28 @@ the savings at its call sites.
 The compact pipeline combines an adjacent local null test, branch, and
 reread into a null branch that carries the reference on fallthrough.
 The branch depth and local assignment are preserved.
-In eligible precompiled image bodies, a pair of nested blocks that selects
+The host validates fallthrough simplifications with the original scopes
+in place. It then removes unused void wrappers and merges adjacent
+blocks with matching signatures, adjusting branch and catch depths.
+In eligible bodies, a pair of nested blocks that selects
 between two arms can become a typed Wasm =if= with the original join's
 results. The pass checks stack heights at the condition and arm exits,
 retains branch and catch destinations, and preserves operand evaluation
 order. Unknown stack effects or control paths leave the blocks in place.
-The host validates fallthrough simplifications with the original scopes
-in place. It then removes unused void wrappers and merges adjacent
-blocks with matching signatures, adjusting branch and catch depths.
-The compact pipeline also runs on the stripped cold and compiler-free
-browser cores. Control and local-value rewrites keep the previous bytes
-when validation rejects a candidate.
+Reconstruction runs before fallthrough simplification can erase explicit
+exits and again after scope removal exposes additional matches. Both
+passes use the original function policies before index layout.
 
-At packaging SPACE 3, the final pass groups nonparameter locals by exact
+For an explicit two-arm =if= that tests an inverted integer condition,
+the packager can remove the inversion and exchange the arms. An empty
+first arm of a void conditional can disappear when the test has an
+exact complement. Ordered floating-point comparisons have no such
+complement in the presence of NaNs. Both rewrites preserve the label
+nesting, result types and evaluation of the selected arm. Control and
+local-value rewrites keep the previous bytes when validation rejects a
+candidate.
+
+At packaging SPACE 3, the packager groups nonparameter locals by exact
 encoded type. It orders groups by their most frequently referenced local
 and slots within each group by frequency, breaking ties by first use.
 It drops only unreferenced declarations and preserves all instructions,
@@ -3024,7 +3040,8 @@ when it separates the graph from the executable bytes.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
 the same adapter. The external Node launcher includes the browser core and
 terminal support. When packaging the embedded core, the builder removes
-explicitly marked source comments and preserves their line breaks.
+explicitly marked source comments and leading indentation while preserving
+line breaks. Multiline strings encode significant leading spaces explicitly.
 The WASI terminal component provides its executable relay
 to Wasmtime and carries the Node compiler image and relay core in separate
 top-level custom sections. The Node launcher validates the enclosing section

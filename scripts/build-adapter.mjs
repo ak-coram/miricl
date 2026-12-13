@@ -26,8 +26,9 @@ if (!terminal) {
   if (/\bimport\s*(?:\(\s*['"]\.{1,2}\/|[^;\n]*\bfrom\s*['"]\.{1,2}\/|['"]\.{1,2}\/)/u.test(core))
     throw new Error('The embedded adapter has an unbundled relative import.');
   // Reserve full lines starting with //~ for developer notes in bundled sources.
-  // Leave their line terminators in place for diagnostics.
-  return core.replace(/^[ \t]*\/\/~ .*/gm, '');
+  // Reserve leading spaces and tabs for indentation. Escape leading spaces in
+  // multiline literals (see adapter-source.mjs). Preserve line numbers for diagnostics.
+  return core.replace(/^[ \t]*\/\/~ .*/gm, '').replace(/^[ \t]+/gm, '');
 }
 let cli = (await read('repl.mjs')).replace(/^#!.*\n/, '').replace(/^import .*;\n/gm, '')
   .replace("const {startReplBridge} = await import('./repl-bridge.mjs');", '')
@@ -62,6 +63,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const output = path.resolve(process.argv[embedded ? 3 : 2] ?? (embedded ? 'miricl-adapter.gz' : 'miricl.js'));
   const text = await adapterSource({terminal: !embedded});
   await fs.mkdir(path.dirname(output), {recursive: true});
-  await fs.writeFile(output, embedded ? gzipSync(text, {level: 9}) : text);
+  await fs.writeFile(output, embedded ? gzipSync(text, {level: 9, memLevel: 7}) : text);
   console.log(`Wrote ${output}`);
 }

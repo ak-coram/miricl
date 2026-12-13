@@ -958,21 +958,63 @@ if (mode === 'prepare') {
       error instanceof WebAssembly.Exception && error.is(fail) && error.getArg(fail, 0) === 17);
     assert.deepEqual(normal(2, 0), [2, 331]);
   }
+} else if (mode === 'prepare-linked-gc-conversions') {
+  const conversions = [
+    ['test', 'ref.test (ref $box)', 'i32'],
+    ['testNull', 'ref.test (ref null $box)', 'i32'],
+    ['cast', 'ref.cast (ref $box) extern.convert_any', 'externref'],
+    ['castNull', 'ref.cast (ref null $box) extern.convert_any', 'externref'],
+    ['small', 'ref.cast (ref i31) extern.convert_any', 'externref'],
+  ];
+  // Force a multi-byte signed heap type for $box.
+  await fs.writeFile(pathname, `(module
+    ${'(type (func))\n'.repeat(64)}
+    (type $box (struct))
+    (func (export "box") (result externref) struct.new $box extern.convert_any)
+    (func (export "number") (result externref) i32.const 5 ref.i31 extern.convert_any)
+    ${conversions.map(([name, ops, type]) =>
+      `(func (export "${name}") (param externref) (result ${Array(32).fill(type).join(' ')})
+        ${('local.get 0 any.convert_extern ' + ops + '\n').repeat(32)})`).join('\n')})`);
+} else if (mode === 'verify-linked-gc-conversions') {
+  const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
+  assert.ok(compact.length < original.length, 'Shared conversions must repay the helper cost.');
+  for (const bytes of [original, compact]) {
+    const entries = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+    const box = entries.box(), number = entries.number();
+    for (const input of [null, {}, number, box]) {
+      assert.deepEqual(entries.test(input), Array(32).fill(+(input === box)));
+      assert.deepEqual(entries.testNull(input), Array(32).fill(+(input === box || input === null)));
+      for (const [cast, valid] of [[entries.cast, input === box],
+                                  [entries.castNull, input === box || input === null],
+                                  [entries.small, input === number]]) {
+        if (valid) {
+          for (const result of cast(input)) assert.equal(result, input);
+        } else {
+          assert.throws(() => cast(input), WebAssembly.RuntimeError);
+        }
+      }
+    }
+  }
 } else if (mode === 'prepare-linked-gc-reads') {
   const readers = [
     ['signed', 'any.convert_extern ref.cast (ref $box) struct.get_s $box 0'],
     ['unsigned', 'any.convert_extern ref.cast (ref null $box) struct.get_u $box 0'],
     ['inner', 'call $bridge ref.cast (ref $box) struct.get $box 1 struct.get $inner 0'],
+    ['innerRef', 'call $bridge ref.cast (ref $box) struct.get $box 1 extern.convert_any', '(ref extern)'],
+    ['reference', 'any.convert_extern ref.cast (ref $box) struct.get $box 2 extern.convert_any', 'externref'],
     ['length', 'any.convert_extern ref.cast (ref $array) array.len'],
     ['i31', 'any.convert_extern ref.cast (ref i31) i31.get_s'],
   ];
   await fs.writeFile(pathname, `(module
     (type $inner (struct (field i32)))
-    (type $box (struct (field (mut i8)) (field (ref $inner))))
+    (type $box (struct (field (mut i8)) (field (ref $inner)) (field (mut anyref))))
     (type $array (array (mut i64)))
     (func $bridge (param externref) (result anyref) local.get 0 any.convert_extern)
     (func (export "box") (param i32 i32) (result externref)
-      local.get 0 local.get 1 struct.new $inner struct.new $box extern.convert_any)
+      local.get 0 local.get 1 struct.new $inner ref.null any struct.new $box extern.convert_any)
+    (func (export "store") (param externref externref)
+      local.get 0 call $bridge ref.cast (ref $box)
+      local.get 1 any.convert_extern struct.set $box 2)
     (func (export "array") (param i32) (result externref)
       local.get 0 array.new_default $array extern.convert_any)
     (func (export "small") (param i32) (result externref)
@@ -980,8 +1022,10 @@ if (mode === 'prepare') {
     (func (export "write") (param externref i32)
       local.get 0 call $bridge ref.cast (ref $box)
       local.get 1 struct.set $box 0)
-    ${readers.map(([name, ops]) =>
-      `(func (export "${name}") (param externref) (result ${Array(16).fill('i32').join(' ')})
+    (func (export "boxSmall") (param i32) (result ${Array(16).fill('(ref extern)').join(' ')})
+      ${'local.get 0 ref.i31 extern.convert_any\n'.repeat(16)})
+    ${readers.map(([name, ops, type = 'i32']) =>
+      `(func (export "${name}") (param externref) (result ${Array(16).fill(type).join(' ')})
         ${('local.get 0 ' + ops + '\n').repeat(16)})`).join('\n')})`);
 } else if (mode === 'verify-linked-gc-reads') {
   const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
@@ -994,7 +1038,7 @@ if (mode === 'prepare') {
     const box = entries.box(-7, 43), array = entries.array(5), small = entries.small(-19);
     for (const [name, input, value] of [
       ['signed', box, -7], ['unsigned', box, 249], ['inner', box, 43],
-      ['length', array, 5], ['i31', small, -19],
+      ['length', array, 5], ['i31', small, -19], ['reference', box, null],
     ]) {
       for (const bad of [null, {}, name === 'length' ? box : array]) {
         assert.throws(() => entries[name](bad), WebAssembly.RuntimeError, name);
@@ -1003,6 +1047,15 @@ if (mode === 'prepare') {
     }
     entries.write(box, 91);
     assert.deepEqual(entries.signed(box), Array(16).fill(91), 'Reads observe live fields.');
+    const [inner, ...others] = entries.innerRef(box);
+    for (const result of others) assert.equal(result, inner);
+    for (const value of [{}, array, small, null]) {
+      entries.store(box, value);
+      for (const result of entries.reference(box)) assert.equal(result, value);
+    }
+    for (const input of [-1073741824, 1073741823, 1073741824, -1, 0]) {
+      assert.deepEqual(entries.boxSmall(input), Array(16).fill((input << 1) >> 1));
+    }
   }
   console.log('Native module optimizer: shared GC reads preserve field types, signedness, traps, and live reads.');
 } else if (mode === 'prepare-linked-ifs') {
@@ -1021,6 +1074,27 @@ if (mode === 'prepare') {
     (func $maybe (param i32)
       global.get $calls i32.const 1 i32.add global.set $calls
       local.get 0 if i32.const 43 throw $exception end)
+    (func (export "nested") (param i32 i32) (result i32 i32)
+      block $done (result i32 i32)
+        local.get 0 i32.eqz if (result i32 i32)
+          i32.const 0 call $maybe
+          local.get 1 i32.eqz if (result i32)
+            i32.const 13 i32.const 17 br $done
+          else i32.const 19 end
+          i32.const 23
+        else local.get 0 local.get 1 end
+      end)
+    (func (export "empty") (param i32 f64) (result i32)
+      (local $mask i32)
+      local.get 0 i32.eqz if else i32.const 1 local.set $mask end
+      local.get 0 i32.const 0 i32.lt_s if else
+        local.get $mask i32.const 2 i32.or local.set $mask
+      end
+      local.get 1 f64.const 0 f64.lt if else
+        local.get $mask i32.const 4 i32.or local.set $mask
+      end
+      local.get 0 i32.eqz if local.get $mask i32.const 8 i32.or local.set $mask end
+      local.get $mask)
     (func (export "pair") (param f64 f64 i32) (result i32 f64)
       block $handler (result i32)
         block $join (result i32 f64)
@@ -1061,6 +1135,16 @@ if (mode === 'prepare') {
       for (const entry of [entries.data, entries.element, entries.simd]) assert.equal(entry(test), 77);
     }
     assert.equal(entries.calls.value - before, 3);
+    for (const test of [0, 1, -3]) {
+      for (const other of [0, -2]) {
+        const calls = entries.calls.value;
+        assert.deepEqual(entries.nested(test, other), test ? [test, other] : other ? [19, 23] : [13, 17]);
+        assert.equal(entries.calls.value - calls, test ? 0 : 1);
+      }
+      for (const value of [-1, 0, NaN]) {
+        assert.equal(entries.empty(test, value), (test ? 1 : 8) | (test < 0 ? 0 : 2) | (value < 0 ? 0 : 4));
+      }
+    }
   }
 } else if (mode === 'prepare-linked-control' || mode === 'prepare-rejected-control') {
   await fs.writeFile(pathname, mode === 'prepare-linked-control' ? linkedControlFixture : rejectedControlFixture);

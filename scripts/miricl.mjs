@@ -1461,8 +1461,8 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
     for (let worker = 0; worker < bodies.length && budget > 0; worker++) {
       const signature = arities[types[worker]];
       if (signature === 2) {
-        // The packet entry must forward its actual owner and packet to this
-        // particular worker, with the sentinel count and all padding intact.
+        //~ The packet entry must forward its actual owner and packet to this
+        //~ particular worker, with the sentinel count and all padding intact.
         const body = new $(bodies[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
         if (bodies[worker].length > prefix.length && prefix.every((b, j) => bodies[worker][j] === b)) {
           body.take(prefix.length);
@@ -1492,8 +1492,8 @@ function scalarDiscardCounts(reader, imports) {
     reader.word();
     if (![127,126,125,124,111,109].includes(reader.byte())) return 0;
   }
-  // No instruction may use or copy any operand before checked ingress.
-  // After the store, arbitrary subsequent code can see only its result.
+  //~ No instruction may use or copy any operand before checked ingress.
+  //~ After the store, arbitrary subsequent code can see only its result.
   for (let slot = 1; slot <= 6; slot++)
     if (reader.byte() !== 32 || reader.word() !== slot) return 0;
   if (reader.byte() !== 65) return 0;
@@ -2399,15 +2399,15 @@ if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate
   } catch (error) { filesystem?.close(); throw error; }
 }
 saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
-          (cl:with-open-file (stream ${s(t)} :direction :output
-              :element-type '(cl:unsigned-byte 8) :if-exists :supersede)
-            (cl:write-sequence '#(${r.join(" ")}) stream)) (cl:values))`,{eof:!0})}catch(n){throw n instanceof MiriclError?n:this.failure(n)}finally{this.vm["filesystem-services"]?.set(0,i??null)}}if(typeof e!="string")throw new TypeError("mountFile expects UTF-8 text or a byte buffer.");return this.evaluate(`(cl::register-source-file ${s(t)} ${s(e)})`,{eof:!0})}async readFile(t){if(typeof t!="string")throw new TypeError("readFile expects a string path.");if(this.vm["filesystem-local-data"]&&this.javascript)try{const[r,i]=this.vm["filesystem-local-data"](this.javascript.makeText(t));if(r>=0)return new Uint8Array(this.vm.memory.buffer,r,i).slice()}catch(r){throw this.failure(r)}const e=`"${t.replace(/["\\]/g,"\\$&")}"`,{output:s}=await this.evaluateAsync(`(cl:with-open-file
-        (stream ${e} :element-type '(cl:unsigned-byte 8))
-      (cl:let ((bytes (cl:make-array (cl:file-length stream)
-                                    :element-type '(cl:unsigned-byte 8))))
-        (cl:read-sequence bytes stream)
-        (cl:write-string (cl:map 'cl:string (cl:function cl:code-char) bytes))
-        (cl:values)))`,{eof:!0});return Uint8Array.from(s,r=>r.charCodeAt(0))}
+\x20         (cl:with-open-file (stream ${s(t)} :direction :output
+\x20             :element-type '(cl:unsigned-byte 8) :if-exists :supersede)
+\x20           (cl:write-sequence '#(${r.join(" ")}) stream)) (cl:values))`,{eof:!0})}catch(n){throw n instanceof MiriclError?n:this.failure(n)}finally{this.vm["filesystem-services"]?.set(0,i??null)}}if(typeof e!="string")throw new TypeError("mountFile expects UTF-8 text or a byte buffer.");return this.evaluate(`(cl::register-source-file ${s(t)} ${s(e)})`,{eof:!0})}async readFile(t){if(typeof t!="string")throw new TypeError("readFile expects a string path.");if(this.vm["filesystem-local-data"]&&this.javascript)try{const[r,i]=this.vm["filesystem-local-data"](this.javascript.makeText(t));if(r>=0)return new Uint8Array(this.vm.memory.buffer,r,i).slice()}catch(r){throw this.failure(r)}const e=`"${t.replace(/["\\]/g,"\\$&")}"`,{output:s}=await this.evaluateAsync(`(cl:with-open-file
+\x20       (stream ${e} :element-type '(cl:unsigned-byte 8))
+\x20     (cl:let ((bytes (cl:make-array (cl:file-length stream)
+\x20                                   :element-type '(cl:unsigned-byte 8))))
+\x20       (cl:read-sequence bytes stream)
+\x20       (cl:write-string (cl:map 'cl:string (cl:function cl:code-char) bytes))
+\x20       (cl:values)))`,{eof:!0});return Uint8Array.from(s,r=>r.charCodeAt(0))}
   debugStopped(fields, reply) {
     const [sessionId, stopId, threadId, threadName, level, parentSessionId, type, message, backtrace,
       descriptions, restartDescriptions, canStep, hasResult, values, output, error] = fields;

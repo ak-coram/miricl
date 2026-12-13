@@ -410,8 +410,11 @@
 (define-runtime-function $initialize-loop-symbols () ()
   (:locals ($names (ref $bootstrap-names)))
   #@(if (array.len (global.get $loop-library-symbols)) (then (return)))
-  #@(local.set $names (array.new_data $bootstrap-names $loop-name-data
-    (i32.const 0) (i32.const ,(length (bootstrap-private-symbol-bytes *loop-library-symbols*)))))
+  #@(local.set $names (call $unpack-bootstrap-names
+    (array.new_data $bootstrap-bytes $loop-name-data (i32.const 0)
+      (i32.const ,(length (compress-runtime-library-bytes
+        (bootstrap-private-symbol-bytes *loop-library-symbols*)))))
+    (i32.const ,(length (bootstrap-private-symbol-bytes *loop-library-symbols*)))))
   #@(data.drop $loop-name-data)
   #@(global.set $loop-library-symbols (call $bootstrap-private-symbols
     (local.get $names) (i32.const ,(length *loop-library-symbols*)))))
@@ -740,7 +743,8 @@
   ($eval-numeric-collect) ($eval-loop))
 
 (define-runtime-section loop-runtime-wat ()
-  #@(data $loop-name-data ,(runtime-library-data (bootstrap-private-symbol-bytes *loop-library-symbols*)))
+  #@(data $loop-name-data ,(runtime-library-data (compress-runtime-library-bytes
+    (bootstrap-private-symbol-bytes *loop-library-symbols*))))
   #@(global $loop-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   #@(global $loop-expansions (ref $objects) (array.new_default $objects (i32.const 32)))
   #@(global $loop-expansion-slot (mut i32) (i32.const 0))

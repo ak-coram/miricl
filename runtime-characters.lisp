@@ -28,8 +28,8 @@
   (runtime-library-bytes
     (list (map 'string #'code-char *character-alpha-ranges*) *character-names*) nil 25))
 
-(defun character-property-data ()
-  (runtime-library-data (character-property-bytes)))
+(defun packed-character-properties ()
+  (compress-runtime-library-bytes (character-property-bytes)))
 
 ;; Non-ASCII decimal digits are a target extension, independent of the host.
 ;; Unicode 15.1.0 UnicodeData.txt, category Nd / decimal digit value (field 6):
@@ -218,10 +218,11 @@
   (:locals ($names :nullable-object) ($entry :nullable-object))
   #@(global.set $character-digit-table (call $text (global.get $character-digit-ranges)))
   #@(call $reset-library-reader)
-  #@(global.set $cursor (i32.const 0))
   #@(global.set $limit (i32.const ,(length (character-property-bytes))))
-  #@(call $reserve (global.get $limit))
-  #@(memory.init $character-property-data (i32.const 0) (i32.const 0) (global.get $limit))
+  #@(call $unpack-library-bytes
+    (array.new_data $bootstrap-bytes $character-property-data (i32.const 0)
+      (i32.const ,(length (packed-character-properties))))
+    (global.get $limit))
   #@(data.drop $character-property-data)
   #@(call $prepare-library-reader)
   #@(global.set $character-alpha-table (call $read-library-literal))
@@ -308,7 +309,7 @@
   #@(call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq)))
 
 (define-runtime-section character-runtime-wat ()
-  #@(data $character-property-data ,(character-property-data))
+  #@(data $character-property-data ,(runtime-library-data (packed-character-properties)))
   #@(global $character-alpha-table (mut (ref null eq)) (ref.null eq))
   #@(global $character-digit-table (mut (ref null eq)) (ref.null eq))
   #@(global $character-names (mut (ref null eq)) (ref.null eq))
