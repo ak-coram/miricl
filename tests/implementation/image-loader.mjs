@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 17;
+const coreImageVersion = 18;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -241,10 +241,18 @@ async function rejectMalformedDirectories(vm, original) {
     digits(1, 1, 1, 128, 128, 128, 128, 16), // outside u32
   ]) await reject(encoded(2, frame), /Invalid digit lanes/u);
   for (const frame of [
-    [], [255, 255, 255, 255, 0], [8, 0, 0, 0, 0, 0, 1, 2], // truncated, excessive or zero expansion
+    [], [0, 0, 0, 0], [255, 255, 255, 255, 0], [8, 0, 0, 0, 0, 0, 1, 2], // truncated, excessive or zero expansion
     [17, 0, 0, 0, 0, 0, 0, 2, 1], // set bit past the last position
     [16, 0, 0, 0, 0, 1, 0], [16, 0, 0, 0, 0, 0, 0, 1], [16, 0, 0, 0, 0, 1, 0, 0],
   ]) await reject(encoded(3, frame), /Invalid column bitmap/u);
+  // A zero bitmap size introduces an unfiltered byte packet. One literal
+  // followed by a distance-one copy fills the column with 255. At the group
+  // limit decoding succeeds and the header reader rejects the invalid ULEB.
+  const repeated = size => [0, 0, 0, 0, size, 1, 255, 2, 1, 0, 1, size - 17, 1, 5, 0, 0, 0, 0];
+  const limit = 2 * repeated(17).length + 16;
+  await reject(encoded(3, repeated(limit)), /Invalid integer in Miricl image/u);
+  for (const frame of [[0, 0, 0, 0, 0], [0, 0, 0, 0, 1], repeated(17), repeated(limit + 1)])
+    await reject(encoded(3, frame), /Invalid byte array compression/u);
   const [, type] = vm.vm['core-function-binding-layout']();
   // Both claims fit separately against the six physical bytes. Opening the
   // array length column consumes the credit remaining after the header.
@@ -652,6 +660,14 @@ await assert.rejects(getMiriclAdapter(null), TypeError);
 const trigger = gzipSync('globalThis.embeddedAdapterExecuted = true; export const Miricl = {instantiate() {return {};}}');
 globalThis.embeddedAdapterExecuted = false;
 await assert.rejects(getMiriclAdapter(section(Uint8Array.from([...header,1,1,255]), sectionName, trigger)), WebAssembly.CompileError);
+const triggered = section(header, sectionName, trigger);
+// The scan must check the rest of the module, including malformed Wasm
+// after the adapter and exact name matches among unrelated custom sections.
+for (const prefix of [triggered, section(triggered, 'miricl.core', [])])
+  await assert.rejects(getMiriclAdapter(Uint8Array.of(...prefix, 1, 1, 255)), WebAssembly.CompileError);
+await assert.rejects(getMiriclAdapter(section(triggered, sectionName, fake)), /one embedded/u);
+const decorated = section(section(header, '\uFEFF' + sectionName, trigger), sectionName, fake);
+assert.deepEqual((await getMiriclAdapter(decorated)).image, decorated);
 assert.equal(globalThis.embeddedAdapterExecuted, false, 'Malformed Wasm is rejected before embedded JavaScript executes.');
 await assert.rejects(SuppliedMiricl.instantiate(section(header, sectionName, trigger)), TypeError);
 assert.equal(globalThis.embeddedAdapterExecuted, false, 'An explicitly supplied adapter does not execute an embedded replacement.');

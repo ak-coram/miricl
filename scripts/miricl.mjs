@@ -1,4 +1,4 @@
-const coreImageVersion = 17;
+const coreImageVersion = 18;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
   //~ EQUALP can descend into an ordinary table and invoke its callbacks.
@@ -468,6 +468,8 @@ function unpackCoreBitmap(group, bytes) {
   const invalid = () => { throw new Error('Invalid column bitmap in Miricl image.'); };
   if (bytes.length < 5) invalid();
   const size = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+  //~ An empty bitmap cannot save space. Zero introduces a long-match frame.
+  if (!size) return unpackCoreBytes(new $(bytes.subarray(4)), group);
   const start = 5 + Math.ceil(size / 8), expansion = size - bytes.length;
   if (expansion <= 0 || expansion > group.budget || start > bytes.length) invalid();
   if ((size & 7) && (bytes[start - 1] >>> (size & 7))) invalid();
@@ -492,7 +494,7 @@ function unpackCoreBitmap(group, bytes) {
 function writeCoreColumns(output, streams) {
   for (let start = 0; start < streams.length; start += coreColumnGroup) {
     const rows = streams.slice(start, start + coreColumnGroup).map((stream, index) =>
-      ({bytes: coreColumnBytes(stream), index, encoding: 0}));
+      ({bytes: coreColumnBytes(stream), index, encoding: 0, opaque: stream.opaqueBytes}));
     orderCoreColumns(rows);
     output.word(rows.length);
     //~ The total unencoded size must fit twice the group's physical payload.
@@ -509,6 +511,7 @@ function writeCoreColumns(output, streams) {
     //~ Reserve the existing sparse columns' expansion credit before bitmaps.
     for (const row of rows) {
       if (!row.encoding) {
+        if (!row.opaque && row.bytes.length >= 16384) row.source = row.bytes;
         const digits = packCoreDigits(row.bytes);
         if (digits) {
           row.bytes = digits;
@@ -518,6 +521,23 @@ function writeCoreColumns(output, streams) {
           if (bitmap) {
             budget -= row.bytes.length - bitmap.length;
             row.bytes = bitmap;
+            row.encoding = 3;
+          }
+        }
+      }
+    }
+    //~ Reserve all bitmap savings first. Charge only the additional saving
+    //~ when a long-match frame (including its marker) beats a bitmap.
+    for (const row of rows) {
+      if (row.source) {
+        const size = row.source.length;
+        const packed = packCoreBytes(row.source, false, true);
+        if (packed && size - packed.length - 4 >= size / 4) {
+          const saving = (row.encoding === 3 ? row.bytes.length : size) - packed.length - 4;
+          if (saving > 0 && saving <= budget) {
+            budget -= saving;
+            row.bytes = new Uint8Array(4 + packed.length);
+            row.bytes.set(packed, 4);
             row.encoding = 3;
           }
         }
@@ -580,7 +600,7 @@ function rememberDistance(recent, index, value) {
 
 //~ Keep literal runs, match lengths and backward distances in separate streams
 //~ for the outer image compressor. Hashes only select candidates for comparison.
-function packCoreBytes(bytes, filtered = false) {
+function packCoreBytes(bytes, filtered = false, column = false) {
   const size = bytes.length;
   if (size < 4096) return null;
   const bits = Math.ceil(Math.log2(size));
@@ -626,7 +646,7 @@ function packCoreBytes(bytes, filtered = false) {
   while (index + coreMatchMinimum <= size) {
     if (!pending) find(index);
     pending = false;
-    if (best < coreMatchMinimum) {
+    if (best < (column ? 64 : coreMatchMinimum)) {
       insert(index++);
       continue;
     }
@@ -663,7 +683,7 @@ function packCoreBytes(bytes, filtered = false) {
   runs.word(size - start);
   const columns = [literals, runs, lengths, ...distances];
   const coded = columns.reduce((total, column) => total + column.position, 0);
-  if (size > 4 * coded || coded + 5 * (1 + columns.length) >= size) return null;
+  if ((!column && size > 4 * coded) || coded + 5 * (1 + columns.length) >= size) return null;
   const frame = new C();
   if (filtered) frame.word(1);
   frame.word(size);
@@ -671,17 +691,22 @@ function packCoreBytes(bytes, filtered = false) {
   return frame.result();
 }
 
-function unpackCoreBytes(frame) {
+function unpackCoreBytes(frame, group) {
   let size = frame.word();
-  if (!size) return frame.take(frame.bytes.length - frame.position);
   const fail = () => { throw new Error('Invalid byte array compression in Miricl image.'); };
+  if (group) {
+    const expansion = size - frame.bytes.length - 4;
+    if (expansion <= 0 || expansion > group.budget) fail();
+    group.budget -= expansion;
+  }
+  if (!size) return frame.take(frame.bytes.length - frame.position);
   const filtered = size === 1;
   if (filtered) {
     size = frame.word();
     if (size < 4) fail();
   }
   const columns = Array.from({length: 8}, () => frame.take(frame.word()));
-  if (frame.position !== frame.bytes.length || size > 4 * columns.reduce((n, c) => n + c.length, 0)) fail();
+  if (frame.position !== frame.bytes.length || (!group && size > 4 * columns.reduce((n, c) => n + c.length, 0))) fail();
   //~ Validate exact coverage and each backward reference before allocating the output.
   function walk(bytes) {
     const [literals, runs, lengths, ...distances] = columns.map(column => new $(column));
@@ -702,13 +727,17 @@ function unpackCoreBytes(frame) {
     for (;;) {
       const run = runs.word();
       if (run > size - out) fail();
-      const chunk = literals.take(run);
-      if (bytes) bytes.set(chunk, out);
+      if (run > literals.bytes.length - literals.position) fail();
+      if (bytes && run) bytes.set(literals.take(run), out);
+      else literals.position += run;
       out += run;
       if (lengths.position === lengths.bytes.length) break;
       const count = lengths.word() + coreMatchMinimum, distance = readDistance();
       if (!distance || distance > out || count > coreMatchLimit || count > size - out) fail();
-      if (bytes) for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
+      if (bytes) {
+        if (count <= distance) bytes.copyWithin(out, out - distance, out - distance + count);
+        else for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
+      }
       out += count;
     }
     if (out !== size || [literals, runs, ...distances].some(c => c.position !== c.bytes.length)) fail();
@@ -1856,8 +1885,11 @@ function le(w,t,e,tables){
     const c = x[g[h]], p = A[h];
     i.position = l[h];
     if (c.array) {
-      if (O(c.signature))
-        readArrayReferences(l[h], (slot, word) => c.set(p, slot, T(c.signature, word)));
+      if (O(c.signature)) {
+        const start = l[h], length = words[start];
+        for (let slot = 0; slot < length; slot++)
+          c.set(p, slot, T(c.signature, words[start + 1 + slot]));
+      }
     } else if (c.needsSet) {
       if (c.rowWidth) {
         const pos = l[h];
@@ -1967,7 +1999,7 @@ function le(w,t,e,tables){
     for (const [position, ref] of refs.entries()) {
       if (ref === null) continue;
       const claim = privateStorage.get(ref);
-      if (!claim) privateStorage.set(ref, {table, index, descriptor: position % 6 === 0, edges: 1});
+      if (!claim) privateStorage.set(ref, {table, index, descriptor: position % 6 === 0});
       else throw new Error(`Invalid hash table at object ${index} in Miricl image: shared private storage.`);
     }
   }
@@ -2005,18 +2037,20 @@ function le(w,t,e,tables){
   }
   for (let index = 1; index <= m; index++) {
     if ((x[g[index]].type === blocksType && (!owners.has(A[index]) || incoming[index] !== 1)) ||
-        (backing.has(A[index]) && incoming[index] !== 1)) {
+        (incoming[index] !== 1 && backing.has(A[index]))) {
       throw new Error(`Invalid packed vector storage ownership at object ${index} in Miricl image.`);
     }
     const instance = instanceStorage.get(A[index]);
     if (instance && (overflow.get(index) ?? incoming[index]) !== instance.edges)
       throw new Error(`Aliased instance storage at object ${index} in Miricl image.`);
-    const claim = privateStorage.get(A[index]);
-    if (claim && incoming[index] !== claim.edges) {
+    //~ Hash storage and bindings always claim one edge. Instance descriptors
+    //~ can claim several and must be checked even when only one edge arrived.
+    const claim = incoming[index] !== 1 && privateStorage.get(A[index]);
+    if (claim) {
       throw new Error(`Invalid hash table at object ${claim.index} in Miricl image: aliased private storage.`);
     }
-    const binding = bindingStorage.get(A[index]);
-    if (binding && incoming[index] !== 1) {
+    const binding = incoming[index] !== 1 && bindingStorage.get(A[index]);
+    if (binding) {
       throw new Error(`Aliased ${binding} binding storage at object ${index} in Miricl image.`);
     }
     const layout = x[g[index]];

@@ -24,9 +24,8 @@ async function gunzip(bytes) {
     .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 }
 
-export function extractComponentCore(bytes, section, source = 'Wasm component') {
-  if (!headerIs(bytes, componentHeader)) throw new Error(`Expected a Wasm component in ${source}.`);
-  let position = 8, core;
+function* customSections(bytes, section) {
+  let position = 8;
   const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
   const word = limit => {
     let value = 0;
@@ -47,13 +46,16 @@ export function extractComponentCore(bytes, section, source = 'Wasm component') 
       if (size > end - position) throw new Error('Truncated image custom section name.');
       const name = decoder.decode(bytes.subarray(position, position + size));
       position += size;
-      if (name === section) {
-        if (core) throw new Error(`Duplicate ${section} sections in ${source}.`);
-        core = bytes.subarray(position, end);
-      }
+      if (name === section) yield bytes.subarray(position, end);
     }
     position = end;
   }
+}
+
+export function extractComponentCore(bytes, section, source = 'Wasm component') {
+  if (!headerIs(bytes, componentHeader)) throw new Error(`Expected a Wasm component in ${source}.`);
+  const [core, duplicate] = customSections(bytes, section);
+  if (duplicate) throw new Error(`Duplicate ${section} sections in ${source}.`);
   if (!core) throw new Error(`Missing ${section} section in ${source}.`);
   if (!headerIs(core, coreHeader)) throw new Error(`Expected a core Wasm image in the ${section} section of ${source}.`);
   return core;
@@ -64,10 +66,17 @@ export async function getMiriclAdapter(source) {
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = await gunzip(bytes);
   if (headerIs(bytes, componentHeader)) bytes = extractComponentCore(bytes, 'miricl.node-compiler');
   if (!headerIs(bytes, coreHeader)) throw new Error('Expected a core Wasm image.');
-  const module = await WebAssembly.compile(bytes);
-  const sections = WebAssembly.Module.customSections(module, 'miricl.adapter.gz');
-  if (sections.length !== 1) throw new Error('Expected one embedded MIRICL JavaScript adapter.');
-  const sourceBytes = await gunzip(new Uint8Array(sections[0]));
+  // Plain images can reuse the engine's compilation cache at instantiation.
+  // Saved images instantiate a different module without the graph. Validate
+  // the full image before importing JavaScript but avoid compiling it twice.
+  let graph;
+  try { [graph] = customSections(bytes, 'miricl.core'); }
+  catch (error) { throw new WebAssembly.CompileError(error.message); }
+  if (!graph) await WebAssembly.compile(bytes);
+  else if (!WebAssembly.validate(bytes)) throw new WebAssembly.CompileError('Invalid Wasm image.');
+  const [compressed, duplicate] = customSections(bytes, 'miricl.adapter.gz');
+  if (!compressed || duplicate) throw new Error('Expected one embedded MIRICL JavaScript adapter.');
+  const sourceBytes = await gunzip(compressed);
   const adapter = new TextDecoder('utf-8', {fatal: true}).decode(sourceBytes);
   const exports = await import('data:text/javascript,' + encodeURIComponent(adapter));
   if (typeof exports.Miricl?.instantiate !== 'function') throw new Error('Embedded adapter does not export Miricl.');

@@ -3004,6 +3004,12 @@ matching adapter in one =miricl.adapter.gz= custom section. =loadMiricl=
 from =miricl-loader.mjs= accepts image bytes and host source types, handles
 outer download compression, and instantiates with the embedded adapter.
 =getMiriclAdapter= exposes the checked bytes and adapter module.
+Before importing JavaScript the launcher checks the complete core module.
+It compiles plain images asynchronously so the engine can reuse compiled
+code at instantiation. For images carrying a =miricl.core= graph it
+validates the module synchronously. This blocks the calling thread during
+validation but avoids compiling a module that the adapter will discard
+when it separates the graph from the executable bytes.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
 the same adapter. The external Node launcher includes the browser core and
 terminal support. When packaging the embedded core, the builder removes
@@ -3044,8 +3050,18 @@ frequent multibyte values, it can group the digits by position. The fourth
 lane also holds fifth digits. The loader follows each continuation bit,
 checks lane bounds and reconstructs complete words. A column with a
 frequent default byte can instead use one bitmap bit per position followed
-by the exception bytes. Sparse columns and bitmaps share an expansion
-budget that limits total decoded bytes to twice the group's stored payload.
+by the exception bytes. A zero bitmap length introduces a frame of literal
+runs and backward copies using the byte stream codec described below.
+The writer tries this encoding on large columns without their own byte
+codec. It requires matches of at least 64 bytes and a saving of at least
+one quarter of the original column to limit extra decoding work and leave
+short repetitions to the outer compressor. The writer reserves space for
+sparse and bitmap expansion first. A frame replaces a bitmap only if the
+frame including its marker is smaller and the remaining budget covers
+the difference. Sparse columns, bitmaps and backward copies share
+an expansion budget that limits total decoded column bytes to twice the
+group's stored payload. Compressed byte streams inside columns have a
+separate expansion limit of four times their coded payload.
 The loader checks the budget before expansion, validates exception positions
 and values, and rejects nonzero bitmap padding.
 The loader checks the group size, ordinal
