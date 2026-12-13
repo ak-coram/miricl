@@ -609,12 +609,10 @@
   #@(call $write-object-native (local.get $object) (local.get $stream) (local.get $stringp)))
 
 (define-runtime-section reporting-runtime-wat ()
-  #@(global $write-keywords (ref $digits)
-    (array.new_fixed $digits 15 ,@(loop for (key . variable) in *write-controls*
-      collect `(i32.const ,(runtime-symbol-id key)))))
-  #@(global $write-variables (ref $digits)
-    (array.new_fixed $digits 15 ,@(loop for (key . variable) in *write-controls*
-      collect `(i32.const ,(runtime-symbol-id variable)))))
+  (runtime-word-table '$write-keywords
+    (loop for (key . variable) in *write-controls* collect (runtime-symbol-id key)))
+  (runtime-word-table '$write-variables
+    (loop for (key . variable) in *write-controls* collect (runtime-symbol-id variable)))
   ($console-stream-p) ($output-stream-designator) ($write-character-stream) ($write-character-apply) ($write-object-depth) ($write-object-native) ($write-apply)
   #@(global $standard-output (mut (ref null eq)) (ref.null eq))
   #@(global $format-base (mut i32) (i32.const 0))

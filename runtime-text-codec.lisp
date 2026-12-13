@@ -162,22 +162,40 @@
   #@(call $emit-byte (i32.or (i32.const 128) (i32.and (i32.shr_u (local.get $c) (i32.const 6)) (i32.const 63))))
   #@(call $emit-byte (i32.or (i32.const 128) (i32.and (local.get $c) (i32.const 63)))))
 
+(define-runtime-function $output-bytes () ((ref $bootstrap-names))
+  ;; The instance owns the cache outside persistent roots. First use can
+  ;; occur with live input or output in linear memory, even after restore.
+  #@(if (i32.eqz (array.len (global.get $literal-text-bytes)))
+    (then
+      (global.set $literal-text-bytes (call $unpack-bytes
+        (array.new_data $bootstrap-bytes $output-literal-data (i32.const 0) (global.get $output-packed-length))
+        (global.get $output-literal-length)))
+      (data.drop $output-literal-data)))
+  #@(global.get $literal-text-bytes))
+
 (define-runtime-function $emit-literal (($start i32) ($length i32)) ()
-  #@(call $reserve (local.get $length))
-  #@(memory.init $output-literal-data (global.get $cursor) (local.get $start) (local.get $length))
+  #@(call $copy-to-cursor (call $output-bytes) (local.get $start) (local.get $length))
   #@(global.set $cursor (i32.add (global.get $cursor) (local.get $length))))
 
+(define-runtime-function $short-ascii-text (($word i64) ($length i32)) (:object)
+  (:locals ($chars v128) ($low v128))
+  ;; WAT-TEXT-LITERAL packs 1..8 bytes low first and zeros unused lanes.
+  ;; Widen into fresh mutable blocks, including the zero padding.
+  #@(local.set $chars (i16x8.extend_low_i8x16_u (i64x2.splat (local.get $word))))
+  #@(local.set $low (i32x4.extend_low_i16x8_u (local.get $chars)))
+  #@(struct.new $packed-vector (i32.const 0) (local.get $length) (i32.const 1)
+    (if (result (ref $array-blocks)) (i32.le_u (local.get $length) (i32.const 4))
+      (then (array.new_fixed $array-blocks 1 (local.get $low)))
+      (else (array.new_fixed $array-blocks 2 (local.get $low)
+              (i32x4.extend_high_i16x8_u (local.get $chars)))))))
+
 (define-runtime-function $ascii-text-literal (($start i32) ($length i32)) (:object)
-  (:locals ($data :object) ($i i32))
-  ;; This cache is derived from the immutable image, outside persistent roots.
-  ;; Lazy initialization also works when a saved heap bypasses Lisp bootstrap.
-  #@(if (i32.eqz (array.len (global.get $literal-text-bytes)))
-    (then (global.set $literal-text-bytes (array.new_data $bootstrap-bytes $output-literal-data
-      (i32.const 0) (global.get $output-literal-length)))))
+  (:locals ($data :object) ($bytes (ref $bootstrap-names)) ($i i32))
+  #@(local.set $bytes (call $output-bytes))
   #@(local.set $data (call $simple-string-new (local.get $length) (i32.const 0) (i32.const 0)))
   #@(block $done (loop $copy (br_if $done (i32.ge_u (local.get $i) (local.get $length)))
     (call $simple-string-set-code (local.get $data) (local.get $i)
-      (array.get_u $bootstrap-bytes (global.get $literal-text-bytes)
+      (array.get_u $bootstrap-names (local.get $bytes)
         (i32.add (local.get $start) (local.get $i))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
   #@(local.get $data))
@@ -193,7 +211,7 @@
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next))))
 
 (define-runtime-section text-codec-wat ()
-  #@(global $literal-text-bytes (mut (ref $bootstrap-bytes)) (array.new_default $bootstrap-bytes (i32.const 0)))
+  #@(global $literal-text-bytes (mut (ref $bootstrap-names)) (array.new_default $bootstrap-names (i32.const 0)))
   #@(global $source (mut (ref null eq)) (ref.null eq))
   #@(global $source-generic (mut i32) (i32.const 0))
   #@(global $source-end (mut i32) (i32.const 0))
@@ -214,6 +232,7 @@
   ($decode-text) ($decode-source)
   ($emit-byte)
   ($emit-char)
-  ($emit-literal)
+  ($output-bytes) ($emit-literal)
+  ($short-ascii-text)
   ($ascii-text-literal)
   ($print-text))

@@ -38,13 +38,29 @@ const namesContent = names => Uint8Array.from(
   (_, index) => vm.vm['test-bootstrap-names-byte'](names, index));
 try {
   const compressionCases = JSON.parse(await fs.readFile(process.argv[6], 'utf8'));
-  for (const [raw, offset, size] of compressionCases.valid)
-    assert.deepEqual(unpack(offset, size, raw.length), Uint8Array.from(raw));
+  const decoder = new TextDecoder('utf-8', {fatal: true});
+  for (const [code, characters] of compressionCases.messages.entries()) {
+    new Uint8Array(vm.vm.memory.buffer)[0] = 123;
+    const [found, end] = vm.vm['test-guest-error'](code);
+    assert.equal(found, 1);
+    const bytes = new Uint8Array(vm.vm.memory.buffer, 0, end);
+    assert.equal(bytes[0], 123, 'Appending a guest message preserves preceding output.');
+    assert.equal(decoder.decode(bytes.subarray(1)), String.fromCodePoint(...characters));
+  }
+  for (const code of [-1, compressionCases.messages.length, 0x7fffffff])
+    assert.deepEqual(vm.vm['test-guest-error'](code), [0, 1], 'Unknown codes emit nothing.');
   for (const [raw, offset, size] of compressionCases.valid) {
+    assert.deepEqual(unpack(offset, size, raw.length), Uint8Array.from(raw));
+    assert.equal(vm.vm['test-bootstrap-names-state']()[0], 0);
+  }
+  for (const [raw, offset, size] of compressionCases.valid) {
+    const live = new Uint8Array(vm.vm.memory.buffer, 0, raw.length);
+    live.fill(0xa5);
     const names = unpackNames(offset, size, raw.length);
     assert.deepEqual(vm.vm['test-bootstrap-names-state'](), [37, 91],
-      'Name setup restores the cursor and preserves the limit.');
-    new Uint8Array(vm.vm.memory.buffer, 0, raw.length).fill(0);
+      'GC decoding preserves the cursor and limit.');
+    assert.ok(live.every(byte => byte === 0xa5), 'GC decoding preserves live linear memory.');
+    live.fill(0);
     assert.deepEqual(namesContent(names), Uint8Array.from(raw),
       'Decoded name storage survives reuse of linear scratch memory.');
   }

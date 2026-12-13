@@ -188,23 +188,27 @@
                                 (format nil "verify-~A" fixture) (namestring original) (namestring plain)
                                 (namestring shared) (princ-to-string operands))
                           :output *standard-output* :error-output *error-output*))))
-  (let ((source (merge-pathnames "call-pairs.wat" directory))
-        (plain (merge-pathnames "call-pairs-plain.wasm" directory))
-        (shared (merge-pathnames "call-pairs-shared.wasm" directory)))
-    (uiop:run-program (list "node" (namestring script) "prepare-call-pairs" (namestring source))
-                      :output *standard-output* :error-output *error-output*)
-    (let ((wat (uiop:read-file-string source))
-          (miricl-compiler::*native-outlining-minimum-saving* 128)
-          (miricl-compiler::*native-outlining-minimum-bytes* 65536))
-      (loop for pathname in (list plain shared) for pairs in '(nil t) do
-        (with-open-file (output pathname :direction :output :element-type '(unsigned-byte 8))
-          (write-sequence (miricl::optimize-runtime-wat wat :runtime-call-pairs pairs) output))))
-    (uiop:run-program (list "node" (namestring script)
-                            "verify-call-pairs" (namestring plain) (namestring shared))
-                      :output *standard-output* :error-output *error-output*))
+  ;; In the unary fixture the 224 pairs alone save at most 448 bytes
+  ;; before helper costs. Only sharing their consumer can clear that bar.
+  (loop for (fixture minimum) in '(("call-pairs" 128) ("call-pairs-unary" 448)) do
+    (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
+          (plain (merge-pathnames (format nil "~A-plain.wasm" fixture) directory))
+          (shared (merge-pathnames (format nil "~A-shared.wasm" fixture) directory)))
+      (uiop:run-program (list "node" (namestring script) (format nil "prepare-~A" fixture)
+                              (namestring source))
+                        :output *standard-output* :error-output *error-output*)
+      (let ((wat (uiop:read-file-string source))
+            (miricl-compiler::*native-outlining-minimum-saving* minimum)
+            (miricl-compiler::*native-outlining-minimum-bytes* 65536))
+        (loop for pathname in (list plain shared) for pairs in '(nil t) do
+          (with-open-file (output pathname :direction :output :element-type '(unsigned-byte 8))
+            (write-sequence (miricl::optimize-runtime-wat wat :runtime-call-pairs pairs) output))))
+      (uiop:run-program (list "node" (namestring script) (format nil "verify-~A" fixture)
+                              (namestring plain) (namestring shared))
+                        :output *standard-output* :error-output *error-output*)))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage"
                      "linked-constants" "linked-gc-reads" "linked-gc-conversions"
-                     "linked-call-suffixes" "linked-table" "linked-ifs"))
+                     "linked-call-suffixes" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
           (optimized (merge-pathnames (format nil "~A-optimized.wasm" fixture) directory)))
@@ -213,16 +217,42 @@
                         :output *standard-output* :error-output *error-output*)
       (let* ((named (wasmtime:wat-to-wasm (uiop:read-file-string source)))
              (bytes (miricl::wasm-without-debug-names named))
+             (packaged nil)
              (result (wasmtime:with-engine (engine)
                        (miricl::native-link-validate engine bytes)
+                       ;; Exercise repeated cleanup after a rejected fallthrough
+                       ;; and in combination with the isolated loop rewrites.
+                       (when (member fixture '("rejected-control" "linked-loops" "linked-dispatch")
+                                     :test #'string=)
+                         (setf packaged (miricl::compact-packaged-runtime-code engine named nil)))
+                       (when (string= fixture "linked-control")
+                         (dolist (pass (list #'miricl-compiler::module-untargeted-scopes
+                                             #'miricl-compiler::module-null-branches
+                                             #'miricl-compiler::module-fold-result-blocks
+                                             #'miricl-compiler::module-remove-loop-traps))
+                           (let ((candidate (miricl-compiler::rewrite-linked-wasm-control bytes pass)))
+                             (miricl::native-link-validate engine candidate)
+                             (assert (< (length candidate) (length bytes))))))
                        (when (string= fixture "linked-storage")
                          (dolist (candidate
                                   (list (miricl-compiler::compact-linked-wasm-code bytes nil :layout-globals t)
+                                        (miricl-compiler::rewrite-linked-wasm-control
+                                          bytes #'miricl-compiler::module-remove-dead-tees)
+                                        (miricl-compiler::rewrite-linked-wasm-control
+                                          bytes #'miricl-compiler::module-merge-local-sets)
                                         (miricl-compiler::rewrite-linked-wasm-control
                                           bytes #'miricl-compiler::module-retain-local-values)))
                            (miricl::native-link-validate engine candidate)
                            (assert (< (length candidate) (length bytes)))))
                        (cond
+                         ((member fixture '("linked-loops" "linked-dispatch") :test #'string=)
+                          (let* ((pass (if (string= fixture "linked-loops")
+                                           #'miricl-compiler::module-loop-stores
+                                           #'miricl-compiler::module-thread-states))
+                                 (candidate (miricl-compiler::rewrite-linked-wasm-control bytes pass)))
+                            (miricl::native-link-validate engine candidate)
+                            (assert (< (length candidate) (length bytes)))
+                            candidate))
                          ((string= fixture "linked-ifs")
                           (let ((policies (miricl-compiler::linked-module-function-policies named)))
                             ;; Check inversion independently of reconstruction.
@@ -253,12 +283,16 @@
                           (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
                           (miricl::compact-packaged-runtime-code engine bytes nil :space 3))
                          (t (miricl::compact-runtime-code engine bytes nil))))))
-        (loop for file in (list original optimized) for contents in (list bytes result) do
-          (with-open-file (output file :direction :output :element-type '(unsigned-byte 8))
-            (write-sequence contents output))))
-      (uiop:run-program (list "node" (namestring script) (format nil "verify-~A" fixture)
-                              (namestring original) (namestring optimized))
-                        :output *standard-output* :error-output *error-output*)))
+        (with-open-file (output original :direction :output :element-type '(unsigned-byte 8))
+          (write-sequence bytes output))
+        (dolist (candidate (if (and packaged (not (equalp result packaged)))
+                               (list result packaged) (list result)))
+          (with-open-file (output optimized :direction :output :if-exists :supersede
+                                           :element-type '(unsigned-byte 8))
+            (write-sequence candidate output))
+          (uiop:run-program (list "node" (namestring script) (format nil "verify-~A" fixture)
+                                  (namestring original) (namestring optimized))
+                            :output *standard-output* :error-output *error-output*)))))
   (let* ((raw (wasmtime:wat-to-wasm
                 "(module (func $policy (param i32) (result i32 i32)
                    (local i32) local.get 0 local.set 1 local.get 1 local.get 1))"))

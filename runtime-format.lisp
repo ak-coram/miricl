@@ -1007,7 +1007,7 @@
     `(block $done
       ,@(when subtractive '((br_if $done (local.get $old))))
       (loop $digit (br_if $done (i32.lt_u (local.get $number) (i32.const ,value)))
-        (call $print-text ,(wat-text-literal text))
+        ,(emit-text text)
         (local.set $number (i32.sub (local.get $number) (i32.const ,value))) (br $digit))))))
 
 (define-runtime-function $format-logical-body

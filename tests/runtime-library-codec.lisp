@@ -58,6 +58,25 @@
     (check (make-array size :element-type '(unsigned-byte 8) :initial-element 42)))
   (let ((repeated (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 17)))
     (assert (< (length (miricl::compress-runtime-library-bytes repeated)) (length repeated))))
+  ;; Check the estimated-cost parse independently, even if the adaptive
+  ;; coder ultimately prefers the original. Include both near and far copies.
+  (let ((bytes (make-array 2048 :element-type '(unsigned-byte 8)
+                                :adjustable t :fill-pointer 0)))
+    (dotimes (index 512)
+      (vector-push (mod (+ index (ash index -4)) 256) bytes))
+    (dotimes (index 256)
+      (vector-push (mod index 7) bytes))
+    (dotimes (index 512)
+      (vector-push (aref bytes index) bytes))
+    (multiple-value-bind (tokens links) (miricl::runtime-library-tokens bytes)
+      (assert links)
+      (let* ((prices (miricl::library-symbol-prices tokens bytes))
+             (candidate (miricl::refine-library-tokens bytes links prices))
+             (packed (miricl::compress-runtime-library-bytes bytes)))
+        (assert (equalp bytes (unpack-bytes candidate (length bytes))))
+        (dolist (parse (list tokens candidate))
+          (assert (<= (length packed)
+                      (length (miricl::range-encode-library-tokens parse bytes))))))))
   ;; Six literals and a four-byte match take nine bytes. Taking the first
   ;; available match leaves two separate literal runs and costs more.
   (let* ((bytes (make-array 10 :element-type '(unsigned-byte 8)
@@ -151,6 +170,14 @@
          ;; the packer's match selection. The overlap case also checks recovery.
          (boundary-cases
            (append
+            ;; Force the literal trees to their probability limits and then
+            ;; reverse the bias. The LZ parser would collapse these runs.
+            ;; Cross the individual/grouped context boundary, then reverse
+            ;; the low bit within a single grouped context.
+            (let ((runs (loop for byte in '(0 255 31 32 33 32)
+                              append (loop repeat 4 collect (make-list 64 :initial-element byte)))))
+              (list (list (apply #'append runs)
+                          (coerce (loop for run in runs append (cons 63 run)) 'vector))))
             (loop for distance in '(255 256)
                   for match in '((64 255) (128 0 1))
                   for prefix = (loop for byte below distance collect byte)
@@ -209,7 +236,8 @@
         (unless first (write-char #\, out))
         (format out "[~D,~D,~D]" (length compression-bytes) (length bytes) length)
         (loop for byte across bytes do (vector-push-extend byte compression-bytes)))
-      (write-string "]}" out)))
+      (format out "],\"messages\":[~{[~{~D~^,~}]~^,~}]}"
+              (map 'list (lambda (message) (map 'list #'char-code message)) miricl::*guest-errors*))))
   ;; A separate first-string encoding makes the writer's size decision visible
   ;; without relying on the dictionary IDs of the larger fixture.
   (dolist (string strings)
@@ -265,7 +293,7 @@
 (func (export ~S) (param $start i32) (param $size i32) (param $length i32) (result externref)
   (global.set $text-output-length (i32.const 0))
   (global.set $cursor (i32.const 37)) (global.set $limit (i32.const 91))
-  (extern.convert_any (call $unpack-bootstrap-names
+  (extern.convert_any (call $unpack-bytes
     (array.new_data $bootstrap-bytes $test-library-packed-data (local.get $start) (local.get $size))
     (local.get $length))))
 (func (export ~S) (param $names externref) (param $index i32) (result i32)
@@ -274,12 +302,17 @@
 (func (export ~S) (param $names externref) (result i32)
   (array.len (ref.cast (ref $bootstrap-names) (any.convert_extern (local.get $names)))))
 (func (export ~S) (result i32 i32) (global.get $cursor) (global.get $limit))
+(func (export ~S) (param $code i32) (result i32 i32)
+  (global.set $cursor (i32.const 1))
+  (call $emit-guest-error (local.get $code))
+  (global.get $cursor))
 ~A
 " "test-library-prepare" "test-library-read" "test-library-bind"
                     (miricl::runtime-symbol-id '*) "test-library-same" "test-library-car"
                     "test-library-cdr" "test-library-exhaust" "test-library-unpack"
                     "test-bootstrap-names-unpack" "test-bootstrap-names-byte"
                     "test-bootstrap-names-length" "test-bootstrap-names-state"
+                    "test-guest-error"
                     (format nil "(data $test-library-packed-data \"~{\\~2,'0X~}\")"
                             (coerce compression-bytes 'list)))))
     (with-open-file (out image :direction :output :element-type '(unsigned-byte 8))

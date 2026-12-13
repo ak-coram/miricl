@@ -775,22 +775,6 @@
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
   #@(local.get $symbols))
 
-(define-runtime-function $unpack-bootstrap-names
-    (($bytes (ref $bootstrap-bytes)) ($length i32)) ((ref $bootstrap-names))
-  (:locals ($names (ref $bootstrap-names)) ($index i32) ($cursor i32))
-  ;; Setup-only: the decoder overwrites linear scratch memory. Move its
-  ;; checked complete output into GC storage before allocating symbols.
-  #@(local.set $cursor (global.get $cursor))
-  #@(call $unpack-library-bytes (local.get $bytes) (local.get $length))
-  #@(local.set $names (array.new_default $bootstrap-names (local.get $length)))
-  #@(block $done (loop $copy
-    (br_if $done (i32.eq (local.get $index) (local.get $length)))
-    (array.set $bootstrap-names (local.get $names) (local.get $index)
-      (i32.load8_u (local.get $index)))
-    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy)))
-  #@(global.set $cursor (local.get $cursor))
-  #@(local.get $names))
-
 (define-runtime-function $initialize
     (($restore i32))
     ()
@@ -802,6 +786,7 @@
   ;; retried with the saved graph, including on a directly instantiated VM.
   #@(if (i32.eqz (local.get $restore))
     (then (if (i32.eqz (call $cold-library-size)) (then (throw $missing-image-graph)))))
+  (if *runtime-word-tables* #@(call $initialize-word-tables) (wat-fragment ""))
   #@(global.set $cl-package (call $make-package ,(wat-text-literal "COMMON-LISP")
     (call $cons ,(wat-text-literal "CL") (ref.null eq))))
   #@(global.set $mop-package (call $make-package ,(wat-text-literal "MIRICL-MOP")
@@ -812,7 +797,7 @@
   #@(global.set $implementation-package (call $make-package ,(wat-text-literal "MIRICL") (ref.null eq)))
   #@(global.set $nil-name ,(wat-text-literal "NIL"))
   #@(global.set $nil-package (global.get $cl-package))
-  #@(local.set $names (call $unpack-bootstrap-names
+  #@(local.set $names (call $unpack-bytes
     (array.new_data $bootstrap-bytes $bootstrap-name-data (i32.const 0)
       (i32.const ,(length (compress-runtime-library-bytes (bootstrap-public-symbol-bytes)))))
     (i32.const ,(length (bootstrap-public-symbol-bytes)))))
@@ -1325,7 +1310,7 @@
   ($export)
   ($rename-package)
   ($delete-package)
-  ($bootstrap-symbol-name) ($bootstrap-symbol) ($bootstrap-private-symbols) ($unpack-bootstrap-names)
+  ($bootstrap-symbol-name) ($bootstrap-symbol) ($bootstrap-private-symbols)
   ($initialize)
   ($resolve-symbol)
   ($package-entry-callbacks) ($collect-package-symbols-cl) ($package-symbols) ($package-symbol-list)

@@ -30,6 +30,18 @@
   (apply #'runtime-wat-sequence (mapcar #'wat-string forms)))
 
 (defvar *runtime-function-definitions* nil)
+(defvar *runtime-word-tables* nil)
+
+(defun runtime-word-table (name values)
+  "Declare a private constant table used only after runtime initialization."
+  (map nil (lambda (value) (check-type value (integer #x-80000000 #xffffffff))) values)
+  (if *runtime-word-tables*
+      (progn
+        (vector-push-extend (cons name values) *runtime-word-tables*)
+        #@(global ,name (ref $digits) (array.new_default $digits (i32.const ,(length values)))))
+      ;; Standalone sections have no shared initializer.
+      #@(global ,name (ref $digits) (array.new_fixed $digits ,(length values)
+        ,@(map 'list (lambda (value) `(i32.const ,value)) values)))))
 
 (defun runtime-function-definition (name definition)
   "Keep standalone generators usable while optionally collecting module functions."
@@ -328,20 +340,29 @@ of converting them to the ordinary top-level host trap."
 (defvar *runtime-output-bytes* nil)
 (defvar *runtime-pack-text-literals* t)
 
+(defun append-runtime-text (string)
+  (cffi:with-foreign-string ((data length) string :encoding :utf-8)
+    (loop for i below (1- length) do
+      (vector-push-extend (cffi:mem-aref data :uint8 i) *runtime-output-bytes*))
+    (1- length)))
+
 (defun runtime-text-literal-entry (string)
   (or (gethash string *runtime-output-literals*)
       (setf (gethash string *runtime-output-literals*)
         (let ((offset (length *runtime-output-bytes*)))
-          (cffi:with-foreign-string ((data length) string :encoding :utf-8)
-            (loop for i below (1- length) do
-              (vector-push-extend (cffi:mem-aref data :uint8 i) *runtime-output-bytes*)))
-          (cons offset (- (length *runtime-output-bytes*) offset))))))
+          (cons offset (append-runtime-text string))))))
 
 (defun wat-text-literal (string)
-  (if (and *runtime-pack-text-literals* *runtime-output-literals* (>= (length string) 8)
+  (if (and *runtime-pack-text-literals* *runtime-output-literals*
            (every (lambda (char) (< (char-code char) 128)) string))
-      (let ((entry (runtime-text-literal-entry string)))
-        `(call $ascii-text-literal (i32.const ,(car entry)) (i32.const ,(cdr entry))))
+      (cond ((zerop (length string))
+             '(call $simple-string-new (i32.const 0) (i32.const 0) (i32.const 0)))
+            ((<= (length string) 8)
+             (let ((word (loop for char across string for shift from 0 by 8
+                               sum (ash (char-code char) shift))))
+               `(call $short-ascii-text (i64.const ,word) (i32.const ,(length string)))))
+            (t (let ((entry (runtime-text-literal-entry string)))
+                 `(call $ascii-text-literal (i32.const ,(car entry)) (i32.const ,(cdr entry))))))
       `(struct.new $packed-vector (i32.const 0) (i32.const ,(length string)) (i32.const 1)
          (array.new_fixed $array-blocks ,(ceiling (length string) 4)
            ,@(loop for start from 0 below (length string) by 4 collect

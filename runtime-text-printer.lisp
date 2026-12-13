@@ -676,16 +676,29 @@
   #@(call $clear-binding-cache)
   #@(throw $transfer))
 
+(define-runtime-function $emit-guest-error (($code i32)) (i32)
+  (:locals ($bytes (ref $bootstrap-names)) ($start i32) ($length i32))
+  ;; Code zero is a valid message. Unknown conditions fall back to their name.
+  #@(if (i32.ge_u (local.get $code) (i32.const ,(length *guest-errors*)))
+    (then (return (i32.const 0))))
+  #@(local.set $bytes (call $output-bytes))
+  #@(local.set $start (global.get $guest-error-start))
+  #@(block $found (loop $next
+    (local.set $length (array.get_u $bootstrap-names (local.get $bytes) (local.get $start)))
+    (local.set $start (i32.add (local.get $start) (i32.const 1)))
+    (br_if $found (i32.eqz (local.get $code)))
+    (local.set $start (i32.add (local.get $start) (local.get $length)))
+    (local.set $code (i32.sub (local.get $code) (i32.const 1))) (br $next)))
+  #@(call $emit-literal (local.get $start) (local.get $length))
+  #@(i32.const 1))
+
 (define-runtime-function $print-error
     ()
     ()
   #@(if (i32.and (i32.ne (global.get $error) (i32.const 0))
                  (i32.eqz (ref.is_null (global.get $last-condition))))
       (then (call $print-condition (global.get $last-condition)) (return)))
-  #@(block $done
-    ,@(loop for message across *guest-errors* for code from 0 collect
-        `(if (i32.eq (global.get $error) (i32.const ,code))
-             (then ,(emit-text message) (br $done))))))
+  #@(drop (call $emit-guest-error (global.get $error))))
 
 (define-runtime-function $condition-report (($class :nullable-object)) (:nullable-object)
   (:locals ($report :nullable-object) ($parents :nullable-object))
@@ -717,10 +730,7 @@
       (if (i32.eqz (ref.is_null (local.get $name)))
         (then ,(emit-text "Undefined function: ") (call $print-object (local.get $name) (i32.const 0))
           (call $emit-char (i32.const 46)) (return)))))
-  (runtime-wat-forms
-    (loop for message across *guest-errors* for code from 0 collect
-      `(if (i32.eq (call $value-n (local.get $condition)) (i32.const ,code))
-         (then ,(emit-text message) (return)))))
+  #@(if (call $emit-guest-error (call $value-n (local.get $condition))) (then (return)))
   #@(call $print-symbol (struct.get $obj $a (ref.cast (ref $obj) (local.get $condition)))))
 
 (define-runtime-function $print-warning (($condition :nullable-object)) ()
@@ -793,7 +803,7 @@
   ($source-run)
   ($evaluate-source)
   ($record-repl-history)
-  ($print-error)
+  ($emit-guest-error) ($print-error)
   ($condition-report) ($print-condition) ($print-warning) ($flush-warnings)
   ($condition-message) ($warning-messages) ($warnings)
   ($format-error))

@@ -1800,24 +1800,53 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $read-library-code
     (($bytes (ref $bootstrap-bytes)) ($model (ref $digits)) ($context i32)
      ($range i32) ($code i32) ($input i32)) (i32 i32 i32 i32)
-  (:locals ($node i32) ($index i32) ($probability i32) ($bound i32) ($bit i32))
+  (:locals ($node i32) ($index i32) ($probability i32) ($bound i32) ($bit i32)
+           ($literal i32) ($shift i32) ($shared-index i32) ($shared i32) ($zeros i32))
+  #@(local.set $literal (i32.ge_u (local.get $context) (i32.const ,+library-literal-context+)))
+  #@(local.set $shift (select (i32.const 6) (i32.const 4)
+    (i32.lt_u (local.get $context) (i32.const ,+library-token-context+))))
   #@(local.set $node (i32.const 1))
   #@(loop $bits
     (local.set $index (i32.add (i32.shl (local.get $context) (i32.const 8)) (local.get $node)))
     (local.set $probability (array.get $digits (local.get $model) (local.get $index)))
-    (local.set $bound (i32.mul (i32.shr_u (local.get $range) (i32.const 11)) (local.get $probability)))
+    ;; The two literal counts total at most 1550. Each step retains
+    ;; 7/8 of their sum plus at most 14/8 from rounding, then adds 192.
+    ;; Neither lane overflows or borrows. The shared prior stays in
+    ;; [40,2003], so the remaining weight >= 498 gives either bit at
+    ;; least 8/2048, enough for single-byte range normalization.
+    (local.set $bound (i32.mul (i32.shr_u (local.get $range) (i32.const 11))
+      (if (result i32) (local.get $literal)
+        (then
+          (local.set $shared-index (i32.add (i32.const ,(* 256 +library-shared-literal-context+)) (local.get $node)))
+          (local.set $shared (array.get $digits (local.get $model) (local.get $shared-index)))
+          (local.set $zeros (i32.and (local.get $probability) (i32.const 4095)))
+          (i32.add (local.get $zeros) (i32.shr_u
+            (i32.mul (local.get $shared)
+              (i32.sub (i32.sub (i32.const 2048) (local.get $zeros))
+                (i32.shr_u (local.get $probability) (i32.const 12))))
+            (i32.const 11))))
+        (else (local.get $probability)))))
     (local.set $bit (i32.ge_u (local.get $code) (local.get $bound)))
-    (if (local.get $bit)
+    (local.set $code (i32.sub (local.get $code)
+      (select (local.get $bound) (i32.const 0) (local.get $bit))))
+    (local.set $range (select (i32.sub (local.get $range) (local.get $bound))
+      (local.get $bound) (local.get $bit)))
+    (if (local.get $literal)
       (then
-        (local.set $code (i32.sub (local.get $code) (local.get $bound)))
-        (local.set $range (i32.sub (local.get $range) (local.get $bound)))
-        (local.set $probability (i32.sub (local.get $probability)
-          (i32.shr_u (local.get $probability) (i32.const 4)))))
+        (array.set $digits (local.get $model) (local.get $shared-index)
+          (i32.add (i32.sub (local.get $shared) (i32.shr_u (local.get $shared) (i32.const 2)))
+            (select (i32.const 10) (i32.const 500) (local.get $bit))))
+        (array.set $digits (local.get $model) (local.get $index)
+          (i32.add (i32.sub (local.get $probability)
+            (i32.and (i32.shr_u (local.get $probability) (i32.const 3)) (i32.const ,+library-count-mask+)))
+            (select (i32.const ,(ash +library-count-step+ 12)) (i32.const ,+library-count-step+) (local.get $bit)))))
       (else
-        (local.set $range (local.get $bound))
-        (local.set $probability (i32.add (local.get $probability)
-          (i32.shr_u (i32.sub (i32.const 2048) (local.get $probability)) (i32.const 4))))))
-    (array.set $digits (local.get $model) (local.get $index) (local.get $probability))
+        (array.set $digits (local.get $model) (local.get $index)
+          (select
+            (i32.sub (local.get $probability) (i32.shr_u (local.get $probability) (local.get $shift)))
+            (i32.add (local.get $probability)
+              (i32.shr_u (i32.sub (i32.const 2048) (local.get $probability)) (local.get $shift)))
+            (local.get $bit)))))
     (if (i32.lt_u (local.get $range) (i32.const 16777216)) (then
       ,(wat-fail-when #@(i32.ge_u (local.get $input) (array.len (local.get $bytes))) :malformed-form)
       (local.set $code (i32.or (i32.shl (local.get $code) (i32.const 8))
@@ -1836,9 +1865,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (local.get $range) (local.get $code) (local.get $input))
     (local.set $input) (local.set $code) (local.set $range))))
 
-(define-runtime-function $unpack-library-bytes
-    (($bytes (ref $bootstrap-bytes)) ($length i32)) ()
-  (:locals ($model (ref $digits)) ($range i32) ($code i32) ($input i32)
+(define-runtime-function $unpack-bytes
+    (($bytes (ref $bootstrap-bytes)) ($length i32)) ((ref $bootstrap-names))
+  (:locals ($data (ref $bootstrap-names)) ($model (ref $digits)) ($range i32) ($code i32) ($input i32)
            ($output i32) ($end i32) ($token i32) ($count i32) ($previous i32)
            ($distance i32) ($wide i32))
   ;; Reconstruct the complete checked byte stream before reading Lisp objects.
@@ -1857,12 +1886,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (br_if $header (i32.lt_u (local.get $input) (i32.const 7))))
   #@(local.set $range (i32.const -1))
   (wat-fail-when #@(i32.eq (local.get $code) (local.get $range)) :malformed-form)
-  #@(local.set $model (array.new $digits (i32.const 1024) (i32.const ,(* 256 +library-range-contexts+))))
-  #@(global.set $cursor (i32.const 0))
-  #@(call $reserve (local.get $length))
+  #@(local.set $model (array.new_default $digits (i32.const ,(library-model-size))))
+  #@(array.fill $digits (local.get $model) (i32.const 0) (i32.const 1024)
+    (i32.const ,(* 256 +library-literal-context+)))
+  #@(local.set $data (array.new_default $bootstrap-names (local.get $length)))
   #@(block $done (loop $next
     (br_if $done (i32.eq (local.get $output) (local.get $length)))
-    (local.set $token ,(read-library-code-wat #@(i32.shr_u (local.get $token) (i32.const 6))))
+    (local.set $token ,(read-library-code-wat #@(i32.add (i32.const ,+library-token-context+)
+      (i32.ge_u (local.get $token) (i32.const 64)))))
     (local.set $wide (i32.ge_u (local.get $token) (i32.const 128)))
     (local.set $count (if (result i32) (i32.lt_u (local.get $token) (i32.const 64))
       (then (i32.add (local.get $token) (i32.const 1)))
@@ -1874,27 +1905,48 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (then
         (loop $literal
           (local.set $previous ,(read-library-code-wat #@(i32.add (i32.const ,+library-literal-context+)
-            (i32.shr_u (local.get $previous) (i32.const 4)))))
-          (i32.store8 (local.get $output) (local.get $previous))
+            (select (local.get $previous)
+              (i32.add (i32.const ,+library-group-offset+) (i32.shr_u (local.get $previous) (i32.const 3)))
+              (i32.lt_u (local.get $previous) (i32.const ,+library-literal-split+))))))
+          (array.set $bootstrap-names (local.get $data) (local.get $output) (local.get $previous))
           (local.set $output (i32.add (local.get $output) (i32.const 1)))
           (br_if $literal (i32.lt_u (local.get $output) (local.get $end)))))
       (else
-        (local.set $distance ,(read-library-code-wat #@(i32.add (i32.const ,+library-distance-context+)
-          (local.get $wide))))
+        (local.set $distance ,(read-library-code-wat #@(local.get $wide)))
         (if (local.get $wide) (then
           (local.set $distance (i32.or (local.get $distance) (i32.shl
-            ,(read-library-code-wat #@(i32.const ,(+ +library-distance-context+ 2))) (i32.const 8))))))
+            ,(read-library-code-wat #@(i32.const ,+library-high-distance-context+)) (i32.const 8))))))
         ,(wat-fail-when #@(i32.or (i32.eqz (local.get $distance))
           (i32.gt_u (local.get $distance) (local.get $output))) :malformed-form)
         ;; Forward byte copies intentionally expand overlapping matches.
         (loop $match
-          (local.set $previous (i32.load8_u (i32.sub (local.get $output) (local.get $distance))))
-          (i32.store8 (local.get $output) (local.get $previous))
+          (local.set $previous (array.get_u $bootstrap-names (local.get $data)
+            (i32.sub (local.get $output) (local.get $distance))))
+          (array.set $bootstrap-names (local.get $data) (local.get $output) (local.get $previous))
           (local.set $output (i32.add (local.get $output) (i32.const 1)))
           (br_if $match (i32.lt_u (local.get $output) (local.get $end))))))
     (br $next)))
   (wat-fail-when #@(i32.or (local.get $code)
-    (i32.ne (local.get $input) (array.len (local.get $bytes)))) :malformed-form))
+    (i32.ne (local.get $input) (array.len (local.get $bytes)))) :malformed-form)
+  #@(local.get $data))
+
+(define-runtime-function $copy-to-cursor
+    (($data (ref $bootstrap-names)) ($start i32) ($length i32)) ()
+  (:locals ($destination i32) ($index i32))
+  ;; Only the printer advances the cursor. Library readers consume from zero.
+  #@(call $reserve (local.get $length))
+  #@(local.set $destination (global.get $cursor))
+  #@(block $done (loop $copy
+    (br_if $done (i32.eq (local.get $index) (local.get $length)))
+    (i32.store8 (i32.add (local.get $destination) (local.get $index))
+      (array.get_u $bootstrap-names (local.get $data) (i32.add (local.get $start) (local.get $index))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $copy))))
+
+(define-runtime-function $unpack-library-bytes
+    (($bytes (ref $bootstrap-bytes)) ($length i32)) ()
+  #@(global.set $cursor (i32.const 0))
+  #@(call $copy-to-cursor (call $unpack-bytes (local.get $bytes) (local.get $length))
+    (i32.const 0) (local.get $length)))
 
 (define-runtime-function $read-library-unsigned () (i32)
   (:locals ($position i32) ($value i32) ($shift i32) ($byte i32))
@@ -2076,7 +2128,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $initialize-clos-symbols () ()
   (:locals ($names (ref $bootstrap-names)))
   #@(if (array.len (global.get $clos-library-symbols)) (then (return)))
-  #@(local.set $names (call $unpack-bootstrap-names
+  #@(local.set $names (call $unpack-bytes
     (array.new_data $bootstrap-bytes $clos-name-data (i32.const 0)
       (i32.const ,(length (compress-runtime-library-bytes
         (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*)))))
@@ -2119,12 +2171,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global $library-read-budget (mut i32) (i32.const 0))
   #@(data $clos-name-data ,(runtime-library-data (compress-runtime-library-bytes
     (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*))))
-  #@(global $library-prefixes (ref $digits) (array.new_fixed $digits 256
-    ,@(loop for tag below 128
-            for entry = (assoc tag *runtime-library-prefixes*)
-            collect `(i32.const ,(runtime-library-prefix-value entry)))
-      ,@(loop for index below 128 for entry = (nth index *runtime-library-symbol-codes*)
-              collect `(i32.const ,(runtime-library-prefix-value (and entry (cons 0 entry)))))))
+  (runtime-word-table '$library-prefixes
+    (append (loop for tag below 128
+                  for entry = (assoc tag *runtime-library-prefixes*)
+                  collect (runtime-library-prefix-value entry))
+            (loop for index below 128 for entry = (nth index *runtime-library-symbol-codes*)
+                  collect (runtime-library-prefix-value (and entry (cons 0 entry))))))
   #@(global $class-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   #@(global $clos-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   ($direct-function) ($direct-function-call) ($method-property-read) ($boa-binding-position) ($boa-plan-data) ($boa-constructor-call)
@@ -2135,4 +2187,4 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($instance-property-value) ($materialize-instance-slots)
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
-  ($read-library-byte) ($read-library-code) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))
+  ($read-library-byte) ($read-library-code) ($unpack-bytes) ($copy-to-cursor) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

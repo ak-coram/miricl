@@ -227,23 +227,53 @@ identity. The output module contains the original initializer. Units
 with stored or newly discovered load-time recipes index ordinary literal
 identities so that a recipe alias preserves the ordinary object's sharing.
 
-Bootstrap source, character properties and all three symbol-name tables
-use a separate bounded LZ encoding. The host searches a bounded hash chain for nearby one-byte
+Bootstrap source, character properties, static integer tables, runtime
+output and the three symbol-name tables use a separate bounded LZ
+encoding. The host searches a bounded hash chain for nearby one-byte
 distances and longer or farther two-byte matches. It minimizes the packed
 size across the resulting match prefixes and literal runs, including
 their token headers. On a tie it prefers a literal run over a match
 to avoid encoding a distance. A greedy parse handles streams beyond the size or
-work budget. An adaptive range coder then encodes the tokens, literal
-bytes and distance bytes. The preceding token selects the token model,
-the preceding reconstructed byte selects the literal model, and each
-distance byte position has its own model. Encoder and decoder initialize
-these models independently for each stream. The decoder checks input and
-output extents, backward distances, the declared output length and the end
-of the range code before handing reconstructed bytes to the readers. Native package
+work budget. For small inputs the host retains the match chains and
+tries two bounded refinements. Each estimates symbol costs from the
+preceding parse and computes the cheapest suffix for each preceding
+token kind. The estimate groups literal bytes by the previous byte's
+high nibble to bound the price table. The host compares actual range-coded
+lengths and keeps the smallest stream, including the original parse in
+the comparison.
+
+An adaptive range coder encodes the tokens, literal
+bytes and distance bytes. Token predictions depend on whether the previous
+token was a literal run or a match. Each bit of a literal uses a prediction
+shared by all literals with the same bit prefix. The preceding output
+byte (initially zero) selects a second tree of decaying zero and one counts.
+Values below 32 each select a distinct tree to distinguish small integers
+and tags. Larger values share 28 trees by their high five bits, for a
+total of 60 trees in addition to the shared prediction.
+An unseen prefix in that tree uses the shared prediction alone. As the
+counts accumulate, they take on roughly three quarters of the weight.
+Each distance byte position has its own model, with slower adaptation
+for low bytes. Encoder and decoder initialize these models independently
+for each stream. The decoder checks input and output extents, backward
+distances, the declared output length and the end of the range code
+before handing reconstructed bytes to the readers. Native package
 preambles also avoid repeating identical registrations while preserving
 their installation order. These are startup-storage transformations.
 Compiler, runtime, serialized artifacts and packed sources use matching
 current formats.
+
+In the runtime's packed literal mode, short ASCII strings of up to
+eight characters fit in a single integer operand. A private helper
+widens the bytes into one or two fresh string blocks, with zero padding
+beyond the declared length. Longer ASCII strings, static printer text
+and length-prefixed UTF-8 error messages share a compressed table.
+The decoder reconstructs bytes in private GC storage so the first
+lookup preserves live input and output in linear memory. Each instance
+caches the checked table outside the saved Lisp graph. String literals
+still allocate fresh strings. Printing copies the requested byte range
+directly into the output buffer. Bootstrap symbol readers likewise use
+decoded arrays directly, while linear-memory readers receive a scratch
+copy after validation.
 
 The interpreted runtime library uses a separate source encoding before
 LZ compression. It assigns short codes to common namespace-qualified
@@ -2005,12 +2035,24 @@ The host uses a lower minimum saving per helper and a larger helper
 limit when outlining import-free runtime images. Discovery retains its
 work bounds and caller policies. A second pass shares adjacent direct calls to two runtime transport
 entries when the first result exactly matches the last parameter of the
-second call. Both the caller and the copied first body must admit outlining.
-The first body must be short, straight-line and read-only, including its
-direct callees. The private helper copies the first body
-and tail-calls the second entry with the original operands, preserving
-traps, live effects and handler continuations. Explicit caller policies
-and helper costs limit site selection. The host validates the finished
+second call. The caller must explicitly admit outlining. The first
+entry must satisfy the packaging policy, with unannotated runtime
+entries using the packager's default. The private helper copies the
+short first body, shifting its parameters and locals past the arguments
+reserved for the second call. The body can include void conditionals
+and ordinary direct calls to unprotected entries. These calls keep
+their original order, effects and exception behavior. Early exits and
+handler scopes preclude copying. The helper normally tail-calls the
+second entry with the original operands and handler continuation.
+
+If a scalar unary operation, null test or discard consumes the single
+result of the second entry, a longer candidate can include that operation.
+Both bodies must then permit copying. The helper gives each body its own
+local slots and stores the first result in a fresh slot for the final
+parameter of the second body. The second body sees its original arguments
+and default local values. This keeps the original call depth during
+nested calls. The two candidates compete for overlapping sites under
+the same cost and work limits. The host validates the finished
 Wasm module before packaging. The Node core embedded in the WASI REPL uses
 the same image.
 
@@ -2028,9 +2070,10 @@ and relocates direct calls and tail calls. Exports, table entries, and
 targets of function references retain the indices used by snapshot
 restoration.
 At packaging SPACE 3, the compact layout assigns short indices to
-frequently accessed private globals in import-free cores. It moves
-complete definitions and relocates all reads and writes while keeping
-exported global slots fixed. The layout requires independent initializers
+frequently accessed globals in import-free cores. It counts every read,
+write and exported alias, moves complete definitions and relocates all
+three kinds of reference. Aliases still expose the same global object.
+The layout requires independent initializers
 and a complete scan of sections and instructions that can reference globals.
 If the scan cannot establish which slots are observable, those indices
 stay fixed. In validated bodies, the structural scanner can step over
@@ -2039,14 +2082,30 @@ and lane operands. This keeps later calls, global accesses and branches
 visible to relocation and control-flow analysis. Passes that need stack
 effects leave a body alone when it contains an unmodeled instruction.
 
-Before layout changes function indices, a straight-line pass keeps a
-saved local value on the stack
-when the intervening instructions use only operands they push themselves.
+Before layout changes function indices, a bounded search keeps a saved
+local value on the stack when intervening instructions use only operands
+they push themselves.
 It removes the matching read and preserves the original assignment,
-including when a call throws and its handler reads the local. Control
-boundaries and writes to the local end the search.
-It runs at packaging SPACE 3 and honors recorded function policies, applying
-only when SPACE is 3 and SPEED is lower.
+including when a call throws and its handler reads the local. A complete
+nested control frame can intervene if its inputs sit above the saved value.
+Any write to that local, even in a nested arm, ends the search. Matching
+inner stores first permits nested pairs while excluding crossing pairs
+that would change operand order.
+The search runs before outlining and again after control-flow cleanup
+exposes more balanced regions. At packaging SPACE 3 it honors recorded
+function policies, applying only when SPACE is 3 and SPEED is lower.
+
+During cleanup, the packager uses control-flow liveness after each
+search to remove a =local.tee= whose assignment cannot reach a read.
+Its operand remains on the stack. The analysis accounts for loop backedges and
+conservatively treats locals as live at potential exceptional exits in
+functions with handlers. Explicit null clears and initialization of
+non-nullable references stay in place. A dropped literal or local or
+global read can disappear when no intervening operation needs it.
+At packaging SPACE 3, a change in control flow or local usage allows
+one further round of control-flow cleanup, stack retention and dead
+assignment removal. A final search after merging stores keeps their
+assignments intact because a merged result can hide a null clear.
 
 The same policy admits constant pooling in stripped import-free cores.
 Repeated Wasm numeric and i31 reference constants can share a private
@@ -2070,28 +2129,81 @@ sites. Private helpers preserve result types and nullability and keep
 the original order of checks, traps and mutable field reads.
 
 Stripped import-free images also share repeated calls whose trailing
-operands use identical constants, references or global reads. A typed helper
+operands use identical constants, references or global reads. Each
+operand can include a chain of unary GC reads, checks and conversions.
+A typed helper
 takes the remaining operands, evaluates the shared suffix in its original
 order and tail-calls the original entry. The caller keeps
 its ordinary or tail call, and the target retains its result signature.
 Discovery respects the calling function's outlining policy and excludes
-protected entries. The pass charges the helper and its signature against
-the savings at its call sites.
+protected entries. The packager searches for shared call suffixes before
+and after cleanup, each time with bounded work and helper counts. The
+second search can see newly adjacent operands. Both searches use the
+original policy vector, excluding helpers added during packaging as
+callers and targets. Both the GC and call-suffix passes charge the helper
+body and its actual type-index width against the savings at its call
+sites. They charge for a signature only when neither the linked module
+nor an already selected helper supplies it. The packager checks section
+growth against the size of the complete rewritten module.
 
 The compact pipeline combines an adjacent local null test, branch, and
 reread into a null branch that carries the reference on fallthrough.
 The branch depth and local assignment are preserved.
-The host validates fallthrough simplifications with the original scopes
-in place. It then removes unused void wrappers and merges adjacent
-blocks with matching signatures, adjusting branch and catch depths.
+The host validates each changed module independently, keeping the last
+accepted module when validation fails. In each round it checks fallthrough
+simplifications with the original scopes in place. It then removes
+untargeted blocks and loops, leaving their
+parameters and results on the stack. A block ending at the exit of a
+block or conditional with the same signature can share that exit.
+The host adjusts all affected branch and catch depths.
+When nested result blocks have identical signatures without parameters
+and repeat the same straight-line fallback after a void block, the
+packager can share the outer fallback. It redirects both sets of exits
+when the inner result flows directly to the outer join and both void
+blocks start at the same stack height. It also removes a trailing trap
+in a void block when the preceding void loop ends in an unconditional
+transfer. A branch to the loop restarts it, so no path reaches the trap.
 In eligible bodies, a pair of nested blocks that selects
 between two arms can become a typed Wasm =if= with the original join's
 results. The pass checks stack heights at the condition and arm exits,
 retains branch and catch destinations, and preserves operand evaluation
 order. Unknown stack effects or control paths leave the blocks in place.
 Reconstruction runs before fallthrough simplification can erase explicit
-exits and again after scope removal exposes additional matches. Both
-passes use the original function policies before index layout.
+exits and after scope removal in each cleanup round. All searches use
+the original function policies before index layout.
+
+When either arm of a conditional produces only a null reference and
+the result immediately controls a branch on null, that arm can branch
+directly with the original payload. The other arm keeps its effects and
+null test. For a null false arm the packager complements the predicate
+or tests it for zero. The rewrite requires a parameterless conditional
+whose label has no branch or catch references.
+
+If both arms of an untargeted void conditional end by assigning the
+same local, the conditional can return a value of the local's declared
+type and perform the assignment once after the join. Exits that bypassed
+the assignment still bypass it. Inner joins can supply the common
+assignment to an enclosing conditional.
+
+At packaging SPACE 3, a loop that immediately dispatches on a private
+local can move a straight-line arm to its sole incoming state change.
+The arm must have no fallthrough in either direction and no other
+label references. The packager keeps the initial state and default,
+renumbers constant assignments and removes vacated table entries.
+Every reentry through the loop or an enclosing loop must reset the
+selector. Calls and polls stay in execution order under the same
+handlers. Bounded rounds allow consecutive transfers to collapse.
+
+At the same policy, a parameterless void loop can share a local
+assignment when every transfer to its header ends in a store to the
+same slot followed by an unconditional branch. Each branch carries the
+new value to a common continuation, discarding surplus operands. A
+matching direct call with no arguments or results can precede the
+shared store if it crosses only a constant or no instructions and
+stays within the same exception handlers. The call still runs once
+per taken backedge, before the write. Initial entry and normal exit
+bypass the continuation. Nested loops can share their respective
+stores independently, with branch and catch depths adjusted together.
 
 For an explicit two-arm =if= that tests an inverted integer condition,
 the packager can remove the inversion and exchange the arms. An empty
@@ -3047,6 +3159,15 @@ to Wasmtime and carries the Node compiler image and relay core in separate
 top-level custom sections. The Node launcher validates the enclosing section
 bounds and extracts the core for the selected operation. The complete default
 browser image has a raw budget of 1,474,560 bytes, including its adapter.
+
+The runtime stores static integer tables for character operations,
+function flags, library decoding, HIR and other primitives in a shared
+compressed passive segment. Each table groups its words by byte position,
+least significant first. On both cold start and restoration, initialization
+checks that the required graph is available, then reconstructs these arrays
+before creating packages. The decoder uses private GC storage and leaves
+the library reader's cursor and linear memory untouched. Tables needed
+before initialization remain in global initializers.
 
 Saved images retain reachable state, native code and captures. The default
 runtime keeps its cold-start LOOP and CLOS forms in a final passive Wasm

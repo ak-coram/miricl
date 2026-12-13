@@ -116,7 +116,4 @@
 (define-runtime-section time-runtime-wat ()
   #@(type $host-service-type (func (param i32 f64) (result f64)))
   #@(table $host-services (export "host-services") 1 1 funcref)
-  #@(global $calendar-months (ref $digits) (array.new_fixed $digits 13
-    (i32.const 0) (i32.const 31) (i32.const 59) (i32.const 90) (i32.const 120) (i32.const 151)
-    (i32.const 181) (i32.const 212) (i32.const 243) (i32.const 273) (i32.const 304) (i32.const 334) (i32.const 365)))
   ($host-service) ($host-service-object) ($calendar-part-cl) ($calendar-part) ($calendar-year-days-cl) ($calendar-year-days) ($calendar-month-days-cl) ($calendar-month-days) ($calendar-zone-cl) ($calendar-zone) ($calendar-native))

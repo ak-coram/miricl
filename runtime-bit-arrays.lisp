@@ -385,9 +385,7 @@
   #@(local.get $result))
 
 (define-runtime-section bit-array-runtime-wat ()
-  #@(global $bit-array-opcodes (ref $digits)
-    (array.new_fixed $digits ,(length *bit-array-functions*)
-      ,@(loop for (name . opcode) in *bit-array-functions* collect `(i32.const ,opcode))))
+  (runtime-word-table '$bit-array-opcodes (mapcar #'cdr *bit-array-functions*))
   ($packed-word32-get) ($packed-word32-set)
   ($bit-array-extent) ($bit-array-same-shape) ($bit-array-location)
   ($bit-read-word) ($bit-write-word) ($bit-region-overlap) ($bit-region-snapshot)

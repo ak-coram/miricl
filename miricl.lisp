@@ -124,57 +124,75 @@
 (defparameter *interpreter-wasm-compact* nil)
 (defparameter *interpreter-native-compiler-wasm* nil)
 (defparameter *interpreter-only-wasm* nil)
-(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p policies)
-  (flet ((admit (candidate)
-           (unless (eq candidate bytes)
-             (handler-case
-                 (progn (native-link-validate engine candidate) (setf bytes candidate))
-               (miricl-compiler::compiler-input-error () nil)))))
-    ;; Admit fallthrough with its original frames. Removing the frames
-    ;; first can make a previously rejected operand stack validate with
-    ;; a different result. Each stage falls back independently.
-    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-terminal-branches))
-    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-untargeted-scopes))
-    ;; Scope removal exposes more two-arm branches. Recheck before index
-    ;; layout can move a function away from its policy slot.
-    (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies))
-    (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-invert-ifs))
+(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p policies
+                             &aux (eligible-p
+                                    (when policies
+                                      (lambda (index &optional size)
+                                        (declare (ignore size))
+                                        (miricl-compiler::module-packaging-policy policies index)))))
+  (labels ((admit (candidate)
+             (unless (eq candidate bytes)
+               (handler-case
+                   (progn (native-link-validate engine candidate) (setf bytes candidate))
+                 (miricl-compiler::compiler-input-error () nil))))
+           (rewrite (pass &optional guard)
+             (admit (miricl-compiler::rewrite-linked-wasm-control bytes pass guard)))
+           (outline (&optional call-policies)
+             (multiple-value-bind (candidate first-new)
+                 (miricl-compiler::module-outline-linked-sites bytes eligible-p call-policies)
+               (when (admit candidate)
+                 (setf first-helper (or first-helper first-new)))))
+           (retain ()
+             (rewrite #'miricl-compiler::module-retain-local-values eligible-p))
+           (control ()
+             ;; Validate fallthrough with its frames still in place. Removing
+             ;; them first can admit a different result on the operand stack.
+             (rewrite #'miricl-compiler::module-terminal-branches)
+             (rewrite #'miricl-compiler::module-untargeted-scopes)
+             (rewrite #'miricl-compiler::module-fold-result-blocks)
+             (rewrite #'miricl-compiler::module-remove-loop-traps)
+             (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies))
+             (rewrite #'miricl-compiler::module-invert-ifs)
+             (rewrite #'miricl-compiler::module-null-branches eligible-p)))
+    (when (and compact-storage-p policies)
+      (retain)
+      (admit (miricl-compiler::module-pool-constants bytes eligible-p))
+      (outline)
+      (outline policies)
+      ;; Capture joins before fallthrough simplification removes explicit exits.
+      (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+    ;; New conditionals and shorter local lifetimes expose further matches.
+    ;; Allow one more round in eligible images, before function index layout.
+    (loop repeat (if (and compact-storage-p policies) 2 1)
+          for before = bytes do
+      (control)
+      (when compact-storage-p
+        (retain)
+        (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+                 #'miricl-compiler::module-remove-dead-tees)))
+      (when (eq before bytes) (return)))
     (when compact-storage-p
-      (admit (miricl-compiler::rewrite-linked-wasm-control bytes #'miricl-compiler::module-compact-locals))))
+      ;; Joined stores can hide explicit null clears behind a result block.
+      ;; Retain their values on the stack but never remove these assignments.
+      (rewrite #'miricl-compiler::module-merge-local-sets eligible-p)
+      (rewrite #'miricl-compiler::module-thread-states eligible-p)
+      (rewrite #'miricl-compiler::module-loop-stores eligible-p)
+      (when policies (retain))
+      (rewrite #'miricl-compiler::module-compact-locals)
+      ;; Newly adjacent operands can share another call suffix. The original
+      ;; policy vector excludes appended helpers as both callers and targets.
+      (when policies (outline policies))))
   (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
                    :layout-globals compact-storage-p)))
     (unless (eq bytes compact) (native-link-validate engine compact))
     compact))
 
 (defun compact-packaged-runtime-code (engine raw first-helper &key (space 3))
-  (let ((stripped (wasm-without-debug-names raw)))
-    (unless (= space 3)
-      (return-from compact-packaged-runtime-code
-        (compact-runtime-code engine stripped first-helper)))
-    (let* ((policies (miricl-compiler::linked-module-function-policies raw))
-           (eligible-p (when policies
-                         (lambda (index &optional size)
-                           (declare (ignore size))
-                           (miricl-compiler::module-packaging-policy policies index)))))
-      (flet ((admit (candidate)
-               (unless (eq candidate stripped)
-                 (handler-case
-                     (progn (native-link-validate engine candidate) (setf stripped candidate) t)
-                   (miricl-compiler::compiler-input-error () nil)))))
-        (admit (miricl-compiler::rewrite-linked-wasm-control stripped
-                 #'miricl-compiler::module-retain-local-values eligible-p))
-        (admit (miricl-compiler::module-pool-constants stripped eligible-p))
-        (flet ((outline (eligible &optional call-policies)
-                 (multiple-value-bind (candidate first-new)
-                     (miricl-compiler::module-outline-linked-sites stripped eligible call-policies)
-                   (when (admit candidate)
-                     (setf first-helper (or first-helper first-new))))))
-          (outline eligible-p)
-          (when policies (outline eligible-p policies)))
-        ;; Capture joins before fallthrough simplification removes their
-        ;; explicit exits. The later pass sees newly adjacent blocks.
-        (admit (miricl-compiler::module-reconstruct-linked-ifs stripped policies)))
-      (compact-runtime-code engine stripped first-helper :compact-storage-p t :policies policies))))
+  (let ((storage-p (= space 3)))
+    (compact-runtime-code engine (wasm-without-debug-names raw) first-helper
+                          :compact-storage-p storage-p
+                          :policies (when storage-p
+                                      (miricl-compiler::linked-module-function-policies raw)))))
 
 (defun compact-outlined-runtime-code (engine outlined first-helper)
   (let ((compact (compact-packaged-runtime-code engine outlined first-helper)))

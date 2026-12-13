@@ -756,12 +756,11 @@
   #@(global $hir-cache-keys (ref $objects) (array.new_default $objects (i32.const 64)))
   #@(global $hir-cache-maps (ref $objects) (array.new_default $objects (i32.const 64)))
   #@(global $hir-decoder-words (mut (ref null $digits)) (array.new_default $digits (i32.const 16)))
-  #@(global $hir-operation-shapes (ref $digits)
-    (array.new_fixed $digits ,(length miricl-compiler::*hir-code-operations*)
-      ,@(loop for spec across miricl-compiler::*hir-code-operations* collect
-        `(i32.const ,(+ (if (eql (second spec) (third spec)) (second spec) 255)
-                       (if (fifth spec) 256 0) (* 512 (fourth spec))
-                       (* 2048 (second spec)) (* 32768 (if (third spec) (1+ (third spec)) 0)))))))
+  (runtime-word-table '$hir-operation-shapes
+    (loop for spec across miricl-compiler::*hir-code-operations* collect
+      (+ (if (eql (second spec) (third spec)) (second spec) 255)
+         (if (fifth spec) 256 0) (* 512 (fourth spec))
+         (* 2048 (second spec)) (* 32768 (if (third spec) (1+ (third spec)) 0)))))
   ($hir-invalid) ($hir-lisp-value) ($hir-context) ($hir-values) ($hir-input-list) ($hir-capture-vector) ($hir-word)
   ($hir-read-instruction) ($hir-cached-block) ($hir-read-instruction-primitive)
   ($hir-unpack-blocks)

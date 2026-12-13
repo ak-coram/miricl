@@ -77,6 +77,63 @@
                                 "--ignore-submodules=none")))
         (string-right-trim '(#\Return #\Newline) (git "rev-parse" "--verify" "HEAD"))))))
 
+(define-runtime-function $fill-word-table
+    (($data (ref $bootstrap-names)) ($offset i32) ($table :digits)) ()
+  (:locals ($shift i32) ($index i32))
+  ;; Each fresh array starts at zero. Merge one byte plane at a time,
+  ;; preserving bit 31 for both signed case deltas and unsigned flags.
+  #@(loop $plane
+    (local.set $index (i32.const 0))
+    (block $done (loop $word
+      (br_if $done (i32.eq (local.get $index) (array.len (local.get $table))))
+      (array.set $digits (local.get $table) (local.get $index)
+        (i32.or (array.get $digits (local.get $table) (local.get $index))
+          (i32.shl (array.get_u $bootstrap-names (local.get $data) (local.get $offset))
+                   (local.get $shift))))
+      (local.set $offset (i32.add (local.get $offset) (i32.const 1)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $word)))
+    (local.set $shift (i32.add (local.get $shift) (i32.const 8)))
+    (br_if $plane (i32.lt_u (local.get $shift) (i32.const 32)))))
+
+(defun runtime-word-data-wat ()
+  (let* ((bytes (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (calls
+           (loop for (name . values) across *runtime-word-tables*
+                 for offset = (length bytes) do
+             (dotimes (plane 4)
+               (map nil (lambda (value)
+                          (vector-push-extend (ldb (byte 8 (* plane 8)) value) bytes))
+                    values))
+             collect `(call $fill-word-table (local.get $data) (i32.const ,offset) (global.get ,name))))
+         (packed (compress-runtime-library-bytes bytes)))
+    (runtime-wat-sequence
+      #@(data $word-table-data ,(runtime-library-data packed))
+      ($fill-word-table)
+      (runtime-function-definition '$initialize-word-tables
+        (wat-fragment
+          #@(func $initialize-word-tables (local $data (ref $bootstrap-names))
+            (local.set $data (call $unpack-bytes
+              (array.new_data $bootstrap-bytes $word-table-data (i32.const 0) (i32.const ,(length packed)))
+              (i32.const ,(length bytes))))
+            (data.drop $word-table-data)
+            ,@calls))))))
+
+(defun runtime-output-data-wat ()
+  ;; Append the error records after all static printer and string spans.
+  (let ((start (length *runtime-output-bytes*)))
+    (loop for message across *guest-errors*
+          for prefix = (vector-push-extend 0 *runtime-output-bytes*)
+          for size = (append-runtime-text message) do
+      (assert (<= size 255) () "Guest error exceeds 255 UTF-8 bytes: ~S" message)
+      (setf (aref *runtime-output-bytes* prefix) size))
+    (let ((packed (compress-runtime-library-bytes *runtime-output-bytes*)))
+      (runtime-wat-sequence
+        #@(data $output-literal-data ,(runtime-library-data packed))
+        #@(global $output-packed-length i32 (i32.const ,(length packed)))
+        #@(global $output-literal-length i32 (i32.const ,(length *runtime-output-bytes*)))
+        #@(global $guest-error-start i32 (i32.const ,start))))))
+
 (defun interpreter-wat (&key wasi (compiler t))
   (let* ((*include-compiler* compiler) (*source-bootstrap-p* t)
          (*native-compiler-image* (and compiler *native-compiler-image*))
@@ -103,6 +160,7 @@
          (*wat-global-set-hook* #'wat-dynamic-state-set)
         (*runtime-function-definitions*
           (make-array 0 :adjustable t :fill-pointer 0))
+        (*runtime-word-tables* (make-array 0 :adjustable t :fill-pointer 0))
         (miricl-cross::*kernel-shared-workers*
           (when miricl-cross::*kernel-share-helpers* (make-hash-table :test 'equal)))
         (*runtime-output-literals* (make-hash-table :test 'equal))
@@ -189,8 +247,8 @@
       ,@(when wasi (list (wasi-repl-wat)))
       ,($evaluate)
       ,@(when wasi (list (thread-native-wat)))
-      (data $output-literal-data ,(runtime-library-data *runtime-output-bytes*))
-      (global $output-literal-length i32 (i32.const ,(length *runtime-output-bytes*)))
+      ,(runtime-word-data-wat)
+      ,(runtime-output-data-wat)
       ;; Put common runtime functions before the snapshot accessors, so the
       ;; latter do not consume the short indices reserved by this layout.
       ,(runtime-function-layout *runtime-function-definitions*

@@ -836,28 +836,25 @@
           (ref.null eq) (ref.null eq) (ref.null eq)))))))
 
 (define-runtime-section symbol-functions-runtime-wat ()
-  #@(global $standard-function-flags (ref $digits)
-    ,(let ((flags (make-array (ceiling (length *runtime-symbols*) 16) :initial-element 0)))
-       (loop for name in *runtime-symbols* for id from 0 do
-         (let ((bits (logior
-                      (if (and (miricl-compiler::standard-function-name-p name)
-                               (not (eq (miricl-compiler::standard-function-property name :kind)
-                                        :local-function))) 1 0)
-                      (if (miricl-compiler::standard-function-name-p `(setf ,name)) 2 0))))
-           (setf (aref flags (floor id 16))
-             (logior (aref flags (floor id 16)) (ash bits (* 2 (mod id 16)))))))
-       `(array.new_fixed $digits ,(length flags)
-          ,@(loop for word across flags collect `(i32.const ,word)))))
-  #@(global $native-function-flags (ref $digits)
-    ,(let ((flags (make-array (ceiling (length *runtime-symbols*) 8) :initial-element 0)))
-       (loop for names in (list *runtime-functions*
-                               (append '(symbol-value symbol-plist symbol-function fdefinition get macro-function compiler-macro-function gethash svref aref bit sbit row-major-aref elt char schar fill-pointer readtable-case) *list-accessors*) *runtime-special-operators* *runtime-macros*)
-             for bit in '(1 2 4 8) do
-         (dolist (name names)
-           (let ((id (runtime-symbol-id name)))
-             (setf (aref flags (floor id 8))
-               (logior (aref flags (floor id 8)) (ash bit (* 4 (mod id 8))))))))
-       `(array.new_fixed $digits ,(length flags) ,@(loop for word across flags collect `(i32.const ,word)))))
+  (let ((flags (make-array (ceiling (length *runtime-symbols*) 16) :initial-element 0)))
+    (loop for name in *runtime-symbols* for id from 0 do
+      (let ((bits (logior
+                   (if (and (miricl-compiler::standard-function-name-p name)
+                            (not (eq (miricl-compiler::standard-function-property name :kind)
+                                     :local-function))) 1 0)
+                   (if (miricl-compiler::standard-function-name-p `(setf ,name)) 2 0))))
+        (setf (aref flags (floor id 16))
+          (logior (aref flags (floor id 16)) (ash bits (* 2 (mod id 16)))))))
+    (runtime-word-table '$standard-function-flags flags))
+  (let ((flags (make-array (ceiling (length *runtime-symbols*) 8) :initial-element 0)))
+    (loop for names in (list *runtime-functions*
+                            (append '(symbol-value symbol-plist symbol-function fdefinition get macro-function compiler-macro-function gethash svref aref bit sbit row-major-aref elt char schar fill-pointer readtable-case) *list-accessors*) *runtime-special-operators* *runtime-macros*)
+          for bit in '(1 2 4 8) do
+      (dolist (name names)
+        (let ((id (runtime-symbol-id name)))
+          (setf (aref flags (floor id 8))
+            (logior (aref flags (floor id 8)) (ash bit (* 4 (mod id 8))))))))
+    (runtime-word-table '$native-function-flags flags))
   #@(global $value-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   ($global-binding) ($register-global-binding)
   #@(global $function-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
