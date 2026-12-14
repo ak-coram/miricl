@@ -252,6 +252,161 @@ just build-asdf
 just test
 #+end_src
 
+** JavaScript interop
+
+The =MIRICL-JS= package has the nickname =JS=. Try these forms in the
+browser or Node.js REPL. Use =(js:available-p)= to check for a
+JavaScript host. The standalone Wasmtime REPL returns =NIL= and
+signals =js:javascript-unavailable= on JavaScript calls.
+
+*** Call JavaScript from Lisp
+
+#+begin_src lisp
+(let ((url (js:new (js:global "URL") "https://example.org/")))
+  (setf (js:property url "pathname") "/hello")
+  (js:from-js (js:invoke url "toString")))
+;; => "https://example.org/hello"
+#+end_src
+
+Use =(js:global)= for =globalThis= or pass a name to look up a global.
+=js:property= reads a field or array index and works with =setf=.
+=js:new= calls a constructor. =js:invoke= calls a method with its object
+as ~this~. For a function you already have, use =(js:call fn arg)= or
+=(js:call-with-this fn receiver arg)=.
+
+*** Lisp to JavaScript
+
+Ordinary calls, property writes, array elements and callback results
+convert automatically. Use =js:to-js= to get a wrapped JavaScript value
+explicitly.
+
+| Lisp input                     | JavaScript value                    |
+|--------------------------------+-------------------------------------|
+| =T=, =NIL=                     | =true=, =false=                     |
+| =js:+null+=, =js:+undefined+=  | =null=, =undefined=                 |
+| String                         | String                              |
+| Integer from −(2⁵³−1) to 2⁵³−1 | Number (exact)                      |
+| Integer outside that range     | BigInt (exact)                      |
+| Ratio or float                 | Number (may round)                  |
+| Wrapped =js:value=             | Original value, preserving identity |
+
+Other Lisp objects have no automatic conversion. Use =js:array= for
+sequences and =js:callback= for functions as shown below.
+
+*** JavaScript to Lisp
+
+Property reads, ordinary call results and callback arguments arrive
+wrapped. Use =js:valuep= to test for a wrapper and =js:from-js= to
+convert it. Even a wrapped =false= is true in a Lisp conditional.
+
+| JavaScript input                   | Result of =js:from-js=        |
+|------------------------------------+-------------------------------|
+| =true=, =false=                    | =T=, =NIL=                    |
+| =null=, =undefined=                | =js:+null+=, =js:+undefined+= |
+| Number, including whole numbers    | Double float                  |
+| BigInt                             | Integer                       |
+| String without unpaired surrogates | Lisp string                   |
+| String with an unpaired surrogate  | Stays wrapped                 |
+| Object, array, function or symbol  | Stays wrapped                 |
+
+Use =js:typeof= for the JavaScript type string and =js:strict-equal=
+for JavaScript strict equality.
+
+#+begin_src lisp
+(js:from-js (js:to-js nil))                ; => NIL
+(typep (js:from-js (js:to-js 42)) 'double-float) ; => T
+(js:typeof (js:to-js (expt 2 60)))         ; => "bigint"
+#+end_src
+
+*** Pass arrays and callbacks
+
+Use =js:array= to build a JavaScript array explicitly. For a Lisp list,
+use =(apply #'js:array items)=. A =js:callback= receives wrapped arguments
+and returns its primary Lisp value to JavaScript. Here =map= also passes
+the index and the array, which the callback ignores.
+
+#+begin_src lisp
+(let* ((numbers (js:array 1 2 3))
+       (double (js:callback (lambda (value index array)
+                              (declare (ignore index array))
+                              (* 2 (js:from-js value)))))
+       (result (js:invoke numbers "map" double)))
+  (js:from-js (js:invoke result "join" ", ")))
+;; => "2, 4, 6"
+#+end_src
+
+See the [[file:scripts/todo.html][TODO source]] for DOM events and browser storage.
+
+*** Define typed imports
+
+=js:define-import= defines a Lisp function with argument and result
+conversions. The two strings name the object and its method.
+
+#+begin_src lisp
+(js:define-import round-up ("Math" "ceil") (:number) :i32)
+(round-up 7/2)
+;; => 4
+#+end_src
+
+To expose your own functions, pass an =imports= object to =loadMiricl=.
+
+#+begin_src javascript
+const lisp = await loadMiricl("./miricl.wasm", {
+  imports: {app: {greet: name => `Hello, ${name}!`}}
+});
+#+end_src
+
+#+begin_src lisp
+(js:define-import greet ("app" "greet") (:string) :string)
+(greet "Ada")
+;; => "Hello, Ada!"
+#+end_src
+
+Miricl checks =imports= first, then looks for a global such as =Math=.
+Use an empty object name for =globalThis=. Give one type per argument
+in the parameter list and one result type after it.
+
+| Type              | Lisp argument              | JavaScript receives       | Lisp result          |
+|-------------------+----------------------------+---------------------------+----------------------|
+| =:value=          | Any input listed above     | Ordinary conversion       | Wrapped =js:value=   |
+| =:string=         | String                     | String                    | As with =js:from-js= |
+| =:boolean=        | =T= or =NIL=               | Boolean                   | =T= or =NIL=         |
+| =:number=, =:f64= | Real                       | Finite Number             | Double float         |
+| =:f32=            | Real                       | Number rounded to 32 bits | Single float         |
+| =:i32=            | Integer from −2³¹ to 2³¹−1 | Number                    | Integer              |
+| =:u32=            | Integer from 0 to 2³²−1    | Number                    | Integer              |
+| =:i64=            | Integer from −2⁶³ to 2⁶³−1 | BigInt                    | Integer              |
+| =:bigint=         | Any integer                | BigInt                    | Integer              |
+| =:void=           | Result only                |                           | No Lisp values       |
+
+Arguments can also be wrapped JavaScript values of the required type.
+For typed results, return the corresponding JavaScript type. =:value=
+accepts any JavaScript result and =:void= discards it.
+Integer types accept a BigInt or a safe integer Number in either
+direction and enforce the declared range. Floating-point types convert
+even large Lisp integers to Number, which can lose precision. The
+result must be finite after rounding. Type and range mismatches signal
+=js:javascript-error=.
+
+*** Handle JavaScript errors
+
+Catch JavaScript exceptions with =handler-case= and =js:javascript-error=.
+=js:javascript-error-value= returns the wrapped value JavaScript threw.
+
+#+begin_src lisp
+(handler-case (js:invoke (js:global "JSON") "parse" "{")
+  (js:javascript-error (condition)
+    (js:from-js (js:property (js:javascript-error-value condition) "name"))))
+;; => "SyntaxError"
+#+end_src
+
+*** Weak hash tables
+
+On JavaScript hosts, =js:make-weak-hash-table= accepts =:weakness :key=
+or =:weakness :value=. Use a standard test with its default hash function.
+The usual Lisp hash table operations work on the result.
+=js:hash-table-weakness= returns =:key=, =:value= or =NIL=.
+
 ** Legal
 
 - Released under the GNU Lesser General Public License

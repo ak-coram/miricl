@@ -19,13 +19,24 @@
 (defun foreign-identical-p (a b)
   (and (foreign-value-p a) (foreign-value-p b) (js:strict-equal a b)))
 
+(defun foreign-number (value)
+  ;; JS Number loses the distinction between 7 and 7.0. Prefer integer
+  ;; keys within the safe range, but preserve the sign of negative zero.
+  (cond ((float-special value) value)
+        ((zerop value) (if (minusp (float-sign value)) value 0))
+        ((< -9007199254740992d0 value 9007199254740992d0)
+         (let ((integer (truncate value)))
+           (if (= integer value) integer value)))
+        (t value)))
+
 (defun from-foreign (wrapped)
   (let ((value (js:from-js wrapped)))
     (cond ((null value) :false)
           ((eq value js:+null+) nil)
           ((eq value js:+undefined+) :js-undefined)
-          ;; JS Number always enters as a double. Preserve the JS type of small
-          ;; BigInts too, including a callback argument returned to its caller.
+          ;; The Lisp bridge returns a double for Number and an integer for
+          ;; BigInt. Preserve even small BigInts through callbacks.
+          ((floatp value) (foreign-number value))
           ((integerp value) (make-bigint value))
           ((and (foreign-value-p value) (string= "string" (js:typeof value)))
            (let* ((size (truncate (js:from-js (js:property value "length"))))

@@ -7,7 +7,7 @@ JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/mi
 own page.
 
 Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
-Save the following as =index.html= beside both downloads, serve that directory
+Save the following as =hello.html= beside both downloads, serve that directory
 over HTTP, and open the page. It displays =Hello, world!=.
 
 #+begin_src html
@@ -50,13 +50,37 @@ For Wasmtime 51, download just [[https://ak-coram.github.io/miricl/miriclj/miric
 wasmtime run -W stack-switching=y -S p3=y miriclj-repl.wasm
 #+end_src
 
-* Share the browser worksheet over TCP
+* Develop your own browser app
 
-Download and unpack =application-miriclj= from a successful [[https://github.com/ak-coram/miricl/actions/workflows/CI.yml][CI run]].
-It includes both Clojure images and the worksheet files. For Node.js,
-also put [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] and [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] from =miricl-runtime= in that
-directory. Node uses the Miricl relay while the worksheet evaluates
-Clojure. Run one command from the directory containing =index.html=.
+Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and
+[[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Download [[https://ak-coram.github.io/miricl/miriclj/session.mjs][session.mjs]], [[https://ak-coram.github.io/miricl/miriclj/session.lisp][session.lisp]] and [[https://ak-coram.github.io/miricl/miriclj/wasi-repl.lisp][wasi-repl.lisp]] into
+the same directory. The inline Clojure runs in the page and has direct
+access to the DOM.
+
+#+begin_src html
+<!doctype html>
+<meta charset="utf-8">
+<title>My app</title>
+<h1></h1>
+<script type="text/x-clojure" id="app">
+  (defn greet [name]
+    (set! (.-textContent (.querySelector js/document "h1"))
+          (str "Hello, " name "!")))
+  (greet "world")
+</script>
+<script type="module">
+  import {createSession} from "./session.mjs";
+
+  const readAsset = async name => (await fetch(name)).arrayBuffer();
+  const app = await createSession(readAsset, {
+    development: location.hostname === "127.0.0.1" && location.search === "?dev"
+  });
+  await app.evaluate(document.querySelector("#app").textContent);
+</script>
+#+end_src
+
+For Node.js, download [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] and [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]]. For Wasmtime,
+download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]]. Run one of these commands in the app directory.
 
 #+begin_src sh
 # Node.js
@@ -67,13 +91,16 @@ wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
   --dir .::. miriclj-repl.wasm --dev-server --repl-bridge
 #+end_src
 
-Open the [[http://127.0.0.1:8000/index.html?dev][development worksheet]] and keep it open. The terminal and any
-plain TCP client connected to =127.0.0.1:4005= share the worksheet's
-Vars and current namespace. The bridge does not support nREPL or CIDER.
+Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. Once the heading says =Hello, world!=,
+enter =(greet "Ada")= in the terminal. The heading changes to =Hello, Ada!=
+without a reload. Open [[http://127.0.0.1:8000/index.html][the same page without ?dev]] to run it without
+the REPL connection.
 
 ** Connect Emacs
 
-In your Clojure source buffer, press =M-:= and evaluate this expression.
+The terminal and any plain TCP client on =127.0.0.1:4005= share the
+page's Clojure session. In your Clojure source buffer, press =M-:= and
+evaluate this expression.
 
 #+begin_src emacs-lisp
 (progn
@@ -83,9 +110,8 @@ In your Clojure source buffer, press =M-:= and evaluate this expression.
   (inferior-lisp-mode))
 #+end_src
 
-Return to the source buffer, select =(def greeting "Hello")= and run
-=M-x lisp-eval-region=. Evaluate =(str greeting " from the worksheet!")=
-in the browser. You should see ="Hello from the worksheet!"=.
+Return to the source buffer, select =(greet "Emacs")= and run
+=M-x lisp-eval-region=. The heading changes to =Hello, Emacs!=.
 
 * Run a standalone REPL in Emacs
 
@@ -260,3 +286,125 @@ same =estimate-cable= handler can supply a price through this interface.
 The worksheet example [[file:examples/restarts.clj][Set a missing price or waive the charge]]
 offers both versions of the same sale. Evaluate =(sale-with-conditions)=
 or =(sale-with-try)= and choose a restart for the missing cable price.
+
+* JavaScript interop
+
+Try these ClojureScript-style forms in Node.js or the browser worksheet.
+=(js-available?)= returns =true= on both and =false= in the standalone
+Wasmtime REPL. The worksheet runs in a worker. For DOM access through
+=js/document=, embed miriclj in the page's main thread.
+
+** Call JavaScript from Clojure
+
+Use =js/= to access a global, including a dotted path such as
+=js/Math.PI=. Call a JavaScript function like any other function.
+
+#+begin_src clojure
+(js/Math.max 3 7)
+;; => 7
+
+(let [url (js/URL. "https://example.org/")]
+  (set! (.-pathname url) "/fruit")
+  (.set (.-searchParams url) "name" "pear")
+  (.toString url))
+;; => "https://example.org/fruit?name=pear"
+#+end_src
+
+=(js/URL. s)= is shorthand for =(new js/URL s)=. Read a property with
+=(.-name obj)= and write it with =(set! (.-name obj) value)=.
+Both =(.method obj arg)= and =(. obj method arg)= pass =obj= as the
+JavaScript receiver. Calling a detached function loses that receiver.
+
+** Create objects and arrays
+
+Use =#js= on each object or array you want JavaScript to receive.
+Object keys can be strings or unqualified keywords. Use =aget= and
+=aset= for computed keys or nested paths, and =alength= for array length.
+
+#+begin_src clojure
+(let [cart #js {:items #js ["pear" "plum"]}
+      key "items"]
+  (aset cart key 1 "apple")
+  [(aget cart key 1) (alength (.-items cart))])
+;; => ["apple" 2]
+#+end_src
+
+** Clojure to JavaScript
+
+Arguments, property writes and callback results use these conversions.
+Passing a Clojure collection directly raises an error. Build a JavaScript
+array or object first. Convert keyword values explicitly with =name=.
+
+| Clojure input                          | JavaScript receives          |
+|----------------------------------------+------------------------------|
+| =nil=, =js/undefined=                  | =null=, =undefined=          |
+| =true=, =false=                        | Boolean                      |
+| String or character                    | String                       |
+| Regular integer from −(2⁵³−1) to 2⁵³−1 | Number                       |
+| Integer outside that range             | BigInt                       |
+| Clojure BigInt, including =42N=        | BigInt                       |
+| Ratio or floating-point number         | Number (may round)           |
+| Function or multimethod                | Callable JavaScript function |
+| JavaScript reference                   | Original JavaScript value    |
+
+** JavaScript to Clojure
+
+Property reads, return values and callback arguments convert automatically.
+
+| JavaScript input                  | Clojure receives                        |
+|-----------------------------------+-----------------------------------------|
+| =null=                            | =nil=                                   |
+| =undefined=                       | A distinct value tested by =undefined?= |
+| Boolean or string                 | Boolean or string                       |
+| Safe integer Number, except −0    | Integer                                 |
+| All other Numbers                | Double                                  |
+| BigInt                            | BigInt, even for small values           |
+| Object, array, function or symbol | JavaScript reference                    |
+
+Whole Numbers from −(2⁵³−1) to 2⁵³−1 become integers, even if you
+passed a double such as =7.0=. This keeps integer map keys usable after
+a round trip. Negative zero, fractions, larger magnitudes, infinities
+and NaN stay doubles. Use =double= for floating-point arithmetic.
+
+#+begin_src clojure
+(let [n (js/Number 7)]
+  [(get {7 :hit} n) (/ n 2) (/ (double n) 2)])
+;; => [:hit 7/2 3.5]
+#+end_src
+
+Use ~==~ for numeric comparisons across integer and double values.
+Use =identical?= to check whether two references point to the same
+JavaScript object. Both =null= and =undefined= are false in conditionals
+and satisfy =nil?=. Use =undefined?= to distinguish a missing property
+from one set to =null=.
+
+#+begin_src clojure
+(let [obj #js {:present nil}]
+  [(nil? (.-missing obj))
+   (undefined? (.-missing obj))
+   (undefined? (.-present obj))])
+;; => [true true false]
+#+end_src
+
+** Pass callbacks and catch errors
+
+Pass a function directly. JavaScript's array =map= supplies the element,
+index and array, so the callback needs to accept all three arguments.
+
+#+begin_src clojure
+(let [double (fn [x _ _] (* 2 x))]
+  (.join (.map #js [1 2 3] double) ", "))
+;; => "2, 4, 6"
+#+end_src
+
+Passing the same function again reuses its JavaScript callback. Keep
+the function if you plan to remove an event listener later.
+
+Catch JavaScript exceptions with =catch :default=. Use =ex-cause= to
+inspect the value JavaScript threw.
+
+#+begin_src clojure
+(try (js/JSON.parse "{")
+     (catch :default e (.-name (ex-cause e))))
+;; => "SyntaxError"
+#+end_src
