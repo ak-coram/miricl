@@ -1,8 +1,9 @@
 // Load the native overlay on a fresh compiler image, then restore its live Vars.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {openNodeSession} from '../node.mjs';
 
@@ -10,6 +11,12 @@ const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.
   : new URL('../../build/miriclj/site/', import.meta.url);
 const {size} = await fs.stat(new URL('miriclj-image.wasm.gz', site));
 assert.ok(size < 2 ** 21, `Packaged worksheet is ${size} gzip bytes and must fit below 2 MiB.`);
+const terminal = execFileSync(process.execPath, [fileURLToPath(new URL('repl.mjs', site))], {
+  input: '(def greeting "Hello")\n(missing-call)\n(str greeting\n " from Node!")\n',
+  encoding: 'utf8',
+});
+assert.match(terminal, /Error:.*missing-call/u);
+assert.match(terminal, /"Hello from Node!"/u);
 const bundle = await fs.readFile(new URL('../miriclj.wasm', site));
 const image = await fs.readFile(process.argv[2] ?? new URL('../miricl.wasm', import.meta.url));
 const source = name => fs.readFile(new URL(name, import.meta.url), 'utf8');

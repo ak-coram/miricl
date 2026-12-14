@@ -868,7 +868,7 @@ jobs:
       - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public
-          cp miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
+          cp miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           cp -R game-of-life/build public/game-of-life

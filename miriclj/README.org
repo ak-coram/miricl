@@ -1,4 +1,6 @@
-#+title: Run miriclj in a web page
+#+title: miriclj
+
+* Run miriclj in a web page
 
 The miriclj browser image runs Clojure on MIRICL and includes its matching
 JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/miriclj/][Clojure REPL]] or embed it in your
@@ -32,3 +34,229 @@ over HTTP, and open the page. It displays =Hello, world!=.
 =miriclj:eval-source= reads and runs the Clojure source string. The Clojure
 =println= writes the greeting. The enclosing Lisp form ends with =(values)=
 so the page shows only the printed line.
+
+* Run the terminal REPL
+
+For Node.js 26, save [[https://ak-coram.github.io/miricl/miriclj/repl.mjs][repl.mjs]] and [[https://ak-coram.github.io/miricl/miriclj/wasi-repl.lisp][wasi-repl.lisp]] beside the
+[[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][compressed image]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][loader]] from the web example.
+
+#+begin_src sh
+node repl.mjs
+#+end_src
+
+For Wasmtime 51, download just [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]].
+
+#+begin_src sh
+wasmtime run -W stack-switching=y -S p3=y miriclj-repl.wasm
+#+end_src
+
+* Share the browser worksheet over TCP
+
+Download and unpack =application-miriclj= from a successful [[https://github.com/ak-coram/miricl/actions/workflows/CI.yml][CI run]].
+It includes both Clojure images and the worksheet files. For Node.js,
+also put [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] and [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] from =miricl-runtime= in that
+directory. Node uses the Miricl relay while the worksheet evaluates
+Clojure. Run one command from the directory containing =index.html=.
+
+#+begin_src sh
+# Node.js
+node miricl.js miricl-repl.wasm --dev-server --repl-bridge
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+  --dir .::. miriclj-repl.wasm --dev-server --repl-bridge
+#+end_src
+
+Open the [[http://127.0.0.1:8000/index.html?dev][development worksheet]] and keep it open. The terminal and any
+plain TCP client connected to =127.0.0.1:4005= share the worksheet's
+Vars and current namespace. The bridge does not support nREPL or CIDER.
+
+** Connect Emacs
+
+In your Clojure source buffer, press =M-:= and evaluate this expression.
+
+#+begin_src emacs-lisp
+(progn
+  (require 'inf-lisp)
+  (setq-local inferior-lisp-buffer "*miriclj*")
+  (pop-to-buffer (make-comint "miriclj" '("127.0.0.1" . 4005)))
+  (inferior-lisp-mode))
+#+end_src
+
+Return to the source buffer, select =(def greeting "Hello")= and run
+=M-x lisp-eval-region=. Evaluate =(str greeting " from the worksheet!")=
+in the browser. You should see ="Hello from the worksheet!"=.
+
+* Run a standalone REPL in Emacs
+
+To work without a browser or TCP server, put the terminal files in your
+source buffer's working directory. Use the same Emacs expression above
+with the =pop-to-buffer= line replaced by one of these calls.
+
+#+begin_src emacs-lisp
+;; Node.js
+(pop-to-buffer (make-comint "miriclj" "node" nil "repl.mjs"))
+
+;; Wasmtime
+(pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"
+                            "-S" "p3=y" "miriclj-repl.wasm"))
+#+end_src
+
+* Build and package Clojure code
+
+The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miricl/actions][MIRICL CI]] includes the
+Clojure overlay for =miricl.wasm= and the standalone =miriclj-repl.wasm=
+WASI command.
+
+Run the build commands from the repository root.
+
+To package Clojure source with the browser and WASI images, pass the
+files in load order.
+
+#+begin_src sh
+just build-miriclj --direct-linking=all --source src/price.clj --source src/shop.clj
+#+end_src
+
+The build compiles core first, then compiles the supplied files together.
+=--direct-linking=core= enables direct linking for callers compiled in
+=clojure.core= and is the build default. =all= enables it in every
+namespace, including for calls to functions defined earlier in the supplied
+files. =off= selects live Var dispatch for ordinary calls. Namespace
+metadata overrides this build default, and an
+explicit =*compiler-options*= entry takes precedence over both. The build
+flag applies to the packaged sources. Subsequent REPL submissions use
+the default for their current namespace.
+
+In a MIRICL compiler image with the miriclj overlay loaded, load
+=miriclj/load-core.lisp= to compile a library independently. Supply
+pathnames visible to that image.
+
+#+begin_src lisp
+(miriclj:compile-library '("/price.clj" "/shop.clj") "/shop-hir.wasm"
+                         :native "/shop-native.wasm" :direct-linking t)
+#+end_src
+
+The Lisp API accepts =:core=, =t= and =nil= for =:direct-linking=. Omit
+=:native= for portable output alone. Compilation executes top-level
+forms in source order so later files can use earlier macros. Each FASL
+replays the initializers when loaded onto a matching miriclj image.
+MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
+is currently unsupported.
+
+* Direct linking
+
+In miriclj, direct linking defaults to enabled for code compiled in
+=clojure.core=. In other namespaces, ordinary named calls read the current
+root of the resolved Var. Dynamic references also check active bindings.
+
+As in JVM Clojure, some core functions inline at specific arities regardless
+of direct linking. For example, =(with-redefs [clojure.core/inc dec]
+[(inc 4) (#'inc 4)])= returns =[5 3]=. Two-argument calls to =<= inline,
+while three-argument calls follow the ordinary linking policy.
+
+The =:direct-linking= entry in =*compiler-options*= controls compilation.
+For example, =(binding [*compiler-options* {:direct-linking true}]
+  (eval '(fn [xs] (first xs))))= compiles a caller that retains the selected
+definition of =first=. Direct linking applies to eligible named functions
+in any namespace. Vars marked =^:dynamic= or =^:redef= keep live dispatch.
+Explicit Var calls such as =(#'clojure.core/inc x)= and value reads such
+as passing =inc= to =map= also observe the current binding.
+
+To opt one namespace into direct linking, put the metadata on its name.
+
+#+begin_src clojure
+(ns ^:miriclj/direct-linking billing.core)
+#+end_src
+
+This setting applies to calls compiled in =billing.core=, including later
+REPL submissions there. Use =(ns ^{:miriclj/direct-linking false} billing.core)=
+for live calls. An explicit =:direct-linking= entry in =*compiler-options*=
+takes precedence over the namespace setting.
+
+* Debugging and disassembly
+
+In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
+and re-evaluate its definition to inspect it if an error reaches the
+debugger. You can also mark a single expression, or use =(ns ^:miriclj/debug billing.core)=
+to enable it for subsequent definitions in that namespace. Set
+=^{:miriclj/debug false}= on a definition or expression to opt out.
+At a stop, select a Clojure frame and enter an expression such as
+=(get prices sku)= to evaluate it with that frame's locals and namespace.
+
+The miriclj extension =clojure.core/disassemble= prints MIRICL's
+disassembly for every arity of a Clojure function. Ordinary native code,
+including the packaged Clojure core, inherits MIRICL's DEBUG policy.
+At the default DEBUG 1 a native function can report module information
+without retaining an instruction listing. Add =^:miriclj/native-disassembly=
+to a function name, expression or namespace to retain a native listing
+at DEBUG 2 or higher. This also applies MIRICL's optimization policy for
+that DEBUG level. Set =^{:miriclj/native-disassembly false}= to return
+to the inherited MIRICL policy. Use =^:miriclj/debug= for HIR stepping.
+Pass a Var, as in
+=(disassemble #'unit-price)=, or pass a closure
+directly. An argument count, as in =(disassemble unit-price 2)=,
+selects the worker a call with that many arguments would run. A heading
+such as =Arity 2+= identifies a variadic worker. Built-in functions backed
+by a single Common Lisp entry support the one-argument form. The listing
+uses the current =*out*= and the function returns =nil=, so
+=(with-out-str (disassemble unit-price))= captures the text.
+
+* Conditions and restarts
+
+In miriclj, an operation can offer a Common Lisp restart and leave the
+recovery decision to its caller. Here the price lookup offers to use a
+replacement price. The caller supplies one for a cable and continues
+calculating the order total.
+
+#+begin_src clojure
+(defn unit-price [prices sku]
+  (or (get prices sku)
+      (restart-case (error (ex-info "Missing unit price" {:sku sku}))
+        (:use-price [price] price))))
+
+(defn estimate-cable [problem]
+  (when (= :cable (:sku (ex-data problem)))
+    (when-let [restart (find-restart :use-price problem)]
+      (invoke-restart restart 4))))
+
+(handler-bind [ExceptionInfo estimate-cable]
+  (* 3 (unit-price {} :cable)))
+;; => 12
+#+end_src
+
+The handler receives the condition while the lookup is still active.
+Returning from a handler lets the next matching handler run. Use =signal=
+for a notification that returns =nil= if all handlers decline. Use =error=
+when recovery requires a transfer of control. An unhandled error enters
+the debugger, where the worksheet accepts restart arguments as a Clojure
+vector.
+
+=handler-bind= accepts Clojure exception classes and Common Lisp condition
+types such as =cl/warning= and =cl/condition=. =(compute-restarts problem)=
+returns the applicable restart objects. =restart-name= gives the name of
+a restart, and =invoke-restart= accepts either the object or its keyword.
+The keywords =:abort=, =:continue=, =:muffle-warning=, =:store-value= and
+=:use-value= name the standard Common Lisp restarts. Application restart
+keywords can be namespace-qualified, such as =:billing/use-price=.
+
+Clojure's =throw= and =try= use the same condition system. In a =try=,
+the first matching =catch= unwinds before its body runs, and =finally=
+runs as control leaves the =try=. The =handle= and =restart= clauses are
+also available inside =try=. A =handle= runs at the signaling site, and
+matching =handle= and =catch= clauses are considered in source order. The
+same =estimate-cable= handler can supply a price through this interface.
+
+#+begin_src clojure
+(defn unit-price-with-try [prices sku]
+  (or (get prices sku)
+      (try (throw (ex-info "Missing unit price" {:sku sku}))
+        (restart :use-price [price] price))))
+
+(try (* 3 (unit-price-with-try {} :cable))
+  (handle ExceptionInfo problem (estimate-cable problem)))
+;; => 12
+#+end_src
+
+The worksheet example [[file:examples/restarts.clj][Set a missing price or waive the charge]]
+offers both versions of the same sale. Evaluate =(sale-with-conditions)=
+or =(sale-with-try)= and choose a restart for the missing cable price.

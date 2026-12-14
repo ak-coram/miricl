@@ -98,6 +98,7 @@ const shared = ['repl-debugger.mjs', 'miricl-loader.mjs'];
 const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];
 await Promise.all([
   ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),
+  fs.copyFile(path.join(app, 'repl.mjs'), path.join(site, 'repl.mjs')),
   ...shared.map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
   ...worksheet.map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(site, name))),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(site, 'LICENSE')),

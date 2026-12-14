@@ -19,8 +19,21 @@
 
 Miricl is a Common Lisp implementation for browsers, Node.js and
 Wasmtime, with an interactive interpreter, a self-hosted native Wasm
-compiler, and a whole-program optimizer. Try the [[https://ak-coram.github.io/miricl/][browser REPL]], [[https://ak-coram.github.io/miricl/game-of-life/][Game of
-Life]], [[https://ak-coram.github.io/miricl/maxima/][Maxima]], [[https://ak-coram.github.io/miricl/fricas/][FriCAS]], [[https://ak-coram.github.io/miricl/acl2/][ACL2]], [[https://ak-coram.github.io/miricl/coalton/][Coalton]], [[https://ak-coram.github.io/miricl/clysm/][Clysm]], [[https://ak-coram.github.io/miricl/miriclj/][miriclj Clojure REPL]], [[https://ak-coram.github.io/miricl/mcclim/][McCLIM demonstrations]], [[https://ak-coram.github.io/miricl/lem/][LEM Lisp editor]] or the [[https://ak-coram.github.io/miricl/ironclad/][Ironclad benchmarks]].
+compiler, and a whole-program optimizer. Try the [[https://ak-coram.github.io/miricl/][browser REPL]] or one
+of these applications.
+
+- [[https://ak-coram.github.io/miricl/todo.html][TODO]] (uses the interpreter)
+- [[https://ak-coram.github.io/miricl/game-of-life/][Game of Life]] (bundles a compiled ASDF application that uses FSet)
+- [[https://ak-coram.github.io/miricl/acl2/][ACL2]]
+- [[https://ak-coram.github.io/miricl/clysm/][Clysm]]
+- [[https://ak-coram.github.io/miricl/coalton/][Coalton]]
+- [[https://ak-coram.github.io/miricl/fricas/][FriCAS]]
+- [[https://ak-coram.github.io/miricl/ironclad/][Ironclad benchmarks]]
+- [[https://ak-coram.github.io/miricl/lem/][LEM Lisp editor]]
+- [[https://ak-coram.github.io/miricl/maxima/][Maxima]]
+- [[https://ak-coram.github.io/miricl/mcclim/][McCLIM demonstrations]]
+- [[https://ak-coram.github.io/miricl/miriclj/][miriclj Clojure REPL]] ([[file:miriclj/README.org][README]])
+
 [[https://ak-coram.github.io/miricl/compiler-statistics.html][Compiler and prover statistics]] cover the runtime and application builds.
 
 The runtime implements CLOS, conditions and restarts, packages,
@@ -57,412 +70,125 @@ on.
 
 ** Usage
 
-*** Distribution
+*** Start a REPL
 
-The =miricl-runtime= build artifact includes:
+Open the [[https://ak-coram.github.io/miricl/index.html][standalone browser REPL]] or run a terminal REPL locally.
 
-- =miricl-loader.mjs=: small browser/Node loader for the adapter embedded in each image.
-- =miricl.js=: optional Node terminal and development command.
-- =miricl-cold.wasm=: interpreter and source compiler for bootstrap work.
-- =miricl-interpreter.wasm=: interpreter with minimal compilation, without
-  the optimizing Wasm compiler.
-- =miricl.wasm=: import-free interpreter with the size-optimized,
-  bootstrapped native compiler ready at startup, for browsers and Node.
-- =miricl-repl.wasm=: Wasmtime terminal command, with a precompiled compiler
-  and development relay for Node.
-- =miricl-asdf.wasm=: optional ASDF/UIOP library.
-
-The =miriclj-wasm= application artifact from the same CI run includes the
-Clojure overlay for =miricl.wasm= and the standalone =miriclj-repl.wasm=
-WASI command.
-
-In miriclj, direct linking defaults to enabled for code compiled in
-=clojure.core=. In other namespaces, ordinary named calls read the current
-root of the resolved Var. Dynamic references also check active bindings.
-
-As in JVM Clojure, some core functions inline at specific arities regardless
-of direct linking. For example, =(with-redefs [clojure.core/inc dec]
-[(inc 4) (#'inc 4)])= returns =[5 3]=. Two-argument calls to =<= inline,
-while three-argument calls follow the ordinary linking policy.
-
-The =:direct-linking= entry in =*compiler-options*= controls compilation.
-For example, =(binding [*compiler-options* {:direct-linking true}]
-  (eval '(fn [xs] (first xs))))= compiles a caller that retains the selected
-definition of =first=. Direct linking applies to eligible named functions
-in any namespace. Vars marked =^:dynamic= or =^:redef= keep live dispatch.
-Explicit Var calls such as =(#'clojure.core/inc x)= and value reads such
-as passing =inc= to =map= also observe the current binding.
-
-To opt one namespace into direct linking, put the metadata on its name.
-
-#+begin_src clojure
-(ns ^:miriclj/direct-linking billing.core)
-#+end_src
-
-This setting applies to calls compiled in =billing.core=, including later
-REPL submissions there. Use =(ns ^{:miriclj/direct-linking false} billing.core)=
-for live calls. An explicit =:direct-linking= entry in =*compiler-options*=
-takes precedence over the namespace setting.
-
-To package Clojure source with the browser and WASI images, pass the
-files in load order.
-
-#+begin_src sh
-just build-miriclj --direct-linking=all --source src/price.clj --source src/shop.clj
-#+end_src
-
-The build compiles core first, then compiles the supplied files together.
-=--direct-linking=core= enables direct linking for callers compiled in
-=clojure.core= and is the build default. =all= enables it in every
-namespace, including for calls to functions defined earlier in the supplied
-files. =off= selects live Var dispatch for ordinary calls. Namespace
-metadata overrides this build default, and an
-explicit =*compiler-options*= entry takes precedence over both. The build
-flag applies to the packaged sources. Subsequent REPL submissions use
-the default for their current namespace.
-
-In a MIRICL compiler image with the miriclj overlay loaded, load
-=miriclj/load-core.lisp= to compile a library independently. Supply
-pathnames visible to that image.
-
-#+begin_src lisp
-(miriclj:compile-library '("/price.clj" "/shop.clj") "/shop-hir.wasm"
-                         :native "/shop-native.wasm" :direct-linking t)
-#+end_src
-
-The Lisp API accepts =:core=, =t= and =nil= for =:direct-linking=. Omit
-=:native= for portable output alone. Compilation executes top-level
-forms in source order so later files can use earlier macros. Each FASL
-replays the initializers when loaded onto a matching miriclj image.
-MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
-is currently unsupported.
-
-In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
-and re-evaluate its definition to inspect it if an error reaches the
-debugger. You can also mark a single expression, or use =(ns ^:miriclj/debug billing.core)=
-to enable it for subsequent definitions in that namespace. Set
-=^{:miriclj/debug false}= on a definition or expression to opt out.
-At a stop, select a Clojure frame and enter an expression such as
-=(get prices sku)= to evaluate it with that frame's locals and namespace.
-
-The miriclj extension =clojure.core/disassemble= prints MIRICL's
-disassembly for every arity of a Clojure function. Ordinary native code,
-including the packaged Clojure core, inherits MIRICL's DEBUG policy.
-At the default DEBUG 1 a native function can report module information
-without retaining an instruction listing. Add =^:miriclj/native-disassembly=
-to a function name, expression or namespace to retain a native listing
-at DEBUG 2 or higher. This also applies MIRICL's optimization policy for
-that DEBUG level. Set =^{:miriclj/native-disassembly false}= to return
-to the inherited MIRICL policy. Use =^:miriclj/debug= for HIR stepping.
-Pass a Var, as in
-=(disassemble #'unit-price)=, or pass a closure
-directly. An argument count, as in =(disassemble unit-price 2)=,
-selects the worker a call with that many arguments would run. A heading
-such as =Arity 2+= identifies a variadic worker. Built-in functions backed
-by a single Common Lisp entry support the one-argument form. The listing
-uses the current =*out*= and the function returns =nil=, so
-=(with-out-str (disassemble unit-price))= captures the text.
-
-In miriclj, an operation can offer a Common Lisp restart and leave the
-recovery decision to its caller. Here the price lookup offers to use a
-replacement price. The caller supplies one for a cable and continues
-calculating the order total.
-
-#+begin_src clojure
-(defn unit-price [prices sku]
-  (or (get prices sku)
-      (restart-case (error (ex-info "Missing unit price" {:sku sku}))
-        (:use-price [price] price))))
-
-(defn estimate-cable [problem]
-  (when (= :cable (:sku (ex-data problem)))
-    (when-let [restart (find-restart :use-price problem)]
-      (invoke-restart restart 4))))
-
-(handler-bind [ExceptionInfo estimate-cable]
-  (* 3 (unit-price {} :cable)))
-;; => 12
-#+end_src
-
-The handler receives the condition while the lookup is still active.
-Returning from a handler lets the next matching handler run. Use =signal=
-for a notification that returns =nil= if all handlers decline. Use =error=
-when recovery requires a transfer of control. An unhandled error enters
-the debugger, where the worksheet accepts restart arguments as a Clojure
-vector.
-
-=handler-bind= accepts Clojure exception classes and Common Lisp condition
-types such as =cl/warning= and =cl/condition=. =(compute-restarts problem)=
-returns the applicable restart objects. =restart-name= gives the name of
-a restart, and =invoke-restart= accepts either the object or its keyword.
-The keywords =:abort=, =:continue=, =:muffle-warning=, =:store-value= and
-=:use-value= name the standard Common Lisp restarts. Application restart
-keywords can be namespace-qualified, such as =:billing/use-price=.
-
-Clojure's =throw= and =try= use the same condition system. In a =try=,
-the first matching =catch= unwinds before its body runs, and =finally=
-runs as control leaves the =try=. The =handle= and =restart= clauses are
-also available inside =try=. A =handle= runs at the signaling site, and
-matching =handle= and =catch= clauses are considered in source order. The
-same =estimate-cable= handler can supply a price through this interface.
-
-#+begin_src clojure
-(defn unit-price-with-try [prices sku]
-  (or (get prices sku)
-      (try (throw (ex-info "Missing unit price" {:sku sku}))
-        (restart :use-price [price] price))))
-
-(try (* 3 (unit-price-with-try {} :cable))
-  (handle ExceptionInfo problem (estimate-cable problem)))
-;; => 12
-#+end_src
-
-The worksheet example [[file:miriclj/examples/restarts.clj][Set a missing price or waive the charge]]
-offers both versions of the same sale. Evaluate =(sale-with-conditions)=
-or =(sale-with-try)= and choose a restart for the missing cable price.
-
-Each runtime image contains its matching gzip-compressed JavaScript adapter,
-including compiler-free and saved images. A host extracts that adapter and
-instantiates the image. The examples below include the small loader inline, so
-they need only the image and standard host APIs. =miricl-loader.mjs= is also
-available for applications sharing a loader across modules. The full =miricl.js=
-terminal command is optional. Node and Wasmtime commands below work without a
-MIRICL checkout. ASDF is needed for development and bundling.
-
-#+begin_src javascript
-import {readFile} from "node:fs/promises";
-import {gunzipSync} from "node:zlib";
-
-async function loadMiricl(filename, options) {
-  let image = await readFile(filename);
-  if (image[0] === 0x1f && image[1] === 0x8b) image = gunzipSync(image);
-  const sections = WebAssembly.Module.customSections(
-    await WebAssembly.compile(image), "miricl.adapter.gz");
-  if (sections.length !== 1) throw new Error("Expected one embedded MIRICL adapter.");
-  const source = new TextDecoder("utf-8", {fatal: true})
-    .decode(gunzipSync(Buffer.from(sections[0])));
-  const adapter = await import("data:text/javascript," + encodeURIComponent(source));
-  const lisp = await adapter.Miricl.instantiate(image, options);
-  Object.defineProperty(lisp, "adapter", {value: adapter});
-  return lisp;
-}
-
-const lisp = await loadMiricl("./miricl.wasm");
-try {
-  console.log(lisp.evaluate("(+ 1 2)").output);
-} finally {
-  lisp.close();
-}
-#+end_src
-
-=miricl-loader.mjs= exports the same =loadMiricl= operation with additional support
-for image bytes, a =Blob=, a =Response= or a URL, and outer gzip files. The returned interpreter's =adapter= property
-contains its matching adapter exports, including =MiriclError=. For example,
-use =error instanceof lisp.adapter.MiriclError= when inspecting Lisp errors.
-
-*** Building from source
-
-**** Prerequisites
-
-- A host Common Lisp implementation and Quicklisp. The commands below use
-  SBCL and expect Quicklisp at =~/quicklisp/setup.lisp=.
-- The [[https://github.com/bytecodealliance/wasmtime/releases/][Wasmtime C API shared library]], version 51 (CI uses 51.0.1).
-  Install the C API library separately from the Wasmtime CLI. Make
-  =libwasmtime.so=, =libwasmtime.dylib= or =wasmtime.dll= discoverable by
-  your system's library loader; use =LD_LIBRARY_PATH= on Linux,
-  =DYLD_LIBRARY_PATH= on macOS or =PATH= on Windows for a custom location.
-- Git and [[https://just.systems/][just]] for the checkout and build commands.
-- Node.js 26 (used by CI) for the Node REPL and size reports.
-- The Wasmtime 51 CLI and =rlwrap= for the terminal examples below.
-- A browser supporting WasmGC and Wasm exception handling. Async filesystem
-  access and green threads also require JavaScript Promise Integration (JSPI).
-  Browser tests use Chromium (=CHROMIUM= selects the executable).
-- Native stack switching and WASI 0.3 are currently enabled explicitly for
-  the Wasmtime command. The WASI stack-switching adapter does not support ARM yet.
-
-**** Build
-
-Run the following from a terminal:
-
-#+begin_src sh
-git -c core.autocrlf=false clone --recurse-submodules https://github.com/ak-coram/miricl.git
-cd miricl
-just build-asdf
-#+end_src
-
-Keep LF line endings in Lisp sources, including submodules. On Windows,
-CRLF conversion can break multiline =FORMAT= strings in upstream ASDF.
-
-This produces =miricl.wasm=, the import-free interpreter with its compiler
-already compiled to native Wasm; =miricl-cold.wasm=, the cold bootstrap image;
-=miricl-interpreter.wasm=, the smaller compiler-free scripting image;
-and =miricl-repl.wasm=, the WASI 0.3 terminal REPL and development command.
-The terminal artifact also supplies the relay for Node's browser and TCP
-listener modes. The build writes =miricl-loader.mjs=, the optional full
-=miricl.js= command and the optional
-=miricl-asdf.wasm=.
-
-CI caches the complete matching runtime distribution and optional ASDF library
-under an exact compiler/runtime source, adapter, ASDF pin/patch and host tool/
-dependency key. An application-only edit reuses those images. Cache hits verify
-the output digests and raw compiler size budget, regenerate current standalone
-pages from the explicit images, and run the ordinary checks. A miss keeps the
-interpreted guest bootstrap followed by native compiler compilation. Cached
-statistics report reuse without invented current-run compiler counters.
-
-The default =miricl.wasm= avoids first-use compiler bootstrapping. Its
-native compiler and runtime receive the shared size optimizations
-during the build; no external optimizer is required. The complete
-uncompressed image, including its adapter, fits within the
-1,474,560-byte capacity of a 3.5-inch high-density floppy disk.
-Browser application builds also package images as =.gz= files using
-Node's maximum gzip level. The adapter uses native browser
-decompression, so static hosts need no =Content-Encoding=
-configuration.  The same generic instruction and module passes apply
-to native application bundles. Optimization includes constant folding,
-dead-code removal, local simplification and module compaction; it does
-not require application specific compiler rules. Quicklisp loads the
-Lisp dependencies automatically. If your Quicklisp setup file is
-elsewhere, set =QUICKLISP_SETUP= when building:
-
-#+begin_src sh
-QUICKLISP_SETUP=/path/to/quicklisp/setup.lisp just build
-#+end_src
-
-**** Tests
-
-=just test= runs compact soundness, implementation and optimization checks
-against existing build artifacts. Rebuild explicitly with =just build= when
-the runtime or compiler changes. =just test-implementation-wasi= also exercises
-the WASI adapter. Set =MIRICL_BUILD_DIR= to test a separate build directory.
-
-These checks cover compiler input validation and recovery, optimization
-soundness, green threads, Wasm integration and virtual filesystems.
-=just test-optimizations= checks observable compiler capabilities such as deep
-tail calls on Node. WASI cannot load generated code at runtime and is exempt
-from all compiler optimization tests. ANSI
-language conformance stays in =just ansi-full= and =just full-ansi-compiler=;
-application-specific checks keep their separate =test-*= commands.
-
-*** Terminal REPL
-
-Start a local terminal REPL with either command:
+Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] into one directory. With Node.js 26,
+start a REPL there.
 
 #+begin_src sh
 node miricl.js miricl.wasm
+#+end_src
+
+With Wasmtime 51, download just the [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] terminal image.
+The WASI adapter currently requires a non-ARM host.
+
+#+begin_src sh
 wasmtime run -W stack-switching=y -S p3=y miricl-repl.wasm
 #+end_src
 
-These commands evaluate locally and open no network listeners.
+Try =(+ 20 22)=. You should see =42=. Enter =:quit= to exit.
 
-*** A small HTML page
+For all the examples below, you can get the complete =miricl-runtime=
+archive from a successful [[https://github.com/ak-coram/miricl/actions/workflows/CI.yml][CI run]].
 
-Save this as =hello.html= beside the distribution files:
+*** Use the base image in a web page
+
+Download [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] and save this as =index.html= beside the
+loader and [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]].
 
 #+begin_src html
 <!doctype html>
 <meta charset="utf-8">
-<title>Common Lisp hello world</title>
-
-<script type="text/x-common-lisp">
-  (js:invoke (js:global "console") "log" "Hello, world from Common Lisp!")
-</script>
-
+<title>Miricl</title>
+<h1></h1>
 <script type="module">
-  async function loadMiricl(url, options) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Cannot load ${url}: HTTP ${response.status}`);
-    const gunzip = bytes => new Response(new Blob([bytes]).stream()
-      .pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-    let image = new Uint8Array(await response.arrayBuffer());
-    if (image[0] === 0x1f && image[1] === 0x8b) image = new Uint8Array(await gunzip(image));
-    const sections = WebAssembly.Module.customSections(
-      await WebAssembly.compile(image), "miricl.adapter.gz");
-    if (sections.length !== 1) throw new Error("Expected one embedded MIRICL adapter.");
-    const source = new TextDecoder("utf-8", {fatal: true}).decode(await gunzip(sections[0]));
-    const adapter = await import("data:text/javascript," + encodeURIComponent(source));
-    const lisp = await adapter.Miricl.instantiate(image, options);
-    Object.defineProperty(lisp, "adapter", {value: adapter});
-    return lisp;
-  }
+  import {loadMiricl} from "./miricl-loader.mjs";
 
   const lisp = await loadMiricl("./miricl.wasm");
-  for (const script of document.querySelectorAll('script[type="text/x-common-lisp"]')) {
-    lisp.evaluate(script.textContent, {eof: true});
-  }
+  document.querySelector("h1").textContent = lisp.evaluate("(+ 20 22)").output;
 </script>
 #+end_src
 
-The adapter enables JS interop automatically. The loop evaluates every
-=text/x-common-lisp= script in document order, sharing one
-interpreter, so later scripts can use definitions from earlier ones.
-
-Serve the current directory so the browser can load the JavaScript
-module and Wasm file:
+To serve the directory locally, put [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] there and run
+one of these commands.
 
 #+begin_src sh
+# Node.js
 node miricl.js miricl-repl.wasm --dev-server
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+  --dir .::. miricl-repl.wasm --dev-server
 #+end_src
 
-Open [[http://127.0.0.1:8000/hello.html][hello.html]] and check the browser's developer console for =Hello,
-world from Common Lisp!=. This calls the browser's =console.log= from
-Common Lisp via =js:invoke=.
+Open [[http://127.0.0.1:8000/index.html][the page]] in a browser with WasmGC and Wasm exception handling.
+You should see =42=. The server waits for a REPL connection until you
+enable development mode below.
 
-*** Development mode
+The base image includes the native compiler. For lightweight scripting,
+use [[https://ak-coram.github.io/miricl/miricl-interpreter.wasm][miricl-interpreter.wasm]] instead. Both images contain their own
+JavaScript adapter, which the same loader reads in browsers and Node.
 
-Use the inline loader from the preceding =hello.html= example in =dev.html=.
-Enable the development connection when creating its interpreter:
+*** Develop in the browser
+
+Keep the server running. In =index.html=, change the line that loads
+the image and reload the page. Browser file access requires JavaScript
+Promise Integration (JSPI).
 
 #+begin_src javascript
 const lisp = await loadMiricl("./miricl.wasm", {dev: true});
 #+end_src
 
-Start the terminal browser REPL and serve the current directory with
-either Node or Wasmtime. These commands enable HTTP and WebSocket;
-the TCP REPL listener is disabled unless =--repl-bridge= is also supplied:
-
-#+begin_src sh
-node miricl.js miricl-repl.wasm --dev-server
-
-wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
-  --dir .::. miricl-repl.wasm --dev-server
-#+end_src
-
-Open [[http://127.0.0.1:8000/dev.html][dev.html]], then evaluate this in the terminal to show a browser alert:
+The terminal now evaluates Lisp in the page. Save this as =hello.lisp=
+beside =index.html=.
 
 #+begin_src lisp
-(js:invoke (js:global "window") "alert" "Hello, world!")
+(defpackage #:hello (:use #:cl) (:export #:start))
+(in-package #:hello)
+
+(defun start ()
+  (let ((heading (js:invoke (js:global "document") "querySelector" "h1")))
+    (setf (js:property heading "textContent") "Hello from Common Lisp!")))
 #+end_src
 
-The bridge forwards forms to the browser and displays its output; the
-browser selects compilation or interpretation using
-=miricl-compiler:*compile-evaluations*=. The precompiled image
-defaults to native compilation. Connection status appears in the
-terminal. Use =--browser-repl= instead of =--dev-server= if files are
-served elsewhere.  Omit =dev= in production to disable the adapter and
-connection.  Enter =:quit= to stop the host command and detach the
-development adapter.
+Enter these forms in the terminal. The heading changes immediately.
 
-Development mode reads host files through the dev server
-automatically. The served directory appears as =/= to Lisp; =load=,
-=open=, =directory= and file timestamps work through =evaluateAsync=
-and the terminal REPL. Writes and compiled files stay in the
-browser. Use ={dev: {filesystem: false}}= to disable file access, or
-set =filesystem= to the dev server's HTTP URL when serving the webapp
-elsewhere.
+#+begin_src lisp
+(load "/hello.lisp")
+(hello:start)
+#+end_src
 
-Ports default to HTTP 8000, WebSocket 4006 and TCP 4005 (when
-enabled); override them with =--http-port=, =--websocket-port= and
-=--tcp-port=. For a custom WebSocket port, use ={dev: {url:
-"ws://127.0.0.1:PORT/repl"}}=.  Enter =:quit= in the terminal to stop
-the development server, including while waiting for a browser or after
-it disconnects. This also works from the TCP REPL.
+Edit the greeting and run both forms again to see the change without
+reloading the page. Lisp reads the served directory as =/=. Writes stay
+in the browser's virtual filesystem. Enter =:quit= to stop the server.
+
+For an ASDF project with =app/app.asd= under the served directory,
+download [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] into that directory. Load it and your system
+in the same REPL.
+
+#+begin_src lisp
+(load "/miricl-asdf.wasm")
+(asdf:load-asd #P"/app/app.asd")
+(asdf:load-system "app")
+#+end_src
 
 **** Emacs
 
-Add =--repl-bridge= to either command to enable the TCP REPL on
-=127.0.0.1:4005=. Evaluate this in your Lisp source buffer to connect
-directly, keeping the REPL selection buffer-local:
+Restart the development server with =--repl-bridge= to enable the TCP
+REPL, then reload the page with ={dev: true}=.
+
+#+begin_src sh
+# Node.js
+node miricl.js miricl-repl.wasm --dev-server --repl-bridge
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+  --dir .::. miricl-repl.wasm --dev-server --repl-bridge
+#+end_src
+
+In your Lisp source buffer, use =M-:= to evaluate this expression.
 
 #+begin_src emacs-lisp
 (progn
@@ -472,293 +198,59 @@ directly, keeping the REPL selection buffer-local:
   (inferior-lisp-mode))
 #+end_src
 
-This provides an inferior Lisp buffer and source evaluation commands.
-The buffer shows browser connection status and stays connected across
-browser reloads. TCP submissions and responses also appear in the
-terminal. Interrupts and Swank/Slynk are not implemented.
+In the =*miricl*= buffer, run =(load "/hello.lisp")= and then
+=(in-package #:hello)=. Edit the greeting in =hello.lisp= and press
+=C-M-x= inside =start= to send the new definition to the browser.
+Run =(start)= in =*miricl*= to update the heading.
 
-*** ASDF
+*** Build an application
 
-Build the optional ASDF/UIOP library from the pinned upstream Git
-submodule:
+Save this as =hello.asd= beside =hello.lisp= and [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]].
+
+#+begin_src lisp
+(asdf:defsystem "hello" :components ((:file "hello")))
+#+end_src
+
+Run either whole-program build command from that directory.
 
 #+begin_src sh
-just asdf-init
-just build-asdf
+# Node.js
+node miricl.js --optimize hello --native --entry HELLO:START --output app.wasm
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm \
+  --optimize hello --native --entry HELLO:START --output app.wasm
 #+end_src
 
-This applies =patches/asdf/series= to a source copy under
-=build/asdf/source/= and compiles it to =miricl-asdf.wasm=. The
-submodule stays clean; a failed patch stops the build. The
-distribution already includes this optional file; ASDF is not included
-in the base interpreter images.
+Both commands compile the system and its dependencies into a native
+bundle. =--entry= keeps a function available for the application to call.
+Repeat it for additional entry points.
 
-The optional library also installs =MIRICL-PACKAGES:PACKAGE-LOCAL-NICKNAMES=,
-=ADD-PACKAGE-LOCAL-NICKNAME= and =REMOVE-PACKAGE-LOCAL-NICKNAME= and advertises
-=:PACKAGE-LOCAL-NICKNAMES=. The standalone source
-=compatibility/package-local-nicknames.lisp= can be loaded without ASDF.
-Names belong to their owner package and affect =FIND-PACKAGE= and qualified
-reader syntax. Queries return detached alists, including copied name strings.
-Adding an existing name for the same target is harmless; a different target
-signals =PACKAGE-ERROR=. Remove returns whether the name was present. These
-operations accept package designators and string designators for names;
-package designators follow the current package's local lookup rules.
-Native =DEFPACKAGE :LOCAL-NICKNAMES= resolves its targets globally and merges
-nonconflicting mappings after validating all pairs. UIOP =DEFINE-PACKAGE=
-replaces the owner's mappings with its declaration. Global names can be
-shadowed locally; readable symbol printing selects a prefix that resolves to
-the actual home package, or signals =PRINT-NOT-READABLE= if none exists.
-This extension does not provide SBCL's nickname-conflict restarts.
-
-With the application directory served by the dev server and ={dev:
-true}= in the browser, load ASDF and your application's system from
-the terminal:
-
-#+begin_src lisp
-(load "/miricl-asdf.wasm")
-(asdf:load-asd #P"/app/app.asd")
-(asdf:load-system "app")
-#+end_src
-
-Use =asdf:initialize-source-registry= to discover systems under a
-directory.  Host source edits are visible on subsequent loads;
-compiled =.wasm= FASLs stay in memory and can be loaded in another
-interpreter without ASDF. Outside dev mode, supply files explicitly
-with =mountFile=. Run =just test-asdf= to check the port and =just
-test-browser-dev= for browser access through both servers.
-
-**** Production bundles
-
-Select ASDF's monolithic bundle operation to include the system and
-its dependencies in one loadable file:
-
-#+begin_src lisp
-(asdf:defsystem "app"
-  :depends-on ("some-library")
-  :serial t
-  :components ((:file "package") (:file "app"))
-  :build-operation "monolithic-compile-bundle-op"
-  :build-pathname #P"dist/app.wasm")
-
-(asdf:make "app")
-#+end_src
-
-The shipped terminal REPLs can build the system without a browser:
-
-#+begin_src sh
-node miricl.js miricl.wasm --bundle app --output dist/app.wasm
-wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm --bundle app --output dist/app.wasm
-#+end_src
-
-Place =miricl-asdf.wasm= beside the application (or in =runtime/=) and
-optionally provide =systems.lisp= to configure its source registry and
-output translations.  Wasmtime also needs named preopens for directory
-symlinks outside the root.  Builds use a fresh interpreter, write the
-requested FASL, then exit. No entry point is called, and no adapter,
-interpreter or other assets are copied.  ASDF may load earlier
-components while compiling later ones; keep browser side effects in
-startup code or use =eval-when= to control evaluation.
-
-The same Lisp operation is available in a terminal REPL:
-
-#+begin_src lisp
-(miricl-bundle:dump-system "app" :output "dist/app.wasm")
-#+end_src
-
-With =:save nil=, the bundle remains in the interpreter's virtual filesystem;
-=await lisp.readFile("/dist/app.wasm")= retrieves its bytes. The runtime image
-contains its adapter; distribute it with the application bundle and use the
-inline loader above, or the optional shared =miricl-loader.mjs=.
-
-In production, mount and load only the bundle, then start the application:
+To run the bundle, replace the module script contents in =index.html=.
 
 #+begin_src javascript
-const lisp = await loadMiricl(interpreterBytes);
+import {loadMiricl} from "./miricl-loader.mjs";
+
+const lisp = await loadMiricl("./miricl.wasm");
 lisp.mountFile("/app.wasm", await (await fetch("./app.wasm")).arrayBuffer());
-await lisp.evaluateAsync('(load "/app.wasm") (app:start)', {eof: true});
+await lisp.evaluateAsync('(load "/app.wasm") (hello:start)', {eof: true});
 #+end_src
 
-ASDF and source files are not needed at runtime unless the application
-itself uses them. If needed, mount and load =miricl-asdf.wasm=
-explicitly before the application bundle. Bundling does not add
-ASDF/UIOP automatically. Bundles retain interpreter code and load-time
-initialization; they are not standalone executables or whole-program
-optimized Wasm.  Declare and supply non-Lisp resources
-separately. =compile-bundle-op= bundles only one system;
-=monolithic-compile-bundle-op= includes its dependencies.
+Serve =index.html=, =miricl-loader.mjs=, =miricl.wasm= and =app.wasm=
+together. The greeting appears as soon as the page loads.
 
-**** Saved images
+*** Build Miricl from source
 
-=miricl-core:save-image= writes the current Lisp state to a Wasm file in
-the virtual filesystem. Its optional =:toplevel= argument accepts a
-zero-argument function or its symbol. Miricl calls it after restore.
-
-#+begin_src lisp
-(miricl-core:save-image "/app-image.wasm" :toplevel #'app:start)
-#+end_src
-
-Retrieve the image with =await lisp.readFile("/app-image.wasm")= and pass
-its bytes to =loadMiricl= in a browser or in Node. The image
-includes its adapter, runtime, Lisp definitions, data, and virtual files. Host
-imports are supplied when opening the image. Save from a single Lisp
-thread with no live JavaScript values in the saved data.
-
-Snapshots preserve each function's current representation, including compact
-HIR, its debug metadata and shared closure cells. They do not convert source
-functions to HIR. The snapshot object graph preserves identity and cycles;
-octet-valued storage arrays are packed as bytes, and zero or NIL object fields
-are omitted using presence masks. Repeated type and field-mask headers share
-compact descriptors without merging the objects themselves. Object references
-use signed distances from their containing object's ID. Headers also share
-repeated low bits of leading integer fields, preserving complete tag words
-and identity hashes. Wider integers and exact floating-point bits, including
-negative zero, are retained.
-
-**** Compiler
-
-The =miricl-interpreter.wasm= variant performs minimal compilation through
-the shared HIR frontend. =compile= expands macros and resolves
-load-time values; its results satisfy =compiled-function-p= and execute in
-the interpreter. =compile-file= preserves compile-time and load-time phases
-and writes portable FASLs, including literal identities and =make-load-form=
-recipes. File compilation emits executable HIR, with an internal source
-stepping fallback for DEBUG 3. Native FASLs also load normally. The image omits
-optimization, Wasm generation and compiler bootstrap. =disassemble= prints
-HIR instructions, capture names and packed instruction size, including for
-functions loaded from FASLs. Existing source closures keep their lexical
-cells through the compact source compiler; DEBUG 3 retains source stepping.
-Setting =miricl-compiler:*compile-evaluations*= has no effect in this image,
-and block-compilation directives are ignored.
-
-Interpreter-mode ANSI tests use this compiler-free image, including the
-=just ansi= and =just ansi-full= commands. Compiler-mode ANSI tests use
-=miricl.wasm= and verify native compilation separately.
-
-The other runtime images include the compiler, which shares the
-interpreter's Lisp objects:
-
-=miricl-compiler:*compile-evaluations*= selects the default for local
-REPL input, =eval=, and source =load=. It defaults to =nil= in
-=miricl-cold.wasm= and the WASI command, and =t= in
-=miricl.wasm=. A true value compiles expressions and
-function definitions to native Wasm. Literals and environment
-definitions such as =defmacro= and =defclass= retain their interpreter
-handling.  Loading an existing FASL executes its stored code directly.
-Native compilation errors are reported; evaluation does not retry
-execution through the interpreter. To interpret a form explicitly, use
-a dynamic binding:
-
-#+begin_src lisp
-(let ((miricl-compiler:*compile-evaluations* nil))
-  (eval '(some-form)))
-#+end_src
-
-Use =setq= to change the default for subsequent inputs. Enabling it in
-the ordinary image bootstraps the compiler on first
-compilation. Explicit =compile-native= calls work independently of
-this default. Development REPL input follows the browser's setting,
-just like local input.
-
-#+begin_src javascript
-const lisp = await loadMiricl(interpreterBytes);
-lisp.evaluate("(defparameter *f* (miricl-compiler:compile-native '(lambda (x) (+ x 2))))");
-lisp.evaluate('(funcall *f* 40)'); // 42
-#+end_src
-
-The browser image carries compact compiler source; the first
-compilation self-compiles the frontend and emitter once and reuses
-their native functions.  The REPL deliverable includes the
-self-compiled compiler for Node and Wasmtime.  Development REPL
-expressions and =defun= bodies compile in the browser when its
-evaluation policy is enabled, preserving its macros, objects and REPL
-history.  The server only forwards forms and output. Forms that
-establish packages, macros, classes and methods still use the browser
-evaluator.  The native backend currently supports a subset of Common
-Lisp. Browser and Node adapters can instantiate generated Wasm; the
-WASI compiler can emit and optimize files.  ASDF remains a separate,
-explicitly loaded library.
-
-File compilation supports SBCL-style block compilation. Pass
-=:block-compile t= to compile a file as one block, or =:block-compile
-:specified= to delimit blocks with =(declaim
-(miricl-compiler:start-block entry ...))= and =(declaim
-(miricl-compiler:end-block))=. With no named entries, every function
-receives a global definition. =:entry-points= selects the global
-definitions for a whole-file block. Calls within a block use its lexical
-function bindings, so later global redefinitions do not change those
-calls. The interpreter ignores the boundary declarations. The default,
-=miricl-compiler:*block-compile-default*=, is =nil=.
-
-Cold compiler bootstrap uses small blocks while retaining the progressive
-installation order. Calls to kernels outside each block remain global.
-The precompiled compiler image already compiles its kernels together.
-
-**** Whole-program optimization
-
-The optimizer removes unreachable definitions and constants. Specify
-the production entry points:
+Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/][Wasmtime 51 C API]]
+shared library. Make the library discoverable by your system loader.
+Set =QUICKLISP_SETUP= if Quicklisp is outside =~/quicklisp/setup.lisp=.
 
 #+begin_src sh
-node miricl.js --optimize app --entry APP:START --output dist/app.wasm --report dist/retention.txt
-wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm --optimize app --entry APP:START --output dist/app.wasm
+git -c core.autocrlf=false clone --recurse-submodules https://github.com/ak-coram/miricl.git
+cd miricl
+just build-asdf
+just test
 #+end_src
-
-Repeat =--entry= for other public functions and =--keep PACKAGE:NAME=
-for definitions accessed dynamically. JavaScript callbacks referenced
-by Lisp are retained automatically. Package exports alone do not
-retain definitions.  Initialization effects and potentially applicable
-methods are preserved; unbounded reflective lookup conservatively
-retains the supplied program.  The report explains each retained or
-removed definition. FASL units without compiler metadata prevent
-pruning. No entry point is invoked by the optimizer.
-
-Pass =--no-strip= with =--optimize= to retain all definitions while
-compacting the FASL. Entry points are optional in this mode:
-
-#+begin_src sh
-node miricl.js --optimize app --no-strip --output dist/app.wasm
-wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm --optimize app --no-strip --output dist/app.wasm
-#+end_src
-
-Add =--native= to compile the retained initializers and function
-bodies to WASM for the browser or Node adapter. The application loads
-without starting its Lisp compiler. The build can still run under
-Wasmtime:
-
-#+begin_src sh
-wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm --optimize app --native --entry APP:START --output dist/app.wasm
-#+end_src
-
-The corresponding Lisp API is =miricl-compiler:optimize-system= with
-=:entry-points=, =:keep=, =:output=, =:report=, =:native= and =:save=
-options.  Use =:strip nil= to disable definition stripping. Existing
-FASLs can be compiled with =miricl-compiler:compile-native-bundle=
-after loading their system in the build environment. Conversion does
-not rerun their top-level initializers.  Native bundles require a host
-that can instantiate generated WASM modules; ordinary FASLs continue
-to load in Wasmtime as well.  =miricl-compiler:shake-file= operates on
-an existing bundle without executing it and is also available to the
-host Common Lisp system. See [[./compiler.org][compiler architecture]].
-
-*** Game of Life
-
-The [[./game-of-life/README.org][Game of Life example]] uses the FSet 2 API, an ASDF application
-bundle, and a browser/terminal development REPL. Run =just
-setup-game-of-life=, then =cd game-of-life && just dev=. Development
-loads =miricl.wasm= in the browser, with the WASI command
-forwarding terminal input and serving files.  Production builds run
-the precompiled compiler image in Node. =just build= writes
-=build/index.html=, =miricl-loader.mjs=, =miricl.wasm= and =game-of-life.wasm=
-as separate files. [[https://ak-coram.github.io/miricl/game-of-life/][Play the production build]].
-
-Run =just benchmark-game-of-life= from the repository root to measure
-production sizes and fresh application loading; results are in
-=game-of-life/build/sizes.json=.
-
-The [[./scripts/todo.html][TODO source]] demonstrates lightweight scripting in the browser: DOM
-access, events, callbacks and persistence through JS interop. Its standalone
-page embeds the smaller interpreter-only image, without the compiler. See the
-[[./justfile][justfile]] for more build and test targets.
 
 ** Legal
 
