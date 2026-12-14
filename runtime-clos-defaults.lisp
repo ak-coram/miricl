@@ -17,9 +17,7 @@
 (define-runtime-function $clos-default-call1
     (($name :nullable-object) ($argument :nullable-object)) (:nullable-object)
   (:locals ($function :nullable-object) ($hit i32)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($scope-snapshot (ref $objects))
            ($thrown i32) ($result :nullable-object)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object))
   ;; Evaluate the operand before resolving the name: it may call Lisp that
@@ -27,14 +25,7 @@
   #@(if (global.get $debug-evaluating)
     (then (return_call $apply (local.get $name) (call $cons (local.get $argument) (ref.null eq)))))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  ;; Match APPLY0's frame and dynamic cleanup, including nonlocal exits.
-  #@(local.set $backtrace-depth (global.get $backtrace-depth))
-  #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-  #@(local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
-  #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $name))
-  #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
-  #@(call $clear-values)
-  (wat-dynamic-call
+  (wat-apply-frame
     #@(block $done (result (ref null eq))
       (local.set $function (call $fdefinition (local.get $name)))
       (if (i32.eq (call $native-builtin-id (local.get $function)) (i32.const 2147483644))
@@ -48,10 +39,7 @@
           (drop)))
       ;; Retain the resolved binding across the selector's scheduler poll,
       ;; as ordinary generic APPLY does. Misses allocate the original packet.
-      (call $apply1 (local.get $function) (call $cons (local.get $argument) (ref.null eq))))
-    :cleanup #@(block
-      (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
-      (global.set $backtrace-depth (local.get $backtrace-depth)))))
+      (call $apply1 (local.get $function) (call $cons (local.get $argument) (ref.null eq))))))
 
 (defun clos-default-get (object key)
   (wat-fragment #@(call $clos-meta-value ,(if (stringp object) (wat-fragment object) object) ,(clos-library-reference key))))
@@ -2398,9 +2386,7 @@
   (:locals ($plan (ref $constructor-plan)) ($descriptor (ref $objects)) ($source (ref $objects))
            ($values (ref $objects)) ($moves (ref $objects)) ($i i32) ($move :nullable-object)
            ($position i32) ($object :nullable-object)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
-           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32) ($result :nullable-object)
+           ($scope-snapshot (ref $objects)) ($thrown i32) ($result :nullable-object)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object))
   #@(local.set $plan (ref.cast (ref $constructor-plan) ,(constructor-site-field 'plan)))
   #@(local.set $descriptor (struct.get $constructor-plan $descriptor (local.get $plan)))

@@ -381,9 +381,7 @@
 (define-runtime-function $eval0
     (($form :nullable-object) ($env :nullable-object))
     (:nullable-object)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($scope-snapshot (ref $objects))
            ($thrown i32)
            ($kind i32)
            ($operator :nullable-object)

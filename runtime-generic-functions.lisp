@@ -1823,9 +1823,7 @@
 (define-runtime-function $public-accessor-apply
     (($name (ref $direct-function)) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
   (:locals ($mode i32) ($writer i32) ($object :nullable-object)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
            ($result :nullable-object) ($hit i32))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $name)))
@@ -1850,9 +1848,7 @@
 ;; on an owned packet. Keep its dynamic cleanup, multiple values and frame.
 (define-runtime-function $packet-effective-apply
     (($name (ref $direct-function)) ($packet (ref $objects))) (:nullable-object)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
            ($result :nullable-object))
   (wat-apply-frame #@(call $effective-apply (local.get $name) (local.get $packet))))

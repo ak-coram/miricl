@@ -254,6 +254,7 @@
     (%collection :seq
                  (lambda (request)
                    (ecase request
+                     (:reducer nil)
                      (:count remaining)
                      (:first (funcall first-function))
                      ((:rest :next)
@@ -264,19 +265,31 @@
                         (setf next (funcall next-function) next-function nil))
                       (if (eq request :next) (seq-value next) next)))))))
 
-(defmacro sequence-position (remaining head successor)
+(defmacro sequence-position (remaining head successor &optional index stride)
   ;; The head and successor share a source position. Keep a live head and
   ;; cache the successor only after it returns. SUCCESSOR must produce a
   ;; concrete nonempty cursor or NIL, so REST and NEXT agree. REMAINING is
   ;; a count bound at construction, or NIL. Use SEQUENCE-NODE for raw tails
   ;; or when realizing the tail should release inputs captured by its thunk.
-  (let ((request (gensym)) (tail (gensym)))
+  ;; A counted, indexed source can replay HEAD at each position without
+  ;; forcing the shared tail. Read each item only after the previous
+  ;; callback returns, since the source may be a live array.
+  (let ((request (gensym)) (tail (gensym))
+        (advance (gensym)) (acc (gensym)) (start (gensym)))
     `(%collection :seq
                   (let ((,tail :pending))
                     (lambda (,request)
                       (ecase ,request
                         (:first ,head)
                         (:count ,remaining)
+                        (:reducer
+                         ,(when index
+                            `(lambda (,advance ,acc)
+                               (let ((,start ,index))
+                                 (loop repeat ,remaining
+                                       for ,index = ,start then (+ ,index ,stride)
+                                       do (setf ,acc (funcall ,advance ,acc ,head)))
+                                 ,acc))))
                         ((:rest :next)
                          (when (eq ,tail :pending)
                            (setf ,tail ,successor))
@@ -294,7 +307,8 @@
     (let ((remaining (ash (- (length pairs) index) -1)))
       (sequence-position remaining
         (entry-value (aref pairs index) (aref pairs (1+ index)))
-        (array-map-seq pairs (+ index 2))))))
+        (array-map-seq pairs (+ index 2))
+        index 2))))
 
 (defun hash-map-seq (storage map-p index size)
   ;; A persistent CH map can retain spare slots after transient edits. FSet's
@@ -995,10 +1009,12 @@
   (unless (clj-number-p value) (raise-clj :type "Expected a number")) value)
 
 (defun counted-range-sequence (start step remaining)
+  ;; Every visited integer lies between the original integer endpoints.
+  ;; No promotion is needed for an in-range successor.
   (sequence-position remaining start
-    (let ((next (clj-add start step)))
-      (when (> remaining 1)
-        (counted-range-sequence next step (1- remaining))))))
+    (when (> remaining 1)
+      (counted-range-sequence (+ start step) step (1- remaining)))
+    start step))
 
 (defun range-sequence (start end step)
   (if (and end (let ((direction (number-order step 0)) (order (number-order start end)))

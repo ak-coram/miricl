@@ -6,6 +6,23 @@
   (loop [s (seq coll) result []]
     (if s (recur (next s) (conj result (first s))) result)))
 
+;; Replay from the current position, including a shared, already visited tail.
+(let [window (subvec [0 1 2 3 4] 1 4)]
+  (doseq [xs [(range 11 -7 -3) (range -7 11 3) (seq window) (rseq window)
+              (seq "ab🌱c") (seq {:a 1 :b 2 :c 3}) (seq (int-array [3 4 5]))]]
+    (let [tail (next xs) expected (seq-items tail)]
+      (assert (= expected (reduce conj [] (with-meta tail {:view true}))))
+      (assert (= expected (reduce conj [] tail)))
+      (assert (identical? tail (next xs))))))
+
+(let [xs (range -9223372036854775808 9223372036854775807 9223372036854775807)
+      seen (atom []) stop (reduced :done)]
+  (assert (identical? stop (reduce (fn [_ x]
+                                     (swap! seen conj x)
+                                     (when (= x -1) (reduced stop))) nil xs)))
+  (assert (= [-9223372036854775808 -1] @seen))
+  (assert (= [-9223372036854775808 -1 9223372036854775806] (reduce conj [] xs))))
+
 (let [editing (loop [i 0 m (transient {})]
                 (if (= i 40) m (recur (inc i) (assoc! m i (- i)))))
       m (persistent! (-> editing (assoc! "Aa" 10) (assoc! "BB" 11) (dissoc! 3)))
@@ -80,8 +97,9 @@
   (alter-var-root #'step (constantly (fn [sum item] (+ sum (* 10 item)))))
   (+ a x))
 (let [original step]
-  (with-redefs [step original] (assert (= 51 (reduce #'step 0 [1 2 3]))))
-  (with-redefs [step original] (assert (= 6 (reduce original 0 [1 2 3])))))
+  (doseq [xs [[1 2 3] (range 1 4)]]
+    (with-redefs [step original] (assert (= 51 (reduce #'step 0 xs))))
+    (with-redefs [step original] (assert (= 6 (reduce original 0 xs))))))
 
 (let [f (fn ([a b] (+ a b)) ([a b c & more] :other))]
   (assert (= 6 (reduce f 0 [1 2 3])))

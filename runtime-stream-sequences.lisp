@@ -549,9 +549,7 @@
 ;; protected frame around stream work, including any subsequent callbacks.
 (define-runtime-function $fixed-stream-write
     (($name :nullable-object) ($id i32) ($sequence :nullable-object) ($stream :nullable-object)) (externref)
-  (:locals ($mode i32) ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
-           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32)
+  (:locals ($mode i32) ($scope-snapshot (ref $objects)) ($thrown i32)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
            ($result :nullable-object))
   #@(if (global.get $thread-active)

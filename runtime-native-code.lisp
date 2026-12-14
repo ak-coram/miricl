@@ -3009,9 +3009,7 @@
     (($name :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($ready i32)) (:nullable-object)
   (:locals ($op i32)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
   ;; APPLY selects its debugger envelope before its checkpoint. The captured
@@ -3684,20 +3682,8 @@
 
 (defun native-framed-worker-wat (invoke &optional internal-result)
   (runtime-wat-sequence
-  #@(local.set $backtrace-depth (global.get $backtrace-depth))
-  #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-  #@(local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
-  #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $name))
-  #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
-  #@(call $clear-values)
-  ;; Ordinary attached modules need not have passed the executable audit.
-  ;; Admit their result before releasing the frame and dynamic cleanup owner.
-  #@(drop ,(wat-dynamic-call
-    #@(call $native-checked-value ,(wat-fragment invoke))
-    :snapshot t
-    :cleanup #@(block
-      (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
-      (global.set $backtrace-depth (local.get $backtrace-depth)))))
+  ;; Admit the result before releasing the frame and dynamic cleanup owner.
+  #@(drop ,(wat-apply-frame #@(call $native-checked-value ,(wat-fragment invoke))))
   ;; Clear only after successful scope/frame restoration and transfer handling.
   ;; Full consumers retain the complete group until their own capture boundary.
   (if internal-result #@(local.get $result)
@@ -3872,9 +3858,7 @@
        (:locals ($name :nullable-object) ($args (ref $objects)) ($arity i32)
                 ($tail i32) ($body (ref $native-function)) ($target funcref) ($entry (ref null $native-wide-entry))
                 ($direct (ref $native-direct-code)) ($proof i32)
-                ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-                ($handlers :nullable-object) ($restarts :nullable-object)
-                ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+                ($scope-snapshot (ref $objects))
                 ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
                 ($result :nullable-object))
        #@(local.set $arity (i32.and (local.get $flags) (i32.const 31)))
@@ -4739,9 +4723,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $fixed-structure-values
     (($name (ref $direct-function)) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($units i32)) (:nullable-object i32)
-  (:locals ($mode i32) ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($mode i32) ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object)
            ($candidate (ref null $obj)) ($instance (ref $obj)) ($descriptor (ref $objects))

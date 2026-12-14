@@ -133,7 +133,8 @@
                (when (plusp remaining)
                  (sequence-position remaining
                    (value-lookup base i)
-                   (walk (+ i step) (1- remaining))))))
+                   (walk (+ i step) (1- remaining))
+                   i step))))
       (walk (if reverse-p (1- (subvector-end v)) (subvector-start v)) (value-count v)))))
 
 (defun subvector-assoc (v index item size)
@@ -176,6 +177,9 @@
                    (return-from reduce-storage (clj-reduced-value result))
                    result))))
       (cond ((eq storage :cursor)
+             (let* ((state (and (kindp cursor :seq) (collection-storage cursor)))
+                    (reducer (and (functionp state) (funcall state :reducer))))
+               (when reducer (return-from reduce-storage (funcall reducer #'advance init))))
              ;; FIRST and NEXT each normalize the current value. A lazy seq
              ;; can delegate to an effectful Seqable whose result is deferred.
              (loop while (truthy-p cursor)

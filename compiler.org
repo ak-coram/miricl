@@ -488,10 +488,11 @@ checkpoints. Uncaptured BLOCK exits can avoid runtime targets. Adjacent
 restores to one environment can share the checked restoration.
 
 Ordinary workers validate the primary result with the callee frame visible
-and restore dynamic scope on return or transfer. Narrow entries can reuse
-a snapshot while the package, special bindings, handlers, restarts and
-associations, catches and nonlocal targets retain their identities. Cells
-stay live. Supported tail calls use Wasm tail transfers with complete
+and restore dynamic scope on return or transfer. Call frames, interpreter
+evaluation and interrupt handling share a snapshot of the dynamic roots.
+Changing the package, special bindings, handlers, restarts, restart
+associations, catches or nonlocal targets invalidates the snapshot.
+Binding cells stay live. Supported tail calls use Wasm tail transfers with complete
 groups, entry checks and unwind behavior. A standard builtin fallback
 can call and return normally.
 

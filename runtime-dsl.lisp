@@ -479,27 +479,21 @@ explicit labels for nested loops. The list local is consumed."
                (then (global.set $cached-dynamic-scope (ref.null $objects))
                  (global.set ,root (local.get $value))))))))))
 
-(defun wat-dynamic-call (expression &key cleanup snapshot)
+(defun wat-dynamic-call (expression &key cleanup)
   "Restore dynamic scope on ordinary returns and guest nonlocal transfers."
   (runtime-wat-sequence
-   (if snapshot
-       #@(local.set $scope-snapshot
-           (block $scope-available (result (ref $objects))
-             (br_on_non_null $scope-available (global.get $cached-dynamic-scope))
-             (call $capture-dynamic-scope)))
-       (runtime-wat-forms
-         (loop for name in *runtime-dynamic-state* collect `(local.set ,name (global.get ,name)))))
+   #@(local.set $scope-snapshot
+       (block $scope-available (result (ref $objects))
+         (br_on_non_null $scope-available (global.get $cached-dynamic-scope))
+         (call $capture-dynamic-scope)))
    #@(block $returned
        (block $thrown
          (try_table (catch $transfer $thrown)
            (local.set $result ,(runtime-wat-sequence expression))
            (br $returned)))
        (local.set $thrown (i32.const 1)))
-   (if snapshot
-       #@(if (i32.eqz (ref.eq (local.get $scope-snapshot) (global.get $cached-dynamic-scope)))
-           (then (call $restore-dynamic-scope (local.get $scope-snapshot))))
-       (runtime-wat-forms
-         (loop for name in *runtime-dynamic-state* collect `(global.set ,name (local.get ,name)))))
+   #@(if (i32.eqz (ref.eq (local.get $scope-snapshot) (global.get $cached-dynamic-scope)))
+       (then (call $restore-dynamic-scope (local.get $scope-snapshot))))
    (or cleanup (runtime-wat-sequence))
    #@(if (local.get $thrown) (then (throw $transfer)))
    #@(local.get $result)))

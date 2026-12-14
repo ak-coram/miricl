@@ -66,7 +66,8 @@
                  (let ((remaining (- (length units) index)))
                    (sequence-position remaining
                      (code-unit-character (aref units index))
-                     (step-at (1+ index)))))))
+                     (step-at (1+ index))
+                     index 1)))))
       (step-at 0))))
 
 (defun scalar-text-value (value)

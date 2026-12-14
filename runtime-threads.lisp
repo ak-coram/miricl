@@ -382,9 +382,7 @@
 
 (define-runtime-function $thread-interrupt-scope (($function :nullable-object) ($enable i32)) (:nullable-object)
   (:locals ($mask i32) ($result :nullable-object) ($thrown i32)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object))
+           ($scope-snapshot (ref $objects)))
   #@(local.set $mask (global.get $thread-mask))
   ;; Establish the transfer handler before enabling delivery. Restore the mask
   ;; directly in Wasm before any cleanup safepoint can deliver another interrupt.

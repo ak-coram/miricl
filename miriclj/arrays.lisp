@@ -13,7 +13,8 @@
     (let ((remaining (- (length array) index)))
       (sequence-position remaining
         (array-language-value array index)
-        (array-language-seq array (1+ index))))))
+        (array-language-seq array (1+ index))
+        index 1))))
 
 (defun array-long-value (value)
   (checked-number value)

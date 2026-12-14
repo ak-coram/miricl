@@ -2,14 +2,14 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-(defun wat-apply-frame (expression)
+(defun wat-apply-frame (expression &optional (owner '$name))
   ;; Reuse a bounded ring, restoring overwritten entries on return as well as
   ;; nonlocal exits. No frame objects or argument lists are allocated here.
   (runtime-wat-sequence
     #@(local.set $backtrace-depth (global.get $backtrace-depth))
     #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
     #@(local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
-    #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $name))
+    #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get ,owner))
     #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
     #@(call $clear-values)
     (wat-dynamic-call expression
@@ -42,9 +42,7 @@
 (define-runtime-function $apply0-ready-mode
     (($name :nullable-object) ($args :nullable-object) ($ieee i32))
     (:nullable-object)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($scope-snapshot (ref $objects))
            ($thrown i32)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object)
            ($result :nullable-object))
@@ -172,9 +170,7 @@
 
 (define-runtime-function $fixed-byte-apply-framed
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)) (externref)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
   #@(drop ,(wat-apply-frame #@(call $binary-byte-operation (local.get $id) (local.get $a) (local.get $b))))
@@ -329,9 +325,7 @@
 (define-runtime-function $native-prefixed-apply-ready
     (($name :nullable-object) ($target :nullable-object) ($first :nullable-object) ($second :nullable-object)
      ($tail :nullable-object) ($two i32)) (externref)
-  (:locals ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+  (:locals ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
   ;; The fixed caller owns P1 and the nonservicing P2. Retain the shared
@@ -348,9 +342,7 @@
 (define-runtime-function $native-apply-list-ready
     (($function externref) ($arguments externref) ($mode i32)) (:nullable-object)
   (:locals ($name :nullable-object) ($args :nullable-object) ($outer :nullable-object)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object)
-           ($restart-associations :nullable-object) ($catches :nullable-object) ($targets :nullable-object)
+           ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
   (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 3)) :malformed-form)
@@ -370,21 +362,13 @@
     (else
       ;; P2 precedes installation of the outer APPLY frame, as in APPLY0.
       (if (global.get $thread-active) (then (call $thread-checkpoint)))
-      (local.set $backtrace-depth (global.get $backtrace-depth))
-      (local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-      (local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
-      (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $outer))
-      (global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
-      (call $clear-values)
-      ,(wat-dynamic-call
+      ,(wat-apply-frame
         #@(block (result (ref null eq))
           (if (i32.and (local.get $mode) (i32.const 2))
             (then (call $check-apply-list (local.get $args)))
             (else (local.set $args (call $native-spread-list (ref.null $objects) (i32.const 0) (local.get $args)))))
           (call $native-apply-list-selected (local.get $name) (local.get $args)))
-        :cleanup #@(block
-          (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
-          (global.set $backtrace-depth (local.get $backtrace-depth))))
+        '$outer)
       (drop)))
   #@(local.get $result))
 
@@ -442,9 +426,7 @@
     (($name :nullable-object) ($code i32) ($packet (ref $objects)) ($raw i32)) (:nullable-object i32)
   (:locals ($write i32) ($id i32) ($rank i32) ($array :nullable-object) ($i :nullable-object)
            ($j :nullable-object) ($k :nullable-object) ($value :nullable-object)
-           ($dynamic-package :nullable-object) ($dynamic-variables :nullable-object)
-           ($handlers :nullable-object) ($restarts :nullable-object) ($restart-associations :nullable-object)
-           ($catches :nullable-object) ($targets :nullable-object) ($thrown i32) ($backtrace-depth i32)
+           ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
