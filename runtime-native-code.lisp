@@ -3301,15 +3301,35 @@
   #@(return_call $native-fixed-tail-call (call $native-checked-designator (local.get $function)) (i32.const 0)
     (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq)))
 
+(defun native-structure-tail-wat (arity)
+  ;; A hit in FIXED-STRUCTURE-VALUES admits the live callable header
+  ;; and all supplied arguments before committing either observation.
+  ;; Leave other representations to ordinary ordered ingress.
+  (wat-fragment
+    #@(block $ordinary
+      (br_if $ordinary (i32.eqz (ref.test (ref $direct-function) (any.convert_extern (local.get $function)))))
+      ,@(loop for name in '($a $b) repeat arity collect
+          `(br_if $ordinary (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get ,name))))))
+      (call $fixed-structure-values
+        (ref.cast (ref $direct-function) (any.convert_extern (local.get $function)))
+        (i32.const ,arity)
+        ,@(loop for name in '($a $b) for i below 2 collect
+            (if (< i arity) `(ref.cast (ref null eq) (any.convert_extern (local.get ,name))) '(ref.null eq)))
+        (i32.const 2))
+      (br_if $ordinary (i32.eqz))
+      (return (extern.convert_any)))))
+
 (define-runtime-function $native-tail-call1
     (($function externref) ($a externref)) (externref)
   (:export-raw "native-tail-call1")
+  (native-structure-tail-wat 1)
   #@(return_call $native-fixed-tail-call (call $native-checked-designator (local.get $function)) (i32.const 1)
     (call $native-checked-value (local.get $a)) (ref.null eq) (ref.null eq) (ref.null eq)))
 
 (define-runtime-function $native-tail-call2
     (($function externref) ($a externref) ($b externref)) (externref)
   (:export-raw "native-tail-call2")
+  (native-structure-tail-wat 2)
   #@(return_call $native-fixed-tail-call (call $native-checked-designator (local.get $function)) (i32.const 2)
     (call $native-checked-value (local.get $a)) (call $native-checked-value (local.get $b)) (ref.null eq) (ref.null eq)))
 

@@ -2500,6 +2500,7 @@ try {
     const writer = packetFunction("(fdefinition '(setf soundness-cell-data))");
     const cell = rank1Value('(soundness-cell)');
     const read = vm.vm['native-ieee1'], write = vm.vm['native-ieee2'];
+    const tailRead = vm.vm['native-tail-call1'], tailWrite = vm.vm['native-tail-call2'];
     const checkResult = (value, flags, expected) => {
       if (flags) return assert.equal(value, expected);
       const group = vm.javascript.list(value, item => item);
@@ -2513,15 +2514,23 @@ try {
     assert.equal(second, cell);
     // Change the slot at the application checkpoint after call entry.
     // A speculative read would see NIL and an early write would be lost.
-    for (const flags of [0, 1, 2]) {
+    for (const flags of [0, 1, 2, 'tail']) {
+      const loadSlot = () => flags === 'tail' ? tailRead(reader, cell) : read(reader, cell, flags);
+      const saveSlot = value => flags === 'tail' ? tailWrite(writer, value, cell) : write(writer, value, cell, flags);
       store(null);
-      checkResult(acrossEntryInterrupt(() => {}, () => read(reader, cell, flags),
+      checkResult(acrossEntryInterrupt(() => {}, loadSlot,
         () => store(elements[0])), flags, elements[0]);
-      checkResult(acrossEntryInterrupt(() => {}, () => write(writer, null, cell, flags),
+      checkResult(acrossEntryInterrupt(() => {}, () => saveSlot(null),
         () => store(pair)), flags, null);
       assert.equal(knownCall(reader, [cell], true), null);
-      checkResult(write(writer, elements[0], cell, flags), flags, elements[0]);
-      checkResult(read(reader, cell, flags), flags, elements[0]);
+      checkResult(saveSlot(elements[0]), flags, elements[0]);
+      checkResult(loadSlot(), flags, elements[0]);
+    }
+    for (const invalid of [foreign, privateArray]) {
+      rejectPacketOperation(() => tailRead(reader, invalid));
+      rejectPacketOperation(() => tailWrite(writer, invalid, cell));
+      rejectPacketOperation(() => tailWrite(writer, null, invalid));
+      assert.equal(tailRead(reader, cell), elements[0]);
     }
     rejectPacketOperation(() => read(writer, cell, 1));
     rejectPacketOperation(() => write(reader, cell, null, 0));

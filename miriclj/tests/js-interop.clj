@@ -15,6 +15,11 @@
    (= "bigint:9007199254740992" (.inspectInteger obj 9007199254740992))
    (false? (.echo obj false))
    (nil? (.echo obj nil))
+   (false? (undefined? (.echo obj nil)))
+   (let [missing (.-missing data)]
+     (and (nil? missing) (undefined? (.echo obj missing))
+          (if missing false true)))
+   (false? (nil? :js-undefined))
    (identical? (.-items data) (.-items data))
    (let [linked (binding [*compiler-options* {:direct-linking true}]
                 (eval '(fn [value] (aget value "items" 1))))]

@@ -45,9 +45,11 @@
            (and (eq (clj-error-category condition) :arithmetic)
                 (string= catch-name "ArithmeticException")))))
 
-(defun clj-nil-p (value) (or (null value) (eq value :js-undefined)))
+(defmacro clj-nil-p (form)
+  (let ((value (gensym)))
+    `(let ((,value ,form)) (or (null ,value) (eq ,value :js-undefined)))))
 (defun truthy-p (value) (and (not (clj-nil-p value)) (not (eq value :false))))
-(defun clj-bool (predicate) (if predicate t :false))
+(defmacro clj-bool (predicate) `(if ,predicate t :false))
 
 ;; Long, BigInt, Ratio, Double/Float and BigDecimal have distinct Clojure
 ;; contracts even when the underlying mathematical values coincide.
@@ -73,8 +75,10 @@
 (defun clj-number-p (x) (or (realp x) (clj-bigint-p x) (clj-decimal-p x)))
 (defun clj-integer-p (x) (or (integerp x) (clj-bigint-p x)))
 (defun integer-magnitude (x) (if (clj-bigint-p x) (clj-bigint-integer x) x))
-(defun integer-literal (n &optional big)
-  (if (or big (not (typep n '(signed-byte 64)))) (make-bigint n) n))
+(defmacro integer-literal (number &optional big)
+  (let ((n (gensym)))
+    `(let ((,n ,number))
+       (if (or ,big (not (typep ,n '(signed-byte 64)))) (make-bigint ,n) ,n))))
 
 (defun ieee-bits (x)
   #+sbcl (if (typep x 'single-float)
