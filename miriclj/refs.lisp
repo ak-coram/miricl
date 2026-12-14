@@ -156,6 +156,7 @@
     (with-reference-lock (state)
       (when supplied (publish-var-root var value macro))
       (setf (reference-state-meta state) meta
+            (clj-var-inline-arities var) nil
             (clj-var-dynamic-p var) (and meta (truthy-p (value-get meta (keyword-value "dynamic"))))))
     var))
 

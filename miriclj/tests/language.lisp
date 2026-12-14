@@ -90,7 +90,7 @@
                  (defn macro-increment [x] (clojure.core/linking-inc x))")
       (check "(with-redefs [fee vector clojure.core/inc vector]
                 [(clojure.core/linking-price 4) (clojure.core/linking-live-fee 4) (macro-increment 4)])"
-             "[[6 5] [4] [4]]")
+             "[[6 5] [4] 5]")
       (evaluate "(ns ^:miriclj/direct-linking linking.on (:require [linking.prices :as p]))
                  (defn price [x] [(p/fee x) (inc x) (p/*rate* x) (p/adjust x)])
                  (def live-price (binding [*compiler-options* {:direct-linking false}]
@@ -108,12 +108,18 @@
                 (with-redefs [p/fee vector p/adjust dec clojure.core/inc vector]
                   [(price 4) (live-price 4) (linking.off/price 4) (linking.off/linked-price 4)
                    (later-price 4) (recursive-price 2)]))"
-             "[[6 5 [4] 3] [[4] [4]] [[4] [4]] [6 5] 6 17]")
+             "[[6 5 [4] 3] [[4] 5] [[4] 5] [6 5] 6 17]")
       (reject "(ns ^{:miriclj/direct-linking :invalid} linking.invalid)"))
     (check "(def current-op inc)
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
             (#'current-op (do (def current-op dec) 4))" "3")
+    ;; An ordinary read compiled before a Var becomes dynamic keeps reading
+    ;; its root. Newly compiled code and deref observe the active binding.
+    (check "(def raw 1)
+            (defn fetch-raw [] raw)
+            (def ^:dynamic raw 2)
+            (binding [raw 3] [(fetch-raw) raw @#'raw])" "[2 3 3]")
     (let ((*current-namespace* (symbol-name (gensym "rejected."))))
       (reject "(if false (do (def pending 1) missing-name) nil)")
       (check "(resolve 'pending)" "nil"))

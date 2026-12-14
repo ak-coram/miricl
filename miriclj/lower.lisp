@@ -2,13 +2,15 @@
 (in-package :miriclj)
 
 (defstruct unbound-root qualified-name)
-(defstruct clj-var qualified-name root macro-p dynamic-p (state (make-reference-state)))
+(defstruct clj-var qualified-name root macro-p dynamic-p ever-bound-p inline-arities
+  (state (make-reference-state)))
 (defvar *var-bindings* nil)
 (defvar *conveyed-bindings* nil)
 (defstruct (clj-namespace (:constructor new-namespace (name))) name meta)
 ;; Strings index the portable symbol keys. Only the symbol entry holds the Var.
 ;; Both entries follow the owning registry when a suite or thread binds *VARS*.
 (defvar *vars* (make-hash-table :test 'equal))
+(defvar *primary-vars* *vars*)
 (defvar *namespaces* (make-hash-table :test 'equal))
 (defvar *namespace-aliases* (make-hash-table :test 'equal))
 (defvar *namespace-refers* (make-hash-table :test 'equal))
@@ -111,13 +113,33 @@
       (when *library-direct-links* (setf (gethash var *library-direct-links*) link)))
     var))
 
+;; JVM Clojure 1.12.8 :inline and :inline-arities for the primitives
+;; installed here. Fixed inliners without an arity filter reject bad calls.
+(defun core-inline-arities (name)
+  (cond ((member name '("+" "+'" "*" "*'" "/" "min" "max" "bit-and" "bit-or"
+                        "bit-xor" "bit-and-not") :test #'equal) :two-or-more)
+        ((member name '("-" "-'") :test #'equal) :one-or-more)
+        ((member name '("<" "<=" "=" "==" ">=" ">" "identical?" "aget") :test #'equal) '(2))
+        ((member name '("NaN?" "infinite?" "abs" "reduced?" "object-array") :test #'equal) '(1))
+        ((member name '("get" "nth") :test #'equal) '(2 3))
+        ((equal name "aset") '(3))
+        ((member name '("boolean-array" "byte-array" "char-array" "double-array"
+                        "float-array" "int-array" "long-array" "short-array") :test #'equal) '(1 2))
+        ((member name '("bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"
+                        "compare" "quot" "rem") :test #'equal) 2)
+        ((member name '("aclone" "alength" "bit-not" "boolean" "byte" "bytes" "char"
+                        "count" "dec" "dec'" "double" "float" "inc" "inc'" "int" "long"
+                        "neg?" "nil?" "num" "pos?" "short" "zero?") :test #'equal) 1)))
+
 (defun core-var (name)
   (let ((qualified (qualified-name "clojure.core" name)))
     (or (find-var qualified)
         (let ((function (core-function name)))
           (when function
             (register-core-link (symbol-key qualified) function)
-            (install-qualified-var qualified function))))))
+            (let ((var (install-qualified-var qualified function)))
+              (setf (clj-var-inline-arities var) (core-inline-arities name))
+              var))))))
 
 (defun resolve-qualified (name &optional (namespace *current-namespace*))
   (let ((slash (and (> (length name) 1) (position #\/ name))))
@@ -149,7 +171,8 @@
 (defmacro current-var-value (form)
   (let ((var (gensym)))
     `(let* ((,var ,form)
-            (bindings *var-bindings*)
+            (bindings (and (or (clj-var-ever-bound-p ,var) (not (eq *vars* *primary-vars*)))
+                           *var-bindings*))
             ;; Check the most recent binding before searching the rest.
             (binding (when bindings
                        (let ((first (car bindings)))
@@ -163,6 +186,21 @@
 (defun read-var (qualified) (var-value (var-at qualified)))
 
 (defun read-var-key (key) (current-var-value (lookup-var-key key)))
+
+;; The ordinary compiled path retains the Var, never a copy of its root.
+;; A separately bound registry (e.g. an isolated test suite) owns its
+;; mappings. Resolve there without changing the original link.
+(defun linked-var (var)
+  (if (eq *vars* *primary-vars*) var (var-at (clj-var-qualified-name var))))
+
+(defun linked-root (var)
+  (if (eq *vars* *primary-vars*) (clj-var-root var)
+      (var-value (var-at (clj-var-qualified-name var)))))
+
+(defun mark-var-bound (var)
+  ;; Monotone even after unwind. A conveyed binding can outlive its creator.
+  (setf (clj-var-ever-bound-p var) t)
+  var)
 
 (defun current-math-context ()
   ;; The reader also accepts decimals while the core library is bootstrapping.
@@ -253,6 +291,7 @@
       (unless (clj-var-dynamic-p var)
         (raise-clj :state "Cannot dynamically bind non-dynamic Var ~A" (clj-var-qualified-name var)))
       (validate-reference (reference-state-validator (clj-var-state var)) (cdr pair))))
+  (dolist (pair pairs) (mark-var-bound (car pair)))
   (let ((*var-bindings* (append pairs *var-bindings*))
         (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
     (if ns
@@ -339,6 +378,19 @@
 
 (defun constant-hir (value) (miriclj.hir::hir-constant value))
 (defun named-hir (name &rest args) (miriclj.hir::call-named name args))
+
+(defun lower-var-reference (key var &optional quoted)
+  (if (and var (eq *vars* *primary-vars*)
+           (not (member (symbol-name key) *pending-names* :test #'equal)))
+      (let ((location (constant-hir var)))
+        (cond (quoted (named-hir 'linked-var location))
+              ((clj-var-dynamic-p var) (named-hir 'var-value (named-hir 'linked-var location)))
+              (t (named-hir 'linked-root location))))
+      (named-hir (if quoted 'var-at-key 'read-var-key) (constant-hir key))))
+
+(defun lower-var-object (form &optional quoted)
+  (multiple-value-bind (key var) (known-var-key form quoted)
+    (lower-var-reference key var t)))
 
 (defun exprs (forms environment)
   (mapcar (lambda (form) (lower-expression form environment nil)) forms))
@@ -891,7 +943,18 @@
                           (equal *current-namespace* "clojure.core")
                           *default-direct-linking*))))
 
-(defun named-call-target (operator environment arity)
+(defun inline-core-call-p (spec arity form)
+  ;; A fixed expander with no :inline-arities predicate sees every call,
+  ;; including invalid arities. Filtered calls outside the set stay live.
+  (case spec
+    (:one-or-more (plusp arity))
+    (:two-or-more (>= arity 2))
+    (otherwise
+     (if (integerp spec)
+         (or (= spec arity) (compile-error-at form "Wrong number of arguments to ~A" (form-value form)))
+         (member arity spec)))))
+
+(defun named-call-target (operator environment arity &optional form)
   ;; Values and quoted Vars still follow the live registry. Only a resolved
   ;; operator in function position is eligible for linking.
   (when (and operator (not (lexical-binding operator environment)))
@@ -905,6 +968,12 @@
            (same (and entry (eq root (if (simple-vector-p entry) (svref entry 0) entry))))
            (meta (and var (reference-state-meta (clj-var-state var))))
            (plan (gethash qualified *core-call-workers*)))
+      (when (and form core var (eq core link) (functionp entry)
+                 (not (clj-var-macro-p var)) (not (clj-var-dynamic-p var))
+                 (not (member qualified *pending-names* :test #'equal))
+                 (inline-core-call-p (clj-var-inline-arities var) arity form))
+        (return-from named-call-target
+          (values core nil t (and (eq entry (car plan)) (core-call-worker plan arity)) core :inline)))
       (if (and *direct-linking* var
                (or same (not (or *building-core-library* *library-direct-links*)))
                (not (member qualified *pending-names* :test #'equal))
@@ -965,9 +1034,37 @@
           (if (and index (plusp index)) (named-hir 'svref entries (constant-hir index)) operator)))
       (lower-expression form environment nil)))
 
+(defun lower-inline-worker (worker arguments fallback)
+  ;; Operands are already HIR values. Only plain integers can use CL
+  ;; arithmetic directly. Other numeric representations need the worker's
+  ;; coercion, promotion and error rules.
+  (let ((op (case worker
+              (clj-increment '1+) (clj-decrement '1-) (clj-add '+)
+              ((clj-subtract clj-negate) '-) (clj-multiply '*)
+              (clj-less '<) (clj-greater '>) (clj-less-equal '<=)
+              (clj-greater-equal '>=) ((clj-number-equal clj-equal) '=))))
+    (if op
+        (let ((first (named-hir 'integerp (first arguments))))
+          (miriclj.hir::conditional
+           (if (cdr arguments)
+               (miriclj.hir::conditional first
+                 (lambda () (named-hir 'integerp (second arguments)))
+                 (lambda () (constant-hir nil)))
+               first)
+           (lambda ()
+             (let ((result (miriclj.hir::call-named op arguments)))
+               (if (member op '(< > <= >= =))
+                   (miriclj.hir::conditional result
+                     (lambda () (constant-hir t)) (lambda () (constant-hir :false)))
+                   (miriclj.hir::conditional
+                    (named-hir 'typep result (constant-hir '(signed-byte 64)))
+                    (lambda () result) (lambda () (named-hir 'make-bigint result))))))
+           fallback))
+        (funcall fallback))))
+
 (defun lower-invocation (items op environment)
-  (multiple-value-bind (slot index direct worker core)
-      (named-call-target op environment (length (cdr items)))
+  (multiple-value-bind (slot index direct worker core inline)
+      (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
     (let ((callable (lower-named-operator (car items) environment slot index worker))
           (arguments (exprs (cdr items) environment)))
@@ -978,7 +1075,8 @@
              (positional ()
                (if (or (integerp worker) (eq worker t)) (constant-hir worker)
                    (miriclj.hir::call-named worker arguments))))
-        (cond (slot (cond (worker (positional))
+        (cond ((and inline worker) (lower-inline-worker worker arguments #'positional))
+              (slot (cond (worker (positional))
                           (direct (miriclj.hir::invoke callable arguments))
                           (t (ordinary))))
               (worker
@@ -1026,6 +1124,15 @@
                 #'source-loop))
             (source-loop))))))
 
+(defun lower-test (value)
+  ;; A HIR branch already treats NIL as false. Normalize the other two
+  ;; false values here so ordinary conditions need no runtime call.
+  (miriclj.hir::conditional (named-hir 'eq value (constant-hir :false))
+    (lambda () (constant-hir nil))
+    (lambda ()
+      (miriclj.hir::conditional (named-hir 'eq value (constant-hir :js-undefined))
+        (lambda () (constant-hir nil)) (lambda () value)))))
+
 (defun lower-call (form environment tail &optional restarts)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
@@ -1033,7 +1140,7 @@
       ((equal op "quote") (check-arity form args 1) (lower-quotation (car args) environment))
       ((equal op "if")
        (check-arity form args 2 3)
-       (miriclj.hir::conditional (named-hir 'truthy-p (lower-expression (first args) environment nil))
+       (miriclj.hir::conditional (lower-test (lower-expression (first args) environment nil))
          (lambda () (lower-expression (second args) environment tail))
          (lambda () (if (third args) (lower-expression (third args) environment tail) (constant-hir nil)))))
       ((equal op "do") (lower-body args environment tail))
@@ -1059,7 +1166,7 @@
       ((equal op "miriclj.internal/extend-type") (lower-extend-type form args environment))
       ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
       ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-reduce form args environment tail))
-      ((equal op "var") (check-arity form args 1) (named-hir 'var-at-key (constant-hir (known-var-key (first args) t))))
+      ((equal op "var") (check-arity form args 1) (lower-var-object (first args) t))
       ((equal op "miriclj.internal/ns") (lower-ns form args))
       ((equal op "throw")
        (check-arity form args 1)
@@ -1092,7 +1199,7 @@
                ((and (= 2 (length args)) (eq :symbol (form-kind place)) (not (js-name-p (form-value place))))
                 (when (lexical-binding (form-value place) environment)
                   (compile-error-at place "Cannot assign to a local binding"))
-                (named-hir 'set-bound-var (named-hir 'var-at-key (constant-hir (known-var-key place)))
+                (named-hir 'set-bound-var (lower-var-object place)
                            (lower-expression (second args) environment nil)))
                (t (lower-foreign-set form args environment)))))
       ((js-name-p op) (lower-foreign-global-call form op args environment))
@@ -1159,7 +1266,7 @@
                               (when (and var (clj-var-macro-p var)
                                          (not (member (symbol-name key) *pending-names* :test #'equal)))
                                 (compile-error-at expanded "Cannot take the value of macro ~A" (symbol-name key)))
-                              (named-hir 'read-var-key (constant-hir key))))))))
+                              (lower-var-reference key var)))))))
           (:list (lower-call expanded environment tail restarts))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
@@ -1271,10 +1378,10 @@
          ;; reading and evaluating successive forms. Nested eval sees its cell.
          (ns-var (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
          (*var-bindings* (if (and ns-var (not (assoc ns-var *var-bindings*)))
-                             (acons ns-var (intern-namespace *current-namespace*) *var-bindings*) *var-bindings*))
+                             (acons (mark-var-bound ns-var) (intern-namespace *current-namespace*) *var-bindings*) *var-bindings*))
          (assert-var (gethash 'miriclj.user::|clojure.core/*assert*| *vars*))
          (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
-                             (acons assert-var (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
+                             (acons (mark-var-bound assert-var) (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
     (loop for form = (read-form reader) while form do
       (setq result (eval-form form mode))
       (clrhash *debug-source-ranges*))

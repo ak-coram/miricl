@@ -1,6 +1,10 @@
 ;;;; Compile ordered Clojure sources with the MIRICL file compiler.
 (in-package :miriclj)
 
+(defmethod make-load-form ((value clj-var) &optional environment)
+  (declare (ignore environment))
+  `(var-at ,(clj-var-qualified-name value)))
+
 (defmethod make-load-form ((value named-value) &optional environment)
   (if (eq (named-value-kind value) :keyword)
       `(keyword-value ,(named-value-text value) ,(named-value-separator value))

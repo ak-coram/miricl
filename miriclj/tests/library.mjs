@@ -7,8 +7,8 @@ const fixture = file => fs.readFile(new URL(file, import.meta.url), 'utf8');
 const check = await fixture('library-check.clj');
 const modes = [
   [':direct-linking t', '[[:first 1] [:second 2] [:live 3] :replacement 5 [:second 5] [:live 6] [:first 7] [:first 8]]'],
-  ['', '[[:live 1] [:live 2] [:live 3] :replacement :live [:second 5] [:live 6] [:live-copy 7] [:first 8]]'],
-  [':direct-linking nil', '[[:live 1] [:live 2] [:live 3] :replacement :live [:second 5] [:live 6] [:live-copy 7] [:live 8]]'],
+  ['', '[[:live 1] [:live 2] [:live 3] :replacement 5 [:second 5] [:live 6] [:live-copy 7] [:first 8]]'],
+  [':direct-linking nil', '[[:live 1] [:live 2] [:live 3] :replacement 5 [:second 5] [:live 6] [:live-copy 7] [:live 8]]'],
 ];
 
 const compiler = await openNodeSession({site});

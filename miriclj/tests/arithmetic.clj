@@ -44,13 +44,16 @@
 (ns arithmetic-check (:require [clojure.core :as c]
                                [arithmetic-linked :refer [hi same-number? linked-add]]))
 (defn add-pair [a b] (+ a b))
+(assert (= [true [1 1 1] [1 1] [7 3] [] [1] 6]
+           (with-redefs [clojure.core/= vector clojure.core/mod vector clojure.core/+ vector]
+             [(= 1 1) (= 1 1 1) (apply = [1 1]) (mod 7 3) (+) (+ 1) (+ 1 2 3)])))
 (defn order-pair [a b] [(< a b) (> a b) (<= a b) (>= a b) (== a b)])
 (assert (= [true false true false false] (order-pair -2 1)))
 (assert (= [false false true true true] (order-pair 1/2 0.5M) (order-pair -0.0 0.0)))
 (assert (= [false false false false false] (order-pair ##NaN 1) (order-pair 1 ##NaN)))
 (with-redefs [clojure.core/< vector clojure.core/> vector clojure.core/<= vector
               clojure.core/>= vector clojure.core/== vector]
-  (assert (= [[2 3] [2 3] [2 3] [2 3] [2 3]] (order-pair 2 3)))
+  (assert (= [true false true false false] (order-pair 2 3)))
   (assert (= [[] [nil] [1 2 3]] [(<) (< nil) (< 1 2 3)])))
 (let [seen (atom [])]
   (with-redefs [clojure.core/< <]
@@ -58,7 +61,8 @@
                            (alter-var-root #'clojure.core/< (constantly vector)) 2)
                        (do (swap! seen conj :second) 3))))
     (assert (= [:first :second] @seen))
-    (assert (= [2 3] (< 2 3)))))
+    (assert (< 2 3))
+    (assert (= [2 3] (#'< 2 3)))))
 (let [seen (atom 0)]
   (assert (= true (< (do (swap! seen inc) :ignored))))
   (assert (= 1 @seen)))
@@ -70,7 +74,9 @@
   (assert (same-number? 9223372036854775808N (apply live [hi 1])))
   (with-redefs [clojure.core/+ (fn [a b] [a b])]
     (assert (same-number? 9223372036854775808N (linked-add hi 1)))
-    (assert (= [hi 1] (add-pair hi 1) (c/+ hi 1) (apply live [hi 1]) (let [f +] (f hi 1))))
+    (assert (same-number? 9223372036854775808N (add-pair hi 1)))
+    (assert (same-number? 9223372036854775808N (c/+ hi 1)))
+    (assert (= [hi 1] (apply live [hi 1]) (let [f +] (f hi 1))))
     (assert (same-number? 9223372036854775808N (+' hi 1)))
     (assert (same-number? 9223372036854775808N (captured hi 1))))
   (let [+ vector]
@@ -78,7 +84,8 @@
     (assert (same-number? 9223372036854775808N (clojure.core/+ hi 1)))))
 
 (with-redefs [clojure.core/inc vector]
-  (assert (= [1 2] (inc 1 2))))
+  (assert (= :caught (try (eval '(inc 1 2)) (catch :default e :caught))))
+  (assert (= [1 2] (#'inc 1 2))))
 (let [seen (atom [])]
   (assert (= :caught (try (+ :bad 1 (do (swap! seen conj :last) 2))
                           (catch :default e :caught))))
@@ -92,19 +99,21 @@
                          40)
                      (do (swap! seen conj :second) 2))))
     (assert (= [:first :second] @seen))
-    (assert (= [40 2] (+ 40 2)))))
+    (assert (= 42 (+ 40 2)))
+    (assert (= [40 2] (#'+ 40 2)))))
 (assert (= 42 (add-pair 40 2)))
 
 (let [original inc'
       caller (with-redefs [clojure.core/inc' vector]
                (let [f (eval '(fn [arg] (clojure.core/inc' (arg))))]
-                 (assert (= [41] (f (fn [] 41))))
+                 (assert (= 42 (f (fn [] 41))))
                  f))]
   (with-redefs [clojure.core/inc' nil]
-    (assert (= :caught (try (caller (fn []
-                                     (alter-var-root #'clojure.core/inc' (constantly original))
-                                     41))
-                            (catch :default e :caught))))
+    (assert (= :caught
+               (try (let [g inc']
+                      (g (do (alter-var-root #'clojure.core/inc' (constantly original))
+                             41)))
+                    (catch :default e :caught))))
     (assert (= 42 (caller (fn [] 41))))))
 
 (defprotocol FieldArithmetic (call-field [obj a b]) (replace-op [obj f]))

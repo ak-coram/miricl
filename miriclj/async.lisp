@@ -236,7 +236,7 @@
   (when (clj-agent-failure agent)
     (error 'clj-error :category :state :message "Agent is failed and needs a restart"
                       :cause (clj-agent-failure agent)))
-  (let* ((bindings (acons (var-at-key 'miriclj.user::|clojure.core/*agent*|) agent *var-bindings*))
+  (let* ((bindings (acons (mark-var-bound (var-at-key 'miriclj.user::|clojure.core/*agent*|)) agent *var-bindings*))
          (action (list function args bindings *current-namespace* *evaluation-mode*))
          (send (lambda () (enqueue-agent-action agent action))))
     (cond (*transaction* (push send (transaction-sends *transaction*)))

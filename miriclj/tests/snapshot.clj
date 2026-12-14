@@ -15,7 +15,8 @@
 (defn saved-callback [x & args] (+ x 2))
 (def saved-add +)
 (def saved-inc-prime inc')
-(defn saved-live-increment [x] (inc' x))
+(defn saved-inline-increment [x] (inc' x))
+(defn saved-live-increment [x] (#'inc' x))
 (def saved-linked-increment
   (binding [*compiler-options* {:direct-linking true}]
     (eval '(fn [x] (inc' x)))))
