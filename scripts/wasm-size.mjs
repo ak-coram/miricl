@@ -67,14 +67,11 @@ export function measureFile(file, {compression} = {}) {
   return measureBytes(file, readPayload(file), compression);
 }
 
-export function measureWasm(file, {compression} = {}) {
-  const payload = readPayload(file);
-  const {bytes} = payload;
+export function* wasmSections(bytes, file) {
   const component = bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
   assert.ok(component || bytes.subarray(0, 8).equals(Buffer.from([0, 97, 115, 109, 1, 0, 0, 0])),
     `${file}: expected a WASM module or component`);
   let position = 8;
-  const sections = new Map([['header', {name: 'header', bytes: 8, count: 1}]]);
   const u32 = limit => {
     let value = 0;
     for (let shift = 0; shift < 35; shift += 7) {
@@ -97,12 +94,21 @@ export function measureWasm(file, {compression} = {}) {
       const nameLength = u32(end);
       assert.ok(position + nameLength <= end, `${file}: truncated custom section name`);
       name += `:${bytes.toString('utf8', position, position + nameLength)}`;
+      position += nameLength;
     }
+    yield {name, start, end, payload: bytes.subarray(position, end)};
+    position = end;
+  }
+}
+
+export function measureWasm(file, {compression} = {}) {
+  const payload = readPayload(file);
+  const sections = new Map([['header', {name: 'header', bytes: 8, count: 1}]]);
+  for (const {name, start, end} of wasmSections(payload.bytes, file)) {
     const section = sections.get(name) ?? {name, bytes: 0, count: 0};
     section.bytes += end - start;
     section.count++;
     sections.set(name, section);
-    position = end;
   }
   return {...measureBytes(file, payload, compression), sections: [...sections.values()]};
 }

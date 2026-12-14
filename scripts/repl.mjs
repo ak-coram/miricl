@@ -120,6 +120,15 @@ if (help) {
           runtimeBytes: compilerImage?.length ?? (await fs.stat(selectedImage)).size, outputBytes: (await fs.stat(filesystem.resolve(options.output))).size});
     } catch (error) { report(error); process.exitCode = 1; }
     finally { filesystem.close(); interpreter.close(); }
+  } else if (interpreter.terminal) {
+    // Application images own their reader, multiline input and prompts.
+    const {start, readLine, end} = interpreter.terminal;
+    const input = readline.createInterface({input: process.stdin, output: process.stdout});
+    try {
+      process.stdout.write((await start()).output);
+      for await (const line of input) process.stdout.write((await readLine(line)).output);
+      process.stdout.write((await end()).output);
+    } finally { input.close(); filesystem.close(); interpreter.close(); }
   } else {
     const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
     const input = readline.createInterface({input: process.stdin, output: process.stdout, terminal});

@@ -6,8 +6,9 @@ import path from 'node:path';
 
 export async function openNodeSession({site = new URL('../build/miriclj/site/', import.meta.url), ...options} = {}) {
   const base = site instanceof URL ? site : pathToFileURL(path.resolve(site) + path.sep);
-  const {createSession} = await import(new URL('session.mjs', base));
-  return createSession(name => fs.readFile(new URL(name, base)), options);
+  const {loadMiricl} = await import(new URL('miricl-loader.mjs', base));
+  const vm = await loadMiricl(new URL('miriclj-image.wasm.gz', base), options);
+  return {vm, evaluate: vm.evaluateClojure, get namespace() {return vm.clojureNamespace;}, close: () => vm.close()};
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -92,13 +92,13 @@ const imageName = 'miriclj-image.wasm.gz';
 const image = await initializeMiriclj(runtime, await fs.readFile(output));
 const site = await fs.mkdtemp(path.join(directory, 'site-'));
 await fs.mkdir(path.join(site, 'examples'));
-const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs', 'session.mjs', 'session.lisp', 'wasi-repl.lisp',
+const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs',
   ...new Set(examples.map(example => example.file))];
 const shared = ['repl-debugger.mjs', 'miricl-loader.mjs'];
 const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];
 await Promise.all([
   ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),
-  fs.copyFile(path.join(app, 'repl.mjs'), path.join(site, 'repl.mjs')),
+  fs.writeFile(path.join(directory, 'miriclj-image.wasm'), image),
   ...shared.map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
   ...worksheet.map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(site, name))),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(site, 'LICENSE')),

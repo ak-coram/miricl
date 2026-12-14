@@ -8,53 +8,44 @@ own page.
 
 Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
 Save the following as =hello.html= beside both downloads, serve that directory
-over HTTP, and open the page. It displays =Hello, world!=.
+over HTTP, and open the page. Click =Say hello= to change the button's
+label to =Hello, world!=.
 
 #+begin_src html
 <!doctype html>
 <meta charset="utf-8">
 <title>Hello from miriclj</title>
-<pre id="output"></pre>
+<button disabled onclick="this.textContent = clj('user/greet')('world')">Say hello</button>
 <script type="module">
   import {loadMiricl} from './miricl-loader.mjs';
 
-  const vm = await loadMiricl('./miriclj-image.wasm.gz');
-  try {
-    const {output} = await vm.evaluateAsync(
-      String.raw`(progn (miriclj:eval-source "(println \"Hello, world!\")") (values))`,
-      {eof: true}
-    );
-    document.querySelector('#output').textContent = output;
-  } finally {
-    vm.close();
-  }
+  const app = await loadMiricl('./miriclj-image.wasm.gz');
+  await app.evaluateClojure('(defn greet [name] (str "Hello, " name "!"))');
+  window.clj = app.clojureFunction;
+  document.querySelector('button').disabled = false;
 </script>
 #+end_src
 
-=miriclj:eval-source= reads and runs the Clojure source string. The Clojure
-=println= writes the greeting. The enclosing Lisp form ends with =(values)=
-so the page shows only the printed line.
+=clj('user/greet')= looks up =greet= in the default =user= namespace.
+The button passes it a name and displays the returned string. Keep the
+instance open while the page uses Clojure callbacks.
 
 * Run the terminal REPL
 
-For Node.js 26, save [[https://ak-coram.github.io/miricl/miriclj/repl.mjs][repl.mjs]] and [[https://ak-coram.github.io/miricl/miriclj/wasi-repl.lisp][wasi-repl.lisp]] beside the
-[[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][compressed image]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][loader]] from the web example.
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]]. Node.js 26 also needs [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]].
+Run either command.
 
 #+begin_src sh
-node repl.mjs
-#+end_src
+node miricl.js miriclj-repl.wasm
 
-For Wasmtime 51, download just [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]].
-
-#+begin_src sh
+# Wasmtime 51
 wasmtime run -W stack-switching=y -S p3=y miriclj-repl.wasm
 #+end_src
 
 * Develop your own browser app
 
 Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and
-[[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Download [[https://ak-coram.github.io/miricl/miriclj/session.mjs][session.mjs]], [[https://ak-coram.github.io/miricl/miriclj/session.lisp][session.lisp]] and [[https://ak-coram.github.io/miricl/miriclj/wasi-repl.lisp][wasi-repl.lisp]] into
-the same directory. The inline Clojure runs in the page and has direct
+[[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. The inline Clojure runs in the page and has direct
 access to the DOM.
 
 #+begin_src html
@@ -62,6 +53,7 @@ access to the DOM.
 <meta charset="utf-8">
 <title>My app</title>
 <h1></h1>
+<button disabled onclick="clj('user/greet')('Ada')">Greet Ada</button>
 <script type="text/x-clojure" id="app">
   (defn greet [name]
     (set! (.-textContent (.querySelector js/document "h1"))
@@ -69,22 +61,22 @@ access to the DOM.
   (greet "world")
 </script>
 <script type="module">
-  import {createSession} from "./session.mjs";
+  import {loadMiricl} from "./miricl-loader.mjs";
 
-  const readAsset = async name => (await fetch(name)).arrayBuffer();
-  const app = await createSession(readAsset, {
-    development: location.hostname === "127.0.0.1" && location.search === "?dev"
-  });
-  await app.evaluate(document.querySelector("#app").textContent);
+  const dev = location.hostname === "127.0.0.1" && location.search === "?dev";
+  const app = await loadMiricl("./miriclj-image.wasm.gz", {dev});
+  await app.evaluateClojure(document.querySelector("#app").textContent);
+  window.clj = app.clojureFunction;
+  document.querySelector("button").disabled = false;
 </script>
 #+end_src
 
-For Node.js, download [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] and [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]]. For Wasmtime,
-download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]]. Run one of these commands in the app directory.
+Use the terminal files above to start a development server in the app
+directory. Only the HTML, loader and compressed image need to ship.
 
 #+begin_src sh
 # Node.js
-node miricl.js miricl-repl.wasm --dev-server --repl-bridge
+node miricl.js miriclj-repl.wasm --dev-server --repl-bridge
 
 # Wasmtime
 wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
@@ -121,7 +113,7 @@ with the =pop-to-buffer= line replaced by one of these calls.
 
 #+begin_src emacs-lisp
 ;; Node.js
-(pop-to-buffer (make-comint "miriclj" "node" nil "repl.mjs"))
+(pop-to-buffer (make-comint "miriclj" "node" nil "miricl.js" "miriclj-repl.wasm"))
 
 ;; Wasmtime
 (pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"
@@ -131,8 +123,8 @@ with the =pop-to-buffer= line replaced by one of these calls.
 * Build and package Clojure code
 
 The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miricl/actions][MIRICL CI]] includes the
-Clojure overlay for =miricl.wasm= and the standalone =miriclj-repl.wasm=
-WASI command.
+Clojure overlay for =miricl.wasm= and the =miriclj-repl.wasm=
+command for Node and Wasmtime.
 
 Run the build commands from the repository root.
 
@@ -399,6 +391,24 @@ index and array, so the callback needs to accept all three arguments.
 
 Passing the same function again reuses its JavaScript callback. Keep
 the function if you plan to remove an event listener later.
+
+Use =app.clojureFunction= with a fully qualified name to get a JavaScript
+function. It follows the Var, so redefining the function at the REPL
+updates existing listeners. The [[*Develop your own browser app][browser app above]] makes this lookup
+available to inline HTML handlers as =clj=. In a module you can use it
+directly without creating a global.
+
+#+begin_src js
+const greet = app.clojureFunction("user/greet");
+greet("Ada");
+#+end_src
+
+You can also attach a listener directly from Clojure.
+
+#+begin_src clojure
+(.addEventListener (.querySelector js/document "h1")
+                   "click" (fn [_] (greet "Grace")))
+#+end_src
 
 Catch JavaScript exceptions with =catch :default=. Use =ex-cause= to
 inspect the value JavaScript threw.

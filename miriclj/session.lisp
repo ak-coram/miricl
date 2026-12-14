@@ -2,6 +2,23 @@
 
 (js:define-import publish-repl-value ("miriclj" "value") (:string) :void)
 (js:define-import publish-repl-namespace ("miriclj" "namespace") (:string) :void)
+(js:define-import publish-function-lookup ("miriclj" "lookup") (:value) :void)
+
+(defun lookup-clojure-function (name)
+  ;; Wrap the Var so installed listeners follow subsequent definitions.
+  (let* ((qualified (js:from-js name))
+         (var (and (stringp qualified) (find-var qualified)))
+         (root (and var (var-value var))))
+    (cond ((null var) js:+undefined+)
+          ((or (clj-function-p root) (clj-multifn-p root) (functionp root)
+               (foreign-function-p root))
+           (foreign-callback var))
+          (t js:+null+))))
+
+(defun initialize-session ()
+  (publish-repl-namespace *current-namespace*)
+  (publish-function-lookup (js:callback #'lookup-clojure-function))
+  (values))
 
 (defun debug-value-text (value &optional realize-sequences)
   (handler-case
@@ -63,4 +80,10 @@
            (abort () :report "Return to the Clojure REPL." nil)))
     (when step (miricl-debugger:remove-breakpoint 'submission))
     (publish-repl-namespace *current-namespace*))
+  (values))
+
+(defun submit-repl-line (line first)
+  (when first (reset-terminal-input))
+  (wasi-repl-line line 1048576)
+  (publish-repl-namespace *current-namespace*)
   (values))

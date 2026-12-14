@@ -11,7 +11,10 @@ const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.
   : new URL('../../build/miriclj/site/', import.meta.url);
 const {size} = await fs.stat(new URL('miriclj-image.wasm.gz', site));
 assert.ok(size < 2 ** 21, `Packaged worksheet is ${size} gzip bytes and must fit below 2 MiB.`);
-const terminal = execFileSync(process.execPath, [fileURLToPath(new URL('repl.mjs', site))], {
+const terminal = execFileSync(process.execPath, [
+  fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)),
+  fileURLToPath(new URL('miriclj-repl.wasm', site)),
+], {
   input: '(def greeting "Hello")\n(missing-call)\n(str greeting\n " from Node!")\n',
   encoding: 'utf8',
 });
@@ -39,20 +42,31 @@ try {
   console.log('Standalone overlay and saved image restored with live Vars, functions, macros, exceptions, collections and a callable protocol implementation.');
 } finally {restored.close();}
 
-const first = await openNodeSession({site});
+const first = await loadMiricl(new URL('miriclj-image.wasm.gz', site));
 try {
-  assert.equal(first.namespace, 'user');
-  const result = await first.evaluate('(ns snapshot-isolation) (def session-only 17) session-only');
+  assert.equal(first.clojureNamespace, 'user');
+  const result = await first.evaluateClojure('(ns snapshot-isolation) (def session-only 17) session-only');
   assert.equal(result.namespace, 'snapshot-isolation');
   assert.equal(result.value, '17');
-  await first.evaluate('(def session-only 42)', {mode: 'native'});
-  bytes = first.vm.saveImage();
+  await first.evaluateClojure('(def session-only 42)', {mode: 'native'});
+  const name = 'snapshot-isolation/apply-change';
+  assert.throws(() => first.clojureFunction('apply-change'), /qualified/);
+  assert.throws(() => first.clojureFunction(name), ReferenceError);
+  assert.throws(() => first.clojureFunction('snapshot-isolation/session-only'), TypeError);
+  await first.evaluateClojure('(defn apply-change [x] (inc x))', {mode: 'hir'});
+  const change = first.clojureFunction(name);
+  assert.equal(change(4), 5);
+  await first.evaluateClojure('(defn apply-change [x] (+ x 2))', {mode: 'native'});
+  assert.equal(first.clojureFunction(name), change);
+  assert.equal(change(4), 6);
+  bytes = first.saveImage();
 } finally {first.close();}
 const edited = await loadMiricl(bytes);
 try {
+  assert.equal(edited.clojureFunction('snapshot-isolation/apply-change')(4), 6);
   for (const mode of ['hir', 'native']) {
-    const result = await edited.evaluateAsync(`(miriclj:pr-value (miriclj:eval-source "snapshot-isolation/session-only" :mode :${mode}))`);
-    assert.equal(result.output.trim(), '"42"');
+    const result = await edited.evaluateClojure('session-only', {mode});
+    assert.equal(result.value, '42');
   }
 } finally {edited.close();}
 const next = await openNodeSession({site});

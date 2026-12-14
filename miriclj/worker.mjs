@@ -1,14 +1,7 @@
-import {createSession} from './session.mjs';
+import {loadMiricl} from './miricl-loader.mjs';
 
 let session, busy = false;
 const stops = new Map();
-async function readAsset(name) {
-  const url = new URL(name, import.meta.url);
-  if (!url.search) url.search = new URL(import.meta.url).search;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Could not load ${name} (HTTP ${response.status}).`);
-  return new Uint8Array(await response.arrayBuffer());
-}
 function onDebugger(event) {
   if (event.type === 'stopped') {
     stops.set(event.stop.sessionId, event.stop);
@@ -38,20 +31,20 @@ onmessage = async ({data}) => {
   busy = true;
   try {
     if (data.type === 'start') {
-      session = await createSession(readAsset, {onDebugger, development: data.development,
+      postMessage({type: 'status', message: 'Loading miriclj'});
+      session = await loadMiricl(new URL('miriclj-image.wasm.gz', import.meta.url), {onDebugger, dev: data.development,
         onNamespace: namespace => postMessage({type: 'namespace', namespace}),
-        progress: message => postMessage({type: 'status', message}),
         onOutput: output => postMessage({type: 'output', output})});
-      postMessage({type: 'ready', namespace: session.namespace});
+      postMessage({type: 'ready', namespace: session.clojureNamespace});
     } else if (data.type === 'evaluate') {
       if (!session) throw new Error('miriclj has not finished loading.');
       const start = performance.now();
-      const {value, output, namespace, aborted} = await session.evaluate(data.source, {file: data.file, mode: data.mode});
+      const {value, output, namespace, aborted} = await session.evaluateClojure(data.source, {file: data.file, mode: data.mode});
       postMessage({type: 'result', output, namespace, milliseconds: Math.round(performance.now() - start),
         ...(aborted ? {failed: true, errorMessage: 'Evaluation aborted.'} : {results: [{text: value}]})});
     }
   } catch (error) {
-    postMessage({type: 'error', message: error.message, namespace: session?.namespace,
+    postMessage({type: 'error', message: error.message, namespace: session?.clojureNamespace,
       output: error.output, backtrace: error.backtrace});
   } finally {busy = false;}
 };

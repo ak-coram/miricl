@@ -59,7 +59,7 @@ const coaltonImage = [
 const miricljImage = {file: 'build/miriclj/site/miriclj-image.wasm.gz', kind: 'wasm',
   description: 'miriclj — initialized language, runtime and compiler (included in total above)'};
 const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
-  description: 'miriclj — standalone WASI Clojure REPL download'};
+  description: 'miriclj — Clojure REPL for Node and Wasmtime'};
 const mcclimArtifacts = [
   {file: 'mcclim/', description: 'McCLIM — demonstrations page, scripts and reusable native Lisp image',
     kind: 'application', files: ['index.html', 'app.mjs', 'startup.lisp', 'miricl-loader.mjs', 'miricl-mcclim.wasm.gz']

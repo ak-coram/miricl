@@ -223,12 +223,13 @@ try {
     }
     assert.equal(await submit(source.replace('{:bulb 2}', '{:bulb 2 :cable 4}')), '32');
   }
-  if (server) {
-    // Serve the packaged worksheet directly from its Clojure WASI component.
-    const host = await startHost('wasmtime', path.resolve(target, 'miriclj-repl.wasm'), 'dev-server+repl-bridge', path.resolve(target));
+  if (server) for (const runtime of ['wasmtime', 'node']) {
+    // Separate origins keep one worksheet's saved session out of the other.
+    const http = testPorts.http + (runtime === 'node' ? 1 : 0);
+    const host = await startHost(runtime, path.resolve(target, 'miriclj-repl.wasm'), 'dev-server+repl-bridge', path.resolve(target), {http});
     let terminal;
     try {
-      await run('Page.navigate', {url: `http://127.0.0.1:${testPorts.http}/index.html?dev=${testPorts.websocket}`});
+      await run('Page.navigate', {url: `http://127.0.0.1:${http}/index.html?dev=${testPorts.websocket}`});
       await until('document.querySelector("#evaluate")?.disabled === false');
       terminal = await connectTerminal();
       await waitFor(() => terminal.output.endsWith('user=> '), 'Clojure bridge prompt');
@@ -240,7 +241,7 @@ try {
       await until('document.querySelector("#namespace").textContent === "bridge-demo"');
       await submit('(def labels ["ice" "fog"])');
       assert.match(await terminal.send('{:labels labels}', 'bridge-demo=> '), /\{:labels \["ice" "fog"\]\}/u);
-      console.log('Clojure WASI bridge passed shared Vars, namespace, multiline forms, printing and recovery.');
+      console.log(runtime + ' Clojure bridge passed shared Vars, namespace, multiline forms, printing and recovery.');
     } finally {terminal?.socket.destroy(); await host.close();}
   }
   assert.deepEqual(failedAssets, []); assert.deepEqual(exceptions, []);

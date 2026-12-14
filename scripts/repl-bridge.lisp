@@ -490,8 +490,8 @@
           (concatenate 'string "(module" (subseq wat (+ start 19) end)))
         wat)))
 
-(defun repl-bridge-core-wasm ()
-  (wasm-without-debug-names (wt:wat-to-wasm (repl-bridge-wat :core-only t))))
+(defun repl-bridge-core-wasm (&key (prompt "miricl> "))
+  (wasm-without-debug-names (wt:wat-to-wasm (repl-bridge-wat :core-only t :prompt prompt))))
 
 (defun wasm-with-custom-section (wasm name payload)
   (let ((section (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
