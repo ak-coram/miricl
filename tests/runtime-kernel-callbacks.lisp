@@ -58,7 +58,15 @@
    (global.set $ordinary (i32.add (global.get $ordinary) (i32.const 1)))
    (if (global.get $thread-active) (then (call $thread-checkpoint)))
    throw $transfer)
-" text
+ ;; Reserve -2 as an inadmissible operand in this integer substrate.
+ (func $native-checked-value (param externref) (result (ref null eq))
+   local.get 0 any.convert_extern ref.cast (ref i31) i31.get_s
+   i32.const -2 i32.eq if throw $transfer end
+   local.get 0 any.convert_extern ref.cast (ref null eq))
+" (miricl::wat-fragment-text (miricl::$kernel-check1))
+  (miricl::wat-fragment-text (miricl::$kernel-check2))
+  (miricl::wat-fragment-text (miricl::$kernel-check3))
+  text
  ;; Append the substrate type so explicit worker type indices stay unchanged.
 "(type $boxed-integer (struct (field i64)))
  (func (export \"run\") (param i32 i32 i32 i32) (result i32)
@@ -132,7 +140,9 @@
       '((defun callback-test-entry (callback selector object extra)
           (declare (optimize (debug 0) (safety 0)))
           (let ((copy callback)) (values (funcall copy selector object extra)))))
-      '((0 7 23 41 23 :direct) (0 -1 23 41 :transfer :direct) (0 7 31 43 31 :direct)))
+      '((0 7 23 41 23 :direct) (0 -1 23 41 :transfer :direct)
+        (0 -2 23 41 :transfer :rejected) (0 7 -2 41 :transfer :rejected)
+        (0 7 23 -2 :transfer :rejected) (0 7 31 43 31 :direct)))
     (fixture "ordinary"
       '((defun callback-test-entry (callback selector object extra)
           (declare (optimize (debug 0) (safety 0)))

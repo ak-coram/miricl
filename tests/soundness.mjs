@@ -102,6 +102,12 @@ try {
                    (handler-case (progn (funcall (funcall maker (lambda () nil) owner plan 20) 1) nil)
                      (error () (recover)))))
           (and (reject class #())
+            (reject class (vector (cons 1 #(nil nil)) slots #(0 nil)))
+            (reject class (vector (cons 2 #(0)) slots #(0 1)))
+            (let ((defaults (vector nil nil)) (called nil))
+              (setf (svref defaults 0) (lambda ()
+                (setq called t) (setf (svref defaults 1) :invalid) 0))
+              (and (reject class (vector (cons 3 defaults) slots #(1 2))) called))
             (reject class (vector 1 slots #(-1 nil)))
             (reject class (vector 1 slots #(1 nil)))
             (let ((bindings (vector nil 0)) (called nil))
@@ -203,6 +209,7 @@ try {
         (ref-framed-match nil nil) (check-ref-live-observer) (check-ref-wide-captures)
         (= (soundness-shared-boa-serial (funcall *soundness-shared-constructor* 2))
            (1+ *soundness-shared-serial*))
+        (check-soundness-optional-boa)
         (equal (multiple-value-list (funcall *soundness-shared-next*)) '(42 :retained)))`,
       {eof: true}).output, 'T\n');
     } finally { generated?.close(); }
@@ -1800,7 +1807,7 @@ try {
   const rank1ShortBacking = rank1Value("(make-array 1 :element-type 'fixnum)");
   const rank1BrokenNumeric = rank1Clone(rank1Numeric, fields => {fields[rank1BackingSlot] = rank1ShortBacking;});
   const rank1WrongNumericBacking = rank1Clone(rank1Numeric, fields => {fields[rank1BackingSlot] = rank1Base;});
-  const rank1FalseHeaders = [10, 34, 35, 36].map(tag => rank1Clone(rank1Value('(make-pathname :name "fixture")'), fields => {
+  const rank1FalseHeaders = [10, 34, 35, 36, 7].map(tag => rank1Clone(rank1Value('(make-pathname :name "fixture")'), fields => {
     fields[0] = (fields[0] & ~63) | tag;
   }));
   // A zero-offset view exposes index zero of malformed backing unless the
@@ -2910,7 +2917,7 @@ try {
   }
   for (const mode of [-1, 4])
     rejectPacketOperation(() => vm.vm['native-apply-list'](provedRoot, applyArguments, mode));
-  for (const invalid of [packets.empty(), digits]) {
+  for (const invalid of [packets.empty(), digits, ...rank1FalseHeaders]) {
     const badTail = vm.vm['native-cons'](elements[0], invalid);
     const badElement = vm.vm['native-cons'](invalid, null);
     rejectPacketOperation(() => vm.vm['native-check-apply-list'](badTail));
@@ -3030,12 +3037,15 @@ try {
       'Escaped CALL-NEXT-METHOD retains original argument slots and all values after foreign array mutation.');
     // Completion through the fill-once builder also supplies no ownership
     // authority: the canonical foreign mutator can still alias that storage.
-    const built = vm.vm['native-arguments'](originalOperands.length);
-    originalOperands.forEach((value, index) => vm.vm['native-argument-set'](built, index, value));
-    const builtEscaped = call(nextGeneric, built);
-    packets.set(built, 0, changedFirst);
-    assert.deepEqual(vm.javascript.list(vm.vm['native-call'](null, builtEscaped, packets.empty()), value => value),
-      [originalFirst, null, ...originalOperands.slice(2, 5), null]);
+    for (const operands of [originalOperands.slice(0, 4), originalOperands]) {
+      const built = vm.vm['native-arguments'](operands.length);
+      operands.forEach((value, index) => vm.vm['native-argument-set'](built, index, value));
+      const builtEscaped = call(nextGeneric, built);
+      packets.set(built, 0, changedFirst);
+      packets.set(built, 3, changedFirst);
+      assert.deepEqual(vm.javascript.list(vm.vm['native-call'](null, builtEscaped, packets.empty()), value => value),
+        [originalFirst, null, operands[2], operands[3], operands[4] ?? null, null]);
+    }
     rejectPacketOperation(() => call(nextGeneric, vm.vm['native-arguments'](1)));
   }
   const sharedOperand = vm.vm['native-cons'](originalFirst, null);
@@ -3108,6 +3118,14 @@ try {
     const plus = canonicalCode('+'), divide = canonicalCode('/');
     const terms = packetOf([1, 2, 3, 4, 5, 6, 7, 8]);
     const sum = () => ieee(null, terms, plus, 1);
+    // Both an entry miss and a fixed standard call can discard the designator.
+    // Neither may skip checking that the incoming reference is a Lisp value.
+    for (const invalid of [packets.empty(), ...rank1FalseHeaders]) {
+      rejectPacketOperation(() => vm.vm['native-file-entry'](invalid, 0));
+      rejectPacketOperation(() => ieee(invalid, terms, plus, 1));
+    }
+    assert.equal(vm.vm['native-file-entry'](pair, 0), null);
+    assert.equal(sum(), 36);
     vm.vm['native-return2'](originalFirst, changedFirst);
     assert.deepEqual(vm.javascript.list(ieee(null, terms, plus, 0), value => value), [36]);
     assert.equal(acrossEntryInterrupt(() => packets.set(terms, 7, 9), sum), 36);
@@ -3238,11 +3256,8 @@ try {
   }
   console.log('Soundness: native ingress snapshots foreign raw slots before retaining escaped next-method calls.');
 
-  let initializerPacket;
-  vm.javascript.imports['soundness-packet'] = {mutate() {
-    packets.set(initializerPacket, 2, changedFirst);
-    packets.set(initializerPacket, 4, elements[0]);
-  }};
+  let mutateInitializer;
+  vm.javascript.imports['soundness-packet'] = {mutate() { mutateInitializer(); }};
   evaluate(`(js:define-import soundness-packet-mutate ("soundness-packet" "mutate") () :void)
     (values)`);
   const keywordList = vm.vm['native-primary-call'](null,
@@ -3424,6 +3439,31 @@ try {
     } finally {delete vm.javascript.imports['soundness-live-key'];}
   }
   const initializedEntry = packetEntry(initialized);
+  // An earlier default can change a later keyword value in a shared vector.
+  const keywordVector = vm.vm['native-make-vector-inline'](3, null);
+  [originalFirst, later, originalOperands[2]].forEach((value, i) =>
+    vm.vm['native-vector-set-constant'](keywordVector, i, value));
+  mutateInitializer = () => vm.vm['native-vector-set-constant'](keywordVector, 2, changedFirst);
+  assert.deepEqual(vm.javascript.list(initializedEntry(initialized, keywordVector), value => value),
+    [originalFirst, changedFirst, null]);
+  assert.equal(vm.vm['native-argument'](keywordVector, 2), changedFirst);
+  // Raw packet slots are private snapshots, even for one keyword pair.
+  const shortPacket = vm.vm['native-args3'](originalFirst, later, originalOperands[2]);
+  let initializerCalls = 0;
+  mutateInitializer = () => {
+    initializerCalls++;
+    packets.set(shortPacket, 2, changedFirst);
+  };
+  for (const invalid of [digits, packets.empty()]) {
+    packets.set(shortPacket, 2, invalid);
+    rejectPacketOperation(() => initializedEntry(initialized, shortPacket));
+    assert.equal(initializerCalls, 0);
+  }
+  packets.set(shortPacket, 2, originalOperands[2]);
+  assert.deepEqual(vm.javascript.list(initializedEntry(initialized, shortPacket), value => value),
+    [originalFirst, originalOperands[2], null]);
+  assert.equal(initializerCalls, 1);
+  assert.equal(vm.vm['native-argument'](shortPacket, 2), changedFirst);
   for (const call of [
     args => vm.javascript.link(0, vm.vm['native-call'](null, initialized, args)),
     args => vm.vm['native-primary-call'](null, initialized, args),
@@ -3431,8 +3471,12 @@ try {
     args => vm.javascript.link(9, initialized, args),
     args => initializedEntry(initialized, args),
   ]) {
-    initializerPacket = packets.wide(originalFirst, later, originalOperands[2],
+    const initializerPacket = packets.wide(originalFirst, later, originalOperands[2],
       third, originalOperands[3], allowOtherKeys, vm.javascript.true);
+    mutateInitializer = () => {
+      packets.set(initializerPacket, 2, changedFirst);
+      packets.set(initializerPacket, 4, elements[0]);
+    };
     assert.deepEqual(vm.javascript.list(call(initializerPacket), value => value),
       [originalFirst, originalOperands[2], originalOperands[3]],
       'A callback in an earlier default cannot mutate later supplied argument slots.');

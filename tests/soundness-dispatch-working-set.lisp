@@ -73,6 +73,22 @@
 (defun wide-call (receiver tag marker)
   (multiple-value-list (wide-read 1 2 3 marker receiver tag)))
 
+(defun check-wide-protocol ()
+  (let ((receiver (first *evicted-receivers*)) (hook nil))
+    (flet ((read-wide () (wide-call receiver *left-key* :marker)))
+      (assert (equal (read-wide) '(:a-left :marker)))
+      (unwind-protect
+           (progn
+             (setq hook
+                   (eval '(defmethod miricl-mop:compute-effective-method :around
+                              ((generic (eql #'wide-read)) combination methods)
+                            (declare (ignore combination methods))
+                            '(values :custom nil :extra))))
+             (dotimes (i 3)
+               (assert (equal (read-wide) '(:custom nil :extra)))))
+        (when hook (remove-method #'miricl-mop:compute-effective-method hook)))
+      (assert (equal (read-wide) '(:a-left :marker))))))
+
 (defun check-projections ()
   (let ((a (first *evicted-receivers*)) (b (second *evicted-receivers*))
         (other (list :key)) (number (parse-integer (write-to-string *integer-key*))))
@@ -122,8 +138,24 @@
         nil)
     (error () t)))
 
+(defun check-specializer-properties ()
+  (let ((metadata (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%GENERIC-DISPATCH-METADATA")))
+        (allocate (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%ALLOCATE")))
+        (cycle (list :object 7)))
+    (setf (cddr cycle) cycle)
+    (flet ((read-key (properties)
+             (funcall metadata 1 (funcall allocate (find-class 'standard-object) properties) nil)))
+      ;; An early match must not hide an invalid tail.
+      (dolist (bad (list cycle (list :object 7 :extra) (list* :object 7 :dotted)))
+        (assert (handler-case (progn (read-key bad) nil) (error () t)))
+        (assert (eq (read-key (list :x nil :object :yes :object nil)) :yes)))
+      (assert (null (read-key (list :object nil :object :later))))
+      (assert (null (read-key (list :missing nil)))))))
+
 (defun evicted-warm ()
+  (check-specializer-properties)
   (check-projections)
+  (check-wide-protocol)
   (check-class-pairs)
   (check-argument-counts)
   (dotimes (pass 3)

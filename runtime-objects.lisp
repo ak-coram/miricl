@@ -39,12 +39,19 @@
   #@(i32.ge_s (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $x)))
     (i32.const 0)))
 
+(defun wat-header-kind (header)
+  `(i32.and (struct.get $obj $tag ,header) (i32.const 63)))
+
 (define-runtime-function $header-tag-valid-p (($x (ref $obj)) ($kind i32)) (i32)
   ;; These kinds belong to distinct WasmGC types and cannot be represented
   ;; by an ordinary object header. KIND is the six-bit header field.
   #@(if (i32.eq (local.get $kind) (i32.const 35)) (then (return (ref.test (ref $array) (local.get $x)))))
   #@(i64.eqz (i64.and (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $kind)))
-    (i64.const ,(miricl-compiler::native-special-header-mask)))))
+    ;; Designators, structure calls and checked hash-table accesses accept these header
+    ;; kinds directly. None may require additional representation checks.
+    (i64.const ,(let ((mask (miricl-compiler::native-special-header-mask)))
+                  (assert (zerop (logand mask (logior (ash 1 6) (ash 1 8) (ash 1 23) (ash 1 29)))))
+                  mask)))))
 
 (define-runtime-function $tag
     (($x :nullable-object))
@@ -57,7 +64,7 @@
   ;; not run either of the independent array layout validators.
   #@(block $non-header (result (ref null eq))
     (local.set $object (br_on_cast_fail $non-header (ref null eq) (ref $obj) (local.get $x)))
-    (local.set $kind (i32.and (struct.get $obj $tag (local.get $object)) (i32.const 63)))
+    (local.set $kind ,(wat-header-kind '(local.get $object)))
     ,(wat-fail-when #@(i32.eqz (call $header-tag-valid-p (local.get $object) (local.get $kind))) :malformed-form)
     (return (local.get $kind)))
   #@(drop)
@@ -84,7 +91,7 @@
   #@(block $non-header (result (ref null any))
     (local.set $object (br_on_cast_fail $non-header (ref null any) (ref $obj) (local.get $x)))
     (return_call $header-tag-valid-p (local.get $object)
-      (i32.and (struct.get $obj $tag (local.get $object)) (i32.const 63))))
+      ,(wat-header-kind '(local.get $object))))
   #@(drop)
   #@(if (ref.test (ref $packed-vector) (local.get $x)) (then (return_call $packed-valid-p (ref.cast (ref $packed-vector) (local.get $x)))))
   #@(return_call $vector-shape-p (local.get $x)))
@@ -149,12 +156,35 @@
                   :b #@(local.get $b)
                   :c #@(local.get $c)))
 
+(defun wat-designator-header (value kind hit miss &key header-only)
+  ;; Both designator kinds are ordinary on every physical $obj subtype.
+  ;; A function is a frequent negative SYMBOLP test in call dispatch.
+  ;; HEADER-ONLY predicates reject other physical shapes without inspecting
+  ;; them. The general queries must still diagnose malformed nonheaders.
+  (let ((other (ecase kind (6 8) (8 6))))
+    (runtime-wat-sequence
+      #@(block $non-header (result (ref null eq))
+        (local.set $header (br_on_cast_fail $non-header (ref null eq) (ref $obj) (local.get ,value)))
+        (if (i32.eq (local.tee $kind ,(wat-header-kind '(local.get $header))) (i32.const ,kind))
+          (then (return ,(wat-fragment hit))))
+        (if (i32.eq (local.get $kind) (i32.const ,other)) (then (return (i32.const ,miss))))
+        ,(wat-fail-when #@(i32.eqz (call $header-tag-valid-p (local.get $header) (local.get $kind)))
+          :malformed-form)
+        (return (i32.const ,miss)))
+      #@(drop)
+      (if header-only "" #@(drop (call $tag (local.get ,value))))
+      #@(i32.const ,miss))))
+
+(define-runtime-function $header-symbol-p (($value :nullable-object)) (i32)
+  (:locals ($header (ref $obj)) ($kind i32))
+  (wat-designator-header '$value 6 #@(i32.const 1) 0 :header-only t))
+
 (define-runtime-function $id
     (($x :nullable-object))
     (i32)
+  (:locals ($header (ref $obj)) ($kind i32))
   #@(if (ref.is_null (local.get $x)) (then (return (i32.const 0))))
-  #@(if (i32.ne (call $tag (local.get $x)) (i32.const 6)) (then (return (i32.const -1))))
-  #@(struct.get $obj $n (ref.cast (ref $obj) (local.get $x))))
+  (wat-designator-header '$x 6 #@(struct.get $obj $n (local.get $header)) -1))
 
 (define-runtime-function $symbol
     (($id i32))
@@ -324,7 +354,7 @@
   ($value-n)
   ($allocate-object-tag)
   ($node)
-  ($id)
+  ($header-symbol-p) ($id)
   ($symbol)
   ($symbol-index-get) ($symbol-index-set)
   ($bool))

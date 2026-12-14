@@ -846,9 +846,7 @@
     (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $key))))
 
 (define-runtime-function $constructor-symbol-p (($value :nullable-object)) (i32)
-  #@(if (ref.is_null (local.get $value)) (then (return (i32.const 1))))
-  #@(if (i32.eqz (ref.test (ref $obj) (local.get $value))) (then (return (i32.const 0))))
-  #@(i32.eq (call $tag (local.get $value)) (i32.const 6)))
+  #@(i32.or (ref.is_null (local.get $value)) (call $header-symbol-p (local.get $value))))
 
 (define-runtime-function $constructor-class-match (($class :nullable-object) ($specializer :nullable-object)) (i32)
   (:locals ($cpl :nullable-object) ($remaining i32) ($found i32))

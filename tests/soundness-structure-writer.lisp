@@ -56,6 +56,31 @@
         (assert (eql (soundness-boa-finalization-value item) (- n)))
         (assert (eql (soundness-boa-finalization-serial item) n))))))
 
+;; Retained initfunctions run in parameter order before remaining slots,
+;; including after serialization. Explicit NIL suppresses the inherited thunk.
+(let ((n 0))
+  (defstruct (soundness-optional-boa
+               (:constructor soundness-optional (&optional b (a) (c nil) d)))
+    (serial (incf n)) (a (incf n)) (b (values (incf n) :extra)) (c (error "suppressed")) d)
+  (defun check-soundness-optional-boa ()
+    (setq n 0)
+    (let ((ctor (symbol-function 'soundness-optional)))
+      (flet ((check (args expected)
+               (let* ((results (multiple-value-list (apply ctor args))) (item (car results)))
+                 (assert (null (cdr results)))
+                 (assert (equal (list (soundness-optional-boa-serial item)
+                                      (soundness-optional-boa-a item)
+                                      (soundness-optional-boa-b item)
+                                      (soundness-optional-boa-c item)
+                                      (soundness-optional-boa-d item)) expected)))))
+        (assert (handler-case (progn (funcall ctor 1 2 3 4 5) nil) (program-error () t)))
+        (check nil '(3 2 1 nil nil))
+        (check '(nil) '(5 4 nil nil nil))
+        (check '(1 2) '(6 2 1 nil nil))
+        (check '(1 2 3 4) '(7 2 1 3 4))
+        t))))
+(assert (check-soundness-optional-boa))
+
 (defstruct (soundness-sparse (:constructor soundness-sparse (&aux x y))
                              (:constructor soundness-full))
   x y)
@@ -109,6 +134,20 @@
     ;; Repair the same descriptor and retry the accessor installation.
     (let ((allocate (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%ALLOCATE")))
           (maker (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%STRUCTURE-FUNCTION"))))
+      ;; Capture an in-range hint for the wrong slot. A compiled call
+      ;; must still read X by name after the original layout is restored.
+      (let* ((x (find 'x slots :key (lambda (slot) (funcall get slot :name))))
+             (y (find 'y slots :key (lambda (slot) (funcall get slot :name))))
+             (old (funcall get x :location))
+             (wrong (funcall get y :location))
+             (call (miricl-compiler:compile-native '(lambda (reader object) (funcall reader object)))))
+        (assert (/= old wrong))
+        (let ((reader (unwind-protect
+                          (progn (funcall put x :location wrong)
+                                 (assert (eql wrong (funcall get x :location)))
+                                 (funcall maker (lambda (item) (soundness-sparse-x item)) class x 0))
+                        (funcall put x :location old))))
+          (assert (equal (funcall call reader left) "a"))))
       (dolist (padding '(0 64))
         (let* ((properties (list* :name 'x :location 0 (make-list padding)))
                (end (last properties))

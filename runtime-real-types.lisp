@@ -4,13 +4,16 @@
 
 (defun $real-type-interval-cl ()
   (runtime-function-definition '$real-type-interval-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$real-type-interval-cl 'miricl-runtime:real-type-interval-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$real-type-interval-cl 'miricl-runtime:real-type-interval-value
+      :fixed-callbacks '((2 %%real-type-metadata))))))
 (defun $float-interval-bound-cl ()
   (runtime-function-definition '$float-interval-bound-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$float-interval-bound-cl 'miricl-runtime:float-interval-bound-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$float-interval-bound-cl 'miricl-runtime:float-interval-bound-value
+      :fixed-callbacks '((2 %%real-type-metadata))))))
 (defun $real-subtype-query-cl ()
   (runtime-function-definition '$real-subtype-query-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$real-subtype-query-cl 'miricl-runtime:real-subtype-query-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$real-subtype-query-cl 'miricl-runtime:real-subtype-query-value
+      :fixed-callbacks '((2 %%real-type-metadata))))))
 
 (define-runtime-function $real-type-metadata-function () (:nullable-object)
   #@(if (ref.is_null (global.get $real-type-metadata-function))

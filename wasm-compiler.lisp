@@ -266,7 +266,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-argument-set" (:object :i32 :object) :object)
     ("native-ingress-arguments" (:object) :object)
     ("native-argument-present" (:object :i32) :object)
-    ("native-scalar-ingress" (:i32 :object :object :object :object :object :i32) :object)
+    ("native-scalar-ingress" (:i32 :object :object :object :object :object :i32)
+     (:i32 :object :object :object :object :object))
     ("native-scalar-key-lookup" (:object :object :object :i32 :i32) :object)
     ("native-scalar-literal-lookup" (:object :i32 :object :object :i32 :i32) :object)
     ("native-scalar-check-key" (:object :i32 :i32 :object :object) nil)
@@ -3258,7 +3259,8 @@ An inverted endpoint pair denotes an empty intersection."
                           (t (setq valid nil))))))))
               (when (and valid calls)
                 (let ((index (first (hir-instruction-attributes producer))))
-                  (setf (gethash producer plans) (cons index cell))
+                  ;; Keep the packet available to the length-only DX binder.
+                  (setf (gethash function plans) t (gethash producer plans) (cons index cell))
                   (dolist (call calls) (setf (gethash call plans) index)))))))))
     plans))
 
@@ -4706,15 +4708,17 @@ An inverted endpoint pair denotes an empty intersection."
                      0)))
     (wasm-local *wasm-scalar-locals*)
     (dotimes (index +native-scalar-width+) (native-scalar-slot index))
-    (wasm-integer (logior start (ash counts 3)))
+    ;; Bit 9 is above every discard count. A nonzero mask already
+    ;; retains packet ingress and must keep its loader-recognized mode.
+    (wasm-integer (logior start (ash counts 3)
+                    (if (and (zerop counts) *wasm-dynamic-rests*
+                             (gethash function *wasm-dynamic-rests*)) 512 0)))
+    ;; Ingress replaces A first, then B..E and the count. The worker
+    ;; rewrite maps packet local 1 and scalar A to the same parameter.
     (wasm-call "native-scalar-ingress") (wasm-byte #x21) (wasm-u32 1)
-    (when (< start +native-scalar-width+)
-      ;; Before any initializer, switch other suffix lengths to the full
-      ;; binder. An optional parameter can consume a keyword-looking value.
-      (native-scalar-present start) (wasm-local *wasm-scalar-locals*)
-      (wasm-integer (+ 2 start)) (wasm-byte #x47) (wasm-byte #x71)
-      (wasm-byte #x04) (wasm-byte #x40)
-      (wasm-integer -1) (wasm-byte #x21) (wasm-u32 *wasm-scalar-locals*) (wasm-byte #x0b))))
+    (loop for index from 2 to +native-scalar-width+ do
+      (wasm-byte #x21) (wasm-u32 (+ *wasm-scalar-locals* index)))
+    (wasm-byte #x21) (wasm-u32 *wasm-scalar-locals*)))
 
 (defun native-worker-width (arity)
   (if (<= arity 4) 4 16))

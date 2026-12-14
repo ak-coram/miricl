@@ -243,7 +243,8 @@
 
 (defun $present-entry-cl ()
   (runtime-function-definition '$present-entry-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$present-entry-cl 'miricl-runtime:find-present-package-entry))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$present-entry-cl 'miricl-runtime:find-present-package-entry
+      :fixed-callbacks '((2 %%package-node-ref))))))
 
 (define-runtime-function $present (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32) ($size :nullable-object))
@@ -302,7 +303,8 @@
 
 (defun $inherited-entry-cl ()
   (runtime-function-definition '$inherited-entry-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$inherited-entry-cl 'miricl-runtime:find-inherited-package-entry))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$inherited-entry-cl 'miricl-runtime:find-inherited-package-entry
+      :fixed-callbacks '((2 %%package-node-ref) (3 %%package-present-entry))))))
 
 (define-runtime-function $inherited (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
@@ -318,7 +320,8 @@
 
 (defun $accessible-entry-cl ()
   (runtime-function-definition '$accessible-entry-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$accessible-entry-cl 'miricl-runtime:find-accessible-package-entry))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$accessible-entry-cl 'miricl-runtime:find-accessible-package-entry
+      :fixed-callbacks '((2 %%package-present-entry) (3 %%package-inherited-entry))))))
 
 (define-runtime-function $accessible (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
@@ -378,7 +381,8 @@
 
 (defun $package-names-available-cl ()
   (runtime-function-definition '$package-names-available-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$package-names-available-cl 'miricl-runtime:package-names-available-p :result :truth))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$package-names-available-cl 'miricl-runtime:package-names-available-p :result :truth
+      :fixed-callbacks '((2 %%package-node-ref))))))
 
 (define-runtime-function $names-available (($names :nullable-object) ($p :nullable-object)) ()
   (:locals ($values :nullable-object) ($count i32) ($ok i32))
@@ -960,7 +964,8 @@
 
 (defun $collect-all-package-symbols-cl ()
   (runtime-function-definition '$collect-all-package-symbols-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$collect-all-package-symbols-cl 'miricl-runtime:collect-all-package-symbols))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$collect-all-package-symbols-cl 'miricl-runtime:collect-all-package-symbols
+      :fixed-callbacks '((1 %%package-node-ref))))))
 
 (define-runtime-function $all-symbols () (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))

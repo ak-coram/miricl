@@ -4,11 +4,13 @@
 
 (defun $array-type-query-cl ()
   (runtime-function-definition '$array-type-query-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$array-type-query-cl 'miricl-runtime:array-type-query-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$array-type-query-cl 'miricl-runtime:array-type-query-value
+      :fixed-callbacks '((3 %%array-type-metadata))))))
 
 (defun $check-type-control-cl ()
   (runtime-function-definition '$check-type-control-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$check-type-control-cl 'miricl-runtime:check-type-control-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$check-type-control-cl 'miricl-runtime:check-type-control-value
+      :fixed-callbacks '((1 %%array-type-metadata))))))
 
 (define-runtime-function $check-type-control-structure (($type :nullable-object)) ()
   (:locals ($saved :nullable-object) ($count i32))

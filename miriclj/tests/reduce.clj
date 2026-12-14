@@ -128,6 +128,26 @@
   (assert (= 12 (reduce + 0 xs)))
   (assert (= 1 @calls)))
 
+;; The lazy tail can succeed before its Seqable conversion fails. Retry
+;; the projection, share the successful result, and keep the raw tail live.
+(let [events (atom [])
+      source (reify clojure.lang.Seqable
+               (seq [_] (swap! events conj :seq)
+                 (case (count @events)
+                   2 (throw (ex-info "retry" {}))
+                   3 (seq {:b 2})
+                   nil)))
+      tail (lazy-seq (swap! events conj :lazy) source)
+      xs (cons (first (seq {:a 1})) tail)
+      ks (keys xs)]
+  (assert (not (realized? (rest xs))))
+  (assert (= :caught (try (reduce conj [] ks) (catch ExceptionInfo e :caught))))
+  (assert (realized? tail))
+  (assert (= :b (first (next (with-meta ks {})))))
+  (assert (= [:a :b] (reduce conj [] ks)))
+  (assert (nil? (next xs)))
+  (assert (= [:lazy :seq :seq :seq] @events)))
+
 (let [calls (atom 0)
       a (object-array [2 3])
       xs (lazy-seq

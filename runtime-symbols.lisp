@@ -5,7 +5,9 @@
 (define-runtime-function $symbolp
     (($x :nullable-object))
     (i32)
-  #@(i32.or (ref.is_null (local.get $x)) (i32.eq (call $tag (local.get $x)) (i32.const 6))))
+  (:locals ($header (ref $obj)) ($kind i32))
+  #@(if (ref.is_null (local.get $x)) (then (return (i32.const 1))))
+  (wat-designator-header '$x 6 #@(i32.const 1) 0))
 
 (define-runtime-function $symbol-name
     (($x :nullable-object))

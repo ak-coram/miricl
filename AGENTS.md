@@ -251,10 +251,12 @@ do not yet implement these controls.
 
 During the runtime migration, prioritize completing ports. Compare generated
 code and performance with equivalent SBCL code; optimize further during a port
-only when generated code is substantially slower. Describe remaining speed and
-size mechanisms in compiler.org with affected functions and design tradeoffs, so
-later work can prioritize mechanisms benefiting many functions. Keep measured
-evidence in temporary experiment records and report results to the user.
+only when generated code is substantially slower. Describe enduring speed and
+size tradeoffs in the relevant architecture section of `compiler.org` when
+they explain a current design constraint. Keep affected functions, proposed
+optimizations and measurements together in temporary experiment records so
+later work can prioritize mechanisms benefiting many functions. Report results
+to the user.
 
 The long-term runtime direction is ordinary Common Lisp cross-compiled on the
 bootstrap host by MIRICL, above a small native substrate for representation and platform
@@ -520,19 +522,32 @@ complete image sizes and JavaScript adapter growth separately.
 Prefer Org files (`.org`) over Markdown for project documentation, plans,
 and successor prompts.
 
-Keep compiler.org focused on how the current compiler works: architecture,
-interfaces, representations, algorithms, semantic contracts and implementation
-limits. Group optimizations into broad categories that reflect their scope and
-mechanism, such as whole-program and local optimizations. Update the relevant
-section when a mechanism changes. Explain what each optimization does, when it
-applies, and what behavior it preserves. Put individual opcode sequences, guard
-ordering and helper interactions in comments beside the relevant source.
-Consolidate related mechanisms and write in the present tense.
-Do not add development chronology, batch records, benchmark results, size or memory
-measurements, test pass/fail or coverage reports, application validation status,
-or per-run artifact/session handoffs. Report validation and measurements to the
-user and keep one-off evidence in temporary directories. Document input-validation
-mechanisms and compiler contracts as part of the architecture.
+## Maintaining `compiler.org`
+
+Keep `compiler.org` a concise, present-tense guide to the compiler's
+architecture, interfaces, representations, algorithms, input validation,
+semantic contracts and limits.
+
+Before editing, read the surrounding section and relevant source comments.
+If the guide already explains the design accurately, leave it unchanged.
+Adding another operation covered by an existing rule needs no new entry.
+
+Give each mechanism one home, organized by compilation stage and scope
+(for example, whole-program or local optimization). When the design changes,
+rewrite the existing explanation. Merge related cases and remove superseded
+text. Explain the common rule, when it applies, what it preserves and when
+it falls back. Cross-reference that rule elsewhere. Do not append a paragraph
+per change, helper or fast path.
+
+Keep implementation details such as opcode sequences, guard order and helper
+interactions in comments beside the code. Fix missing or stale comments there.
+Keep development history, plans, measurements, test and coverage reports,
+application validation status and handoffs out of the guide. Report results
+to the user and keep per-run evidence in temporary or ignored directories.
+
+Before finishing, reread each affected section without the diff. Cut repetition
+and check that a reader unfamiliar with the change can understand the design,
+its safety requirements and its limits.
 
 # Style
 

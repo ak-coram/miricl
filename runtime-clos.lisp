@@ -449,7 +449,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (local.set $representation) (local.set $key)))))
   #@(if (i32.eq (local.get $mode) (i32.const 20))
     (then (call $boa-plan-data (local.get $class) (local.get $slot) (ref.null eq) (i32.const 1))
-      (local.set $representation) (drop) (local.set $key) (drop)))
+      (local.set $representation) (drop) (local.set $key) (drop) (drop) (drop)))
   #@(if (i32.and (i32.ge_u (local.get $mode) (i32.const 17))
                 (i32.le_u (local.get $mode) (i32.const 19)))
     (then
@@ -607,8 +607,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (define-runtime-function $boa-plan-data
     (($class :nullable-object) ($plan :nullable-object) ($installed-slots :nullable-object) ($install i32))
-    (i32 :nullable-object (ref $vector) :nullable-object)
+    ((ref null $vector) i32 i32 :nullable-object (ref $vector) :nullable-object)
   (:locals ($data (ref $vector)) ($bindings (ref $vector)) ($names (ref null $vector))
+           ($arity :nullable-object) ($defaults (ref null $vector)) ($minimum i32)
            ($slots :nullable-object) ($cursor :nullable-object) ($slot :nullable-object) ($count i32) ($index i32))
   (wat-fail-when #@(i32.ne (call $tag (local.get $class)) (i32.const 23)) :malformed-form)
   ;; Class names may be removed or rebound without changing captured classes.
@@ -618,7 +619,27 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (call $named-class ,(clos-library-reference 'structure-class))))) :malformed-form)
   #@(local.set $data (call $vector-data (local.get $plan)))
   (wat-fail-when #@(i32.ne (call $vector-length (local.get $data)) (i32.const 3)) :malformed-form)
-  #@(local.set $count (call $natural-count (array.get $vector (local.get $data) (i32.const 0))))
+  ;; Exact count or (maximum . vector-of-optional-initfunctions).
+  #@(local.set $arity (array.get $vector (local.get $data) (i32.const 0)))
+  #@(if (ref.test (ref $cons) (local.get $arity))
+    (then
+      (local.set $defaults (call $vector-data (call $cdr (local.get $arity))))
+      (local.set $arity (call $car (local.get $arity)))))
+  #@(local.set $count (call $natural-count (local.get $arity)))
+  (wat-fail-when #@(i32.gt_u (local.get $count) (i32.const 536870910)) :malformed-form)
+  #@(local.set $minimum (local.get $count))
+  #@(if (i32.eqz (ref.is_null (local.get $defaults)))
+    (then
+      (local.set $minimum (i32.sub (local.get $count) (call $vector-length (ref.as_non_null (local.get $defaults)))))
+      ,(wat-fail-when #@(i32.lt_s (local.get $minimum) (i32.const 0)) :malformed-form)
+      (if (local.get $install)
+        (then
+          (block $done (loop $next
+            (br_if $done (i32.eq (local.get $index) (i32.sub (local.get $count) (local.get $minimum))))
+            (if (i32.eqz (i32.and (local.get $index) (i32.const 63))) (then (call $thread-checkpoint)))
+            (drop (call $boa-binding-position (array.get $vector (local.get $defaults) (local.get $index)) (i32.const 0)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
+          (local.set $index (i32.const 0))))))
   #@(local.set $slots (array.get $vector (local.get $data) (i32.const 1)))
   #@(local.set $bindings (call $vector-data (array.get $vector (local.get $data) (i32.const 2))))
   (wat-fail-when #@(i32.ne (call $vector-length (local.get $bindings))
@@ -646,18 +667,33 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (local.set $cursor (call $cdr (local.get $cursor)))
         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
       ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $cursor))) :malformed-form)))
-  #@(local.get $count) #@(local.get $slots) #@(local.get $bindings) #@(local.get $names))
+  #@(local.get $defaults) #@(local.get $minimum) #@(local.get $count)
+  #@(local.get $slots) #@(local.get $bindings) #@(local.get $names))
 
 (define-runtime-function $boa-constructor-call
     (($class :nullable-object) ($plan :nullable-object) ($installed-slots :nullable-object)
      ($names :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($bindings (ref $vector)) ($arguments (ref $vector)) ($prepared (ref $vector))
            ($slots :nullable-object) ($binding :nullable-object) ($value :nullable-object)
+           ($defaults (ref null $vector)) ($minimum i32) ($actual i32)
            ($count i32) ($index i32) ($position i32))
   #@(call $boa-plan-data (local.get $class) (local.get $plan) (local.get $installed-slots) (i32.const 0))
   #@(drop) #@(local.set $bindings) #@(local.set $slots) #@(local.set $count)
-  #@(call $arity (local.get $args) (local.get $count) (local.get $count))
+  #@(local.set $minimum) #@(local.set $defaults)
+  #@(local.set $actual (call $length (local.get $args)))
+  #@(call $arity-count (local.get $actual) (local.get $minimum) (local.get $count))
   #@(local.set $arguments (call $vector-data (call $vector-from-list (local.get $args) (local.get $count))))
+  ;; The reader's vector filler repeats the last argument. Replace every
+  ;; missing value in parameter order, even NIL, before binding any slot.
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $actual) (local.get $count)))
+    (if (i32.eqz (i32.and (local.get $actual) (i32.const 63))) (then (call $thread-checkpoint)))
+    (local.set $binding (array.get $vector (local.get $defaults) (i32.sub (local.get $actual) (local.get $minimum))))
+    (drop (call $boa-binding-position (local.get $binding) (i32.const 0)))
+    (array.set $vector (local.get $arguments) (local.get $actual)
+      (if (result (ref null eq)) (ref.is_null (local.get $binding))
+        (then (ref.null eq)) (else (call $callback0 (local.get $binding)))))
+    (local.set $actual (i32.add (local.get $actual) (i32.const 1))) (br $next)))
   ;; Evaluate all slot defaults before any slot type predicate can run.
   #@(local.set $prepared (array.new_default $vector (call $vector-length (local.get $bindings))))
   #@(block $done (loop $next
@@ -832,14 +868,26 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (local.set $checked (i32.const 1))
     (br $resolve)))
 
+(define-runtime-function $instance-header (($object :nullable-object)) ((ref null $obj))
+  (:locals ($instance (ref $obj)))
+  ;; As in $tag, kind 23 needs no further representation check.
+  #@(block $other (result (ref null eq))
+    (local.set $instance (br_on_cast_fail $other (ref null eq) (ref $obj) (local.get $object)))
+    (br_if $other (local.get $instance)
+      (i32.ne ,(wat-header-kind '(local.get $instance)) (i32.const 23)))
+    (return (local.get $instance)))
+  #@(drop)
+  #@(ref.null $obj))
+
 (define-runtime-function $structure-slot-index
-    (($descriptor (ref $objects)) ($name :nullable-object) ($hint :nullable-object)) (i32)
+    (($descriptor (ref $objects)) ($name :nullable-object) ($hint :nullable-object) ($scan i32)) (i32)
   (:locals ($index i32))
   #@(if (ref.test (ref i31) (local.get $hint))
     (then (local.set $index (i32.add (i32.const 1) (i31.get_u (ref.cast (ref i31) (local.get $hint)))))
       (if (i32.lt_u (local.get $index) (array.len (local.get $descriptor)))
         (then (if (ref.eq (local.get $name) (array.get $objects (local.get $descriptor) (local.get $index)))
           (then (return (local.get $index))))))))
+  #@(if (i32.eqz (local.get $scan)) (then (return (i32.const 0))))
   #@(return_call $dense-slot-index (local.get $descriptor) (local.get $name)))
 
 (define-runtime-function $structure-access-resolved
@@ -860,10 +908,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ;; Included structures share their inherited slots. Read the same storage
   ;; directly; writes use the child's effective slot type when it is refined.
   #@(local.set $instance (block $instance-ready (result (ref $obj))
-    (drop (block $mismatch (result (ref null eq))
-      (local.set $instance (br_on_cast_fail $mismatch (ref null eq) (ref $obj) (local.get $object)))
-      (br_if $instance-ready (local.get $instance)
-        (i32.eq (i32.and (struct.get $obj $tag (local.get $instance)) (i32.const 63)) (i32.const 23)))))
+    (br_on_non_null $instance-ready (call $instance-header (local.get $object)))
     ;; Distinguish an invalid representation from an ordinary type error.
     (drop (call $tag (local.get $object)))
     (call $type-fail (local.get $object) (local.get $class)
@@ -884,7 +929,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (if (i32.eqz (ref.is_null (local.get $values)))
         (then
           (local.set $index (call $structure-slot-index
-            (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation)))
+            (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation) (i32.const 1)))
           (if (local.get $index)
             (then (array.set $objects (local.get $values) (local.get $index) (call $checked-vector-value (local.get $value)))
               (call $clear-values) (return (local.get $value))))
@@ -912,7 +957,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (then (local.set $value ,(clos-library-reference '%slot-unbound-marker)))
         (else (local.set $value (call $car (local.get $cell))))))
     (else (local.set $index (call $structure-slot-index
-      (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation)))
+      (ref.cast (ref $objects) (struct.get $obj $b (local.get $instance))) (local.get $name) (local.get $representation) (i32.const 1)))
       (if (local.get $index)
         (then (local.set $value (call $checked-vector-value (array.get $objects (local.get $values) (local.get $index)))))
         (else (local.set $value ,(clos-library-reference '%slot-unbound-marker))))))
@@ -2182,7 +2227,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($direct-function) ($direct-function-call) ($method-property-read) ($boa-binding-position) ($boa-plan-data) ($boa-constructor-call)
   ($structure-sequence-element) ($check-structure-representation) ($typed-predicate-metadata) ($typed-structure-p)
   ($typed-structure-marker-p) ($structure-class-matches) ($structure-predicate-call)
-  ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($structure-slot-index) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-descriptor) ($structure-build)
+  ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($instance-header) ($structure-slot-index) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-descriptor) ($structure-build)
   ($distinct-slot-ids) ($dense-layout-names-match) ($dense-descriptor) ($publish-dense-descriptor) ($new-dense-instance) ($dense-storage-values) ($dense-values) ($dense-slot-index)
   ($instance-property-value) ($materialize-instance-slots)
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)

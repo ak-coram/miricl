@@ -87,14 +87,9 @@
   (wat-symbol-case #@(local.get $id) ((eq eql equal equalp) #@(return (local.get $id))))
   #@(i32.const 0))
 
-(define-runtime-function $hash-symbol-value-p (($value :nullable-object)) (i32)
-  #@(if (ref.test (ref $obj) (local.get $value))
-    (then (return (i32.eq (call $tag (local.get $value)) (i32.const 6)))))
-  #@(i32.const 0))
-
 (define-runtime-function $hash-test-symbol-id (($test :nullable-object)) (i32)
-  #@(if (call $hash-symbol-value-p (local.get $test))
-    (then (return_call $hash-standard-test-id (call $id (local.get $test)))))
+  #@(if (call $header-symbol-p (local.get $test))
+    (then (return_call $hash-standard-test-id (struct.get $obj $n (ref.cast (ref $obj) (local.get $test))))))
   #@(i32.const 0))
 
 (define-runtime-function $hash-canonical-test-symbol-id (($test :nullable-object)) (i32)
@@ -111,7 +106,7 @@
 
 (define-runtime-function $hash-register-test
     (($name :nullable-object) ($predicate :nullable-object) ($hash :nullable-object)) (:nullable-object)
-  (wat-fail-when #@(i32.eqz (call $hash-symbol-value-p (local.get $name))) :expected-designator)
+  (wat-fail-when #@(i32.eqz (call $header-symbol-p (local.get $name))) :expected-designator)
   (wat-fail-when #@(call $hash-canonical-test-symbol-id (local.get $name)) :unsupported)
   #@(local.set $predicate (call $hash-callable (local.get $predicate)))
   #@(local.set $hash (call $hash-callable (local.get $hash)))
@@ -123,7 +118,7 @@
 
 (define-runtime-function $hash-registered-test (($name :nullable-object)) (:nullable-object)
   (:locals ($record :nullable-object) ($pair :nullable-object))
-  #@(if (i32.eqz (call $hash-symbol-value-p (local.get $name))) (then (return (ref.null eq))))
+  #@(if (i32.eqz (call $header-symbol-p (local.get $name))) (then (return (ref.null eq))))
   #@(local.set $record (call $symbol-index-get (global.get $hash-test-registry) (call $id (local.get $name))))
   #@(if (ref.is_null (local.get $record)) (then (return (ref.null eq))))
   (wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $record))) :malformed-form)
@@ -143,9 +138,8 @@
     ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
     (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
     (local.set $id (i32.const 0))
-    (if (ref.test (ref $obj) (local.get $keyword))
-      (then (if (i32.eq (call $tag (local.get $keyword)) (i32.const 6))
-        (then (local.set $id (call $id (local.get $keyword)))))))
+    (if (call $header-symbol-p (local.get $keyword))
+      (then (local.set $id (struct.get $obj $n (ref.cast (ref $obj) (local.get $keyword))))))
     ,(runtime-wat-forms
       (loop for (keyword variable) in '((:test $test) (:size $size) (:rehash-size $rehash)
                                        (:rehash-threshold $threshold) (:allow-other-keys $allow) (:hash-function $hash))
@@ -289,14 +283,13 @@
 
 (define-runtime-function $hash-test-function-id (($function :nullable-object)) (i32)
   (:locals ($id i32))
-  #@(if (ref.test (ref $obj) (local.get $function))
-    (then (if (i32.eq (call $tag (local.get $function)) (i32.const 8))
-      (then
-        (local.set $id (call $hash-standard-test-id
-          (i32.sub (call $value-n (local.get $function)) (i32.const 1))))
-        (if (local.get $id)
-          (then (if (ref.eq (local.get $function) (call $canonical-builtin-function (local.get $id) (i32.const 0)))
-            (then (return (local.get $id))))))))))
+  #@(if (call $hash-function-value-p (local.get $function))
+    (then
+      (local.set $id (call $hash-standard-test-id
+        (i32.sub (struct.get $obj $n (ref.cast (ref $obj) (local.get $function))) (i32.const 1))))
+      (if (local.get $id)
+        (then (if (ref.eq (local.get $function) (call $canonical-builtin-function (local.get $id) (i32.const 0)))
+          (then (return (local.get $id))))))))
   #@(i32.const 0))
 
 (define-runtime-function $fasl-canonical-builtin (($code i32)) (:nullable-object)
@@ -313,7 +306,7 @@
   (:locals ($code i32))
   #@(if (call $hash-function-value-p (local.get $function))
     (then
-      (local.set $code (call $value-n (local.get $function)))
+      (local.set $code (struct.get $obj $n (ref.cast (ref $obj) (local.get $function))))
       (if (ref.eq (local.get $function) (call $fasl-canonical-builtin (local.get $code)))
         (then (return (call $int (local.get $code)))))))
   #@(ref.null eq))
@@ -519,7 +512,8 @@
 (define-runtime-function $require-hash-table (($x :nullable-object)) ((ref $hash-table))
   #@(if (ref.test (ref $hash-table) (local.get $x))
     (then
-      ,(wat-fail-when #@(i32.ne (call $tag (local.get $x)) (i32.const 29)) :malformed-form)
+      ,(wat-fail-when #@(i32.ne
+        ,(wat-header-kind '(ref.cast (ref $hash-table) (local.get $x))) (i32.const 29)) :malformed-form)
       ,(wat-fail-when #@(i32.eqz (struct.get $hash-table $hash-test-kind
         (ref.cast (ref $hash-table) (local.get $x)))) :malformed-form)
       (return (ref.cast (ref $hash-table) (local.get $x)))))
@@ -582,9 +576,8 @@
   #@(call $lisp-value-p (local.get $value)))
 
 (define-runtime-function $hash-function-value-p (($value :nullable-object)) (i32)
-  #@(if (ref.test (ref $obj) (local.get $value))
-    (then (return (i32.eq (call $tag (local.get $value)) (i32.const 8)))))
-  #@(i32.const 0))
+  (:locals ($header (ref $obj)) ($kind i32))
+  (wat-designator-header '$value 8 #@(i32.const 1) 0 :header-only t))
 
 (define-runtime-function $hash-descriptor-valid-p
     (($test :nullable-object) ($kind i32) ($predicate :nullable-object) ($hash :nullable-object)) (i32)
@@ -597,11 +590,11 @@
     (then (return (i32.and (i32.eqz (local.get $standard))
       (i32.and (i32.eqz (ref.is_null (local.get $hash)))
         (i32.and (call $hash-function-value-p (local.get $predicate))
-          (i32.or (i32.eq (call $tag (local.get $test)) (i32.const 6))
+          (i32.or (call $header-symbol-p (local.get $test))
             (ref.eq (local.get $test) (local.get $predicate)))))))))
   #@(i32.and (i32.ne (call $hash-standard-test-id (local.get $kind)) (i32.const 0))
     (i32.and (ref.is_null (local.get $predicate))
-      (i32.and (i32.eq (call $tag (local.get $test)) (i32.const 6))
+      (i32.and (call $header-symbol-p (local.get $test))
         (i32.or (i32.eq (local.get $standard) (local.get $kind))
           (i32.and (i32.eqz (local.get $standard)) (i32.eqz (ref.is_null (local.get $hash)))))))))
 
@@ -622,7 +615,7 @@
   (:locals ($table (ref $hash-table)) ($kind i32))
   (wat-fail-when #@(i32.eqz (ref.test (ref $hash-table) (local.get $value))) :malformed-form)
   #@(local.set $table (ref.cast (ref $hash-table) (local.get $value)))
-  (wat-fail-when #@(i32.or (i32.ne (call $tag (local.get $table)) (i32.const 29))
+  (wat-fail-when #@(i32.or (i32.ne ,(wat-header-kind '(local.get $table)) (i32.const 29))
     (struct.get $hash-table $hash-test-kind (local.get $table))) :malformed-form)
   #@(if (ref.is_null (local.get $standard))
     (then (local.set $kind (i32.const ,+custom-hash-test+)))
@@ -944,7 +937,7 @@
   #@(global $hash-test-registry (ref $symbol-index) ,(empty-symbol-index-wat))
   ($weak-hash-p) ($weak-hash-bridge) ($strong-hash-count) ($hash-count) ($hash-snapshot) ($hash-snapshot-step)
   ($make-hash-table-object) ($make-scratch-hash-table)
-  ($hash-standard-test-id) ($hash-symbol-value-p) ($hash-test-symbol-id) ($hash-canonical-test-symbol-id)
+  ($hash-standard-test-id) ($hash-test-symbol-id) ($hash-canonical-test-symbol-id)
   ($hash-callable) ($hash-register-test) ($hash-registered-test)
   ($make-hash-table-native) ($hash-table-property) ($hash-table-descriptor) ($hash-table-load-shell) ($hash-table-load-descriptor)
   ($hash-iterator-state) ($hash-iterator-next)

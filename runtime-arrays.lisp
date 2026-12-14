@@ -55,7 +55,8 @@
 
 (defun $upgraded-array-kind-cl ()
   (runtime-function-definition '$upgraded-array-kind-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$upgraded-array-kind-cl 'miricl-runtime:upgraded-array-kind-value))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$upgraded-array-kind-cl 'miricl-runtime:upgraded-array-kind-value
+      :fixed-callbacks '((2 %%array-upgrade-metadata))))))
 
 (define-runtime-function $array-upgrade-metadata-function () (:nullable-object)
   #@(if (ref.is_null (global.get $array-upgrade-metadata-function))

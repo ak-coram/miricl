@@ -370,7 +370,7 @@
           (then (br_if $ordinary (i32.ne (local.get $test) (i32.const ,(runtime-symbol-id 'equal)))))
           (else
             (br_if $ordinary (i32.eqz (i32.or (ref.is_null (local.get $key))
-              (call $hash-symbol-value-p (local.get $key)))))
+              (call $header-symbol-p (local.get $key)))))
             (br_if $ordinary (i32.eqz (call $hash-standard-test-id (local.get $test))))
             (local.set $test (i32.const ,(runtime-symbol-id 'eq)))))))
     (br_if $ordinary (i32.eqz (ref.is_null (struct.get $hash-table $hash-function (local.get $table)))))

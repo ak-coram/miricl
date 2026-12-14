@@ -29,7 +29,8 @@
 
 (defun $compound-typep-cl ()
   (runtime-function-definition '$compound-typep-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$compound-typep-cl 'miricl-runtime:compound-typep-value :result :truth))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$compound-typep-cl 'miricl-runtime:compound-typep-value :result :truth
+      :fixed-callbacks '((2 %%compound-type-metadata))))))
 
 (define-runtime-function $compound-type-metadata-function () (:nullable-object)
   #@(if (ref.is_null (global.get $compound-type-metadata-function))

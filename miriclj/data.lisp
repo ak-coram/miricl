@@ -256,16 +256,20 @@
                    (ecase request
                      (:count remaining)
                      (:first (funcall first-function))
-                     (:rest
+                     ((:rest :next)
+                      ;; CONS can supply an unforced tail. Cache that raw tail
+                      ;; even if the subsequent SEQ-VALUE fails, and retry
+                      ;; the conversion on every NEXT.
                       (when next-function
                         (setf next (funcall next-function) next-function nil))
-                      next))))))
+                      (if (eq request :next) (seq-value next) next)))))))
 
 (defmacro sequence-position (remaining head successor)
   ;; The head and successor share a source position. Keep a live head and
-  ;; cache the successor (a seq or NIL) only after it returns. REMAINING is
-  ;; a count bound at construction, or NIL. Use SEQUENCE-NODE when realizing
-  ;; the tail should release inputs captured only by its thunk.
+  ;; cache the successor only after it returns. SUCCESSOR must produce a
+  ;; concrete nonempty cursor or NIL, so REST and NEXT agree. REMAINING is
+  ;; a count bound at construction, or NIL. Use SEQUENCE-NODE for raw tails
+  ;; or when realizing the tail should release inputs captured by its thunk.
   (let ((request (gensym)) (tail (gensym)))
     `(%collection :seq
                   (let ((,tail :pending))
@@ -273,7 +277,7 @@
                       (ecase ,request
                         (:first ,head)
                         (:count ,remaining)
-                        (:rest
+                        ((:rest :next)
                          (when (eq ,tail :pending)
                            (setf ,tail ,successor))
                          ,tail)))))))
@@ -350,16 +354,20 @@
          (let ((data (collection-storage seq))) (if (list-link-p data) (list-link-head data) (car data))))
         (t (funcall (collection-storage seq) :first))))
 
+(defun list-tail (seq)
+  (let ((data (collection-storage seq)))
+    (if (list-link-p data) (list-link-tail data)
+        (when (cdr data) (%collection :list (cdr data))))))
+
 (defun seq-tail (seq)
   (cond ((null seq) nil)
-        ((kindp seq :list)
-         (let ((data (collection-storage seq)))
-           (if (list-link-p data) (list-link-tail data)
-               (when (cdr data) (%collection :list (cdr data))))))
+        ((kindp seq :list) (list-tail seq))
         (t (funcall (collection-storage seq) :rest))))
 
 (defun seq-next (seq)
-  (seq-value (seq-tail seq)))
+  (cond ((null seq) nil)
+        ((kindp seq :list) (seq-value (list-tail seq)))
+        (t (funcall (collection-storage seq) :next))))
 
 (defun data-items (value)
   (loop for cursor = (seq-value value) then (seq-next cursor)
@@ -1347,7 +1355,9 @@
 
 ;; REST preserves an unforced tail. NEXT asks whether it is nonempty.
 (defun clj-rest (v) (or (clj-tail v) *empty-list*))
-(defun clj-next (v) (seq-value (clj-tail v)))
+(defun clj-next (v)
+  (with-seq-storage (v state) (funcall state :next)
+    (seq-value (seq-tail (seq-from-collection v)))))
 (defcore-forward "first" (1 1) clj-first)
 (defcore-forward "rest" (1 1) clj-rest)
 (defcore-forward "next" (1 1) clj-next)

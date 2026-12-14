@@ -354,7 +354,7 @@
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
   (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 3)) :malformed-form)
-  #@(local.set $name (call $native-checked-value (local.get $function)))
+  #@(local.set $name (call $native-checked-designator (local.get $function)))
   #@(local.set $args (call $native-checked-value (local.get $arguments)))
   #@(local.set $outer (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'apply)) (i32.const 0)))
   ;; P1 belongs only to the original fixed CALL2 route.

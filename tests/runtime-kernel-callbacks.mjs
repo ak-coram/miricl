@@ -17,7 +17,10 @@ for (const fixture of JSON.parse(await fs.readFile(process.argv[2], 'utf8'))) {
       }
       if (active) assert.ok(vm.polls.value > before.polls, 'Active threads checkpoint before invoking callbacks.');
       else assert.equal(vm.polls.value, before.polls);
-      if (mode === 'direct') {
+      if (mode === 'rejected') {
+        assert.equal(vm.direct.value, before.direct, 'Invalid operands must be rejected before the service runs.');
+        assert.equal(vm.ordinary.value, before.ordinary);
+      } else if (mode === 'direct') {
         assert.ok(vm.direct.value > before.direct, 'The saved callback uses its registered checked implementation.');
         assert.equal(vm.ordinary.value, before.ordinary);
       } else {

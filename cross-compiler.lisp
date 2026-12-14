@@ -856,11 +856,11 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
              (let ((target (second (aref imports argument))))
                (cond
                  ((assoc target fixed-imports :test #'equal)
-                  ;; Exact same checkpoint and success-only primary-value
-                  ;; cleanup as NATIVE-CALL1..3's registered primitive branch.
-                  (write-line "(if (global.get $thread-active) (then (call $thread-checkpoint)))" out)
-                  (format out "call ~A~%call $clear-values~%"
-                    (miricl:wat-string (third (assoc target fixed-imports :test #'equal)))))
+                  ;; Identity alone does not admit the operands. Check them
+                  ;; after the entry checkpoint and clear values only on success.
+                  (let ((entry (assoc target fixed-imports :test #'equal)))
+                    (format out "call $kernel-check~D~%call ~A~%call $clear-values~%"
+                      (second entry) (miricl:wat-string (third entry)))))
                  ;; Raw callers own value state. Preserve backedge polling
                  ;; for interruptible kernels; the other kernels explicitly
                  ;; match their original non-suspending primitive contract.
