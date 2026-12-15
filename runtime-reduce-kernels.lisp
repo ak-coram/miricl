@@ -12,14 +12,16 @@ sequence bounds and callable definitions before supplying this private state."
   (declare (type function function) (type simple-vector state)
            (optimize (safety 0) (debug 0))
            (inline svref (setf svref) checked-path-car checked-path-cdr
-                   vectorp row-major-aref = 1+ 1- - logand zerop not))
+                   vectorp simple-vector-p = 1+ 1- - logand zerop not)
+           (notinline traversal-indexed-value))
   (values
    (block result
      (let* ((first (svref state 0)) (stop (svref state 1))
             (accumulated (svref state 2)) (flags (svref state 3))
             (reverse (not (zerop (logand flags 1))))
             (ready (not (zerop (logand flags 2))))
-            (indexed (vectorp sequence)) (remaining (- stop first))
+            (indexed (vectorp sequence)) (simple (simple-vector-p sequence))
+            (remaining (- stop first))
             (index first) (cursor sequence) (buffer nil) (offset 0))
        (declare (type (integer 0 #x7fffffff) first stop remaining index offset)
                 (type (integer 0 3) flags))
@@ -46,7 +48,7 @@ sequence bounds and callable definitions before supplying this private state."
                        saved))))))
        (if reverse (setq index (the (integer 0 #x7fffffff) (1- stop))))
        (tagbody next
-          (let* ((element (if indexed (row-major-aref sequence index)
+          (let* ((element (if indexed (traversal-indexed-value sequence index simple)
                               (checked-path-car
                                (if reverse (svref (the simple-vector buffer) (- index first)) cursor))))
                  (value (if key (funcall key element) element)))

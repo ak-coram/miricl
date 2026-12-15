@@ -11,6 +11,11 @@
         (compile-native '(lambda (function xs) (mapcar function xs))))
       (pairing
         (compile-native '(lambda (xs ys) (mapcar #'list xs ys))))
+      (pieces
+        (compile-native '(lambda (xs)
+          (loop repeat 1 append (list* xs) append (cons :fixed xs) collect :done))))
+      (join
+        (compile-native '(lambda (xs) (loop for x in xs nconc x))))
       (tails
         (compile-native '(lambda (xs)
           (loop for (head) on xs collect head into seen
@@ -48,6 +53,13 @@
        armed
        (equal (funcall pairing xs '(a)) '((1 a)))
        (null (funcall pairing nil xs))
+       ;; A constructor can share the entire input or just its tail.
+       (equal (funcall pieces xs) '(1 2 :fixed 1 2 :done))
+       (equal xs '(1 2))
+       ;; NIL terminates a dotted piece. A final link can close a cycle.
+       (equal (funcall join (list (cons 1 :dot) nil)) '(1))
+       (let ((cell (list 1)))
+         (and (eq cell (funcall join (list cell cell))) (eq cell (cdr cell))))
        (equal (multiple-value-list (funcall tails '(1 2 . 99))) '((1 2) :finished))
        ;; The first two inputs fit i31 but their product is outside i32.
        ;; Subsequent iterations must keep its promoted magnitude and type.

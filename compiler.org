@@ -331,9 +331,15 @@ LOOP IN tests each cursor with ENDP and binds its element. LOOP ON tests
 with ATOM and binds the tail itself. A non-NIL atom at the end of a
 dotted spine terminates ON before any further destructuring. Both drivers
 step the current tail after the body, using CDR or the supplied BY
-function. COLLECT adds fresh conses of primary values. APPEND copies
-each spine and NCONC links it directly. Compatible clauses share a private
-tail per destination and expose the current head through INTO.
+function.
+
+Compatible accumulation clauses share a tail cursor per destination
+and expose the current head through INTO. COLLECT adds a fresh cons
+for each primary value. APPEND copies the spine unless a direct standard
+constructor supplies a fresh proper list. Its call and arguments still
+execute. NCONC links the original piece. Each new link resolves the
+previous piece's last cons, which is already known for a singleton.
+The final piece needs no traversal, so a final NCONC can form a cycle.
 
 *** Loop proofs
 
@@ -349,17 +355,22 @@ store. A literal counter and limit can bound updates to accumulators if
 entry and backedge agree and there are no exceptional entries. Continuing
 ranges apply only before the counter store.
 
-A strict induction proof requires one setup edge, a strict continuation,
-one exit and body paths reaching the same latch. A private counter starts
-at zero and increments once from the same SSA read used in the test.
-The strict test bounds the successor by the saved limit. Checked vector
-length, CHAR-CODE and INTEGER-LENGTH supply bounded limits. For other
-invariant limits, including general LENGTH, an entry test for physical
-i31 can enable a scalar comparison and increment. If the estimated
-growth fits the caller's policy, the test selects a separate small
-loop so the scalar path needs no further representation tests.
-Larger loops share a body with guarded operations. A miss keeps the
-ordinary comparison and increment on the original operands.
+A strict induction proof requires one setup edge and a private counter.
+Every continuing path reaches the same latch, where a single unit step
+updates the tested value. Other paths can leave early. Only a complete
+reachability analysis can exclude incoming edges. A single-use checked
+predicate can feed a branch directly when only value projections
+separate them and no poll intervenes.
+
+On the continuing edge, a counter rising from zero can advance at most
+to its saved limit. A counter falling toward zero stays nonnegative
+after the step. Checked vector length, CHAR-CODE and INTEGER-LENGTH
+can supply bounded limits.
+Otherwise a physical i31 test at entry can enable scalar comparison
+and stepping. If the estimated growth fits the caller's policy, the
+test selects a separate small loop so the scalar path needs no further
+representation tests. Larger loops share a body with guarded operations.
+A miss keeps the ordinary comparison and step on the original operands.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
@@ -641,6 +652,9 @@ can reduce before frame entry if no debugger or service intervenes.
 Addition and subtraction fit i64. Products require bounded prefixes and
 division requires nonzero divisors and integral intermediates. Held
 unary and binary operators also require canonical callable identity.
+On immediate operands, eligible arithmetic, comparison and binary logical
+calls can prepay their entry checkpoints when no service is possible.
+Otherwise ordinary dispatch handles those checkpoints.
 Short owned packets can fold exact prefixes in a frame, resuming with
 that prefix and remaining operands at promotion or numeric contagion.
 
@@ -898,16 +912,19 @@ An eligible unary mapper or quantifier can walk a fresh LIST directly
 with ENDP and a backedge checkpoint. Public mapping validates the argument
 spine, snapshots source arguments and resolves the callback. Every input
 needs validation, including a second list when the first is empty. The
-shortest initial length bounds traversal. Vector lengths remain live.
-List cursors advance after callbacks, collection and aliased output writes.
+shortest initial length bounds traversal. Simple vectors have fixed
+length. The mapper rechecks other active lengths before each callback.
+Mapping and reduction share checked element access, following live
+displacement and storage on each read. List cursors advance after
+callbacks, collection and aliased output writes.
 
 One or two inputs can pass elements or tails directly. Higher arities
-use APPLY. Canonical scalar probes need validated objects and inactive
-scheduling and debugging. A miss hands the snapshots, collector and
-cursors to ordinary invocation. MAPCAR collects primary values in fresh
-conses. MAPCAN and MAPCON concatenate destructively after callbacks.
-SOME returns the first true primary value. NOTANY and NOTEVERY negate
-the corresponding result.
+use APPLY. The list mapper's scalar prefix requires validated objects
+and inactive scheduling and debugging. A miss hands the snapshots,
+collector and cursors to ordinary invocation. MAPCAR collects primary
+values in fresh conses. MAPCAN and MAPCON concatenate destructively
+after callbacks. SOME returns the first true primary value. NOTANY
+and NOTEVERY negate the corresponding result.
 
 After fresh allocation MAP rechecks storage, lengths and arguments.
 IDENTITY and unary logical identities can use checked copies. Compatible

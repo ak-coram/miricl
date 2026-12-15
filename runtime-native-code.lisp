@@ -4674,18 +4674,21 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (any.convert_extern (local.get $function))))
     (local.set $id (i32.sub (struct.get $obj $n (local.get $header)) (i32.const 1)))
     ,(wat-symbol-branch '(local.get $id) (mapcar #'car *native-small-binary-operations*)
-      (wat-fragment #@(block $probe
-        (br_if $probe (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
-        (br_if $probe (ref.test (ref $native-function) (local.get $header)))
-        (br_if $probe (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63))
+      (wat-fragment #@(block $miss
+        (br_if $miss (global.get $debug-evaluating))
+        (br_if $miss (ref.test (ref $native-function) (local.get $header)))
+        (br_if $miss (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63))
                               (i32.const 8)))
-        (br_if $probe (i32.eqz (ref.eq (local.get $header)
+        (br_if $miss (i32.eqz (ref.eq (local.get $header)
           (array.get $objects (global.get $canonical-builtin-functions)
             (i32.shl (local.get $id) (i32.const 1))))))
         (local.set $small-left (br_on_cast_fail $ordinary (ref null any) (ref i31)
           (any.convert_extern (local.get $left))))
         (local.set $small-right (br_on_cast_fail $ordinary (ref null any) (ref i31)
           (any.convert_extern (local.get $right))))
+        ;; These arithmetic and comparison leaves finish after CALL2's
+        ;; entry checkpoint. If it can service, let ordinary dispatch own it.
+        ,(native-bounded-work-debit-wat '(i32.const 1))
         (return (extern.convert_any (call $native-small-binary (local.get $id)
           (i31.get_s (local.get $small-left)) (i31.get_s (local.get $small-right))))))))
     (ref.null any))))
@@ -4931,8 +4934,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (then (drop (br_if $ordinary (ref.null any) (i32.eqz (ref.eq (local.get $header)
         (array.get $objects (global.get $canonical-builtin-functions)
           (i32.const ,(* 2 (runtime-symbol-id '1-))))))))))
-    (drop (br_if $ordinary (ref.null any)
-      (i32.or (global.get $thread-active) (global.get $debug-evaluating))))
+    (drop (br_if $ordinary (ref.null any) (global.get $debug-evaluating)))
     (drop (br_if $ordinary (ref.null any) (ref.test (ref $native-function) (local.get $header))))
     (local.set $operand (br_on_cast_fail $ordinary (ref null any) (ref i31)
       (any.convert_extern (local.get $value))))
@@ -4943,8 +4945,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (i32.ne (struct.get $obj $n (local.get $header))
         (select (i32.const ,(1+ (runtime-symbol-id '1-))) (i32.const ,(1+ (runtime-symbol-id '1+)))
           (local.get $subtract))))))
-    (return (extern.convert_any (call $int (i32.add (i31.get_s (local.get $operand))
-      (select (i32.const -1) (i32.const 1) (local.get $subtract))))))))
+    ;; 1+ and 1- reach the CALL1 leaf with a single entry checkpoint.
+    (block $miss
+      ,(native-bounded-work-debit-wat '(i32.const 1))
+      (return (extern.convert_any (call $int (i32.add (i31.get_s (local.get $operand))
+        (select (i32.const -1) (i32.const 1) (local.get $subtract)))))))
+    (ref.null any)))
   #@(return_call $native-call1-ordinary (local.get $function) (local.get $value)))
 
 (define-runtime-function $fixed-structure-values
@@ -5245,6 +5251,31 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ,(native-bounded-work-debit-wat '(i32.const 2))
     (return_call $native-cons-store ,id (ref.cast (ref $cons) (local.get $a)) (local.get $b)))))
 
+(defun native-prepaid-integer-bits-wat (id left right &optional function)
+  ;; The bounded ID permits the canonical slot lookup for held functions.
+  ;; Bitwise operations on two i31s preserve sign extension. At arity two
+  ;; the variadic operators finish in FIXED-SCALAR-INTEGER-BITS after CALL2.
+  ;; Binary-only operators also enter APPLY. Leave both observations to
+  ;; ordinary dispatch if service is possible.
+  (let ((op `(i32.sub ,id (i32.const ,(runtime-symbol-id 'logand)))))
+    (wat-fragment
+      #@(block $miss
+         (br_if $miss (i32.ge_u ,op (i32.const ,(length *binary-integer-bit-operations*))))
+         (br_if $miss (global.get $debug-evaluating))
+         ,@(when function
+             (list `(br_if $miss (i32.eqz (ref.eq ,function
+                      (array.get $objects (global.get $canonical-builtin-functions)
+                        (i32.shl ,id (i32.const 1))))))))
+         (br_if $miss (i32.eqz (i32.and (ref.test (ref i31) ,left)
+                                        (ref.test (ref i31) ,right))))
+         ,(native-bounded-work-debit-wat
+           `(i32.add (i32.const 1) (i32.ge_u ,op (i32.const ,(length *variadic-integer-bit-operations*)))))
+         (call $clear-values)
+         (return (extern.convert_any (call $boole-i31
+           ,(wat-integer-bit-operation op *binary-integer-bit-operations*)
+           (ref.cast (ref i31) ,left)
+           (ref.cast (ref i31) ,right))))))))
+
 ;; The inline arithmetic probe needs the ID before polling. Refresh the
 ;; selected callable and operand shapes if a checkpoint intervenes.
 (define-runtime-function $native-call2-checked
@@ -5252,6 +5283,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (:locals ($id i32) ($small-left (ref i31)) ($small-right (ref i31)))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
   (native-small-number-call-wat)
+  (native-prepaid-integer-bits-wat '(local.get $id) '(local.get $a) '(local.get $b)
+                                   '(local.get $function-object))
   (wat-symbol-branch '(local.get $id) '(rplaca rplacd)
     (native-prepaid-cons-store-wat '(local.get $id) '(local.get $function-object)))
   #@(if (global.get $thread-active)
@@ -5871,21 +5904,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (any.convert_extern (local.get $left)))))
           (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
             (any.convert_extern (local.get $right)))))))))))
-  ;; Every binary truth table preserves sign extension. Both input shapes
-  ;; prove Lisp ingress and the i31 result range. With active checkpoints
-  ;; or debugging, enter the ordinary dispatcher and its application frame.
-  #@(if (i32.le_u (i32.sub (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'logand))))
-                  (i32.const ,(1- (length *binary-integer-bit-operations*))))
-    (then (if (i32.and (i32.eqz (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
-                       ,(wat-i31-pair-p '$left '$right t))
-      (then
-        (call $clear-values)
-        (return (extern.convert_any (call $boole-i31
-          ,(wat-integer-bit-operation
-            `(i32.sub (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'logand))))
-            *binary-integer-bit-operations*)
-          (ref.cast (ref i31) (any.convert_extern (local.get $left)))
-          (ref.cast (ref i31) (any.convert_extern (local.get $right))))))))))
+  (native-prepaid-integer-bits-wat '(i32.sub (local.get $code) (i32.const 1))
+                                   '(any.convert_extern (local.get $left))
+                                   '(any.convert_extern (local.get $right)))
   ;; The product of two signed i31 values fits in signed i64 as well.
   #@(if (i32.and
       (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '*))))

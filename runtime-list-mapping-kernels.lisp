@@ -3,14 +3,28 @@
 (in-package #:miricl-runtime)
 (export '(mapping-argument-value map-unary-list-entry map-list-values map-sequence-result-value))
 
+;; SIMPLE describes the sequence itself. Reacquire adjustable and displaced
+;; storage on every access. Both paths check the current slot and value.
+;; Keeping this helper out of line in REDUCE and the variadic mapper lets
+;; the compiler retain the simple-vector proof for SVREF in those loops.
+(defun traversal-indexed-value (sequence index simple)
+  (declare (type (integer 0 #x7fffffff) index)
+           (optimize (safety 0) (debug 0))
+           (inline svref row-major-aref))
+  (values (if simple
+              (svref (the simple-vector sequence) index)
+              (row-major-aref sequence index))))
+
 (declaim (inline mapping-argument-value))
 (defun mapping-argument-value (sequence index mode)
   (declare (type (integer 0 #x7fffffff) index mode)
            (optimize (safety 0) (debug 0))
-           (inline >= <= consp car checked-path-car))
+           (inline >= <= consp car checked-path-car simple-vector-p)
+           (notinline traversal-indexed-value))
   (values (if (>= mode 2)
               (if (<= mode 3) sequence
-                  (if (consp sequence) (car (the cons sequence)) (elt sequence index)))
+                  (if (consp sequence) (car (the cons sequence))
+                      (traversal-indexed-value sequence index (simple-vector-p sequence))))
               (checked-path-car sequence))))
 
 ;; The host has no Wasm representation proof. Its ordinary traversal also
@@ -114,8 +128,8 @@
   (declare (type (integer 0 #x7fffffff) mode)
            (optimize (safety 0) (debug 0))
            (inline checked-path-car checked-path-cdr consp car cdr cons rplaca rplacd
-                   svref (setf svref) (setf row-major-aref) symbolp vectorp length = < <= >= 1+ 1-
-                   mapping-argument-value))
+                   svref (setf svref) (setf row-major-aref) simple-vector-p vectorp
+                   length = < <= >= 1+ 1- mapping-argument-value traversal-indexed-value))
   (values (block done
     (let* ((n (let ((count (list-length inputs)))
                 (if count count (error 'type-error :datum inputs
@@ -124,6 +138,7 @@
            (cursors (if fixed nil (make-array n)))
            (first (checked-path-car inputs)) (cursor nil) (other nil)
            (vector-input nil) (other-vector nil)
+           (simple-input nil) (other-simple nil) (simple-output (simple-vector-p output))
            (pass-tail (if (>= mode 2) (<= mode 3) nil))
            (result output) (tail output) (index 0) (limit #x1ffffffe)
            (i 0) (scan inputs))
@@ -150,8 +165,10 @@
           (if (< count limit) (setq limit count))
           (if fixed
               (if (= i 0)
-                  (setq cursor sequence vector-input (if (>= mode 4) (vectorp sequence) nil))
-                  (setq other sequence other-vector (if (>= mode 4) (vectorp sequence) nil)))
+                  (setq cursor sequence vector-input (if (>= mode 4) (vectorp sequence) nil)
+                        simple-input (simple-vector-p sequence))
+                  (setq other sequence other-vector (if (>= mode 4) (vectorp sequence) nil)
+                        other-simple (simple-vector-p sequence)))
               (setf (svref (the simple-vector cursors) i) sequence)))
         (setq scan (checked-path-cdr scan) i (the (integer 0 #x7fffffff) (1+ i)))
         (go initialize)
@@ -160,14 +177,18 @@
         (if (>= index limit) (go finish))
         (if fixed
             (progn
+              ;; A simple vector has fixed length and no fill pointer.
+              ;; Recheck other active lengths before taking any arguments.
               (if vector-input
-                  (if (>= index (length cursor)) (go finish))
+                  (if simple-input nil
+                      (if (>= index (length (the vector cursor))) (go finish)))
                   (if (consp cursor) nil
                       (if cursor (error 'type-error :datum cursor :expected-type 'list)
                           (go finish))))
               (if binary
                   (if other-vector
-                      (if (>= index (length other)) (go finish))
+                      (if other-simple nil
+                          (if (>= index (length (the vector other))) (go finish)))
                       (if (consp other) nil
                           (if other (error 'type-error :datum other :expected-type 'list)
                               (go finish)))))
@@ -177,7 +198,8 @@
         (if (= i n) (go invoke))
         (let ((sequence (svref (the simple-vector cursors) i)))
           (if (if (>= mode 4) (vectorp sequence) nil)
-              (if (>= index (length sequence)) (go finish))
+              (if (simple-vector-p sequence) nil
+                  (if (>= index (length (the vector sequence))) (go finish)))
               (if (consp sequence) nil
                   (if sequence (error 'type-error :datum sequence :expected-type 'list)
                       (go finish)))))
@@ -188,16 +210,16 @@
                 (cond
                   (unary
                     (funcall function
-                             (if vector-input (elt cursor index)
+                             (if vector-input (traversal-indexed-value cursor index simple-input)
                                  (if pass-tail cursor
                                      (car (the cons cursor))))))
                   (binary
                     ;; Preserve the variadic path's right-to-left reads before
                     ;; passing the two arguments in sequence order.
-                    (let ((right (if other-vector (elt other index)
+                    (let ((right (if other-vector (traversal-indexed-value other index other-simple)
                                      (if pass-tail other (car (the cons other))))))
                       (funcall function
-                               (if vector-input (elt cursor index)
+                               (if vector-input (traversal-indexed-value cursor index simple-input)
                                    (if pass-tail cursor (car (the cons cursor))))
                                right)))
                   (t
@@ -227,6 +249,9 @@
             (setq tail cell))
           (go advance)
          store
+          (if simple-output
+              (progn (setf (svref (the simple-vector output) index) value)
+                     (go advance)))
           (if (vectorp output)
               (setf (row-major-aref output index) value)
               (progn
@@ -251,7 +276,7 @@
         (setq index (the (integer 0 #x7fffffff) (1+ index)))
         (go next)
        finish)
-      (if (= mode 8)
+      (if (if simple-output nil (= mode 8))
           (if (vectorp output)
               (if (array-has-fill-pointer-p output)
                   (setf (fill-pointer output) index))))

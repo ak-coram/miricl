@@ -149,6 +149,18 @@
                  '(((2 1) (3 2) (0 nil) (0 nil) (1 0)) :done)))
   (assert (equal (nreverse seen) '(0 1 0 1 2 0))))
 
+;; Descending induction uses the initial value on each entry. A fractional
+;; start needs ordinary arithmetic. An early exit observes the full value.
+(let ((worker (compile-native
+               '(lambda (start)
+                  (do ((i start (+ -1 i)) (old nil i))
+                      ((>= 0 i) (values i old))
+                    (when (> i 2) (return (values :stop i))))))))
+  (assert (equal (multiple-value-list (funcall worker 2)) '(0 1)))
+  (assert (equal (multiple-value-list (funcall worker 3/2)) '(-1/2 1/2)))
+  (assert (equal (multiple-value-list (funcall worker 1073741824)) '(:stop 1073741824)))
+  (assert (equal (multiple-value-list (funcall worker -3)) '(-3 nil))))
+
 ;; The inner counter restarts for each entry, including an empty middle
 ;; sequence. A mutation during a visit affects only subsequent length reads.
 (let ((worker (compile-native

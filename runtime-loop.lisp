@@ -58,11 +58,21 @@
                 (%typed-pattern (car pattern) (list 'car temp) init (if (consp type) (car type) type))
                 (%typed-pattern (cdr pattern) (list 'cdr temp) init (if (consp type) (cdr type) type))))
              (t (error 'program-error))))
-     ;; LOOP's shared tail helper keeps the runtime's initialization predicate.
-     (let ((test #'consp))
-       (defun %last-cell (items)
-         (%%while (funcall test (cdr items)) (setq items (cdr items)))
-         items))
+     ;; These calls construct a nonempty private spine. Snapshot its syntax
+     ;; while checking the argument count and the literal NIL tail. Leave
+     ;; the call itself (including NOTINLINE) and all subforms intact.
+     (defun %fresh-list-form (form)
+       (when (consp form)
+         (let ((op (car form)) (args (cdr form)) (saved nil) (budget 32))
+           (when (or (eq op 'list) (eq op 'cons) (eq op 'list*))
+             (%%while (and (consp args) (> budget 0))
+               (push (car args) saved)
+               (setq args (cdr args) budget (1- budget)))
+             (when (and (null args) saved
+                        (or (eq op 'list)
+                            (and (cdr saved) (null (car saved))
+                                 (or (eq op 'list*) (null (cddr saved))))))
+               (cons op (reverse saved)))))))
      (defun %default-value (type)
        (if (consp type) (%default-value (car type))
        (cond ((or (%word type "FLOAT") (%word type "SHORT-FLOAT") (%word type "SINGLE-FLOAT")) 0.0)
@@ -269,7 +279,10 @@
          (when found
            (unless (string= family (cadr found)) (error 'program-error)))
          (unless found
-           (setq found (list var family (%bind (gensym) nil)))
+           (let ((tail (%bind (gensym) nil)))
+             ;; Every clause for this destination uses the same tail
+             ;; expression. A later clause may need to enable traversal.
+             (setq found (list var family tail (list 'progn tail))))
            (%bind var (if (string= family "NUMBER") 0 nil))
            (push found %accumulators))
          found))
@@ -336,12 +349,26 @@
               (cond
                 (listp
                  (let* ((tail (caddr record))
-                        (link (list 'if var (list 'rplacd tail temp) (list 'setq var temp)))
-                        (extend (list 'progn link
-                                      (list 'setq tail (if collect temp (list '%last-cell temp))))))
+                        (cursor (car (cdr (cddr record))))
+                        (fresh (and (not collect) (%fresh-list-form expr)))
+                        (single (or collect
+                                    (and fresh (null (if (eq (car fresh) 'list)
+                                                         (cddr fresh) (cdr (cddr fresh)))))))
+                        (advance (list 'setq tail temp)))
+                   ;; Resolve the previous piece only when another arrives.
+                   ;; A final NCONC may point into the result and close a
+                   ;; cycle. Even NIL must terminate a preceding dotted piece.
+                   ;; Retain the resolved tail across repeated empty pieces.
+                   (when (and (not single) (eq (car cursor) 'progn))
+                     (rplaca cursor 'if)
+                     (rplacd cursor (list (list 'consp (list 'cdr tail))
+                                          (list 'setq tail (list 'last tail)) tail)))
                    (list 'let (list (list temp (cond (collect (list 'list expr))
-                                                    (appendp (list 'copy-list expr)) (t expr))))
-                         (if collect extend (list 'if temp extend)))))
+                                                    (fresh fresh)
+                                                    (appendp (list 'copy-list expr))
+                                                    (t (list 'the 'list expr)))))
+                         (list 'if var (list 'rplacd cursor temp) (list 'setq var temp))
+                         (if (or collect fresh) advance (list 'if temp advance)))))
                 ((or minp maxp)
                  (list 'let (list (list temp expr))
                        (list 'if (list 'or (list 'not var) (list (if minp '< '>) temp var))
@@ -554,6 +581,14 @@
   #@(local.set $copy (i32.or (call $loop-word-p (local.get $operator) ,(wat-text-literal "APPEND"))
                            (call $loop-word-p (local.get $operator) ,(wat-text-literal "APPENDING"))))
   #@(local.set $it (i32.and (local.get $conditional) (call $loop-word-p (local.get $expression) ,(wat-text-literal "IT"))))
+  ;; This source shortcut bypasses %ACTION. Use the same constructor
+  ;; snapshot for APPEND and still evaluate it normally on each visit.
+  #@(if (i32.and (local.get $copy) (ref.test (ref $cons) (local.get $expression)))
+    (then
+      (local.set $cell (call $apply ,(loop-library-reference '%fresh-list-form)
+        (call $cons (local.get $expression) (ref.null eq))))
+      (if (ref.test (ref $cons) (local.get $cell))
+        (then (local.set $expression (local.get $cell)) (local.set $copy (i32.const 0))))))
   #@(local.set $new-env (call $bind (local.get $env) (local.get $name) (ref.null eq)))
   #@(call $activate-bindings (local.get $new-env) (local.get $env))
   #@(local.set $finish (struct.get $obj $a (ref.cast (ref $obj) (call $find (local.get $env)
@@ -573,17 +608,23 @@
               (then (local.set $value (call $cons (local.get $value) (ref.null eq))))
               (else (if (local.get $copy)
                 (then (local.set $value (call $copy-spine (local.get $value) (i32.const 0)))))))
+            (if (i32.eqz (i32.or (ref.is_null (local.get $value)) (ref.test (ref $cons) (local.get $value))))
+              (then (call $require-list (local.get $value))))
+            ;; As in %ACTION, the final piece can alias the accumulated
+            ;; list. Resolve only the previous piece, before linking.
+            (if (ref.is_null (local.get $tail))
+              (then (local.set $result (local.get $value)))
+              (else
+                (if (i32.eqz (local.get $collect))
+                  (then
+                    (if (call $checked-consp (call $cdr (local.get $tail)))
+                      (then
+                        (local.set $tail (call $last-native (local.get $tail) (call $int (i32.const 1))))
+                        (if (i32.eqz (call $checked-consp (local.get $tail)))
+                          (then (call $list-type-error (local.get $tail) (i32.const ,(runtime-symbol-id 'cons)))))))))
+                (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $value))))
             (if (i32.eqz (ref.is_null (local.get $value)))
-              (then
-                (if (ref.is_null (local.get $tail)) (then (local.set $result (local.get $value)))
-                  (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $value))))
-                (local.set $tail (local.get $value))
-                (block $last
-                  (br_if $last (local.get $collect))
-                  (loop $advance
-                    (local.set $cell (call $cdr (local.get $tail)))
-                    (br_if $last (i32.ne (call $tag (local.get $cell)) (i32.const 7)))
-                    (local.set $tail (local.get $cell)) (br $advance)))))))
+              (then (local.set $tail (local.get $value))))))
         (local.set $scan (call $cdr (local.get $scan))) (br $next)))
       (call $clear-values) (return (local.get $result))))
   #@(if (i32.eqz (ref.eq (global.get $transfer-target) (local.get $finish))) (then (throw $transfer)))
