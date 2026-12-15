@@ -131,6 +131,26 @@
                         ((>= i limit) (nreverse items))))))))
   (assert (equal (funcall worker (vector :first :second :last)) '(:first :second :last))))
 
+;; A strided subtraction crosses several work grants. DO subtracts the old
+;; index, DO* its successor. At the midpoint a large seed needs promotion
+;; even though the symmetric run finishes back in range.
+(dolist (op '(do do*))
+  (let* ((start -4095) (step 3)
+         (worker (compile-native
+                  `(lambda (limit seed)
+                     (,op ((i ,start (+ i ,step)) (total seed (- total i)))
+                          ((> i limit) (values i total)))))))
+    (assert (equal (multiple-value-list (funcall worker (1- start) :empty)) (list start :empty)))
+    (dolist (limit (list (+ start 1/2) 0 (- start)))
+      (let* ((trips (1+ (floor (- limit start) step)))
+             (exit (+ start (* trips step)))
+             (first (if (eq op 'do) start (+ start step)))
+             (last (if (eq op 'do) (- exit step) exit))
+             (sum (/ (* trips (+ first last)) 2)))
+        (dolist (seed (list 7 1073741823 most-positive-fixnum))
+          (assert (equal (multiple-value-list (funcall worker limit seed))
+                         (list exit (- seed sum)))))))))
+
 ;; With no array or declared bound, each entry must check its own limit.
 ;; A fractional limit needs the real comparison. Parallel steps still see
 ;; the old index when control returns to a small integer limit.

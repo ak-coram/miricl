@@ -252,6 +252,20 @@
   (apply #'miricl-cross::thread-work-gate-wat
     (miricl-cross::thread-work-charge-forms '(local.get $units) :saturate t)))
 
+(define-runtime-function $native-loop-limit (($count i32) ($cost i32)) (i32)
+  (:locals ($units i32))
+  ;; No service or reservation. Keep a unit for the next ordinary observation.
+  ;; The caller must complete its charge before any possible transfer.
+  #@(if (i32.or (global.get $debug-evaluating)
+          (i32.or (i32.le_s (local.get $count) (i32.const 0))
+                  (i32.eqz (local.get $cost))))
+    (then (return (i32.const 0))))
+  #@(local.set $units (call $native-work-limit (i32.const ,+thread-work-max-units+)))
+  #@(if (i32.le_u (local.get $units) (local.get $cost))
+    (then (return (i32.const 0))))
+  #@(local.set $units (i32.div_u (i32.sub (local.get $units) (i32.const 1)) (local.get $cost)))
+  #@(select (local.get $count) (local.get $units) (i32.lt_u (local.get $count) (local.get $units))))
+
 (define-runtime-function $thread-checkpoint-service () ()
   (:locals ($thread (ref $green-thread)) ($pending :nullable-object)
            ($values :nullable-object) ($secondary :nullable-object)
@@ -507,7 +521,7 @@
   ($thread-find) ($thread-create) ($thread-current) ($thread-free-scratch) ($thread-allocate-scratch) ($thread-save) ($thread-enter) ($thread-callback-enter)
   ($thread-switch) ($thread-checkpoint) ($thread-checkpoint-service)
   ($poll-epoch-advance) ($native-poll-token) ($poll-epoch-token)
-  ($thread-work-range-error) ($native-work-limit) ($native-work-complete)
+  ($thread-work-range-error) ($native-work-limit) ($native-work-complete) ($native-loop-limit)
   ($thread-park) ($thread-next) ($thread-delay)
   ($thread-run) ($thread-failed) ($thread-id) ($thread-main-state) ($thread-retire)
   ($thread-interrupt-scope) ($thread-operation))

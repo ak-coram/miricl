@@ -1406,21 +1406,21 @@ name proves semantics, never identity of its runtime function object."
             (otherwise (return-from hir-literal-byte-field-chain nil)))))
       (when width (values uses width position)))))
 
-(defun hir-literal-byte-field-use-index (function fuel)
-  ;; Share the complete owner audit among the function's literal BYTEs.
+(defun hir-instruction-use-index (function fuel)
+  ;; Index instruction owners and unique operand uses, including terminators.
   ;; An unknown or exhausted audit never supplies an apparently private use.
   (let ((uses (make-hash-table :test 'eq)) (owners (make-hash-table :test 'eq)))
     (dolist (block (hir-function-blocks function))
       (when (minusp (decf (car fuel)))
-        (return-from hir-literal-byte-field-use-index nil))
+        (return-from hir-instruction-use-index nil))
       (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
         (when (or (minusp (decf (car fuel)))
                   (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume)))
-          (return-from hir-literal-byte-field-use-index nil))
+          (return-from hir-instruction-use-index nil))
         (setf (gethash instruction owners) block)
         (loop for input in (hir-instruction-inputs instruction) for position from 0 do
           (when (minusp (decf (car fuel)))
-            (return-from hir-literal-byte-field-use-index nil))
+            (return-from hir-instruction-use-index nil))
           (setf (gethash input uses)
                 (if (gethash input uses) :shared (cons instruction position))))))
     (cons uses owners)))
@@ -1435,8 +1435,8 @@ With DETAILS, return the private use chain and width instead of the type."
                         (multiple-value-bind (cached present) (gethash function indexes)
                           (if present cached
                               (setf (gethash function indexes)
-                                    (hir-literal-byte-field-use-index function fuel))))
-                        (hir-literal-byte-field-use-index function fuel)))
+                                    (hir-instruction-use-index function fuel))))
+                        (hir-instruction-use-index function fuel)))
              (block (and index (gethash ldb (cdr index)))))
         ;; Validated SSA orders each definition before its use. The index
         ;; includes terminators and closure operands as potential observers.

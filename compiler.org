@@ -377,6 +377,20 @@ test selects a separate small loop so the scalar path needs no further
 representation tests. Larger loops share a body with guarded operations.
 A miss keeps the ordinary comparison and step on the original operands.
 
+For a single continuing path, the compiler can also prove that a private
+counter advances by a constant signed stride. A second private cell may
+add or subtract a constant or the counter plus a constant. The proof
+tracks which value each read observes across parallel and sequential
+updates. It excludes other effects and accounts for the checkpoints
+of the selected operations.
+
+The runtime can advance such a loop by an arithmetic progression within
+the current [[*Scheduling and resumption][work allowance]]. It checks the live operands and bounds
+every partial sum by considering the first and last terms repeated for
+the entire group. Their two projected totals must fit i31. Their mean
+gives the exact result. The ordinary loop handles exits, service and
+any failed check, including a change to wider arithmetic.
+
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
 Parallel DO updates that still need the old index retain a snapshot.

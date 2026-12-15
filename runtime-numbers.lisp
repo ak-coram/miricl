@@ -1007,6 +1007,81 @@
     (local.set $a (local.get $b)) (local.set $b (local.get $r)) (br $next)))
   #@(local.get $a))
 
+(defun wat-progression-integer (bits status object dest)
+  ;; Integer-flow operands are either the original box or a raw snapshot.
+  ;; Decline wide and malformed packets before extracting any value.
+  (runtime-wat-sequence
+    #@(if (local.get ,status)
+      (then
+        (br_if $miss (i32.ne (local.get ,status) (i32.const 1)))
+        (br_if $miss (i32.eqz (ref.is_null (local.get ,object))))
+        (br_if $miss (i64.gt_u (i64.add (local.get ,bits) (i64.const 1073741824))
+                             (i64.const 2147483647)))
+        (local.set ,dest (i32.wrap_i64 (local.get ,bits))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get ,object)))))
+        (local.set ,dest (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get ,object)))))))))
+
+(defun wat-progression-endpoint (term)
+  (runtime-wat-sequence
+    #@(local.set $extreme (i64.add (i64.extend_i32_s (local.get $sum))
+        (i64.mul (local.get $factor) (i64.extend_i32_s (local.get ,term)))))
+    #@(br_if $miss (i64.gt_u (i64.add (local.get $extreme) (i64.const 1073741824))
+                            (i64.const 2147483647)))
+    #@(local.set ,term (i32.wrap_i64 (local.get $extreme)))))
+
+(define-runtime-function $native-i31-range
+    (($ib i64) ($it i32) ($io externref) ($sb i64) ($st i32) ($so externref)
+     ($bound externref) ($step i32) ($shift i32) ($bias i32) ($mode i32))
+    (i32 i32 i32)
+  (:export-raw "native-i31-range")
+  (:locals ($index i32) ($sum i32) ($end i32) ($n i32) ($cost i32)
+           ($first i32) ($last i32) ($factor i64) ($extreme i64))
+  ;; Shift includes the comparison adjustment. Both endpoints fit signed
+  ;; 30 bits, leaving room for the original bound displacement and the bias.
+  ;; The signed quotient counts complete steps in the requested direction.
+  #@(block $miss
+    (br_if $miss (i32.eqz (local.get $step)))
+    (br_if $miss (i32.gt_u (i32.add (local.get $step) (i32.const 65536)) (i32.const 131072)))
+    (br_if $miss (i32.gt_u (i32.add (local.get $shift) (i32.const 131072)) (i32.const 262144)))
+    (br_if $miss (i32.gt_u (i32.add (local.get $bias) (i32.const 65536)) (i32.const 131072)))
+    ,(wat-progression-integer '$ib '$it '$io '$index)
+    (br_if $miss (i32.ge_u (i32.add (local.get $index) (i32.const 536870912)) (i32.const 1073741824)))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $bound)))))
+    (local.set $end (i32.add (local.get $shift)
+      (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $bound))))))
+    (br_if $miss (i32.ge_u (i32.add (local.get $end) (i32.const 536870912)) (i32.const 1073741824)))
+    (local.set $n (i32.div_s (i32.sub (local.get $end) (local.get $index)) (local.get $step)))
+    (br_if $miss (i32.le_s (local.get $n) (i32.const 0)))
+    ,(wat-progression-integer '$sb '$st '$so '$sum)
+    (local.set $cost (i32.shr_u (local.get $mode) (i32.const 3)))
+    (local.set $n (call $native-loop-limit (local.get $n) (local.get $cost)))
+    (if (i32.eqz (local.get $n))
+      (then (return (i32.const 0) (i32.const 0) (i32.const 0))))
+    ;; Bit 0 selects a constant addend, bit 1 subtraction, bit 2 an
+    ;; application checkpoint that also clears multiple values.
+    (local.set $first (local.get $bias))
+    (local.set $last (local.get $bias))
+    (local.set $end (i32.add (local.get $index) (i32.mul (local.get $n) (local.get $step))))
+    (if (i32.eqz (i32.and (local.get $mode) (i32.const 1)))
+      (then
+        (local.set $first (i32.add (local.get $index) (local.get $bias)))
+        (local.set $last (i32.add (i32.sub (local.get $end) (local.get $step)) (local.get $bias)))))
+    (local.set $factor (i64.extend_i32_s (select (i32.sub (i32.const 0) (local.get $n))
+      (local.get $n) (i32.and (local.get $mode) (i32.const 2)))))
+    ;; Every partial sum lies between the initial sum and the two projections
+    ;; obtained by repeating one endpoint N times. Their exact mean is the
+    ;; result. Two i31 projections have a signed i32 sum, including subtraction.
+    ,(wat-progression-endpoint '$first)
+    ,(wat-progression-endpoint '$last)
+    (local.set $sum (i32.shr_s (i32.add (local.get $first) (local.get $last)) (i32.const 1)))
+    (if (i32.and (local.get $mode) (i32.const 4)) (then (call $clear-values)))
+    (call $native-work-complete (i32.mul (local.get $n) (local.get $cost)))
+    (return (local.get $end) (local.get $sum) (i32.const 1)))
+  #@(i32.const 0)
+  #@(i32.const 0)
+  #@(i32.const 2))
+
 (define-runtime-section integer-runtime-wat ()
   ($box-int64) ($int64) ($scalar-integer-p) ($scalar-integer-value) ($decode-scalar-integer)
   ($magnitude64) ($integer-length)
@@ -1025,7 +1100,7 @@
   ($division-head) ($single-limb-quotient) ($single-limb-remainder)
   ($idiv-magnitudes) ($idiv) ($irem-magnitude)
   ($quotient)
-  ($gcd))
+  ($gcd) ($native-i31-range))
 
 (define-runtime-function $integer-one-p (($x :object)) (i32)
   ;; Canonical arithmetic can still leave small integers in boxed i64s.
