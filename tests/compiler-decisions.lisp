@@ -109,6 +109,20 @@
                        (increment value))))))
   (assert (= (funcall inline 41) (funcall retained 41) 42)))
 
+;; Both small inputs must take an out-of-line call under NOTINLINE. Check
+;; the decision at the loop rewrite, after selecting the fixed binary entry.
+(dolist (policy '(inline notinline))
+  (miricl-compiler:with-compilation-statistics (statistics)
+    (let ((worker (miricl-compiler:compile-native
+                    `(lambda (n seed)
+                       (declare (,policy +))
+                       (do ((i 0 (1+ i)) (a seed b) (b 1 (logand #xffff (+ a b))))
+                           ((= i n) a))))))
+      (assert (= (funcall worker 5 7) 26))
+      (assert (eq (eq policy 'notinline)
+                  (null (assoc :optimization/loop-arithmetic
+                               (miricl-compiler:compilation-statistics-report statistics))))))))
+
 ;; An argument that exits the caller's contour prevents the call from reaching
 ;; its continuation, independently of whether expansion would be allowed.
 (dolist (policy '(inline notinline))
@@ -171,7 +185,25 @@
         (load native :verbose nil)
         (check-entry (fdefinition entry) t)
         (assert (not (fboundp helper)))
-        (fmakunbound entry)))))
+        (fmakunbound entry)))
+    ;; A block is lowered after its last form. A later proclamation must
+    ;; not retroactively inline a call made under NOTINLINE.
+    (with-open-file (stream source :direction :output :if-exists :supersede)
+      (dolist (form '((eval-when (:compile-toplevel)
+                        (proclaim '(notinline diagnostic-delayed-step)))
+                      (defun diagnostic-delayed-step (x) (1+ x))
+                      (defun diagnostic-delayed-call (x) (diagnostic-delayed-step x))
+                      (eval-when (:compile-toplevel)
+                        (proclaim '(inline diagnostic-delayed-step)))))
+        (write form :stream stream :readably t)
+        (terpri stream)))
+    (miricl-compiler:with-compilation-statistics (statistics)
+      (assert (compile-file source :output-file portable :verbose nil :block-compile t
+                            :entry-points '(diagnostic-delayed-call)))
+      (check-decision statistics :decision/lexical-inline :notinline :delayed-block))
+    (load portable :verbose nil)
+    (unwind-protect (assert (= (funcall (fdefinition 'diagnostic-delayed-call) 41) 42))
+      (fmakunbound 'diagnostic-delayed-call))))
 
 (let ((typed (miricl-compiler:compile-native
                '(lambda (value)

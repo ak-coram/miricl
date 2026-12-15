@@ -8,10 +8,62 @@
   #@(return_call $rounding-native-mode (local.get $a) (local.get $b) (local.get $mode)
     (local.get $floating) (i32.const 0)))
 
+(define-runtime-function $rounding-i31 (($a i32) ($b i32) ($mode i32)) (i32 i32)
+  (:locals ($q i32) ($r i32) ($negative i32) ($adjust i32) ($twice i32) ($divisor i32))
+  ;; Callers prove both inputs are signed i31 and B is nonzero.
+  ;; Division fits i32. The positive 2^30 quotient of -2^30 / -1 needs promotion.
+  #@(local.set $q (i32.div_s (local.get $a) (local.get $b)))
+  #@(local.set $r (i32.rem_s (local.get $a) (local.get $b)))
+  #@(if (local.get $r)
+    (then
+      (local.set $negative (i32.lt_s (i32.xor (local.get $a) (local.get $b)) (i32.const 0)))
+      (if (i32.eq (local.get $mode) (i32.const 0))
+        (then (local.set $adjust (local.get $negative))))
+      (if (i32.eq (local.get $mode) (i32.const 1))
+        (then (local.set $adjust (i32.eqz (local.get $negative)))))
+      (if (i32.eq (local.get $mode) (i32.const 3))
+        (then
+          ;; |R| < |B| <= 2^30, so both magnitudes and twice |R| fit i32.
+          (local.set $twice (i32.shl
+            (select (i32.sub (i32.const 0) (local.get $r)) (local.get $r)
+              (i32.lt_s (local.get $r) (i32.const 0))) (i32.const 1)))
+          (local.set $divisor
+            (select (i32.sub (i32.const 0) (local.get $b)) (local.get $b)
+              (i32.lt_s (local.get $b) (i32.const 0))))
+          (local.set $adjust (i32.or (i32.gt_s (local.get $twice) (local.get $divisor))
+            (i32.and (i32.eq (local.get $twice) (local.get $divisor))
+              (i32.and (local.get $q) (i32.const 1)))))))
+      (if (local.get $adjust)
+        (then
+          ;; Moving Q one unit away from zero subtracts D*B from R.
+          ;; This flips the sign of R and leaves its magnitude below |B|.
+          (local.set $adjust (select (i32.const -1) (i32.const 1) (local.get $negative)))
+          (local.set $q (i32.add (local.get $q) (local.get $adjust)))
+          (local.set $r (i32.sub (local.get $r) (i32.mul (local.get $adjust) (local.get $b))))))))
+  #@(local.get $q) #@(local.get $r))
+
+(define-runtime-function $rounding-i31-pair
+    (($a i32) ($b i32) ($mode i32) ($floating i32)) (:object :object)
+  (:locals ($q i32) ($r i32))
+  #@(call $rounding-i31 (local.get $a) (local.get $b) (local.get $mode))
+  #@(local.set $r) #@(local.set $q)
+  ;; The quotient fits exactly in binary64, then FLOAT rounds to binary32.
+  ;; The signed remainder is strictly smaller in magnitude than its divisor.
+  #@(if (result (ref eq)) (local.get $floating)
+    (then (call $float (i32.const 3) (f64.convert_i32_s (local.get $q))))
+    (else (call $int (local.get $q))))
+  #@(ref.i31 (local.get $r)))
+
 (define-runtime-function $rounding-native-mode
     (($a :object) ($b :object) ($mode i32) ($floating i32) ($ieee i32)) (:object :object)
   (:locals ($an :object) ($bn :object) ($q :object) ($r :object)
            ($kind i32) ($sign i32) ($adjust i32) ($cmp i32) ($value f64))
+  #@(if ,(wat-i31-pair-p '$a '$b)
+    (then
+      (if (local.tee $cmp (i31.get_s (ref.cast (ref i31) (local.get $b))))
+        (then (return_call $rounding-i31-pair
+          (i31.get_s (ref.cast (ref i31) (local.get $a))) (local.get $cmp)
+          (local.get $mode) (local.get $floating))))))
   #@(local.set $kind (select (call $tag (local.get $a)) (call $tag (local.get $b))
     (i32.gt_u (call $tag (local.get $a)) (call $tag (local.get $b)))))
   ;; There is no IEEE representation for an infinite integer quotient.
@@ -225,5 +277,6 @@
     (else (local.get $value))))
 
 (define-runtime-section rounding-runtime-wat ()
+  ($rounding-i31) ($rounding-i31-pair)
   ($rounding-native) ($rounding-native-mode) ($rounding-remainder) ($rounding-remainder-mode) ($rounding-apply)
   ($rational-in-interval-cl) ($check-rational-interval) ($rational-in-interval) ($rationalize-native))

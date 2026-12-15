@@ -817,6 +817,7 @@
 ;; Packed COMPILATION-SPEED 1, SPACE 2 and SPEED 1, as in HIR.LISP.
 (defvar %size-default-policy 25)
 (defvar %global-inline-policy nil)
+(defvar %file-block-withdrawn nil)
 (defparameter %debug-declaration '(declare (optimize (debug 3))))
 
 (defun %optimize-debug-level (qualities inherited)
@@ -928,8 +929,14 @@
          (dolist (name (cdr spec))
            (unless %global-inline-policy
              (setq %global-inline-policy (make-hash-table :test 'equal)))
-           (setf (gethash (if (consp name) (list 'setf (second name)) name) %global-inline-policy)
-                 (car spec))))
+           (let ((key (if (consp name) (list 'setf (second name)) name)))
+             ;; Delayed blocks, including enclosing COMPILE-FILE calls, must
+             ;; still honor earlier call sites after a proclamation changes.
+             (when (and %file-block-withdrawn (eq (car spec) 'inline)
+                        (eq (gethash key %global-inline-policy) 'notinline))
+               (dolist (pending %file-block-withdrawn)
+                 (setf (gethash key pending) t)))
+             (setf (gethash key %global-inline-policy) (car spec)))))
         (declaration
           (dolist (name (cdr spec))
             (unless (symbolp name) (error 'type-error :datum name :expected-type 'symbol))

@@ -185,6 +185,9 @@ definitions and still permits representation compaction.
 
 Block compilation collects definitions in an outer LABELS group. The
 [[*Inlining][inliner]] uses resolved lexical bindings and definition-time macro decisions.
+Before renaming the bindings, delayed blocks retain NOTINLINE proclamations
+that applied while collecting their definitions, including those withdrawn
+by nested compilation. Local directives still take precedence.
 Reference analysis visits default forms in binding order. Source checks
 extend to raw debugger forms, delayed block bodies and creation recipes.
 
@@ -566,13 +569,19 @@ Binding cells stay live. Supported tail calls use Wasm tail transfers with compl
 groups, entry checks and unwind behavior. A standard builtin fallback
 can call and return normally.
 
-Under recursive-call consistency, a source DEFUN can call its own fixed
-worker. Resolution records directly recursive uses after macro and lexical
-processing. Local or proclaimed NOTINLINE retains live lookup. Matching
-non-tail primary calls retain frames and eligible tail calls replace them.
-Both use the executing function's context. A recursive singleton proof
-needs a concrete producer and agreement across call plans. Failed use
-or executable audits retry ordinary emission without dependent proofs.
+Source lowering resolves direct recursion after macro expansion and lexical
+lookup. A DEFUN can use recursive-call consistency. A LABELS call must use
+the current closure's own binding. NOTINLINE keeps the call out of line.
+Below DEBUG 2, a fixed-arity tail call that forwards every value without
+dynamic restoration can become a loop in fresh HIR. Each edge evaluates
+all arguments before rebinding private parameter cells and retains a
+checkpoint. Captured parameters and escaping exits prevent this rewrite.
+
+Remaining direct DEFUN calls can use the executing function's fixed worker.
+Non-tail primary calls retain frames and eligible tail calls replace them.
+A recursive singleton proof needs a concrete producer and agreement across
+call plans. Failed use or executable audits retry ordinary emission without
+dependent proofs.
 
 *** Executable permissions
 
@@ -682,6 +691,10 @@ unary and binary operators also require canonical callable identity.
 On immediate operands, eligible arithmetic, comparison and binary logical
 calls can prepay their entry checkpoints when no service is possible.
 Otherwise ordinary dispatch handles those checkpoints.
+For immediate integers and a nonzero divisor, rounding adjusts a single
+truncated quotient and remainder together. The quotient can promote or
+convert to floating point. The remainder stays exact even when the caller
+requests a floating quotient.
 Short owned packets can fold exact prefixes in a frame, resuming with
 that prefix and remaining operands at promotion or numeric contagion.
 
@@ -942,9 +955,17 @@ spine, snapshots source arguments and resolves the callback. Every input
 needs validation, including a second list when the first is empty. The
 shortest initial length bounds traversal. Simple vectors have fixed
 length. The mapper rechecks other active lengths before each callback.
-Mapping and reduction share checked element access, following live
+Mapping and ordinary reduction share checked element access, following live
 displacement and storage on each read. List cursors advance after
 callbacks, collection and aliased output writes.
+
+REDUCE with canonical addition or subtraction can combine an exact
+integer prefix of a vector. Each strip rechecks the live region and any
+element restriction of a canonical key. Immediate integers and packed
+lanes up to 32 bits permit a bounded sum with the initial value kept
+separate. A right-associated difference depends on the parity of each
+strip's length. Other numeric types, callbacks and unsupported regions
+use ordinary traversal from the first unconsumed element.
 
 One or two inputs can pass elements or tails directly. Higher arities
 use APPLY. The list mapper's scalar prefix requires validated objects

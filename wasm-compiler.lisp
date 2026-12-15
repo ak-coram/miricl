@@ -5539,7 +5539,16 @@ An inverted endpoint pair denotes an empty intersection."
                 (unless (and snapshot (emit-native-vector-snapshot-operation snapshot instruction inputs))
                   ;; Retain proven typed workers before the general checked
                   ;; linkage. Their ABI no longer transports a function object.
-                  (let ((raw (native-raw-aref-index instruction inputs kind *wasm-unboxed-values* t)))
+                  (let ((raw (native-raw-aref-index instruction inputs kind *wasm-unboxed-values* t))
+                        (name (native-standard-operation (second inputs))))
+                    ;; Both fixed binary entries can serve NOTINLINE and
+                    ;; computed standard designators. Preserve their out-of-line
+                    ;; calls before choosing IEEE or checked dispatch.
+                    (when (and *wasm-loop-call-vetoes* (= (length inputs) 4)
+                               (member name '(+ - *))
+                               (not (eq name (native-scalar-call-name inputs))))
+                      (pushnew name (gethash (hir-function-entry *wasm-current-function*)
+                                             *wasm-loop-call-vetoes*)))
                     (cond (raw
                            (wasm-get (third inputs)) (wasm-local (svref raw 0))
                            (compiler-statistic :optimization/raw-aref-index)
@@ -5549,34 +5558,25 @@ An inverted endpoint pair denotes an empty intersection."
                           ((or (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
                                (emit-native-i31-step inputs)))
                           ((native-ieee-call-p instruction)
-                           (let ((name (native-standard-operation (second inputs))))
-                             (if (and (= (length inputs) 4) (member name '(+ - * /)))
-                                 (progn
-                                   (wasm-integer (native-canonical-builtin-code name))
-                                   (wasm-get (third inputs)) (wasm-get (fourth inputs))
-                                   (wasm-call "native-ieee-binary"))
-                                 (emit-native-ieee-call instruction inputs output name))))
+                           (if (and (= (length inputs) 4) (member name '(+ - * /)))
+                               (progn
+                                 (wasm-integer (native-canonical-builtin-code name))
+                                 (wasm-get (third inputs)) (wasm-get (fourth inputs))
+                                 (wasm-call "native-ieee-binary"))
+                               (emit-native-ieee-call instruction inputs output name)))
                           ((and (= (length inputs) 4) (not *wasm-closed-worker-functions*)
                                 (eq (native-scalar-call-name inputs) 'aref))
                            (wasm-get (third inputs)) (wasm-get (fourth inputs))
                            (emit-native-checked-aref-call (third inputs) nil))
                           (t
-                           (let ((name (native-standard-operation (second inputs))))
-                             (unless (or (and (eq name 'typep) (emit-native-integer-typep inputs))
-                                         (emit-native-literal-bit name inputs)
-                                         (emit-native-byte-field name inputs))
-                               (wasm-integer (native-canonical-builtin-code name))
-                               (dolist (input (cddr inputs)) (wasm-get input))
-                               ;; The fixed ABI also serves NOTINLINE and
-                               ;; computed standard designators. Preserve
-                               ;; their out-of-line call in the loop rewriter.
-                               (when (and *wasm-loop-call-vetoes* (member name '(+ - *))
-                                          (not (eq name (native-scalar-call-name inputs))))
-                                 (pushnew name (gethash (hir-function-entry *wasm-current-function*)
-                                                        *wasm-loop-call-vetoes*)))
-                               (wasm-call (nth (- (length inputs) 2)
-                                 '("native-standard-call0" "native-standard-call1" "native-standard-call2"
-                                   "native-standard-call3" "native-standard-call4"))))))))
+                           (unless (or (and (eq name 'typep) (emit-native-integer-typep inputs))
+                                       (emit-native-literal-bit name inputs)
+                                       (emit-native-byte-field name inputs))
+                             (wasm-integer (native-canonical-builtin-code name))
+                             (dolist (input (cddr inputs)) (wasm-get input))
+                             (wasm-call (nth (- (length inputs) 2)
+                               '("native-standard-call0" "native-standard-call1" "native-standard-call2"
+                                 "native-standard-call3" "native-standard-call4")))))))
                   (when snapshot (wasm-byte #x0b)))))
              ((member kind '(:checked-rplaca-cons :checked-rplacd-cons :rplaca-cons :rplacd-cons))
               (let* ((checked (member kind '(:checked-rplaca-cons :checked-rplacd-cons)))
@@ -11297,26 +11297,42 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (wasm-byte #x0b))
 
 (defun native-loop-arithmetic (ops i operations)
-  ;; The emitted fixed entry has already selected a standardized operation.
-  ;; Its two operands must be the actual, unchanged locals the fallback reads.
+  ;; Fixed calls read two already evaluated operands. Match only unchanged
+  ;; locals and the complete signed i31 literal conversion, in either order.
   (when (and operations (>= i 3))
-    (let* ((id (aref ops (- i 3))) (left (aref ops (- i 2))) (right (aref ops (1- i)))
-           (op (and (= #x41 (native-op-code id)) (assoc (native-op-argument id) operations))))
-      (when (and op (= #x20 (native-op-code left)) (= #x20 (native-op-code right)))
-        (list id :arithmetic (list (native-op-argument left) (native-op-argument right))
-              (third op) (aref ops i))))))
+    (let ((cursor i) (operands nil))
+      (loop repeat 2 do
+        (when (< cursor 2) (return-from native-loop-arithmetic nil))
+        (let ((end (aref ops (decf cursor))))
+          (cond ((= #x20 (native-op-code end)))
+                ((and (>= cursor 3) (= #xfb (native-op-code end)) (eql #x1b (native-op-argument end))
+                      (let ((box (aref ops (1- cursor))) (value (aref ops (- cursor 2))))
+                        (and (= #xfb (native-op-code box)) (eql #x1c (native-op-argument box))
+                             (= #x41 (native-op-code value))
+                             (typep (native-op-argument value) '(signed-byte 31)))))
+                 (decf cursor 2))
+                (t (return-from native-loop-arithmetic nil))))
+        (push (aref ops cursor) operands))
+      (let* ((id (aref ops (1- cursor)))
+             (op (and (= #x41 (native-op-code id)) (assoc (native-op-argument id) operations))))
+        (when op (list id :arithmetic operands (third op) (aref ops i)))))))
 
 (defun emit-native-loop-arithmetic (operands opcode credit result start call body)
   ;; Two signed i31s have an exact signed i32 sum or difference. Only their
   ;; product needs i64. On a range miss the ordinary call owns its checkpoint
   ;; and promotion. RESULT is a scratch local of the operation's width.
+  (compiler-statistic :optimization/loop-arithmetic)
   (wasm-byte #x02) (wasm-type :object) (wasm-byte #x02) (wasm-byte #x40)
   (dolist (operand operands)
-    (wasm-local operand) (wasm-gc #x1a) (wasm-gc #x14 #x6c)
-    (wasm-byte #x45) (wasm-byte #x0d) (wasm-u32 0))
+    (when (= #x20 (native-op-code operand))
+      (wasm-local (native-op-argument operand)) (wasm-gc #x1a) (wasm-gc #x14 #x6c)
+      (wasm-byte #x45) (wasm-byte #x0d) (wasm-u32 0)))
   (let ((wide (= opcode #x7e)))
     (dolist (operand operands)
-      (wasm-local operand) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+      (if (= #x41 (native-op-code operand))
+          (wasm-integer (native-op-argument operand))
+          (progn (wasm-local (native-op-argument operand))
+                 (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)))
       (when wide (wasm-byte #xac)))
     (wasm-byte opcode) (wasm-byte #x22) (wasm-u32 result)
     (cond (wide
@@ -12713,7 +12729,7 @@ the named-entry format for hosts that translate individual Wasm workers."
   (let ((single-use *wasm-single-use-entry*) (*wasm-single-use-entry* nil))
    (ensure-compiler)
    (let* ((definition (and named-definition name (symbolp name) (list name)))
-          (unit (compile-source-hir lambda-expression name nil definition))
+          (unit (compile-source-hir lambda-expression name nil definition nil t))
           (references (cdr definition)))
     (multiple-value-bind (bytes literals debug)
         ;; Lowering and emission retain exclusive ownership of this unit.

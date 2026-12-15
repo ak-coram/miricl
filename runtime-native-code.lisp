@@ -2906,8 +2906,7 @@
 
 (define-runtime-function $native-rounding-primary-inline
     (($left externref) ($right externref) ($mode i32)) (externref)
-  (:locals ($quotient :object) ($remainder :object) ($a i32) ($b i32)
-           ($q i32) ($r i32) ($negative i32) ($adjust i32) ($twice i32) ($divisor i32))
+  (:locals ($quotient :object) ($remainder :object) ($a i32) ($b i32))
   #@(if (i32.and (ref.test (ref i31) ,(native-object '(local.get $left)))
                  (ref.test (ref i31) ,(native-object '(local.get $right))))
     (then
@@ -2917,31 +2916,8 @@
       ;; INT still promotes that quotient rather than wrapping it to i31.
       (if (local.get $b)
         (then
-          (local.set $q (i32.div_s (local.get $a) (local.get $b)))
-          (local.set $r (i32.rem_s (local.get $a) (local.get $b)))
-          (if (local.get $r)
-            (then
-              (local.set $negative (i32.lt_s (i32.xor (local.get $a) (local.get $b)) (i32.const 0)))
-              (if (i32.eq (local.get $mode) (i32.const 0))
-                (then (local.set $adjust (local.get $negative))))
-              (if (i32.eq (local.get $mode) (i32.const 1))
-                (then (local.set $adjust (i32.eqz (local.get $negative)))))
-              (if (i32.eq (local.get $mode) (i32.const 3))
-                (then
-                  ;; Twice an absolute i31 remainder fits signed i32.
-                  (local.set $twice (i32.shl
-                    (select (i32.sub (i32.const 0) (local.get $r)) (local.get $r)
-                      (i32.lt_s (local.get $r) (i32.const 0))) (i32.const 1)))
-                  (local.set $divisor
-                    (select (i32.sub (i32.const 0) (local.get $b)) (local.get $b)
-                      (i32.lt_s (local.get $b) (i32.const 0))))
-                  (local.set $adjust (i32.or (i32.gt_s (local.get $twice) (local.get $divisor))
-                    (i32.and (i32.eq (local.get $twice) (local.get $divisor))
-                      (i32.and (local.get $q) (i32.const 1)))))))
-              (if (local.get $adjust)
-                (then (local.set $q (i32.add (local.get $q)
-                  (select (i32.const -1) (i32.const 1) (local.get $negative))))))))
-          (return (extern.convert_any (call $int (local.get $q))))))))
+          (call $rounding-i31 (local.get $a) (local.get $b) (local.get $mode))
+          (drop) (call $int) (extern.convert_any) (return)))))
   ;; Only the primary quotient is observed. Other reals and zero divisors
   ;; retain ordinary exact rounding, contagion and checked Lisp conditions.
   #@(call $rounding-native (call $real ,(native-object '(local.get $left)))
@@ -3282,6 +3258,7 @@
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 1 :tail)
     (local.set $id (call $native-builtin-id (local.get $name)))
     ,(fixed-symbol-predicate-wat '$name 1 :external t)
+    ,(bounded-item-call-wat :tail)
     ,(short-primitive-call-wat '(local.get $name) '(local.get $count)
        '((local.get $a) (local.get $b) (local.get $c) (local.get $d)) :external)
 
@@ -4201,6 +4178,28 @@
             (when (> arity 1) '(peek-char))
             (case arity (1 '(code-char char-code char-int)) (2 '(char schar))))))
 
+;; A success may be NIL. Each adapter consumes the status separately,
+;; retaining every original operand and checkpoint on a miss.
+(defun bounded-item-call-wat (mode)
+  (let* ((standard (eq mode :standard))
+         (full (eq mode :full))
+         (ids (mapcar #'runtime-symbol-id '(find position count)))
+         (name (case mode
+                 (:standard '(call $standard-function-code (local.get $code)))
+                 (:held '(local.get $function-object))
+                 (t '(local.get $name))))
+         (id (if standard '(i32.sub (local.get $code) (i32.const 1)) '(local.get $id)))
+         (units (ecase mode (:standard 2) ((:held :tail) 1) (:full 0))))
+    (wat-integer-branch (if standard '(local.get $code) id)
+      (if standard (mapcar #'1+ ids) ids)
+      (wat-fragment #@(block $skip-item
+        ,(if (member mode '(:full :tail))
+             '(br_if $skip-item (i32.ne (local.get $count) (i32.const 2)))
+             (wat-fragment ""))
+        (call $bounded-packed-item ,name ,id (local.get $a) (local.get $b) (i32.const ,units))
+        (br_if $skip-item (i32.eqz))
+        ,(if full '(return) '(return (extern.convert_any))))))))
+
 ;; Check the operation and arity before indexing the canonical function
 ;; table. All callers have already validated every supplied operand.
 (defun fixed-character-call-wat (arity &optional (demand :external))
@@ -4516,6 +4515,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 0)
     ,(fixed-symbol-predicate-wat '$name 0 :full t)
+    ,(bounded-item-call-wat :full)
     ;; Binary misses use the same storage selection as ordinary CALL2.
     ;; List consumers can use their fresh spine without converting a packet.
     (local.set $args
@@ -4737,11 +4737,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $function-object ,(wat-fragment (native-literal-function-wat)))
   ;; Match INTEGER-FLOW-BOX status 1, including signed i64 values outside
   ;; the immediate tier. Only materialization follows the literal lookup.
-  #@(local.set $a
-    (if (result (ref eq))
-      (i64.lt_u (i64.add (local.get $bits) (i64.const 1073741824)) (i64.const 2147483648))
-      (then (ref.i31 (i32.wrap_i64 (local.get $bits))))
-      (else (call $box-int64 (local.get $bits)))))
+  #@(local.set $a ,(wat-materialize-int64 '$bits))
   #@(drop
     (block $ordinary (result (ref null eq))
       (local.set $native-function
@@ -4779,17 +4775,21 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-function $native-small-binary
     (($id i32) ($left i32) ($right i32)) (:nullable-object)
-  ;; Both inputs are signed i31 payloads. Their sum and difference fit i32
-  ;; and their product fits i64, including at the signed endpoints.
-  (wat-symbol-dispatch '(local.get $id)
-    (loop for (name op result) in *native-small-binary-operations*
-      for x = '(local.get $left) for y = '(local.get $right)
-      collect (cons (list name)
-        (wat-fragment (wat-string
-          `(return (call ,result
-            (,op ,(if (eq name '*) `(i64.extend_i32_s ,x) x)
-                 ,(if (eq name '*) `(i64.extend_i32_s ,y) y)))))))))
-  #@(unreachable))
+  (:locals ($bits i64))
+  ;; Actual signed i31 sums and differences fit i32 and products fit i64.
+  ;; Share one immediate result and promotion check across the three operations.
+  #@(local.set $bits (block $number (result i64)
+    ,(wat-symbol-dispatch '(local.get $id)
+       (loop for (name op result) in *native-small-binary-operations*
+             for a = '(local.get $left) for b = '(local.get $right)
+             collect (cons (list name)
+               (wat-fragment (wat-string
+                 (ecase result
+                   ($bool `(return (call $bool (,op ,a ,b))))
+                   ($int `(br $number (i64.extend_i32_s (,op ,a ,b))))
+                   ($int64 `(br $number (,op (i64.extend_i32_s ,a) (i64.extend_i32_s ,b))))))))))
+    unreachable))
+  (wat-materialize-int64 '$bits))
 
 (defun native-small-callback-wat ()
   ;; Select the callable before checking arithmetic arguments or policy.
@@ -5492,6 +5492,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (:locals ($direct-result :nullable-object) ($hit i32) ($at i32) ($bt i32) ($index i32) ($cmp i32)
            ($vector (ref $array)) ($size i32))
   (fixed-character-call-wat 2)
+  (bounded-item-call-wat :held)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 2)
     '((local.get $a) (local.get $b)) :primary)
   #@(if (ref.test (ref $native-function) (local.get $function-object))
@@ -6051,52 +6052,27 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'typep)))
     (local.get $value) (local.get $type)))
 
+(defun native-standard-small-binary-wat ()
+  ;; Both entry points have checked a pair of physical immediates. None of
+  ;; these fixed operations can enter APPLY or change dispatch after CALL2.
+  (wat-integer-branch '(local.get $code)
+    (loop for (name) in *native-small-binary-operations* collect (1+ (runtime-symbol-id name)))
+    (runtime-wat-sequence
+      #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+      #@(return (extern.convert_any (call $native-small-binary
+        (i32.sub (local.get $code) (i32.const 1))
+        (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $left))))
+        (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $right))))))))))
+
 (define-runtime-function $native-standard-call2
     (($code i32) ($left externref) ($right externref)) (externref)
   (:export-raw "native-standard-call2")
   (:locals ($a :nullable-object) ($b :nullable-object) ($same i32) ($direct-result :nullable-object))
-  ;; The fixed standard identity and actual immediate operands establish both
-  ;; the operation and valid Lisp input without repeating callable ingress.
-  ;; Keep the ordinary checkpoint before arithmetic and preserve promotion.
-  #@(if (i32.and
-      (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '+))))
-      ,(wat-i31-pair-p '$left '$right t))
-    (then
-      (if (global.get $thread-active) (then (call $thread-checkpoint)))
-      (return (extern.convert_any (call $int64
-        (i64.add
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $left)))))
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $right)))))))))))
-  ;; A difference of two signed i31 values also fits in i64. Keep this
-  ;; separate so addition retains its existing immediate path.
-  #@(if (i32.and
-      (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '-))))
-      ,(wat-i31-pair-p '$left '$right t))
-    (then
-      (if (global.get $thread-active) (then (call $thread-checkpoint)))
-      (return (extern.convert_any (call $int64
-        (i64.sub
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $left)))))
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $right)))))))))))
   (native-prepaid-integer-bits-wat '(i32.sub (local.get $code) (i32.const 1))
                                    '(any.convert_extern (local.get $left))
                                    '(any.convert_extern (local.get $right)))
-  ;; The product of two signed i31 values fits in signed i64 as well.
-  #@(if (i32.and
-      (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id '*))))
-      ,(wat-i31-pair-p '$left '$right t))
-    (then
-      (if (global.get $thread-active) (then (call $thread-checkpoint)))
-      (return (extern.convert_any (call $int64
-        (i64.mul
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $left)))))
-          (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-            (any.convert_extern (local.get $right)))))))))))
+  #@(if ,(wat-i31-pair-p '$left '$right t)
+    (then ,(native-standard-small-binary-wat)))
   ;; Standard BIT and SBIT select the same checked packed read as inline
   ;; SBIT. Commit only when the CALL2 observation cannot run a callback.
   ;; A live header also owes APPLY. Leave every miss to ordinary dispatch.
@@ -6122,6 +6098,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
   (fixed-character-call-wat 2 :standard)
+  (bounded-item-call-wat :standard)
   (wat-integer-branch '(local.get $code)
     (loop for name in '(rplaca rplacd) collect (1+ (runtime-symbol-id name)))
     (native-prepaid-cons-store-wat '(i32.sub (local.get $code) (i32.const 1))))
@@ -6149,7 +6126,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (:export-raw "native-ieee-binary")
   (:locals ($function :nullable-object) ($a :nullable-object) ($b :nullable-object))
   #@(if ,(wat-i31-pair-p '$left '$right t)
-    (then (return_call $native-standard-call2 (local.get $code) (local.get $left) (local.get $right))))
+    (then
+      ,(native-standard-small-binary-wat)
+      (return_call $native-standard-call2 (local.get $code) (local.get $left) (local.get $right))))
   #@(local.set $function (call $native-checked-designator
     (extern.convert_any (call $standard-function-code (local.get $code)))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
@@ -7143,12 +7122,49 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $name) (local.get $flags))))
   (native-ieee-result-wat))
 
+(defun native-ieee-rounding-wat ()
+  (assert (loop for f in '(floor ceiling truncate round ffloor fceiling ftruncate fround)
+                for id from (runtime-symbol-id 'floor) always (= id (runtime-symbol-id f))))
+  ;; The exact caller has already checked each supplied operand, the function
+  ;; and FLAGS. Do not retain selection or spend any credit on a miss.
+  (wat-fragment #@(block $miss
+    (br_if $miss (i32.gt_u (i32.sub (local.get $count) (i32.const 1)) (i32.const 1)))
+    (br_if $miss (i32.eq (local.get $flags) (i32.const 2)))
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $a))))
+    (local.set $id (call $native-builtin-id (local.get $name)))
+    (local.set $round-op (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id 'floor))))
+    (br_if $miss (i32.gt_u (local.get $round-op) (i32.const 7)))
+    (br_if $miss (ref.test (ref $native-function) (local.get $name)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name)
+      (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.shl (local.get $id) (i32.const 1))))))
+    (local.set $divisor (i32.const 1))
+    (if (i32.eq (local.get $count) (i32.const 2))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $b))))
+        (local.set $divisor (i31.get_s (ref.cast (ref i31) (local.get $b))))
+        (br_if $miss (i32.eqz (local.get $divisor)))))
+    ;; The regular exact IEEE packet path pays CALL and APPLY before
+    ;; reaching the signed leaf. Its full result is a two-element list.
+    ,(native-bounded-work-debit-wat '(i32.const 2))
+    (call $rounding-i31-pair (i31.get_s (ref.cast (ref i31) (local.get $a)))
+      (local.get $divisor) (i32.and (local.get $round-op) (i32.const 3))
+      (i32.shr_u (local.get $round-op) (i32.const 2)))
+    (local.set $remainder) (local.set $result)
+    (if (i32.eqz (local.get $flags))
+      (then (local.set $result (call $cons2
+        (local.get $result) (local.get $remainder) (ref.null eq)))))
+    (call $clear-values)
+    (return (extern.convert_any (local.get $result))))))
+
 (define-runtime-function $native-exact-ieee
     (($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
      ($name :nullable-object) ($flags i32)) (externref)
   (:locals ($body (ref $native-function)) ($code (ref $native-direct-code)) ($usage i32)
            ($typed (ref $native-arity-code)) ($entry (ref null $native-direct-entry))
            ($scalar (ref $native-scalar-function))
+           ($round-op i32) ($divisor i32) ($remainder :object)
            ($args :nullable-object) ($result :nullable-object) ($id i32))
   (wat-fail-when #@(i32.gt_u (local.get $flags) (i32.const 2)) :malformed-form)
   #@(local.set $result (block $ready (result (ref null eq))
@@ -7157,6 +7173,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
       (br_if $miss (i32.or (global.get $debug-evaluating) (i32.eq (local.get $flags) (i32.const 2))))
       (br $ready ,(native-resident-scalar-wat '$count 2)))
+    ,(native-ieee-rounding-wat)
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
     ,(fixed-symbol-predicate-wat '$name 2 :ieee t)
     ,(native-ieee-apply-wat)

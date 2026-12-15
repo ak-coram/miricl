@@ -2,6 +2,52 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+;; Only the binary default-EQL forms enter this probe. A nonpolling
+;; grant leaves room for the original operation's entry observations
+;; and every possible lane visit. Charge only actual visits on success.
+(define-runtime-function $bounded-packed-item
+    (($name :nullable-object) ($id i32) ($item :nullable-object)
+     ($sequence :nullable-object) ($units i32)) (:nullable-object i32)
+  (:locals ($size i32) ($header (ref $array)) ($fill i32) ($count i32) ($hit i32))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    ;; Every caller narrows ID to one of three standard operation codes.
+    (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
+      (i32.add (local.get $id) (i32.const 1))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects
+      (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+    (if (ref.test (ref $packed-vector) (local.get $sequence))
+      (then (local.set $size (struct.get $packed-vector $dimension (ref.cast (ref $packed-vector)
+        (local.get $sequence)))))
+      (else
+        (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $sequence))))
+        (local.set $header (ref.cast (ref $array) (local.get $sequence)))
+        (local.set $size (call $array-rank1-header-dimension (local.get $header)))
+        (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+        (local.set $fill (struct.get $array $fill (local.get $header)))
+        (if (i32.ge_s (local.get $fill) (i32.const 0)) (then (local.set $size (local.get $fill))))))
+    ;; Bound SIZE before adding entry units. Leave a unit available so
+    ;; the charge cannot service a peer before FIND captures its element.
+    (br_if $miss (i32.ge_u (local.get $size) (i32.const 2048)))
+    (br_if $miss (i32.ge_u (i32.add (local.get $size) (local.get $units))
+      (call $native-work-limit (i32.const 2048))))
+    (local.set $count (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'count))))
+    (local.set $hit (call $packed-item-strip (local.get $item) (local.get $sequence) (i32.const 0)
+      (local.get $size) (select (i32.const ,+packed-scan-count+) (i32.const 0) (local.get $count)) (i32.const 0)))
+    (br_if $miss (i32.eq (local.get $hit) (i32.const -2)))
+    ;; For an empty region only the outstanding entry units are owed.
+    (local.set $units (i32.add (local.get $units)
+      (select (local.get $size) (i32.add (local.get $hit) (i32.const 1))
+        (i32.or (local.get $count) (i32.lt_s (local.get $hit) (i32.const 0))))))
+    (if (local.get $units) (then (call $native-work-complete (local.get $units))))
+    (call $clear-values)
+    (if (i32.lt_s (local.get $hit) (i32.const 0)) (then (return (ref.null eq) (i32.const 1))))
+    (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'find)))
+      (then (return (call $array-raw-element (local.get $sequence) (local.get $hit)
+        (ref.null eq) (i32.const 0)) (i32.const 1))))
+    (return (ref.i31 (local.get $hit)) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
 ;; FAMILY: COUNT=0, FIND/POSITION=1, REMOVE/DELETE=2, duplicates=3, substitution=4.
 (define-runtime-function $sequence-operation-apply
     (($args :nullable-object) ($family i32) ($mode i32) ($result-kind i32)) (:nullable-object)
@@ -24,6 +70,18 @@
       ,(wat-fail-when #@(ref.is_null (local.get $scan)) :wrong-arity)
       (local.set $sequence (call $car (local.get $scan)))
       (local.set $scan (call $cdr (local.get $scan)))))
+  #@(block $ordinary-item
+    (br_if $ordinary-item (i32.or (local.get $mode) (i32.gt_u (local.get $family) (i32.const 1))))
+    (br_if $ordinary-item (i32.eqz (ref.is_null (local.get $scan))))
+    (local.set $id
+      (select (select (i32.const ,(runtime-symbol-id 'position)) (i32.const ,(runtime-symbol-id 'find))
+               (local.get $result-kind))
+        (i32.const ,(runtime-symbol-id 'count)) (local.get $family)))
+    (call $bounded-packed-item (array.get $objects (global.get $canonical-builtin-functions)
+      (i32.shl (local.get $id) (i32.const 1))) (local.get $id)
+      (local.get $item) (local.get $sequence) (i32.const 0))
+    (br_if $ordinary-item (i32.eqz))
+    (return))
   #@(block $bound (loop $keys (br_if $bound (ref.is_null (local.get $scan)))
     (local.set $keyword (call $car (local.get $scan)))
     (local.set $scan (call $cdr (local.get $scan)))
@@ -77,4 +135,4 @@
     (i32.eq (local.get $family) (i32.const 4))))
 
 (define-runtime-section sequence-binding-runtime-wat ()
-  ($sequence-operation-apply))
+  ($bounded-packed-item) ($sequence-operation-apply))

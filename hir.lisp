@@ -73,6 +73,7 @@
 (defvar *hir-file-operator-references* nil)
 (defvar *hir-named-definition* nil)
 (defvar *hir-named-unit* nil)
+(defvar *hir-self-calls* nil)
 (defvar miricl::%global-inline-policy nil)
 (defvar *hir-function-index* nil)
 (defvar *hir-inlining* nil)
@@ -846,10 +847,16 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (let ((value (hir-function-reference name functions)))
     (when (and *hir-named-definition* (eq name (car *hir-named-definition*))
                (eq *hir-unit* *hir-named-unit*)
-               (null (hir-function-parent *hir-function*)) (null *hir-inlining*))
+               (null *hir-inlining*))
       (let ((producer (hir-value-producer value)))
-        (when (and (eq (hir-instruction-opcode producer) :function-reference)
-                   (not (eq (second (hir-instruction-attributes producer)) 'notinline)))
+        ;; Capture the directive while the lexical contour is still live.
+        ;; The loop pass also requires this exact LABELS binding and call.
+        (when (if (hir-function-parent *hir-function*)
+                  (and (eq (hir-instruction-opcode producer) :cell-read)
+                       (not (eq (cdr (assoc (cdr (hir-lexical-function-entry name functions))
+                                       *hir-inline-policy*)) 'notinline)))
+                  (and (eq (hir-instruction-opcode producer) :function-reference)
+                       (not (eq (second (hir-instruction-attributes producer)) 'notinline))))
           (unless (cdr *hir-named-definition*)
             (setf (cdr *hir-named-definition*) (make-hash-table :test 'eq)))
           (setf (gethash value (cdr *hir-named-definition*)) :pending))))
@@ -1363,7 +1370,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                        (*hir-size-policy* (hir-local-size-policy info))
                        (function (hir-close (cons 'lambda (cdr definition)) (hir-local-variables info)
                                    (hir-local-functions info) (hir-local-targets info)
-                                   (list (if (consp (first definition)) (second (first definition)) (first definition))))))
+                                   (list (if (consp (first definition)) (second (first definition)) (first definition))
+                                         (when (eq (car form) 'labels) binding)))))
                   (setf (hir-local-function info) (first (hir-instruction-attributes (hir-value-producer function))))
                   ;; A lexical function binding has no user assignment. Only
                   ;; an earlier closure capture (including self-reference)
@@ -1646,7 +1654,11 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              (if traversal (lower traversal variables functions targets)
                (arguments (cdr form) nil
                (unless (and decision (not (keywordp decision)))
-                 (let* ((value (if (and (not prepared) (eq name (car *hir-named-definition*)))
+                 ;; File preparation resolves macro expansion. A LABELS call
+                 ;; still resolves against its lexical binding and directives.
+                 ;; Prepared global operators carry no recursive authority.
+                 (let* ((value (if (and (eq name (car *hir-named-definition*))
+                                         (or (not prepared) (hir-function-parent *hir-function*)))
                                    (hir-direct-function-reference name functions)
                                    (hir-function-reference name functions)))
                         (origin (hir-value-producer value)))
@@ -2023,6 +2035,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (*hir-function* (make-hir-function-record name parent (second form)
                            nil nil nil nil nil nil 0 0 *hir-debug-level*
                            (native-size-policy (cddr form) *hir-size-policy*)))
+         ;; A nested lambda cannot inherit its caller's recursive authority.
+         ;; Only a LABELS body supplies a binding alongside its implicit block.
+         (*hir-named-definition*
+           (if parent
+               (and (second implicit-block) (eq *hir-unit* *hir-named-unit*)
+                    (list (hir-binding-name (second implicit-block))))
+               *hir-named-definition*))
          (*hir-origin* form) (*hir-block* (hir-new-block)) (*hir-inline-budget* 0)
          (*hir-inline-work* 0) (*hir-inline-growth-policy* nil)
          (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
@@ -2141,8 +2160,16 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                              (hir-body body local functions targets))))
           (unless (hir-block-terminator *hir-block*)
             (hir-terminate :return (list (hir-multiple value)) nil))))))
-    (dolist (block (hir-function-blocks *hir-function*))
-      (setf (hir-block-instructions block) (nreverse (hir-block-instructions block))))
+    (let ((references (cdr *hir-named-definition*)) (tails nil))
+      (dolist (block (hir-function-blocks *hir-function*))
+        (let ((last (first (hir-block-instructions block))))
+          (when (and references last (eq (hir-instruction-opcode last) :call)
+                     (eq last (gethash (second (hir-instruction-inputs last)) references)))
+            (push block tails)))
+        (setf (hir-block-instructions block) (nreverse (hir-block-instructions block))))
+      (when (and tails (eq *hir-unit* *hir-named-unit*))
+        (push (list *hir-function* (second implicit-block) *hir-named-definition* tails)
+              *hir-self-calls*)))
     (setf (hir-function-blocks *hir-function*) (nreverse (hir-function-blocks *hir-function*))
           (hir-function-values *hir-function*) (nreverse (hir-function-values *hir-function*)))
     *hir-function*))
@@ -2178,7 +2205,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
 Unsupported special operators and parameter syntax signal an error."
   (compile-source-hir lambda-expression name global-specials nil))
 
-(defun compile-source-hir (lambda-expression name global-specials named-definition &optional file-source-p)
+(defun compile-source-hir (lambda-expression name global-specials named-definition &optional file-source-p native-only)
   (declare (optimize (safety 3)))
   (let ((*compiling-evaluation* t))
     (compiler-source-form lambda-expression)
@@ -2187,7 +2214,8 @@ Unsupported special operators and parameter syntax signal an error."
     (dolist (variable global-specials) (compiler-variable-name variable "global special variable"))
     (if (fboundp 'ensure-compiler)
         (progn (ensure-compiler)
-          (let* ((unit (lower-source-to-hir lambda-expression name global-specials nil named-definition file-source-p))
+          (let* ((unit (lower-source-to-hir lambda-expression name global-specials nil named-definition
+                         file-source-p (if native-only :native :hir)))
                  (*hir-named-definition* named-definition))
             (optimize-hir-checked unit)))
         (lower-source-to-hir lambda-expression name global-specials nil named-definition file-source-p))))
@@ -2247,7 +2275,7 @@ Unsupported special operators and parameter syntax signal an error."
                   finally (setf (hir-function-value-count function) id))))))
     checks))
 
-(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition file-source-p)
+(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition file-source-p tail-mode)
   ;; Internal lowering stage for validated source. The full compiler follows
   ;; it with optimization; the small image emits executable HIR directly.
   (let* ((*hir-unit* (make-hir-unit-record)) (*hir-specials* global-specials)
@@ -2258,7 +2286,8 @@ Unsupported special operators and parameter syntax signal an error."
         ;; This invocation owns the reference table. Reentrant source
         ;; compilation establishes its own contour before emitting HIR.
         (*hir-named-definition* named-definition)
-        (*hir-named-unit* (and named-definition *hir-unit*))
+        (*hir-named-unit* (and (or named-definition tail-mode) *hir-unit*))
+        (*hir-self-calls* nil)
         (*hir-file-write-checks* (when file-source-p (list *hir-unit*)))
         (*hir-source-path* (and (consp lambda-expression) (list lambda-expression)))
         (*hir-debug-sites* nil)
@@ -2269,6 +2298,7 @@ Unsupported special operators and parameter syntax signal an error."
     (hir-clear-source *hir-unit*)
     (dolist (function (hir-unit-functions *hir-unit*))
       (hir-refresh-predecessors function))
+    (when (and tail-mode *hir-self-calls*) (hir-self-tail-loops *hir-unit* *hir-self-calls* tail-mode))
     (compiler-statistic :decision-coverage/lexical-inline :measured)
     *hir-unit*))
 

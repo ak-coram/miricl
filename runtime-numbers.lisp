@@ -25,11 +25,17 @@
 ;; boxed signed i64, then immutable signed-magnitude base-2^15 bignums.
 ;; The common object layout and the portable digit transport remain independent
 ;; of these representations. Only the boxed scalar subtype has an i64 field.
+;;
+;; Bias the entire signed i31 interval into [0,2^31). Unsigned comparison
+;; also rejects values below -2^30 and any wraparound at the i64 limits.
+(defun wat-materialize-int64 (bits)
+  (wat-fragment #@(if (result (ref eq))
+    (i64.lt_u (i64.add (local.get ,bits) (i64.const 1073741824)) (i64.const 2147483648))
+    (then (ref.i31 (i32.wrap_i64 (local.get ,bits))))
+    (else (call $box-int64 (local.get ,bits))))))
+
 (define-runtime-function $int64 (($value i64)) (:object)
-  #@(if (i32.and (i64.ge_s (local.get $value) (i64.const -1073741824))
-                 (i64.le_s (local.get $value) (i64.const 1073741823)))
-    (then (return (ref.i31 (i32.wrap_i64 (local.get $value))))))
-  #@(call $box-int64 (local.get $value)))
+  (wat-materialize-int64 '$value))
 
 ;; Arithmetic which has reached the scalar i64 tier keeps that tier, even
 ;; when cancellation produces a value in the immediate range.

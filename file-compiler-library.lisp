@@ -407,7 +407,19 @@
   (let ((definitions (nreverse %file-block-definitions))
         (forms (nreverse %file-block-forms))
         (entries %file-block-entries) (complete %file-block-complete)
-        (source-p %file-block-source-p))
+        (source-p %file-block-source-p)
+        (withdrawn (and %file-block-mode (first %file-block-withdrawn)))
+        (protected nil))
+    ;; Resolve proclamations before alpha conversion renames the synthetic
+    ;; LABELS bindings. A withdrawn NOTINLINE may still govern earlier sites
+    ;; in this block. Inner source declarations keep their lexical precedence.
+    (dolist (definition definitions)
+      (let ((name (first definition)))
+        (when (or (and %global-inline-policy (eq (gethash name %global-inline-policy) 'notinline))
+                  (and withdrawn (gethash name withdrawn)))
+          (push name protected))))
+    (when withdrawn (clrhash withdrawn))
+    (when protected (push (list 'declare (cons 'notinline protected)) forms))
     (setq %file-block-definitions nil %file-block-forms nil %file-block-complete t
           %file-block-source-p nil)
     (dolist (entry entries)
@@ -676,6 +688,8 @@
          ;; supply their own syntax independently of the enclosing body.
          (%file-collect-object-references t)
          (%file-block-mode block-compile) (%file-block-active (eq block-compile t))
+         (%file-block-withdrawn (if block-compile (cons (make-hash-table :test 'equal) %file-block-withdrawn)
+                                    %file-block-withdrawn))
          (%file-block-entries (and (eq block-compile t) (copy-list entry-points))) (%file-block-definitions nil)
          (%file-block-forms nil) (%file-block-complete t) (%file-block-source-p nil)
          (miricl-compiler::*hir-source-environments* nil)

@@ -3351,6 +3351,17 @@ try {
     assert.equal(ieee(sibling, args, 0, 2), null);
     const badResult = vm.vm['native-attach-direct-root'](uncheckedResult, rawEntries.direct, 2);
     const exact = vm.vm['native-ieee2'];
+    // Checked fixed arithmetic observes entry. A held rounding call also
+    // observes application, whether it returns the pair or just the quotient.
+    const lessCode = canonicalCode('<'), timesCode = canonicalCode('*');
+    assert.notEqual(acrossEntryInterrupt(() => {}, () => callStandard2(lessCode, -7, 2)), null);
+    assert.equal(vm.javascript.integer(acrossEntryInterrupt(() => {},
+      () => vm.vm['native-ieee-binary'](timesCode, -1073741824, -1))), 1073741824n);
+    const heldFloor = packetFunction("#'floor");
+    rejectPacketOperation(() => exact(heldFloor, -7, 2, 3));
+    const pairOfValues = acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 0), () => {});
+    assert.deepEqual(vm.javascript.list(pairOfValues, x => x), [-4, 1]);
+    assert.equal(acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 1), () => {}), -4);
     for (const flags of [0, 1, 2]) {
       for (const invalid of [foreign, packets.empty(), digits]) {
         rejectPacketOperation(() => exact(invalid, ...elements, flags));

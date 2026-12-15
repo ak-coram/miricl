@@ -114,3 +114,58 @@
   (assert (equal cleanup '(:inside)))
   (assert (eq *soundness-named-scope* :outside))
   (assert (= (funcall entry 5 0) 5)))
+
+;; A direct tail edge can coexist with a live NOTINLINE edge. Later
+;; arguments can modify a binding already read by an earlier argument.
+(dolist (mode '(t :interpreted))
+  (let ((*compile-evaluations* mode) (name (gensym "SOUNDNESS-TAIL-")))
+    (unwind-protect
+         (progn
+           (eval `(defun ,name (n a b)
+                    (cond ((zerop n) (values a b :done))
+                          ((minusp n) (locally (declare (notinline ,name)) (,name 0 a b)))
+                          (t (,name (1- n) b (+ a (incf b)))))))
+           (let ((fn (fdefinition name)))
+             (assert (equal (multiple-value-list (funcall fn 3 1 3)) '(9 15 :done)))
+             (setf (fdefinition name) (lambda (n a b) (values :replacement n a b)))
+             (assert (equal (multiple-value-list (funcall fn -1 1 3)) '(:replacement 0 1 3)))))
+      (fmakunbound name)))
+  ;; The same local code can close over different cells. A computed call
+  ;; in tail position must still use the selected closure.
+  (let* ((*compile-evaluations* mode)
+         (make (eval '(function
+                        (lambda (bias)
+                          (labels ((walk (n other)
+                                     (cond ((zerop n) (values bias :end))
+                                           (other (funcall other (1- n) nil))
+                                           (t (walk (1- n) nil)))))
+                            #'walk)))))
+         (left (funcall make 11)) (right (funcall make 42)))
+    (assert (equal (multiple-value-list (funcall left 4 right)) '(42 :end)))
+    (assert (equal (multiple-value-list (funcall right 4 left)) '(11 :end)))))
+
+;; The file frontend renames lexical functions and declarations together.
+;; Keep simultaneous argument snapshots, including at a protected call.
+(let ((source "/soundness-prepared-tail.lisp")
+      (portable "/soundness-prepared-tail.wasm")
+      (native "/soundness-prepared-tail-native.wasm"))
+  (unwind-protect
+       (progn
+         (with-open-file (out source :direction :output :if-exists :supersede)
+           (prin1 '(defun soundness-prepared-tail (n a b)
+                     (labels ((walk (i x y)
+                                (cond ((zerop i) (values x y :done))
+                                      ((minusp i)
+                                       (locally (declare (notinline walk))
+                                         (walk 0 y x)))
+                                      (t (walk (1- i) y (+ x (incf y)))))))
+                       (walk n a b))) out))
+         (compile-file source :output-file portable :verbose nil)
+         (compile-native-bundle portable native)
+         (dolist (file (list portable native))
+           (load file :verbose nil)
+           (let ((fn (fdefinition 'soundness-prepared-tail)))
+             (assert (equal (multiple-value-list (funcall fn 3 1 3)) '(9 15 :done)))
+             (assert (equal (multiple-value-list (funcall fn -1 1 3)) '(3 1 :done))))
+           (fmakunbound 'soundness-prepared-tail)))
+    (fmakunbound 'soundness-prepared-tail)))

@@ -23,7 +23,13 @@
         (unless retained-entry
           (let* ((miricl-compiler::*hir-debug-info-enabled* t)
                  (miricl-compiler::*hir-debug-write-types* t)
-                 (expanded (miricl-compiler::lower-source-to-hir form name)))
+                 ;; Do not start the optimizing compiler for HIR execution.
+                 (loops (and (eq miricl-compiler:*compile-evaluations* :interpreted)
+                             (fboundp 'miricl-compiler::hir-self-tail-loops)
+                             (fboundp 'miricl-compiler::native-tail-forward-p)))
+                 (expanded (miricl-compiler::lower-source-to-hir form name nil nil
+                             (and loops named-definition name (symbolp name) (list name))
+                             nil (and loops :hir))))
             (miricl-compiler::hir-unit-function expanded)))
         (let ((miricl-compiler::*wasm-single-use-entry* (and (null name) (not retained-entry))))
           (miricl-compiler::compile-native-source form name named-definition)))))
