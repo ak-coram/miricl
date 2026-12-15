@@ -1,4 +1,4 @@
-;;;; Native list/sequence loops; guest Lisp only binds keyword arguments.
+;;;; Checked list and sequence operations, argument binding and traversal.
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
@@ -858,7 +858,8 @@
 ;; Resolve designators once, then stop at the first match without copying.
 (defun $search-list-cl ()
   (runtime-function-definition '$search-list-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$search-list-cl 'miricl-runtime:search-list-values))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$search-list-cl 'miricl-runtime:search-list-values
+                                                   :interruptible t))))
 
 (define-runtime-function $native-search-list (($item externref) ($list externref) ($code i32)) (externref)
   (:export-raw "native-search-list")
@@ -937,6 +938,9 @@
   #@(call $clear-values)
   #@(local.get $result))
 
+;; Only $LIST-TEST-APPLY calls this internal adapter. Its selectors
+;; decode the nine constants in $SEQUENCE-APPLY, so KIND and MODE lie
+;; in 0..2. The separate raw native-search-list import checks CODE.
 (define-runtime-function $search-list-native
     (($kind i32) ($mode i32) ($item :nullable-object) ($list :nullable-object)
      ($key :nullable-object) ($test :nullable-object) ($test-not :nullable-object)) (:nullable-object)
@@ -950,7 +954,6 @@
         (then (local.get $test)) (else (local.get $test-not)))))))
   #@(block $general
     (br_if $general (i32.or (local.get $mode) (i32.eqz (ref.is_null (local.get $key)))))
-    (br_if $general (i32.gt_u (local.get $kind) (i32.const 2)))
     (if (ref.eq (local.get $function) (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'eql)) (i32.const 0)))
       (then (local.set $mode (i32.const 1)))
       (else (br_if $general (i32.eqz (ref.eq (local.get $function)
@@ -958,10 +961,10 @@
     (return_call $canonical-list-search (local.get $item) (local.get $list)
       (i32.or (local.get $mode) (i32.or (i32.shl (i32.eqz (ref.is_null (local.get $test-not))) (i32.const 2))
         (select (i32.const 8) (i32.shl (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 2)))))))
+  #@(call $thread-checkpoint)
   #@(local.set $result (call $search-list-cl (local.get $list) (local.get $item) (local.get $key)
-    (call $cons (call $int (local.get $kind))
-      (call $cons (call $int (local.get $mode))
-        (call $cons (local.get $function) (call $cons (call $bool (i32.eqz (ref.is_null (local.get $test-not)))) (ref.null eq)))))))
+    (call $int (local.get $kind)) (call $int (local.get $mode))
+    (local.get $function) (call $bool (i32.eqz (ref.is_null (local.get $test-not))))))
   #@(call $clear-values)
   #@(local.get $result))
 
@@ -994,12 +997,14 @@
   #@(call $clear-values)
   #@(local.get $result))
 
-;; Shared keyword binding keeps short list operations out of the interpreter.
-(define-runtime-function $list-set-apply (($args :nullable-object) ($mode i32)) (:nullable-object)
+;; Set modes 0..5 and search selectors 8 + 4 * mode + kind share two
+;; required arguments and leftmost keyword binding. Validate the full
+;; current APPLY list, including ignored values, before consuming it.
+(define-runtime-function $list-test-apply (($args :nullable-object) ($mode i32)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($key :nullable-object)
            ($test :nullable-object) ($test-not :nullable-object) ($keyword :nullable-object)
            ($value :nullable-object) ($seen i32) ($id i32) ($unknown i32) ($allow i32))
-  (wat-arity 2 2147483647)
+  (wat-arity 2 2147483647 #@(call $checked-apply-count (local.get $args)))
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $args (call $cdr (call $cdr (local.get $args))))
@@ -1019,12 +1024,24 @@
                 (local.set $seen (i32.or (local.get $seen) (i32.const ,bit))))) (br $keys)))))
     (local.set $unknown (i32.const 1)) (br $keys)))
   (wat-fail-when #@(i32.and (local.get $unknown) (i32.eqz (local.get $allow))) :wrong-arity)
+  ;; Both test keywords are unknown for unary searches. Suppression can
+  ;; come later in the list. Never resolve a discarded designator.
+  #@(if (i32.ge_u (local.get $mode) (i32.const 12))
+    (then
+      ,(wat-fail-when #@(i32.and (i32.eqz (local.get $allow))
+        (i32.ne (i32.and (local.get $seen) (i32.const 6)) (i32.const 0))) :wrong-arity)
+      (return_call $search-list-native (i32.and (local.get $mode) (i32.const 3))
+        (i32.shr_u (i32.sub (local.get $mode) (i32.const 8)) (i32.const 2))
+        (local.get $a) (local.get $b) (local.get $key) (ref.null eq) (ref.null eq))))
   (wat-fail-when #@(i32.eq (i32.and (local.get $seen) (i32.const 6)) (i32.const 6)) :wrong-arity)
   #@(if (i32.eqz (i32.and (local.get $seen) (i32.const 2)))
     (then (local.set $test (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'eql)) (i32.const 0)))))
   #@(if (i32.and (local.get $seen) (i32.const 4))
     (then (local.set $test-not (call $callable (local.get $test-not)))))
-  #@(call $list-set-native (local.get $mode) (local.get $a) (local.get $b)
+  #@(if (i32.ge_u (local.get $mode) (i32.const 8))
+    (then (return_call $search-list-native (i32.sub (local.get $mode) (i32.const 8))
+      (i32.const 0) (local.get $a) (local.get $b) (local.get $key) (local.get $test) (local.get $test-not))))
+  #@(return_call $list-set-native (local.get $mode) (local.get $a) (local.get $b)
     (local.get $key) (local.get $test) (local.get $test-not)))
 
 (defun $list-set-values-cl ()
@@ -1264,7 +1281,6 @@
         (%%reverse-onto 3 $reverse-onto (0 1 (:truth 2)))
         (%%reverse-sequence 2 $reverse-sequence (0 (:truth 1)))
         (%%count-sequence 9 $count-sequence-native ((:index 0) 1 2 3 4 5 6 7 8 (:truth 5)))
-        (%%search-list 7 $search-list-native ((:index 0) (:index 1) 2 3 4 5 6))
         (%%oddp 1 $oddp-native (0))
         (%%string-element 4 $string-element (0 1 2 (:truth 3)))
         (%%list-set 6 $list-set-native ((:index 0) 1 2 3 4 5))
@@ -1551,4 +1567,4 @@
   ($list-length-native) ($public-list-length) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($mapping-scalar-kind) ($mapping-scalar-unary) ($mapping-scalar-binary) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($try-packed-map) ($map-sequences-native) ($mapping-apply) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
   ($short-primitive-layout) ($short-primitive-invoke)
   ($sequence-character-kind) ($sequence-character-needle) ($simple-predicate-value) ($sequence-key-value) ($sequence-item-match)
-  ($search-list-cl) ($canonical-list-search) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-set-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))
+  ($search-list-cl) ($canonical-list-search) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-test-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))

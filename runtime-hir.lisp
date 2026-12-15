@@ -168,25 +168,28 @@
   #@(local.get $count) #@(local.get $a) #@(local.get $b))
 
 (define-runtime-function $hir-cached-block
-    (($code :nullable-object) ($words (ref $digits))) ((ref null $objects))
-  (:locals ($bytes :nullable-object) ($map (ref $objects)) ($inputs (ref $digits))
-           ($cached :nullable-object) ($slot i32) ($hash i32) ($pc i32) ($start i32)
+    (($key :nullable-object) ($slot i32) ($parameter i32) ($environment i32)
+     ($bytes :nullable-object) ($words (ref $digits))) ((ref null $objects))
+  (:locals ($map (ref $objects)) ($inputs (ref $digits))
+           ($other i32) ($stamp i32) ($recent i32) ($bit i32) ($pc i32) ($start i32)
            ($header i32) ($output i32) ($count i32) ($a i32) ($b i32))
-  #@(local.set $bytes (local.get $code))
   ;; Only small, revisited blocks enter the cache. Cold or larger blocks use
   ;; the ordinary checked reader; these are memory limits, not program limits.
   #@(if (i32.gt_u (call $simple-string-length (local.get $bytes)) (i32.const 1024))
     (then (return (ref.null $objects))))
-  #@(local.set $hash (call $placement-identity-word (local.get $code)))
-  #@(local.set $slot (i32.and (i32.xor (local.get $hash) (i32.shr_u (local.get $hash) (i32.const 6))) (i32.const 63)))
-  #@(if (i32.eqz (ref.eq (array.get $objects (global.get $hir-cache-keys) (local.get $slot)) (local.get $code)))
+  ;; First touches remember only two serials per set. A cold stream leaves
+  ;; hot maps intact, while two alternating blocks can both qualify. A
+  ;; serial collision can only trigger an earlier checked decode. Reusing
+  ;; a decoded map always requires an exact descriptor match in HIR-EXECUTE.
+  #@(local.set $stamp (call $vector-identity-word (ref.cast (ref $vector) (local.get $key))))
+  #@(local.set $other (i32.add (local.get $slot) (i32.const 32)))
+  #@(local.set $recent (array.get $digits (global.get $hir-cache-history) (local.get $slot)))
+  #@(if (i32.and (i32.ne (local.get $recent) (local.get $stamp))
+                 (i32.ne (array.get $digits (global.get $hir-cache-history) (local.get $other)) (local.get $stamp)))
     (then
-      (array.set $objects (global.get $hir-cache-keys) (local.get $slot) (local.get $code))
-      (array.set $objects (global.get $hir-cache-maps) (local.get $slot) (ref.null eq))
+      (array.set $digits (global.get $hir-cache-history) (local.get $other) (local.get $recent))
+      (array.set $digits (global.get $hir-cache-history) (local.get $slot) (local.get $stamp))
       (return (ref.null $objects))))
-  #@(local.set $cached (array.get $objects (global.get $hir-cache-maps) (local.get $slot)))
-  #@(if (i32.eqz (ref.is_null (local.get $cached)))
-    (then (return (ref.cast (ref $objects) (local.get $cached)))))
   #@(local.set $map (array.new_default $objects (call $simple-string-length (local.get $bytes))))
   #@(block $done (loop $decode (br_if $done (i32.ge_u (local.get $pc) (call $simple-string-length (local.get $bytes))))
     (local.set $start (local.get $pc))
@@ -209,6 +212,14 @@
         (local.get $inputs)))
     (br $decode)))
   ;; Construction neither calls Lisp nor yields. Publish only complete maps.
+  ;; Successful admissions alternate destinations, including in a full set.
+  #@(local.set $bit (i32.shl (i32.const 1) (local.get $slot)))
+  #@(if (i32.and (global.get $hir-cache-victims) (local.get $bit))
+    (then (local.set $slot (local.get $other))))
+  #@(global.set $hir-cache-victims (i32.xor (global.get $hir-cache-victims) (local.get $bit)))
+  #@(array.set $objects (global.get $hir-cache-keys) (local.get $slot) (local.get $key))
+  #@(array.set $digits (global.get $hir-cache-registers) (local.get $slot) (local.get $parameter))
+  #@(array.set $digits (global.get $hir-cache-registers) (i32.add (local.get $slot) (i32.const 64)) (local.get $environment))
   #@(array.set $objects (global.get $hir-cache-maps) (local.get $slot) (local.get $map))
   #@(local.get $map))
 
@@ -526,12 +537,17 @@
   (:locals ($payload :nullable-object) ($blocks (ref $vector))
            ($literals (ref $vector)) ($captures (ref $vector)) ($registers (ref $objects))
            ($decoded (ref $digits)) ($targets (ref $vector)) ($block-data (ref $vector))
+           ($base i32) ($slot i32) ($key :nullable-object) ($parameter i32) ($environment i32)
            ($bytes :nullable-object) ($pc i32) ($block i32) ($enter i32) ($opcode i32) ($header i32)
            ($cache (ref null $objects)) ($instruction (ref $hir-decoded-instruction)) ($info i64) ($attributes i64)
            ($output i32) ($count i32) ($a i32) ($b i32) ($i i32) ($word i32)
            ($value :nullable-object) ($incoming :nullable-object) ($ticks i32))
   #@(local.set $payload (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))))
   #@(local.set $blocks (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 5))))
+  ;; Consecutive blocks span distinct sets. A short loop and a short callee
+  ;; can coexist even when their block tables map to the same base.
+  #@(local.set $base (i32.shr_u (i32.mul (call $vector-identity-word (local.get $blocks))
+    (i32.const 0x9e3779b9)) (i32.const 27)))
   #@(local.set $literals (call $vector-data ,(hir-field '(local.get $payload) 0)))
   #@(local.set $captures (call $vector-data (struct.get $obj $b (ref.cast (ref $obj) (local.get $function)))))
   #@(local.set $registers (array.new_default $objects
@@ -560,17 +576,37 @@
             (then ,(interpreter-checkpoint-wat)))
           (if (local.get $enter)
             (then
-              (local.set $block-data (call $vector-data (array.get $vector (local.get $blocks) (local.get $block))))
-              (local.set $word (call $natural-count (array.get $vector (local.get $block-data) (i32.const 0))))
-              (if (local.get $word) (then (array.set $objects (local.get $registers)
-                (i32.sub (local.get $word) (i32.const 1)) (local.get $incoming))))
-              (local.set $word (call $natural-count (array.get $vector (local.get $block-data) (i32.const 1))))
-              (if (local.get $word) (then (call $native-restore-environment (extern.convert_any
-                (call $hir-context (array.get $objects (local.get $registers) (i32.sub (local.get $word) (i32.const 1))))))))
-              (local.set $bytes (array.get $vector (local.get $block-data) (i32.const 2)))
-              (local.set $decoded (ref.as_non_null (global.get $hir-decoder-words)))
-              (local.set $cache (call $hir-cached-block
-                (array.get $vector (local.get $block-data) (i32.const 2)) (local.get $decoded)))
+              ;; Both the checked loader and the compiler own these private
+              ;; descriptors. Match the exact descriptor before using its
+              ;; decoded map and register IDs. Keep all live state in locals.
+              (local.set $key (array.get $vector (local.get $blocks) (local.get $block)))
+              (local.set $slot (i32.and (i32.add (local.get $base) (local.get $block)) (i32.const 31)))
+              (block $ready
+                (block $cold
+                  (if (i32.eqz (ref.eq (array.get $objects (global.get $hir-cache-keys) (local.get $slot)) (local.get $key)))
+                    (then
+                      (local.set $slot (i32.add (local.get $slot) (i32.const 32)))
+                      (br_if $cold (i32.eqz (ref.eq (array.get $objects (global.get $hir-cache-keys) (local.get $slot)) (local.get $key))))))
+                  (local.set $cache (ref.cast (ref $objects)
+                    (br_on_null $cold (array.get $objects (global.get $hir-cache-maps) (local.get $slot)))))
+                  (local.set $parameter (array.get $digits (global.get $hir-cache-registers) (local.get $slot)))
+                  (local.set $environment (array.get $digits (global.get $hir-cache-registers)
+                    (i32.add (local.get $slot) (i32.const 64))))
+                  (br $ready))
+                (local.set $cache (ref.null $objects))
+                (local.set $block-data (call $vector-data (local.get $key)))
+                (local.set $parameter (call $natural-count (array.get $vector (local.get $block-data) (i32.const 0))))
+                (local.set $environment (call $natural-count (array.get $vector (local.get $block-data) (i32.const 1))))
+                (local.set $bytes (array.get $vector (local.get $block-data) (i32.const 2))))
+              (if (local.get $parameter) (then (array.set $objects (local.get $registers)
+                (i32.sub (local.get $parameter) (i32.const 1)) (local.get $incoming))))
+              (if (local.get $environment) (then (call $native-restore-environment (extern.convert_any
+                (call $hir-context (array.get $objects (local.get $registers) (i32.sub (local.get $environment) (i32.const 1))))))))
+              (if (ref.is_null (local.get $cache))
+                (then
+                  (local.set $decoded (ref.as_non_null (global.get $hir-decoder-words)))
+                  (local.set $cache (call $hir-cached-block (local.get $key) (i32.and (local.get $slot) (i32.const 31))
+                    (local.get $parameter) (local.get $environment) (local.get $bytes) (local.get $decoded)))))
               (local.set $pc (i32.const 0)) (local.set $enter (i32.const 0))))
           (if (ref.is_null (local.get $cache))
             (then
@@ -755,6 +791,9 @@
   #@(global $hir-empty-inputs (ref $digits) (array.new_default $digits (i32.const 0)))
   #@(global $hir-cache-keys (ref $objects) (array.new_default $objects (i32.const 64)))
   #@(global $hir-cache-maps (ref $objects) (array.new_default $objects (i32.const 64)))
+  #@(global $hir-cache-history (ref $digits) (array.new_default $digits (i32.const 64)))
+  #@(global $hir-cache-registers (ref $digits) (array.new_default $digits (i32.const 128)))
+  #@(global $hir-cache-victims (mut i32) (i32.const 0))
   #@(global $hir-decoder-words (mut (ref null $digits)) (array.new_default $digits (i32.const 16)))
   (runtime-word-table '$hir-operation-shapes
     (loop for spec across miricl-compiler::*hir-code-operations* collect

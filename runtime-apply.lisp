@@ -80,6 +80,10 @@
 
 (defun runtime-callback-wat (parameters)
   (let* ((arguments (loop for p in parameters collect (list 'local.get p)))
+         (count (length arguments))
+         (slots (append arguments (make-list (- 4 count) :initial-element '(ref.null eq))))
+         (checks (loop for argument in arguments collect
+                       `(br_if $ordinary (i32.eqz (call $lisp-value-p ,argument)))))
          (spine (reduce (lambda (item tail) (list 'call '$cons item tail))
                         arguments :from-end t :initial-value '(ref.null eq))))
     (runtime-wat-sequence
@@ -88,17 +92,26 @@
       #@(block $ordinary
         (br_if $ordinary (local.get $debug))
         (if (global.get $thread-active) (then (call $thread-checkpoint)))
-        ,@(when (member (length arguments) '(1 2))
-            (list (fixed-structure-call-wat '(local.get $name) (list 'i32.const (length arguments)) 0)))
-        (local.set $function (br_on_null $ordinary
-          (call $callback-entry (local.get $name) (i32.const ,(length arguments)))))
-        ;; A fixed count does not authenticate private or restored slots.
-        ,@(loop for argument in arguments collect
-                `(br_if $ordinary (i32.eqz (call $lisp-value-p ,argument))))
+        ,@(when (member count '(1 2))
+            (list (fixed-structure-call-wat '(local.get $name) (list 'i32.const count) 0)))
+        (block $try-scalar
+          (local.set $function (br_on_null $try-scalar
+            (call $callback-entry (local.get $name) (i32.const ,count))))
+          ,@checks
+          (return (ref.cast (ref null eq) (any.convert_extern
+            (call $native-direct-apply-ready (local.get $function) ,@slots (i32.const 0))))))
+        ;; Check the live attachment after the checkpoint. The callback
+        ;; owns its positional operands, but must admit each one.
+        (br_if $ordinary (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
+        (br_if $ordinary (global.get $debug-evaluating))
+        (local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
+        (br_if $ordinary (i32.eqz ,(native-scalar-resident-p-wat)))
+        (br_if $ordinary (struct.get $obj $n (local.get $scalar)))
+        (br_if $ordinary (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
+        ,@checks
         (return (ref.cast (ref null eq) (any.convert_extern
-          (call $native-direct-apply-ready (local.get $function)
-            ,@arguments ,@(make-list (- 4 (length arguments)) :initial-element '(ref.null eq))
-            (i32.const 0))))))
+          (call $native-scalar-apply-ready (local.get $scalar)
+            (i32.const ,count) ,@slots (ref.null eq) (i32.const 0))))))
       #@(local.set $args ,spine)
       #@(if (local.get $debug)
         (then (return_call $debug-apply (local.get $name) (local.get $args) (i32.const 0))))
@@ -108,7 +121,8 @@
   `(define-runtime-function ,name
        (($name :nullable-object) ,@(loop for p in parameters collect (list p :nullable-object)))
        (:nullable-object)
-     (:locals ($function (ref $native-function)) ($debug i32) ($args :nullable-object))
+     (:locals ($function (ref $native-function)) ($scalar (ref $native-scalar-function))
+              ($debug i32) ($args :nullable-object))
      (runtime-callback-wat ',parameters)))
 
 (define-runtime-callback $callback0)

@@ -8,7 +8,7 @@
     %%make-source-path %%make-hash-table %%source-file-p
     %%list-copy %%make-list %%pairlis %%nthcdr %%list-last %%list-butlast
     %%tail-difference %%list-length %%reverse-onto %%reverse-sequence
-    %%count-sequence %%fresh-line %%search-list %%oddp %%string-element %%list-set %%directory
+    %%count-sequence %%fresh-line %%oddp %%string-element %%list-set %%directory
     %%structure-access %%structure-copy %%structure-make %%sequence-construction
     %%incf-expander %%decf-expander %%when-expander %%unless-expander %%cond-expander
     %%remove-sequence %%find-sequence %%case-expander

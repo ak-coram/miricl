@@ -418,7 +418,8 @@
 (setf *runtime-symbols* (append *runtime-symbols* '(pushnew)))
 
 (setf *runtime-functions* (append *runtime-functions*
-  '(adjoin subsetp intersection nintersection set-difference nset-difference union nunion set-exclusive-or nset-exclusive-or)))
+  '(member member-if member-if-not assoc assoc-if assoc-if-not rassoc rassoc-if rassoc-if-not
+    adjoin subsetp intersection nintersection set-difference nset-difference union nunion set-exclusive-or nset-exclusive-or)))
 
 (setf *runtime-symbols* (append *runtime-symbols* '(progv)))
 (setf *development-operators* (append *development-operators* '(progv)))

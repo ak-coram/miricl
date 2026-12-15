@@ -562,6 +562,19 @@
     ,(wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $item))) :malformed-form)
     (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next))))
 
+(define-runtime-function $native-vector-argument-count (($args (ref $vector))) (i32)
+  (:locals ($count i32) ($index i32))
+  ;; A shared Lisp vector has a private identity word. Check its layout
+  ;; and all actuals, even those discarded by a usage mask. As for raw
+  ;; packets, allow one hidden method operand in addition to the public ones.
+  #@(local.set $count (call $vector-shape-length (local.get $args)))
+  (wat-fail-when #@(i32.gt_u (local.get $count) (i32.const 65536)) :malformed-form)
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $index) (local.get $count)))
+    (drop (call $checked-vector-value (array.get $vector (local.get $args) (local.get $index))))
+    (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
+  #@(local.get $count))
+
 (define-runtime-function $native-ingress-arguments (($args externref)) (externref)
   (:export-raw "native-ingress-arguments")
   (:locals ($value :nullable-object) ($source (ref null $objects))
@@ -570,7 +583,9 @@
   #@(if (i32.eqz (ref.test (ref $objects) (local.get $value)))
     (then
       (if (ref.test (ref $cons) (local.get $value))
-        (then (drop (call $checked-spine-count (local.get $value) (i32.const 3)))))
+        (then (drop (call $checked-spine-count (local.get $value) (i32.const 3))))
+        (else (if (ref.test (ref $vector) (local.get $value))
+          (then (drop (call $native-vector-argument-count (ref.cast (ref $vector) (local.get $value))))))))
       (return (local.get $args))))
   #@(local.set $source (ref.cast (ref $objects) (local.get $value)))
   #@(local.set $count (array.len (local.get $source)))
@@ -630,10 +645,9 @@
   #@(local.set $args (call $argument-context-arguments (local.get $args)))
   #@(if (ref.test (ref $objects) (local.get $args))
     (then (return (call $int (array.len (ref.cast (ref $objects) (local.get $args)))))))
-  ;; Keyword scans share the positional binder's live simple vectors.
-  ;; Validate the storage and exclude its private identity word.
+  ;; Earlier defaults can mutate even duplicate and ignored keyword values.
   #@(if (ref.test (ref $vector) (local.get $args))
-    (then (return (call $int (call $vector-length (call $vector-data (local.get $args)))))))
+    (then (return (call $int (call $native-vector-argument-count (ref.cast (ref $vector) (local.get $args)))))))
   ;; The checked walker already supplies the count. Keep its cycle rejection
   ;; here instead of validating and then traversing the same spine again.
   #@(local.set $count (call $list-length-native (local.get $args)))
@@ -689,7 +703,9 @@
         (local.set $result (call $cons (array.get $objects (local.get $data) (local.get $count)) (local.get $result)))
         (br $copy)))
       (return (extern.convert_any (local.get $result)))))
-  #@(call $native-check-private-spine (local.get $value))
+  #@(if (ref.test (ref $vector) (local.get $value))
+    (then (drop (call $native-vector-argument-count (ref.cast (ref $vector) (local.get $value)))))
+    (else (call $native-check-private-spine (local.get $value))))
   #@(extern.convert_any (call $native-rest-argument-cl (local.get $value) (call $int (local.get $index)))))
 
 (define-runtime-function $native-prepare-dynamic-rest (($args externref) ($index i32)) (externref)
@@ -756,6 +772,12 @@
     (if (i32.eq (local.get $size) (local.get $index)) (then (local.set $value (local.get $item))))
     (local.set $tail (struct.get $cons $cdr (local.get $cell)))
     (local.set $size (i32.add (local.get $size) (i32.const 1))) (br $next)))
+  ;; Arity and supplied-p ask for the count alone. Only an original vector
+  ;; is a vector packet. A dotted vector tail still belongs to the list.
+  #@(if (i32.and (i32.eqz (local.get $size)) (i32.lt_s (local.get $index) (i32.const 0)))
+    (then (if (ref.test (ref $vector) (local.get $tail))
+      (then (return (ref.null eq)
+        (call $native-vector-argument-count (ref.cast (ref $vector) (local.get $tail))))))))
   #@(ref.null eq) #@(i32.const -1))
 
 (define-runtime-function $native-argument-present (($args externref) ($index i32)) (externref)
@@ -3925,7 +3947,7 @@
     (($args externref) ($usage i32) ($index i32)) (externref)
   (:locals ($tail (ref null any)) ($cell (ref $cons)) ($offset i32))
   ;; Only the fixed-arity adapter calls this helper. The mask excludes
-  ;; padding and the arity check validated every raw slot and list CAR.
+  ;; padding and the arity check validated each packet slot, vector slot or CAR.
   #@(if (i32.eqz (i32.and (i32.shr_u (local.get $usage) (local.get $index)) (i32.const 1)))
     (then (return (ref.null extern))))
   #@(block $list (result (ref null any))
@@ -6714,6 +6736,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         `(select (result (ref null eq)) (local.get ,name) (ref.null eq)
            (i32.and (local.get $usage) (i32.const ,(ash 1 index))))))
 
+;; A resident hit identifies the worker without calling the host. A
+;; displaced owner must take the regular attachment check.
+(defun native-scalar-resident-p-wat ()
+  '(ref.eq (local.get $scalar)
+    (array.get $objects (global.get $native-scalar-owners)
+      (i32.and (struct.get $native-scalar-function $slot (local.get $scalar)) (i32.const 63)))))
+
 ;; Exact computed calls and short APPLY have checked A..D and supplied
 ;; NIL padding. The caller has ruled out debugging and tested NAME's
 ;; physical type. Use only a resident owner so selection cannot call the
@@ -6722,9 +6751,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (runtime-wat-sequence
     #@(local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
     #@(br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
-    #@(br_if $miss (i32.eqz (ref.eq (local.get $scalar)
-      (array.get $objects (global.get $native-scalar-owners)
-        (i32.and (struct.get $native-scalar-function $slot (local.get $scalar)) (i32.const 63))))))
+    #@(br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
     (native-bounded-work-debit-wat `(i32.const ,units))
     #@(ref.cast (ref null eq) (any.convert_extern
       (call $native-scalar-apply-ready (local.get $scalar) (local.get ,count)
@@ -6791,6 +6818,52 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-native-exact-ieee $native-ieee3 "native-ieee3" ($a $b $c))
 (define-native-exact-ieee $native-ieee4 "native-ieee4" ($a $b $c $d))
 
+;; Only a nonservicing pair of checkpoints admits the positional path.
+;; Tail calls retain the actual wrapper. Misses have not spent any credit.
+(defun native-ieee-apply-wat ()
+  (wat-fragment #@(block $miss
+    (br_if $miss (i32.eqz (ref.eq (local.get $name)
+      (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.const ,(* 2 (runtime-symbol-id 'apply)))))))
+    (br_if $miss (i32.or (i32.lt_u (local.get $count) (i32.const 2))
+      (i32.eq (local.get $flags) (i32.const 2))))
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
+      (i32.const ,(1+ (runtime-symbol-id 'apply)))))
+    ,(native-bounded-work-debit-wat '(i32.const 2))
+    (br $ready (call $native-ieee-apply-ready (local.get $name) (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))
+
+;; A direct global CL:APPLY reference has no caller-owned symbol slot.
+;; WIDTH occupies the bits above the ordinary exact IEEE result flags.
+(define-runtime-function $native-ieee-apply
+    (($arg0 externref) ($arg1 externref) ($arg2 externref) ($arg3 externref) ($flags i32)) (externref)
+  (:export-raw "native-ieee-apply")
+  (:locals ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
+           ($name :nullable-object) ($result :nullable-object))
+  #@(local.set $count (i32.shr_u (local.get $flags) (i32.const 2)))
+  #@(local.set $flags (i32.and (local.get $flags) (i32.const 3)))
+  (wat-fail-when #@(i32.or (i32.gt_u (i32.sub (local.get $count) (i32.const 2)) (i32.const 2))
+    (i32.eq (local.get $flags) (i32.const 3))) :malformed-form)
+  #@(local.set $a (call $native-checked-value (local.get $arg0)))
+  #@(local.set $b (call $native-checked-value (local.get $arg1)))
+  #@(local.set $c (call $native-checked-value (local.get $arg2)))
+  #@(local.set $d (call $native-checked-value (local.get $arg3)))
+  (wat-fail-when #@(i32.or
+    (i32.and (i32.lt_u (local.get $count) (i32.const 3)) (i32.eqz (ref.is_null (local.get $c))))
+    (i32.and (i32.lt_u (local.get $count) (i32.const 4)) (i32.eqz (ref.is_null (local.get $d)))))
+    :malformed-form)
+  #@(local.set $name (array.get $objects (struct.get $symbol-index $dense (global.get $standard-function-bindings))
+    (i32.const ,(runtime-symbol-id 'apply))))
+  #@(if (ref.is_null (local.get $name))
+    (then (local.set $name (call $standard-function-code (i32.const ,(1+ (runtime-symbol-id 'apply)))))))
+  #@(local.set $name (call $native-checked-designator (extern.convert_any (local.get $name))))
+  #@(local.set $result (block $ready (result (ref null eq))
+    ,(native-ieee-apply-wat)
+    (return_call $native-exact-ieee (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $name) (local.get $flags))))
+  (native-ieee-result-wat))
+
 (define-runtime-function $native-exact-ieee
     (($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
      ($name :nullable-object) ($flags i32)) (externref)
@@ -6807,20 +6880,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br $ready ,(native-resident-scalar-wat '$count 2)))
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
     ,(fixed-symbol-predicate-wat '$name 2 :ieee t)
-    ;; Non-tail IEEE APPLY can keep all checked operands in locals when
-    ;; neither P1 nor P2 can run guest code before the outer frame.
-    (block $miss
-      (br_if $miss (i32.eqz (ref.eq (local.get $name)
-        (array.get $objects (global.get $canonical-builtin-functions)
-          (i32.const ,(* 2 (runtime-symbol-id 'apply)))))))
-      (br_if $miss (i32.or (i32.lt_u (local.get $count) (i32.const 2))
-        (i32.eq (local.get $flags) (i32.const 2))))
-      (br_if $miss (global.get $debug-evaluating))
-      (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
-        (i32.const ,(1+ (runtime-symbol-id 'apply)))))
-      ,(native-bounded-work-debit-wat '(i32.const 2))
-      (br $ready (call $native-ieee-apply-ready (local.get $name) (local.get $count)
-        (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+    ,(native-ieee-apply-wat)
     ;; Reconsider dispatch after service with all original operands.
     (local.set $args (call $generic-recent-small-packet (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
@@ -6965,7 +7025,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-checked-object) ($native-checked-value) ($native-checked-designator) ($native-arguments)
   ($kernel-check1) ($kernel-check2) ($kernel-check3)
   ($native-args0) ($native-args1) ($native-args2) ($native-args3) ($native-args4) ($native-unpack4)
-  ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
+  ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet)
+  ($native-vector-argument-count) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
   ($native-positional-suffix) ($native-positional-list) ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)
   ($native-keyword-symbol-p) ($native-keyword-names-tail) ($native-short-keyword-names-p) ($native-short-keyword-pairs-p)
@@ -6988,6 +7049,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)
   ($native-multiple-value-call-mode) ($native-ieee-call) ($native-tail-dispatch-mode)
   ($native-ieee0) ($native-ieee1) ($native-ieee2) ($native-ieee3) ($native-ieee4) ($native-exact-ieee)
+  ($native-ieee-apply)
   ($native-return) ($native-return1) ($native-return2) ($native-return3)
   ($native-return-counted8) ($native-check-result-spine) ($native-captured-result-ref) ($native-captured-extra-list)
   ($native-int64) ($native-unbox-int64) ($native-check-int64) ($native-add-int64) ($native-sub-int64) ($native-mul-int64)

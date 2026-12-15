@@ -412,6 +412,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ieee3" (:object :object :object :object :i32) :object)
     ("native-ieee4" (:object :object :object :object :object :i32) :object)
     ("native-unpack4" (:object :i32) (:object :object :object :object))
+    ("native-ieee-apply" (:object :object :object :object :i32) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -493,13 +494,52 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (or (and default (cdr cache))
         (let* ((rows (coerce imports 'simple-vector))
                (indices (make-hash-table :test 'equal))
-               (effects (make-array (length rows))))
+               (effects (make-array (length rows)))
+               (value-effects (and default (make-array (length rows) :initial-element nil))))
           (loop for import across rows for index from 0 do
             (unless (gethash (first import) indices)
               (setf (gethash (first import) indices) index))
             (setf (svref effects index) (native-signature-stack-effect (cdr import))))
+          ;; Result state on normal return, independent of stack effects.
+          ;; T preserves a count of one with all secondary slots empty.
+          ;; 1 establishes that state even from an arbitrary incoming group.
+          ;; A returning poll restores every slot. Unbound symbol restarts
+          ;; and the SVREF slow primary path clear them before returning.
+          (when value-effects
+            (dolist (name '("native-literal" "native-literal-symbol-read" "native-global-read"
+                            "native-function-reference" "native-standard-function-reference"
+                            "native-literal-function" "native-literal-standard-function"
+                            "native-capture" "native-capture-cell" "native-cell"
+                            "native-cell-read" "native-cell-write" "native-primary"
+                            "native-cons" "native-cons2" "native-list2"
+                            "native-cdr-inline-checked" "native-car-list-inline" "native-cdr-list-inline"
+                            "native-boolean" "native-eq-inline" "native-eq-test"
+                            "native-eql-inline" "native-eql-test" "native-consp-test" "native-consp-inline"
+                            "native-simple-vector-p-inline" "native-vector-p-inline" "native-string-p-inline"
+                            "native-integer-p-inline" "native-character-p-inline"
+                            "native-length-inline" "native-list-length-inline" "native-vector-length-inline"
+                            "native-svref" "native-set-svref" "native-svref64" "native-set-svref64"
+                            "native-vector-ref" "native-vector-ref-constant" "native-vector-ref64"
+                            "native-vector-set" "native-vector-set-constant" "native-vector-set64"
+                            "native-vector-value" "native-make-vector-inline"
+                            "native-character-code-inline" "native-code-character-inline"
+                            "native-int64" "native-unbox-int64" "native-check-int64" "native-integer-flow-box"
+                            "native-add-int64" "native-sub-int64" "native-mul-int64"
+                            "native-lt-int64" "native-gt-int64" "native-le-int64"
+                            "native-ge-int64" "native-eq-int64" "native-ne-int64"
+                            "native-arguments" "native-argument-set" "native-argument-fill4"
+                            "native-args0" "native-args1" "native-args2" "native-args3" "native-args4"
+                            "native-args-prefix" "native-poll" "native-poll-token"))
+              (let ((index (gethash name indices)))
+                (when index (setf (svref value-effects index) t))))
+            (dolist (name '("native-return1" "native-apply-checkpoints" "native-bit-checkpoints"
+                            "native-logand-int64" "native-logior-int64" "native-logxor-int64"
+                            "native-list-path" "native-set-list-path"
+                            "native-call" "native-call-captured" "native-primary-call" "native-restart-signal"))
+              (let ((index (gethash name indices)))
+                (when index (setf (svref value-effects index) 1)))))
           (let ((layout (vector rows indices effects
-                                (and default (native-import-signature-count imports)))))
+                                (and default (native-import-signature-count imports)) value-effects)))
             (when default (setf (cdr cache) layout))
             layout)))))
 
@@ -3512,6 +3552,14 @@ An inverted endpoint pair denotes an empty intersection."
               (when (and (null kind) (null *wasm-fixed-call-emitter*)
                          (native-search-list-code standard-name inputs))
                 (setq kind :search-list))
+              ;; The out-of-line APPLY entry owns both checkpoints and
+              ;; arbitrary result groups. Only replace a direct global
+              ;; reference. Computed designators keep the object selected
+              ;; before argument evaluation, even on a speculative miss.
+              (when (and attributes (eq standard-name 'apply)
+                         (<= 4 (length inputs) 6) (null *wasm-closed-worker-functions*)
+                         (native-ieee-call-p instruction))
+                (setq kind :ieee-apply))
               ;; Exact one-value standard operations can use a checked fixed
               ;; entry without carrying a global function lookup. No purity,
               ;; valid-argument or fixed-method claim follows from this plan.
@@ -4916,14 +4964,14 @@ An inverted endpoint pair denotes an empty intersection."
                               (eql (native-result-arity group *wasm-result-arities*) 1)))
                        arguments)))))
 
-(defun emit-native-ieee-call (instruction inputs output &optional standard)
+(defun emit-native-ieee-call (instruction inputs output &optional standard spread)
   ;; A standard-call plan has dropped the designator and expects a scalar.
   ;; Otherwise preserve the ordinary value group, primary or tail ABI.
   (let* ((tail (and (null standard) (member instruction *wasm-tail-calls* :test #'eq)))
          (arguments (cddr inputs))
          (groups (eq (hir-instruction-opcode instruction) :multiple-value-call))
          (exact (and (null standard) (native-scalar-arguments-p arguments groups 4))))
-    (if standard (wasm-null) (wasm-get (second inputs)))
+    (unless spread (if standard (wasm-null) (wasm-get (second inputs))))
     ;; Only the runtime can select the live descriptor and its usage mask.
     (cond (exact (dolist (argument arguments) (wasm-get argument)))
           (groups
@@ -4934,16 +4982,17 @@ An inverted endpoint pair denotes an empty intersection."
           (tail (emit-native-tail-arguments instruction arguments))
           (t (wasm-arguments arguments)))
     (unless exact (wasm-integer (if standard (native-canonical-builtin-code standard) 0)))
-    (wasm-integer (+ (if (and groups (not exact)) 4 0)
+    (when spread (dotimes (index (- 4 (length arguments))) (wasm-null)))
+    (wasm-integer (+ (cond (spread (* 4 (length arguments))) ((and groups (not exact)) 4) (t 0))
                      (cond (tail 2)
                            ((or standard (native-value-slot *wasm-scalar-groups* output)
                                 (not (native-value-slot *wasm-live-values* output))) 1)
                            (t 0))))
     (let ((start (length *wasm-bytes*)))
-      (wasm-call (if exact
-                     (nth (length arguments) '("native-ieee0" "native-ieee1" "native-ieee2"
-                                               "native-ieee3" "native-ieee4"))
-                     "native-ieee-call"))
+      (wasm-call (cond (spread "native-ieee-apply")
+                       (exact (nth (length arguments) '("native-ieee0" "native-ieee1" "native-ieee2"
+                                                       "native-ieee3" "native-ieee4")))
+                       (t "native-ieee-call")))
       (cond (tail
              (setf (aref *wasm-bytes* start) #x12)
              (when *native-tail-decisions*
@@ -5386,6 +5435,9 @@ An inverted endpoint pair denotes an empty intersection."
        (let ((kind (gethash instruction *wasm-inline-simple-calls*))
              (element nil)
              (raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
+         (when (eq kind :ieee-apply)
+           (emit-native-ieee-call instruction inputs output nil t)
+           (return-from emit-native-instruction nil))
          (when (and *wasm-unboxed-values*
                     (or raw (and (null kind) (fifth inputs)))
                     (emit-native-scalar-snapshot instruction inputs output raw))
@@ -10777,12 +10829,18 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (wasm-null) (wasm-call "native-return1") (wasm-byte #x1a)
   (wasm-byte #x05) (wasm-append body (native-op-start call) (native-op-end call)) (wasm-byte #x0b))
 
+(defun native-value-effect (index)
+  ;; A local call or an import outside the default layout has no proof.
+  (let ((effects (svref *native-import-layout* 4)))
+    (and effects (< index (length effects)) (svref effects index))))
+
 (defun native-elide-loop-value-clears (body clean)
   ;; The local starts unknown. Inspect the final instructions so even calls
   ;; introduced on a guarded fallback invalidate the proof. A returning
   ;; scheduler poll restores the count and all three physical payload slots.
   (unless clean (return-from native-elide-loop-value-clears body))
   (let* ((ops (native-read-ops body)) (events nil) (clears 0)
+         (return1 (native-import-position "native-return1"))
          (first (position #x03 ops :key (lambda (op) (native-op-code op)))))
     ;; Even an outer TRY_TABLE opened before the loop could catch a transfer
     ;; that bypassed a returning call's state update.
@@ -10792,20 +10850,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (case (native-op-code op)
         ((#x11 #x14 #x24) (return-from native-elide-loop-value-clears body))
         (#x10
-         (let* ((name (first (native-import-at (native-op-argument op))))
+         (let* ((effect (native-value-effect (native-op-argument op)))
                 (next (aref ops (1+ i))) (previous (aref ops (1- i))))
-           (cond ((and (equal name "native-return1") (= (native-op-code previous) #xd0)
+           (cond ((and (eql (native-op-argument op) return1)
+                       (= (native-op-code previous) #xd0)
                        (= (native-op-code next) #x1a))
                   (incf clears)
                   (push (list (native-op-start previous) (native-op-end next) :clear) events))
-                 ((or (member (native-op-code next) '(#x00 #x0f #x12))
-                      (member name '("native-poll-token" "native-poll") :test #'equal)))
+                 ((or (eq effect t) (member (native-op-code next) '(#x00 #x0f #x12))))
                  (t
                   (let ((end (native-op-end op)))
-                    (push (list end end
-                                (if (member name '("native-apply-checkpoints" "native-bit-checkpoints"
-                                                   "native-return1") :test #'equal) 1 0))
-                          events))))))))
+                    (push (list end end (or effect 0)) events))))))))
     ;; The caller bounds decoding by body size. Cap code growth at the sites.
     (when (or (zerop clears) (> (length events) 16))
       (return-from native-elide-loop-value-clears body))
@@ -11240,6 +11295,22 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (when (plusp (fourth counter))
         (native-decision-statistic (second counter) (third counter) (fourth counter))))))
 
+(defun native-redundant-return1 (body ops return1)
+  ;; The caller established one value with all payload slots empty. Check
+  ;; every surviving call, including fusions. A caught transfer could leave
+  ;; the slots dirty, so even a possible TRY_TABLE byte vetoes this proof.
+  ;; Keep straight projections intact for the loader's independent check.
+  (let ((last (1- (length ops))))
+    (when (and (<= 1 last 16) (<= (length body) 256))
+      (let ((ret (aref ops last)))
+        (and (eql (native-op-code ret) #x10) (eql (native-op-argument ret) return1)
+             (= (native-op-end ret) (1- (length body)))
+             (loop for i below last for op = (aref ops i) always
+               (or (null (native-op-code op))
+                   (and (eql (native-op-code op) #x10)
+                        (native-value-effect (native-op-argument op)))))
+             (not (find #x1f body)) ret)))))
+
 (defun native-prune-module (bodies entries &optional (prune-functions t))
   ;; RemoveUnusedModuleElements after branch/DCE cleanup. No calls or closure
   ;; entries are renumbered until body sharing and function layout are final.
@@ -11249,6 +11320,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (live (make-array (length bodies) :initial-element nil))
          (functions (make-array (length live) :initial-element 0)) (function-count 0)
          (count-references (<= (length live) 8192))
+         (return1 (native-import-position "native-return1")) (returns 0) (fuel 65536)
+         (packets (and return1 count-references *wasm-direct-workers*
+                       (not *wasm-debug*) (not *wasm-fixed-call-emitter*)
+                       (not *wasm-closed-worker-functions*) (svref *native-import-layout* 4)
+                       (<= 1 (hash-table-count *wasm-direct-workers*) 8192)
+                       (gethash "native-return1" *wasm-import-counts*)
+                       (make-array (length live) :initial-element nil)))
 
          (work (if prune-functions
                    (append (if entries (mapcar (lambda (entry) (gethash entry *native-function-indices*)) entries) '(0))
@@ -11259,17 +11337,37 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                            when worker collect (gethash worker *native-function-indices*)))
                    (loop for i below (length bodies) collect i)))
          (imports nil) (next 0) (fused-p nil))
+    ;; Ordinary fixed calls, including the packet adapter's tail transfer,
+    ;; enter with cleared values. A local call can skip that setup, even
+    ;; when it targets an alias of the same executable. Check all incoming
+    ;; calls after coalescing. A failed worker rewrite ends in a local tail
+    ;; call and cannot match the terminal RETURN1 below.
+    (when packets
+      (maphash (lambda (source worker)
+                 (unless (or (gethash source *wasm-multiple-result-functions*)
+                             (and *wasm-reference-workers* (gethash source *wasm-reference-workers*)))
+                   (setf (aref packets (gethash worker *native-function-indices*))
+                         (gethash source *native-function-indices*))))
+               *wasm-direct-workers*))
     ;; The independent raw entries have loader edges from the packets that
     ;; can own them. Wasm exports and executable references root other code.
     (loop while work for index = (pop work) do
       (unless (aref live index)
         (setf (aref live index) t)
-
+        (when (and packets (minusp (decf fuel (length (aref decoded index)))))
+          (setq packets nil))
         (loop for op across (aref decoded index) do
           (when (member (native-op-code op) '(#x10 #x12 #xd2))
             (let ((target (native-op-argument op)))
-              (if (< target old-count) (setf (aref used target) t)
+              (if (< target old-count)
+                  (progn (setf (aref used target) t)
+                         (when (eql target return1) (incf returns)))
                   (let ((local (- target old-count)))
+                    ;; REF.FUNC only supplies an attachment or identity.
+                    (when (and packets (/= (native-op-code op) #xd2)
+                               (not (and (= (native-op-code op) #x12)
+                                         (eql index (aref packets local)))))
+                      (setf (aref packets local) nil))
                     (when count-references (incf (aref functions local)))
                     (push local work))))))))
     (dotimes (i (length bodies))
@@ -11281,6 +11379,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (incf function-count)))
     (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
+    (when (and packets (plusp returns))
+      (loop for body in bodies for ops across decoded for i from 0
+            when (and (aref live i) (aref packets i)) do
+              (let ((ret (native-redundant-return1 body ops return1)))
+                (when ret
+                  (setf (native-op-code ret) nil fused-p t)
+                  (when (zerop (decf returns)) (setf (aref used return1) nil))))))
     (when *native-decision-statistics*
       (record-native-checked-call-sites decoded live used))
     ;; Preserve ABI order across modules for compression when every surviving
@@ -12063,7 +12168,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
   '(miricl::%qualified miricl::%primary miricl::%auxiliary
     miricl::%execute-standard miricl::%around
     miricl::%dispatch-cache-permitted-p miricl::%quote miricl::%coerce
-    nreverse member (setf slot-value) (setf cdr)))
+    nreverse (setf slot-value) (setf cdr)))
 
 (defvar *native-compiler-seeds* nil
   "Ordered names of compiler definitions selected when packing the guest library.")

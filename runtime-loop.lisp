@@ -499,7 +499,7 @@
   #@(local.set $args (call $cdr (local.get $args)))
   #@(local.set $flags (call $natural-count (call $car (local.get $args))))
   #@(local.set $next (call $real-op (i32.and (local.get $flags) (i32.const 1))
-    (call $real (call $lookup (local.get $env) (local.get $name))) (local.get $step)))
+    (call $real (call $lookup (local.get $env) (local.get $name) (call $id (local.get $name)))) (local.get $step)))
   #@(local.set $cmp (call $compare (local.get $next) (local.get $limit)))
   #@(if (i32.and (local.get $flags) (i32.const 1)) (then (local.set $cmp (i32.sub (i32.const 0) (local.get $cmp)))))
   #@(if (i32.ge_s (local.get $cmp)

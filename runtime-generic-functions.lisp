@@ -725,35 +725,10 @@
 ;; method body. Bind its accelerated entry to the same live :FUNCTION cell.
 ;; A different root or cell value at a later stage takes the ordinary call.
 (define-runtime-function $prepare-method-worker
-    (($entry (ref $direct-function)) ($method :nullable-object) ($slot i32) ($count i32))
-    ((ref null $method-worker) :nullable-object)
-  (:locals ($root :nullable-object) ($cell :nullable-object) ($adapter :nullable-object) ($live i32)
-           ($body :nullable-object) ($plan (ref $method-worker)))
+    (($entry (ref $direct-function)) ($method (ref $obj)) ($slot i32) ($root :nullable-object)
+     ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body (ref $obj))) ((ref null $method-worker))
+  (:locals ($plan (ref $method-worker)))
   #@(block $miss
-    (br_if $miss (i32.ne (call $tag (local.get $method)) (i32.const 23)))
-    (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
-    (if (i32.ge_u (local.get $count) (i32.const 4))
-      (then (local.set $cell (call $standard-method-function-cell (local.get $root)))))
-    ;; Only a complete, paired spine of at most 32 pairs may prepare a
-    ;; worker. A general checked property lookup need not satisfy that.
-    (if (ref.is_null (local.get $cell))
-      (then
-        (local.set $cell (call $call-next-property-cell (local.get $root) ,(clos-library-reference :function)))
-        (br_if $miss (ref.is_null (local.get $cell))))
-      (else (local.set $live (i32.const 1))))
-    (local.set $adapter (call $car (local.get $cell)))
-    (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $adapter))))
-    (br_if $miss (i32.ne (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $adapter))) (i32.const 18)))
-    (local.set $body (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $adapter))))
-    ;; A positional worker cannot take four actuals plus its context
-    ;; in narrow slots. Use the checked body now, without caching a plan
-    ;; that cannot run. A binder or scalar may still accept this call.
-    (if (local.get $live)
-      (then
-        (if (i32.and (ref.test (ref $native-function) (local.get $body))
-              (i32.eqz (ref.test (ref $native-scalar-function) (local.get $body))))
-          (then (return (ref.null $method-worker) (local.get $body))))))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $body))))
     (block $eligible
       (if (ref.test (ref $direct-function) (local.get $body))
         (then (br_if $eligible (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 26)))))
@@ -762,18 +737,27 @@
       (if (ref.test (ref $native-scalar-function) (local.get $body))
         (then (br_if $miss (i32.eqz (call $native-scalar-owner-p (ref.cast (ref $native-scalar-function) (local.get $body))))))
         (else (br_if $miss (ref.is_null (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $body))))))))
-    (local.set $plan (struct.new $method-worker (local.get $entry) (ref.cast (ref $obj) (local.get $method))
-      (local.get $root) (ref.cast (ref $cons) (local.get $cell)) (local.get $adapter)
-      (ref.cast (ref $obj) (local.get $body))))
+    (local.set $plan (struct.new $method-worker (local.get $entry) (local.get $method)
+      (local.get $root) (local.get $cell) (local.get $adapter) (local.get $body)))
     (array.set $objects (global.get $method-workers) (local.get $slot) (local.get $plan))
-    (return (local.get $plan) (ref.null eq)))
-  #@(ref.null $method-worker) #@(ref.null eq))
+    (return (local.get $plan)))
+  #@(ref.null $method-worker))
+
+;; Read the current attachment in the same interval as CALLBACK-ENTRY.
+(defun method-wide-entry-wat ()
+  (wat-fragment
+    #@(block $found (result (ref $native-wide-entry))
+      (br_on_cast $found (ref func) (ref $native-wide-entry)
+        (struct.get $native-direct-code $entry
+          (ref.as_non_null (struct.get $native-function $direct (ref.as_non_null (local.get $direct))))))
+      (br $miss))))
 
 (define-runtime-function $method-worker-call
     (($entry (ref $direct-function)) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects))) (:nullable-object)
   (:locals ($mode i32) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
-           ($live :nullable-object) ($slot i32) ($plan (ref $method-worker))
+           ($root :nullable-object) ($live (ref null $cons)) ($cell (ref $cons)) ($adapter (ref $direct-function))
+           ($slot i32) ($plan (ref $method-worker)) ($wide (ref $native-wide-entry))
            ($body (ref $obj)) ($scalar (ref null $native-scalar-function)) ($direct (ref null $native-function))
            ($context :nullable-object))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $entry)))
@@ -796,9 +780,51 @@
         (br_if $prepare (i32.eqz (ref.eq (struct.get $method-worker $adapter (local.get $plan))
           (struct.get $cons $car (struct.get $method-worker $cell (local.get $plan))))))
         (br $prepared (local.get $plan)))
-      (call $prepare-method-worker (local.get $entry) (local.get $method) (local.get $slot) (local.get $count))
-      (local.set $live)
-      (br_on_null $miss)))
+      (br_if $miss (i32.ne (call $tag (local.get $method)) (i32.const 23)))
+      (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
+      ;; Only a complete, paired spine of at most 32 pairs may prepare a
+      ;; worker. The standard five pairs also permit immediate invocation.
+      (local.set $cell (block $found (result (ref $cons))
+        (if (i32.ge_u (local.get $count) (i32.const 4))
+          (then (br_on_non_null $found (local.tee $live (call $standard-method-function-cell (local.get $root))))))
+        (ref.cast (ref $cons) (br_on_null $miss
+          (call $call-next-property-cell (local.get $root) ,(clos-library-reference :function))))))
+      (local.set $adapter (block $found (result (ref $direct-function))
+        (br_on_cast $found (ref null eq) (ref $direct-function) (struct.get $cons $car (local.get $cell)))
+        (br $miss)))
+      (br_if $miss (i32.ne (struct.get $direct-function $mode (local.get $adapter)) (i32.const 18)))
+      (local.set $body (block $found (result (ref $obj))
+        (br_on_cast $found (ref null eq) (ref $obj) (struct.get $direct-function $slot (local.get $adapter)))
+        (br $miss)))
+      (block $cacheable
+        (br_if $cacheable (ref.is_null (local.get $live)))
+        (br_if $cacheable (i32.eqz (ref.test (ref $native-function) (local.get $body))))
+        (br_if $cacheable (ref.test (ref $native-scalar-function) (local.get $body)))
+        ;; Four actuals plus context cannot fit a narrow worker. Keep the
+        ;; original packet for any escaped continuation. With no packet,
+        ;; the small caller supplied exactly four positional operands.
+        (if (ref.is_null (local.get $packet))
+          (then (local.set $packet (array.new_fixed $objects 4
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
+        (local.set $context (struct.new $method-context (call $allocate-object-tag (i32.const 53))
+          (i32.eq (local.get $mode) (i32.const 24)) (f64.const 0) (ref.null $digits)
+          (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
+          (local.get $rest) (local.get $packet) (local.get $next)))
+        (block $miss
+          (br_if $miss (i32.gt_u (local.get $count) (i32.const 15)))
+          (local.set $direct (br_on_null $miss
+            (call $callback-entry (local.get $body) (i32.add (local.get $count) (i32.const 1)))))
+          (local.set $wide ,(method-wide-entry-wat))
+          (call $native-validate-packet (ref.as_non_null (local.get $packet)))
+          ,(native-bounded-work-debit-wat '(i32.const 1))
+          (return_call $method-wide-worker (ref.as_non_null (local.get $direct)) (local.get $context)
+            (ref.as_non_null (local.get $packet)) (local.get $wide)))
+        ;; Service, debugger and changed attachment use the captured body
+        ;; and the same lexical context through the ordinary APPLY entry.
+        (return_call $apply (local.get $body)
+          (call $native-prepend-argument (local.get $context) (ref.as_non_null (local.get $packet)))))
+      (br_on_null $miss (call $prepare-method-worker (local.get $entry) (ref.cast (ref $obj) (local.get $method))
+        (local.get $slot) (local.get $root) (local.get $cell) (local.get $adapter) (local.get $body)))))
     (local.set $body (struct.get $method-worker $body (local.get $plan)))
     (block $ready
       (if (ref.test (ref $direct-function) (local.get $body))
@@ -842,13 +868,6 @@
   #@(if (ref.is_null (local.get $packet))
     (then (local.set $packet (call $generic-recent-small-packet (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
-  #@(if (i32.eqz (ref.is_null (local.get $live)))
-    (then (return_call $apply-method-body (local.get $live)
-      (struct.new $method-context (call $allocate-object-tag (i32.const 53))
-        (i32.eq (local.get $mode) (i32.const 24)) (f64.const 0) (ref.null $digits)
-        (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
-        (local.get $rest) (local.get $packet) (local.get $next))
-      (ref.as_non_null (local.get $packet)))))
   #@(return_call $invoke-method (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
     (local.get $rest) (local.get $packet) (local.get $next) (i32.eq (local.get $mode) (i32.const 24))))
 
@@ -1227,11 +1246,7 @@
           (br_if $miss (i32.eqz (call $native-scalar-owner-p (ref.as_non_null (local.get $worker)))))
           (br $ready)))
       (br_if $ready (i32.lt_u (local.get $count) (i32.const 4)))
-      (local.set $wide (block $found (result (ref $native-wide-entry))
-        (br_on_cast $found (ref func) (ref $native-wide-entry)
-          (struct.get $native-direct-code $entry
-            (ref.as_non_null (struct.get $native-function $direct (ref.as_non_null (local.get $direct))))))
-        (br $miss))))
+      (local.set $wide ,(method-wide-entry-wat)))
     ;; APPLY validates the activation before its checkpoint. An interrupt or
     ;; exhausted quantum goes through that entry with the captured operands.
     (call $native-validate-packet (local.get $args))

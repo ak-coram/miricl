@@ -1738,6 +1738,10 @@ try {
   const endpWalk = packetFunction(`(compile-native '(lambda (cursor)
     (do () ((endp cursor) t) (setq cursor (cdr cursor)))))`);
   const search = vm.vm['native-search-list'];
+  const memberIf = packetFunction("#'member-if"), assocIf = packetFunction("#'assoc-if");
+  const isNull = packetFunction("#'null");
+  const nilEntry = vm.vm['native-cons'](null, null);
+  const associations = vm.vm['native-cons'](nilEntry, null);
   const cursorTerminal = vm.javascript.makeText('cursor terminal');
   const healthyCursor = vm.vm['native-cons'](elements[0], cursorTerminal);
   for (const tail of [privateArray, rank1Private]) {
@@ -1748,6 +1752,13 @@ try {
     assert.notEqual(vm.vm['native-call1'](endpWalk, null), null);
     rejectPacketOperation(() => search(cursorTerminal, malformedCursor, 0));
     assert.equal(search(elements[0], malformedCursor, 0), malformedCursor);
+    // The callback search can encounter private storage in the next
+    // cursor or in the association itself, after accepting a valid cons.
+    rejectPacketOperation(() => call2(memberIf, isNull, malformedCursor));
+    assert.equal(call2(memberIf, isNull, nilEntry), nilEntry);
+    const badAssociations = vm.vm['native-cons'](tail, null);
+    rejectPacketOperation(() => call2(assocIf, isNull, badAssociations));
+    assert.equal(call2(assocIf, isNull, associations), nilEntry);
   }
   // The checked call entry sees a valid cons. The numeric predicate must
   // validate the value extracted from it before using its representation.
@@ -2310,6 +2321,7 @@ try {
       rejectPacketOperation(() => exact(worker, ...operands.with(index, packets.empty()), 1));
     checkScalarResult(exact(worker, ...operands, 1));
     checkScalarResult(exact(worker, ...operands, 2));
+    vm.vm['native-return-counted8'](1, 2, 3, 4, 5, null, null, null, 5);
     const group = vm.javascript.list(exact(worker, ...operands, 0), value => value);
     assert.equal(group.length, 1);
     checkScalarResult(group[0]);
@@ -2638,6 +2650,36 @@ try {
     rejectPacketOperation(() => invokePending(malformed));
   assert.equal(invokePending(vm.vm['native-list2'](...elements)), elements[0]);
   assert.equal(invokePending(args), elements[0]);
+  // Keep the vector shared. A private array must fail in either slot,
+  // including a skipped REST prefix and a masked-off worker argument.
+  {
+    const vector = publicVectors.make(3, null);
+    const set = vm.vm[`core-set:${vectorType}`];
+    set(vector, 0, elements[0]);
+    for (const index of elements.keys()) {
+      set(vector, index, packets.empty());
+      for (const operation of [
+        () => vm.vm['native-ingress-arguments'](vector),
+        () => vm.vm['native-check-arguments'](vector, 2, 2),
+        () => vm.vm['native-argument-present'](vector, 1),
+        () => vm.vm['native-rest-argument'](vector, 2),
+        () => invokePending(vector),
+        () => vm.vm['native-call-captured'](null, pending, vector),
+      ]) rejectPacketOperation(operation);
+      set(vector, index, elements[index]);
+      assert.equal(vm.vm['native-ingress-arguments'](vector), vector);
+      assert.equal(invokePending(vector), elements[0]);
+      assert.deepEqual(vm.vm['native-call-captured'](null, pending, vector), [elements[0], null, null, null, 1]);
+    }
+    assert.ok(vm.vm['native-argument-present'](vector, 1), 'Supplied NIL is present.');
+    assert.equal(vm.vm['native-argument-present'](vector, 2), null);
+    assert.equal(vm.vm['native-argument-present'](emptyVector, 0), null);
+    set(vector, 0, null);
+    set(vector, 1, packets.empty());
+    rejectPacketOperation(() => vm.vm['native-check-keywords'](vector, 0, null, 1));
+    set(vector, 1, null);
+    vm.vm['native-check-keywords'](vector, 0, null, 1);
+  }
   assert.equal(vm.vm['native-call2'](copied, ...elements), elements[0]);
   assert.equal(vm.vm['native-set-argument-usage'](copied, 0), copied);
   assert.equal(vm.vm['native-shared-entry'](copied, args), null);
@@ -3258,6 +3300,19 @@ try {
     }
     assert.equal(ieee(five, none, 0, 1), null);
     assert.equal(vm.vm['native-call-captured'](null, five, none)[4], 0);
+    // Both branches return one value, even a NIL primary after a call
+    // that left zero values or a group with an overflow list.
+    const choice = packetFunction('*soundness-packet-choice*');
+    for (const [first, expected] of [[heldPair, null], [null, heldPair]]) {
+      const inputs = packetOf([first, heldPair, null, null, null]);
+      for (const seed of [
+        () => vm.vm['native-return'](null),
+        () => vm.vm['native-return-counted8'](1, 2, 3, 4, 5, null, null, null, 5),
+      ]) {
+        seed();
+        assert.deepEqual(vm.vm['native-call-captured'](null, choice, inputs), [expected, null, null, null, 1]);
+      }
+    }
     // Exact calls must distinguish zero values from a NIL primary with more values.
     const four = packetFunction('*soundness-scalar-values*');
     const exact4 = (a, d, flags) => vm.vm['native-ieee4'](four, a, null, null, d, flags);
@@ -3308,22 +3363,32 @@ try {
     // interrupt can change its usage mask but cannot replace a captured slot.
     const apply = packetFunction("#'apply");
     const tail = vm.vm['native-list2'](elements[0], null);
-    const spread = () => exact(apply, copied, tail, 1);
+    const directApply = vm.vm['native-ieee-apply'];
+    // The width occupies the bits above the two result flags.
+    for (const flags of [1 << 2, 5 << 2, (2 << 2) | 3, -1])
+      rejectPacketOperation(() => directApply(copied, tail, null, null, flags));
+    for (const invalid of [foreign, packets.empty(), digits, heldPair])
+      rejectPacketOperation(() => directApply(copied, tail, invalid, null, 2 << 2));
     const replace = value => vm.vm['native-set-list-path'](value, tail, 2);
-    assert.equal(spread(), null);
-    try {
-      assert.equal(acrossEntryInterrupt(() => replace(null), spread, () => replace(heldPair), () => {
-        replace(elements[0]);
-        vm.vm['native-set-argument-usage'](copied, 1);
-      }), heldPair);
-      assert.equal(spread(), elements[0]);
-      // The second argument is ignored even with this mask. Validate its CAR.
-      const last = vm.vm['native-cons'](packets.empty(), null);
-      const prefixed = () => vm.vm['native-ieee3'](apply, copied, heldPair, last, 1);
-      rejectPacketOperation(prefixed);
-      vm.vm['native-set-list-path'](null, last, 2);
-      assert.equal(prefixed(), heldPair);
-    } finally {vm.vm['native-set-argument-usage'](copied, 0);}
+    for (const [spread, prefix] of [
+      [() => exact(apply, copied, tail, 1), last => vm.vm['native-ieee3'](apply, copied, heldPair, last, 1)],
+      [() => directApply(copied, tail, null, null, (2 << 2) | 1),
+       last => directApply(copied, heldPair, last, null, (3 << 2) | 1)],
+    ]) {
+      assert.equal(spread(), null);
+      try {
+        assert.equal(acrossEntryInterrupt(() => replace(null), spread, () => replace(heldPair), () => {
+          replace(elements[0]);
+          vm.vm['native-set-argument-usage'](copied, 1);
+        }), heldPair);
+        assert.equal(spread(), elements[0]);
+        // The second argument is ignored even with this mask. Validate its CAR.
+        const last = vm.vm['native-cons'](packets.empty(), null);
+        rejectPacketOperation(() => prefix(last));
+        vm.vm['native-set-list-path'](null, last, 2);
+        assert.equal(prefix(last), heldPair);
+      } finally {vm.vm['native-set-argument-usage'](copied, 0);}
+    }
     for (const call of [...nativePacketCalls, (fn, packet) => ieee(fn, packet, 0, 1),
       (fn, packet) => vm.javascript.link(0, ieee(fn, packet, 0, 0))]) {
       checkScalarResult(call(scalarWorkers[0], packets.empty()));
@@ -3480,19 +3545,24 @@ try {
     rejectPacketOperation(() => scalar(owner, slots.length + 1, ...slots));
     assert.equal(scalar(owner, 1, ...slots), elements[0]);
     assert.equal(scalar(owner, 2, ...slots), null);
-    // A computed call must observe an incompatible attachment installed
-    // at its second checkpoint, even on a warm scalar entry.
+    // Both computed calls and runtime callbacks must observe an attachment
+    // changed at application entry, even on a warm scalar worker.
     const computed = () => vm.vm['native-ieee1'](owner, elements[0], 1);
-    assert.equal(computed(), elements[0]);
-    let replaced = false;
-    try {
-      rejectPacketOperation(() => acrossEntryInterrupt(() => {}, computed, () => {
-        setDirect(provedCode, owner);
-        replaced = true;
-      }));
-      assert.ok(replaced);
-    } finally {setDirect(null, owner);}
-    assert.equal(computed(), elements[0]);
+    const table = vm.vm['native-call2'](packetFunction("#'make-hash-table"), rank1Value(':hash-function'), owner);
+    rawHashSet(hashValue, hashKey, table);
+    const lookup = () => rawHashPrimary(hashKey, table);
+    for (const [invoke, expected] of [[computed, elements[0]], [lookup, hashValue]]) {
+      assert.equal(invoke(), expected);
+      let replaced = false;
+      try {
+        rejectPacketOperation(() => acrossEntryInterrupt(() => {}, invoke, () => {
+          setDirect(provedCode, owner);
+          replaced = true;
+        }));
+        assert.ok(replaced);
+      } finally {setDirect(null, owner);}
+      assert.equal(invoke(), expected);
+    }
     // Valid padding is neither an element nor evidence that a rest list is nonempty.
     const [, restOwner, restBytes] = coreFields(vm.vm['native-call0'](fixture('rest-entry'))).values;
     const restScalar = vm.nativeModules.get(restBytes).instance.exports['scalar-entry'];

@@ -119,18 +119,21 @@
   #@(call $cell-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
 
 (define-runtime-function $lookup
-    (($env :nullable-object) ($name :nullable-object))
+    (($env :nullable-object) ($name :nullable-object) ($id i32))
     (:nullable-object)
-  (:locals ($binding :nullable-object) ($value :nullable-object) ($state i32))
-  #@(local.set $binding (call $find (local.get $env) (call $id (local.get $name))))
+  (:locals ($binding :nullable-object) ($value :nullable-object) ($state i32) ($cell (ref $vector)))
+  #@(local.set $binding (call $find (local.get $env) (local.get $id)))
   #@(if (i32.eqz (ref.is_null (local.get $binding)))
       (then (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))
-                ;; The symbol-macro path returns; otherwise no callback or
-                ;; checkpoint can change the cell before its unbound test.
-                (then (if (i32.eq (local.tee $state (call $cell-state (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))) (i32.const 2))
+                ;; Decode each lexical cell once. Symbol macro expansion
+                ;; returns directly, so no callback separates the two reads.
+                (then (local.set $cell (call $vector-data (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
+                      ,(wat-fail-when #@(i32.ne (call $vector-length (local.get $cell)) (i32.const 2)) :malformed-form)
+                      (local.set $state (call $cell-header-state (array.get $vector (local.get $cell) (i32.const 0))))
+                      (if (i32.eq (local.get $state) (i32.const 2))
                         (then (return (call $evaluate-in-environment (call $macroexpand-1 (local.get $name) (local.get $env)) (local.get $env)))))
                       ,(wat-fail-when #@(local.get $state) :unbound-variable)
-                      (return (call $binding-value (local.get $binding)))))
+                      (return (array.get $vector (local.get $cell) (i32.const 1)))))
             (local.set $value (call $symbol-value (local.get $name)))
             (call $check-type (local.get $value) (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
             (return (local.get $value))))

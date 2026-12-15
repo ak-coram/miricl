@@ -50,6 +50,12 @@
        (declare (ignore b c d) (optimize (debug 1)))
        (if a (values e nil a) (values)))))
 
+(defparameter *soundness-packet-choice*
+  (compile-native
+    '(lambda (a b c d e)
+       (declare (ignore c d) (optimize (debug 1)))
+       (if (eq a b) e b))))
+
 (defun soundness-forwarded-second (owner bound &rest others)
   (declare (ignore owner others))
   bound)

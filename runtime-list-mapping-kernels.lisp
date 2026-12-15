@@ -303,32 +303,13 @@
     (if type (make-sequence type limit) nil))))
 
 (export 'search-list-values)
-(defun search-list-values (items item key controls)
-  "Search checked list cursors without copying a matching tail or association.
-CONTROLS is the private four-item list (kind mode resolved-function negate)."
-  (declare (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr car cdr consp eq not
-                   integerp < > = 1+ +))
+(defun search-list-values (items item key kind mode function negate)
+  "Search checked list cursors without copying a matching tail or association."
+  (declare (type (integer 0 2) kind mode) (optimize (safety 0) (debug 0))
+           (inline car cdr consp eq not = 1+ + ash zerop))
   (values (block done
-    (let* ((kind (checked-path-car controls)) (tail (checked-path-cdr controls))
-           (mode (checked-path-car tail)) (tail (checked-path-cdr tail))
-           (function (checked-path-car tail)) (tail (checked-path-cdr tail))
-           (negate (checked-path-car tail)) (tail (checked-path-cdr tail))
-           (original items) (anchor items) (power 1) (span 0))
-      (declare (type (integer 0 #x3fffffffffffffff) span))
-      (if tail (error 'type-error :datum tail :expected-type 'null))
-      (if (integerp kind)
-          (if (< kind 0) (error 'type-error :datum kind :expected-type (list 'integer 0 2))
-              (if (> kind 2) (error 'type-error :datum kind :expected-type (list 'integer 0 2))))
-          (error 'type-error :datum kind :expected-type (list 'integer 0 2)))
-      (if (integerp mode)
-          (if (< mode 0) (error 'type-error :datum mode :expected-type (list 'integer 0 2))
-              (if (> mode 2) (error 'type-error :datum mode :expected-type (list 'integer 0 2))))
-          (error 'type-error :datum mode :expected-type (list 'integer 0 2)))
-      ;; The boundary above owns validation; these private scalar bindings
-      ;; expose its established ranges to both host and target compilation.
-      (let ((kind (the (integer 0 2) kind)) (mode (the (integer 0 2) mode)))
-      (declare (type (integer 0 2) kind mode))
+    (let ((original items) (anchor items) (power 1) (span 0))
+      (declare (type (integer 0 #x3fffffffffffffff) span power))
       (tagbody next
         (if items nil (return-from done nil))
         (if (consp items) nil (error 'type-error :datum items :expected-type 'list))
@@ -355,8 +336,14 @@ CONTROLS is the private four-item list (kind mode resolved-function negate)."
               (if (eq items anchor)
                   (error 'type-error :datum original
                          :expected-type (cons 'satisfies (cons 'list-length nil))))
-              (if (= span power) (setq anchor items span 0 power (+ power power)))))
-        (go next)))))))
+              ;; SPAN begins each iteration below POWER. Guard the doubling
+              ;; so both counters stay in range even on a changing spine.
+              (if (= span power)
+                  (progn
+                    (if (zerop (ash power -61)) nil (error 'storage-condition))
+                    (setq anchor items span 0
+                          power (the (integer 0 #x3fffffffffffffff) (+ power power)))))))
+        (go next))))))
 
 (export 'list-exclusive-values)
 (defun list-exclusive-values (left right key controls)

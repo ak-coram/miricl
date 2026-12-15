@@ -383,41 +383,47 @@
     (:nullable-object)
   (:locals ($scope-snapshot (ref $objects))
            ($thrown i32)
-           ($kind i32)
+           ($id i32)
+           ($header (ref $obj))
            ($operator :nullable-object)
            ($result :nullable-object))
   (interpreter-checkpoint-wat)
   #@(call $clear-values)
   ;; Atomic reads introduce no dynamic state. Keep the save/unwind boundary
   ;; around compound evaluation, where forms can establish bindings/handlers.
-  #@(local.set $kind (call $tag (local.get $form)))
-  #@(if (i32.ne (local.get $kind) (i32.const 7))
+  #@(if (i32.eqz (ref.test (ref $cons) (local.get $form)))
     (then
-      (if (i32.eq (local.get $kind) (i32.const 6))
-        (then
-          (if (i32.eq (local.tee $kind (call $value-n (local.get $form))) (i32.const ,(runtime-symbol-id '*package*)))
-            (then (return (call $active-package))))
-          (if (i32.or (i32.eq (local.get $kind) (i32.const 1))
-                      (ref.eq (struct.get $obj $b (ref.cast (ref $obj) (local.get $form))) (global.get $keyword-package)))
-            (then (return (local.get $form))))
-          (return (call $lookup (local.get $env) (local.get $form)))))
+      ;; Kind 6 is an ordinary header on every OBJ subtype. Reuse its ID
+      ;; through lexical lookup. Other atoms still need TAG's shape checks.
+      (drop (block $constant (result (ref null eq))
+        (local.set $header (br_on_cast_fail $constant (ref null eq) (ref $obj) (local.get $form)))
+        (br_if $constant (local.get $header) (i32.ne ,(wat-header-kind '(local.get $header)) (i32.const 6)))
+        (local.set $id (struct.get $obj $n (local.get $header)))
+        (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '*package*)))
+          (then (return (call $active-package))))
+        (if (i32.or (i32.eq (local.get $id) (i32.const 1))
+                    (ref.eq (struct.get $obj $b (local.get $header)) (global.get $keyword-package)))
+          (then (return (local.get $form))))
+        (return_call $lookup (local.get $env) (local.get $form) (local.get $id))))
+      (drop (call $tag (local.get $form)))
       (return (local.get $form))))
   #@(local.set $operator (struct.get $cons $car (ref.cast (ref $cons) (local.get $form))))
+  ;; Only a symbol header can request dynamic scope. ID still validates
+  ;; every other operator and distinguishes NIL from a lambda form.
+  #@(local.set $header (block $symbol (result (ref $obj))
+    (drop (block $other (result (ref null eq))
+      (local.set $header (br_on_cast_fail $other (ref null eq) (ref $obj) (local.get $operator)))
+      (br_if $symbol (local.get $header) (i32.eq ,(wat-header-kind '(local.get $header)) (i32.const 6)))))
+    (return_call $eval1 (local.get $form) (local.get $env) (call $id (local.get $operator)))))
+  #@(local.set $id (struct.get $obj $n (local.get $header)))
   ;; These operators establish no dynamic scope of their own. Their evaluated
   ;; subforms own any bindings and transfers, so another unwind frame here
   ;; only consumes stack during nested conditionals and function bodies.
-  #@(local.set $kind (call $id (local.get $operator)))
-  #@(if (i32.or
-      (i32.or (i32.eq (local.get $kind) (i32.const ,(runtime-symbol-id 'if)))
-              (i32.eq (local.get $kind) (i32.const ,(runtime-symbol-id 'progn))))
-      (i32.or (i32.eq (local.get $kind) (i32.const ,(runtime-symbol-id 'quote)))
-              (i32.eq (local.get $kind) (i32.const ,(runtime-symbol-id 'function)))))
-    (then (return_call $eval1 (local.get $form) (local.get $env) (local.get $kind))))
-  #@(if (if (result i32) (i32.eq (call $tag (local.get $operator)) (i32.const 6))
-          (then (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $operator))) (f64.const 0)))
-          (else (i32.const 1)))
-    (then (return_call $eval1 (local.get $form) (local.get $env) (local.get $kind))))
-  (wat-dynamic-call #@(call $eval1 (local.get $form) (local.get $env) (local.get $kind))))
+  #@(if (f64.eq (struct.get $obj $f (local.get $header)) (f64.const 0))
+    (then (return_call $eval1 (local.get $form) (local.get $env) (local.get $id))))
+  (wat-symbol-branch '(local.get $id) '(if progn quote function)
+    (wat-fragment #@(return_call $eval1 (local.get $form) (local.get $env) (local.get $id))))
+  (wat-dynamic-call #@(call $eval1 (local.get $form) (local.get $env) (local.get $id))))
 
 (define-runtime-function $eval1
     (($form :nullable-object) ($env :nullable-object) ($id i32))

@@ -491,7 +491,14 @@ and above only explicit equal-width groups of two through eight qualify
 for local joins. Captured landings retain packets.
 
 Ordinary publication includes a primary, exact count, secondary slots
-and overflow. Supported groups of four through eight can use a private
+and overflow. A fixed worker can omit a final single-value reset when
+every entry establishes one value with empty secondary slots and every
+returning path preserves or restores that state. The compiler checks
+incoming calls after body sharing and uses the same runtime helper
+effects as loop clearing. An unprepared local call, unknown effect or
+possible exception handler keeps the reset.
+
+Supported groups of four through eight can use a private
 immutable secondary array. Counted capture takes the components before
 clearing the group. Eligible fixed calls and no-prefix APPLY can project
 directly into locals. Projection checks the transport and count and
@@ -771,11 +778,15 @@ retain it across service and return the original cons.
 
 LIST and LIST* build fresh spines with the supplied LIST* tail preserved.
 Literal-lambda APPLY still checks properness at SAFETY 0. Short literal
-MEMBER and CASE groups can become ordered EQL tests. Callback-free
-MEMBER and ASSOC validate visited cursors and return original tails or
-associations. Traversals retain advanced cursors, cycle or lead/lag
-state across service. LIST-LENGTH returns NIL on cycles. Proper-list
-consumers reject them.
+MEMBER and CASE groups can become ordered EQL tests.
+
+List searches and set operations share checked keyword binding. The
+MEMBER, ASSOC and RASSOC families resolve callbacks once and pass
+them directly to the search loop. Canonical EQ and EQL tests without
+a key use a callback-free loop. Both paths check visited cursors and
+return the original tail or association. Traversals retain advanced
+cursors, cycle or lead/lag state across service. LIST-LENGTH returns
+NIL on cycles. Proper-list consumers reject them.
 
 *** Vectors and arrays
 
