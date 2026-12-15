@@ -144,6 +144,10 @@
                            (list `(defun lisp-implementation-version ()
                                     ,(build-revision (asdf:system-source-directory :miricl))))))
          (*clos-library-symbols* (if compiler *clos-library-symbols* (clos-library-symbols *clos-library*)))
+         ;; Keep the original symbol inventory, including compiler seeds.
+         ;; Pack the three protocol programs once, outside the cold tail.
+         (programs (standard-dispatch-programs *clos-library*))
+         (*clos-library* (remove-if #'standard-dispatch-definition-p *clos-library*))
          (*compile-evaluations-default* (and *native-compiler-image* (not wasi) t))
          (libraries (list (list *loop-library* *loop-library-symbols* 25 *loop-library-symbols*)
                           (list (compiler-image-library-forms) *clos-library-symbols* 24 *loop-library-symbols*)))
@@ -152,6 +156,9 @@
          (*runtime-library-symbol-codes*
             (runtime-library-symbol-codes
               libraries))
+         (*standard-dispatch-bytes*
+           (runtime-library-bytes programs *clos-library-symbols* 24 *loop-library-symbols*))
+         (*packed-standard-dispatch* (compress-runtime-library-bytes *standard-dispatch-bytes*))
          (*packed-loop-library* (compress-runtime-library-bytes (loop-library-bytes)))
          (*packed-clos-library* (compress-runtime-library-bytes (clos-library-bytes)))
          (*core-types* nil)

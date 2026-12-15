@@ -505,21 +505,32 @@ async function rejectMalformedFunctionIndexes(vm, original) {
   assert.ok(canonical >= 0, 'Locate the restored canonical builtin table.');
   const writeSlot = core[`core-set:${slotsType}`];
   const wrongSlots = core[`core-new:${slotsType}`](canonicalLength);
-  const rejectCanonical = invalid => {
+  const rejectRoot = (index, invalid) => {
     const incoming = roots.slice();
-    incoming[canonical] = invalid;
-    assert.equal(core['core-set-roots'](...incoming), canonical + 1);
-    assert.equal(readRoots()[canonical], roots[canonical]);
+    incoming[index] = invalid;
+    assert.equal(core['core-set-roots'](...incoming), index + 1);
+    assert.equal(readRoots()[index], roots[index]);
     checkBindings(vm);
   };
-  rejectCanonical(shortDense);
+  // Symbol banks must be complete before restored library code can use them.
+  for (const index of core['core-slot-symbol-roots']()) {
+    const bank = roots[index], size = arrayLength(slotsType, bank);
+    const copy = core[`core-new:${slotsType}`](size);
+    for (let i = 0; i < size; i++) writeSlot(copy, i, readSlot(bank, i));
+    rejectRoot(index, privateValue);
+    for (const invalid of [privateValue, readSlot(bank, 2)]) {
+      writeSlot(copy, 1, invalid);
+      rejectRoot(index, copy);
+    }
+  }
+  rejectRoot(canonical, shortDense);
   writeSlot(wrongSlots, 0, privateValue);
-  rejectCanonical(wrongSlots);
+  rejectRoot(canonical, wrongSlots);
   let slot = 0;
   while (readSlot(roots[canonical], slot) === null) slot++;
   writeSlot(wrongSlots, 0, null);
   writeSlot(wrongSlots, slot ^ 1, readSlot(roots[canonical], slot));
-  rejectCanonical(wrongSlots);
+  rejectRoot(canonical, wrongSlots);
   const alternate = makeIndex(ordinaryDense, ordinaryPages);
   for (const malformed of [null, privateValue, makeIndex(shortDense, pages)]) {
     const incoming = roots.slice();
@@ -854,6 +865,7 @@ for (const filename of [image, scripting]) {
     await vm.evaluateAsync(wideValues, {eof: true});
     checkScalarWords(vm, true);
     if (filename === scripting) checkOpaqueString(vm, true);
+    assert.equal(vm.evaluate('(check-image-construction)').output, 'T\n');
     const saved = vm.saveImage();
     const savedModule = await WebAssembly.compile(saved);
     assert.deepEqual(WebAssembly.Module.customSections(savedModule, sectionName), sections,
@@ -863,6 +875,7 @@ for (const filename of [image, scripting]) {
     const moduleVM = await Adapter.instantiate(savedModule);
     try {
       assert.equal(moduleVM.evaluate('(check-image-short-strings)').output, 'T\n');
+      assert.equal(moduleVM.evaluate('(install-image-slot-observer :effective)').output, 'T\n');
       moduleVM.evaluate('(setf (char (svref *image-short-strings* 1) 0) #\\!)');
     } finally {moduleVM.close();}
     vm = await loadMiricl(new Blob([gzipSync(saved)]));
@@ -877,8 +890,10 @@ for (const filename of [image, scripting]) {
       error instanceof WebAssembly.Exception && error.is(raw.exports['missing-image-graph']));
     assert.throws(() => new Adapter(raw), missingGraph);
     await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [])), /Truncated Miricl image/u);
+    assert.equal(vm.evaluate('(install-image-slot-observer :discriminator)').output, 'T\n');
     const again = await Adapter.instantiate(vm.saveImage());
     try {
+      assert.equal(again.evaluate('(check-image-construction :discriminator)').output, 'T\n');
       assert.equal(again.evaluate('*embedded-image-value*').output, '42\n');
       if (filename === scripting) checkOpaqueString(again);
       assert.deepEqual(again.imageBase, savedBase, 'A second save preserves the reduced executable.');

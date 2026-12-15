@@ -91,6 +91,8 @@
   (let* ((roots (reverse *core-roots*))
          (types (mapcar #'second roots))
          (canonical (position '$canonical-builtin-functions roots :key #'first :test #'string-equal))
+         (next-symbol (position '$next-symbol roots :key #'first :test #'string-equal))
+         (bank-sizes (mapcar #'length (list *runtime-symbols* *loop-library-symbols* *clos-library-symbols*)))
          (bindings (mapcar (lambda (name) (position name roots :key #'first :test #'string-equal))
                            '($function-bindings $setf-bindings
                              $standard-function-bindings $standard-setf-bindings)))
@@ -98,7 +100,26 @@
                            (mapcar (lambda (name) (position name layouts :key #'car :test #'string-equal))
                                    '($symbol-index $objects $object-pages))
                            bindings)))
-    `((func $core-callable-slots-valid (param $slots (ref $objects)) (result i32)
+    `((func $core-symbols-valid (param $slots (ref $objects)) (param $base i32) (param $size i32) (result i32)
+        (local $index i32) (local $symbol (ref null eq)) (local $header (ref $obj))
+        (if (i32.ne (array.len (local.get $slots)) (local.get $size)) (then (return (i32.const 0))))
+        (if (i32.eqz (local.get $base))
+          (then
+            (if (i32.eqz (ref.is_null (array.get $objects (local.get $slots) (i32.const 0))))
+              (then (return (i32.const 0))))
+            (local.set $index (i32.const 1))))
+        (block $done (loop $next
+          (br_if $done (i32.eq (local.get $index) (local.get $size)))
+          (local.set $symbol (array.get $objects (local.get $slots) (local.get $index)))
+          (if (i32.eqz (ref.test (ref $obj) (local.get $symbol))) (then (return (i32.const 0))))
+          (local.set $header (ref.cast (ref $obj) (local.get $symbol)))
+          (if (i32.or (i32.ne (i32.and (struct.get $obj $tag (local.get $header)) (i32.const 63)) (i32.const 6))
+                      (i32.ne (struct.get $obj $n (local.get $header)) (i32.add (local.get $base) (local.get $index))))
+            (then (return (i32.const 0))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $next)))
+        (i32.const 1))
+      (func $core-callable-slots-valid (param $slots (ref $objects)) (result i32)
         (local $index i32) (local $value (ref null eq))
         (block $done (loop $next
           (br_if $done (i32.eq (local.get $index) (array.len (local.get $slots))))
@@ -176,6 +197,21 @@
                 collect `(if (i32.eqz (ref.test ,type (any.convert_extern
                                            (local.get ,(core-field-variable index)))))
                            (then (return (i32.const ,(1+ index))))))
+        ;; The library reader resolves private operands by bank and offset.
+        ;; Check their dense bootstrap IDs before publishing any root.
+        ;; Uninterned operands need not have entries in the symbol pages.
+        ;; INITIALIZE must already have installed this VM's prefix table.
+        (if (i32.eqz (array.len (global.get $clos-library-symbols)))
+          (then (return (i32.const ,(1+ (position '$clos-library-symbols roots :key #'first :test #'string-equal))))))
+        (if (i32.lt_s (local.get ,(core-field-variable next-symbol)) (i32.const ,(reduce #'+ bank-sizes)))
+          (then (return (i32.const ,(1+ next-symbol)))))
+        ,@(loop with base = 0 for name in '($symbols $loop-library-symbols $clos-library-symbols)
+                for size in bank-sizes for index = (position name roots :key #'first :test #'string-equal)
+                collect `(if (i32.eqz (call $core-symbols-valid
+                              ,(core-field-write '(ref $objects) `(local.get ,(core-field-variable index)))
+                              (i32.const ,base) (i32.const ,size)))
+                           (then (return (i32.const ,(1+ index)))))
+                do (incf base size))
         (if (i32.eqz (call $core-canonical-slots-valid
                        ,(core-field-write '(ref $objects) `(local.get ,(core-field-variable canonical)))))
           (then (return (i32.const ,(1+ canonical)))))
@@ -186,6 +222,7 @@
                            (then (return (i32.const ,(1+ index))))))
         ,@(loop for (name type) in roots for index from 0
                 collect `(global.set ,name ,(core-field-write type `(local.get ,(core-field-variable index)))))
+        (call $initialize-standard-dispatch)
         ;; Restored protocol bindings must earn eligibility under the new epoch.
         (global.set $generic-protocol-dirty (i32.const 1))
         (global.set $generic-metadata-proof (ref.null eq))
@@ -314,7 +351,7 @@
                  ;; the process. Escaped values are ordinary Lisp data.
                  (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names
                                       $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan
-                                      $method-worker $method-binding $native-scalar-function)
+                                      $method-worker $method-binding $native-scalar-function $initialization-check)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
     (runtime-wat-forms

@@ -24,6 +24,7 @@
 (defvar *macro-expansions-left* 4096)
 (defvar *recurrence* nil)
 (defvar *recurrence-site* nil)
+(defvar *bind-loop-call* nil)
 (defvar *definition-name* nil)
 (defvar *evaluation-mode* nil)
 (defvar *evaluation-depth* 0)
@@ -540,10 +541,23 @@
     (list (miriclj.hir::hir-emit :values values :multiple)) (list target)))
 
 (defun recurrent-body (patterns values environment emitter &optional loop-p)
-  (let* ((block (miriclj.hir::hir-new-block :multiple))
+  (let* ((entry miriclj.hir::*hir-block*)
+         (function miriclj.hir::*hir-function*)
+         (block (miriclj.hir::hir-new-block :multiple))
          (*recurrence-site* miriclj.hir::*hir-origin*)
-         (*recurrence* (cons block (length patterns))))
-    (jump-values block values)
+         (*recurrence* (cons block (length patterns)))
+         (sites 4)
+         (*bind-loop-call*
+           (when (and loop-p (not *debug-region*))
+             (lambda (owner worker)
+               ;; Private locals belong to this loop activation. Keep them out
+               ;; of source environments, nested functions and debug scopes.
+               (when (and *recurrence* (eq function miriclj.hir::*hir-function*)
+                          (plusp sites))
+                 (decf sites)
+                 (let ((miriclj.hir::*hir-block* entry))
+                   (miriclj.hir::bind-value owner (constant-hir nil)
+                     (miriclj.hir::bind-value worker (constant-hir nil) nil))))))))
     (setq miriclj.hir::*hir-block* block)
     (miriclj.hir::hir-emit :poll nil nil nil :control)
     ;; All raw arguments are in scope before parameter destructuring. A loop
@@ -559,7 +573,9 @@
             (cond ((not (eq (form-kind p) :symbol)) (setf environment (bind-pattern p v environment)))
                   (loop-p (setf environment (bind-pattern p
                            (miriclj.hir::hir-read-variable (binding-name p) raw) environment))))))))
-    (funcall emitter environment)))
+    ;; Leave the preheader open until the body has requested its locals.
+    (prog1 (funcall emitter environment)
+      (let ((miriclj.hir::*hir-block* entry)) (jump-values block values)))))
 
 (defun lower-let (form args environment tail loop-p)
   (check-arity form args 1 nil)
@@ -1077,18 +1093,44 @@
           (clj-boolean (lower-boolean (lower-test (first arguments))))
           (otherwise (funcall fallback))))))
 
+(defun exact-call-worker (callable arity)
+  ;; Only the fixed table of this particular closure is immutable. A raw
+  ;; function still goes through its own checked entry, including generics.
+  (cond ((functionp callable) callable)
+        ((clj-function-p callable) (cdr (assoc arity (clj-function-fixed callable))))))
+
+(defun lower-loop-call (callable arguments ordinary)
+  (let* ((owner (gensym)) (worker (gensym))
+         (locals (funcall *bind-loop-call* owner worker)))
+    (unless locals (return-from lower-loop-call (funcall ordinary)))
+    ;; Remember only the first target. A failed selection disables the
+    ;; site without retaining a collection or a variadic closure.
+    (flet ((initialize ()
+             (let ((entry (named-hir 'exact-call-worker callable (constant-hir (length arguments)))))
+               (miricl-compiler::hir-write-variable owner
+                 (miriclj.hir::conditional entry (lambda () callable) (lambda () (constant-hir t))) locals)
+               (miricl-compiler::hir-write-variable worker entry locals))))
+      (let* ((previous (miriclj.hir::hir-read-variable owner locals))
+             (selected
+               (miriclj.hir::conditional (named-hir 'eq callable previous)
+                 (lambda () (miriclj.hir::hir-read-variable worker locals))
+                 (lambda ()
+                   (miriclj.hir::conditional previous (lambda () (constant-hir nil)) #'initialize)))))
+        (miriclj.hir::conditional selected
+          (lambda () (miriclj.hir::invoke selected arguments)) ordinary)))))
+
 (defun lower-invocation (items op environment)
   (multiple-value-bind (slot index direct worker core inline)
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
-    (let ((callable (lower-named-operator (car items) environment slot index worker))
-          (arguments (exprs (cdr items) environment)))
+    (let* ((callable (lower-named-operator (car items) environment slot index worker))
+           (arguments (exprs (cdr items) environment))
+           (invoker (nth (length arguments)
+                         '(invoke-value-0 invoke-value-1 invoke-value-2
+                           invoke-value-3 invoke-value-4 invoke-value-5
+                           invoke-value-6 invoke-value-7 invoke-value-8))))
       (flet ((ordinary ()
-               (let ((invoker (nth (length arguments)
-                                   '(invoke-value-0 invoke-value-1 invoke-value-2
-                                     invoke-value-3 invoke-value-4 invoke-value-5
-                                     invoke-value-6 invoke-value-7 invoke-value-8))))
-                 (apply #'named-hir (or invoker 'invoke-value) callable arguments)))
+               (apply #'named-hir (or invoker 'invoke-value) callable arguments))
              (positional ()
                (if (or (integerp worker) (eq worker t)) (constant-hir worker)
                    (miriclj.hir::call-named worker arguments))))
@@ -1102,6 +1144,8 @@
                (miriclj.hir::conditional
                 (named-hir 'eq callable (miriclj.hir::hir-read-variable core nil))
                 #'positional #'ordinary))
+              ((and invoker *bind-loop-call* (not *debug-region*))
+               (lower-loop-call callable arguments #'ordinary))
               (t (ordinary)))))))
 
 (defun lower-storage-reduce (form args environment tail)

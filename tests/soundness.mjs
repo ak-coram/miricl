@@ -160,25 +160,26 @@ try {
       {
         const fixture = lispFunction(generated, "#'soundness-dispatch-working-set::deferred-read-fixture");
         const values = list => generated.javascript.list(list, value => value);
-        const [generic, methodFunction, left, right] = values(generated.vm['native-call0'](fixture));
         // Change just the packet-adapter hint on this method's lexical body.
-        // Both positional calls must still supply the context captured by NEXT.
-        const body = coreFields(methodFunction, generated).values[8];
-        const checkNext = () => {
-          for (const invoke of ['native-call2', 'native-tail-call2']) {
-            const next = generated.vm[invoke](generic, left, right);
-            const result = values(generated.vm['native-call'](null, next, null));
-            assert.equal(result.length, 2);
-            assert.equal(result[0], left);
-            assert.equal(result[1], right);
-          }
-        };
-        checkNext();
-        try {
-          generated.vm['native-set-argument-usage'](body, 0);
+        // Both positional widths must supply the context and original arguments.
+        for (const wide of [null, generated.javascript.true]) {
+          const [generic, methodFunction, ...args] = values(generated.vm['native-call1'](fixture, wide));
+          const body = coreFields(methodFunction, generated).values[8];
+          const checkNext = () => {
+            for (const invoke of ['native-call', 'native-tail-call']) {
+              const next = generated.vm[invoke + args.length](generic, ...args);
+              const result = values(generated.vm['native-call'](null, next, null));
+              assert.equal(result.length, args.length);
+              args.forEach((value, i) => assert.equal(result[i], value));
+            }
+          };
           checkNext();
-        } finally {generated.vm['native-set-argument-usage'](body, 7);}
-        checkNext();
+          try {
+            generated.vm['native-set-argument-usage'](body, 0);
+            checkNext();
+          } finally {generated.vm['native-set-argument-usage'](body, (1 << (args.length + 1)) - 1);}
+          checkNext();
+        }
       }
       await generated.mountFile('/soundness-dispatch-scan.lisp',
         await fs.readFile(new URL('./soundness-dispatch-scan.lisp', import.meta.url), 'utf8'));
@@ -1372,7 +1373,7 @@ try {
     () => vm.vm['native-set-list-path'](null, null, 2),
   ]) rejectPacketOperation(operation);
   const integerOne = vm.vm['native-int64'](1n);
-  for (const name of ['1+', '1-']) {
+  for (const name of ['1+', '1-', 'fboundp', 'boundp', 'special-operator-p']) {
     const code = canonicalCode(name);
     for (const invalid of [foreign, packets.empty()])
       rejectPacketOperation(() => vm.vm['native-standard-call1'](code, invalid));
@@ -2472,14 +2473,14 @@ try {
   let entryHook;
   vm.javascript.imports['soundness-entry'] = {service() { entryHook(); }};
   evaluate('(js:define-import soundness-entry-service ("soundness-entry" "service") () :void) (values)');
-  const acrossEntryInterrupt = (service, call, second) => {
+  const acrossEntryInterrupt = (service, call, ...more) => {
+    const services = [service, ...more];
     let deliveries = 0;
-    entryHook = () => { (++deliveries === 1 ? service : second)(); };
+    entryHook = () => { services[deliveries++](); };
     evaluate(`(let* ((primitive (symbol-function (compiler-primitive 10 1 "%%THREAD")))
                      (thread (funcall primitive 0 nil nil)))
       (funcall primitive 16 nil nil)
-      (funcall primitive 12 thread #'soundness-entry-service)
-      ${second ? "(funcall primitive 12 thread #'soundness-entry-service)" : ""}
+      (dotimes (i ${services.length}) (funcall primitive 12 thread #'soundness-entry-service))
       (funcall primitive 13 0 nil)
       (values))`);
     assert.equal(deliveries, 0);
@@ -2488,7 +2489,7 @@ try {
     vm.vm['thread-active'].value = 1;
     try {
       const result = call();
-      assert.equal(deliveries, second ? 2 : 1, 'The call delivers its pending interrupts.');
+      assert.equal(deliveries, services.length, 'The call delivers its pending interrupts.');
       return result;
     } finally {
       vm.vm['thread-active'].value = 0;
@@ -2719,7 +2720,11 @@ try {
     assert.equal(lookup(lookupName), lookupFunctions[0]);
     installLookup(lookupName, lookupFunctions[1]);
     assert.equal(lookup(lookupName), lookupFunctions[1], 'A warmed name observes replacement.');
-    vm.vm['native-call1'](lookupUnset, lookupName);
+    const fboundpCode = canonicalCode('fboundp');
+    const bound = () => vm.vm['native-standard-call1'](fboundpCode, lookupName);
+    assert.notEqual(bound(), null);
+    assert.equal(acrossEntryInterrupt(() => {}, bound, () => vm.vm['native-call1'](lookupUnset, lookupName)),
+      null, 'FBOUNDP observes unbinding at the application checkpoint.');
     rejectPacketOperation(() => lookup(lookupName));
     installLookup(lookupName, lookupFunctions[0]);
     assert.equal(lookup(lookupName), lookupFunctions[0]);
@@ -3244,6 +3249,26 @@ try {
           () => result(copied), () => vm.vm['native-set-argument-usage'](copied, 1)), elements[0]);
       } finally {vm.vm['native-set-argument-usage'](copied, 0);}
     }
+    // APPLY reads the live list after its entry interrupt. The callee's
+    // interrupt can change its usage mask but cannot replace a captured slot.
+    const apply = packetFunction("#'apply");
+    const tail = vm.vm['native-list2'](elements[0], null);
+    const spread = () => exact(apply, copied, tail, 1);
+    const replace = value => vm.vm['native-set-list-path'](value, tail, 2);
+    assert.equal(spread(), null);
+    try {
+      assert.equal(acrossEntryInterrupt(() => replace(null), spread, () => replace(heldPair), () => {
+        replace(elements[0]);
+        vm.vm['native-set-argument-usage'](copied, 1);
+      }), heldPair);
+      assert.equal(spread(), elements[0]);
+      // The second argument is ignored even with this mask. Validate its CAR.
+      const last = vm.vm['native-cons'](packets.empty(), null);
+      const prefixed = () => vm.vm['native-ieee3'](apply, copied, heldPair, last, 1);
+      rejectPacketOperation(prefixed);
+      vm.vm['native-set-list-path'](null, last, 2);
+      assert.equal(prefixed(), heldPair);
+    } finally {vm.vm['native-set-argument-usage'](copied, 0);}
     for (const call of [...nativePacketCalls, (fn, packet) => ieee(fn, packet, 0, 1),
       (fn, packet) => vm.javascript.link(0, ieee(fn, packet, 0, 0))]) {
       checkScalarResult(call(scalarWorkers[0], packets.empty()));

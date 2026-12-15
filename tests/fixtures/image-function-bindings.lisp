@@ -55,4 +55,33 @@
          (eq :test (funcall (fdefinition '(setf aref)) :test (make-array 1) 0)))))
 
 (assert (check-image-function-bindings))
+
+(defclass image-binding-box () ((payload :initarg :payload)))
+(defvar *image-slot-observer* nil)
+
+(defun check-image-construction (&optional observer)
+  (dotimes (i 8 t)
+    (let* ((*image-slot-observer* nil)
+           (box (make-instance 'image-binding-box :payload i)))
+      ;; Observe construction before SLOT-VALUE can call any reader itself.
+      (assert (eq *image-slot-observer* observer))
+      (assert (= i (slot-value box 'payload))))))
+
+(defun install-image-slot-observer (observer)
+  (check-image-construction)
+  (ecase observer
+    (:effective
+     (defmethod miricl-mop:compute-effective-method :around
+         ((gf (eql #'miricl-mop:class-slots)) combination methods)
+       (declare (ignore combination methods))
+       (list 'progn '(setq *image-slot-observer* :effective) (call-next-method))))
+    (:discriminator
+     (let ((original (miricl-mop:compute-discriminating-function #'miricl-mop:class-slots)))
+       (miricl-mop:set-funcallable-instance-function
+        #'miricl-mop:class-slots
+        (lambda (class)
+          (setq *image-slot-observer* :discriminator)
+          (funcall original (list class)))))))
+  (check-image-construction observer))
+
 (values)

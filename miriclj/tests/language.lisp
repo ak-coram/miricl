@@ -114,6 +114,16 @@
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
             (#'current-op (do (def current-op dec) 4))" "3")
+    ;; Reuse the same operator twice, then change its root during the
+    ;; operand. The next call sees another capture, then a map, then the original.
+    (check "(let [capture (fn [tag] (fn [x] [tag x]))
+                  a (capture :a) roots [a (capture :b) {4 :map} a a] calls (atom 0)]
+              (def current-op a)
+              (loop [i 0 out []]
+                (if (= i 5) out
+                  (let [v (current-op (do (def current-op (roots i)) (swap! calls inc)))]
+                    (recur (inc i) (conj out v))))))"
+           "[[:a 1] [:a 2] [:b 3] :map [:a 5]]")
     ;; An ordinary read compiled before a Var becomes dynamic keeps reading
     ;; its root. Newly compiled code and deref observe the active binding.
     (check "(def raw 1)

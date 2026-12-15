@@ -413,12 +413,15 @@ validation. Private calls may omit its transport while retaining observable
 evaluation. Unused worker slots and padding receive NIL.
 
 Binders snapshot mutable packets before defaults or callbacks. Shared
-lists and Lisp vectors keep their identity. A list APPLY checks all
-elements and rejects dotted or cyclic input with the original list in
-the error. The shared-list route observes the current spine after entry,
-and a short list can supply indexed arguments to an ordinary boxed native
-entry. Where a binder retains a shared spine, arity, presence and positional
-reads observe it afresh after callbacks and initializers. REST materializes
+lists and Lisp vectors keep their identity. APPLY rejects dotted or
+cyclic input with the original list in the error. Packet-based APPLY
+checks every element and snapshots the arguments before the callee
+checkpoint. Up to four arguments can stay in locals when no service
+intervenes.
+The shared-list route reads the live spine after that checkpoint and can
+supply indexed arguments to an ordinary boxed native entry. Where a binder
+retains a shared spine, arity, presence and positional reads observe it
+afresh after callbacks and initializers. REST materializes
 the supplied suffix where required. A wide tail call can forward an
 exact-arity private snapshot when every argument provably comes from its
 corresponding position. Shared containers require a packet built from
@@ -1179,8 +1182,11 @@ continuations only for checked rows. Short variable calls also need the
 actual count and keys checked against the generic function and applicable
 methods. Standard adapters can consume a packet. Custom effective methods receive
 the public list. Positional bodies can share literal defaults and bindings
-between public and selected calls. The narrow convention reserves a slot
-for lexical context. More complex lambda lists use ordinary binders.
+between public and selected calls. Fixed native methods take the lexical
+context in the first slot. After the live method lookup, up to fifteen
+arguments can follow it directly from the checked packet. If the entry
+checkpoint can run Lisp, ordinary application takes a snapshot first.
+More complex lambda lists use ordinary binders.
 Context omission needs [[*Executable permissions][proof for the actual entry and count]].
 
 A generic tail call with up to four arguments in a private packet
@@ -1222,6 +1228,14 @@ once and a miss continues with the same effective arguments. Each instance
 gets private storage. Method-specific keywords or larger arguments use
 ordinary construction. Inherited methods and class slots can still use
 planned allocation with live initialization.
+
+The runtime retains the standard Lisp bodies for computing applicable
+methods, effective methods and discriminating functions outside the saved
+graph. On restore it rebuilds them against validated symbol tables.
+After a restore or protocol change, direct construction requires each
+of these generics to have only its standard primary and all participating
+generics to use the implicit discriminator. Failure selects ordinary
+dispatch. This local check leaves general cache restrictions in force.
 
 Direct filling requires standard INITIALIZE-INSTANCE and SHARED-INITIALIZE
 primaries and verified live protocols, method bodies and layout.

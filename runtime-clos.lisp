@@ -126,9 +126,36 @@
 
 (setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
 
-(assert (<= (length *clos-primitives*) (- 2147483640 +clos-primitive-base+)))
-
 (defun clos-primitive-op (name) (position name *clos-primitives*))
+
+;; Use the same names as the dispatch invalidation guards. These operations
+;; execute the library's original Lisp definitions. Keep their IDs out of
+;; the private symbol bank and the fixed primitive workers.
+(defvar *dispatch-protocol-binding-names*) ; runtime-generic-functions.lisp
+
+(defun standard-dispatch-operation (name)
+  (+ (length *clos-primitives*) (position name *dispatch-protocol-binding-names*)))
+
+(defun standard-dispatch-definition-p (form)
+  (and (consp form) (eq (car form) 'defun)
+       (member (second form) *dispatch-protocol-binding-names*)))
+
+(defun standard-dispatch-programs (library)
+  ;; The same required parameters and implicit DEFUN block as $CLOSURE.
+  ;; Keep the normal private calls, including native %COMPUTE-APPLICABLE
+  ;; when the compiler payload has installed its shared runtime functions.
+  (let ((forms (remove-if-not #'standard-dispatch-definition-p library)))
+    (assert (equal (mapcar #'second forms) *dispatch-protocol-binding-names*))
+    (assert (<= (+ (length *clos-primitives*) (length forms)) (- 2147483640 +clos-primitive-base+)))
+    (loop for (nil name params . body) in forms
+          do (assert (and (every #'symbolp params)
+                          (not (intersection params lambda-list-keywords))
+                          (not (stringp (first body)))
+                          (not (and (consp (first body)) (eq (caar body) 'declare)))))
+          collect (list params `(block ,name ,@body)))))
+
+(defvar *standard-dispatch-bytes*)
+(defvar *packed-standard-dispatch*)
 
 (defvar *native-compiler-image* nil)
 (defvar *compile-evaluations-default* nil)
@@ -1623,6 +1650,16 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (then (call $class-subclassp (local.get $a) (local.get $b)))
         (else (call $clos-typep (local.get $a) (local.get $b)))))
       (call $clear-values) (return (call $bool (local.get $start)))))
+  ;; APPLY already owns the checkpoint, dynamic boundary and frame. No
+  ;; field of the supplied builtin provides a body or lexical environment.
+  #@(if (i32.lt_u (local.tee $index (i32.sub (local.get $op) (i32.const ,(length *clos-primitives*))))
+                  (i32.const ,(length *dispatch-protocol-binding-names*)))
+    (then
+      (local.set $a (array.get $objects (global.get $standard-dispatch-programs) (local.get $index)))
+      ,(wat-fail-when #@(ref.is_null (local.get $a)) :malformed-form)
+      ,(if *source-bootstrap-p*
+           '(return_call $apply-source (local.get $a) (local.get $args))
+           (wat-fail :malformed-form))))
   #@(if (i32.ge_u (local.get $op) (i32.const ,(clos-primitive-op '%%list-copy)))
     (then (return (call $list-primitive (local.get $op) (local.get $args)))))
   #@(local.set $a (call $car (local.get $args)))
@@ -2182,9 +2219,51 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global.set $clos-library-symbols (call $bootstrap-private-symbols
     (local.get $names) (i32.const ,(length *clos-library-symbols*)))))
 
+(define-runtime-function $initialize-standard-dispatch () ()
+  (:locals ($index i32) ($program :nullable-object) ($cursor i32) ($limit i32) ($saved (ref $bootstrap-names)))
+  ;; Decode only at startup or when a validated core replaces the symbol
+  ;; roots. This segment survives every save. The closures are never roots.
+  #@(local.set $cursor (global.get $cursor))
+  #@(local.set $limit (global.get $limit))
+  #@(global.set $limit (i32.const ,(length *standard-dispatch-bytes*)))
+  ;; A direct core reinstallation may still have live request bytes.
+  #@(global.set $cursor (i32.const 0))
+  #@(call $reserve (global.get $limit))
+  #@(local.set $saved (array.new_default $bootstrap-names (global.get $limit)))
+  #@(loop $save
+    (array.set $bootstrap-names (local.get $saved) (local.get $index) (i32.load8_u (local.get $index)))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (br_if $save (i32.lt_u (local.get $index) (global.get $limit))))
+  #@(local.set $index (i32.const 0))
+  #@(call $unpack-library-bytes
+    (array.new_data $bootstrap-bytes $standard-dispatch-data (i32.const 0)
+      (i32.const ,(length *packed-standard-dispatch*)))
+    (global.get $limit))
+  #@(call $prepare-library-reader)
+  #@(loop $next
+    (local.set $program (call $read-library-literal))
+    (array.set $objects (global.get $standard-dispatch-programs) (local.get $index)
+      (call $node (i32.const 8) (i32.const 0)
+        (call $car (local.get $program)) (call $cdr (local.get $program)) (ref.null eq)))
+    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+    (br_if $next (i32.lt_u (local.get $index) (i32.const ,(length *dispatch-protocol-binding-names*)))))
+  (wat-fail-when #@(i32.ne (global.get $cursor) (global.get $limit)) :malformed-form)
+  #@(call $reset-library-reader)
+  #@(global.set $cursor (i32.const 0))
+  #@(call $copy-to-cursor (local.get $saved) (i32.const 0) (global.get $limit))
+  #@(global.set $cursor (local.get $cursor))
+  #@(global.set $limit (local.get $limit)))
+
 (define-runtime-function $initialize-clos () ()
   (:locals ($forms :nullable-object) ($scan :nullable-object))
   #@(call $initialize-clos-symbols)
+  #@(call $initialize-standard-dispatch)
+  ;; %PROMOTE captures the ordinary binding before installing each GF.
+  (runtime-wat-forms
+    (loop for name in *dispatch-protocol-binding-names* collect
+      `(drop (call $set-fdefinition ,(clos-library-reference name)
+        (call $node (i32.const 8) (i32.const ,(+ +clos-primitive-base+ (standard-dispatch-operation name)))
+          (ref.null eq) (ref.null eq) (ref.null eq))))))
   #@(call $reset-library-reader)
   #@(global.set $cursor (i32.const 0))
   #@(global.set $limit (i32.const ,(length (clos-library-bytes))))
@@ -2207,6 +2286,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $clear-values))
 
 (define-runtime-section clos-runtime-wat ()
+  #@(data $standard-dispatch-data ,(runtime-library-data *packed-standard-dispatch*))
+  #@(global $standard-dispatch-programs (ref $objects)
+    (array.new_default $objects (i32.const ,(length *dispatch-protocol-binding-names*))))
+  ($initialize-standard-dispatch)
   #@(global $library-string-offsets (mut (ref $digits)) (array.new_default $digits (i32.const 0)))
   #@(global $library-string-count (mut i32) (i32.const 0))
   #@(global $library-subform-offsets (mut (ref $digits)) (array.new_default $digits (i32.const 0)))
