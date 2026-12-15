@@ -462,16 +462,24 @@
         (then (return (local.get $name))))))
   #@(call $fdefinition (local.get $name)))
 
+;; A literal or global compound function name must still be a proper
+;; (SETF symbol) pair now. Read its current binding after validating both
+;; cells. Keep NIL a valid symbol and avoid retaining any name or target.
+(define-runtime-function $setf-name-binding (($name :nullable-object)) (:nullable-object)
+  (:locals ($symbol :nullable-object))
+  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
+  #@(call $symbol-index-get (global.get $setf-bindings)
+    (if (result i32) (ref.is_null (local.get $symbol)) (then (i32.const 0))
+      (else (struct.get $obj $n (ref.cast (ref $obj) (local.get $symbol)))))))
+
 (define-runtime-function $function-binding (($name :nullable-object)) (:nullable-object)
-  (:locals ($setf i32) ($table (ref $symbol-index)) ($id i32))
+  #@(if (ref.test (ref $cons) (local.get $name))
+    (then (return_call $setf-name-binding (local.get $name))))
   #@(if (i32.eqz (call $symbolp (local.get $name)))
-      (then (local.set $name (call $function-name-symbol (local.get $name))) (local.set $setf (i32.const 1))))
-  ;; SYMBOLP or FUNCTION-NAME-SYMBOL has already admitted this symbol.
-  #@(local.set $id (if (result i32) (ref.is_null (local.get $name))
-    (then (i32.const 0)) (else (struct.get $obj $n (ref.cast (ref $obj) (local.get $name))))))
-  #@(local.set $table (if (result (ref $symbol-index)) (local.get $setf)
-    (then (global.get $setf-bindings)) (else (global.get $function-bindings))))
-  #@(call $symbol-index-get (local.get $table) (local.get $id)))
+    (then (drop (call $function-name-symbol (local.get $name)))))
+  #@(call $symbol-index-get (global.get $function-bindings)
+    (if (result i32) (ref.is_null (local.get $name)) (then (i32.const 0))
+      (else (struct.get $obj $n (ref.cast (ref $obj) (local.get $name)))))))
 
 (define-runtime-function $fdefinition (($name :nullable-object)) (:nullable-object)
   (:locals ($symbol (ref $obj)) ($value :nullable-object))
@@ -885,7 +893,8 @@
   ($float-trapped) ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($wrapper-source-function) ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
-  ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
+  ($setf-name-binding) ($function-binding) ($fdefinition) ($canonical-builtin-function)
+  ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
   ($symbol-fboundp)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)

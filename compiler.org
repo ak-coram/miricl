@@ -878,18 +878,19 @@ SVREF, AREF and ROW-MAJOR-AREF check physical layout, identity word and
 the full index before narrowing. General slots require valid Lisp values.
 Packed slots require kind-specific conversion and stores within logical
 range. BIT requires bit storage and SBIT also requires simplicity.
-Two- and three-axis calls share position calculation with
-ARRAY-ROW-MAJOR-INDEX and ARRAY-IN-BOUNDS-P. The latter checks all index
-types even when one axis is out of bounds. Other ranks and nonscalar
-integers use the general worker.
+Two- and three-axis calls share a checked row-major position and logical
+extent with ARRAY-ROW-MAJOR-INDEX and ARRAY-IN-BOUNDS-P. A negative
+bounds result requires integer subscripts on every axis. The general
+path validates integer storage before entering the Lisp kernel.
 
-Fixed operations check the selected callable and live storage at the
-operation. A discarded setter result can leave an integer unboxed.
-Checked packed reads can yield scalar snapshots, including floats or
-signed i64 integers. Larger integers retain bignum handling. A short
-rank-one probe covers owned storage and one displacement. Other views
-use full resolution. A failed operation probe uses the evaluated
-arguments in ordinary framed application.
+Fixed calls check the selected callable and live storage at the
+operation. The short probe checks the full extent of owned storage or
+the selected slot through one displacement. Further links use full
+resolution. If a service can intervene before the access, ordinary
+framed application rechecks the evaluated operands against the live
+array. A discarded setter result can leave an integer unboxed. Checked
+packed reads can yield scalar snapshots, including floats or signed
+i64 integers. Larger integers retain bignum handling.
 
 Invariant flat vectors in loops can supply a typed owner and physical
 extent through a nonsignaling entry probe. Each use still checks live

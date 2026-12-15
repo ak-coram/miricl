@@ -1554,12 +1554,13 @@ try {
       assert.equal(scalarRead(scalarArray, rank1Index), scalarOriginal);
     }
   }
+  const adjustableBitSource = "(make-array 3 :element-type 'bit :adjustable t :fill-pointer 0 :initial-contents '(0 1 0))";
   const rank1Fixtures = [
     ["(make-array 3 :element-type 'fixnum :adjustable t :fill-pointer 0 :initial-contents '(0 -9223372036854775808 2))", '-9223372036854775808', '9223372036854775807'],
     ["(make-array 3 :element-type 'double-float :adjustable t :fill-pointer 0 :initial-contents '(0d0 -0d0 2d0))", '-0d0', '1.25d0'],
     ["(make-array 3 :adjustable t :fill-pointer 0 :initial-contents '(a b c))", "'b", "'(new value)"],
     ["(make-array 3 :element-type 'character :adjustable t :fill-pointer 0 :initial-contents \"abc\")", '#\\b', '#\\z'],
-    ["(make-array 3 :element-type 'bit :adjustable t :fill-pointer 0 :initial-contents '(0 1 0))", '1', '0'],
+    [adjustableBitSource, '1', '0'],
     ['(copy-seq "abc")', '#\\b', '#\\z'],
     ["(make-string 3 :initial-element (code-char 955))", '(code-char 955)', '(code-char 956)'],
     ['(copy-seq #*010)', '1', '0'],
@@ -1666,6 +1667,26 @@ try {
   const rank1Type = vm.vm['core-object-type'](rank1Numeric);
   const rank1Reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${rank1Type}:`));
   const rank1Private = packedBlocks(rank1FlatBits);
+  {
+    const write = vm.vm['native-row-major-set-inline'];
+    const read = vm.vm['native-row-major-ref-inline'];
+    const sbit = vm.vm['native-sbit-ref-inline'];
+    for (const access of [sbit, read, (array, index) => write(0, array, index)]) {
+      for (const invalid of [foreign, rank1Private]) {
+        rejectPacketOperation(() => access(invalid, rank1Index));
+        rejectPacketOperation(() => access(rank1FlatBits, invalid));
+      }
+      rejectPacketOperation(() => access(rank1BrokenBits, rank1Index));
+    }
+    for (const invalid of [foreign, rank1Private]) {
+      rejectPacketOperation(() => write(invalid, rank1FlatBits, rank1Index));
+    }
+    assert.equal(vm.javascript.integer(sbit(rank1FlatBits, rank1Index)), 1n);
+    assert.equal(vm.javascript.integer(write(0, rank1FlatBits, rank1Index)), 0n);
+    assert.equal(vm.javascript.integer(read(rank1FlatBits, rank1Index)), 0n);
+    assert.equal(vm.javascript.integer(write(1, rank1FlatBits, rank1Index)), 1n);
+    assert.equal(vm.javascript.integer(sbit(rank1FlatBits, rank1Index)), 1n);
+  }
   {
     const map = vm.vm['native-packed-map4'];
     const type = rank1Value("'(vector (unsigned-byte 8))");
@@ -3971,6 +3992,16 @@ try {
   };
   rejectBitOperands(wrongSign);
   rejectBitOperands(malformedInteger);
+  {
+    const bits = rank1Value(adjustableBitSource);
+    const bitCode = canonicalCode('bit');
+    const write = packetFunction("(fdefinition '(setf bit))");
+    for (const invalid of [wrongSign, malformedInteger, rank1Private]) {
+      rejectPacketOperation(() => callStandard2(bitCode, bits, invalid));
+      rejectPacketOperation(() => vm.vm['native-call3'](write, freshZero, bits, invalid));
+      rank1Equal(callStandard2(bitCode, bits, boxedOne), freshOne);
+    }
+  }
   const byteCode = canonicalCode('byte');
   const rejectByteCount = invalid => {
     for (const apply of [callStandard2, wordField]) {
