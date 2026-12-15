@@ -348,6 +348,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-i31-range" (:i64 :i32 :object :i64 :i32 :object :object :i32 :i32 :i32 :i32)
                         (:i32 :i32 :i32))
     ("native-float-flow" (:i32 :i32 :i64 :i32 :object :i64 :i32 :object) (:i64 :i32 :object))
+    ("native-float-range" (:i32 :i32 :object :i64 :i32 :object :object :i32 :i64 :i64)
+                          (:i64 :i32 :object))
     ("native-aref-float-snapshot" (:object :object :i64 :i32 :i32) (:i64 :i32 :object))
     ("native-integer-flow-box" (:i64 :i32 :object) :object)
     ("native-set-aref-int64" (:object :i64 :object :object) nil)
@@ -11332,7 +11334,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun native-loop-flow-step (ops i &optional floatp)
   ;; Match both evaluated operands and the complete result packet at a
-  ;; checked addition or subtraction. A literal can occur on either side.
+  ;; checked binary operation. A literal can occur on either side.
   (when (and (>= i (if floatp 8 7)) (< (+ i 3) (length ops)))
     (labels ((code (at) (native-op-code (aref ops (+ i at))))
              (arg (at) (native-op-argument (aref ops (+ i at))))
@@ -11354,8 +11356,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (when (and left right (= (code id) #x41)
                    (if floatp
                        (and (= (code -7) #x41) (member (arg -7) '(3 4)) (member (arg id) '(0 1 2 4 5 6))
-                            (every (lambda (item) (or (integerp item) (eq (first item) :packet)))
-                                   (list left right)))
+                            ;; A precision hint alone cannot make integer
+                            ;; arithmetic floating point. Require a real
+                            ;; float input on at least one side.
+                            (every (lambda (item) (or (integerp item) (member (first item) '(:packet :object))))
+                                   (list left right))
+                            (some (lambda (item) (or (integerp item) (eq (first item) :packet)))
+                                  (list left right)))
                        (member (arg id) '(0 1 4 5)))
                    (= (code 1) #x21) (= (code 2) #x21) (= (code 3) #x21))
           (list (aref ops (+ i id)) (if floatp :float-step :flow-step) (list left right)
@@ -11420,14 +11427,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (wasm-local credit)
     (dolist (byte '(#x23 0 #x57 #x71 #x0d 0)) (wasm-byte byte))
     (dolist (operand operands)
-      (unless (integerp operand)
-        (wasm-local (third operand)) (wasm-byte #x45)
-        (wasm-byte #x0d) (wasm-u32 0)))
-    (dolist (operand operands)
-      (if (integerp operand)
-          (progn (wasm-byte #x42) (wasm-s64 operand))
-          (wasm-local (second operand)))
-      (wasm-byte #xbf))
+      (cond ((integerp operand)
+             (wasm-byte #x42) (wasm-s64 operand) (wasm-byte #xbf))
+            ((eq (first operand) :packet)
+             (wasm-local (third operand)) (wasm-byte #x45)
+             (wasm-byte #x0d) (wasm-u32 0)
+             (wasm-local (second operand)) (wasm-byte #xbf))
+            (t
+             ;; Check the evaluated object itself. Round the integer to
+             ;; the float's precision *before* performing the operation.
+             (wasm-local (second operand)) (wasm-gc #x1a) (wasm-gc #x14 #x6c)
+             (wasm-byte #x45) (wasm-byte #x0d) (wasm-u32 0)
+             (wasm-local (second operand)) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+             (if (= precision 3) (progn (wasm-byte #xb2) (wasm-byte #xbb)) (wasm-byte #xb7)))))
     (wasm-byte (+ #xa0 (logand opcode 3)))
     (when (= precision 3) (wasm-byte #xb6) (wasm-byte #xbb))
     (wasm-byte #xbd)
@@ -11449,12 +11461,132 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (dolist (byte '(#x23 1 #xad #x7d #x21)) (wasm-byte byte)) (wasm-u32 credit)
     (wasm-byte #x21) (wasm-u32 bits)
     ;; A checked input packet already contains status 1 and a null object.
-    (unless (find-if (lambda (arg) (and (consp arg) (= status (third arg)))) operands)
+    (unless (find-if (lambda (arg) (and (consp arg) (eql status (third arg)))) operands)
       (wasm-integer 1) (wasm-byte #x21) (wasm-u32 status))
-    (unless (find-if (lambda (arg) (and (consp arg) (= object (fourth arg)))) operands)
+    (unless (find-if (lambda (arg) (and (consp arg) (eql object (fourth arg)))) operands)
       (wasm-null) (wasm-byte #x21) (wasm-u32 object))
     (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
     (wasm-append body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
+
+(defun native-loop-float-range (ops begin)
+  ;; Audit the entire loop. Admit one accumulator and an unbranched
+  ;; term, starting at an induction mirror or a checked array snapshot.
+  ;; Up to two literal transforms feed the update in source order.
+  (let ((i begin) index limit guarded mirror copies changed array packet snapshot
+        precision source literals (mode 0))
+    (labels ((need (test) (unless test (return-from native-loop-float-range nil)))
+             (peek (&optional (n 0))
+               (need (< (+ i n) (length ops)))
+               (native-op-code (aref ops (+ i n))))
+             (take (code &optional (match nil supplied))
+               (need (= (peek) code))
+               (let ((x (native-op-argument (aref ops i))))
+                 (incf i)
+                 (when supplied (need (eql match x))) x))
+             (call (name)
+               (need (equal name (first (native-import-at (take #x10))))))
+             (fallback ()
+               ;; The grant excludes the sentinel. Walk to the matching END
+               ;; regardless of inlining in the unreachable ELSE arm.
+               (take #x05)
+               (let ((depth 1))
+                 (dotimes (trial 48 (need nil))
+                   (case (peek)
+                     ((#x02 #x04) (incf depth))
+                     ((#x03 #x1f) (need nil))
+                     (#x0b (decf depth)))
+                   (incf i)
+                   (when (zerop depth) (return)))))
+             (resolve (id) (or (cdr (assoc id copies)) id))
+             (transfer ()
+               (when (and (= #x20 (peek)) (= #x21 (peek 1)))
+                 (let ((from (resolve (take #x20))) (to (take #x21)))
+                   (push to changed) (push (cons to from) copies))))
+             (only-source (id)
+               (let ((original (resolve id)))
+                 (need (or (null source) (eql source original)))
+                 (setq source original)))
+             (result (object status bits kind)
+               (need (and (member kind '(3 4)) (or (null precision) (= precision kind))))
+               (setq precision kind packet (list :packet bits status object))))
+      (take #x03 #x40) (peek)
+      (let ((site (aref ops i)))
+        (transfer) (transfer)
+        (setq index (take #x20))
+        (cond ((= #x41 (peek))
+               (setq guarded t limit index)
+               (take #x41 -2147483648) (take #x47) (take #x04 #x7f)
+               (setq index (take #x20)) (take #x20 limit) (take #x48)
+               (fallback) (take #x45))
+              (t (setq limit (take #x20)) (take #x4e)))
+        (take #x0d 1)
+        (when (= (peek) #x20)
+          (setq array (take #x20))
+          (only-source (take #x20)) (take #x42 0) (take #x41 0)
+          (setq precision (take #x41))
+          (call "native-aref-float-snapshot")
+          (result (take #x21) (take #x21) (take #x21) precision)
+          (setq snapshot (third packet)))
+        (loop for shift from 5 by 3 do
+          (need (and (<= shift 11) (= (peek 8) #x10)
+                     (equal (first (native-import-at (native-op-argument (aref ops (+ i 8)))))
+                            "native-float-flow")))
+          (let* ((flow (native-loop-flow-step ops (+ i 8) t))
+                 (node (fourth flow)) (args (third flow)) (prior packet))
+            (need (member (first node) '(4 5 6)))
+            (when prior (setq changed (append (cdr prior) changed)))
+            (incf i 12)
+            (result (second node) (third node) (fourth node) (fifth node))
+            (let* ((final (/= (peek) #x41))
+                   (other-left (if final (equal (first args) packet) (integerp (first args))))
+                   (other (if other-left (first args) (second args)))
+                   (term (if other-left (second args) (first args)))
+                   (reverse (if final (not other-left) other-left))
+                   (code (if reverse (first node) (- (first node) 3))))
+              (if prior (need (equal term prior))
+                  (progn (need (and (consp term) (eq (first term) :object)))
+                         (only-source (second term))))
+              (cond (final
+                     (need (equal other packet))
+                     (incf mode (ash code 2)) (return))
+                    (t (need (and (integerp other) (< shift 11)))
+                       (incf mode (ash code shift)) (push other literals))))))
+        (transfer)
+        (when guarded
+          (take #x20 limit) (take #x41 -2147483648) (take #x47) (take #x04 #x6f))
+        (call "native-poll")
+        (take #x20 index) (take #x41 1) (take #x6a) (take #x22 index)
+        (take #xfb #x1c) (take #xfb #x1b)
+        (when guarded (fallback))
+        (setq mirror (take #x21))
+        (call "native-poll") (take #x0c 0) (take #x0b)
+        (need (eql mirror source))
+        (let ((fixed (append (list index limit) (cdr packet) (and array (list array)))))
+          (need (and (not (intersection fixed changed))
+                     (= (length fixed) (length (remove-duplicates fixed)))
+                     (not (member mirror fixed))))
+          (dolist (entry copies)
+            (need (or (eql (cdr entry) mirror) (not (member (cdr entry) changed))))))
+        (incf mode (+ (if array 2 0) (- 4 precision)))
+        (list site :float-range
+              (list index limit mirror packet array mode (nreverse literals) snapshot))))))
+
+(defun emit-native-float-range (range)
+  (destructuring-bind (index limit mirror packet array mode literals snapshot) range
+    ;; A prior miss is only a cost hint. The helper checks the current
+    ;; storage independently even if another local reused this slot.
+    (wasm-local limit) (wasm-local index) (wasm-byte #x6b)
+    (wasm-integer 1) (wasm-byte #x4a)
+    (when snapshot (wasm-local snapshot) (wasm-byte #x71))
+    (wasm-byte #x04) (wasm-byte #x40)
+    (wasm-local index) (wasm-local limit) (wasm-local mirror)
+    (dolist (item (cdr packet)) (wasm-local item))
+    (if array (wasm-local array) (wasm-null))
+    (wasm-integer mode)
+    (dotimes (i 2) (wasm-byte #x42) (wasm-s64 (or (nth i literals) 0)))
+    (wasm-call "native-float-range")
+    (dolist (item (list mirror index (second packet))) (wasm-byte #x21) (wasm-u32 item))
+    (wasm-byte #x0b)))
 
 (defun native-pair-loop-polls (ops events)
   ;; Only adjacent events with straight-line private work in between.
@@ -11480,11 +11612,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (setf (second first) :paired (second second) :covered (third second) end)))))
   events)
 
-(defun native-epoch-poll-body (body ops poll local read write operations hint)
+(defun native-epoch-poll-body (body ops poll local read write operations hint &optional no-ranges)
   ;; A loop-local snapshot may hoist only immutable shape and physical extent.
   ;; Record all local writes through the matching END, including nested arms.
   (when (> local (- #xffffffff 33)) (return-from native-epoch-poll-body body))
-  (let ((scopes nil) (loops nil) (sites nil) (polls 0) (accesses 0) (bindings nil) (maps nil) (flat 0)
+  (let ((scopes nil) (loops nil) (sites nil) (polls 0) (accesses 0) (bindings nil) (maps nil)
+        (ranges nil) (candidate nil) (flat 0)
         (raw-read (native-import-position "native-aref-i31-index"))
         (checked-read (native-import-position "native-aref-checked"))
         (cons-test (native-import-position "native-consp-test"))
@@ -11492,7 +11625,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (standard (native-import-position "native-standard-call2")) (arithmetic nil)
         (ieee (native-import-position "native-ieee-binary"))
         (flow (native-import-position "native-integer-flow")) (steps nil)
-        (float-flow (native-import-position "native-float-flow")) (float-steps nil))
+        (float-flow (native-import-position "native-float-flow")) (float-steps nil) (hits 0))
     (loop for op across ops for i from 0 for code = (native-op-code op) do
       (case code
         ((#x02 #x04) (push (native-op-argument op) scopes))
@@ -11502,10 +11635,11 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (return-from native-epoch-poll-body body))
          (when *wasm-loop-call-vetoes*
            (let ((plan (native-vector-map-prefix ops i)))
-             (when plan (push plan maps))))
+             (when plan (push plan maps)))
+           (unless no-ranges (setq candidate i)))
          (when loops (setf (third (car loops)) t))
          (push (list op nil nil) loops) (push t scopes))
-        (#x0b (when (eq (pop scopes) t) (pop loops)))
+        (#x0b (when (eq (pop scopes) t) (pop loops) (setq candidate nil)))
         ((#x21 #x22)
          ;; Charge write observations only to the innermost loop. Outer
          ;; snapshots spanning an inner loop are ineligible below.
@@ -11515,8 +11649,19 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (when loops
            (let ((target (native-op-argument op)))
              (cond ((eql target poll) (push (list op nil i) sites) (incf polls))
-                   ((and (eql target float-flow) (< (length float-steps) 4))
-                    (let ((event (native-loop-flow-step ops i t))) (when event (push event float-steps))))
+                   ((and (eql target float-flow) (< hits 4))
+                    (let ((event (native-loop-flow-step ops i t)))
+                      (when event
+                        (incf hits)
+                        (let ((range (and candidate (< (length ranges) 2)
+                                          (native-loop-float-range ops candidate))))
+                          (setq candidate nil)
+                          (when range (push range ranges))
+                          ;; Keep the scalar packet path on an array miss.
+                          ;; For a grouped induction term the original mixed
+                          ;; call is smaller and runs only on the ordinary path.
+                          (when (or (not range) (fifth (third range)))
+                            (push event float-steps))))))
                    ((and (eql target flow) (< (length steps) 2))
                     (let ((event (native-loop-flow-step ops i))) (when event (push event steps))))
                    ;; Both entries have identical integer semantics. A miss
@@ -11542,7 +11687,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (push (list op (car loops) (aref ops (- i 2)) (aref ops (1- i))) sites)
                     (incf accesses))))))))
     (unless (and (plusp polls) (null scopes)) (return-from native-epoch-poll-body body))
-    (let ((cursor (native-op-start (aref ops 0))) (events (append float-steps steps arithmetic predicates pairs)))
+    (let ((cursor (native-op-start (aref ops 0))) (events (append ranges float-steps steps arithmetic predicates pairs)))
       (dolist (site sites)
         (destructuring-bind (op &optional loop vector index) site
           (cond ((null loop) (push (list op :poll vector) events))
@@ -11611,6 +11756,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                (wasm-append body cursor (native-op-start site))
                (setq cursor (native-op-end site))
                (case kind
+                 (:float-range (emit-native-float-range binding) (setq cursor (native-op-start site)))
                  (:float-step
                   (setf (gethash "p.debug" *wasm-import-counts*) t)
                   (emit-native-float-step binding index local wide-local site call body)
@@ -11638,7 +11784,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                  (:poll (emit-native-epoch-poll local)))))
            (wasm-append body cursor))
          (and pairs (+ flat-base (* 5 flat))))
-         (length float-steps))))))
+         hits)))))
 
 (defun native-epoch-poll-bodies (bodies epoch-polling)
   (when (or (not epoch-polling) *wasm-debug* *compiler-bootstrapping*
@@ -11673,6 +11819,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                               (length (first (native-result-signature function))))))
         ;; Body sharing can make more than one source own this executable.
         ;; All sources must permit a fixed call to be expanded here.
+        (when (and (>= (ash policy -4) 3) (gethash "native-float-flow" *wasm-import-counts*))
+          (pushnew :float-range (aref vetoes index)))
         (when (and required (eq (gethash source *wasm-loop-call-vetoes*) :prefer-float))
           (setf (aref required index) t))
         (when operations
@@ -11697,7 +11845,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                          (native-epoch-poll-body body ops poll (+ parameters (- offset 2) locals) read write
                            (if veto (remove-if (lambda (item) (member (second item) veto)) operations)
                                operations)
-                           (unless (eq hint :generic) hint))
+                           (unless (eq hint :generic) hint) (member :float-range veto))
                        (when (and trial
                                   (/= (or hits 0)
                                       (count-if (lambda (op)

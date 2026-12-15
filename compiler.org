@@ -384,12 +384,20 @@ tracks which value each read observes across parallel and sequential
 updates. It excludes other effects and accounts for the checkpoints
 of the selected operations.
 
-The runtime can advance such a loop by an arithmetic progression within
-the current [[*Scheduling and resumption][work allowance]]. It checks the live operands and bounds
-every partial sum by considering the first and last terms repeated for
-the entire group. Their two projected totals must fit i31. Their mean
-gives the exact result. The ordinary loop handles exits, service and
-any failed check, including a change to wider arithmetic.
+The runtime can advance a group of iterations within the current
+[[*Scheduling and resumption][work allowance]]. For an integer progression it checks the live
+operands and bounds every partial sum by considering the first and last
+terms repeated for the entire group. Their two projected totals must fit
+i31. Their mean gives the exact result.
+
+A floating-point accumulator can instead consume successive indices or
+elements of a packed numeric vector. The proof covers the complete path
+from the induction test through the update and latch. The runtime checks
+the current index, accumulator and any backing storage for the group.
+It performs every [[*Floating point][floating-point operation]] in order, rounding an integer
+operand to the selected precision before combining it with a float.
+The final iteration runs normally to establish the live exit values.
+Both forms resume the ordinary loop for service or a failed check.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.

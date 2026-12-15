@@ -6243,6 +6243,96 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(i32.const 0)
   #@(call $native-call2-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))
 
+;; Each three-bit operation selects a binary +, - or * (1 through 3).
+;; The next three codes preserve the opposite evaluation order. Only
+;; successfully checked IEEE operations can enter this bounded worker.
+(define-runtime-function $native-float-combine
+    (($op i32) ($precision i32) ($x f64) ($y f64)) (f64)
+  (:locals ($reverse i32))
+  #@(local.set $reverse (i32.gt_u (local.get $op) (i32.const 3)))
+  #@(call $float-binary
+    (i32.sub (local.get $op) (select (i32.const 4) (i32.const 1) (local.get $reverse)))
+    (local.get $precision)
+    (select (local.get $y) (local.get $x) (local.get $reverse))
+    (select (local.get $x) (local.get $y) (local.get $reverse))))
+
+(define-runtime-function $native-float-range
+    (($i i32) ($limit i32) ($mirror externref)
+     ($bits i64) ($status i32) ($object externref) ($array externref)
+     ($mode i32) ($a i64) ($b i64))
+    (i64 i32 externref)
+  (:export-raw "native-float-range")
+  (:locals ($end i32) ($n i32) ($cost i32) ($kind i32) ($format i32)
+           ($op i32) ($first i32) ($second i32) ($load i32)
+           ($data :nullable-object) ($offset i32)
+           ($sum f64) ($term f64) ($x f64) ($y f64))
+  ;; No observation on a miss. Keep the final iteration ordinary to
+  ;; refresh temporaries visible on exit. Bounds also rule out a sentinel,
+  ;; negative indices and overflow when advancing the boxed mirror.
+  #@(block $miss
+    (br_if $miss (i32.ne (local.get $status) (i32.const 1)))
+    (br_if $miss (i32.eqz (ref.is_null (local.get $object))))
+    (br_if $miss (i32.gt_u (local.get $limit) (i32.const 1073741823)))
+    (br_if $miss (i32.ge_u (local.get $i) (local.get $limit)))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $mirror)))))
+    (br_if $miss (i32.ne (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $mirror))))
+      (local.get $i)))
+    (local.set $format (i32.sub (i32.const 4) (i32.and (local.get $mode) (i32.const 1))))
+    (local.set $load (i32.and (i32.shr_u (local.get $mode) (i32.const 1)) (i32.const 1)))
+    (local.set $op (i32.and (i32.shr_u (local.get $mode) (i32.const 2)) (i32.const 7)))
+    (local.set $first (i32.and (i32.shr_u (local.get $mode) (i32.const 5)) (i32.const 7)))
+    (local.set $second (i32.shr_u (local.get $mode) (i32.const 8)))
+    (br_if $miss (i32.ge_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 6)))
+    (br_if $miss (i32.gt_u (local.get $first) (i32.const 6)))
+    (br_if $miss (i32.gt_u (local.get $second) (i32.const 6)))
+    (br_if $miss (i32.and (i32.eqz (local.get $first)) (i32.ne (local.get $second) (i32.const 0))))
+    (if (local.get $load)
+      (then
+        ;; The final logical slot proves all earlier slots during this
+        ;; grant. Each accepted view adds a nonnegative displacement.
+        (br_if $miss (i32.eqz (ref.test (ref eq) (any.convert_extern (local.get $array)))))
+        (local.set $offset (i32.sub (local.get $limit) (i32.const 1)))
+        (call $array-rank1-numeric-backing
+          (ref.cast (ref eq) (any.convert_extern (local.get $array)))
+          (i64.extend_i32_u (local.get $offset))
+          (select (i32.const 7) (i32.const 5) (i32.and (local.get $mode) (i32.const 1))))
+        (local.set $kind)
+        (local.set $offset)
+        (local.set $data)
+        (br_if $miss (ref.is_null (local.get $data)))
+        (local.set $offset (i32.sub (local.get $offset) (i32.sub (local.get $limit) (i32.const 1)))))
+      (else (br_if $miss (i32.eqz (ref.is_null (local.get $array))))))
+    ;; Charge the update, induction poll and latch, one for each additional
+    ;; arithmetic node and one for the optional checked array read.
+    (local.set $cost (i32.add (i32.add (i32.const 3) (local.get $load))
+      (i32.add (i32.ne (local.get $first) (i32.const 0)) (i32.ne (local.get $second) (i32.const 0)))))
+    (local.set $n (call $native-loop-limit
+      (i32.sub (i32.sub (local.get $limit) (local.get $i)) (i32.const 1)) (local.get $cost)))
+    (br_if $miss (i32.eqz (local.get $n)))
+    (local.set $end (i32.add (local.get $i) (local.get $n)))
+    (local.set $sum (call $checked-float (local.get $format) (f64.reinterpret_i64 (local.get $bits))))
+    (local.set $x (call $checked-float (local.get $format) (f64.reinterpret_i64 (local.get $a))))
+    (local.set $y (call $checked-float (local.get $format) (f64.reinterpret_i64 (local.get $b))))
+    (loop $next
+      (local.set $term (if (result f64) (local.get $load)
+        (then (f64.reinterpret_i64 (call $array-numeric-get (local.get $kind) (local.get $data) (i32.add (local.get $offset) (local.get $i)))))
+        (else (call $checked-float (local.get $format) (f64.convert_i32_s (local.get $i))))))
+      (if (local.get $first)
+        (then (local.set $term (call $native-float-combine
+          (local.get $first) (local.get $format) (local.get $term) (local.get $x)))))
+      (if (local.get $second)
+        (then (local.set $term (call $native-float-combine
+          (local.get $second) (local.get $format) (local.get $term) (local.get $y)))))
+      (local.set $sum (call $native-float-combine
+        (local.get $op) (local.get $format) (local.get $sum) (local.get $term)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $i) (local.get $end))))
+    (if (local.get $load) (then (call $clear-values)))
+    (call $native-work-complete (i32.mul (local.get $n) (local.get $cost)))
+    (return (i64.reinterpret_f64 (local.get $sum)) (local.get $i)
+      (extern.convert_any (ref.i31 (local.get $i)))))
+  #@(local.get $bits) #@(local.get $i) #@(local.get $mirror))
+
 (defun native-canonical-binding-identity-wat (id slot)
   (runtime-wat-sequence
     #@(local.set $binding (array.get $objects (local.get $bindings) ,id))
@@ -7223,6 +7313,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-ieee-binary) ($native-ieee-binary-ready)
   ($native-float-pair) ($native-float-flow) ($native-float-transport)
+  ($native-float-combine) ($native-float-range)
   ($native-scalar-box)
   ($native-byte-literals) ($native-word-field) ($native-literal-byte-extract)
   ($native-canonical-aref-p) ($native-check-aref-miss) ($native-primary-apply-ready)

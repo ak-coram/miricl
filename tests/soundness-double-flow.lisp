@@ -1,3 +1,23 @@
+;; A long displaced reduction rounds after each addition and rereads the
+;; live backing after ADJUST-ARRAY, including after a boxed fallback.
+(let* ((sum (miricl-compiler:compile-native
+             '(lambda (a)
+                (let ((s 0.0f0))
+                  (dotimes (i (length a) (values s i)) (incf s (aref a i)))))))
+       (n 1025)
+       (a (make-array (+ n 2) :element-type 'single-float :initial-element 0.0f0))
+       (view (make-array n :element-type 'single-float :adjustable t
+                           :displaced-to a :displaced-index-offset 2))
+       (b (make-array n :element-type 'single-float :initial-element 1.0f0)))
+  (setf (aref a 3) 16777216.0f0 (aref a 4) 1.0f0
+        (aref a 5) -16777216.0f0 (aref a (1+ n)) 5.0f0)
+  (assert (equal (multiple-value-list (funcall sum view)) '(5.0f0 1025)))
+  (assert (handler-case (progn (funcall sum (vector 1.0f0 nil 2.0f0)) nil)
+            (type-error () t)))
+  (adjust-array view n :displaced-to b :displaced-index-offset 0)
+  (assert (equal (multiple-value-list (funcall sum view)) '(1025.0f0 1025)))
+  (values))
+
 ;; Exact floating-point snapshots and the ordinary boxed continuation.
 (loop for precision in '(single-float double-float) always
   (let* ((zero (coerce 0 precision))

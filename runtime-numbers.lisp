@@ -1443,13 +1443,9 @@
         (then (return (i32.const ,(runtime-symbol-id 'floating-point-underflow)))))))))
   #@(i32.const 0))
 
-;; Reconstruct only omitted floats. Keep each boxed operand in its original
-;; type, including an integer converted to the other operand's precision.
-;; EXPT supplies its argument list instead of the intermediate factors.
-(define-runtime-function $float-op
-    (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)
-     ($a :nullable-object) ($b :nullable-object) ($args :nullable-object)) (f64)
-  (:locals ($r f64) ($type i32) ($id i32))
+;; Share the same per-operation rounding in ordinary and range arithmetic.
+(define-runtime-function $float-binary (($op i32) ($kind i32) ($x f64) ($y f64)) (f64)
+  (:locals ($r f64))
   #@(block $done
     (if (i32.eqz (local.get $op))
       (then (local.set $r (f64.add (local.get $x) (local.get $y))) (br $done)))
@@ -1460,7 +1456,16 @@
     (local.set $r (if (result f64) (i32.eq (local.get $kind) (i32.const 3))
       (then (f64.promote_f32 (f32.div (f32.demote_f64 (local.get $x)) (f32.demote_f64 (local.get $y)))))
       (else (f64.div (local.get $x) (local.get $y))))))
-  #@(local.set $r (call $checked-float (local.get $kind) (local.get $r)))
+  #@(call $checked-float (local.get $kind) (local.get $r)))
+
+;; Reconstruct only omitted floats. Keep each boxed operand in its original
+;; type, including an integer converted to the other operand's precision.
+;; EXPT supplies its argument list instead of the intermediate factors.
+(define-runtime-function $float-op
+    (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)
+     ($a :nullable-object) ($b :nullable-object) ($args :nullable-object)) (f64)
+  (:locals ($r f64) ($type i32) ($id i32))
+  #@(local.set $r (call $float-binary (local.get $op) (local.get $kind) (local.get $x) (local.get $y)))
   #@(if (local.get $ieee) (then (return (local.get $r))))
   #@(local.set $type (call $float-exception (local.get $op)
     (local.get $x) (local.get $y) (local.get $r)))
@@ -1499,7 +1504,7 @@
   ($rational)
   ($coerce-float) ($coerce-float-mode) ($coerce-float-raw)
   ($float-trap-type) ($float-error)
-  ($float-exception) ($float-op)
+  ($float-exception) ($float-binary) ($float-op)
   ($checked-float)
   ($float))
 
