@@ -355,8 +355,11 @@ at zero and increments once from the same SSA read used in the test.
 The strict test bounds the successor by the saved limit. Checked vector
 length, CHAR-CODE and INTEGER-LENGTH supply bounded limits. For other
 invariant limits, including general LENGTH, an entry test for physical
-i31 can enable a scalar comparison and increment. A miss keeps the
-ordinary operations on the original operands.
+i31 can enable a scalar comparison and increment. If the estimated
+growth fits the caller's policy, the test selects a separate small
+loop so the scalar path needs no further representation tests.
+Larger loops share a body with guarded operations. A miss keeps the
+ordinary comparison and increment on the original operands.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
@@ -583,9 +586,13 @@ extents. Private validators under a live observation remain synchronous.
 
 Structured loops can prepay bounded work with a token for the current
 scheduler epoch. Interrupt enqueue to the running thread, segment entry,
-external callback entry and refill invalidate credit. The slow path
-checkpoints before reserving again and leaves a unit for service. The
-source and HIR interpreters share a private token. Application checkpoints
+external callback entry and refill invalidate credit. Two polls can
+share a credit check across straight-line, nontrapping work on private
+values. A guarded path that calls out checks again after the call.
+Insufficient credit preserves both observations in order, including
+any change of epoch during the first. The slow path checkpoints before
+reserving again and leaves a unit for service. The source and HIR
+interpreters share a private token. Application checkpoints
 still clear multiple-value state. A paid repeat can share a known clear
 until unknown effects intervene. A scheduling poll restores saved values.
 
@@ -610,7 +617,10 @@ scalar inputs and promote overflow. A checked FIXNUM read, for example,
 can feed a comparison directly but provides no guarantee that adding
 two such values fits i64. Missing proofs retain ordinary dispatch.
 
-Checked snapshots can share raw locals across copies. Acyclic joins
+The compiler can cache an immutable argument in an i64 local at its
+first unconditional scalar read in the entry block. A folded operand
+or a boxed use cannot initialize that local. Checked snapshots can
+share raw locals across copies. Acyclic joins
 without captured landings or dynamic bindings require compatible exact
 incoming representations. Single-edge loop parameters can forward
 exact values. Mixed joins for a sole bounded LOGAND can carry status,

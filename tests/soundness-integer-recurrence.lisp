@@ -1,5 +1,31 @@
 (in-package :miricl-compiler)
 
+;; ASH can fold its shift count. A read inside the loop cannot supply
+;; the value after the loop when the body never runs.
+(let ((worker (compile-native
+               '(lambda (n input shift state)
+                  (declare (optimize (safety 0) (debug 1))
+                           (type (integer 3 3) shift)
+                           (type (unsigned-byte 8) state input))
+                  (let ((saved (ash input shift)))
+                    (dotimes (i n) (setq state (logxor state shift)))
+                    (values state saved (logxor saved shift)))))))
+  (assert (equal (multiple-value-list (funcall worker 0 7 3 16)) '(16 56 59)))
+  (assert (equal (multiple-value-list (funcall worker 1 4 3 32)) '(35 32 35))))
+
+;; An index passed to SVREF as a Lisp object must also remain available
+;; for arithmetic and character access after either branch.
+(let ((worker (compile-native
+               '(lambda (data index take input)
+                  (declare (optimize (safety 0) (debug 1))
+                           (type simple-vector data) (type (integer 0 3) index)
+                           (type (unsigned-byte 8) input))
+                  (let ((saved (svref data index)))
+                    (values saved (if take (logxor input index) input)
+                            (logxor 63 index) (char "abcd" index)))))))
+  (assert (equal (multiple-value-list (funcall worker #(:a :b :c :d) 3 nil 41)) '(:d 41 60 #\d)))
+  (assert (equal (multiple-value-list (funcall worker #(:a :b :c :d) 1 t 16)) '(:b 17 62 #\b))))
+
 ;; Private recurrence state must retain exact values after HIR reconstruction.
 (let* ((source '(lambda ()
                   (declare (optimize (space 3) (speed 1) (safety 1) (debug 1)))
