@@ -6156,15 +6156,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (local.get $left) (local.get $left-object) (local.get $right-object)
     (local.get $right) (i32.or (local.get $left-status) (i32.shl (local.get $right-status) (i32.const 1)))))
 
-(define-runtime-function $native-float-raw
-    (($kind i32) ($tag i32) ($bits i64)) (f64)
-  #@(if (i32.eq (local.get $tag) (i32.const 1))
-    (then
-      (return (if (result f64) (i32.eq (local.get $kind) (i32.const 3))
-        (then (f64.promote_f32 (f32.convert_i64_s (local.get $bits))))
-        (else (f64.convert_i64_s (local.get $bits)))))))
-  #@(call $checked-float (local.get $tag) (f64.reinterpret_i64 (local.get $bits))))
-
 (define-runtime-function $native-float-transport
     (($op i32) ($kind i32) ($mode i32) ($bits i64) ($left externref) ($right externref)
      ($right-bits i64) ($input-mask i32))
@@ -6191,27 +6182,23 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.get $left) (local.get $right)))))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
-  ;; Validate omitted payloads before polling or calling Lisp. Keep their
-  ;; input kind for reconstruction if the fast arithmetic path misses.
-  #@(if (i32.eqz (local.get $mode))
+  ;; A pair consumer and a loop packet both omit the raw operand's box.
+  ;; Round it once before polling and keep that value for a possible miss.
+  #@(local.set $raw-a (i32.or (local.get $mode) (i32.and (local.get $input-mask) (i32.const 1))))
+  #@(local.set $raw-b (i32.shr_u (local.get $input-mask) (i32.const 1)))
+  #@(if (local.get $raw-a)
     (then
-      (local.set $raw-a (i32.and (ref.is_null (local.get $a)) (local.get $input-mask)))
-      (local.set $raw-b (i32.and (ref.is_null (local.get $b))
-        (i32.shr_u (local.get $input-mask) (i32.const 1))))
-      ,(apply #'runtime-wat-sequence
-        (loop for raw in '($raw-a $raw-b)
-              for bits in '($bits $right-bits) collect
-          #@(if (local.get ,raw)
-              (then
-                (local.set ,bits (i64.reinterpret_f64
-                  (call $checked-float (local.get $kind) (f64.reinterpret_i64 (local.get ,bits)))))))))))
+      ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $a))) :malformed-form)
+      (local.set $x (call $checked-float (local.get $kind) (f64.reinterpret_i64 (local.get $bits))))))
+  #@(if (local.get $raw-b)
+    (then
+      ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $b))) :malformed-form)
+      (local.set $y (call $checked-float (local.get $kind) (f64.reinterpret_i64 (local.get $right-bits))))))
   #@(local.set $function (call $native-checked-designator
     (extern.convert_any (call $standard-function-code (i32.add (local.get $id) (i32.const 1))))))
-  #@(if (local.get $mode)
-    (then (local.set $x (call $checked-float (local.get $kind) (f64.reinterpret_i64 (local.get $bits))))))
-  #@(if (global.get $thread-active)
-    (then (call $thread-checkpoint)
-      (drop (call $tag (local.get $a))) (drop (call $tag (local.get $b)))))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(local.set $tag-a (select (local.get $kind) (call $tag (local.get $a)) (local.get $raw-a)))
+  #@(local.set $tag-b (select (local.get $kind) (call $tag (local.get $b)) (local.get $raw-b)))
   #@(local.set $id (call $native-builtin-id (local.get $function)))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
@@ -6221,47 +6208,34 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (ref.test (ref $native-function) (local.get $function)))
     (br_if $miss (i32.ne (local.get $id)
       (i32.add (local.get $op) (i32.const ,(runtime-symbol-id '+)))))
-    (local.set $tag-b (select (local.get $kind)
-      (call $tag (local.get $b)) (local.get $raw-b)))
-    (local.set $tag-a (select (local.get $kind)
-      (call $tag (local.get $a)) (local.get $raw-a)))
-    (if (local.get $input-mask)
-      (then
-        (br_if $miss (i32.or (local.get $mode)
-          (i32.ne (select (local.get $tag-a) (local.get $tag-b)
-                          (i32.gt_u (local.get $tag-a) (local.get $tag-b))) (local.get $kind))))
-        (br_if $miss (i32.and (i32.ne (local.get $tag-a) (i32.const 1))
-          (i32.gt_u (i32.sub (local.get $tag-a) (i32.const 3)) (i32.const 1))))
-        (br_if $miss (i32.and (i32.ne (local.get $tag-b) (i32.const 1))
-          (i32.gt_u (i32.sub (local.get $tag-b) (i32.const 3)) (i32.const 1))))))
-    (if (i32.and (local.get $input-mask) (i32.const 2))
-      (then (local.set $y (call $native-float-raw (local.get $kind) (local.get $tag-b)
-        (local.get $right-bits))))
-      (else
-        (br_if $miss (i32.ne (local.get $tag-b) (local.get $kind)))
-        (local.set $y (call $coerce-float (ref.as_non_null (local.get $b)) (local.get $kind)))))
-    (if (i32.eqz (local.get $mode))
-      (then
-        (if (i32.and (local.get $input-mask) (i32.const 1))
-          (then (local.set $x (call $native-float-raw (local.get $kind) (local.get $tag-a)
-            (local.get $bits))))
-          (else
-            (br_if $miss (i32.ne (local.get $tag-a) (local.get $kind)))
-            (local.set $x (call $coerce-float (ref.as_non_null (local.get $a)) (local.get $kind)))))))
-    (local.set $result (call $float-op-mode (local.get $op) (local.get $kind)
-      (local.get $x) (local.get $y) (i32.ne (local.get $ieee) (i32.const 0))))
+    ;; Require an actual float of the selected precision. Its partner can
+    ;; be another such float or a physical immediate. Two integers, wider
+    ;; boxes and other representations retain checked numeric dispatch.
+    (br_if $miss (i32.and (i32.ne (local.get $tag-a) (local.get $kind))
+                          (i32.ne (local.get $tag-b) (local.get $kind))))
+    (br_if $miss (i32.and (i32.ne (local.get $tag-a) (local.get $kind))
+                          (i32.eqz (ref.test (ref i31) (local.get $a)))))
+    (br_if $miss (i32.and (i32.ne (local.get $tag-b) (local.get $kind))
+                          (i32.eqz (ref.test (ref i31) (local.get $b)))))
+    ,(wat-fail-when #@(i32.or (ref.test (ref $fixnum) (local.get $a))
+                               (ref.test (ref $fixnum) (local.get $b))) :malformed-form)
+    (if (i32.eqz (local.get $raw-a))
+      (then (local.set $x (call $coerce-float (ref.as_non_null (local.get $a)) (local.get $kind)))))
+    (if (i32.eqz (local.get $raw-b))
+      (then (local.set $y (call $coerce-float (ref.as_non_null (local.get $b)) (local.get $kind)))))
+    (local.set $result (call $float-op (local.get $op) (local.get $kind)
+      (local.get $x) (local.get $y) (i32.ne (local.get $ieee) (i32.const 0))
+      (local.get $a) (local.get $b) (ref.null eq)))
     (if (local.get $mode)
       (then (return (i64.const 0) (i32.const 0)
         (extern.convert_any (call $float (local.get $kind) (local.get $result))))))
     ;; The producer rounds and signals before the consumer's operands run.
     (return (i64.reinterpret_f64 (local.get $result))
       (i32.const 1) (ref.null extern)))
-  #@(if (local.get $mode)
-    (then (local.set $a (call $float (local.get $kind) (local.get $x)))))
   #@(if (local.get $raw-a)
-    (then (local.set $a (call $float (local.get $kind) (f64.reinterpret_i64 (local.get $bits))))))
+    (then (local.set $a (call $float (local.get $kind) (local.get $x)))))
   #@(if (local.get $raw-b)
-    (then (local.set $b (call $float (local.get $kind) (f64.reinterpret_i64 (local.get $right-bits))))))
+    (then (local.set $b (call $float (local.get $kind) (local.get $y)))))
   #@(if (local.get $ieee)
     (then (return (i64.const 0) (i32.const 0)
       (call $native-ieee-binary-ready (local.get $function) (local.get $a) (local.get $b) (local.get $id)))))
@@ -7248,7 +7222,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-ranked-coordinate-p) ($native-ranked-arguments-p) ($native-function-header-code) ($native-fixed-array-result)
   ($native-standard-call0) ($native-standard-call1) ($native-standard-call2) ($native-typep-integer-range) ($native-standard-call3) ($native-standard-call4) ($native-i31-bit-mask) ($native-packed-map4)
   ($native-ieee-binary) ($native-ieee-binary-ready)
-  ($native-float-pair) ($native-float-flow) ($native-float-raw) ($native-float-transport)
+  ($native-float-pair) ($native-float-flow) ($native-float-transport)
   ($native-scalar-box)
   ($native-byte-literals) ($native-word-field) ($native-literal-byte-extract)
   ($native-canonical-aref-p) ($native-check-aref-miss) ($native-primary-apply-ready)

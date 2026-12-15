@@ -1266,18 +1266,19 @@
            ($sign i32)
            ($f f64)
            ($factor f64))
+  ;; Physical immediates fit exactly in binary64. Round to the requested
+  ;; format before the arithmetic operation, just as for other integers.
+  #@(if (ref.test (ref i31) (local.get $x))
+    (then (return_call $checked-float (local.get $kind)
+      (f64.convert_i32_s (i31.get_s (ref.cast (ref i31) (local.get $x)))))))
   #@(if (i32.ge_u (call $tag (local.get $x)) (i32.const 3))
-      (then (return (if (result f64) (i32.eq (local.get $kind) (i32.const 3))
-                        (then (f64.promote_f32 (f32.demote_f64 (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))
-                        (else (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))))
+    (then (return_call $checked-float (local.get $kind)
+      (struct.get $obj $f (ref.cast (ref $obj) (local.get $x))))))
   ;; Integers through 53 bits convert exactly to binary64 before the one
   ;; possible binary32 rounding. Larger integers retain the exact algorithm.
   #@(if (i32.eq (call $tag (local.get $x)) (i32.const 1))
     (then (if (i32.le_u (call $bitlength (local.get $x)) (i32.const 53))
-      (then
-      (local.set $f (call $to-float (local.get $x)))
-      (return (if (result f64) (i32.eq (local.get $kind) (i32.const 3))
-        (then (f64.promote_f32 (f32.demote_f64 (local.get $f)))) (else (local.get $f))))))))
+      (then (return_call $checked-float (local.get $kind) (call $to-float (local.get $x)))))))
   #@(local.set $a (call $numerator (local.get $x)))
   #@(local.set $b (call $denominator (local.get $x)))
   #@(local.set $sign (call $value-n (local.get $a)))
@@ -1367,12 +1368,8 @@
         (then (return (i32.const ,(runtime-symbol-id 'floating-point-underflow)))))))))
   #@(i32.const 0))
 
-(define-runtime-function $float-op-mode
-    (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)) (f64)
-  #@(return_call $float-op (local.get $op) (local.get $kind) (local.get $x) (local.get $y)
-    (local.get $ieee) (ref.null eq) (ref.null eq) (ref.null eq)))
-
-;; The unboxed lane reconstructs operands only when a handler needs them.
+;; Reconstruct only omitted floats. Keep each boxed operand in its original
+;; type, including an integer converted to the other operand's precision.
 ;; EXPT supplies its argument list instead of the intermediate factors.
 (define-runtime-function $float-op
     (($op i32) ($kind i32) ($x f64) ($y f64) ($ieee i32)
@@ -1399,8 +1396,9 @@
           (then (local.set $id (i32.const ,(runtime-symbol-id 'expt))))
           (else
             (if (ref.is_null (local.get $a))
-              (then (local.set $a (call $float (local.get $kind) (local.get $x)))
-                    (local.set $b (call $float (local.get $kind) (local.get $y)))))
+              (then (local.set $a (call $float (local.get $kind) (local.get $x)))))
+            (if (ref.is_null (local.get $b))
+              (then (local.set $b (call $float (local.get $kind) (local.get $y)))))
             (if (ref.is_null (local.get $args))
               (then (local.set $args (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq)))))
               (else (if (ref.test (ref $objects) (local.get $args))
@@ -1426,7 +1424,7 @@
   ($rational)
   ($coerce-float) ($coerce-float-mode) ($coerce-float-raw)
   ($float-trap-type) ($float-error)
-  ($float-exception) ($float-op-mode) ($float-op)
+  ($float-exception) ($float-op)
   ($checked-float)
   ($float))
 
@@ -1561,10 +1559,11 @@
     (($op i32) ($a :object) ($b :object) ($ieee i32))
     (:object)
   #@(return_call $real-op-mode-arguments (local.get $op) (local.get $a) (local.get $b)
-    (local.get $ieee) (ref.null eq)))
+    (local.get $ieee) (ref.null eq) (call $tag (local.get $a)) (call $tag (local.get $b))))
 
 (define-runtime-function $real-op-mode-arguments
-    (($op i32) ($a :object) ($b :object) ($ieee i32) ($args :nullable-object))
+    (($op i32) ($a :object) ($b :object) ($ieee i32) ($args :nullable-object)
+     ($ta i32) ($tb i32))
     (:object)
   (:locals ($kind i32)
            ($x f64)
@@ -1575,8 +1574,8 @@
            ($bd :object)
            ($g :object)
            ($negative i32))
-  #@(local.set $kind (select (call $tag (local.get $a)) (call $tag (local.get $b))
-                          (i32.gt_u (call $tag (local.get $a)) (call $tag (local.get $b)))))
+  #@(local.set $kind (select (local.get $ta) (local.get $tb)
+    (i32.gt_u (local.get $ta) (local.get $tb))))
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
     (then
       (local.set $x (call $coerce-float-mode (local.get $a) (local.get $kind) (local.get $ieee)))
@@ -1713,7 +1712,8 @@
 (define-runtime-function $op-mode-arguments
     (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32) ($args :nullable-object))
     (:object)
-  (:locals ($ar :object)
+  (:locals ($ta i32) ($tb i32)
+           ($ar :object)
            ($ai :object)
            ($br :object)
            ($bi :object)
@@ -1727,8 +1727,8 @@
            ($d f64))
   ;; Integer arithmetic needs no numeric contagion or floating/complex
   ;; dispatch. This also keeps small loop counters on IADD's short path.
-  #@(if (i32.and (i32.eq (call $tag (local.get $a)) (i32.const 1))
-                 (i32.eq (call $tag (local.get $b)) (i32.const 1)))
+  #@(if (i32.and (i32.eq (local.tee $ta (call $tag (local.get $a))) (i32.const 1))
+                 (i32.eq (local.tee $tb (call $tag (local.get $b))) (i32.const 1)))
     (then
       (if (i32.eqz (local.get $op))
         (then (return (call $iadd (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
@@ -1737,12 +1737,15 @@
           (return (call $isub (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))
       (if (i32.eq (local.get $op) (i32.const 2))
         (then (return (call $imul (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))))
+  ;; Reuse both checked tags before any intervening call. Keep the ordered
+  ;; NUMBER errors and complex dispatch for every other combination.
+  #@(if (i32.and (i32.lt_u (i32.sub (local.get $ta) (i32.const 1)) (i32.const 4))
+                 (i32.lt_u (i32.sub (local.get $tb) (i32.const 1)) (i32.const 4)))
+      (then (return_call $real-op-mode-arguments (local.get $op)
+        (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee)
+        (local.get $args) (local.get $ta) (local.get $tb))))
   #@(drop (call $number (local.get $a)))
   #@(drop (call $number (local.get $b)))
-  #@(if (i32.and (i32.ne (call $tag (local.get $a)) (i32.const 5))
-               (i32.ne (call $tag (local.get $b)) (i32.const 5)))
-      (then (return_call $real-op-mode-arguments (local.get $op)
-        (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee) (local.get $args))))
   #@(local.set $ar (call $part (ref.as_non_null (local.get $a)) (i32.const 0)))
   #@(local.set $ai (call $part (ref.as_non_null (local.get $a)) (i32.const 1)))
   #@(local.set $br (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
