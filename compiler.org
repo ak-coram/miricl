@@ -263,12 +263,18 @@ their checks.
 
 *** Simplification
 
-Semantic simplification forwards private cells, propagates constants,
-prunes proved unreachable edges, and forwards empty blocks within the same
-dynamic environment. Identical branch targets reduce to a single jump
-while preserving effects of the condition. Bounded branch-tail sharing
-moves a matching suffix to a common successor when
-operands, effects and dynamic environments agree. Operand evaluation,
+Semantic simplification replaces reads of unwritten private cells with
+their initializers. For mutable private cells it visits blocks in reverse
+postorder so nested branches contribute their definitions before a join.
+All predecessors must supply the same SSA value. Unvisited backedges
+and lexical landing sites block this inference. Removing stores requires
+auditing every block for remaining reads.
+
+Constant propagation prunes proved unreachable edges. Empty blocks can
+forward control within the same dynamic environment. Identical branch
+targets reduce to a single jump while preserving effects of the condition.
+Bounded branch-tail sharing moves a matching suffix to a common successor
+when operands, effects and dynamic environments agree. Operand evaluation,
 scoped safety and observable transfers stay in order.
 
 *** Inlining
@@ -342,17 +348,17 @@ ranges apply only before the counter store.
 
 A strict induction proof requires one setup edge, a strict continuation,
 one exit and body paths reaching the same latch. A private counter starts
-at zero and increments once from the same SSA read used in the test. The
-saved invariant bound can come from checked vector length, CHAR-CODE or
-INTEGER-LENGTH. General LENGTH needs a representation check. The strict
-test bounds the successor even across the immediate integer limit.
+at zero and increments once from the same SSA read used in the test.
+The strict test bounds the successor by the saved limit. Checked vector
+length, CHAR-CODE and INTEGER-LENGTH supply bounded limits. For other
+invariant limits, including general LENGTH, an entry test for physical
+i31 can enable a scalar comparison and increment. A miss keeps the
+ordinary operations on the original operands.
 
-The emitter can keep that counter in i64 and use its observed value in
-different branches. Reads after increment that need the old index retain
-a snapshot, including parallel DO updates. For eligible array reads with
-an unknown bound, an entry test for physical i31 can enable the scalar
-comparison, successor and index path. A miss keeps ordinary operations.
-Each access still checks its live backing after the checkpoint.
+The emitter can carry a scalar counter across iterations while keeping
+the Lisp value available. Eligible array reads can use the scalar index.
+Parallel DO updates that still need the old index retain a snapshot.
+Each access checks its live backing after the checkpoint.
 
 ** Native execution
 
@@ -939,6 +945,13 @@ Fixed workers derive from packet bodies. The emitter retains the original
 body and relocations until conversion succeeds. Success installs a checked
 packet wrapper. Otherwise the optimized packet body remains. Both routes
 track surviving local function references through rewriting.
+
+For identity tests inside structured loops, an ordinary fixed worker can
+check an argument at entry and carry the reference through typed locals.
+Before coloring, a bounded walk follows every assignment through copies,
+joins and backedges to checked values or NIL. An uncertain operand keeps
+its check at the comparison. The proof covers identity only. Accesses to
+mutable storage still require their own checks after callbacks or polls.
 
 =native-optimize-body= folds constants under Wasm semantics, simplifies
 branches and scopes, forwards copies, coalesces typed locals and replaces

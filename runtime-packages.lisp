@@ -1223,8 +1223,10 @@
                               (call $bool (i32.eq (call $tag (local.get $a)) (i32.const 12)))) collect
       `(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id function)))
            (then ,(wat-arity 1) (return ,expression)))))
+  ;; APPLY's list spine can carry unchecked elements, even on an identity hit.
   (runtime-wat-forms (loop for function in '(eq eql equal)
-          for expression in '((ref.eq (local.get $a) (local.get $b)) (call $eql (local.get $a) (local.get $b))
+          for expression in '((call $native-eq-test (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b)))
+                              (call $native-eql-test (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b)))
                               (call $object-equal (local.get $a) (local.get $b))) collect
       `(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id function)))
            (then ,(wat-arity 2) (return (call $bool ,expression))))))

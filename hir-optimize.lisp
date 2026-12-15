@@ -90,21 +90,51 @@
   ;; Promote reaching definitions to SSA values. A join needs no phi when
   ;; every predecessor supplies the identical value. Differing definitions
   ;; and unvisited loop backedges retain their cells.
+  ;; KILLS has disjoint keys. A written cell loses its initializer fact,
+  ;; and a landing block loses all incoming mutable facts.
   (let ((out (make-hash-table :test 'eq)) (immutable (make-hash-table :test 'eq))
-        (written (make-hash-table :test 'eq)) (reads (make-hash-table :test 'eq))
+        (kills (make-hash-table :test 'eq)) (reads (make-hash-table :test 'eq))
+        (blocks (hir-function-blocks function))
         (fuel (min 65536 (* 8 (the (unsigned-byte 32) (hir-function-value-count function))))))
-    (declare (type (integer 0 65536) fuel))
-    (dolist (block (hir-function-blocks function))
+    (declare (type (integer 0 65536) fuel) (type list blocks))
+    (dolist (block blocks)
       (dolist (instruction (hir-block-instructions block))
-        (when (eq (hir-instruction-opcode instruction) :cell-write)
-          (setf (gethash (first (hir-instruction-inputs instruction)) written) t))))
+        (case (hir-instruction-opcode instruction)
+          (:cell-write
+           (setf (gethash (first (hir-instruction-inputs instruction)) kills) t))
+          ;; Dominance includes a landing edge from each lexical entry.
+          ;; Terminator predecessors alone cannot justify a copy there.
+          (:block-enter
+           (setf (gethash (hir-target-block (first (hir-instruction-attributes instruction))) kills) t)))))
     (maphash (lambda (cell private)
                (declare (ignore private))
-               (unless (gethash cell written)
+               (unless (gethash cell kills)
                  (setf (gethash cell immutable)
                    (first (hir-instruction-inputs (hir-value-producer cell)))))) cells)
-    (dolist (block (hir-function-blocks function))
-      (let* ((predecessors (hir-block-predecessors block))
+    ;; Nested arms can be allocated after their join. Visit in reverse
+    ;; postorder without changing block layout. Each block schedules one
+    ;; finish marker and at most two edges, even in cyclic graphs.
+    (when (and (cdr blocks) (< (hash-table-count immutable) (hash-table-count cells)))
+      (let ((seen (make-array (hir-function-block-count function) :initial-element nil))
+            (work (list (hir-function-entry function))) (order nil) (rest nil))
+        (declare (type simple-vector seen) (type list work order rest))
+        (loop while work do
+          (let ((block (pop work)))
+            (if block
+                (let ((id (hir-block-id block)))
+                  (declare (type (unsigned-byte 32) id))
+                  (unless (svref seen id)
+                    (setf (svref seen id) t)
+                    (push block work) (push nil work)
+                    (dolist (target (hir-instruction-attributes (hir-block-terminator block)))
+                      (push target work))))
+                (push (pop work) order))))
+        ;; Reads in the rest of the inventory still count for dead stores.
+        (dolist (block blocks)
+          (unless (svref seen (the (unsigned-byte 32) (hir-block-id block))) (push block rest)))
+        (setq blocks (nconc order rest))))
+    (dolist (block blocks)
+      (let* ((predecessors (unless (gethash block kills) (hir-block-predecessors block)))
              (state (car (gethash (first predecessors) out))))
         (when (cdr predecessors)
           (let ((incoming state))
@@ -127,7 +157,7 @@
                ;; Read-only initializers are already known in IMMUTABLE.
                ;; Only assigned cells need per-edge reaching definitions.
                (when (and (gethash (hir-instruction-output instruction) cells)
-                          (gethash (hir-instruction-output instruction) written))
+                          (gethash (hir-instruction-output instruction) kills))
                  (push (cons (hir-instruction-output instruction) cell) state)))
               (:cell-write
                (when (gethash cell cells)

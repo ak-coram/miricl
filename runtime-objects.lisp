@@ -42,16 +42,18 @@
 (defun wat-header-kind (header)
   `(i32.and (struct.get $obj $tag ,header) (i32.const 63)))
 
+(defun wat-ordinary-header-p (word)
+  ;; I64.SHL uses only the low six bits, even for the full tag word.
+  (let ((mask (miricl-compiler::native-special-header-mask)))
+    ;; Designators, structure calls and checked hash-table accesses accept
+    ;; these kinds directly. General arrays require a separate shape check.
+    (assert (zerop (logand mask (logior (ash 1 6) (ash 1 8) (ash 1 23) (ash 1 29)))))
+    (assert (logbitp 35 mask))
+    `(i64.eqz (i64.and (i64.shl (i64.const 1) (i64.extend_i32_u ,word)) (i64.const ,mask)))))
+
 (define-runtime-function $header-tag-valid-p (($x (ref $obj)) ($kind i32)) (i32)
-  ;; These kinds belong to distinct WasmGC types and cannot be represented
-  ;; by an ordinary object header. KIND is the six-bit header field.
   #@(if (i32.eq (local.get $kind) (i32.const 35)) (then (return (ref.test (ref $array) (local.get $x)))))
-  #@(i64.eqz (i64.and (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $kind)))
-    ;; Designators, structure calls and checked hash-table accesses accept these header
-    ;; kinds directly. None may require additional representation checks.
-    (i64.const ,(let ((mask (miricl-compiler::native-special-header-mask)))
-                  (assert (zerop (logand mask (logior (ash 1 6) (ash 1 8) (ash 1 23) (ash 1 29)))))
-                  mask)))))
+  (wat-string (wat-ordinary-header-p '(local.get $kind))))
 
 (define-runtime-function $tag
     (($x :nullable-object))
@@ -79,22 +81,36 @@
   (wat-fail :malformed-form)
   #@(unreachable))
 
-;; Check the physical representation before any unchecked tag or slot read.
-(define-runtime-function $lisp-value-p (($x (ref null any))) (i32)
-  #@(if (ref.test (ref null i31) (local.get $x)) (then (return (i32.const 1))))
-  #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
-  #@(return_call $heap-lisp-value-p (local.get $x)))
+(defun wat-admit-value (value fallback &key cons-first)
+  ;; Retain the narrowed reference on success. List and packet scans favor
+  ;; conses, while checked argument and result reads favor ordinary headers.
+  ;; A reserved header falls through BR_IF to the same checks as a nonheader.
+  (let ((pair '(br_on_cast $admitted (ref null any) (ref $cons))))
+    #@(block $admitted (result (ref null eq))
+      (block $other (result (ref null any))
+        (br_on_cast $admitted (ref null any) (ref null i31) ,value)
+        ,@(when cons-first (list pair))
+        (local.set $header (br_on_cast_fail $other (ref null any) (ref $obj)))
+        (br_if $admitted (local.get $header)
+          ,(wat-ordinary-header-p '(struct.get $obj $tag (local.get $header)))))
+      ,@(unless cons-first (list pair))
+      ,fallback)))
 
-;; Both callers have already classified NIL, i31 integers and conses.
-(define-runtime-function $heap-lisp-value-p (($x (ref null any))) (i32)
-  (:locals ($object (ref $obj)))
-  #@(block $non-header (result (ref null any))
-    (local.set $object (br_on_cast_fail $non-header (ref null any) (ref $obj) (local.get $x)))
-    (return_call $header-tag-valid-p (local.get $object)
-      ,(wat-header-kind '(local.get $object))))
+(define-runtime-function $lisp-value-p (($x (ref null any))) (i32)
+  (:locals ($header (ref $obj)))
+  (wat-admit-value '(local.get $x) '(return_call $array-value-p) :cons-first t)
   #@(drop)
-  #@(if (ref.test (ref $packed-vector) (local.get $x)) (then (return_call $packed-valid-p (ref.cast (ref $packed-vector) (local.get $x)))))
-  #@(return_call $vector-shape-p (local.get $x)))
+  #@(i32.const 1))
+
+;; Only the three array layouts remain after direct admission.
+(define-runtime-function $array-value-p (($x (ref null any))) (i32)
+  #@(block $not-array (result (ref null any))
+    (return (i32.eq ,(wat-header-kind '(br_on_cast_fail $not-array (ref null any) (ref $array) (local.get $x)))
+      (i32.const 35))))
+  #@(drop)
+  #@(if (ref.test (ref $packed-vector) (local.get $x))
+    (then (return (call $packed-valid-p (ref.cast (ref $packed-vector) (local.get $x))))))
+  #@(call $vector-shape-p (local.get $x)))
 
 (define-runtime-function $checked-consp (($x (ref null any))) (i32)
   #@(if (ref.test (ref $cons) (local.get $x)) (then (return (i32.const 1))))
@@ -350,7 +366,7 @@
       ,(if wasi '(throw $guest-error) '(unreachable)))
   ($error-code)
   ($vector-shape-length) ($vector-shape-p) ($packed-kind) ($packed-length) ($packed-valid-p) ($header-tag-valid-p) ($tag)
-  ($lisp-value-p) ($heap-lisp-value-p) ($checked-consp)
+  ($lisp-value-p) ($array-value-p) ($checked-consp)
   ($value-n)
   ($allocate-object-tag)
   ($node)

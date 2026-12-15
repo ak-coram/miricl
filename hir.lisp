@@ -820,6 +820,14 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     (when (hir-block-terminator *hir-block*) (throw 'hir-path-ended nil))
     (or result (hir-constant nil))))
 
+(defun hir-reference-policy (name &optional (local (cdr (assoc name *hir-inline-policy* :test #'equal))))
+  ;; Save a source prohibition in portable HIR. When lowering an existing
+  ;; reference its saved directive overrides a later proclamation.
+  (or local
+      (and (boundp 'miricl::%global-inline-policy) miricl::%global-inline-policy
+           (eq (gethash name miricl::%global-inline-policy) 'notinline)
+           'notinline)))
+
 (defun hir-function-reference (name functions)
   (declare (type list functions))
   (setq name (hir-code-name name))
@@ -828,12 +836,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       (setf (hir-local-used-p (hir-binding-local binding)) t))
     (let ((value (if binding (hir-emit :cell-read (list (hir-cell-for-binding binding)) :single nil :read)
                      (hir-emit :function-reference nil :single
-                       (let ((policy (or (cdr (assoc name *hir-inline-policy* :test #'equal))
-                                         (when (and (boundp 'miricl::%global-inline-policy)
-                                                    miricl::%global-inline-policy
-                                                    (eq (gethash name miricl::%global-inline-policy) 'notinline))
-                                           'notinline))))
-                         ;; Retain the applicable source prohibition in portable code.
+                       (let ((policy (hir-reference-policy name)))
                          (if (member policy '(inline notinline)) (list name policy) (list name))) :read)))
           (type (and *hir-inline-policy* (assoc (list :ftype (or binding name)) *hir-inline-policy* :test #'equal))))
       (when type (setf (hir-value-type value) (cdr type)))
@@ -846,10 +849,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                (null (hir-function-parent *hir-function*)) (null *hir-inlining*))
       (let ((producer (hir-value-producer value)))
         (when (and (eq (hir-instruction-opcode producer) :function-reference)
-                   (not (eq (or (second (hir-instruction-attributes producer))
-                                (and miricl::%global-inline-policy
-                                     (gethash name miricl::%global-inline-policy)))
-                            'notinline)))
+                   (not (eq (second (hir-instruction-attributes producer)) 'notinline)))
           (unless (cdr *hir-named-definition*)
             (setf (cdr *hir-named-definition*) (make-hash-table :test 'eq)))
           (setf (gethash value (cdr *hir-named-definition*)) :pending))))
@@ -1537,9 +1537,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                (< *hir-debug-level* 2)
                (not (hir-lexical-function-entry operator functions))
                (not (hir-lexical-function-entry 'list functions))
-               (not (eq 'notinline (or (cdr (assoc operator *hir-inline-policy*))
-                                       (and miricl::%global-inline-policy
-                                            (gethash operator miricl::%global-inline-policy)))))
+               (not (eq (hir-reference-policy operator) 'notinline))
                (or (eql (compiler-primitive 8 source) 1)
                    (not (macro-function 'list (when *hir-macro-context*
                                                 (hir-macro-environment variables functions))))))
@@ -1553,7 +1551,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
 (defun hir-literal-membership (form functions)
   (declare (type list functions))
   (when (and (consp form) (eq (car form) 'member) (< *hir-debug-level* 2)
-             (not (eq (cdr (assoc 'member *hir-inline-policy* :test #'equal)) 'notinline))
+             (not (eq (hir-reference-policy 'member) 'notinline))
              (not (hir-lexical-function-entry 'member functions))
              (or (eql (compiler-primitive 8 form) 1) (not (macro-function 'member))))
     ;; IF may recognize this call before its normal lowering task. Validate
@@ -1654,15 +1652,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         (origin (hir-value-producer value)))
                    (when (and *hir-file-operator-references*
                               (eq (hir-instruction-opcode origin) :function-reference)
-                              (not (eq 'notinline
-                                     (or (second (hir-instruction-attributes origin))
-                                         (and miricl::%global-inline-policy
-                                              (gethash name miricl::%global-inline-policy))))))
+                              (not (eq (second (hir-instruction-attributes origin)) 'notinline)))
                      (funcall *hir-file-operator-references* value name))
                    value))
                variables functions targets nil decision))))
          (function-call (form variables functions targets)
-           (if (hir-lexical-function-entry 'funcall functions)
+           (if (or (hir-lexical-function-entry 'funcall functions)
+                   (eq (hir-reference-policy 'funcall) 'notinline))
                (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
                (progn
                  (when (null (cdr form)) (error 'program-error))
@@ -1670,11 +1666,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                           (arguments (cddr form) nil (hir-single result) variables functions targets)))
                  (lower (second form) variables functions targets))))
          (values-call (form variables functions targets)
-           (arguments (cdr form) nil
-             (and (hir-lexical-function-entry 'values functions) (hir-function-reference 'values functions))
-             variables functions targets (not (hir-lexical-function-entry 'values functions))))
+           (let ((call (or (hir-lexical-function-entry 'values functions)
+                           (eq (hir-reference-policy 'values) 'notinline))))
+             (arguments (cdr form) nil (and call (hir-function-reference 'values functions))
+               variables functions targets (not call))))
          (apply-call (form variables functions targets)
-           (let ((expanded (hir-literal-apply-form form functions)))
+           (let ((expanded (unless (eq (hir-reference-policy 'apply) 'notinline)
+                             (hir-literal-apply-form form functions))))
              (if expanded (lower expanded variables functions targets)
                  (arguments (cdr form) nil (hir-function-reference 'apply functions) variables functions targets))))
          (bindings (remaining local pending sequential specials types policy forms entry functions targets debug-level safety-level size-policy)

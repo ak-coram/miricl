@@ -15,6 +15,25 @@
   (dolist (worker (list (compile-native source) (compile-native-hir wire)))
     (assert (equal (multiple-value-list (funcall worker)) '(10000000007 28629151 5)))))
 
+;; Check the optimized graph before wire emission can elide the BLOCK.
+;; Its landing cannot assume a definition from inside the body dominates
+;; it. Only one nested arm changes SAVED before the parallel steps.
+(let ((unit (compile-to-hir
+             '(lambda (flags)
+                (let ((item nil) (saved :seed))
+                  (do ((tail flags (cdr tail)) (i 0 (1+ i))
+                       (seen nil (cons (list item saved) seen)))
+                      ((null tail) (values i (nreverse seen)))
+                    (block pick (setq item (if (car tail) i :skip)))
+                    (when (car tail)
+                      (when (cdr tail) (setq saved item)))))))))
+  (infer-hir-types unit)
+  (let ((wire (emit-hir-code unit)))
+    (dolist (worker (list (load-hir-code wire) (compile-native-hir wire)))
+      (assert (equal (multiple-value-list (funcall worker nil)) '(0 nil)))
+      (assert (equal (multiple-value-list (funcall worker '(nil t nil t)))
+                     '(4 ((:skip :seed) (1 1) (:skip 1) (3 1))))))))
+
 ;; A store's mask bounds the next accumulator value. The preceding product
 ;; still needs exact promotion when it exceeds the target's signed range.
 (let ((worker (compile-native
@@ -85,6 +104,24 @@
                     (do ((i 0 (1+ i)) (items nil (cons (aref data i) items)))
                         ((>= i limit) (nreverse items))))))))
   (assert (equal (funcall worker (vector :first :second :last)) '(:first :second :last))))
+
+;; With no array or declared bound, each entry must check its own limit.
+;; A fractional limit needs the real comparison. Parallel steps still see
+;; the old index when control returns to a small integer limit.
+(let ((worker (compile-native
+               '(lambda (limits visit)
+                  (let ((exits nil))
+                    (do ((tail limits (cdr tail)))
+                        ((null tail) (values (nreverse exits) :done))
+                      (let ((limit (car tail)))
+                        (do ((i 0 (1+ i)) (previous nil i))
+                            ((>= i limit) (push (list i previous) exits))
+                          (funcall visit i))))))))
+      (seen nil))
+  (assert (equal (multiple-value-list
+                  (funcall worker '(2 5/2 0 -1 1) (lambda (i) (push i seen))))
+                 '(((2 1) (3 2) (0 nil) (0 nil) (1 0)) :done)))
+  (assert (equal (nreverse seen) '(0 1 0 1 2 0))))
 
 ;; The inner counter restarts for each entry, including an empty middle
 ;; sequence. A mutation during a visit affects only subsequent length reads.

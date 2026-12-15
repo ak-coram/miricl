@@ -138,8 +138,12 @@
   #@(local.get $data))
 
 (define-runtime-function $checked-vector-value (($value (ref null any))) (:nullable-object)
-  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
-  #@(ref.cast (ref null eq) (local.get $value)))
+  (:locals ($header (ref $obj)) ($other (ref null any)))
+  (wat-admit-value '(local.get $value)
+    (runtime-wat-sequence
+      #@(local.set $other)
+      (wat-fail-when #@(i32.eqz (call $array-value-p (local.get $other))) :malformed-form)
+      #@(ref.cast (ref eq) (local.get $other)))))
 
 (define-runtime-function $vector-slot (($data (ref $vector)) ($index i32)) (:nullable-object)
   (wat-fail-when #@(i32.ge_u (local.get $index) (call $vector-length (local.get $data))) :malformed-form)

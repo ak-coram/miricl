@@ -221,6 +221,25 @@
                       (not (null (assoc :optimization/raw-aref-index
                                        (miricl-compiler:compilation-statistics-report statistics)))))))))))
 
+;; Stored HIR with no lexical policy must honor NOTINLINE when native
+;; compilation starts. Exercise both an identity test and a constructor.
+(let ((policy (miricl-compiler::compiler-primitive 10 1 "%GLOBAL-INLINE-POLICY")))
+  (dolist (predicate '(eq eql))
+    (progv (list policy) (list nil)
+      (let ((wire (miricl-compiler:emit-hir-code
+                   (miricl-compiler:compile-to-hir
+                    `(lambda (x) (if (,predicate x :tag) (cons x nil) nil))))))
+        (dolist (directive '(nil notinline))
+          (when directive (proclaim (list directive predicate 'cons)))
+          (miricl-compiler:with-compilation-statistics (statistics)
+            (let* ((worker (miricl-compiler::compile-native-hir wire))
+                   (plans (loop for (rule kind) in (miricl-compiler:compilation-statistics-report statistics)
+                                when (eq rule :planning/inline-primitive) collect kind)))
+              (assert (equal (funcall worker :tag) '(:tag)))
+              (assert (null (funcall worker :other)))
+              (dolist (kind '(:eq :cons))
+                (assert (eq (null directive) (not (null (member kind plans)))))))))))))
+
 ;; Check equality and bounds on specialized and general arrays.
 (loop for (predicate bound) in '((= 6) (= (length input)) (eql 6) (eql (length input))) do
   (miricl-compiler:with-compilation-statistics (statistics)

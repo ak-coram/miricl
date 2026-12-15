@@ -374,24 +374,17 @@
 ;; Public calls snapshot foreign storage before retention or service, or
 ;; extract checked operands into independent worker arguments beforehand.
 (define-runtime-function $native-checked-object (($value externref)) (:nullable-object)
-  (:locals ($object (ref null any)))
-  #@(local.set $object (any.convert_extern (local.get $value)))
-  (wat-fail-when #@(i32.eqz (i32.or (call $lisp-value-p (local.get $object))
-    (ref.test (ref $objects) (local.get $object)))) :malformed-form)
-  #@(ref.cast (ref null eq) (local.get $object)))
+  ;; Only packet-aware callers accept $objects. They still check the slots.
+  #@(block $admitted (result (ref null eq))
+    (br_on_cast $admitted (ref null any) (ref $objects)
+      (any.convert_extern (local.get $value)))
+    (return_call $checked-vector-value)))
 
 (define-runtime-function $native-checked-value (($value externref)) (:nullable-object)
-  (:locals ($object (ref null any)))
-  #@(block $admitted (result (ref null eq))
-    (br_on_cast $admitted (ref null any) (ref null i31)
-      (any.convert_extern (local.get $value)))
-    (br_on_cast $admitted (ref null any) (ref $cons))
-    (local.set $object)
-    ,(wat-fail-when #@(i32.eqz (call $heap-lisp-value-p (local.get $object))) :malformed-form)
-    (ref.cast (ref eq) (local.get $object))))
+  #@(call $checked-vector-value (any.convert_extern (local.get $value))))
 
 ;; This admits a Lisp value only. Dispatch still checks the live callee.
-;; Both kinds are ordinary headers by the assertion in $header-tag-valid-p.
+;; Both kinds are ordinary headers by the assertion in WAT-ORDINARY-HEADER-P.
 (define-runtime-function $native-checked-designator (($value externref)) (:nullable-object)
   (:locals ($header (ref $obj)) ($kind i32))
   #@(block $other (result (ref null any))
@@ -2604,11 +2597,13 @@
 
 (define-runtime-function $native-eq-inline (($left externref) ($right externref)) (externref)
   (:export-raw "native-eq-inline")
-  #@(extern.convert_any (call $bool (ref.eq ,(native-object '(local.get $left)) ,(native-object '(local.get $right))))))
+  #@(extern.convert_any (call $bool (call $native-eq-test (local.get $left) (local.get $right)))))
 
 (define-runtime-function $native-eq-test (($left externref) ($right externref)) (i32)
   (:export-raw "native-eq-test")
-  #@(ref.eq ,(native-object '(local.get $left)) ,(native-object '(local.get $right))))
+  ;; Even identical references can be private arrays or malformed Lisp values.
+  #@(ref.eq (call $native-checked-value (local.get $left))
+            (call $native-checked-value (local.get $right))))
 
 (define-runtime-function $native-eql-test (($left externref) ($right externref)) (i32)
   (:export-raw "native-eql-test")

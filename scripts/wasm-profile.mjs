@@ -8,10 +8,12 @@ import {createHash} from 'node:crypto';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
-function functionNames(owner, image) {
+// Read the actual callable entries from the live image. The storage object
+// identifies shared modules. Decode its bytes only on demand.
+export function visitNativeFunctions(owner, visit) {
   const vm = owner.vm, types = [];
   const roots = Object.entries(vm).find(([name]) => name.startsWith('core-roots:'));
-  if (!roots) return new Map();
+  if (!roots) return;
   for (const [name, read] of Object.entries(vm)) {
     const [prefix, id, signature] = name.split(':');
     if (signature && ['core-array', 'core-read'].includes(prefix))
@@ -20,9 +22,11 @@ function functionNames(owner, image) {
   }
   const layout = object => types[vm['core-object-type'](object)];
   const fields = object => layout(object).read(object);
-  const core = hash(owner.imageBase ?? image), modules = new Map([[core, new Map()]]), codes = new Map();
-  for (const [name, value] of Object.entries(vm))
-    if (typeof value === 'function') modules.get(core).set(value.name, name);
+  function readCode(code) {
+    const storage = layout(code), bytes = new Uint8Array(storage.length(code));
+    for (let j = 0; j < bytes.length; j++) bytes[j] = storage.read(code, j);
+    return bytes;
+  }
   const queue = [...roots[1]()], seen = new Set();
   for (let i = 0; i < queue.length; i++) {
     const object = queue[i];
@@ -36,23 +40,24 @@ function functionNames(owner, image) {
     } else {
       const values = type.read(object), entry = type.signature.indexOf('e');
       if (entry >= 0 && values[6] && owner.javascript.kind(values[6]) === 6) {
-        const code = values[entry - 1];
-        let digest = core;
-        if (code !== null) {
-          digest = codes.get(code);
-          if (!digest) {
-            const storage = layout(code), bytes = new Uint8Array(storage.length(code));
-            for (let j = 0; j < bytes.length; j++) bytes[j] = storage.read(code, j);
-            digest = hash(bytes); codes.set(code, digest);
-          }
-        }
-        if (!modules.has(digest)) modules.set(digest, new Map());
-        modules.get(digest).set(values[entry].name, owner.javascript.text(fields(values[6])[4]));
+        visit(owner.javascript.text(fields(values[6])[4]), values[entry].name, values[entry - 1], readCode);
       }
       for (let j = 0; j < values.length; j++)
         if (type.signature[j].toLowerCase() === 'r') queue.push(values[j]);
     }
   }
+}
+
+function functionNames(owner, image) {
+  const core = hash(owner.imageBase ?? image), modules = new Map([[core, new Map()]]), codes = new Map();
+  for (const [name, value] of Object.entries(owner.vm))
+    if (typeof value === 'function') modules.get(core).set(value.name, name);
+  visitNativeFunctions(owner, (name, index, code, readCode) => {
+    if (code !== null && !codes.has(code)) codes.set(code, hash(readCode(code)));
+    const digest = code === null ? core : codes.get(code);
+    if (!modules.has(digest)) modules.set(digest, new Map());
+    modules.get(digest).set(index, name);
+  });
   return modules;
 }
 

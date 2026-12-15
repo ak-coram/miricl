@@ -1195,21 +1195,23 @@ try {
   for (const invalid of invalidVectors)
     rejectPacketOperation(() => vm.vm['native-vector-length-inline'](invalid));
   for (const [name, yes, no] of [
+    ['native-eq-test', 1, 0],
+    ['native-eq-inline', vm.javascript.true, null],
     ['native-eql-test', 1, 0],
     ['native-eql-inline', vm.javascript.true, null],
   ]) {
-    const eql = vm.vm[name];
+    const compare = vm.vm[name];
     for (const invalid of [...invalidVectors, {}]) {
-      rejectPacketOperation(() => eql(invalid, emptyVector));
-      rejectPacketOperation(() => eql(emptyVector, invalid));
-      rejectPacketOperation(() => eql(invalid, invalid));
+      rejectPacketOperation(() => compare(invalid, emptyVector));
+      rejectPacketOperation(() => compare(emptyVector, invalid));
+      rejectPacketOperation(() => compare(invalid, invalid));
     }
     for (const invalid of [packets.empty(), {}]) {
-      rejectPacketOperation(() => eql(1, invalid));
-      rejectPacketOperation(() => eql(invalid, 1));
+      rejectPacketOperation(() => compare(1, invalid));
+      rejectPacketOperation(() => compare(invalid, 1));
     }
-    assert.equal(eql(emptyVector, emptyVector), yes);
-    assert.equal(eql(emptyVector, null), no);
+    assert.equal(compare(emptyVector, emptyVector), yes);
+    assert.equal(compare(emptyVector, null), no);
   }
   rejectPacketOperation(() => vm.vm[`core-read:${vectorType}`](emptyVector, 0));
   rejectPacketOperation(() => vm.vm[`core-set:${vectorType}`](emptyVector, 0, elements[0]));

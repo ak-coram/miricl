@@ -26,6 +26,26 @@
     (assert (equal (multiple-value-list (funcall less 2 1)) '(t)))
     (assert (eq (funcall branch 3 3 #'touch) :same))))
 
+;; Parallel copies retain the old reference across the backedge. A field
+;; of the same cell must still be read afresh after the callback.
+(let ((walk (miricl-compiler:compile-native
+             '(lambda (n left right cell visit)
+                (let ((state left) (previous nil))
+                  (dotimes (i n (values state previous))
+                    (funcall visit state (eq state (car cell)))
+                    (psetq state (if (eq state left) right left)
+                           previous state))))))
+      (left (list :item)) (right (list :item)))
+  (let ((cell (list left)) (seen nil))
+    (flet ((visit (state match)
+             (push (list (if (eq state left) :left :right) (not (null match))) seen)
+             (rplaca cell right)))
+      (let ((empty (multiple-value-list (funcall walk 0 left right :untaken #'visit))))
+        (assert (and (null seen) (= (length empty) 2) (eq (first empty) left) (null (second empty)))))
+      (let ((result (multiple-value-list (funcall walk 3 left right cell #'visit))))
+        (assert (and (= (length result) 2) (eq (first result) right) (eq (second result) left)))
+        (assert (equal (reverse seen) '((:left t) (:right t) (:left nil))))))))
+
 (defparameter *soundness-reference-entries*
   (miricl-compiler:compile-native-module
    '((defun ref-forward (before value after)
