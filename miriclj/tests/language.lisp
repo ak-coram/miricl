@@ -137,6 +137,13 @@
     (check "(let [f (fn ([x] :fixed) ([x & xs] [x (first xs)]))]
               [(f 9) (apply f [9]) (apply f 9 (range)) (apply f (range))])"
            "[:fixed :fixed [9 0] [0 1]]")
+    (check "(let [box (atom nil) seen (atom nil)
+                  f (fn ([k ref old value] (reset! seen [k (identical? ref box) old value]))
+                        ([a b c d & more] more))]
+              (add-watch box :changed f)
+              (reset! box false)
+              [@seen (f :direct box false 7) (vec (f 1 2 3 4 5 nil false 8))])"
+           "[[:changed true nil false] [:direct true false 7] [5 nil false 8]]")
     (check "(apply (fn [& [x & xs]] [x (first xs)]) (range))" "[0 1]")
     (check "(apply (fn [& xs] (first xs)) 7 (lazy-seq (throw (ex-info \"late\" {}))))" "7")
     (check "(apply (fn [x & xs] (nil? xs)) [1])" "true")

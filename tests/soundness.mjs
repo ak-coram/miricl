@@ -2557,9 +2557,12 @@ try {
     codeFields.signature[index] === codeFields.signature[index].toLowerCase()));
   assert.equal(coreFields(provedCode).values[proofSlot], 0, 'Saving strips the process-local proof hint.');
   assert.equal(coreFields(clonedCode).values[proofSlot], 0, 'Restoring ignores a supplied proof hint.');
-  const setDirect = direct => vm.vm[`core-set:${provedFields.type}`](provedRoot,
-    ...provedFields.values.map((value, index) => index === directSlot ? direct : value)
-      .filter((_, index) => provedFields.signature[index] !== provedFields.signature[index].toLowerCase()));
+  const setDirect = (direct, target = provedRoot) => {
+    const {type, signature, values} = coreFields(target);
+    vm.vm[`core-set:${type}`](target,
+      ...values.map((value, index) => index === directSlot ? direct : value)
+        .filter((_, index) => signature[index] !== signature[index].toLowerCase()));
+  };
   // A queued interrupt replaces an audited identity worker with CAR on
   // the same held function. Use the live attachment after service returns.
   const heldPair = vm.vm['native-cons'](elements[0], null);
@@ -2839,16 +2842,19 @@ try {
   }
   const lookupLiteral = vm.vm['native-literal-function'];
   const callLiteral = vm.vm['native-literal-call1-int64'];
+  const named1 = vm.vm['native-named1'];
   const setterOwner = literalOwner(literalPool);
   const rejectLiteral = (owner, index) => {
-    rejectPacketOperation(() => lookupLiteral(owner, index));
+    const expected = rejectPacketOperation(() => lookupLiteral(owner, index));
     rejectPacketOperation(() => lookupStandard(owner, index));
     rejectPacketOperation(() => callLiteral(owner, index, -23n));
+    assert.equal(rejectPacketOperation(() => named1(owner, index, heldPair)), expected);
   };
   const checkLiteralRecovery = () => {
     assert.equal(lookupLiteral(setterOwner, 0), lookupFunctions[0]);
     assert.equal(lookupStandard(setterOwner, 0), lookupFunctions[0]);
     assert.equal(callLiteral(setterOwner, 0, -23n), -23);
+    assert.equal(named1(setterOwner, 0, heldPair), heldPair);
   };
   try {
     installLookup(setterName, lookupFunctions[0]);
@@ -2889,6 +2895,10 @@ try {
     assert.equal(lookupStandard(setterOwner, 0), lookupFunctions[1]);
     vm.vm['native-call1'](lookupUnset, setterName);
     rejectLiteral(setterOwner, 0);
+    assert.equal(rejectPacketOperation(() => named1(setterOwner, 0, foreign)),
+      rejectPacketOperation(() => lookupLiteral(setterOwner, 0)), 'Lookup fails before argument admission.');
+    installLookup(setterName, scalarWorkers[0]);
+    rejectPacketOperation(() => named1(setterOwner, 0, heldPair));
     installLookup(setterName, lookupFunctions[0]);
     for (const invalid of [null, foreign, packets.empty(), digits, literalPool, literalOwner(digits)]) {
       rejectLiteral(invalid, 0);
@@ -2911,8 +2921,31 @@ try {
       assert.equal(vm.vm['native-argument'](literalPool, 0), setterName);
       checkLiteralRecovery();
     }
+    // Hold the selected callable through service, but read its live attachment.
+    // The old entry, new entry and rebound name give three distinct results.
+    const savedResult = rawResult.value;
+    try {
+      rawResult.value = elements[0];
+      for (const [arity, worker] of scalarWorkers.entries()) {
+        const named = vm.vm[`native-named${arity}`], operands = Array(arity).fill(heldPair);
+        const invoke = () => named(setterOwner, 0, ...operands);
+        const attach = entry => vm.vm['native-attach-direct-root'](literalOwner(null), entry, arity);
+        const held = attach(rawEntries.first);
+        const changed = coreFields(attach(rawEntries.direct)).values[directSlot];
+        installLookup(setterName, held);
+        assert.equal(invoke(), operands[0] ?? null);
+        assert.equal(acrossEntryInterrupt(() => {
+          setDirect(changed, held);
+          installLookup(setterName, worker);
+        }, invoke), elements[0]);
+        checkScalarResult(invoke());
+        for (const index of operands.keys())
+          rejectPacketOperation(() => named(setterOwner, 0, ...operands.with(index, privateArray)));
+        checkScalarResult(invoke());
+      }
+    } finally {rawResult.value = savedResult;}
   } finally {vm.vm['native-call1'](lookupUnset, setterName);}
-  console.log('Soundness: checked literal lookup and unary application handle live SETF bindings, signed i64 and malformed-input recovery.');
+  console.log('Soundness: checked literal calls retain live SETF bindings, attachments, signed i64 and malformed-input recovery.');
   const applyArguments = vm.vm['native-cons'](elements[0], null);
   for (const mode of [0, 1, 2, 3]) {
     const result = vm.vm['native-apply-list'](provedRoot, applyArguments, mode);

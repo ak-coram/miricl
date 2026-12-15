@@ -1002,12 +1002,17 @@
                   (invoke-clj-variadic callable ,(length args) (list ,@args) nil))))
            (t (invoke-other-value callable (list ,@args))))))
 
-;; The native positional calling convention admits the callable and up to
-;; three operands. Keep arbitrary arities and APPLY on the list entry.
+;; Forward fixed calls through eight operands without building a rest list
+;; and spreading it again. Larger calls and APPLY use the list entry.
 (define-positional-invoker invoke-value-0)
 (define-positional-invoker invoke-value-1 x)
 (define-positional-invoker invoke-value-2 x y)
 (define-positional-invoker invoke-value-3 x y z)
+(define-positional-invoker invoke-value-4 a b c d)
+(define-positional-invoker invoke-value-5 a b c d e)
+(define-positional-invoker invoke-value-6 a b c d e f)
+(define-positional-invoker invoke-value-7 a b c d e f g)
+(define-positional-invoker invoke-value-8 a b c d e f g h)
 
 (defun checked-number (value)
   (unless (clj-number-p value) (raise-clj :type "Expected a number")) value)
@@ -1555,7 +1560,8 @@
 (register-core-workers "=" (core-function "=") nil nil '(nil t clj-equal))
 (defun identical-value-p (x y)
   (or (eq x y) (foreign-identical-p x y)))
-(defcore "identical?" (2 2) (x y) (clj-bool (identical-value-p x y)))
+(defun clj-identical (x y) (clj-bool (identical-value-p x y)))
+(defcore-forward "identical?" (2 2) clj-identical)
 (defcore-forward "hash" (1 1) value-hash)
 (defcore "not" (1 1) (x) (clj-bool (not (truthy-p x))))
 (defcore "fn?" (1 1) (v)
@@ -1564,7 +1570,8 @@
 (defcore "ifn?" (1 1) (v)
   (clj-bool (or (clj-function-p v) (clj-multifn-p v) (clj-ref-p v) (clj-promise-p v) (functionp v) (named-value-p v) (clj-var-p v)
                 (kindp v :map) (kindp v :vector) (kindp v :set) (clj-transient-p v) (foreign-function-p v))))
-(defcore "nil?" (1 1) (x) (clj-bool (clj-nil-p x)))
+(defun clj-nil-test (x) (clj-bool (clj-nil-p x)))
+(defcore-forward "nil?" (1 1) clj-nil-test)
 (defcore "true?" (1 1) (x) (clj-bool (eq x t)))
 (defcore "false?" (1 1) (x) (clj-bool (eq x :false)))
 (defcore "number?" (1 1) (v) (clj-bool (clj-number-p v)))
@@ -1608,7 +1615,8 @@
 (defcore "keyword?" (1 1) (v) (clj-bool (and (named-value-p v) (eq (named-value-kind v) :keyword))))
 (defcore "symbol?" (1 1) (v) (clj-bool (and (named-value-p v) (eq (named-value-kind v) :symbol))))
 (defcore "ident?" (1 1) (v) (clj-bool (named-value-p v)))
-(defcore "boolean" (1 1) (v) (clj-bool (truthy-p v)))
+(defun clj-boolean (v) (clj-bool (truthy-p v)))
+(defcore-forward "boolean" (1 1) clj-boolean)
 (defcore "any?" (1 1) (v) (declare (ignore v)) t)
 (defcore "symbol" (1 2) (value &optional (name nil supplied))
   (construct-name :symbol value name supplied))
@@ -1629,9 +1637,16 @@
   (unless (clj-integer-p x) (raise-clj :type "Expected an integer")) (clj-bool (evenp (integer-magnitude x))))
 (defcore "odd?" (1 1) (x)
   (unless (clj-integer-p x) (raise-clj :type "Expected an integer")) (clj-bool (oddp (integer-magnitude x))))
-(defcore "zero?" (1 1) (x) (clj-bool (eql (number-order x 0) 0)))
-(defcore "pos?" (1 1) (x) (clj-bool (eql (number-order x 0) 1)))
-(defcore "neg?" (1 1) (x) (clj-bool (eql (number-order x 0) -1)))
+
+(defmacro defcore-sign-test (name worker predicate order)
+  `(progn
+     (defun ,worker (x)
+       (clj-bool (if (integerp x) (,predicate x) (eql (number-order x 0) ,order))))
+     (defcore-forward ,name (1 1) ,worker)))
+
+(defcore-sign-test "zero?" clj-zero zerop 0)
+(defcore-sign-test "pos?" clj-positive plusp 1)
+(defcore-sign-test "neg?" clj-negative minusp -1)
 
 (defmacro defcore-fixed-arithmetic (name entry worker arity)
   (let ((parameters (loop repeat arity collect (gensym "ARG"))))

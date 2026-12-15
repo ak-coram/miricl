@@ -35,9 +35,14 @@
    (false? (undefined? (.echo obj nil)))
    (let [missing (.-missing data)]
      (and (nil? missing) (undefined? (.echo obj missing))
+          (false? (boolean missing)) (false? (identical? missing nil))
           (if missing false true)))
    (false? (nil? :js-undefined))
    (identical? (.-items data) (.-items data))
+   (let [items (.-items data) local [2 3]]
+     (and (false? (identical? items #js [2 3]))
+          (false? (identical? items local))
+          (false? (identical? local items))))
    (let [linked (binding [*compiler-options* {:direct-linking true}]
                 (eval '(fn [value] (aget value "items" 1))))]
      (with-redefs [clojure.core/aget (constantly :replacement)]

@@ -1403,12 +1403,25 @@
                     (lambda (index) `(local.get ,(nth index arguments)))))
                 operands)))))
 
+(defun javascript-short-primitive-entries ()
+  ;; CALLBACK also checks its argument. Optional and variadic operations
+  ;; have their own list adapters. The short list reader needs a first slot.
+  (loop for (name primitive operation minimum maximum) in *native-javascript-functions*
+        when (and (eql minimum maximum) (plusp minimum) (not (eq name 'miricl-js:callback)))
+          collect (list primitive minimum '$javascript
+                    (cons (list :constant operation)
+                      (ecase minimum
+                        (1 '(0 (:null) (:null)))
+                        (2 '(0 1 (:null)))
+                        (3 (assert (equal name '(setf miricl-js:property))) '(1 2 0)))))))
+
 (defun short-primitive-entries ()
   ;; Sealed kernel imports cover a few additional bootstrap operations. Keep
   ;; that registry independent of the public, checked calling convention.
   (let ((entries (remove-if (lambda (entry) (> (second entry) 4))
                             (list-primitive-entries))))
     (append entries
+      (javascript-short-primitive-entries)
       (loop for (name arity target) in (native-fixed-primitive-entries)
             unless (assoc name entries) collect
               (list name arity target (loop for i below arity collect i))))))

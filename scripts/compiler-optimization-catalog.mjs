@@ -137,6 +137,7 @@ const rawCounterGroups = {
   'wasm-dead-function-removal': [['optimization/removed-functions', 'removed functions']],
   'wasm-dead-import-removal': [['optimization/removed-imports', 'removed imports']],
   'literal-function-fusion': [['optimization/literal-function-fusion', 'fused instruction pairs']],
+  'literal-primary-call': [['optimization/literal-primary-call', 'fused named calls']],
   'captured-cell-read': [['optimization/captured-cell-read', 'fused captured binding reads']],
   'raw-vector-index': [['optimization/raw-vector-index', 'unboxed vector subscripts']],
   'literal-symbol-access': [
@@ -490,6 +491,8 @@ export const optimizationCatalog = Object.freeze([
     'native function and import indices', 'Assigns frequently referenced definitions and surviving imports shorter indices and relocates their references.'),
   entry('literal-function-fusion', 'Native literal and function lookup fusion', 'wasm-module-passes', 'Wasm module',
     'literal and function-lookup pairs', 'Combines repeated literal-load and function-lookup instructions into a fused runtime lookup.'),
+  entry('literal-primary-call', 'Named function lookup and call fusion', 'wasm-module-passes', 'Wasm module',
+    'primary-value calls with zero to four arguments', 'Combines live function lookup and invocation in one checked runtime call when the replacement reduces module size.'),
   entry('captured-cell-read', 'Captured binding cell read fusion', 'wasm-module-passes', 'Wasm module',
     'adjacent capture and cell reads', 'Reads a captured binding through one checked runtime call when module pricing admits the substitution.'),
   entry('raw-vector-index', 'Raw signed vector subscripts', 'wasm-module-passes', 'Wasm module',

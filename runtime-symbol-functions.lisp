@@ -669,6 +669,15 @@
   #@(drop (call $natural-count (local.get $suffix)))
   #@(call $generated-name-cl (local.get $prefix) (local.get $suffix)))
 
+;; FBOUNDP sees global bindings only. A matching ordinary function suffices
+;; without inspecting the macro table. Read both roots live, including NIL.
+(define-runtime-function $symbol-fboundp (($id i32)) (:nullable-object)
+  #@(if (i32.eqz (ref.is_null (call $symbol-index-get (global.get $function-bindings) (local.get $id))))
+    (then (return (call $symbol (i32.const 1)))))
+  #@(if (i32.eqz (ref.is_null (call $symbol-index-get (global.get $macro-bindings) (local.get $id))))
+    (then (return (call $symbol (i32.const 1)))))
+  #@(call $bool (i32.and (call $native-function-flags (local.get $id)) (i32.const 12))))
+
 (define-runtime-function $symbol-apply (($id i32) ($args :nullable-object)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($rest :nullable-object)
            ($value :nullable-object) ($prefix :nullable-object) ($suffix :nullable-object) ($p :nullable-object))
@@ -742,13 +751,10 @@
       #@(drop (call $store-function (local.get $a) (ref.null eq)))
       #@(return (local.get $a)))
     (fboundp
-      #@(if (call $symbolp (local.get $a))
-        (then (if (i32.eqz (ref.is_null (call $macro-function (local.get $a) (ref.null eq))))
-          (then (return (call $symbol (i32.const 1)))))))
-      #@(local.set $value (call $function-binding (local.get $a)))
-      #@(if (i32.eqz (ref.is_null (local.get $value)))
-          (then (return (call $symbol (i32.const 1)))))
-      #@(return (call $bool (i32.and (call $native-function-flags (call $id (local.get $a))) (i32.const 12))))))
+      #@(if (i32.ne (local.tee $id (call $id (local.get $a))) (i32.const -1))
+        (then (return_call $symbol-fboundp (local.get $id))))
+      ;; FUNCTION-BINDING validates the complete SETF name before reading.
+      #@(return (call $bool (i32.eqz (ref.is_null (call $function-binding (local.get $a))))))))
   (wat-fail :undefined-function)
   #@(ref.null eq))
 
@@ -881,5 +887,6 @@
   ($wrapper-source-function) ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($function-binding) ($fdefinition) ($canonical-builtin-function) ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
+  ($symbol-fboundp)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)
   ($initialize-symbol-functions))

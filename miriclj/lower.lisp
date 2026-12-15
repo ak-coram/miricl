@@ -1034,6 +1034,10 @@
           (if (and index (plusp index)) (named-hir 'svref entries (constant-hir index)) operator)))
       (lower-expression form environment nil)))
 
+(defun lower-boolean (test)
+  (miriclj.hir::conditional test
+    (lambda () (constant-hir t)) (lambda () (constant-hir :false))))
+
 (defun lower-inline-worker (worker arguments fallback)
   ;; Operands are already HIR values. Only plain integers can use CL
   ;; arithmetic directly. Other numeric representations need the worker's
@@ -1041,6 +1045,7 @@
   (let ((op (case worker
               (clj-increment '1+) (clj-decrement '1-) (clj-add '+)
               ((clj-subtract clj-negate) '-) (clj-multiply '*)
+              (clj-zero 'zerop) (clj-positive 'plusp) (clj-negative 'minusp)
               (clj-less '<) (clj-greater '>) (clj-less-equal '<=)
               (clj-greater-equal '>=) ((clj-number-equal clj-equal) '=))))
     (if op
@@ -1053,14 +1058,24 @@
                first)
            (lambda ()
              (let ((result (miriclj.hir::call-named op arguments)))
-               (if (member op '(< > <= >= =))
-                   (miriclj.hir::conditional result
-                     (lambda () (constant-hir t)) (lambda () (constant-hir :false)))
+               (if (member op '(zerop plusp minusp < > <= >= =))
+                   (lower-boolean result)
                    (miriclj.hir::conditional
                     (named-hir 'typep result (constant-hir '(signed-byte 64)))
                     (lambda () result) (lambda () (named-hir 'make-bigint result))))))
            fallback))
-        (funcall fallback))))
+        (case worker
+          (clj-identical
+           ;; Distinct wrappers can denote the same JavaScript object.
+           (miriclj.hir::conditional (miriclj.hir::call-named 'eq arguments)
+             (lambda () (constant-hir t))
+             (lambda () (lower-boolean (miriclj.hir::call-named 'foreign-identical-p arguments)))))
+          (clj-nil-test
+           (miriclj.hir::conditional (first arguments)
+             (lambda () (lower-boolean (named-hir 'eq (first arguments) (constant-hir :js-undefined))))
+             (lambda () (constant-hir t))))
+          (clj-boolean (lower-boolean (lower-test (first arguments))))
+          (otherwise (funcall fallback))))))
 
 (defun lower-invocation (items op environment)
   (multiple-value-bind (slot index direct worker core inline)
@@ -1070,7 +1085,9 @@
           (arguments (exprs (cdr items) environment)))
       (flet ((ordinary ()
                (let ((invoker (nth (length arguments)
-                                   '(invoke-value-0 invoke-value-1 invoke-value-2 invoke-value-3))))
+                                   '(invoke-value-0 invoke-value-1 invoke-value-2
+                                     invoke-value-3 invoke-value-4 invoke-value-5
+                                     invoke-value-6 invoke-value-7 invoke-value-8))))
                  (apply #'named-hir (or invoker 'invoke-value) callable arguments)))
              (positional ()
                (if (or (integerp worker) (eq worker t)) (constant-hir worker)

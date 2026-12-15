@@ -67,6 +67,14 @@
   (assert (= true (< (do (swap! seen inc) :ignored))))
   (assert (= 1 @seen)))
 
+(let [signs (fn [x] [(zero? x) (pos? x) (neg? x)])]
+  (assert (= [false false true] (signs -1) (signs -1/2)))
+  (assert (= [true false false] (signs 0) (signs -0.0)))
+  (assert (= [false false false] (signs ##NaN)))
+  (with-redefs [clojure.core/pos? vector]
+    (assert (= [false true false] (signs hi)))
+    (assert (= [hi] (#'pos? hi)))))
+
 (let [captured + live #'clojure.core/+]
   (assert (same-number? 9223372036854775808N (apply captured [hi 1])))
   (assert (same-number? 9223372036854775807N (reduce captured [hi 1 -1])))

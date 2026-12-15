@@ -325,6 +325,11 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-return-counted8" (:object :object :object :object :object :object :object :object :i32) :object)
     ("native-call3" (:object :object :object :object) :object)
     ("native-call4" (:object :object :object :object :object) :object)
+    ("native-named0" (:object :i32) :object)
+    ("native-named1" (:object :i32 :object) :object)
+    ("native-named2" (:object :i32 :object :object) :object)
+    ("native-named3" (:object :i32 :object :object :object) :object)
+    ("native-named4" (:object :i32 :object :object :object :object) :object)
     ("native-standard-call0" (:i32) :object)
     ("native-standard-call1" (:i32 :object) :object)
     ("native-typep-integer-range" (:i32 :object :object :i64 :i64) :object)
@@ -866,7 +871,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
       (gethash target *wasm-argument-usages*))))
 
 (defun emit-native-packet-operands (inputs)
-  (wasm-get (first inputs)) (wasm-get (second inputs))
+  ;; Packet helpers use the active dynamic state. Keep the ABI slot.
+  (wasm-null) (wasm-get (second inputs))
   (wasm-arguments (cddr inputs) (native-call-usage inputs)))
 
 (defun emit-native-call-operands (inputs)
@@ -945,6 +951,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   (let ((inputs (native-low-field-inputs instruction)))
     (when inputs (return-from native-live-inputs inputs)))
   (let ((inputs (hir-instruction-inputs instruction))
+        (implicit nil)
         (test (and (eq (hir-instruction-opcode instruction) :branch)
                    (native-active-branch-test instruction)))
         (reused (and *wasm-reused-values*
@@ -960,13 +967,21 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     (when (and (eq (hir-instruction-opcode instruction) :values)
                (native-value-slot *wasm-scalar-groups* (hir-instruction-output instruction)))
       (return-from native-live-inputs (and inputs (list (first inputs)))))
+    ;; Globals and calls use active state. A nonlocal exit needs the token
+    ;; and values. None needs an entry snapshot or its lexical aliases.
+    ;; Leave other producers and independent restore edges intact.
+    (when (member (hir-instruction-opcode instruction)
+                  '(:global-read :global-write :call :multiple-value-call :block-return))
+      (setq implicit
+        (or (and (eq (hir-instruction-opcode instruction) :call)
+                 (or (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
+                     (member instruction *wasm-tail-calls* :test #'eq)))
+            (native-tail-environment-p (first inputs) (hir-value-owner (first inputs)) 32))))
     (when (eq (hir-instruction-opcode instruction) :call)
       (let ((usage (native-call-usage inputs)))
         (when usage
           (return-from native-live-inputs
-            (append (if (or (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
-                            (member instruction *wasm-tail-calls* :test #'eq))
-                        (list (second inputs)) (list (first inputs) (second inputs)))
+            (append (if implicit (list (second inputs)) (list (first inputs) (second inputs)))
               (loop for input in (cddr inputs) for index from 0
                     when (logbitp index usage) collect input))))))
     ;; An uncaptured lexical exit lowers to an ordinary edge. Only its value
@@ -1007,13 +1022,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                                  (hir-value-type (fourth inputs))))
                          (and known (= low high))))))
               (list (third inputs)) (cddr inputs))
-          ;; Scalar runtime calls use the active dynamic state directly. Their
-          ;; emitter does not read the HIR environment operand, so it must not
-          ;; keep an otherwise unused entry snapshot alive.
-          (if (and (eq (hir-instruction-opcode instruction) :call)
-                   (or (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
-                       (member instruction *wasm-tail-calls* :test #'eq)))
-              (cdr inputs) inputs)))))
+          (if implicit (cdr inputs) inputs)))))
 
 (defun native-direct-cells (function)
   (declare (type simple-vector function))
@@ -2664,8 +2673,7 @@ exhausted work budgets keep every incoming value group."
                  "native-set-aref-checked"
                  (nth arity '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4")))))
           ((emit-native-compact-call inputs arity :primary))
-          (t (wasm-null) (wasm-get (second inputs))
-             (wasm-arguments (cddr inputs) (native-call-usage inputs))
+          (t (emit-native-packet-operands inputs)
              (wasm-call "native-primary-call")))))
 
 (defun native-type-integer-width (type)
@@ -4301,11 +4309,13 @@ An inverted endpoint pair denotes an empty intersection."
            (setq block (first (hir-instruction-attributes terminator))))
           (otherwise (return nil)))))))
 
-(defun native-tail-environment-p (environment function)
+(defun native-tail-environment-p (environment function fuel)
   (declare (type simple-vector environment function))
   ;; A binding or captured exit in another branch must not inhibit this
   ;; call. Uncaptured BLOCKs add HIR tokens but no runtime dynamic extent.
-  (loop
+  ;; Tail planning also visits unreachable blocks where dominance does
+  ;; not preclude cycles. The value count covers any acyclic chain.
+  (loop repeat fuel do
     (when (eq environment (hir-function-environment function)) (return t))
     (let ((producer (hir-value-producer environment)))
       (unless (and (%hir-instruction-p producer)
@@ -4313,7 +4323,9 @@ An inverted endpoint pair denotes an empty intersection."
                    (not (hir-target-captured-p (first (hir-instruction-attributes producer)))))
         (return nil))
       (let ((token (hir-value-producer (first (hir-instruction-inputs producer)))))
-        (unless (and (%hir-instruction-p token) (eq (hir-instruction-opcode token) :block-enter))
+        (unless (and (%hir-instruction-p token) (eq (hir-instruction-opcode token) :block-enter)
+                     (eq (first (hir-instruction-attributes token))
+                         (first (hir-instruction-attributes producer))))
           (return nil))
         (setq environment (first (hir-instruction-inputs token)))))))
 
@@ -4327,7 +4339,8 @@ An inverted endpoint pair denotes an empty intersection."
                (output (and instruction (hir-instruction-output instruction))))
           (when (and instruction (not (gethash instruction *wasm-inline-vector-calls*))
                   (member (hir-instruction-opcode instruction) '(:call :multiple-value-call))
-                  (native-tail-environment-p (first (hir-instruction-inputs instruction)) function)
+                  (native-tail-environment-p (first (hir-instruction-inputs instruction)) function
+                                             (hir-function-value-count function))
                   (or (not (native-value-slot *wasm-single-calls* output))
                       ;; Wide scalar sites previously used ordinary tail
                       ;; dispatch. The fixed primary convention must not
@@ -4362,7 +4375,8 @@ An inverted endpoint pair denotes an empty intersection."
               (cond ((member site *wasm-tail-calls* :test #'eq) :other-lowering)
                     ((>= (hir-function-debug-level function) 2) :debug-policy)
                     ((gethash site *wasm-inline-vector-calls*) :inline-vector-call)
-                    ((not (native-tail-environment-p (first (hir-instruction-inputs site)) function))
+                    ((not (native-tail-environment-p (first (hir-instruction-inputs site)) function
+                                                    (hir-function-value-count function)))
                      :dynamic-environment)
                     ((and (native-value-slot *wasm-single-calls* (hir-instruction-output site))
                           (not (native-named-single-call-p site function))) :single-call-convention)
@@ -4978,9 +4992,8 @@ An inverted endpoint pair denotes an empty intersection."
   (emit-native-canonical-integer-box (svref raw 2)))
 
 (defun emit-native-unused-context (value)
-  ;; Global access uses the active runtime state, but HIR retains its context
-  ;; dependency and producer effects. Discard a plain context local load
-  ;; while preserving any materialization in WASM-GET.
+  ;; Globals use active state. Entry and uncaptured aliases need no load.
+  ;; Preserve any other materialization in WASM-GET.
   (declare (type simple-vector value))
   (let* ((source (or (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value)) value))
          (raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* source))))
@@ -5646,7 +5659,7 @@ An inverted endpoint pair denotes an empty intersection."
                                  "native-primary-call" "native-call"))
                   (wasm-set output)))
          (return-from emit-native-instruction nil))
-       (wasm-get (first inputs)) (wasm-get (second inputs))
+       (wasm-null) (wasm-get (second inputs))
        (dolist (group (cddr inputs))
          (wasm-get group)
          (when (native-value-slot *wasm-scalar-groups* group) (wasm-null) (wasm-call "native-cons")))
@@ -9976,18 +9989,28 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (= (aref body (+ end 2)) #xd0)
          (= (aref body (+ end 3)) #x6f))))
 
-(defun native-pure-write-operand-p (body start end)
-  ;; The entire intervening span must push one externref without observing
-  ;; the name, signaling or changing state. An empty span makes the literal
-  ;; the value being stored, not the name of the binding.
-  (and (< start end)
-       (case (aref body start)
-         (#x20 (= (nth-value 1 (native-read-uleb body (1+ start))) end))
-         (#xd0 (and (= (+ start 2) end) (= (aref body (1+ start)) #x6f)))
-         (#x41 (let ((next (nth-value 1 (native-read-sleb body (1+ start)))))
-                 (and (= (+ next 4) end)
-                      (= (aref body next) #xfb) (= (aref body (+ next 1)) #x1c)
-                      (= (aref body (+ next 2)) #xfb) (= (aref body (+ next 3)) #x1b)))))))
+(defun native-pure-operands-p (body start end count)
+  ;; The complete gap must push exactly COUNT values without observing
+  ;; the earlier operand, signaling or changing state. EQREF locals and
+  ;; immediate i31 constants can be externalized without a callback.
+  (loop repeat count do
+    (unless (< start end) (return-from native-pure-operands-p nil))
+    (case (aref body start)
+      (#x20 (setq start (nth-value 1 (native-read-uleb body (1+ start))))
+            (when (and (<= (+ start 2) end) (= (aref body start) #xfb)
+                       (= (aref body (1+ start)) #x1b))
+              (incf start 2)))
+      (#xd0 (unless (and (<= (+ start 2) end) (= (aref body (1+ start)) #x6f))
+              (return-from native-pure-operands-p nil))
+            (incf start 2))
+      (#x41 (setq start (nth-value 1 (native-read-sleb body (1+ start))))
+            (unless (and (<= (+ start 4) end)
+                         (= (aref body start) #xfb) (= (aref body (1+ start)) #x1c)
+                         (= (aref body (+ start 2)) #xfb) (= (aref body (+ start 3)) #x1b))
+              (return-from native-pure-operands-p nil))
+            (incf start 4))
+      (otherwise (return-from native-pure-operands-p nil))))
+  (= start end))
 
 (defun native-fuse-runtime-calls (bodies decoded live functions used entries &optional (mode :all))
   ;; Work on emitted instructions after local optimization and liveness.
@@ -10015,13 +10038,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (standard-lookup (and standard (aref used standard) (native-import-position "native-literal-standard-function")))
          (actual (make-array size :initial-element 0))
          (replacements (make-hash-table :test 'eq)) (removed (make-hash-table :test 'eq))
-         (pairs 0) (unaries 0) (captures 0) (reads 0) (writes 0) (standards 0))
+         (pairs 0) (unaries 0) (captures 0) (reads 0) (writes 0) (standards 0) (named nil))
     ;; Relocated function offsets are assigned below LENGTH(FUNCTIONS) by the
     ;; module planner. Guard their sum with imports before unchecked u32 pricing.
     (when (> (+ size (length functions)) #x100000000)
       (return-from native-fuse-runtime-calls nil))
-    (unless (or capture-cell symbol-read symbol-write standard-lookup (and fused (or (and literal reference (aref used literal) (aref used reference))
-                                            (and unary (aref used fused)))))
+    (unless (or capture-cell symbol-read symbol-write standard-lookup
+                (and fused (or (and literal reference (aref used literal) (aref used reference))
+                               (and application-abi (aref used fused)))))
       (return-from native-fuse-runtime-calls nil))
     (flet ((calls (op target)
              (and op (eql (native-op-code op) #x10) (eql (native-op-argument op) target))))
@@ -10037,7 +10061,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                          (= (native-op-end op) (native-op-start read)))
                 (setf (gethash op removed) 0 (gethash read replacements) capture-cell)
                 (incf captures))))
-          (when (or (calls op literal) (and unary (calls op fused)))
+          (when (or (calls op literal) (and application-abi (calls op fused)))
             (let* ((next (1+ position))
                    (reference-op (and (eql index literal) (< next (length ops)) (aref ops next)))
                    (consumer (and reference-op (member (native-op-code reference-op) '(#x10 #x12))
@@ -10047,6 +10071,20 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (lookup (if pair reference-op op))
                    (box-position (if pair (1+ next) next))
                    (call-position (1+ box-position)))
+              ;; Record exact primary calls during the lookup pass. Moving
+              ;; lookup into RETURN_CALL could escape a handler in this body.
+              (when (and application-abi (or pair (eql index fused)) (< box-position (length ops)))
+                (let* ((call (aref ops box-position))
+                       (source (native-op-argument call))
+                       (arity (and (eql (native-op-code call) #x10) (< source size)
+                                   (position (first (aref imports source))
+                                     '("native-call0" "native-call1" "native-call2" "native-call3" "native-call4")
+                                     :test #'equal)))
+                       (target (and arity (native-pure-operands-p body (native-op-end lookup)
+                                                                    (native-op-start call) arity)
+                                    (native-import-position (nth arity '("native-named0" "native-named1"
+                                      "native-named2" "native-named3" "native-named4"))))))
+                  (when target (push (list op (and pair reference-op) call target) named))))
               (cond ((and (or (and symbol-read (eql consumer read))
                               (and standard-lookup (eql consumer standard)))
                           (= (native-op-end op) (native-op-start reference-op)))
@@ -10055,7 +10093,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                            (if (eql consumer read) (progn (incf reads) symbol-read)
                                (progn (incf standards) standard-lookup))))
                     ((and symbol-write (eql consumer write)
-                          (native-pure-write-operand-p body (native-op-end op) (native-op-start reference-op)))
+                          (native-pure-operands-p body (native-op-end op) (native-op-start reference-op) 1))
                      (setf (gethash op removed) 0 (gethash reference-op replacements) symbol-write)
                      (incf writes))
                     ((and unary (or pair (eql index fused)) (< call-position (length ops))
@@ -10071,17 +10109,35 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     (pair
                      (setf (gethash op replacements) fused (gethash reference-op removed) 0)
                      (incf pairs))))))))
-    (when (zerop (+ pairs unaries captures reads writes standards)) (return-from native-fuse-runtime-calls nil))
-    (cond ((native-apply-runtime-fusions bodies decoded live functions used entries actual
-             replacements removed
-             (append (when (plusp unaries) (list unary)) (when (plusp writes) (list symbol-write))))
-           (when (plusp pairs) (compiler-statistic :optimization/literal-function-fusion nil pairs))
-           (when (plusp unaries) (compiler-statistic :optimization/literal-unary-integer-call nil unaries))
-           (when (plusp captures) (compiler-statistic :optimization/captured-cell-read nil captures))
-           (when (plusp reads) (compiler-statistic :optimization/literal-symbol-read nil reads))
-           (when (plusp writes) (compiler-statistic :optimization/literal-symbol-write nil writes))
-           (when (plusp standards) (compiler-statistic :optimization/literal-standard-function nil standards))
-           t)
+    ;; Charge named calls against the accepted lookup plan. Pricing consumes
+    ;; its frequency array even on failure, so preserve the original counts
+    ;; for an unfused pair when the lookup alone would grow the module.
+    (let* ((prior (plusp (+ pairs unaries captures reads writes standards)))
+           (counts (if (and prior named) (copy-seq actual) actual))
+           (applied (and prior (native-apply-runtime-fusions bodies decoded live functions used entries counts
+                                replacements removed
+                                (append (when (plusp unaries) (list unary)) (when (plusp writes) (list symbol-write)))))))
+      (when applied
+        (when (plusp pairs) (compiler-statistic :optimization/literal-function-fusion nil pairs))
+        (when (plusp unaries) (compiler-statistic :optimization/literal-unary-integer-call nil unaries))
+        (when (plusp captures) (compiler-statistic :optimization/captured-cell-read nil captures))
+        (when (plusp reads) (compiler-statistic :optimization/literal-symbol-read nil reads))
+        (when (plusp writes) (compiler-statistic :optimization/literal-symbol-write nil writes))
+        (when (plusp standards) (compiler-statistic :optimization/literal-standard-function nil standards)))
+      (when named
+        (clrhash replacements) (clrhash removed)
+        (let ((targets nil))
+          (dolist (site named)
+            (setf (gethash (first site) removed) 0
+                  (gethash (third site) replacements) (fourth site))
+            (when (and (second site) (not applied)) (setf (gethash (second site) removed) 0))
+            (pushnew (fourth site) targets))
+          (when (native-apply-runtime-fusions bodies decoded live functions used entries
+                  (if applied counts actual) replacements removed targets)
+            (compiler-statistic :optimization/literal-primary-call nil (length named))
+            (return-from native-fuse-runtime-calls t))))
+      (when applied (return-from native-fuse-runtime-calls t)))
+    (cond
           ((and (plusp (+ reads writes standards)) (plusp (+ captures pairs unaries)))
            (or (native-fuse-runtime-calls bodies decoded live functions used entries :previous)
                (native-fuse-runtime-calls bodies decoded live functions used entries :symbols)))
@@ -10289,7 +10345,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                   ;; there supplies the value. The other entries take index last.
                   (when (and target (member (native-op-code consumer) '(#x10 #x12))
                              (if (eql access write)
-                                 (native-pure-write-operand-p body (native-op-end op) (native-op-start consumer))
+                                 (native-pure-operands-p body (native-op-end op) (native-op-start consumer) 1)
                                  (= (native-op-end op) (native-op-start consumer))))
                     ;; Only the canonical status-1 conversion can lose its
                     ;; extra operands. Decode their instruction boundaries

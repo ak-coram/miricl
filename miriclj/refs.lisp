@@ -59,7 +59,7 @@
     (let ((iterator (unordered-iterator watches)))
       (loop while (funcall iterator :more?) do
         (multiple-value-bind (key watch) (funcall iterator :get)
-          (when watch (invoke-value watch key ref old new)))))))
+          (when watch (invoke-value-4 watch key ref old new)))))))
 
 (defun atom-commit (ref old new compare)
   ;; Both the user update function and validator may call back into this atom.
