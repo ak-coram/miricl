@@ -251,14 +251,17 @@
               (externalp (or (%word kind "EXTERNAL-SYMBOL") (%word kind "EXTERNAL-SYMBOLS")))
               (source (if (or (%accept "IN") (%accept "OF")) (%take)
                           (if hashp (error 'program-error) '*package*)))
-              (operations (%iterator-operations source
+              (operations (%iterator-operations (if hashp source (list 'list source))
                 (cond (hashp nil) (allp '(:internal :external :inherited))
                       (presentp '(:internal :external)) (externalp '(:external))
                       (t (error 'program-error)))))
               (state (%bind (gensym) (car operations)))
-              (step (%bind (gensym) (list 'function (cadr operations))))
-              (key (%bind (gensym) nil)) (value (%bind (gensym) nil)) (more (%bind (gensym) nil))
-              (advance (list 'multiple-value-setq (list more key value) (list 'funcall step state))))
+              (more (%bind (gensym) nil)) (key (%bind (gensym) nil))
+              (value (and hashp (or (not keyp) (%peek "USING")) (%bind (gensym) nil)))
+              ;; Only fresh lexical targets. Emit the simple MULTIPLE-VALUE-SETQ
+              ;; expansion directly and discard any unrequested trailing values.
+              (advance (list '%%parallel-place-form 3 (if value (list more key value) (list more key))
+                             (list (cadr operations) state))))
          (%bind (gensym) advance)
          (%pattern var (if (and hashp (not keyp)) value key) t)
          (push (%stop (list 'not more)) %body)
@@ -419,7 +422,7 @@
                            (reverse %final) (list %result)))))))))))))
 
 (defparameter *loop-library-symbols*
-  (stable-sort (append '(%%list-test %%list-accumulate %%case-form %%numeric-collect %%parallel-place-form %%arithmetic-step)
+  (stable-sort (append '(%%list-test %%list-accumulate %%case-form %%numeric-collect %%arithmetic-step)
                       (runtime-library-symbols *loop-library*)) #'string< :key #'symbol-name))
 
 (defun loop-library-reference (symbol)

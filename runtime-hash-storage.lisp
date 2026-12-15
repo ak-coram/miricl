@@ -660,45 +660,63 @@
 
 (define-runtime-function $strong-hash-snapshot-step (($scan (ref $strong-hash-scan)))
     ((ref null $strong-hash-scan) :nullable-object :nullable-object i32)
-  (:locals ($table (ref $hash-table)) ($destination :object) ($prior :nullable-object)
-           ($descriptor (ref $vector)) ($pairs (ref $vector)) ($next i32)
-           ($slot i32) ($boundary i32) ($capacity i32) ($offset i32))
+  (:locals ($table (ref $hash-table)) ($descriptor (ref $vector)) ($pairs (ref $vector))
+           ($controls :nullable-object) ($next i32) ($slot i32) ($capacity i32)
+           ($live i32) ($skip i32) ($offset i32))
   #@(local.set $table (struct.get $strong-hash-scan $owner (local.get $scan)))
   #@(block $done
     (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
     (br_if $done (i32.eqz (struct.get $obj $n (local.get $table))))
-    (local.set $destination (struct.get $strong-hash-scan $storage (local.get $scan)))
-    (local.set $prior (struct.get $strong-hash-scan $prior (local.get $scan)))
-    (local.set $boundary (call $strong-hash-capacity (local.get $destination)))
-    (local.set $capacity (local.get $boundary))
-    (if (i32.eqz (ref.is_null (local.get $prior)))
-      (then (local.set $capacity (i32.add (local.get $capacity)
-        (call $strong-hash-capacity (local.get $prior))))))
-    (loop $advance
+    (loop $generation
+      ;; NEXT spans both generations. SLOT indexes the selected descriptor.
       (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
-      (br_if $done (i32.ge_u (local.get $next) (local.get $capacity)))
-      (if (i32.eqz (i32.and (local.get $next) (i32.const 31)))
-        (then
-          (call $thread-checkpoint)
-          (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
-          (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
-          (br_if $done (i32.ge_u (local.get $next) (local.get $capacity)))))
       (local.set $slot (local.get $next))
-      (local.set $descriptor (if (result (ref $vector))
-          (i32.lt_u (local.get $next) (local.get $boundary))
-        (then (call $vector-data (local.get $destination)))
-        (else
-          (local.set $slot (i32.sub (local.get $next) (local.get $boundary)))
-          (call $vector-data (local.get $prior)))))
-      (struct.set $strong-hash-scan $next (local.get $scan) (i32.add (local.get $next) (i32.const 1)))
-      (if (call $strong-hash-live-p (array.get $vector (local.get $descriptor) (i32.const 0)) (local.get $slot))
+      (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $storage (local.get $scan))))
+      (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
+      (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
+      (if (i32.ge_u (local.get $slot) (local.get $capacity))
         (then
+          (br_if $done (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
+          (local.set $slot (i32.sub (local.get $slot) (local.get $capacity)))
+          (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $prior (local.get $scan))))
           (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
-          (local.set $offset (i32.shl (local.get $slot) (i32.const 1)))
-          (return (local.get $scan) (array.get $vector (local.get $pairs) (local.get $offset))
-            (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1)))
-            (i32.const 1))))
-      (br $advance)))
+          (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
+          (br_if $done (i32.ge_u (local.get $slot) (local.get $capacity)))))
+      (loop $advance
+        ;; A nested step can advance this cursor. Replacement or removal
+        ;; can edit the current storage, so inspect its contents after service.
+        (if (i32.eqz (i32.and (local.get $next) (i32.const 31)))
+          (then
+            (call $thread-checkpoint)
+            (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
+            (br_if $generation (i32.ne (local.get $next) (struct.get $strong-hash-scan $next (local.get $scan))))))
+        ;; Tiny tables have an eight-bit mask and no prior generation.
+        ;; Both flat generations contain whole blocks of sixteen bytes,
+        ;; so NEXT and SLOT have the same lane. Skip empty (0) and deleted (1).
+        (local.set $controls (array.get $vector (local.get $descriptor) (i32.const 0)))
+        (local.set $live
+          (if (result i32) (ref.test (ref $packed-vector) (local.get $controls))
+            (then (i8x16.bitmask (i8x16.gt_u
+              (array.get $array-blocks (call $packed-blocks (local.get $controls))
+                (i32.shr_u (local.get $slot) (i32.const 4)))
+              (i8x16.splat (i32.const 1)))))
+            (else (i32.wrap_i64 (call $scalar-integer-value (local.get $controls))))))
+        (local.set $live (i32.shr_u (local.get $live) (i32.and (local.get $slot) (i32.const 15))))
+        (if (i32.eqz (local.get $live))
+          (then
+            (br_if $done (i32.lt_u (local.get $capacity) (i32.const 16)))
+            (local.set $next (i32.add (i32.or (local.get $next) (i32.const 15)) (i32.const 1)))
+            (struct.set $strong-hash-scan $next (local.get $scan) (local.get $next))
+            (local.set $slot (i32.add (i32.or (local.get $slot) (i32.const 15)) (i32.const 1)))
+            (br_if $advance (i32.lt_u (local.get $slot) (local.get $capacity)))
+            (br $generation)))
+        (local.set $skip (i32.ctz (local.get $live)))
+        (struct.set $strong-hash-scan $next (local.get $scan)
+          (i32.add (i32.add (local.get $next) (local.get $skip)) (i32.const 1)))
+        (local.set $offset (i32.shl (i32.add (local.get $slot) (local.get $skip)) (i32.const 1)))
+        (return (local.get $scan) (array.get $vector (local.get $pairs) (local.get $offset))
+          (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1)))
+          (i32.const 1)))))
   #@(ref.null $strong-hash-scan) #@(ref.null eq) #@(ref.null eq) #@(i32.const 0))
 
 

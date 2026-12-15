@@ -333,6 +333,11 @@ dotted spine terminates ON before any further destructuring. Both drivers
 step the current tail after the body, using CDR or the supplied BY
 function.
 
+Hash and package drivers create one iterator and call its private step
+operation for the initial bindings and each parallel update. They bind
+the leading values needed by the clause in fresh temporaries. The step
+still returns its full value group on success and one NIL at exhaustion.
+
 Compatible accumulation clauses share a tail cursor per destination
 and expose the current head through INTO. COLLECT adds a fresh cons
 for each primary value. APPEND copies the spine unless a direct standard
@@ -1386,11 +1391,10 @@ Moving an entry installs it and tombstones the source in one commit.
 Clearing detaches both roots.
 
 MAPHASH, WITH-HASH-TABLE-ITERATOR and LOOP share a cursor checking both
-roots and layout generation. It reads current values and advances before
-callbacks. Insertion, migration and clearing change layout generation.
-Replacement and removal permit edits to the current mapping. Order remains
-unspecified. Package and hash LOOP drivers retain the iterator's complete
-group, including the package where applicable and one NIL at exhaustion.
+roots and layout generation. It scans live slots by mask, checks its
+position again after service and advances before invoking a callback.
+Insertion, migration and clearing change layout generation. Replacement
+and removal permit edits to the current mapping. Order remains unspecified.
 
 **** Serialization
 

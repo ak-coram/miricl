@@ -877,6 +877,10 @@
       (local.get $tail) (local.get $shift) (local.get $value)))))
 
 ;; Every IEEE word is a valid lane. Character storage requires Unicode scalars.
+(defun wat-invalid-character-code (code)
+  `(i32.or (i32.gt_u ,code (i32.const 1114111))
+    (i32.lt_u (i32.sub ,code (i32.const 55296)) (i32.const 2048))))
+
 (define-runtime-function $packed-invalid-characters (($value v128)) (v128)
   #@(v128.or
     (i32x4.gt_u (local.get $value) (i32x4.splat (i32.const 1114111)))
@@ -962,8 +966,7 @@
       (then
         (br_if $absent (i32.ne (local.get $tag) (i32.const 16)))
         (local.set $code (call $value-n (local.get $item)))
-        (br_if $malformed (i32.or (i32.gt_u (local.get $code) (i32.const 1114111))
-          (i32.lt_u (i32.sub (local.get $code) (i32.const 55296)) (i32.const 2048))))
+        (br_if $malformed ,(wat-invalid-character-code '(local.get $code)))
         (return (i32x4.splat (local.get $code)) (i32.const 1))))
     (if (i32.or (i32.eq (local.get $kind) (i32.const 5)) (i32.eq (local.get $kind) (i32.const 7)))
       (then
@@ -1564,8 +1567,7 @@
 
 (define-runtime-function $array-checked-character-code (($code i32)) (i32)
   ;; Character interning indexes the Unicode page table with this value.
-  (wat-fail-when #@(i32.or (i32.gt_u (local.get $code) (i32.const 1114111))
-    (i32.lt_u (i32.sub (local.get $code) (i32.const 55296)) (i32.const 2048))) :malformed-form)
+  (wat-fail-when (wat-string (wat-invalid-character-code '(local.get $code))) :malformed-form)
   #@(local.get $code))
 
 ;; Sequence bounds certify the index at the entry array. Check the physical

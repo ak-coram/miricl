@@ -84,6 +84,39 @@
           (then ,(clos-library-reference '%input-stream-p)) (else ,(clos-library-reference '%output-stream-p))) (ref.null eq)))
       (i32.const ,(runtime-error-code :expected-designator))))))
 
+;; A string input header owns exactly three cursor words: start, end and
+;; the last readable position. Check the current cursor through EOF before
+;; any slot access. The caller checks END against the live source extent.
+(define-runtime-function $string-input-limit (($stream (ref $obj)) ($position i32)) (i32)
+  (:locals ($bounds (ref $digits)) ($end i32))
+  #@(block $invalid
+    (local.set $bounds (br_on_null $invalid (struct.get $obj $digits (local.get $stream))))
+    (br_if $invalid (i32.ne (array.len (local.get $bounds)) (i32.const 3)))
+    (local.set $end (array.get $digits (local.get $bounds) (i32.const 1)))
+    (br_if $invalid (i32.gt_u (local.get $end) (i32.const 536870910)))
+    (br_if $invalid (i32.gt_u (local.get $position) (local.get $end)))
+    (br_if $invalid (i32.lt_u (local.get $position)
+      (array.get $digits (local.get $bounds) (i32.const 0))))
+    (return (local.get $end)))
+  #@(i32.const -1))
+
+(define-runtime-function $require-string-input (($stream :nullable-object)) ()
+  (:locals ($obj (ref $obj)) ($end i32) ($text :nullable-object))
+  ;; The caller identified a kind-39 header. A nested reader owns the
+  ;; live position. Displaced strings and views retain their original bounds.
+  #@(local.set $obj (ref.cast (ref $obj) (local.get $stream)))
+  #@(block $invalid
+    (local.set $end (call $string-input-limit (local.get $obj)
+      (select (global.get $source-position) (struct.get $obj $n (local.get $obj))
+              (ref.eq (local.get $stream) (global.get $reader-stream)))))
+    (br_if $invalid (i32.lt_s (local.get $end) (i32.const 0)))
+    (local.set $text (struct.get $obj $a (local.get $obj)))
+    (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $text))))
+    (br_if $invalid (i32.eqz (call $stringp-native (local.get $text))))
+    (br_if $invalid (i32.gt_u (local.get $end) (call $array-length (local.get $text))))
+    (return))
+  #@(call $input-stream-error (local.get $stream) (i32.const ,(runtime-symbol-id 'stream-error))))
+
 (define-runtime-function $stream-component (($stream :nullable-object) ($input i32)) (:object)
   (:locals ($tag i32))
   #@(loop $resolve
@@ -101,6 +134,7 @@
               (then (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $stream))))))
               (else (struct.get $text-stream $closed (call $require-output-stream (local.get $stream)))))
           (then (call $input-stream-error (local.get $stream) (i32.const ,(runtime-symbol-id 'stream-error)))))
+        (if (local.get $input) (then (call $require-string-input (local.get $stream))))
         (return (ref.as_non_null (local.get $stream)))))
     (if (i32.and (i32.eq (local.get $tag) (i32.const 46)) (i32.eqz (local.get $input)))
       (then
@@ -244,6 +278,7 @@
     (then (call $list-type-error (local.get $stream) (i32.const ,(runtime-symbol-id 'file-stream)))))
   #@(if (i32.eq (call $tag (local.get $stream)) (i32.const 39))
     (then
+      (call $require-string-input (local.get $stream))
       (if (ref.eq (local.get $stream) (global.get $reader-stream))
         (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (global.get $source-position))))
       (local.set $first (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 0)))
@@ -383,5 +418,5 @@
 
 (define-runtime-section constructed-stream-runtime-wat ()
   ($streamp-native) ($gray-function) ($gray-call) ($gray-p) ($streamp) ($gray-query-p) ($require-stream-cl) ($require-stream) ($stream-direction) ($stream-open-p) ($require-stream-direction)
-  ($stream-component) ($stream-element-type-native) ($stream-interactive-p)
+  ($string-input-limit) ($require-string-input) ($stream-component) ($stream-element-type-native) ($stream-interactive-p)
   ($output-stream-column) ($write-byte-stream) ($stream-file-query) ($constructed-stream-apply))

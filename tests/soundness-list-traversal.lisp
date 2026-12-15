@@ -11,6 +11,9 @@
         (compile-native '(lambda (function xs) (mapcar function xs))))
       (pairing
         (compile-native '(lambda (xs ys) (mapcar #'list xs ys))))
+      (first-external
+        (compile-native '(lambda (packages)
+          (with-package-iterator (next packages :external) (next)))))
       (pieces
         (compile-native '(lambda (xs)
           (loop repeat 1 append (list* xs) append (cons :fixed xs) collect :done))))
@@ -36,7 +39,7 @@
           (let ((delivered nil))
             (some (lambda (x) (and delivered x))
                   (list (progn (funcall arm (lambda () (setq delivered t))) :ready)))))))
-      (seen nil) (armed nil) (xs (list 1 2)) (bad (list :cycle)))
+      (seen nil) (armed nil) (xs (list 1 2)) (bad (list :cl)))
   (setf (cdr bad) bad)
   (and (equal (multiple-value-list
                 (funcall search (lambda (event) (push event seen))))
@@ -69,6 +72,11 @@
        (equal (multiple-value-list (funcall product '(1/2 4) 3)) '(6 :finished))
        (handler-case (progn (funcall mapping #'identity bad) nil) (type-error () t))
        (handler-case (progn (funcall pairing nil '(a . b)) nil) (type-error () t))
+       ;; Reject malformed package lists, then reuse the same compiled iterator.
+       (handler-case (progn (funcall first-external '(:cl . 3)) nil) (type-error () t))
+       (handler-case (progn (funcall first-external bad) nil) (type-error () t))
+       (multiple-value-bind (found item status owner) (funcall first-external '(:cl))
+         (and found (symbolp item) (eq status :external) (eq owner (find-package :cl))))
        ;; Traversal results after a callback rewires a cdr are unspecified.
        ;; The runtime still bounds traversal or rejects the malformed spine.
        (let ((input (list 1 2)) (calls 0))

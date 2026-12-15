@@ -1,5 +1,5 @@
-;;;; Indexed package entry algorithms. Native callbacks expose checked fields;
-;;;; every hash, chain, visibility and membership traversal lives here.
+;;;; Indexed package entry algorithms. Native callbacks expose checked fields.
+;;;; The resumable cursor advances in runtime-packages.lisp.
 (in-package #:miricl-runtime)
 (export '(package-name-hash find-present-package-entry find-inherited-package-entry
           find-accessible-package-entry package-symbol-shadowed-p package-entry-conflict-p))
@@ -97,7 +97,7 @@
      (if (eq symbol existing) nil (if (member-eq existing shadows) nil t)))))
 
 (export '(package-names-available-p collect-package-symbols collect-all-package-symbols
-          make-package-iteration-state next-package-symbol))
+          make-package-iteration-state))
 
 (defun package-names-available-p (names package fields)
   "Check normalized names against the global registry, ignoring local aliases."
@@ -114,193 +114,123 @@
                           (return-from package-names-available-p (values nil)))))
           (setq scan (cdr scan)) (go next))))))
 
-(defun collect-package-symbols (package external inherited callbacks)
-  "Enumerate checked entry spines; inherited symbols are deduplicated by EQ."
-  (declare (type simple-vector callbacks) (optimize (safety 0) (debug 0))
-           (inline svref car cdr cons eq = list-length gethash (setf gethash)))
+(defun package-spine-size (items fields)
+  "Observe a finite list before traversal. Service can still change its links."
+  (declare (type function fields) (optimize (safety 0) (debug 0)) (inline >))
   (values
-   (let* ((fields (svref callbacks 0)) (present (svref callbacks 1))
-          (inherit (svref callbacks 2)) (name (svref callbacks 3))
-          (entries (funcall fields package 7 nil))
-          (uses (if inherited (funcall fields package 2 nil)))
-          (seen (if inherited (make-hash-table :test 'eq))) (result nil) (phase nil))
-     (declare (type function fields present inherit name))
-     (if (funcall fields uses 10 nil) nil (error 'type-error :datum uses :expected-type 'list))
+   (let ((size (funcall fields items 10 nil)))
+     (if size nil (error 'type-error :datum items :expected-type 'list))
+     (if (> size #x1ffffffe) (error 'program-error))
+     size)))
+
+(defun package-spine-next (items left)
+  "Bound a scan by the initial length and validate the cell after service."
+  (declare (type (integer 0 #x1ffffffe) left)
+           (optimize (safety 0) (debug 0)) (inline = 1- consp))
+  (values
+   (progn
+     (if (= left 0) (error 'program-error))
+     (if (consp items) nil (error 'type-error :datum items :expected-type 'cons))
+     (1- left))))
+
+(defun collect-package-symbols (package external fields present)
+  "Collect a fresh symbol spine. Present names exclude inherited entries."
+  (declare (type function fields present) (optimize (safety 0) (debug 0))
+           (inline car cdr cons = symbol-name package-spine-next))
+  (values
+   (let* ((entries (funcall fields package 7 nil))
+          (uses (if external nil (funcall fields package 2 nil)))
+          (uses-left (package-spine-size uses fields)) (left 0)
+          (result nil) (phase nil))
+     (declare (type (integer 0 #x1ffffffe) left uses-left))
      (tagbody source
-        (if (funcall fields entries 10 nil) nil (error 'type-error :datum entries :expected-type 'list))
+        (setq left (package-spine-size entries fields))
        next
         (if entries nil (go advance))
-        (let* ((entry (car entries)) (status (funcall fields entry 6 nil)))
-          (if (if phase (= (the fixnum status) 2)
-                  (if external (= (the fixnum status) 2) t))
-              (let ((symbol (funcall fields entry 4 nil)))
-                (if phase
-                    (let* ((text (funcall name symbol)) (found (funcall present text package)))
-                      (if found nil (setq found (funcall inherit text package)))
-                      (if found
-                          (if (eq symbol (funcall fields found 4 nil)) nil (go skip))
-                          (go skip))))
-                (if inherited
-                    (if (gethash symbol seen) (go skip)
-                        (setf (gethash symbol seen) t)))
-                (setq result (cons symbol result)))))
+        (setq left (package-spine-next entries left))
+        (let ((entry (car (the cons entries))))
+          ;; Selector 4 validates both the symbol (including NIL) and the
+          ;; status. Only a filtered enumeration also needs the status.
+          (if (if phase t external)
+              (if (= (the fixnum (funcall fields entry 6 nil)) 2) nil (go skip)))
+          (let ((symbol (funcall fields entry 4 nil)))
+            ;; The same inherited identity may occur via several packages.
+            (if phase (if (funcall present (symbol-name symbol) package) (go skip)))
+            (setq result (cons symbol result))))
        skip
-        (setq entries (cdr entries)) (go next)
+        (setq entries (cdr (the cons entries))) (go next)
        advance
         (if uses nil (go done))
-        (setq phase t entries (funcall fields (car uses) 7 nil) uses (cdr uses))
+        (setq uses-left (package-spine-next uses uses-left)
+              phase t entries (funcall fields (car (the cons uses)) 7 nil)
+              uses (cdr (the cons uses)))
         (go source)
        done)
      result)))
 
 (defun collect-all-package-symbols (packages fields)
-  "Collect each present symbol identity from the registry exactly once."
+  "Collect the present symbols of every registered package."
   (declare (type function fields) (optimize (safety 0) (debug 0))
-           (inline car cdr cons list-length gethash (setf gethash)))
+           (inline car cdr cons package-spine-next))
   (values
-   (progn
-     (if (funcall fields packages 10 nil) nil (error 'type-error :datum packages :expected-type 'list))
-     (let ((scan packages) (seen (make-hash-table :test 'eq)) (result nil) (entries nil))
-       (tagbody package
-          (if scan nil (go done))
-          (setq entries (funcall fields (car scan) 7 nil))
-          (if (funcall fields entries 10 nil) nil (error 'type-error :datum entries :expected-type 'list))
-         entry
-          (if entries nil (go advance))
-          (let ((symbol (funcall fields (car entries) 4 nil)))
-            (if (gethash symbol seen) nil
-                (progn (setf (gethash symbol seen) t) (setq result (cons symbol result)))))
-          (setq entries (cdr entries)) (go entry)
-         advance
-          (setq scan (cdr scan)) (go package)
-         done)
-       result))))
+   (let ((scan packages) (packages-left (package-spine-size packages fields))
+         (result nil) (entries nil) (left 0))
+     (declare (type (integer 0 #x1ffffffe) left packages-left))
+     (tagbody package
+        (if scan nil (go done))
+        (setq packages-left (package-spine-next scan packages-left)
+              entries (funcall fields (car (the cons scan)) 7 nil)
+              left (package-spine-size entries fields))
+       entry
+        (if entries nil (go advance))
+        (setq left (package-spine-next entries left)
+              result (cons (funcall fields (car (the cons entries)) 4 nil) result)
+              entries (cdr (the cons entries))) (go entry)
+       advance
+        (setq scan (cdr (the cons scan))) (go package)
+       done)
+     result)))
 
-(defun make-package-iteration-state (packages mask callbacks)
-  "Resolve a package-list designator once and own the private cursor vector."
-  (declare (type simple-vector callbacks) (optimize (safety 0) (debug 0))
-           (inline svref (setf svref) consp car cdr cons integerp < > = list-length make-array))
-  (if (integerp mask) (if (if (< mask 0) t (> mask 7)) (error 'program-error))
+(defun make-package-iteration-state (packages mask fields)
+  "Own a finite vector of (receiver . optional inherited source) pairs."
+  (declare (type function fields) (optimize (safety 0) (debug 0))
+           (inline (setf svref) consp car cdr cons integerp < > zerop logand
+                   make-array package-spine-next))
+  (if (integerp mask) (if (if (< mask 1) t (> mask 7)) (error 'program-error))
       (error 'type-error :datum mask :expected-type 'integer))
   (values
-   (let* ((fields (svref callbacks 0))
-          (scan (if packages (if (consp packages) packages (cons packages nil))))
-          (count (funcall fields scan 10 nil)) (resolved nil) (state (make-array 10)))
-     (declare (type function fields) (type simple-vector state))
-     (if count nil (error 'type-error :datum packages :expected-type 'list))
+   (let* ((scan (if packages (if (consp packages) packages (cons packages nil))))
+          (left (package-spine-size scan fields))
+          (sources nil) (state (make-array 5)))
+     (declare (type simple-vector state) (type (integer 0 #x1ffffffe) left))
      (tagbody next
         (if scan nil (go done))
-        (setq resolved (cons (funcall fields (car scan) 9 nil) resolved) scan (cdr scan))
+        (setq left (package-spine-next scan left))
+        (let ((package (funcall fields (car (the cons scan)) 9 nil)))
+          ;; SOURCES is built in reverse. Visit exports of used packages
+          ;; first so UNINTERN of a present import cannot expose a second
+          ;; occurrence of that symbol along the same inheritance path.
+          (if (zerop (logand (the (integer 1 7) mask) 3)) nil
+              (setq sources (cons (cons package nil) sources)))
+          (if (zerop (logand (the (integer 1 7) mask) 4)) nil
+              (let* ((uses (funcall fields package 2 nil))
+                     (count (package-spine-size uses fields)))
+                (declare (type (integer 0 #x1ffffffe) count))
+                (tagbody source
+                   (if uses nil (go end))
+                   (setq count (package-spine-next uses count)
+                         sources (cons (cons package (funcall fields (car (the cons uses)) 9 nil)) sources)
+                         uses (cdr (the cons uses))) (go source)
+                  end))))
+        (setq scan (cdr (the cons scan)))
         (go next)
        done)
+     (if (zerop left) nil (error 'type-error :datum packages :expected-type 'list))
      (setf (svref state 0) mask)
-     (setf (svref state 1) resolved)
-     (setf (svref state 2) nil)
+     ;; This private list stays unaliased across allocation and filling.
+     (setf (svref state 1)
+           (fill-vector-from-list (make-array (package-spine-size sources fields)) sources))
+     (setf (svref state 2) 0)
      (setf (svref state 3) nil)
-     (setf (svref state 4) nil)
-     (setf (svref state 5) 0)
-     (setf (svref state 6) callbacks)
-     (setf (svref state 7) 0)
-     (setf (svref state 8) 0)
-     (setf (svref state 9) count)
+     (setf (svref state 4) 0)
      state)))
-
-(defun next-package-symbol (state)
-  "Advance a checked cursor. Return #(symbol status package), or NIL once done."
-  (declare (optimize (safety 0) (debug 0))
-           (inline simple-vector-p svref (setf svref) length functionp integerp
-                   consp car cdr eq eql = < > >= - 1+ 1- logand zerop list-length make-array))
-  (if (simple-vector-p state) nil (error 'type-error :datum state :expected-type 'simple-vector))
-  (if (= (length (the simple-vector state)) 10) nil (error 'program-error))
-  (let* ((state (the simple-vector state)) (callbacks (svref state 6))
-         (mask (svref state 0)) (phase (svref state 5)) (i 7))
-    (declare (type (integer 7 10) i))
-    (if (simple-vector-p callbacks) nil (error 'type-error :datum callbacks :expected-type 'simple-vector))
-    (if (= (length (the simple-vector callbacks)) 4) nil (error 'program-error))
-    (if (integerp mask) (if (if (< mask 0) t (> mask 7)) (error 'program-error))
-        (error 'type-error :datum mask :expected-type 'integer))
-    (if (if (eql phase 0) t (eql phase 1)) nil (error 'program-error))
-    (tagbody validate
-       (if (= i 10) (go validated))
-       (let ((count (svref state i)))
-         (if (integerp count) (if (if (< count 0) t (> count #x1ffffffe)) (error 'program-error))
-             (error 'type-error :datum count :expected-type 'integer)))
-       (setq i (the (integer 7 10) (1+ i))) (go validate)
-      validated)
-    (let ((fields (svref (the simple-vector callbacks) 0))
-          (present (svref (the simple-vector callbacks) 1))
-          (name (svref (the simple-vector callbacks) 3)))
-      (if (functionp fields) nil (error 'program-error))
-      (if (functionp present) nil (error 'program-error))
-      (if (functionp name) nil (error 'program-error))
-      ;; The cursor is a private object, but a forged or subsequently mutated
-      ;; vector must still have finite spines before unchecked traversal.
-      ;; Recompute the bounded counters rather than trusting serialized counts.
-      (let ((packages (funcall fields (svref state 1) 10 nil))
-            (entries (funcall fields (svref state 3) 10 nil))
-            (uses (funcall fields (svref state 4) 10 nil)))
-        (if packages nil (error 'type-error :datum (svref state 1) :expected-type 'list))
-        (if entries nil (error 'type-error :datum (svref state 3) :expected-type 'list))
-        (if uses nil (error 'type-error :datum (svref state 4) :expected-type 'list))
-        (setf (svref state 9) packages)
-        (setf (svref state 7) entries)
-        (setf (svref state 8) uses))
-      (values
-       (block done
-         (tagbody next
-            (if (svref state 2) nil
-                (let ((packages (svref state 1)) (count (the (integer 0 #x1ffffffe) (svref state 9))))
-                  (if packages nil (return-from done nil))
-                  (if (= count 0) (error 'program-error))
-                  (if (consp packages) nil (error 'type-error :datum packages :expected-type 'list))
-                  (let* ((package (funcall fields (car (the cons packages)) 9 nil))
-                         (entries (funcall fields package 7 nil))
-                         (uses (funcall fields package 2 nil))
-                         (entry-count (funcall fields entries 10 nil)) (use-count (funcall fields uses 10 nil)))
-                    (if entry-count nil (error 'type-error :datum entries :expected-type 'list))
-                    (if use-count nil (error 'type-error :datum uses :expected-type 'list))
-                    (setf (svref state 1) (cdr (the cons packages)))
-                    (setf (svref state 9) (1- count))
-                    (setf (svref state 2) package)
-                    (setf (svref state 3) entries)
-                    (setf (svref state 4) uses)
-                    (setf (svref state 5) 0)
-                    (setf (svref state 7) entry-count)
-                    (setf (svref state 8) use-count))))
-            (let ((entries (svref state 3)) (count (the (integer 0 #x1ffffffe) (svref state 7))))
-              (if entries
-                  (progn
-                    (if (= count 0) (error 'program-error))
-                    (if (consp entries) nil (error 'type-error :datum entries :expected-type 'list))
-                    (let* ((entry (car (the cons entries))) (symbol (funcall fields entry 4 nil))
-                           (status (the (integer 1 4) (funcall fields entry 6 nil)))
-                           (package (svref state 2)))
-                      (setf (svref state 3) (cdr (the cons entries)))
-                      (setf (svref state 7) (1- count))
-                      (if (= (the (integer 0 1) (svref state 5)) 1)
-                          (progn
-                            (if (= status 2) nil (go next))
-                            (if (funcall present (funcall name symbol) package) (go next))
-                            (setq status 4)))
-                      (if (zerop (logand (the (integer 0 7) mask) status)) (go next))
-                      (let ((result (make-array 3)))
-                        (declare (type simple-vector result))
-                        (setf (svref result 0) symbol)
-                        (setf (svref result 1) status)
-                        (setf (svref result 2) package)
-                        (return-from done result))))))
-            (setf (svref state 5) 1)
-            (let ((uses (svref state 4)) (count (the (integer 0 #x1ffffffe) (svref state 8))))
-              (if (if (zerop (logand (the (integer 0 7) mask) 4)) nil uses)
-                  (progn
-                    (if (= count 0) (error 'program-error))
-                    (if (consp uses) nil (error 'type-error :datum uses :expected-type 'list))
-                    (let* ((entries (funcall fields (car (the cons uses)) 7 nil))
-                           (entry-count (funcall fields entries 10 nil)))
-                      (if entry-count nil (error 'type-error :datum entries :expected-type 'list))
-                      (setf (svref state 3) entries)
-                      (setf (svref state 7) entry-count)
-                      (setf (svref state 4) (cdr (the cons uses)))
-                      (setf (svref state 8) (1- count))))
-                  (setf (svref state 2) nil)))
-            (go next)))))))

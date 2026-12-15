@@ -4185,21 +4185,137 @@
         (call $clear-values)
         (return (extern.convert_any (local.get $direct-result))))))))
 
+(defun fixed-character-functions (arity)
+  ;; Stream calls require an explicit stream. SETF uses distinct signed IDs.
+  (when (<= 1 arity 4)
+    (append '(read-char read-char-no-hang)
+            (when (> arity 1) '(peek-char))
+            (case arity (1 '(code-char char-code char-int)) (2 '(char schar))))))
+
+;; Check the operation and arity before indexing the canonical function
+;; table. All callers have already validated every supplied operand.
+(defun fixed-character-call-wat (arity &optional (demand :external))
+  (let* ((ids (mapcar #'runtime-symbol-id (fixed-character-functions arity)))
+         (standard (eq demand :standard))
+         (reversed (and (not standard) (= arity 3)))
+         (name (case (and standard arity)
+                 (1 '(local.get $function))
+                 (2 '(call $standard-function-code (local.get $code)))
+                 (t '(local.get $function-object))))
+         (id (cond (standard '(i32.sub (local.get $code) (i32.const 1)))
+                   (reversed '(i32.sub (i32.const -2) (local.get $id)))
+                   (t '(local.get $id))))
+         (args (loop for arg in '($a $b $c) for i from 1
+                     collect (cond ((> i arity) '(ref.null eq))
+                                   ((< arity 3) `(local.get ,arg))
+                                   (t (native-object `(local.get ,arg))))))
+         (hit `(br_on_null $skip-character
+                (call $fixed-character ,name ,id ,@args (i32.const ,(if standard 2 1))))))
+    (wat-integer-branch (if standard '(local.get $code) '(local.get $id))
+      (cond (standard (mapcar #'1+ ids))
+            ;; Held CALL3 reverses IDs, giving SETF operations positive IDs.
+            (reversed (append (mapcar #'runtime-symbol-id '(char schar))
+                              (mapcar (lambda (id) (- -2 id)) ids)))
+            (t ids))
+      (wat-fragment #@(block $skip-character
+        (return ,(if (eq demand :full) hit `(extern.convert_any ,hit))))))))
+
+(define-runtime-function $fixed-character
+    (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($units i32)) (:nullable-object)
+  (:locals ($write i32) ($slot i32) ($text :nullable-object) ($stream (ref null $obj))
+           ($end i32) ($position i32) ($size i32) ($code i32) ($numeric i32) ($peek i32))
+  ;; Only bounded callback-free successes can omit the APPLY frame. NIL
+  ;; returns to ordinary dispatch with all operands and checkpoints intact.
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
+                         (i32.add (local.get $id) (i32.const 1))))
+    (local.set $write (i32.lt_s (local.get $id) (i32.const 0)))
+    (local.set $slot (i32.add (local.get $write)
+      (i32.shl (select (i32.sub (i32.const -2) (local.get $id)) (local.get $id)
+                       (local.get $write)) (i32.const 1))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name)
+      (array.get $objects (global.get $canonical-builtin-functions) (local.get $slot)))))
+    (block $validate
+      (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'code-char)))
+        (then
+          (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $a))))
+          (local.set $code (i31.get_s (ref.cast (ref i31) (local.get $a))))
+          (br $validate)))
+      (block $character
+        ,(wat-symbol-branch '(local.get $id) '(char-code char-int)
+          (runtime-wat-sequence #@(local.set $numeric (i32.const 1)) #@(br $character)))
+        (block $read
+          (if (local.get $write)
+            (then (local.set $text (local.get $b)) (local.set $b (local.get $c)) (br $read)))
+          ,(wat-symbol-branch '(local.get $id) '(char schar)
+            (runtime-wat-sequence #@(local.set $text (local.get $a)) #@(br $read)))
+          ;; READ-CHAR, READ-CHAR-NO-HANG and non-skipping PEEK-CHAR. Keep
+          ;; designators, nested READ, composites, Gray methods, closed
+          ;; streams, EOF and views on their ordinary paths.
+          (if (local.tee $peek (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'peek-char))))
+            (then (br_if $miss (i32.eqz (ref.is_null (local.get $a))))
+              (local.set $a (local.get $b))))
+          (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $a))))
+          (local.set $stream (ref.cast (ref $obj) (local.get $a)))
+          (br_if $miss (i32.ne ,(wat-header-kind '(local.get $stream)) (i32.const 39)))
+          (br_if $miss (ref.eq (local.get $stream) (global.get $reader-stream)))
+          (br_if $miss (i32.eqz (ref.is_null (struct.get $obj $c (local.get $stream)))))
+          (local.set $position (struct.get $obj $n (local.get $stream)))
+          (local.set $end (call $string-input-limit (ref.as_non_null (local.get $stream)) (local.get $position)))
+          (br_if $miss (i32.lt_s (local.get $end) (i32.const 0)))
+          (br_if $miss (i32.ge_u (local.get $position) (local.get $end)))
+          (local.set $text (struct.get $obj $a (local.get $stream))))
+        (local.set $size (call $array-numeric-capacity (i32.const 1) (local.get $text)))
+        (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+        (if (ref.is_null (local.get $stream))
+          (then
+            (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $b))))
+            (local.set $position (i31.get_s (ref.cast (ref i31) (local.get $b))))
+            (br_if $miss (i32.ge_u (local.get $position) (local.get $size))))
+          (else (br_if $miss (i32.gt_u (local.get $end) (local.get $size)))))
+        (br_if $character (local.get $write))
+        (local.set $code (i32.wrap_i64 (call $array-slot-get (call $packed-blocks (local.get $text))
+          (local.get $position) (i32.const 5))))
+        (br $validate))
+      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $a))))
+      (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $a))) (i32.const 16)))
+      (local.set $code (struct.get $obj $n (ref.cast (ref $obj) (local.get $a)))))
+    (br_if $miss ,(wat-invalid-character-code '(local.get $code)))
+    ;; Standard calls still owe CALL and APPLY. The held adapters have
+    ;; already observed CALL. No poll can intervene before the commit.
+    ,(native-bounded-work-debit-wat '(local.get $units))
+    (call $clear-values)
+    (if (local.get $numeric) (then (return (ref.i31 (local.get $code)))))
+    (if (local.get $write)
+      (then (call $array-slot-set (call $packed-blocks (local.get $text)) (local.get $position)
+              (i32.const 5) (i64.extend_i32_u (local.get $code)))
+        (return (local.get $a))))
+    (if (i32.eqz (ref.is_null (local.get $stream)))
+      (then (call $commit-input-position (local.get $stream)
+              (i32.add (local.get $position) (i32.eqz (local.get $peek)))
+              (select (i32.const -1) (local.get $position) (local.get $peek)))))
+    (return (call $node (i32.const 16) (local.get $code) (ref.null eq) (ref.null eq) (ref.null eq))))
+  #@(ref.null eq))
+
 (defun native-fixed-builtin-functions (arity)
   "Conservative checked builtin capabilities of NATIVE-CALL0..4.
 This records implementations, not signatures or successful result counts."
-  (case arity
-    (0 '(vector))
-    ;; The accessor decoder already provides checked fixed entries for this
-    ;; shared implementation family; the contract join still proves arity
-    ;; and exact value count independently for every member.
-    (1 (append '(car cdr not null identity consp atom symbolp listp stringp
-                 integerp numberp rationalp realp complexp floatp 1+ 1- length list vector
-                 string symbol-name char-upcase char-downcase alphanumericp oddp evenp abs signum)
-               *list-accessors*))
-    (2 '(eq eql cons + - * / = /= < > <= >= list vector string=
-         vector-push vector-push-extend bit sbit aref svref))
-    ((3 4) '(list vector))))
+  (append
+   (fixed-character-functions arity)
+   (case arity
+     (0 '(vector))
+     ;; The accessor decoder already provides checked fixed entries for this
+     ;; shared implementation family; the contract join still proves arity
+     ;; and exact value count independently for every member.
+     (1 (append '(car cdr not null identity consp atom symbolp listp stringp
+                  integerp numberp rationalp realp complexp floatp 1+ 1- length list vector
+                  string symbol-name char-upcase char-downcase alphanumericp oddp evenp abs signum)
+                *list-accessors*))
+     (2 '(eq eql cons + - * / = /= < > <= >= list vector string=
+          vector-push vector-push-extend bit sbit aref svref))
+     ((3 4) '(list vector)))))
 
 (defun native-standard-fixed-functions (arity)
   "Join checked implementation capabilities with shared ANSI contracts.
@@ -4509,6 +4625,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.get $a) (ref.null eq) (ref.null eq) (ref.null eq) (i32.const 0))
         (local.set $hit) (local.set $result)
         (if (local.get $hit) (then (br $called)))))
+    ,(fixed-character-call-wat 1 :full)
     ,(short-primitive-call-wat '(local.get $function-object) '(i32.const 1) '((local.get $a)) :full)
 
     ,(fixed-structure-call-wat '(local.get $function-object) '(i32.const 1) 1)
@@ -5185,6 +5302,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call1-fallback
     (($function-object :nullable-object) ($a :nullable-object) ($id i32)) (externref)
   (:locals ($direct-result :nullable-object))
+  (fixed-character-call-wat 1)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 1) '((local.get $a)) :primary)
   (fixed-symbol-predicate-wat '$function-object 1 :external)
 
@@ -5327,6 +5445,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (externref)
   (:locals ($direct-result :nullable-object) ($hit i32) ($at i32) ($bt i32) ($index i32) ($cmp i32)
            ($vector (ref $array)) ($size i32))
+  (fixed-character-call-wat 2)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 2)
     '((local.get $a) (local.get $b)) :primary)
   #@(if (ref.test (ref $native-function) (local.get $function-object))
@@ -5667,6 +5786,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($array :nullable-object) ($subscript :nullable-object))
   #@(local.set $id (i32.sub (i32.const -2)
     (call $native-builtin-id (local.get $function-object))))
+  (fixed-character-call-wat 3)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 3)
     (mapcar (lambda (name) (native-object `(local.get ,name))) '($a $b $c)) :primary :reversed-id t)
   (native-numeric-packet-call-wat 3)
@@ -5753,6 +5873,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
      ($c externref) ($d externref)) (externref)
   (:locals ($direct-result :nullable-object) ($id i32))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
+  (fixed-character-call-wat 4)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 4)
     (mapcar (lambda (name) (native-object `(local.get ,name))) '($a $b $c $d)) :primary)
   (native-numeric-packet-call-wat 4)
@@ -5808,6 +5929,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $function (call $standard-function-code (local.get $code)))
   #@(local.set $a (call $native-checked-value (local.get $value)))
   #@(local.set $id (i32.sub (local.get $code) (i32.const 1)))
+  (fixed-character-call-wat 1 :standard)
   (fixed-symbol-predicate-wat '$function 2 :standard)
   ;; These operations have no signaling/callback path after ingress checks.
   ;; Shared semantic workers cover the other fixed operations without copies
@@ -5921,6 +6043,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (any.convert_extern (local.get $right)))))))))))
   #@(local.set $a (call $native-checked-value (local.get $left)))
   #@(local.set $b (call $native-checked-value (local.get $right)))
+  (fixed-character-call-wat 2 :standard)
   (wat-integer-branch '(local.get $code)
     (loop for name in '(rplaca rplacd) collect (1+ (runtime-symbol-id name)))
     (native-prepaid-cons-store-wat '(i32.sub (local.get $code) (i32.const 1))))
@@ -6272,6 +6395,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(drop (call $native-checked-value (local.get $b)))
   #@(drop (call $native-checked-value (local.get $c)))
   #@(local.set $function-object (call $standard-function-code (local.get $code)))
+  (fixed-character-call-wat 3 :standard)
   ;; A callback may change the operands' header tags. The active call
   ;; checks all live operands and the selected callable after its checkpoint.
   #@(if (global.get $thread-active)
@@ -6695,6 +6819,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(drop (call $native-checked-value (local.get $c)))
   #@(drop (call $native-checked-value (local.get $d)))
   #@(local.set $function-object (call $standard-function-code (local.get $code)))
+  (fixed-character-call-wat 4 :standard)
   ;; A callback may change the operands' header tags. The active call
   ;; checks all live operands and the selected callable after its checkpoint.
   #@(if (global.get $thread-active)
@@ -7113,7 +7238,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
   ($fixed-structure-values) ($fixed-structure-apply) ($fixed-symbol-predicate)
-  ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback)
+  ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback) ($fixed-character)
   ($native-small-binary) ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply)
   ($native-call0) ($native-named0) ($native-call0-dispatch)
   ($native-call1) ($native-named1) ($native-call1-dispatch) ($native-call1-ordinary) ($native-literal-call1-int64)

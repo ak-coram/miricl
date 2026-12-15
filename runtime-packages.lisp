@@ -871,20 +871,16 @@
 
 (defun $collect-package-symbols-cl ()
   (runtime-function-definition '$collect-package-symbols-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$collect-package-symbols-cl 'miricl-runtime:collect-package-symbols))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$collect-package-symbols-cl 'miricl-runtime:collect-package-symbols
+      :interruptible t :fixed-callbacks '((2 %%package-node-ref) (3 %%package-present-entry))))))
 
-(define-runtime-function $package-entry-callbacks () (:nullable-object)
-  #@(drop (call $package-entry-function (i32.const 0)))
-  #@(global.get $package-entry-functions))
-
-(define-runtime-function $package-symbols (($p :nullable-object) ($external i32) ($inherited i32)) (:nullable-object)
+(define-runtime-function $package-symbols (($p :nullable-object) ($external i32)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
   #@(local.set $result (call $collect-package-symbols-cl (local.get $p)
     (if (result (ref null eq)) (local.get $external) (then (call $int (i32.const 1))) (else (ref.null eq)))
-    (if (result (ref null eq)) (local.get $inherited) (then (call $int (i32.const 1))) (else (ref.null eq)))
-    (call $package-entry-callbacks)))
+    (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
@@ -893,79 +889,130 @@
   #@(if (i32.eq (local.get $mode) (i32.const 2))
     (then (return (call $all-symbols))))
   #@(call $package-symbols (call $require-package (local.get $package))
-    (local.get $mode) (i32.eqz (local.get $mode))))
+    (local.get $mode)))
 
 (defun $make-package-iteration-state-cl ()
   (runtime-function-definition '$make-package-iteration-state-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$make-package-iteration-state-cl 'miricl-runtime:make-package-iteration-state))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$make-package-iteration-state-cl 'miricl-runtime:make-package-iteration-state
+      :interruptible t :fixed-callbacks '((2 %%package-node-ref))))))
 
 (define-runtime-function $package-iterator-state (($packages :nullable-object) ($mask i32)) (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
   #@(local.set $result (call $make-package-iteration-state-cl (local.get $packages)
-    (call $int (local.get $mask))
-    ;; The cursor owns its callback slots; exposing a private cursor must not
-    ;; expose the global canonical function cache for mutation.
-    (array.new_fixed $vector 5
-      (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))
-      (call $package-entry-function (i32.const 2)) (call $package-entry-function (i32.const 3)) (ref.null eq))))
+    (call $int (local.get $mask)) (call $package-entry-function (i32.const 0))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
 
-(defun $next-package-symbol-cl ()
-  (runtime-function-definition '$next-package-symbol-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$next-package-symbol-cl 'miricl-runtime:next-package-symbol))))
+(define-runtime-function $package-cursor-count (($x :nullable-object)) (i32)
+  ;; Private counters have the immediate representation. Unsigned bounds
+  ;; at each use reject negative values as well.
+  (wat-fail-when #@(i32.eqz (ref.test (ref i31) (local.get $x))) :malformed-form)
+  #@(i31.get_u (ref.cast (ref i31) (local.get $x))))
 
 (define-runtime-function $package-iterator-next (($state :nullable-object)) (:nullable-object)
-  (:locals ($result :nullable-object) ($data (ref $vector)) ($callbacks (ref $vector)) ($status i32))
-  ;; Only canonical callback objects may reach the unchecked field contracts.
-  ;; A serialized/forged cursor cannot install arbitrary callback functions.
-  #@(if (i32.ne (call $tag (local.get $state)) (i32.const 34))
-    (then (call $type-fail (local.get $state) (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
-      (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $data (call $vector-data (local.get $state)))
-  (wat-fail-when #@(i32.ne (call $vector-length (local.get $data)) (i32.const 10)) :malformed-form)
-  #@(if (i32.ne (call $tag (array.get $vector (local.get $data) (i32.const 6))) (i32.const 34))
-    (then (call $type-fail (array.get $vector (local.get $data) (i32.const 6))
-      (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))
-      (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $callbacks (call $vector-data (array.get $vector (local.get $data) (i32.const 6))))
-  (wat-fail-when #@(i32.ne (call $vector-length (local.get $callbacks)) (i32.const 4)) :malformed-form)
-  #@(if (i32.eqz
-      ,(reduce (lambda (left right) `(i32.and ,left ,right))
-         (loop for code in (append
-                           (mapcar (lambda (name) (+ +clos-primitive-base+ (clos-primitive-op name)))
-                             '(%%package-node-ref %%package-present-entry %%package-inherited-entry))
-                           (list (1+ (runtime-symbol-id 'symbol-name))))
-               for index from 0 collect
-               `(i32.eq (call $native-builtin-id (array.get $vector (local.get $callbacks) (i32.const ,index)))
-                        (i32.const ,(1- code))))))
-    (then (call $type-fail (array.get $vector (local.get $data) (i32.const 6))
-      (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'eql)))
-        (call $cons (global.get $package-entry-functions) (ref.null eq)))
-      (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(local.set $result (call $next-package-symbol-cl (local.get $state)))
-  #@(call $clear-values)
-  #@(if (ref.is_null (local.get $result)) (then (return (ref.null eq))))
-  #@(local.set $data (call $vector-data (local.get $result)))
-  #@(local.set $status (i32.wrap_i64 (call $scalar-integer-value
-    (array.get $vector (local.get $data) (i32.const 1)))))
-  #@(global.set $extra-values (call $cons (array.get $vector (local.get $data) (i32.const 0))
-    (call $cons (call $symbol
-      (if (result i32) (i32.eq (local.get $status) (i32.const 1))
-        (then (i32.const ,(runtime-symbol-id :internal)))
-        (else (if (result i32) (i32.eq (local.get $status) (i32.const 2))
-          (then (i32.const ,(runtime-symbol-id :external))) (else (i32.const ,(runtime-symbol-id :inherited)))))))
-      (call $cons (array.get $vector (local.get $data) (i32.const 2)) (ref.null eq)))))
-  #@(global.set $value-count (i32.const 4))
-  #@(call $symbol (i32.const 1)))
+  (:locals ($data (ref $vector)) ($sources (ref $vector))
+           ($source :nullable-object) ($owner :nullable-object) ($used :nullable-object)
+           ($package :nullable-object) ($pending :nullable-object) ($cell :nullable-object)
+           ($record :nullable-object) ($tail :nullable-object) ($symbol :nullable-object)
+           ($status :nullable-object) ($hidden :nullable-object)
+           ($mask i32) ($group i32) ($remaining i32) ($left i32) ($flag i32) ($hit i32))
+  ;; #(mask sources group pending remaining). A group starts at (NIL, 0).
+  ;; LIST-LENGTH-NATIVE checks the initial spine without servicing Lisp.
+  ;; Validate each successive cell and publish progress before polling.
+  ;; ADD-ENTRY grows the index to cover every present entry, so its physical
+  ;; capacity bounds even a subsequently forged count or circular suffix.
+  #@(block $invalid (loop $next
+    (if (global.get $thread-active) (then (call $thread-checkpoint)))
+    (local.set $data (call $vector-data (local.get $state)))
+    (br_if $invalid (i32.ne (call $vector-length (local.get $data)) (i32.const 5)))
+    (local.set $mask (call $package-cursor-count (array.get $vector (local.get $data) (i32.const 0))))
+    (br_if $invalid (i32.ge_u (i32.sub (local.get $mask) (i32.const 1)) (i32.const 7)))
+    (local.set $sources (call $vector-data (array.get $vector (local.get $data) (i32.const 1))))
+    (local.set $group (call $package-cursor-count (array.get $vector (local.get $data) (i32.const 2))))
+    (local.set $pending (array.get $vector (local.get $data) (i32.const 3)))
+    (local.set $remaining (call $package-cursor-count (array.get $vector (local.get $data) (i32.const 4))))
+    (br_if $invalid (i32.ne (ref.is_null (local.get $pending)) (i32.eqz (local.get $remaining))))
+    (br_if $invalid (i32.gt_u (local.get $group) (call $vector-length (local.get $sources))))
+    (if (i32.eq (local.get $group) (call $vector-length (local.get $sources)))
+      (then (br_if $invalid (local.get $remaining)) (call $clear-values) (return (ref.null eq))))
+    (local.set $source (array.get $vector (local.get $sources) (local.get $group)))
+    (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $source))))
+    (local.set $owner (call $car (local.get $source)))
+    (local.set $used (call $cdr (local.get $source)))
+    (if (ref.is_null (local.get $used))
+      (then (br_if $invalid (i32.eqz (i32.and (local.get $mask) (i32.const 3))))
+            (local.set $package (local.get $owner)))
+      (else (br_if $invalid (i32.eqz (i32.and (local.get $mask) (i32.const 4))))
+            (br_if $invalid (i32.ne (call $tag (local.get $owner)) (i32.const 12)))
+            (local.set $package (local.get $used))))
+    (local.set $cell (local.get $pending))
+    (local.set $left (local.get $remaining))
+    (if (ref.is_null (local.get $cell))
+      (then (local.set $cell (call $package-node-ref (local.get $package) (i32.const 7) (ref.null eq)))
+            (local.set $left (call $package-cursor-count (call $list-length-native (local.get $cell))))))
+    (br_if $invalid (i32.gt_u (local.get $left)
+      (call $package-cursor-count (call $package-node-ref (local.get $package) (i32.const 0) (ref.null eq)))))
+    (local.set $hit (i32.const 0))
+    (local.set $tail (ref.null eq))
+    (if (local.get $left) (then
+      (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+      (local.set $record (call $car (local.get $cell)))
+      (local.set $tail (call $cdr (local.get $cell)))
+      (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+      (br_if $invalid (i32.ne (ref.is_null (local.get $tail)) (i32.eqz (local.get $left))))
+      (if (local.get $left) (then
+        (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $tail))))
+        (br_if $invalid (ref.eq (local.get $cell) (local.get $tail)))))
+      ;; Selector 4 checks the physical entry, status and symbol including NIL.
+      (local.set $symbol (call $package-node-ref (local.get $record) (i32.const 4) (ref.null eq)))
+      (local.set $flag (call $value-n (local.get $record)))
+      (if (ref.is_null (local.get $used))
+        (then (local.set $hit (i32.and (local.get $mask) (local.get $flag))))
+        (else (if (i32.eq (local.get $flag) (i32.const 2)) (then
+          ;; A present name hides the export even if the symbols are EQ.
+          ;; PRESENT can service an interrupt which consumes this cursor.
+          (local.set $hidden (call $present (call $symbol-name (local.get $symbol)) (local.get $owner)))
+          ,@(loop for saved in '((ref.i31 (local.get $mask)) (local.get $sources)
+                                 (ref.i31 (local.get $group)) (local.get $pending)
+                                 (ref.i31 (local.get $remaining)))
+                  for i from 0 collect
+              `(br_if $next (i32.eqz (ref.eq ,saved (array.get $vector (local.get $data) (i32.const ,i))))))
+          (br_if $next (i32.eqz (ref.eq (local.get $source) (array.get $vector (local.get $sources) (local.get $group)))))
+          (br_if $next (i32.eqz (ref.eq (local.get $owner) (call $car (local.get $source)))))
+          (br_if $next (i32.eqz (ref.eq (local.get $used) (call $cdr (local.get $source)))))
+          (br_if $next (i32.eqz (ref.eq (local.get $record) (call $car (local.get $cell)))))
+          (br_if $next (i32.eqz (ref.eq (local.get $tail) (call $cdr (local.get $cell)))))
+          (br_if $next (i32.eqz (ref.eq (local.get $symbol)
+            (call $package-node-ref (local.get $record) (i32.const 4) (ref.null eq)))))
+          (br_if $next (i32.ne (local.get $flag) (call $value-n (local.get $record))))
+          (local.set $hit (ref.is_null (local.get $hidden)))))))))
+    (if (i32.eqz (local.get $left))
+      (then (array.set $vector (local.get $data) (i32.const 2)
+              (ref.i31 (i32.add (local.get $group) (i32.const 1))))))
+    (array.set $vector (local.get $data) (i32.const 3) (local.get $tail))
+    (array.set $vector (local.get $data) (i32.const 4) (ref.i31 (local.get $left)))
+    (br_if $next (i32.eqz (local.get $hit)))
+    (local.set $status (call $symbol
+      (if (result i32) (ref.is_null (local.get $used))
+        (then (select (i32.const ,(runtime-symbol-id :internal)) (i32.const ,(runtime-symbol-id :external))
+                (i32.eq (local.get $flag) (i32.const 1))))
+        (else (i32.const ,(runtime-symbol-id :inherited))))))
+    (call $restore-values (local.get $symbol) (local.get $status)
+      (array.new_fixed $secondary-values 7
+        (local.get $symbol) (local.get $status) (local.get $owner)
+        (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
+      (i32.const 4))
+    (return (call $symbol (i32.const 1)))))
+  (wat-fail :malformed-form)
+  #@(unreachable))
 
 (defun $collect-all-package-symbols-cl ()
   (runtime-function-definition '$collect-all-package-symbols-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$collect-all-package-symbols-cl 'miricl-runtime:collect-all-package-symbols
-      :fixed-callbacks '((1 %%package-node-ref))))))
+      :interruptible t :fixed-callbacks '((1 %%package-node-ref))))))
 
 (define-runtime-function $all-symbols () (:nullable-object)
   (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
@@ -1003,7 +1050,7 @@
   #@(local.set $pattern (call $package-fold-name-cl (local.get $string) (call $package-fold-function)))
   #@(local.set $symbols (if (result (ref null eq)) (ref.is_null (local.get $package))
     (then (call $all-symbols))
-    (else (call $package-symbols (call $require-package (local.get $package)) (i32.const 0) (i32.const 1)))))
+    (else (call $package-symbols (call $require-package (local.get $package)) (i32.const 0)))))
   ;; Enumeration owns a fresh spine, so the CL filter can reuse its cells.
   #@(local.set $result (call $filter-apropos-symbols-cl (local.get $pattern) (local.get $symbols)
     (call $package-fold-function)))
@@ -1320,8 +1367,8 @@
   ($bootstrap-symbol-name) ($bootstrap-symbol) ($bootstrap-private-symbols)
   ($initialize)
   ($resolve-symbol)
-  ($package-entry-callbacks) ($collect-package-symbols-cl) ($package-symbols) ($package-symbol-list)
-  ($make-package-iteration-state-cl) ($package-iterator-state) ($next-package-symbol-cl) ($package-iterator-next)
+  ($collect-package-symbols-cl) ($package-symbols) ($package-symbol-list)
+  ($make-package-iteration-state-cl) ($package-iterator-state) ($package-cursor-count) ($package-iterator-next)
   ($collect-all-package-symbols-cl) ($all-symbols) ($package-fold-name-cl) ($package-fold-function) ($package-name-contains-folded-cl) ($name-contains-folded)
   ($filter-apropos-symbols-cl) ($apropos-list)
   ($check-defpackage-cl) ($check-defpackage)
