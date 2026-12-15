@@ -47,10 +47,11 @@
   (runtime-function-definition '$vector-slice-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$vector-slice-cl 'miricl-runtime:slice-simple-vector))))
 
-;; FIRST, FROM and COUNT already fit the checked backing vectors. Validate
-;; every selected source slot before any reference becomes visible in TARGET.
+;; FIRST, FROM and COUNT already fit the checked source and destination.
+;; Only the destination can be a private bank. Validate the entire source
+;; region before any reference becomes visible in TARGET.
 (define-runtime-function $copy-reference-region
-    (($target (ref $vector)) ($source (ref $vector)) ($first i32) ($from i32) ($count i32)) ()
+    (($target (ref $vector-base)) ($source (ref $vector)) ($first i32) ($from i32) ($count i32)) ()
   (:locals ($index i32) ($stop i32))
   #@(local.set $index (local.get $from))
   #@(local.set $stop (i32.add (local.get $from) (local.get $count)))
@@ -59,7 +60,7 @@
     (drop (call $checked-vector-value (array.get $vector (local.get $source) (local.get $index))))
     (local.set $index (i32.add (local.get $index) (i32.const 1)))
     (br $next)))
-  #@(array.copy $vector $vector (local.get $target) (local.get $first)
+  #@(array.copy $vector-base $vector (local.get $target) (local.get $first)
     (local.get $source) (local.get $from) (local.get $count)))
 
 (define-runtime-function $vector-slice (($vector :nullable-object) ($first i32) ($count i32)) (:object)

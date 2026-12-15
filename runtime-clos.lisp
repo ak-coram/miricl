@@ -529,7 +529,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eq (local.get $mode) (i32.const 21))
     (then ,(wat-arity 1)
       (return_call $keyword-effective-call (local.get $function) (call $car (local.get $args)))))
-  #@(if (i32.eq (local.get $mode) (i32.const 19))
+  #@(if (i32.or (i32.eq (local.get $mode) (i32.const 9)) (i32.eq (local.get $mode) (i32.const 19)))
     (then ,(wat-arity 1)
       (return_call $effective-apply (local.get $function) (call $car (local.get $args)))))
   #@(if (i32.eq (local.get $mode) (i32.const 18))
@@ -565,12 +565,6 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then ,(wat-arity 2)
       (return_call $apply (struct.get $direct-function $slot (local.get $function))
         (call $car (local.get $args)))))
-  #@(if (i32.eq (local.get $mode) (i32.const 9))
-    (then ,(wat-arity 1)
-      (local.set $object (struct.get $direct-function $slot (local.get $function)))
-      (return (call $invoke-method (local.get $class) (call $car (local.get $object))
-        (call $car (call $cdr (local.get $object))) (call $car (local.get $args))
-        (call $car (call $cdr (call $cdr (local.get $object)))) (i32.const 0)))))
   ;; Native core forms expose their original macro expansion function.
   #@(if (i32.eq (local.get $mode) (i32.const 7))
     (then (return_call $apply

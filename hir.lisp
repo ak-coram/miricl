@@ -2123,7 +2123,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                  (setq local (hir-bind-value variable value local specials)) (push variable names)
                  (when types (setq *hir-types* (hir-bound-type-environment variable local types)))
                  (when supplied
-                   (setq local (hir-bind-value supplied (hir-emit :truth (list present) :single) local specials))
+                   ;; Both presence operations already produce T or NIL.
+                   (setq local (hir-bind-value supplied present local specials))
                    (when types (setq *hir-types* (hir-bound-type-environment supplied local types)))
                    (push supplied names))
                  (when (member mode '(:required :optional)) (incf index)))))))
@@ -2499,11 +2500,11 @@ global definitions. Internal calls refer to this group's lexical definitions."
                 (unless (or (null attributes) (equal attributes '(:speed)))
                   (compiler-input-fail "HIR call policy" attributes "invalid policy for these call operands")))
                ((:argument :rest-argument :dynamic-rest-argument :argument-present :check-apply-arguments :checked-argument :value-ref :capture)
-                (unless (typep (first attributes) '(unsigned-byte 32))
-                  (compiler-input-fail "HIR index" attributes "expected a nonnegative 32-bit index")))
+                (unless (typep (first attributes) '(unsigned-byte 31))
+                  (compiler-input-fail "HIR index" attributes "expected a nonnegative 31-bit index")))
                ((:keyword-present :keyword-argument :check-keywords)
-                (unless (typep (first attributes) '(unsigned-byte 32))
-                  (compiler-input-fail "HIR keyword start" attributes "expected a nonnegative 32-bit index"))
+                (unless (typep (first attributes) '(unsigned-byte 31))
+                  (compiler-input-fail "HIR keyword start" attributes "expected a nonnegative 31-bit index"))
                 (if (eq opcode :check-keywords)
                     (progn
                       (compiler-list-length (second attributes) "HIR allowed keywords")
@@ -2513,7 +2514,9 @@ global definitions. Internal calls refer to this group's lexical definitions."
                     (unless (symbolp (second attributes))
                       (compiler-input-fail "HIR keyword name" attributes "expected a symbol"))))
                (:check-arguments
-                (unless (and (typep (first attributes) '(unsigned-byte 32))
+                (when (hir-instruction-output object)
+                  (compiler-input-fail "HIR arity" object "argument count check must have no output"))
+                (unless (and (typep (first attributes) '(unsigned-byte 31))
                              (integerp (second attributes))
                              (or (= (second attributes) -1) (<= (first attributes) (second attributes) #x7fffffff)))
                   (compiler-input-fail "HIR arity" attributes "invalid argument count limits")))

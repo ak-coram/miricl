@@ -60,4 +60,38 @@
     (evaluate "(defrecord Parcel [x])")
     (check "[(instance? Parcel saved-parcel) (= saved-parcel (->Parcel nil)) (inspect-item saved-parcel)]"
            "[false false :new]")
+    (evaluate "(defprotocol Probe :extend-via-metadata true (probe-value [x] [x k]))
+               (def old-probe probe-value) (def OriginalProbe Probe)
+               (defn make-probe [v] (reify Probe (probe-value [_] v)))
+               (def first-probe (with-meta (make-probe :first)
+                                  {`probe-value (fn [& _] :meta)}))")
+    (evaluate "(extend-type Object Probe (probe-value ([_] :external) ([_ k] k)))")
+    (check "[(probe-value first-probe) (probe-value (make-probe :second))
+             (old-probe first-probe) (probe-value 17)
+             (probe-value (with-meta {} {`probe-value (fn [_] :meta)}))]"
+           "[:first :second :first :external :meta]")
+    (reject "(probe-value first-probe :missing)")
+    (reject "(probe-value)")
+    (reject "(deftype Twice [] Probe (probe-value [_] :x) OriginalProbe (probe-value [_] :y))")
+    (check "(deftype Single [] OriginalProbe (probe-value [_ k] k)
+              Object (toString [_] \"single\") clojure.lang.ILookup (valAt [_ k] k))
+            (def single (->Single))
+            [(probe-value single :key) (old-probe single false) (str single) (get single :key)
+             (with-redefs [probe-value (constantly :replaced)] (probe-value single :key))]"
+           "[:key false \"single\" :key :replaced]")
+    (reject "(get single :key :missing)")
+    (reject "(probe-value single)")
+    (check "(defprotocol Probe (probe-value [x]))
+            [(probe-value first-probe) (old-probe first-probe) (probe-value (make-probe :new))]"
+           "[:external :first :new]")
+    (evaluate "(defprotocol SideA (side [x])) (def side-a side)
+               (defprotocol SideB (side [x])) (def side-b side)
+               (def XSide SideA) (def YSide SideB)")
+    (evaluate "(defn make-sides [] (reify XSide (side [_] :x) YSide (side [_] :y)))
+               (def before-swap (make-sides))")
+    (check "(let [swapped (with-redefs [XSide SideB YSide SideA] (make-sides))]
+              [(side-a before-swap) (side-b before-swap) (side-a swapped) (side-b swapped)])"
+           "[:x :y :y :x]")
+    (reject "(with-redefs [YSide SideA] (make-sides))")
+    (check "(side-b (make-sides))" ":y")
     :types-passed))

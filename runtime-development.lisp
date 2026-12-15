@@ -711,7 +711,8 @@
 (define-runtime-function $development-eval
     (($id i32) ($args :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($name :nullable-object) ($value :nullable-object) ($scan :nullable-object)
-           ($new-env :nullable-object) ($binding :nullable-object) ($definition :nullable-object))
+           ($new-env :nullable-object) ($binding :nullable-object) ($definition :nullable-object)
+           ($params :nullable-object) ($forms :nullable-object) ($doc :nullable-object))
   (wat-symbol-case #@(local.get $id)
     (symbol-macrolet
       (wat-arity 1 2147483647)
@@ -794,6 +795,7 @@
   ;; FLET/LABELS/MACROLET retain lexical environments in their closures.
   #@(local.set $new-env (local.get $env))
   #@(local.set $scan (call $car (local.get $args)))
+  #@(call $check-apply-list (local.get $scan))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $scan)))
     (local.set $definition (call $car (local.get $scan)))
     (local.set $name (call $car (local.get $definition)))
@@ -818,12 +820,34 @@
     (local.set $definition (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
     (local.set $value (if (result (ref null eq)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'macrolet)))
       (then (call $eval (call $apply ,(clos-library-reference '%macro-lambda) (local.get $definition)) (local.get $env)))
-      (else (call $marked-closure (call $car (call $cdr (local.get $definition)))
-        (call $apply ,(clos-library-reference '%function-body) (call $cons (call $car (local.get $definition))
-          (call $cdr (call $cdr (local.get $definition)))))
-        (if (result (ref null eq)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'labels)))
-          (then (local.get $new-env)) (else (local.get $env)))
-        (i32.eq (call $form-flags (local.get $definition)) (i32.const 2))))))
+      (else
+        (local.set $params (call $car (call $cdr (local.get $definition))))
+        (local.set $name (call $car (local.get $definition)))
+        (local.set $forms (call $cdr (call $cdr (local.get $definition))))
+        ;; Keep the debugger envelope and APPLY's entry checkpoint. Only
+        ;; bounded bodies use DEFUN's synchronous declaration walkers.
+        (local.set $forms (block $prepared (result (ref null eq))
+          (if (global.get $debug-evaluating)
+            (then
+              (call $check-apply-list (local.get $forms))
+              (br $prepared (call $apply ,(clos-library-reference '%function-body)
+                (call $cons (local.get $name) (local.get $forms))))))
+          (if (global.get $thread-active) (then (call $thread-checkpoint)))
+          (call $clear-values)
+          (if (i32.gt_u (call $checked-apply-count (local.get $forms)) (i32.const 64))
+            (then (br $prepared (call $apply0-ready ,(clos-library-reference '%function-body)
+              (call $cons (local.get $name) (local.get $forms))))))
+          (call $function-body-documentation (local.get $forms))
+          (local.set $doc) (local.set $forms)
+          (local.set $forms (call $function-block-body (local.get $name) (local.get $forms)))
+          ;; MARKED-CLOSURE consumes documentation ahead of declarations.
+          (if (result (ref null eq)) (ref.is_null (local.get $doc))
+            (then (local.get $forms)) (else (call $cons (local.get $doc) (local.get $forms))))))
+        (call $check-apply-list (local.get $params))
+        (call $marked-closure (local.get $params) (local.get $forms)
+          (if (result (ref null eq)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'labels)))
+            (then (local.get $new-env)) (else (local.get $env)))
+          (i32.eq (call $form-flags (local.get $definition)) (i32.const 2))))))
     (struct.set $obj $a (ref.cast (ref $obj) (local.get $binding)) (local.get $value))
     (if (i32.and (i32.ne (call $tag (local.get $binding)) (i32.const 31))
           (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))))
@@ -1758,7 +1782,20 @@
   #@(if (i32.eq (local.get $mode) (i32.const 6))
     (then (return (call $cons (call $make-symbol-macro-binding (local.get $b) (local.get $c)) (local.get $a)))))
   #@(if (i32.eq (local.get $mode) (i32.const 7))
-    (then (return_call $evaluate-in-environment (local.get $b) (local.get $a))))
+    (then
+      ;; An early operator match need not visit the rest of the environment.
+      ;; Admit the entire spine here, before evaluation can poll or capture it.
+      ;; Copy only the links so closures and forward LABELS share their cells.
+      (if (i32.eqz (ref.is_null (local.get $a)))
+        (then
+          (call $clos-copy-spine (local.get $a))
+          (local.set $i) (local.set $compiled)
+          (if (local.get $i)
+            (then (call $hir-invalid (local.get $a)
+              ,(wat-text-literal "invalid or circular lexical function environment"))))
+          (local.set $a (local.get $compiled))
+          (drop (call $source-environment-snapshot (local.get $a)))))
+      (return_call $evaluate-in-environment (local.get $b) (local.get $a))))
   #@(if (i32.eq (local.get $mode) (i32.const 8))
     (then (return (call $int (call $form-flags (local.get $a))))))
   #@(if (i32.eq (local.get $mode) (i32.const 11))

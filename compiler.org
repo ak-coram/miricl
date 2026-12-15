@@ -82,9 +82,12 @@ Explicit interpreted mode keeps live source definitions available.
 
 The frontend gives each lexical binding, function and control target its
 own identity. FLET definitions see the outer function environment and LABELS
-definitions see one another. Source lookup validates the lexical chain as
-it searches, detects cycles and distinguishes macros, ordinary functions
-and SETF names. A miss consults the current global environment.
+definitions see one another. Source evaluation in a supplied environment
+checks and copies its spine on entry, keeping the binding cells shared.
+Operator lookup distinguishes macros, ordinary functions and SETF names.
+It can skip a checked prefix of variable bindings for both the operator
+and its safety policy when no callback intervenes. A miss consults the
+current global environment.
 
 File preparation expands a macro and prepares operands in the call's
 lexical environment. It resolves local calls and forward references even
@@ -398,8 +401,9 @@ eight, one adapter validates target, count, actuals and padding and transfers
 owned storage to the result consumer before the callee runs. Larger calls
 use packets. Fixed workers can read slots directly when validation and
 extraction share a callback-free interval. Computed IEEE calls can charge
-both checkpoints together if neither can service work. Debugging and misses
-use ordinary application. Held primitives use their current operation
+both checkpoints together and reuse an owned packet's validation if
+neither checkpoint can service work. Debugging and misses use ordinary
+application. Held primitives use their current operation
 and conversions. A conversion that can service work requires fresh reads
 of later list arguments. Structure operations and [[*Generic function dispatch][generic dispatch]] can
 receive checked operands directly.
@@ -436,6 +440,12 @@ references when neither argument elision nor a dynamic-extent REST plan
 requires the packet. Longer or odd suffixes enter the packet binder
 before initialization. Bootstrap and DEBUG 2 or higher retain packet binding.
 
+On the scalar path the entry arity check can prove a slot present or
+absent. When every use of a REST binding observes only emptiness or
+individual elements, the binder can use the count and checked slots
+directly. Accessors retain their checkpoints. Escaping or mutable
+bindings keep the list, as do reads from shared argument containers.
+
 Optional and keyword defaults run conditionally, preserving supplied-p
 and stepping. NIL defaults without supplied-p can use a single read.
 Each keyword lookup observes the current expected symbol and takes the
@@ -454,8 +464,11 @@ Each method still binds its own parameters.
 Uncaptured lexical bindings can occupy locals. Immutable captures can
 carry values directly. Applications pass small capture groups in packets
 and kernels or larger groups in lists. The runtime validates the entire
-group even on cache hits. Each new closure owns a vector of references,
-sharing mutable binding cells with sibling closures. A parent and child
+group even on cache hits. Each new closure owns its capture slots,
+sharing mutable binding cells with sibling closures. Dynamically installed
+literal pools and packet captures can use private reference arrays.
+Reads check the live storage, bounds and selected value. Lisp vector
+storage also requires a valid hash word. A parent and child
 site can reuse a function with only inherited or no captures. Fresh local
 cells and literal-group initializers require ordinary construction.
 

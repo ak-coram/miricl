@@ -406,19 +406,23 @@
   (named-hir 'make-data (constant-hir kind) (miriclj.hir::call-named 'list values)))
 
 (defcore "seq-to-map-for-destructuring" (1 1) (value)
-  (let* ((cursor (seq-value value)) (second (seq-next cursor)) (pairs nil))
-    (cond ((null cursor) (%collection :map #()))
-          ((null second) (seq-first cursor))
-          (t (loop while cursor do
-               (let ((key (seq-first cursor)))
-                 (if second
-                     (progn (push key pairs) (push (seq-first second) pairs))
-                     ;; A trailing map (or map entry) is conjoined after all
-                     ;; explicit pairs, so its values win on duplicate keys.
-                     (loop for entry in (data-items (conj-one (%collection :map #()) key)) do
-                       (push (entry-part entry 0) pairs) (push (entry-part entry 1) pairs))))
-               (setf cursor (seq-next second) second (seq-next cursor)))
-             (array-map-from-pairs (nreverse pairs))))))
+  (let ((items (flat-list-items value)))
+    ;; An even rest list already has the constructor's pair order.
+    (if (and items (evenp (length items)))
+        (array-map-from-pairs items)
+        (let* ((cursor (seq-value value)) (second (seq-next cursor)) (pairs nil))
+          (cond ((null cursor) (%collection :map #()))
+                ((null second) (seq-first cursor))
+                (t (loop while cursor do
+                     (let ((key (seq-first cursor)))
+                       (if second
+                           (progn (push key pairs) (push (seq-first second) pairs))
+                           ;; A trailing map (or map entry) is conjoined after all
+                           ;; explicit pairs, so its values win on duplicate keys.
+                           (loop for entry in (data-items (conj-one (%collection :map #()) key)) do
+                             (push (entry-part entry 0) pairs) (push (entry-part entry 1) pairs))))
+                     (setf cursor (seq-next second) second (seq-next cursor)))
+                   (array-map-from-pairs (nreverse pairs))))))))
 
 (defun binding-call (name &rest args)
   (make-data :list (cons (%name :symbol name) args)))

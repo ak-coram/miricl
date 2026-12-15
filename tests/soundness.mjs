@@ -2287,6 +2287,10 @@ try {
   evaluate('(load "/soundness-scalar-calls.lisp") (values)');
   const scalarWorkers = Array.from({length: 5}, (_, arity) =>
     packetFunction(`(svref *soundness-scalar-workers* ${arity})`));
+  const packetEntry = function_ => {
+    const {signature, values} = coreFields(function_);
+    return values[signature.indexOf('e')];
+  };
   const scalarList = packetFunction("#'list");
   const scalarEql = packetFunction("#'eql");
   const scalarExpected = vm.vm['native-int64'](42n);
@@ -2319,12 +2323,18 @@ try {
     }
     // A caller can mutate even a complete packet through a separate module.
     // Public entry must recheck the ignored slot without affecting another call.
+    const entry = packetEntry(worker);
     const other = pack(...operands);
     assert.notEqual(packet, other);
     if (arity) {
       packets.set(packet, arity - 1, packets.empty());
       rejectPacketOperation(() => vm.vm['native-primary-call'](null, worker, packet));
+      rejectPacketOperation(() => entry(worker, packet));
     }
+    const wrongSize = arity ? packets.empty() : packets.make(null, null);
+    rejectPacketOperation(() => entry(worker, wrongSize));
+    checkScalarResult(entry(worker, other));
+    checkScalarResult(entry(worker, operands.reduceRight((tail, x) => vm.vm['native-cons'](x, tail), null)));
     checkScalarResult(vm.vm['native-primary-call'](null, worker, other));
     const call = (function_, args) => vm.vm[`native-call${arity}`](function_, ...args);
     const tail = (function_, args) => vm.vm[`native-tail-call${arity}`](function_, ...args);
@@ -2763,6 +2773,39 @@ try {
       assert.equal(invoke(), primaryRebound, 'A warmed scalar symbol call selects its current native binding.');
       assert.equal(vm.vm[`native-call${arity}`](original, ...arguments_), elements[0],
         'The saved callable retains its own identity after rebinding.');
+      if (arity === 2) {
+        // The snapshot owns its slots. The first interrupt can still
+        // invalidate a shared object. The raw callee ignores the packet,
+        // so its own checks cannot mask a missing ingress check.
+        const sink = vm.vm['core-native-function'](rawEntries.entry, null, null, 0, null);
+        const vector = publicVectors.make(1, null);
+        const packet = packets.make(elements[0], vector);
+        const expected = vm.javascript.list(vm.vm['native-call'](null, replacement, packet), value => value);
+        for (const computed of [
+          flags => vm.vm['native-ieee2'](primarySymbol, elements[0], vector, flags),
+          flags => vm.vm['native-ieee-call'](primarySymbol, packet, 0, flags),
+        ]) {
+          installLookup(primarySymbol, sink);
+          assert.equal(computed(1), null);
+          let changed = false;
+          rejectPacketOperation(() => acrossEntryInterrupt(() => {
+            publicVectors.set(vector, packets.empty());
+            changed = true;
+          }, () => computed(1)));
+          assert.ok(changed);
+          publicVectors.set(vector, null);
+          assert.equal(computed(1), null);
+          installLookup(primarySymbol, original);
+          assert.equal(computed(1), elements[0]);
+          const result = acrossEntryInterrupt(() => {}, () => computed(0),
+            () => installLookup(primarySymbol, replacement));
+          const group = vm.javascript.list(result, value => value);
+          assert.equal(group.length, 3);
+          assert.equal(group[0], primaryRebound);
+          assert.equal(group[1], null);
+          assert.equal(group[2], expected[2]);
+        }
+      }
     }
     for (const [expression, expected] of [
       ["(compile-native '(lambda (x) (declare (ignore x)) (values)))", null],
@@ -2984,8 +3027,7 @@ try {
   console.log('Soundness: APPLY list transport validates raw ingress and recovers in full and primary modes.');
   const ignoredOptional = packetFunction(`(compile-native '(lambda (&optional unused)
     (declare (ignore unused) (optimize (debug 0))) 1))`);
-  const optionalFields = coreFields(ignoredOptional);
-  const optionalEntry = optionalFields.values[optionalFields.signature.indexOf('e')];
+  const optionalEntry = packetEntry(ignoredOptional);
   const malformedOptional = vm.vm['native-cons'](digits, null);
   for (const call of [
     args => vm.vm['native-primary-call'](null, ignoredOptional, args),
@@ -3106,15 +3148,28 @@ try {
     const location = vm.vm['native-cell'](originalFirst);
     const owner = close(location);
     const capture = vm.vm['native-capture'];
-    assert.equal(capture(owner, 0), location);
     rejectPacketOperation(() => capture(foreign, 0));
     rejectPacketOperation(() => capture(owner, -1));
-    const slots = coreFields(owner).values[5];
-    publicVectors.set(slots, digits);
-    rejectPacketOperation(() => capture(owner, 0));
-    rejectPacketOperation(() => readCapture(owner, 0));
-    publicVectors.set(slots, location);
-    assert.equal(readCapture(owner, 0), originalFirst);
+    const fromPacket = vm.vm['native-close'](rawEntries.entry, parent, packets.make(location, null));
+    for (const closure of [owner, fromPacket]) {
+      const slots = coreFields(closure).values[5];
+      const set = vm.vm[`core-set:${vm.vm['core-object-type'](slots)}`];
+      assert.equal(capture(closure, 0), location);
+      set(slots, 0, digits);
+      rejectPacketOperation(() => capture(closure, 0));
+      rejectPacketOperation(() => readCapture(closure, 0));
+      set(slots, 0, location);
+      assert.equal(readCapture(closure, 0), originalFirst);
+    }
+    // A cached child still requires a proper capture list on every call.
+    const tail = vm.vm['native-cons'](location, null);
+    const list = vm.vm['native-cons'](null, tail);
+    const cached = () => vm.vm['native-close-cached'](rawEntries.entry, parent, list, 0, 0);
+    assert.equal(capture(cached(), 0), null);
+    vm.vm['native-set-list-path'](list, tail, 3);
+    rejectPacketOperation(cached);
+    vm.vm['native-set-list-path'](null, tail, 3);
+    assert.equal(capture(cached(), 1), location);
     for (const invalid of [null, foreign, digits, parent, close(sharedOperand), close(emptyVector)]) {
       rejectPacketOperation(() => readCapture(invalid, 0));
     }
@@ -3402,16 +3457,11 @@ try {
   const initialized = packetFunction(`(compile-native '(lambda (a &key
       (first (soundness-packet-mutate)) later third)
     (declare (optimize (debug 0)) (ignore first)) (list a later third)))`);
-  const packetEntry = function_ => {
-    const type = vm.vm['core-object-type'](function_);
-    const reader = Object.keys(vm.vm).find(name => name.startsWith(`core-read:${type}:`));
-    return vm.vm[reader](function_)[reader.split(':')[2].indexOf('e')];
-  };
   {
     let replacement = third, calls = 0;
     vm.javascript.imports['soundness-live-key'] = {change() {
       calls++;
-      vm.vm['native-vector-set-constant'](pool, keyIndex, replacement);
+      vm.vm[`core-set:${poolType}`](pool, keyIndex, replacement);
     }};
     await vm.mountFile('/soundness-keyword-observations.lisp',
       await fs.readFile(new URL('./soundness-keyword-observations.lisp', import.meta.url), 'utf8'));
@@ -3430,6 +3480,28 @@ try {
     rejectPacketOperation(() => scalar(owner, slots.length + 1, ...slots));
     assert.equal(scalar(owner, 1, ...slots), elements[0]);
     assert.equal(scalar(owner, 2, ...slots), null);
+    // A computed call must observe an incompatible attachment installed
+    // at its second checkpoint, even on a warm scalar entry.
+    const computed = () => vm.vm['native-ieee1'](owner, elements[0], 1);
+    assert.equal(computed(), elements[0]);
+    let replaced = false;
+    try {
+      rejectPacketOperation(() => acrossEntryInterrupt(() => {}, computed, () => {
+        setDirect(provedCode, owner);
+        replaced = true;
+      }));
+      assert.ok(replaced);
+    } finally {setDirect(null, owner);}
+    assert.equal(computed(), elements[0]);
+    // Valid padding is neither an element nor evidence that a rest list is nonempty.
+    const [, restOwner, restBytes] = coreFields(vm.vm['native-call0'](fixture('rest-entry'))).values;
+    const restScalar = vm.nativeModules.get(restBytes).instance.exports['scalar-entry'];
+    const padded = Array(restScalar.length - 2).fill(later);
+    padded[0] = third;
+    padded[1] = null;
+    assert.equal(restScalar(restOwner, 1, ...padded), third);
+    assert.equal(restScalar(restOwner, 2, ...padded), null);
+    assert.equal(restScalar(restOwner, 4, ...padded), later);
     const scalarPair = name => {
       const result = vm.vm['native-call0'](fixture(name));
       const [, fn, code] = coreFields(result).values;
@@ -3492,19 +3564,30 @@ try {
       [22, null, null, null, null]);
 
     const live = vm.vm['native-call0'](fixture('live-worker'));
+    // Locate the live literal by identity, including in private storage
+    // that cannot cross the Lisp argument boundary as a vector.
     const pool = coreFields(live).values[4];
-    const keyIndex = Number(vm.javascript.integer(vm.vm['native-call1'](fixture('later-index'), pool)));
+    const poolType = vm.vm['core-object-type'](pool);
+    const size = vm.vm[`core-array:${poolType}:r`](pool);
+    let keyIndex = 0;
+    while (keyIndex < size && vm.vm[`core-read:${poolType}`](pool, keyIndex) !== later) keyIndex++;
+    assert.ok(keyIndex < size, 'The installed pool contains :LATER.');
+    if (poolType !== vectorType)
+      rejectPacketOperation(() => vm.vm['native-call2'](sibling, originalFirst, pool));
     try {
       const args = packets.wide(fixture('change-key-default'), third, 83, later, 17, third, null);
       const invoke = () => packetEntry(live)(live, args);
       assert.deepEqual(vm.javascript.list(invoke(), v => v), [11, 83, vm.javascript.true]);
       assert.equal(calls, 1);
-      replacement = 3;
-      rejectPacketOperation(invoke);
-      assert.equal(calls, 2);
+      for (const invalid of [3, packets.empty()]) {
+        const before = calls;
+        replacement = invalid;
+        rejectPacketOperation(invoke);
+        assert.equal(calls, before + 1);
+      }
       replacement = later;
       assert.deepEqual(vm.javascript.list(invoke(), v => v), [11, 17, vm.javascript.true]);
-      assert.equal(calls, 3);
+      assert.equal(calls, 4);
     } finally {delete vm.javascript.imports['soundness-live-key'];}
   }
   const initializedEntry = packetEntry(initialized);
@@ -4015,6 +4098,7 @@ try {
   };
   // Malformed source spines must fail before unchecked evaluator traversal;
   // repairing the same source must leave all subsequent values intact.
+  check(await fs.readFile(new URL('./soundness-local-functions.lisp', import.meta.url), 'utf8'));
   for (const tail of ['arguments', ':dotted']) {
     check(`(let* ((arguments (list 1 nil 3 :fourth :fifth))
         (last (last arguments)) (form (cons 'values arguments)) (rejected nil))
@@ -4300,8 +4384,20 @@ try {
     ${selectEntry})`, /entry requires a closure environment/);
   // Private activation reads carry checked attributes through public HIR and
   // the current wire codec. Ordinary lambda-list semantics live in ANSI tests.
+  for (const consumer of ['emit-native-module', 'emit-hir-code'])
+    reject(`(let* ((unit (lower-source-to-hir '(lambda (x &rest tail) x)))
+        (function (first (hir-unit-functions unit)))
+        (argument (find :argument (hir-block-instructions (hir-function-entry function))
+                    :key (lambda (instruction) (hir-instruction-opcode instruction)))))
+      (setf (hir-instruction-opcode argument) :check-arguments
+            (hir-instruction-attributes argument) '(1 -1)
+            (hir-instruction-effect argument) :check)
+      (${consumer} unit))`, /no output/);
   for (const [opcode, attributes, reason] of [
+    [':check-arguments', "'(#x80000000 -1)", /argument count/],
+    [':argument', "'(#x80000000)", /index/],
     [':argument-present', "'(-1)", /index/],
+    [':keyword-present', "'(#x80000000 :sample)", /index/],
     [':keyword-present', "'(0 17)", /symbol/],
     [':keyword-argument', "'(-1 :sample)", /index/],
     [':check-keywords', "'(0 (:sample . :tail) nil)", /dotted/],

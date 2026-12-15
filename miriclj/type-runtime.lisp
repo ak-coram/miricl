@@ -7,7 +7,7 @@
 (defun generated-class-name (qualified)
   (substitute #\. #\/ (substitute #\_ #\- qualified)))
 (defstruct protocol-method name doc arities entries)
-(defstruct concrete-type fields owners kind hints mutable)
+(defstruct concrete-type fields owners kind hints mutable methods)
 (defvar *concrete-types* (make-hash-table :test 'eq))
 
 (defun find-protocol-method (protocol name)
@@ -108,32 +108,30 @@
                     (declare (ignore next-methods))
                     (values (apply function args)))))))
 
-(defun require-method-generic (protocol method arity)
-  (or (cdr (assoc arity (protocol-method-entries method)))
-      (let* ((parameters (loop repeat arity collect (gensym "ARG")))
-             (name (make-symbol (format nil "~A.~A/~D" (clj-protocol-name protocol)
-                                        (protocol-method-name method) arity)))
-             (gf (ensure-generic-function name :lambda-list parameters)))
-        (add-receiver-method gf (find-class t)
-          (lambda (&rest args) (declare (ignore args)) (missing-method protocol method arity)))
-        (push (cons arity gf) (protocol-method-entries method))
-        gf)))
+(defun direct-method (type method arity)
+  (and type (cdr (assoc arity (cdr (assoc method (concrete-type-methods type)))))))
 
 (defun dispatch-protocol (protocol method args)
-  (let ((arity (length args)))
+  (let* ((arity (length args)) (receiver (car args))
+         (type (gethash (class-of receiver) *concrete-types*))
+         (worker (direct-method type method arity)))
+    ;; Generated classes have fixed implementations. A hit includes both
+    ;; ownership and arity checks, even through a captured dispatcher.
+    (when worker (return-from dispatch-protocol (values (apply worker args))))
     (unless (member arity (protocol-method-arities method))
       (raise-clj :arity "~A.~A called with ~D arguments" (clj-protocol-name protocol)
                  (protocol-method-name method) arity))
-    (let ((receiver (car args)))
-      (unless (implements-protocol-p receiver protocol)
-        (let* ((meta (and (clj-protocol-metadata-p protocol) (value-meta receiver)))
-               (from-meta (and meta (value-get meta (%name :symbol
-                                           (qualified-name (definition-namespace (clj-protocol-name protocol))
-                                                           (protocol-method-name method))))))
-               (fn (if (truthy-p from-meta) from-meta
-                       (cdr (assoc (protocol-method-name method) (cdr (external-extension protocol receiver))
-                                   :test #'equal)))))
-          (when (truthy-p fn) (return-from dispatch-protocol (apply #'invoke-value fn args))))))
+    ;; Declaring an interface shadows metadata and external extensions
+    ;; even when the class omitted this overload.
+    (when (directly-implements-p type protocol) (missing-method protocol method arity))
+    (let* ((meta (and (clj-protocol-metadata-p protocol) (value-meta receiver)))
+           (from-meta (and meta (value-get meta (%name :symbol
+                                       (qualified-name (definition-namespace (clj-protocol-name protocol))
+                                                       (protocol-method-name method))))))
+           (fn (if (truthy-p from-meta) from-meta
+                   (cdr (assoc (protocol-method-name method) (cdr (external-extension protocol receiver))
+                               :test #'equal)))))
+      (when (truthy-p fn) (return-from dispatch-protocol (apply #'invoke-value fn args))))
     (let ((generic (cdr (assoc arity (protocol-method-entries method)))))
       (unless generic (missing-method protocol method arity))
       (values (apply generic args)))))
@@ -240,27 +238,43 @@
                 (dispatch-protocol *invocation-interface* method (cons object arguments)))))))
       object)))
 
+(defun type-implementations (name owners signatures functions)
+  ;; EXTEND copies the protocol but shares its method descriptors. A fresh
+  ;; DEFPROTOCOL creates new descriptors even for identically named methods.
+  (let ((methods nil))
+    (loop for signature in signatures for function in functions do
+      (unless (and (descriptor-list-p signature) (= 3 (length signature)))
+        (raise-clj :compile "Invalid method signature in ~A" name))
+      (destructuring-bind (owner operation arity) signature
+        (let* ((protocol (cdr (assoc owner owners :test #'equal)))
+               (method (and protocol (find-protocol-method protocol operation)))
+               (entry (assoc method methods)))
+          (unless (and method (member arity (protocol-method-arities method)))
+            (raise-clj :compile "Invalid method signature in ~A" name))
+          (when (assoc arity (cdr entry))
+            (raise-clj :compile "Duplicate implementation of ~A.~A/~D" owner operation arity))
+          (unless entry
+            (setf entry (list method))
+            (push entry methods))
+          (push (cons arity function) (cdr entry)))))
+    methods))
+
 (defun make-language-class (name kind fields hints mutable owners signatures functions)
   (let ()
     (unless (and (descriptor-list-p fields) (every #'local-name-p fields)
-                 (descriptor-list-p owners) (every #'stringp owners) (every #'protocol-owner-p owners)
+                 (descriptor-list-p owners) (every #'stringp owners)
                  (descriptor-list-p signatures) (= (length signatures) (length functions))
                  (every #'functionp functions))
       (raise-clj :compile "Invalid type declaration for ~A" name))
     (validate-unique-items fields #'equal "field names")
     (validate-unique-items owners #'equal "interface names")
-    (dolist (signature signatures)
-      (unless (and (descriptor-list-p signature) (= 3 (length signature))
-                   (member (first signature) owners :test #'equal)
-                   (apply #'protocol-signature-p signature))
-        (raise-clj :compile "Invalid method signature in ~A" name)))
-    ;; Aliased protocol Vars still identify the same method table.
-    (validate-unique-items
-     (mapcar (lambda (sig) (cons (protocol-owner (car sig)) (cdr sig))) signatures)
-     #'equal "method implementations")
     (let* ((protocols (mapcar #'protocol-owner owners))
+           (methods (if (member nil protocols)
+                        (raise-clj :compile "Invalid interface in ~A" name)
+                        (type-implementations name (mapcar #'cons owners protocols) signatures functions)))
            (slots (mapcar (lambda (name) (cons name (make-symbol name))) fields))
-           (type (make-concrete-type :fields slots :owners protocols :kind kind :hints hints :mutable mutable))
+           (type (make-concrete-type :fields slots :owners protocols :kind kind :hints hints
+                                     :mutable mutable :methods methods))
            (callable (member *invocation-interface* protocols))
            (base (case kind (:record (find-class 'clj-record)) (:reify (find-class 'clj-reified))))
            (class (miricl-mop:ensure-class name
@@ -268,21 +282,16 @@
                                           (when callable (list (find-class 'miricl-mop:funcallable-standard-object))))
                     :metaclass (if callable 'miricl-mop:funcallable-standard-class 'standard-class)
                     :direct-slots (mapcar (lambda (pair) (list :name (cdr pair))) slots))))
-      ;; The fresh class and all its methods are unreachable from Clojure
-      ;; until installation succeeds. Existing factories retain their class.
-      (loop for signature in signatures for function in functions do
-        (destructuring-bind (owner name arity) signature
-          (let* ((protocol (protocol-owner owner)) (method (find-protocol-method protocol name)))
-            (add-receiver-method (require-method-generic protocol method arity) class function))))
-      ;; The catch-all lookup method handles built-in values. A declared
-      ;; ILookup must signal if this overload was omitted.
+      ;; GET and keyword invocation also use the shared lookup generics.
+      ;; Override their built-in fallback even for an omitted overload.
       (when (member *lookup-interface* protocols)
         (let ((method (find-protocol-method *lookup-interface* "valAt")))
-          (dolist (arity (protocol-method-arities method))
-            (unless (member (list "clojure.lang.ILookup" "valAt" arity) signatures :test #'equal)
-              (let ((n arity))
-                (add-receiver-method (require-method-generic *lookup-interface* method n) class
-                  (lambda (&rest args) (declare (ignore args)) (missing-method *lookup-interface* method n))))))))
+          (dolist (entry (protocol-method-entries method))
+            (let ((arity (car entry)))
+              (add-receiver-method (cdr entry) class
+                (or (direct-method type method arity)
+                    (lambda (&rest args) (declare (ignore args))
+                      (missing-method *lookup-interface* method arity))))))))
       (setf (gethash class *concrete-types*) type)
       (values class type))))
 
@@ -380,9 +389,8 @@
           (field-input type name input))))
 
 (defun object-string-method-p (value)
-  (let* ((method (find-protocol-method *object-methods* "toString"))
-         (gf (cdr (assoc 1 (protocol-method-entries method)))))
-    (and gf (find-method gf nil (list (class-of value)) nil))))
+  (direct-method (gethash (class-of value) *concrete-types*)
+                 (find-protocol-method *object-methods* "toString") 1))
 
 (defun reified-method-worker (index)
   (lambda (receiver &rest args)
@@ -394,7 +402,13 @@
   ;; A source occurrence retains its class across evaluations. Each value carries
   ;; its own closures, including a with-meta copy created after the lexical call.
   (let* ((class (gethash site *reified-classes*)) (type (gethash class *concrete-types*)))
-    (unless (and type (every (lambda (owner) (directly-implements-p type (protocol-owner owner))) owners))
+    ;; Rebinding an alias can permute the same set of owners. Worker indices
+    ;; follow their source order, so check the corresponding owners in order.
+    (unless (and type
+                 (every (lambda (owner installed)
+                          (let ((current (protocol-owner owner)))
+                            (and current (eq (protocol-identity current) (protocol-identity installed)))))
+                        owners (concrete-type-owners type)))
       (multiple-value-setq (class type)
         (make-language-class (gensym "REIFY") :reify nil nil nil owners signatures
                              (loop for index below (length workers) collect (reified-method-worker index))))

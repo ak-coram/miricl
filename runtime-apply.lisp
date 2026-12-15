@@ -259,21 +259,12 @@
               (else (local.set $d (local.get $item))))))))
         (local.set $scan (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $scan))))
         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $extract)))
-      ;; A due checkpoint must see the private snapshot. A scalar cache
-      ;; miss may call the host, so leave ownership recovery to that path.
+      ;; A due checkpoint must see the private snapshot.
       (block $miss
         (if (ref.test (ref $native-scalar-function) (local.get $name))
           (then
             (br_if $miss (global.get $debug-evaluating))
-            (local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
-            (br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
-            (br_if $miss (i32.eqz (ref.eq (local.get $scalar)
-              (array.get $objects (global.get $native-scalar-owners)
-                (i32.and (struct.get $native-scalar-function $slot (local.get $scalar)) (i32.const 63))))))
-            ,(native-bounded-work-debit-wat '(i32.const 1))
-            (return (ref.cast (ref null eq) (any.convert_extern
-              (call $native-scalar-apply-ready (local.get $scalar) (local.get $index)
-                (local.get $a) (local.get $b) (local.get $c) (local.get $d) (ref.null eq) (i32.const 0)))))))
+            (return ,(native-resident-scalar-wat '$index 1))))
         (local.set $body (br_on_null $miss (call $callback-entry (local.get $name) (local.get $index))))
         ,(native-bounded-work-debit-wat '(i32.const 1))
         (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $body))))

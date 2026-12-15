@@ -59,6 +59,10 @@
            "[9 4 1 (2 3) [1 2 3]]")
     (check "((fn [{x k :or {x 42}} k [k]] [x k]) {:key nil} :key [7])" "[nil 7]")
     (check "(= {:a 3 :b 4} ((fn [& {:as opts}] opts) :a 1 :a 2 {:a 3 :b 4}))" "true")
+    (check "(let [f (fn [& {:keys [a] :or {a :missing} :as opts}] [a (:b opts)])]
+              [(f :a false :b 1 :a nil) (apply f (list :b 2))])"
+           "[[nil 1] [:missing 2]]")
+    (reject "((fn [& {:as opts}] opts) :a 1 :bad)")
     (check "(do (defmacro top-level-value [] 17) (top-level-value))" "17")
     (evaluate "(defn f [x] (inc x)) (def old f) (defn caller [] (f 2))")
     (check "(caller)" "3")
@@ -147,6 +151,17 @@
     (check "(let [f (fn ([x] :fixed) ([x & xs] [x (first xs)]))]
               [(f 9) (apply f [9]) (apply f 9 (range)) (apply f (range))])"
            "[:fixed :fixed [9 0] [0 1]]")
+    (check "(let [s (with-meta (list nil :tail) {:tag :saved})
+                  f (fn ([a b] :fixed) ([a b & xs] xs))]
+              [(apply f :a (list nil)) (identical? s (apply f :a :b s))
+               (vec (apply f :a s)) (vec (apply f :a :b :extra s)) (vec s)])"
+           "[:fixed true [:tail] [:extra nil :tail] [nil :tail]]")
+    (reject "(apply (fn [x] x) (list nil false))")
+    (check "(let [s (list :head nil false)]
+              [(nth s 1 :missing) (nth s 2) (nth s -1 :missing)
+               (nth s 2147483647 :missing) (nth (conj s :front) 1)
+               (try (nth s 3) (catch IndexOutOfBoundsException e :bounds))])"
+           "[nil false :missing :missing :head :bounds]")
     (check "(let [box (atom nil) seen (atom nil)
                   f (fn ([k ref old value] (reset! seen [k (identical? ref box) old value]))
                         ([a b c d & more] more))]

@@ -387,9 +387,18 @@
         ((kindp seq :list) (seq-value (list-tail seq)))
         (t (funcall (collection-storage seq) :next))))
 
+(defun flat-list-items (value)
+  ;; A nonempty list backed by conses can be read directly. CONJ's
+  ;; LIST-LINK and lazy or live cursors still need sequence traversal.
+  (when (kindp value :list)
+    (let ((items (collection-storage value)))
+      (when (consp items) items))))
+
 (defun data-items (value)
-  (loop for cursor = (seq-value value) then (seq-next cursor)
-        while cursor collect (seq-first cursor)))
+  (let ((items (flat-list-items value)))
+    (if items (copy-list items)
+        (loop for cursor = (seq-value value) then (seq-next cursor)
+              while cursor collect (seq-first cursor)))))
 
 (defun value-count (value)
   (setf value (array-elements value))
@@ -949,9 +958,12 @@
   ;; arguments. A direct invocation instead supplies all arguments in ARGS.
   (let ((limit (clj-function-limit function)) (variadic (clj-function-variadic function)))
     (cond ((and variadic (>= count limit))
-           (let ((rest (if more more (let ((tail (nthcdr limit args)))
-                                       (when tail (%collection :list tail))))))
-             (values (apply variadic (append (subseq args 0 limit) (list rest))))))
+           ;; Copy the required arguments once. Only advance the local
+           ;; cursor, since an escaping rest list can share this spine.
+           (values (apply variadic
+                          (loop for i from 0 to limit
+                                collect (if (< i limit) (pop args)
+                                            (or more (and args (%collection :list args))))))))
           (more (raise-clj :arity "More than ~D arguments for ~A" limit (clj-function-name function)))
           (t (raise-clj :arity "Wrong number of arguments (~D) for ~A" count (clj-function-name function))))))
 
@@ -1177,9 +1189,10 @@
          (multiple-value-bind (item found) (value-lookup value n)
            (cond (found item) (supplied default) (t (raise-clj :bounds "Invalid index ~D" n)))))
         ((seq-value-p value)
-         (let ((s (seq-value value)))
-           (loop repeat (max 0 n) while s do (setf s (seq-next s)))
-           (cond ((and s (>= n 0)) (seq-first s)) (supplied default)
+         (let* ((steps (max 0 n)) (items (flat-list-items value))
+                (s (if items (nthcdr steps items) (seq-value value))))
+           (unless items (loop repeat steps while s do (setf s (seq-next s))))
+           (cond ((and s (>= n 0)) (if items (car s) (seq-first s))) (supplied default)
                  (t (raise-clj :bounds "Invalid index ~D" n)))))
         (t (raise-clj :type "nth requires an indexed or sequential value"))))
 
@@ -1197,7 +1210,17 @@
         (sequence-node (lambda () head) (lambda () seq)))))
 
 (defun apply-values (function &rest arguments)
-  (let* ((prefix (butlast arguments)) (seq (car (last arguments))))
+  (let* ((prefix (butlast arguments)) (seq (car (last arguments)))
+         (items (and (clj-function-p function) (flat-list-items seq)))
+         (room (and items (- (clj-function-limit function) (length prefix)))))
+    ;; When the worker consumes the whole prefix, no CONS node can
+    ;; escape. Extend only BUTLAST's fresh copy and keep the original
+    ;; tail (including metadata) when the prefix fills all required slots.
+    (when (and room (>= room 0))
+      (let ((args (nconc prefix (loop repeat room while items collect (pop items)))))
+        (return-from apply-values
+          (invoke-clj-function function args
+            (cond ((zerop room) seq) (items (%collection :list items)))))))
     ;; Clojure's longer APPLY arity uses SPREAD, which sequences its final
     ;; operand. The one-, two- and three-item prefixes use CONS directly.
     (when (nthcdr 3 prefix) (setf seq (seq-value seq)))

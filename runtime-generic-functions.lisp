@@ -357,7 +357,8 @@
     (call $sequence-index (local.get $start)) (extern.convert_any (local.get $key))))))
 
 (define-runtime-function $effective-apply (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
-  (:locals ($mode i32) ($plan :nullable-object) ($context :nullable-object))
+  (:locals ($mode i32) ($plan :nullable-object) ($context :nullable-object)
+           ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
   #@(if (ref.test (ref $direct-function) (local.get $function))
     (then
       (local.set $mode (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $function))))
@@ -394,12 +395,12 @@
           (ref.null eq) (call $argument-context-arguments (local.get $args)) (ref.null eq) (i32.const 0))))
       (if (i32.eq (local.get $mode) (i32.const 9))
         (then
-          (local.set $plan (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function))))
+          (call $checked-method-triple
+            (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $function))))
+          (local.set $next) (local.set $rest) (local.set $method)
           (return_call $invoke-method
             (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function)))
-            (call $car (local.get $plan)) (call $car (call $cdr (local.get $plan)))
-            (call $argument-context-arguments (local.get $args))
-            (call $car (call $cdr (call $cdr (local.get $plan)))) (i32.const 0))))))
+            (local.get $method) (local.get $rest) (local.get $args) (local.get $next) (i32.const 0))))))
   ;; A custom/public effective function retains its unary list protocol.
   #@(return_call $callback1 (local.get $function)
     (call $native-arguments-list (call $argument-context-arguments (local.get $args)))))
@@ -423,10 +424,9 @@
   #@(local.set $method (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $inner))))
   #@(if (i32.eq (local.get $mode) (i32.const 9))
     (then
-      ,(wat-arity 3 3 #@(call $checked-apply-count (local.get $method)))
-      (local.set $next (call $car (call $cdr (local.get $method))))
-      (call $check-apply-list (local.get $next))
-      (local.set $method (call $car (local.get $method)))))
+      (call $checked-method-triple (local.get $method))
+      (drop) (local.set $next) (local.set $method)
+      (call $check-apply-list (local.get $next))))
   (wat-fail-when #@(i32.ne (call $tag (local.get $method)) (i32.const 23)) :malformed-form)
   #@(call $check-apply-list (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
   #@(if (i32.and (i32.eqz (global.get $debug-evaluating))
@@ -459,6 +459,26 @@
   (wat-fail-when #@(i32.ne (call $tag (call $car (call $property-cell (local.get $properties)
                   ,(clos-library-reference :function)))) (i32.const 8)) :malformed-form))
 
+;; Read the three live operands of a primary method together. A failure
+;; goes through the normal complete walk for properness and arity errors.
+(define-runtime-function $checked-method-triple
+    (($data :nullable-object)) (:nullable-object :nullable-object :nullable-object)
+  (:locals ($cell (ref $cons)) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
+  #@(block $invalid
+    (block $not-cons (result (ref null eq))
+      ,@(loop for name in '($method $rest $next)
+              for cursor = '(local.get $data) then '(struct.get $cons $cdr (local.get $cell))
+              append
+              `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,cursor))
+                (local.set ,name (struct.get $cons $car (local.get $cell)))
+                (br_if $invalid (i32.eqz (call $lisp-value-p (local.get ,name))))))
+      (if (ref.is_null (struct.get $cons $cdr (local.get $cell)))
+        (then (return (local.get $method) (local.get $rest) (local.get $next))))
+      (br $invalid))
+    (drop))
+  (wat-arity 3 3 #@(call $checked-apply-count (local.get $data)))
+  #@(unreachable))
+
 (define-runtime-function $checked-method-step (($entry :nullable-object)) ()
   (:locals ($mode i32) ($data :nullable-object) ($method :nullable-object) ($next :nullable-object))
   (wat-fail-when #@(i32.ne (call $tag (local.get $entry)) (i32.const 8)) :malformed-form)
@@ -469,12 +489,9 @@
   #@(local.set $method (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $entry))))
   #@(if (i32.eq (local.get $mode) (i32.const 9))
     (then
-      ,(wat-arity 3 3 #@(call $checked-apply-count (local.get $method)))
-      (local.set $data (local.get $method))
-      (local.set $method (call $car (local.get $data)))
-      (local.set $next (call $cdr (local.get $data)))
-      ,(wat-fail-when #@(i32.ne (call $tag (call $car (call $cdr (local.get $next)))) (i32.const 8)) :malformed-form)
-      (local.set $next (call $car (local.get $next)))
+      (call $checked-method-triple (local.get $method))
+      (local.set $data) (local.set $next) (local.set $method)
+      ,(wat-fail-when #@(i32.ne (call $tag (local.get $data)) (i32.const 8)) :malformed-form)
       (call $check-apply-list (local.get $next))
       (block $done (loop $methods
         (br_if $done (ref.is_null (local.get $next)))
@@ -680,22 +697,62 @@
   #@(return_call $method-bound-call (local.get $binder) (local.get $context)
     (ref.cast (ref $objects) (call $native-packet-tail (local.get $packet) (i32.const 1)))))
 
+;; %ENSURE-METHOD builds four pairs and ADD-METHOD prepends the owner.
+;; Recognize the complete live list, including every value and the final
+;; NIL. A shared spine may have been spliced anywhere since the last call.
+;; A miss leaves each caller's own list and eligibility checks in force.
+(define-runtime-function $standard-method-function-cell (($root :nullable-object)) ((ref null $cons))
+  (:locals ($cell (ref $cons)))
+  #@(block $general
+    (block $not-cons (result (ref null eq))
+      ,@(loop for key in '(:generic-function :qualifiers :lambda-list :specializers :function)
+              for cursor = '(local.get $root) then '(struct.get $cons $cdr (local.get $cell))
+              for value = '(struct.get $cons $car (local.get $cell))
+              append
+              `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,cursor))
+                (br_if $general (i32.eqz (ref.eq ,value ,(clos-library-reference key))))
+                (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+                  (struct.get $cons $cdr (local.get $cell))))
+                (br_if $general (i32.eqz ,(if (member key '(:generic-function :function))
+                                             `(call $lisp-value-p ,value)
+                                             `(ref.test (ref null $cons) ,value))))))
+      (if (ref.is_null (struct.get $cons $cdr (local.get $cell))) (then (return (local.get $cell))))
+      (br $general))
+    (drop))
+  #@(ref.null $cons))
+
 ;; The descriptor is an executable unary CALL-METHOD, not a second claimed
 ;; method body. Bind its accelerated entry to the same live :FUNCTION cell.
 ;; A different root or cell value at a later stage takes the ordinary call.
 (define-runtime-function $prepare-method-worker
-    (($entry (ref $direct-function)) ($method :nullable-object) ($slot i32)) ((ref null $method-worker))
-  (:locals ($root :nullable-object) ($cell :nullable-object) ($adapter :nullable-object)
+    (($entry (ref $direct-function)) ($method :nullable-object) ($slot i32) ($count i32))
+    ((ref null $method-worker) :nullable-object)
+  (:locals ($root :nullable-object) ($cell :nullable-object) ($adapter :nullable-object) ($live i32)
            ($body :nullable-object) ($plan (ref $method-worker)))
   #@(block $miss
     (br_if $miss (i32.ne (call $tag (local.get $method)) (i32.const 23)))
     (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
-    (local.set $cell (call $call-next-property-cell (local.get $root) ,(clos-library-reference :function)))
-    (br_if $miss (ref.is_null (local.get $cell)))
+    (if (i32.ge_u (local.get $count) (i32.const 4))
+      (then (local.set $cell (call $standard-method-function-cell (local.get $root)))))
+    ;; Only a complete, paired spine of at most 32 pairs may prepare a
+    ;; worker. A general checked property lookup need not satisfy that.
+    (if (ref.is_null (local.get $cell))
+      (then
+        (local.set $cell (call $call-next-property-cell (local.get $root) ,(clos-library-reference :function)))
+        (br_if $miss (ref.is_null (local.get $cell))))
+      (else (local.set $live (i32.const 1))))
     (local.set $adapter (call $car (local.get $cell)))
     (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $adapter))))
     (br_if $miss (i32.ne (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $adapter))) (i32.const 18)))
     (local.set $body (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $adapter))))
+    ;; A positional worker cannot take four actuals plus its context
+    ;; in narrow slots. Use the checked body now, without caching a plan
+    ;; that cannot run. A binder or scalar may still accept this call.
+    (if (local.get $live)
+      (then
+        (if (i32.and (ref.test (ref $native-function) (local.get $body))
+              (i32.eqz (ref.test (ref $native-scalar-function) (local.get $body))))
+          (then (return (ref.null $method-worker) (local.get $body))))))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $body))))
     (block $eligible
       (if (ref.test (ref $direct-function) (local.get $body))
@@ -709,25 +766,22 @@
       (local.get $root) (ref.cast (ref $cons) (local.get $cell)) (local.get $adapter)
       (ref.cast (ref $obj) (local.get $body))))
     (array.set $objects (global.get $method-workers) (local.get $slot) (local.get $plan))
-    (return (local.get $plan)))
-  #@(ref.null $method-worker))
+    (return (local.get $plan) (ref.null eq)))
+  #@(ref.null $method-worker) #@(ref.null eq))
 
 (define-runtime-function $method-worker-call
     (($entry (ref $direct-function)) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects))) (:nullable-object)
   (:locals ($mode i32) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
-           ($data :nullable-object) ($slot i32) ($plan (ref $method-worker))
+           ($live :nullable-object) ($slot i32) ($plan (ref $method-worker))
            ($body (ref $obj)) ($scalar (ref null $native-scalar-function)) ($direct (ref null $native-function))
            ($context :nullable-object))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $entry)))
   #@(local.set $method (struct.get $direct-function $slot (local.get $entry)))
   #@(if (i32.eq (local.get $mode) (i32.const 9))
     (then
-      ,(wat-arity 3 3 #@(call $checked-apply-count (local.get $method)))
-      (local.set $data (local.get $method))
-      (local.set $method (call $car (local.get $data)))
-      (local.set $rest (call $car (call $cdr (local.get $data))))
-      (local.set $next (call $car (call $cdr (call $cdr (local.get $data)))))))
+      (call $checked-method-triple (local.get $method))
+      (local.set $next) (local.set $rest) (local.set $method)))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $slot (i32.and (i32.shr_u (struct.get $obj $tag (local.get $entry)) (i32.const 6)) (i32.const 255)))
@@ -742,8 +796,9 @@
         (br_if $prepare (i32.eqz (ref.eq (struct.get $method-worker $adapter (local.get $plan))
           (struct.get $cons $car (struct.get $method-worker $cell (local.get $plan))))))
         (br $prepared (local.get $plan)))
-      (br_on_null $miss
-        (call $prepare-method-worker (local.get $entry) (local.get $method) (local.get $slot)))))
+      (call $prepare-method-worker (local.get $entry) (local.get $method) (local.get $slot) (local.get $count))
+      (local.set $live)
+      (br_on_null $miss)))
     (local.set $body (struct.get $method-worker $body (local.get $plan)))
     (block $ready
       (if (ref.test (ref $direct-function) (local.get $body))
@@ -787,6 +842,13 @@
   #@(if (ref.is_null (local.get $packet))
     (then (local.set $packet (call $generic-recent-small-packet (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
+  #@(if (i32.eqz (ref.is_null (local.get $live)))
+    (then (return_call $apply-method-body (local.get $live)
+      (struct.new $method-context (call $allocate-object-tag (i32.const 53))
+        (i32.eq (local.get $mode) (i32.const 24)) (f64.const 0) (ref.null $digits)
+        (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
+        (local.get $rest) (local.get $packet) (local.get $next))
+      (ref.as_non_null (local.get $packet)))))
   #@(return_call $invoke-method (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
     (local.get $rest) (local.get $packet) (local.get $next) (i32.eq (local.get $mode) (i32.const 24))))
 
@@ -1195,7 +1257,8 @@
 (define-runtime-function $invoke-method
     (($gf :nullable-object) ($method :nullable-object) ($rest :nullable-object)
      ($args :nullable-object) ($continuation :nullable-object) ($forbidden i32)) (:nullable-object)
-  (:locals ($saved :nullable-object) ($context :nullable-object) ($result :nullable-object) ($function :nullable-object) ($thrown i32))
+  (:locals ($saved :nullable-object) ($context :nullable-object) ($result :nullable-object)
+           ($root :nullable-object) ($function :nullable-object) ($thrown i32))
   (wat-fail-when #@(i32.ne (call $tag (local.get $method)) (i32.const 23)) :malformed-form)
   ;; A staged call can supply a method context, an owned packet, or a public
   ;; argument list. The native method body receives an owned packet.
@@ -1205,8 +1268,10 @@
   #@(local.set $context (struct.new $method-context
     (call $allocate-object-tag (i32.const 53)) (local.get $forbidden) (f64.const 0) (ref.null $digits)
     (local.get $gf) (local.get $method) (local.get $rest) (local.get $args) (local.get $continuation)))
-  #@(local.set $function (call $car (call $checked-property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $method)))
-    ,(clos-library-reference :function))))
+  #@(local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
+  #@(local.set $function (call $car (block $found (result (ref null eq))
+    (br_on_non_null $found (call $standard-method-function-cell (local.get $root)))
+    (call $checked-property-cell (local.get $root) ,(clos-library-reference :function)))))
   ;; Method bodies receive their lexical next-method context as an
   ;; explicit operand. No dynamic binding or restoration is needed here.
   #@(if (ref.test (ref $direct-function) (local.get $function))
@@ -4419,6 +4484,7 @@
   ($generic-key-profile) ($generic-variable-plan) ($generic-variable-plan-ready-p) ($generic-variable-context) ($generic-variable-invoke)
   ($generic-variable-remember) ($generic-hinted-variable-plan) ($generic-variable-effective) ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($method-sequence-step) ($method-sequence) ($method-worker-call) ($prepare-method-worker) ($method-wide-worker)
+  ($standard-method-function-cell) ($checked-method-triple)
   ($method-bound-call) ($method-bound-general) ($method-bound-invoke) ($method-binding)
   ($method-bound-public) ($method-program-snapshot) ($method-program-data) ($checked-method-step) ($checked-method-operand)
   ($generic-selection-projection-count) ($generic-selection-operands-current-p) ($generic-selection-current-p)

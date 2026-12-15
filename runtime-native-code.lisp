@@ -9,6 +9,7 @@
 
 (define-runtime-function $native-install
     (($code :nullable-object) ($literals :nullable-object) ($name :nullable-object)) (:nullable-object)
+  (:locals ($bank (ref $native-bank)) ($size i32) ($done i32) ($strip i32))
   (wat-fail-when #@(ref.is_null (table.get $native-services (i32.const 0))) :unsupported)
   ;; EMIT-NATIVE-MODULE returns its literal vector to callers. Own the pool's
   ;; container before installing code whose proofs depend on constant entries;
@@ -16,8 +17,30 @@
   #@(if (i32.eqz (ref.is_null (local.get $literals)))
     (then
       (call $check-type (local.get $literals) (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector))))
-      (local.set $literals (call $vector-slice (local.get $literals) (i32.const 0)
-        (call $array-sequence-length (local.get $literals))))))
+      ;; The physical length is fixed. As in TRY-ARRAY-SLICE, recheck
+      ;; mutable storage after every service opportunity, even at size zero.
+      (local.set $size (call $vector-length (call $vector-data (local.get $literals))))
+      (block $owned
+        (block $fallback
+          (br_if $fallback (global.get $debug-evaluating))
+          (call $thread-checkpoint)
+          (drop (call $vector-data (local.get $literals)))
+          (local.set $bank (array.new_default $native-bank (local.get $size)))
+          (block $complete (loop $next
+            (br_if $complete (i32.eq (local.get $done) (local.get $size)))
+            (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $size) (local.get $done)) (i32.const 2)))
+            (br_if $fallback (i32.eqz (local.get $strip)))
+            (call $copy-reference-region (local.get $bank) (call $vector-data (local.get $literals))
+              (local.get $done) (local.get $done) (local.get $strip))
+            (local.set $done (i32.add (local.get $done) (local.get $strip)))
+            (call $sequence-strip-complete (local.get $strip) (i32.const 2))
+            (br $next)))
+          (call $clear-values)
+          (local.set $literals (local.get $bank))
+          (br $owned))
+        ;; No prefix escaped. Restart the checked kernel from the live vector.
+        (local.set $literals (ref.as_non_null
+          (call $vector-slice-cl (local.get $literals) (call $int (i32.const 0)) (call $int (local.get $size))))))))
   #@(ref.cast (ref null eq) (any.convert_extern
     (call_indirect $native-services (type $native-service)
       (extern.convert_any (local.get $code)) (extern.convert_any (local.get $literals))
@@ -69,22 +92,28 @@
 ;; F=1 denotes a general native entry; F=2+arity permits packed fixed calls.
 (define-runtime-function $native-close-with-arity
     (($entry funcref) ($parent externref) ($captures externref) ($arity i32) ($count i32)) (externref)
-  (:locals ($values :nullable-object) ($vector (ref $vector)))
+  (:locals ($values :nullable-object) ($vector (ref $vector)) ($bank (ref $native-bank)))
   #@(local.set $values ,(native-object '(local.get $captures)))
   ;; Own the slots, sharing the captured objects (including mutable cells).
   ;; Leave the last logical element NIL for the private child cache.
-  #@(local.set $vector (call $vector-allocate (i32.add (local.get $count) (i32.const 1))))
-  #@(if (local.get $count)
-    (then (if (ref.test (ref $objects) (local.get $values))
-      (then (array.copy $vector $objects (local.get $vector) (i32.const 0)
-        (ref.cast (ref $objects) (local.get $values)) (i32.const 0) (local.get $count)))
-      (else (drop (call $fill-vector-from-list (local.get $vector) (local.get $values)))
-        (array.set $vector (local.get $vector) (local.get $count) (ref.null eq))))))
+  #@(if (i32.or (i32.eqz (local.get $count)) (ref.test (ref $objects) (local.get $values)))
+    (then
+      (local.set $bank (array.new_default $native-bank (i32.add (local.get $count) (i32.const 1))))
+      (if (local.get $count)
+        (then (array.copy $native-bank $objects (local.get $bank) (i32.const 0)
+          (ref.cast (ref $objects) (local.get $values)) (i32.const 0) (local.get $count))))
+      (local.set $values (local.get $bank)))
+    (else
+      ;; The checked list kernel needs a Lisp vector and repeats the last item.
+      (local.set $vector (call $vector-allocate (i32.add (local.get $count) (i32.const 1))))
+      (drop (call $fill-vector-from-list (local.get $vector) (local.get $values)))
+      (array.set $vector (local.get $vector) (local.get $count) (ref.null eq))
+      (local.set $values (local.get $vector))))
   #@(extern.convert_any (struct.new $native-function (call $allocate-object-tag (i32.const 8))
     (i32.const 0) (f64.convert_i32_s (i32.add (local.get $arity) (i32.const 2)))
     (ref.null $digits)
     (struct.get $obj $a (ref.cast (ref $obj) ,(native-object '(local.get $parent))))
-    (local.get $vector) (ref.null eq)
+    (local.get $values) (ref.null eq)
     (struct.get $native-function $module (ref.cast (ref $native-function) ,(native-object '(local.get $parent))))
     (ref.cast (ref $native-entry) (local.get $entry))
     (struct.get $native-function $code-size (ref.cast (ref $native-function) ,(native-object '(local.get $parent)))) (ref.null $native-direct-code))))
@@ -108,18 +137,21 @@
 
 (define-runtime-function $native-close-cached-entries
     (($entry funcref) ($worker funcref) ($parent externref) ($captured externref) ($arity i32) ($slot i32)) (externref)
-  (:locals ($count i32) ($function :nullable-object) ($captures :nullable-object) ($data (ref $vector))
+  (:locals ($count i32) ($function :nullable-object) ($captures :nullable-object) ($data (ref $vector-base))
            ($index i32) ($cached :nullable-object) ($slow :nullable-object) ($step i32) ($value :nullable-object))
   #@(local.set $count (call $native-capture-count (local.get $entry) (local.get $parent) (local.get $captured)))
   #@(local.set $function ,(native-object '(local.get $parent)))
   #@(local.set $captures (struct.get $obj $b (ref.cast (ref $obj) (local.get $function))))
   #@(if (ref.is_null (local.get $captures))
-    (then (local.set $captures (call $vector-allocate (i32.const 1)))
+    (then (local.set $captures (array.new_default $native-bank (i32.const 1)))
       (struct.set $obj $b (ref.cast (ref $obj) (local.get $function)) (local.get $captures))))
-  #@(local.set $data (call $vector-data (local.get $captures)))
-  (wat-fail-when #@(i32.eqz (call $vector-length (local.get $data))) :malformed-form)
-  #@(local.set $index (i32.sub (call $vector-length (local.get $data)) (i32.const 1)))
-  #@(local.set $cached (array.get $vector (local.get $data) (local.get $index)))
+  #@(local.set $data (if (result (ref $vector-base)) (ref.test (ref $native-bank) (local.get $captures))
+    (then (ref.cast (ref $native-bank) (local.get $captures)))
+    (else (call $vector-data (local.get $captures)))))
+  #@(local.set $index (i32.sub (array.len (local.get $data)) (ref.test (ref $vector) (local.get $data))))
+  (wat-fail-when #@(i32.eqz (local.get $index)) :malformed-form)
+  #@(local.set $index (i32.sub (local.get $index) (i32.const 1)))
+  #@(local.set $cached (array.get $vector-base (local.get $data) (local.get $index)))
   #@(local.set $slow (local.get $cached))
   #@(block $missing (loop $next (br_if $missing (ref.is_null (local.get $cached)))
     ,(wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $cached))) :malformed-form)
@@ -139,9 +171,9 @@
   #@(if (i32.eqz (ref.is_null (local.get $worker)))
     (then (local.set $value ,(native-object '(call $native-attach-scalar-root
       (extern.convert_any (local.get $value)) (local.get $worker))))))
-  #@(array.set $vector (local.get $data) (local.get $index)
+  #@(array.set $vector-base (local.get $data) (local.get $index)
     (call $node (i32.const 9) (local.get $slot) (local.get $value)
-      (array.get $vector (local.get $data) (local.get $index)) (ref.null eq)))
+      (array.get $vector-base (local.get $data) (local.get $index)) (ref.null eq)))
   #@(extern.convert_any (local.get $value)))
 
 (define-runtime-function $native-close-scalar
@@ -284,26 +316,30 @@
     #@(block $slot (result (ref null eq))
       (drop
         (block $malformed (result (ref null any))
-          (local.set $data
-            (br_on_cast_fail $malformed (ref null eq) (ref $vector)
-              (struct.get $native-function ,field
-                (br_on_cast_fail $malformed (ref null any) (ref $native-function)
-                  (any.convert_extern (local.get $owner))))))
-          (local.set $length (call $vector-shape-length (local.get $data)))
-          ;; A malformed shape returns -1, which cannot serve as an unsigned bound.
+          (local.set $data (call $vector-data
+            (block $ordinary (result (ref null eq))
+              (local.set $bank
+                (br_on_cast_fail $ordinary (ref null eq) (ref $native-bank)
+                  (struct.get $native-function ,field
+                    (br_on_cast_fail $malformed (ref null any) (ref $native-function)
+                      (any.convert_extern (local.get $owner))))))
+              (drop (br_if $malformed (ref.null any)
+                (i32.ge_u (local.get $index) (array.len (local.get $bank)))))
+              (br $slot (array.get $native-bank (local.get $bank) (local.get $index))))))
+          ;; Foreign raw constructors, checked list closures and compiler
+          ;; image factories can supply Lisp vectors with live hash words.
           (drop (br_if $malformed (ref.null any)
-            (i32.or (i32.lt_s (local.get $length) (i32.const 0))
-                    (i32.ge_u (local.get $index) (local.get $length)))))
+            (i32.ge_u (local.get $index) (call $vector-length (local.get $data)))))
           (br $slot (array.get $vector (local.get $data) (local.get $index)))))
       ,(wat-fail :malformed-form)
       unreachable)))
 
 (define-runtime-function $native-literal-slot (($owner externref) ($index i32)) (:nullable-object)
-  (:locals ($data (ref $vector)) ($length i32))
+  (:locals ($bank (ref $native-bank)) ($data (ref $vector)))
   (native-bank-slot-wat '$a))
 
 (define-runtime-function $native-capture-slot (($owner externref) ($index i32)) (:nullable-object)
-  (:locals ($data (ref $vector)) ($length i32))
+  (:locals ($bank (ref $native-bank)) ($data (ref $vector)))
   (native-bank-slot-wat '$b))
 
 (define-runtime-function $native-capture (($owner externref) ($index i32)) (externref)
@@ -791,6 +827,34 @@
   (wat-fail-when #@(i32.or (i32.lt_u (local.get $size) (local.get $count))
     (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
       (i32.gt_u (local.get $size) (local.get $maximum)))) :wrong-arity))
+
+(define-runtime-function $native-unpack4 (($args externref) ($arity i32))
+    (externref externref externref externref)
+  (:export-raw "native-unpack4")
+  (:locals ($packet (ref $objects)) ($a :nullable-object) ($b :nullable-object)
+           ($c :nullable-object) ($d :nullable-object))
+  (wat-fail-when #@(i32.gt_u (local.get $arity) (i32.const 4)) :malformed-form)
+  ;; Check every supplied slot, even if the worker ignores it. No callback
+  ;; or checkpoint separates the snapshot from admission of its last slot.
+  #@(block $other (result (ref null any))
+    (local.set $packet (br_on_cast_fail $other (ref null any) (ref $objects)
+      (any.convert_extern (local.get $args))))
+    (br_if $other (ref.null any) (i32.ne (array.len (local.get $packet)) (local.get $arity)))
+    (drop)
+    (block $done
+      ,@(loop for slot in '($a $b $c $d) for i from 0 append
+          (list `(br_if $done (i32.eq (local.get $arity) (i32.const ,i)))
+                (wat-fail-when #@(i32.eqz (call $lisp-value-p
+                  (local.tee ,slot (array.get $objects (local.get $packet) (i32.const ,i)))))
+                  :malformed-form))))
+    (return (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+            (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))))
+  #@(drop)
+  ;; Preserve list checks and full packet validation before arity rejection.
+  #@(call $native-check-arguments (local.get $args) (local.get $arity) (local.get $arity))
+  (runtime-wat-forms (loop for i below 4 collect
+    `(if (result externref) (i32.gt_u (local.get $arity) (i32.const ,i))
+       (then (call $native-argument (local.get $args) (i32.const ,i))) (else (ref.null extern))))))
 
 (defun $native-keyword-find-cl ()
   (runtime-function-definition '$native-keyword-find-cl
@@ -1561,6 +1625,19 @@
     (call $native-args-prefix (local.get $count)
       ,@(loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name))))))
 
+;; Exact wrappers just built a private packet from checked operands.
+;; General ingress has copied and checked every packet slot, but can
+;; also return a list. A servicing checkpoint could invalidate a shared
+;; referent. In that case leave both observations and the repeat check
+;; to the ordinary path, which selects the debugger after the first poll.
+(defun native-ieee-checked-packet-wat (exact)
+  (let ((apply '($apply0-ready-mode (local.get $name) (local.get $args) (i32.const 1))))
+    (wat-fragment #@(block $miss
+      ,@(unless exact '((br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $args))))))
+      (br_if $miss (global.get $debug-evaluating))
+      ,(native-bounded-work-debit-wat '(i32.const 2))
+      ,(if exact `(br $ready (call ,@apply)) `(return_call ,@apply))))))
+
 ;; Mode 0 owns checked storage. Modes 1 and 2 borrow ordinary and computed
 ;; IEEE packets respectively, only through extraction into worker operands.
 (define-runtime-function $native-apply-packet
@@ -1629,6 +1706,7 @@
   #@(if (local.get $mode) (then (local.set $raw (call $native-ingress-arguments (local.get $raw)))))
   #@(local.set $args ,(native-object '(local.get $raw)))
   #@(if (i32.eq (local.get $mode) (i32.const 2)) (then
+    ,(native-ieee-checked-packet-wat nil)
     (if (global.get $thread-active) (then (call $thread-checkpoint)))
     (return_call $apply-mode (local.get $name) (local.get $args) (i32.const 1))))
   #@(if (global.get $debug-evaluating)
@@ -4615,7 +4693,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (($owner externref) ($literal i32) ($input externref) ($output externref)
      ($i i32) ($stop i32) ($mode i32)) (i32)
   (:export-raw "native-scan-call")
-  (:locals ($source (ref $vector)) ($dest (ref $vector)) ($pool (ref $vector))
+  (:locals ($source (ref $vector)) ($dest (ref $vector)) ($pool (ref $vector-base))
            ($length i32) ($argc i32) ($receiver-origin i32) ($symbol (ref $obj)) ($gf :nullable-object)
            ($class :nullable-object) ($receiver :nullable-object) ($value :nullable-object)
            ($recent (ref $objects)) ($table (ref $hash-table)) ($storage (ref $vector))
@@ -4641,13 +4719,17 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
               `(br_if $done (i32.eqz (ref.is_null (array.get $vector (local.get ,name) (local.get $length)))))))
     (br_if $done (i32.eqz (ref.test (ref $native-function) (any.convert_extern (local.get $owner)))))
     (local.set $value (struct.get $obj $a (ref.cast (ref $native-function) (any.convert_extern (local.get $owner)))))
-    (br_if $done (i32.eqz (ref.test (ref $vector) (local.get $value))))
-    (local.set $pool (ref.cast (ref $vector) (local.get $value)))
+    (br_if $done (i32.eqz (ref.test (ref $vector-base) (local.get $value))))
+    (local.set $pool (ref.cast (ref $vector-base) (local.get $value)))
     (br_if $done (ref.eq (local.get $pool) (local.get $dest)))
-    (local.set $length (call $vector-shape-length (local.get $pool)))
-    (br_if $done (i32.lt_s (local.get $length) (i32.const 0)))
+    (if (ref.test (ref $native-bank) (local.get $pool))
+      (then (local.set $length (array.len (local.get $pool))))
+      (else
+        (br_if $done (i32.eqz (ref.test (ref $vector) (local.get $pool))))
+        (local.set $length (call $vector-shape-length (ref.cast (ref $vector) (local.get $pool))))
+        (br_if $done (i32.lt_s (local.get $length) (i32.const 0)))))
     (br_if $done (i32.ge_u (local.get $literal) (local.get $length)))
-    (local.set $value (array.get $vector (local.get $pool) (local.get $literal)))
+    (local.set $value (array.get $vector-base (local.get $pool) (local.get $literal)))
     (br_if $done (i32.eqz (ref.test (ref $obj) (local.get $value))))
     (local.set $symbol (ref.cast (ref $obj) (local.get $value)))
     (br_if $done (i32.ne (i32.and (struct.get $obj $tag (local.get $symbol)) (i32.const 63)) (i32.const 6)))
@@ -6614,6 +6696,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         ,(if code '(call $native-checked-designator (extern.convert_any (local.get $name))) '(local.get $name))
         ,(if code '(call $native-checked-object (extern.convert_any (local.get $args))) '(local.get $args))
         (i32.const 0) (i32.const 1))))
+    (if code "" (native-ieee-checked-packet-wat t))
     #@(if ,(if code `(i32.and (global.get $thread-active) (i32.eqz ,code))
                     '(global.get $thread-active))
       (then (call $thread-checkpoint)))
@@ -6626,42 +6709,39 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     #@(call $clear-values)
     #@(extern.convert_any (local.get $result))))
 
-;; The wrapper owns the count and padding. Admit even ignored operands, in
-;; the same order as constructing the exact packet and checking its callee.
-(defun native-exact-ieee-wat (arguments)
-  #@(return_call $native-exact-ieee (i32.const ,(length arguments))
-    ,@(native-checked-operands-wat arguments)
-    ,@(make-list (- 4 (length arguments)) :initial-element '(ref.null eq))
-    (call $native-checked-designator (local.get $function)) (local.get $flags)))
-
-(defmacro define-native-exact-ieee (name export arguments)
-  `(define-runtime-function ,name
-       (($function externref) ,@(loop for arg in arguments collect `(,arg externref)) ($flags i32)) (externref)
-     (:export-raw ,export)
-     (native-exact-ieee-wat ',arguments)))
-
-(define-native-exact-ieee $native-ieee0 "native-ieee0" ())
-(define-native-exact-ieee $native-ieee1 "native-ieee1" ($a))
-(define-native-exact-ieee $native-ieee2 "native-ieee2" ($a $b))
-(define-native-exact-ieee $native-ieee3 "native-ieee3" ($a $b $c))
-(define-native-exact-ieee $native-ieee4 "native-ieee4" ($a $b $c $d))
-
 (defun native-masked-local-slots-wat ()
   (loop for name in '($a $b $c $d) for index from 0 collect
         `(select (result (ref null eq)) (local.get ,name) (ref.null eq)
            (i32.and (local.get $usage) (i32.const ,(ash 1 index))))))
 
-(define-runtime-function $native-exact-ieee
-    (($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
-     ($name :nullable-object) ($flags i32)) (externref)
-  (:locals ($body (ref $native-function)) ($code (ref $native-direct-code)) ($usage i32)
-           ($typed (ref $native-arity-code)) ($entry (ref null $native-direct-entry))
-           ($args :nullable-object) ($result :nullable-object) ($id i32))
-  (wat-fail-when #@(i32.gt_u (local.get $flags) (i32.const 2)) :malformed-form)
-  #@(local.set $result (block $ready (result (ref null eq))
-    (block $miss
-      (br_if $miss (i32.eq (local.get $flags) (i32.const 2)))
-      (local.set $body (br_on_null $miss (call $callback-entry (local.get $name) (local.get $count))))
+;; Exact computed calls and short APPLY have checked A..D and supplied
+;; NIL padding. The caller has ruled out debugging and tested NAME's
+;; physical type. Use only a resident owner so selection cannot call the
+;; host. A due service leaves all checkpoints to the ordinary packet path.
+(defun native-resident-scalar-wat (count units)
+  (runtime-wat-sequence
+    #@(local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
+    #@(br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
+    #@(br_if $miss (i32.eqz (ref.eq (local.get $scalar)
+      (array.get $objects (global.get $native-scalar-owners)
+        (i32.and (struct.get $native-scalar-function $slot (local.get $scalar)) (i32.const 63))))))
+    (native-bounded-work-debit-wat `(i32.const ,units))
+    #@(ref.cast (ref null eq) (any.convert_extern
+      (call $native-scalar-apply-ready (local.get $scalar) (local.get ,count)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d) (ref.null eq) (i32.const 0))))))
+
+;; Primary callers know both their exact width and return demand. Keep a
+;; single full-group path for all widths. Both enter the ordinary frame.
+(defun native-ieee-worker-wat (width)
+  (let* ((count (or width 4))
+         (invoke `(call $native-ordinary-apply (local.get $body) (local.get $code) (local.get $entry)
+                    ,@(subseq (native-masked-local-slots-wat) 0 count)
+                    ,@(make-list (- 4 count) :initial-element '(ref.null eq))
+                    (i32.const ,(if width 1 0)))))
+    (wat-fragment #@(block $miss
+      (br_if $miss ,(if width '(i32.ne (local.get $flags) (i32.const 1)) '(local.get $flags)))
+      (local.set $body (br_on_null $miss (call $callback-entry (local.get $name)
+        ,(if width `(i32.const ,width) '(local.get $count)))))
       (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $body))))
       ;; Read usage and the typed worker together. On mismatch leave ENTRY
       ;; null so NATIVE-NARROW-ENTRY signals inside the ordinary frame.
@@ -6676,10 +6756,55 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ;; Commit only when neither checkpoint can service work. The ordinary
       ;; frame still checks the worker result before cleanup.
       ,(native-bounded-work-debit-wat '(i32.const 2))
-      (br $ready (ref.cast (ref null eq) (any.convert_extern
-        (call $native-ordinary-apply (local.get $body) (local.get $code) (local.get $entry)
-          ,@(native-masked-local-slots-wat)
-          (i32.const 0))))))
+      ,(if width
+           `(return_call ,@(cdr invoke))
+           `(br $ready (ref.cast (ref null eq) (any.convert_extern ,invoke))))))))
+
+;; Check operands, then the designator, before validating FLAGS. A failed
+;; primary probe passes the original checked locals without a partial debit.
+(defun native-exact-ieee-wat (arguments)
+  (let* ((count (length arguments))
+         (slots (subseq '($a $b $c $d) 0 count)))
+    (runtime-wat-sequence
+      (runtime-wat-forms (loop for slot in slots for check in (native-checked-operands-wat arguments)
+                               collect `(local.set ,slot ,check)))
+      #@(local.set $name (call $native-checked-designator (local.get $function)))
+      (native-ieee-worker-wat count)
+      #@(return_call $native-exact-ieee (i32.const ,count)
+        ,@(loop for slot in slots collect `(local.get ,slot))
+        ,@(make-list (- 4 count) :initial-element '(ref.null eq))
+        (local.get $name) (local.get $flags)))))
+
+(defmacro define-native-exact-ieee (name export arguments)
+  (let ((raw (subseq '($arg0 $arg1 $arg2 $arg3) 0 (length arguments))))
+    `(define-runtime-function ,name
+         (($function externref) ,@(loop for arg in raw collect `(,arg externref)) ($flags i32)) (externref)
+       (:export-raw ,export)
+       (:locals ,@(loop for arg in arguments collect `(,arg :nullable-object))
+                ($name :nullable-object) ($body (ref $native-function)) ($code (ref $native-direct-code))
+                ($usage i32) ($typed (ref $native-arity-code)) ($entry (ref null $native-direct-entry)))
+       (native-exact-ieee-wat ',raw))))
+
+(define-native-exact-ieee $native-ieee0 "native-ieee0" ())
+(define-native-exact-ieee $native-ieee1 "native-ieee1" ($a))
+(define-native-exact-ieee $native-ieee2 "native-ieee2" ($a $b))
+(define-native-exact-ieee $native-ieee3 "native-ieee3" ($a $b $c))
+(define-native-exact-ieee $native-ieee4 "native-ieee4" ($a $b $c $d))
+
+(define-runtime-function $native-exact-ieee
+    (($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
+     ($name :nullable-object) ($flags i32)) (externref)
+  (:locals ($body (ref $native-function)) ($code (ref $native-direct-code)) ($usage i32)
+           ($typed (ref $native-arity-code)) ($entry (ref null $native-direct-entry))
+           ($scalar (ref $native-scalar-function))
+           ($args :nullable-object) ($result :nullable-object) ($id i32))
+  (wat-fail-when #@(i32.gt_u (local.get $flags) (i32.const 2)) :malformed-form)
+  #@(local.set $result (block $ready (result (ref null eq))
+    ,(native-ieee-worker-wat nil)
+    (block $miss
+      (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
+      (br_if $miss (i32.or (global.get $debug-evaluating) (i32.eq (local.get $flags) (i32.const 2))))
+      (br $ready ,(native-resident-scalar-wat '$count 2)))
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
     ,(fixed-symbol-predicate-wat '$name 2 :ieee t)
     ;; Non-tail IEEE APPLY can keep all checked operands in locals when
@@ -6776,6 +6901,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (local.get $entry)))
 
 (define-runtime-section native-code-runtime-wat ()
+  ;; A non-final sibling of final $vector distinguishes these reference
+  ;; arrays from Lisp vectors and from the unrelated final $objects ABI.
+  #@(type $native-bank (sub $vector-base (array (mut (ref null eq)))))
   ($native-scan-call)
   #@(type $native-context (struct (field $variables (ref null eq)) (field $packages (ref null eq))
     (field $targets (ref null eq))))
@@ -6836,7 +6964,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   ($native-checked-object) ($native-checked-value) ($native-checked-designator) ($native-arguments)
   ($kernel-check1) ($kernel-check2) ($kernel-check3)
-  ($native-args0) ($native-args1) ($native-args2) ($native-args3) ($native-args4)
+  ($native-args0) ($native-args1) ($native-args2) ($native-args3) ($native-args4) ($native-unpack4)
   ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-validate-packet) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
   ($native-positional-suffix) ($native-positional-list) ($native-argument-present) ($native-keyword-find-cl) ($native-check-keywords-cl)

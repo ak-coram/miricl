@@ -16,8 +16,6 @@
       (declare (optimize (debug 0)))
       (list first later lp))))
 
-(defun later-index (pool) (position :later pool))
-
 (defun test-entry (lambda-form)
   (multiple-value-bind (bytes literals)
       (miricl-compiler:emit-native-module (miricl-compiler:compile-to-hir lambda-form))
@@ -25,6 +23,9 @@
 
 (defun optional-entry ()
   (test-entry '(lambda (x &optional (y x)) y)))
+
+(defun rest-entry ()
+  (test-entry '(lambda (fallback &rest xs) (if xs (third xs) fallback))))
 
 (defun discarded-entry ()
   (test-entry '(lambda (context first second &key (step first))
@@ -54,6 +55,9 @@
       (assert index)
       (setf (aref pool index) names)
       (let ((fn (miricl-compiler::compiler-primitive 17 bytes pool nil)))
+        ;; Installation copies the slots, preserving each referenced object.
+        ;; Only the descriptor in the installed copy will see the mutations.
+        (setf (aref pool index) (list :later))
         (flet ((run (mutation supplied)
                  (let ((hook (lambda (phase)
                                (push phase events)

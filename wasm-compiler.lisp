@@ -411,6 +411,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ieee2" (:object :object :object :i32) :object)
     ("native-ieee3" (:object :object :object :object :i32) :object)
     ("native-ieee4" (:object :object :object :object :object :i32) :object)
+    ("native-unpack4" (:object :i32) (:object :object :object :object))
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -3196,16 +3197,18 @@ An inverted endpoint pair denotes an empty intersection."
       t)))
 
 (defun native-plan-dynamic-rests (unit)
-  ;; DX selects a bounded private-use audit, not an alias or effect promise.
-  ;; Raw packets may occupy only plain Wasm locals between preparation and
-  ;; LENGTH. Unsupported/debug-visible uses retain the ordinary Lisp list.
+  ;; Audit every use before changing a binder. A private scalar rest needs
+  ;; only its truth value and any observed elements. Keep the independent
+  ;; DX packet optimization exclusive to LENGTH-only observations.
   (let ((plans (make-hash-table :test 'eq)) (fuel 8192))
     (dolist (function (hir-unit-functions unit))
       (when (minusp (decf fuel)) (return-from native-plan-dynamic-rests nil))
       (when (and (< (hir-function-debug-level function) 2)
                  (< (ash (hir-function-optimization-policy function) -4) 3)
                  (not (and *wasm-optimization-barriers* (gethash function *wasm-optimization-barriers*))))
-        (let ((uses (make-hash-table :test 'eq)) (candidates nil))
+        (let ((uses (make-hash-table :test 'eq)) (candidates nil)
+              (scalar (and *wasm-optimization-barriers* *wasm-scalar-entries*
+                           (gethash function *wasm-scalar-entries*))))
           (dolist (block (hir-function-blocks function))
             (when (minusp (decf fuel)) (return-from native-plan-dynamic-rests nil))
             (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
@@ -3213,18 +3216,24 @@ An inverted endpoint pair denotes an empty intersection."
               (dolist (input (hir-instruction-inputs instruction))
                 (when (minusp (decf fuel)) (return-from native-plan-dynamic-rests nil))
                 (push instruction (gethash input uses)))
-              (when (eq (hir-instruction-opcode instruction) :dynamic-rest-argument)
-                (push instruction candidates))))
+              (case (hir-instruction-opcode instruction)
+                ((:debug-step :debug-resume) (setq scalar nil))
+                (:dynamic-rest-argument (push instruction candidates))
+                (:rest-argument (when scalar (push instruction candidates))))))
           (dolist (producer candidates)
             (let* ((root (hir-instruction-output producer)) (work (list (cons root nil)))
-                   (seen (make-hash-table :test 'eq)) (cell nil) (calls nil) (valid t))
+                   (seen (make-hash-table :test 'eq)) (cell nil) (calls nil) (valid t)
+                   (project scalar) (presence nil) (elements nil))
               (loop while (and work valid) do
                 (when (minusp (decf fuel)) (return-from native-plan-dynamic-rests nil))
                 (let* ((entry (pop work)) (value (car entry)) (cellp (cdr entry)))
                   (unless (gethash value seen)
                     (setf (gethash value seen) t)
-                    (unless (and (eq (hir-value-kind value) :single) (eq (hir-value-type value) t))
+                    (unless (and value (eq (hir-value-kind value) :single) (eq (hir-value-type value) t))
                       (setq valid nil))
+                    (when (and project value (or (hir-value-declaration value)
+                                                 (gethash value *wasm-optimization-barriers*)))
+                      (setq project nil))
                     (dolist (use (gethash value uses))
                       (when (minusp (decf fuel)) (return-from native-plan-dynamic-rests nil))
                       (let* ((opcode (hir-instruction-opcode use)) (inputs (hir-instruction-inputs use))
@@ -3236,22 +3245,47 @@ An inverted endpoint pair denotes an empty intersection."
                            (push (cons output nil) work))
                           ((and (not cellp) (eq value root) (eq opcode :cell-new) (null cell)
                                 (let ((binding (first (hir-instruction-attributes use))))
+                                  (when (or (hir-binding-special-p binding) (hir-binding-captured-p binding)
+                                            (hir-binding-assigned-p binding))
+                                    (setq project nil))
                                   (and (eq (hir-binding-owner binding) function)
                                        (eq (hir-binding-cell binding) output)
                                        ;; Exactly the existing direct-cell admission.
                                        (or (not (hir-binding-captured-p binding))
                                            (not (hir-binding-assigned-p binding))))))
                            (setq cell output) (push (cons output t) work))
-                          ((and (not cellp) (eq opcode :call) (= (length inputs) 3)
-                                (eq (third inputs) value) (not (member value (butlast inputs)))
-                                (eq (gethash use *wasm-inline-simple-calls*) :length))
-                           (push use calls))
+                          ((and (not cellp) (member opcode '(:branch :truth)))
+                           (setq presence t))
+                          ((and (not cellp) (eq opcode :call) (null (cdddr inputs))
+                                (eq (third inputs) value) (not (eq value (first inputs)))
+                                (not (eq value (second inputs))))
+                           (case (gethash use *wasm-inline-simple-calls*)
+                             (:length (push use calls))
+                             ;; Both value and fused :ENDP-LIST keep their
+                             ;; checkpoints and only test nullness. :CHECKED-ENDP
+                             ;; also examines physical list shape.
+                             ((:null :endp-list) (setq presence t))
+                             ((:checked-car :car :guarded-car :car-cons :list-path)
+                              ;; :LIST-PATH also implements out-of-line calls.
+                              ;; Admit only inline CDR* followed by one CAR.
+                              (let ((path (standard-function-list-path (native-scalar-call-name inputs))))
+                                (if (and (eq (car (last path)) :car)
+                                         (every (lambda (step) (eq step :cdr)) (butlast path)))
+                                    (push (cons use (1- (length path))) elements)
+                                    (setq valid nil))))
+                             (otherwise (setq valid nil))))
                           (t (setq valid nil))))))))
-              (when (and valid calls)
+              (when valid
                 (let ((index (first (hir-instruction-attributes producer))))
-                  ;; Keep the packet available to the length-only DX binder.
-                  (setf (gethash function plans) t (gethash producer plans) (cons index cell))
-                  (dolist (call calls) (setf (gethash call plans) index)))))))))
+                  (cond
+                    ((and project (null calls) (or presence elements))
+                     (setf (gethash producer plans) (cons (if presence :presence :elements) cell))
+                     (dolist (read elements)
+                       (setf (gethash (car read) plans) (cons (+ index (cdr read)) cell))))
+                    ((and calls (not presence) (null elements)
+                          (eq (hir-instruction-opcode producer) :dynamic-rest-argument))
+                     (setf (gethash function plans) t (gethash producer plans) (cons index cell))
+                     (dolist (call calls) (setf (gethash call plans) index)))))))))))
     plans))
 
 (defun native-forward-return-source (function &optional allow-block-return)
@@ -4541,17 +4575,35 @@ An inverted endpoint pair denotes an empty intersection."
   (if (< index +native-scalar-width+) (wasm-local (+ *wasm-scalar-locals* 1 index))
       (wasm-null)))
 
-(defun native-scalar-present (index)
-  (wasm-local *wasm-scalar-locals*) (wasm-integer index) (wasm-byte #x4a))
+(defun native-scalar-present (index minimum maximum)
+  (cond ((< index minimum) (wasm-integer 1))
+        ((>= index maximum) (wasm-integer 0))
+        (t (wasm-local *wasm-scalar-locals*) (wasm-integer index) (wasm-byte #x4a))))
 
-(defun emit-native-scalar-rest (index)
+(defun emit-native-scalar-read (index minimum maximum paired)
+  ;; Valid padding need not be NIL. A paired test only establishes
+  ;; presence for its corresponding read, never for the test itself.
+  (cond ((>= index maximum) (wasm-null))
+        ((or paired (< index minimum)) (native-scalar-slot index))
+        (t (native-scalar-present index minimum maximum) (wasm-byte #x04) (wasm-type :object)
+           (native-scalar-slot index) (wasm-byte #x05) (wasm-null) (wasm-byte #x0b))))
+
+(defun native-scalar-rest-plan (instruction)
+  ;; A missing direct cell vetoes the producer and every dependent read.
+  (let ((plan (and *wasm-scalar-locals* (not *wasm-dynamic-bindings*)
+                   *wasm-dynamic-rests* (gethash instruction *wasm-dynamic-rests*))))
+    (and (consp plan) (or (null (cdr plan)) (native-value-slot *wasm-local-cells* (cdr plan)))
+         (car plan))))
+
+(defun emit-native-scalar-rest (index minimum maximum)
   ;; A rest binding can escape. Construct the supplied suffix at its
   ;; original observation, independently of any later rest or keyword read.
-  (if (>= index +native-scalar-width+) (wasm-null)
+  (if (>= index maximum) (wasm-null)
       (progn
-        (native-scalar-present index) (wasm-byte #x04) (wasm-type :object)
-        (native-scalar-slot index) (emit-native-scalar-rest (1+ index)) (wasm-call "native-cons")
-        (wasm-byte #x05) (wasm-null) (wasm-byte #x0b))))
+        (when (>= index minimum)
+          (native-scalar-present index minimum maximum) (wasm-byte #x04) (wasm-type :object))
+        (native-scalar-slot index) (emit-native-scalar-rest (1+ index) minimum maximum) (wasm-call "native-cons")
+        (when (>= index minimum) (wasm-byte #x05) (wasm-null) (wasm-byte #x0b)))))
 
 (defun native-supplied-sites (function blocks)
   ;; VERIFY-HIR reconstructs predecessors from every terminator. Captured
@@ -4618,37 +4670,54 @@ An inverted endpoint pair denotes an empty intersection."
          ;; uses of the same symbol were cached for a loop in the body.
          (*wasm-literal-locals* nil))
     (when *wasm-scalar-locals*
-      (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
-      (wasm-byte #x04)
-      (if (member op '(:check-arguments :check-keywords)) (wasm-byte #x40) (wasm-type :object))
-      (case op
-        (:argument
-         (if paired (native-scalar-slot index)
-             (progn
-               (native-scalar-present index) (wasm-byte #x04) (wasm-type :object)
-               (native-scalar-slot index) (wasm-byte #x05) (wasm-null) (wasm-byte #x0b))))
-        (:argument-present (native-scalar-present index) (wasm-call "native-boolean"))
-        ((:rest-argument :dynamic-rest-argument) (emit-native-scalar-rest index))
-        ((:keyword-argument :keyword-present)
-         (if (and paired (eq op :keyword-argument))
-             (native-scalar-slot (1+ index))
-             (let* ((name (second attributes)) (bank (not (member name '(nil t)))))
-               (if bank (wasm-literal-operands name) (wasm-literal name))
-               (native-scalar-slot index) (native-scalar-slot (1+ index))
-               (native-scalar-present index) (wasm-integer (if (eq op :keyword-present) 1 0))
-               (wasm-call (if bank "native-scalar-literal-lookup" "native-scalar-key-lookup")))))
-        (:check-keywords
-         (wasm-literal (second attributes)) (wasm-integer (if (third attributes) 1 0))
-         (native-scalar-present index) (native-scalar-slot index) (native-scalar-slot (1+ index))
-         (wasm-call "native-scalar-check-key"))
-        (:check-arguments
-         (wasm-local *wasm-scalar-locals*) (wasm-integer index)
-         (if (minusp (second attributes)) (wasm-byte #x49)
-             (progn (wasm-byte #x6b) (wasm-integer (- (second attributes) index)) (wasm-byte #x4b)))
-         (wasm-byte #x04) (wasm-byte #x40)
-         (wasm-null) (wasm-integer 1) (wasm-integer 1) (wasm-call "native-check-arguments")
-         (wasm-byte #x0b)))
-      (wasm-byte #x05))
+      ;; Ingress validates count and all slots. Only the scalar arm has
+      ;; an immutable count in [0,width]. Tighten it after the leading
+      ;; executable check, excluding possible nonlocal resumption. Never
+      ;; use this bound for live reads of shared packet containers.
+      ;; The opcode performs the check even when compact HIR reconstructs
+      ;; its effect as :CONTROL.
+      (let* ((check (first (hir-block-instructions (hir-function-entry *wasm-current-function*))))
+             (limits (and (not *wasm-dynamic-bindings*) check (not (eq instruction check))
+                          (eq (hir-instruction-opcode check) :check-arguments)
+                          (null (hir-instruction-output check))
+                          (hir-instruction-attributes check)))
+             (minimum (or (first limits) 0))
+             (maximum (if (and limits (not (minusp (second limits))))
+                          (min +native-scalar-width+ (second limits)) +native-scalar-width+)))
+        (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
+        (wasm-byte #x04)
+        (if (member op '(:check-arguments :check-keywords)) (wasm-byte #x40) (wasm-type :object))
+        (case op
+          (:argument (emit-native-scalar-read index minimum maximum paired))
+          (:argument-present (native-scalar-present index minimum maximum) (wasm-call "native-boolean"))
+          ((:rest-argument :dynamic-rest-argument)
+           (case (native-scalar-rest-plan instruction)
+             (:presence (native-scalar-present index minimum maximum) (wasm-call "native-boolean"))
+             (:elements (wasm-null))
+             (otherwise (emit-native-scalar-rest index minimum maximum))))
+          ((:keyword-argument :keyword-present)
+           (if (and paired (eq op :keyword-argument))
+               (native-scalar-slot (1+ index))
+               (let* ((name (second attributes)) (bank (not (member name '(nil t)))))
+                 (if bank (wasm-literal-operands name) (wasm-literal name))
+                 (native-scalar-slot index) (native-scalar-slot (1+ index))
+                 (native-scalar-present index minimum maximum) (wasm-integer (if (eq op :keyword-present) 1 0))
+                 (wasm-call (if bank "native-scalar-literal-lookup" "native-scalar-key-lookup")))))
+          (:check-keywords
+           (wasm-literal (second attributes)) (wasm-integer (if (third attributes) 1 0))
+           (native-scalar-present index minimum maximum) (native-scalar-slot index) (native-scalar-slot (1+ index))
+           (wasm-call "native-scalar-check-key"))
+          (:check-arguments
+           (let ((upper (and (not (minusp (second attributes))) (< (second attributes) maximum))))
+             (when (or upper (> index minimum))
+               (wasm-local *wasm-scalar-locals*) (wasm-integer index)
+               (if upper
+                   (progn (wasm-byte #x6b) (wasm-integer (- (second attributes) index)) (wasm-byte #x4b))
+                   (wasm-byte #x49))
+               (wasm-byte #x04) (wasm-byte #x40)
+               (wasm-null) (wasm-integer 1) (wasm-integer 1) (wasm-call "native-check-arguments")
+               (wasm-byte #x0b)))))
+        (wasm-byte #x05)))
     (case op
       ((:argument :rest-argument :dynamic-rest-argument :argument-present)
        (wasm-local 1) (wasm-integer (first attributes))
@@ -4656,8 +4725,8 @@ An inverted endpoint pair denotes an empty intersection."
                     (:argument "native-argument") (:argument-present "native-argument-present")
                     (:dynamic-rest-argument
                      (let ((plan (and *wasm-dynamic-rests* (gethash instruction *wasm-dynamic-rests*))))
-                       (if (and plan (or (null (cdr plan))
-                                         (native-value-slot *wasm-local-cells* (cdr plan))))
+                       (if (and plan (integerp (car plan))
+                                (or (null (cdr plan)) (native-value-slot *wasm-local-cells* (cdr plan))))
                            "native-prepare-dynamic-rest" "native-rest-argument")))
                     (otherwise "native-rest-argument")))
        )
@@ -5315,6 +5384,7 @@ An inverted endpoint pair denotes an empty intersection."
          (compiler-input-fail "closed worker call" :multiple-values
            "a non-tail full-value consumer requires the ordinary closure ABI"))
        (let ((kind (gethash instruction *wasm-inline-simple-calls*))
+             (element nil)
              (raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
          (when (and *wasm-unboxed-values*
                     (or raw (and (null kind) (fifth inputs)))
@@ -5473,6 +5543,16 @@ An inverted endpoint pair denotes an empty intersection."
               (emit-native-proven-predicate inputs kind (native-integer-width (third inputs)))
               (wasm-call "native-boolean"))
              (t
+              (when (and *wasm-scalar-locals* (setq element (native-scalar-rest-plan instruction)))
+                (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
+                (wasm-byte #x04) (wasm-type :object)
+                (when (eq kind :list-path)
+                  ;; NIL takes all the same checked accessor steps. Retain the
+                  ;; entry checkpoint, traversal polls and values cleanup.
+                  (wasm-null) (wasm-integer (native-list-path-code (native-standard-operation (second inputs))))
+                  (wasm-call "native-list-path") (wasm-byte #x1a))
+                (emit-native-scalar-read element 0 +native-scalar-width+ nil)
+                (wasm-byte #x05))
               (wasm-get (third inputs))
               (case kind
                 (:car (wasm-call "native-car-list-inline"))
@@ -5567,7 +5647,8 @@ An inverted endpoint pair denotes an empty intersection."
                 (:puthash
                  (wasm-get (fourth inputs)) (wasm-get (fifth inputs))
                  (wasm-call "native-puthash-inline"))
-                (:null (wasm-byte #xd1) (wasm-call "native-boolean")))))
+                (:null (wasm-byte #xd1) (wasm-call "native-boolean")))
+              (when element (wasm-byte #x0b))))
            (unless (or (eq kind :gethash) (native-value-slot *wasm-scalar-groups* output))
              (wasm-null) (wasm-call "native-cons"))
            (wasm-set output)
@@ -9729,6 +9810,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (wasm-byte code) (wasm-u32 (or (aref mapping arg) arg)))
                   (t (wasm-append body (native-op-start op) (native-op-end op))))))))))))
 
+(defun native-packet-imports-p (arity)
+  (if (<= arity 4)
+      (assoc "native-unpack4" *native-imports* :test #'equal)
+      (and (assoc "native-check-arguments" *native-imports* :test #'equal)
+           (assoc "native-argument" *native-imports* :test #'equal))))
+
 (defun native-direct-wrapper (function worker)
   (when (and *wasm-shared-entries*
              (not (and *wasm-reference-workers* (gethash function *wasm-reference-workers*)))
@@ -9746,10 +9833,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (when (or (and *wasm-reference-workers* (gethash function *wasm-reference-workers*))
                 (and *wasm-reference-sites* (gethash function *wasm-reference-sites*)))
         (wasm-local 1) (wasm-call "native-ingress-arguments") (wasm-byte #x21) (wasm-u32 1))
-      (wasm-local 1) (wasm-integer arity) (wasm-integer arity) (wasm-call "native-check-arguments")
-      (wasm-local 0)
-      (dotimes (i (native-worker-width arity))
-        (if (< i arity) (progn (wasm-local 1) (wasm-integer i) (wasm-call "native-argument")) (wasm-null)))
+      (if (<= arity 4)
+          (progn
+            (wasm-local 0) (wasm-local 1) (wasm-integer arity) (wasm-call "native-unpack4"))
+          (progn
+            (wasm-local 1) (wasm-integer arity) (wasm-integer arity) (wasm-call "native-check-arguments")
+            (wasm-local 0)
+            (dotimes (i (native-worker-width arity))
+              (if (< i arity) (progn (wasm-local 1) (wasm-integer i) (wasm-call "native-argument")) (wasm-null)))))
       ;; The adapter must itself be a tail call. Otherwise a recursive worker
       ;; accumulates an adapter frame even when its own call is RETURN_CALL.
       (wasm-byte #x12)
@@ -11478,10 +11569,8 @@ the named-entry format for hosts that translate individual Wasm workers."
                                                         (gethash source *wasm-direct-workers*))))
                  (when (and packet worker)
                    (unless (and (index worker)
-                                (every (lambda (name) (assoc name *native-imports* :test #'equal))
-                                       '("native-ingress-arguments" "native-check-arguments"))
-                                (or (zerop (native-fixed-arity source))
-                                    (assoc "native-argument" *native-imports* :test #'equal))
+                                (assoc "native-ingress-arguments" *native-imports* :test #'equal)
+                                (native-packet-imports-p (native-fixed-arity source))
                                 (equalp (aref code packet) (native-direct-wrapper source worker)))
                      (return-from native-reference-edges-valid-p nil))))))
       (maphash (lambda (source plan)
@@ -11587,10 +11676,9 @@ the named-entry format for hosts that translate individual Wasm workers."
                    (eql (third descriptor) arity) (eql (fifth descriptor) 0)
                    (equal (native-result-signature worker)
                           (list (make-list (1+ (native-worker-width arity)) :initial-element :object) :object))
-                   (assoc (if *wasm-shared-entries* "native-shared-entry" "native-check-arguments")
-                          *native-imports* :test #'equal)
-                   (or *wasm-shared-entries* (zerop arity)
-                       (assoc "native-argument" *native-imports* :test #'equal))
+                   (if *wasm-shared-entries*
+                       (assoc "native-shared-entry" *native-imports* :test #'equal)
+                       (native-packet-imports-p arity))
                    (let ((*wasm-import-counts* nil) (*wasm-function-relocations* (make-hash-table :test 'eq)))
                      (equalp (first bodies) (native-direct-wrapper function worker))))
         (return-from native-named-worker-edges-valid-p nil))

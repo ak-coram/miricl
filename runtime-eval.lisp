@@ -424,6 +424,7 @@
     (:nullable-object)
   (:locals ($values-count i32) ($ieee i32)
            ($secondary :nullable-object) ($tertiary :nullable-object)
+           ($call-env :nullable-object) ($link (ref $cons)) ($variable (ref $obj))
            ($index i32)
            ($args :nullable-object)
            ($name :nullable-object)
@@ -480,13 +481,31 @@
       (return (call $eval-backquote (call $car (local.get $args)) (local.get $env) (i32.const 1)))))
   (wat-symbol-branch '(local.get $id) *development-operators*
     (wat-fragment #@(return (call $development-eval (local.get $id) (local.get $args) (local.get $env)))))
+  #@(local.set $call-env (local.get $env))
   #@(if (i32.ne (local.get $id) (i32.const -1))
     (then
       ;; Resolve the lexical function namespace once for both macro expansion
       ;; and application. The same binding must shadow a global macro in both.
       ;; The supplied ID already proves a symbol (including NIL), so reuse it
       ;; instead of classifying the operator and querying its ID again.
-      (local.set $binding (call $lexical-function-id (local.get $id) (local.get $env) (i32.const 0)))
+      ;; Variable bindings can supply neither a lexical operator nor an
+      ;; OPTIMIZE declaration. Skip a checked prefix for both lookups.
+      ;; Any remaining suffix, including a cycle, still goes through the
+      ;; ordinary checked walk. Only callback-free paths reuse the suffix.
+      (block $resolved
+        (local.set $index (i32.const 64))
+        (drop (block $other (result (ref null eq))
+          (loop $skip
+            (br_if $resolved (ref.is_null (local.get $call-env)))
+            (local.set $link (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $call-env)))
+            (local.set $variable (br_on_cast_fail $other (ref null eq) (ref $obj)
+              (struct.get $cons $car (local.get $link))))
+            (if (i32.ne ,(wat-header-kind '(local.get $variable)) (i32.const 9))
+              (then (br $other (local.get $variable))))
+            (local.set $call-env (struct.get $cons $cdr (local.get $link)))
+            (br_if $skip (local.tee $index (i32.sub (local.get $index) (i32.const 1)))))
+          (ref.null eq)))
+        (local.set $binding (call $lexical-function-id (local.get $id) (local.get $call-env) (i32.const 0))))
       (local.set $value (if (result (ref null eq)) (ref.is_null (local.get $binding))
         (then (call $symbol-index-get (global.get $macro-bindings) (local.get $id)))
         (else (if (result (ref null eq)) (i32.eq (call $tag (local.get $binding)) (i32.const 31))
@@ -752,7 +771,7 @@
   #@(if (call $symbolp (local.get $name))
     (then (if (i32.eq (call $tag (local.get $binding)) (i32.const 30))
       (then (local.set $name (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding))))))))
-  #@(local.set $ieee (call $source-ieee-mode (local.get $env)))
+  #@(local.set $ieee (call $source-ieee-mode (local.get $call-env)))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'values)))
     (then
       (local.set $values-count (call $small-value-count (local.get $args)))
