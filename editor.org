@@ -79,6 +79,41 @@ operation names. The [[file:miriclj/tests/nrepl/client.org][stock client check]]
 bundled with Leiningen. JVM-only middleware and host process output are
 unavailable.
 
+*** CIDER
+
+With CIDER installed, use =M-x load-file= on [[file:miriclj/miriclj-cider.el][miriclj-cider.el]].
+From the project directory run =M-x miriclj-cider-connect= and enter
+the listener port. The helper skips CIDER's JVM startup form and
+subscribes to background output when =cider-redirect-server-output-to-repl=
+is enabled. To connect without the helper, set =cider-repl-init-code=
+to nil for the connection and use =M-x cider-connect-clj=.
+
+The guest advertises its =cider/= operations through =describe=. CIDER
+2.1 also checks for a JVM Clojure version before running its Apropos
+command or subscribing to output. Miriclj reports no JVM version.
+Use =M-x miriclj-cider-apropos= to search live definitions in CIDER's
+results buffer. A prefix argument enables documentation and private
+Var searches.
+
+- Load a source buffer to record its file and line numbers. Activate a
+  frame in the error buffer to visit the failing expression or the call
+  in its caller. Navigation requires source coordinates and a path Emacs
+  can resolve. Optimized calls can have missing frames.
+- Completion, Eldoc, symbol information, macroexpansion and namespace
+  browsing use live Clojure definitions. Alias suggestions use known
+  namespaces, aliases, referrals and editor preferences. Completion
+  does not infer lexical locals or Java members.
+- A CIDER session receives namespace changes after evaluation. Other
+  clients can request =cider/get-state= to opt in. Unmapping a Var
+  leaves references to the original Var in already compiled callers.
+- Each session keeps its own inspector and last exception. Inspect
+  collections by page and use the inspector to define or tap values.
+  The built-in printer supports quotas, length, nesting and a soft
+  margin. Background output comes from guest jobs retaining nREPL streams.
+- Tracing changes live Var roots across the application. Inlined and
+  directly linked calls bypass those roots. Use =M-x cider-untrace-all=
+  to remove traces. Closing a connection ends its subscriptions.
+
 * Browser sessions
 
 The first page to complete the WebSocket handshake owns the bridge.

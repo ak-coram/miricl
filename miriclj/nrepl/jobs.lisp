@@ -34,7 +34,7 @@
                   (setf terminal
                         (handler-case
                             (let ((response (or (funcall (request-handler job) job) (dict))))
-                              (setf (gethash "status" response) '("done"))
+                              (setf (gethash "status" response) (append (gethash "status" response) '("done")))
                               (response-bytes job response))
                           (error (condition)
                             (response-bytes job

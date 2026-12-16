@@ -51,16 +51,31 @@ MIRICLJ_NREPL_CLIENT="$PWD/build/nrepl-client/stock-client.sh" just test-nrepl
 
 Look for =Stock nREPL client verified= on each connection. Without
 =MIRICLJ_NREPL_CLIENT=, the same recipe runs the independent [[file:wire.mjs][wire
-fixture]] and [[file:checks.mjs][protocol checks]] on all three paths.
+fixture]] and [[file:checks.mjs][protocol checks]] on all three paths, including the CIDER operations.
+
+** Optional live CIDER check
+
+With CIDER installed in Emacs, start a fresh test application with
+the listener enabled. From the repository root run
+
+#+begin_src sh
+MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests/nrepl/check-cider.el
+#+end_src
+
+The [[file:check-cider.el][client check]] loads a [[file:cider-stacktrace.clj][file that throws]], checks the namespace
+cache, symbol information, Eldoc, Apropos and the exception inspector,
+then activates the caller button in CIDER's stack trace and verifies
+the line visited. It leaves the fixture namespace in the application.
 
 ** Guest boundaries
 
 Send Clojure source text to =eval= and =load-file=. Lookup and completion
 use the live guest namespaces and Vars. Guest hook options name loaded,
-qualified Vars. There is no JVM classpath, CIDER middleware or guest
-root output subscription. Check =describe= for the available operations.
-An interrupted or finished request releases its output streams, including
-streams conveyed to futures.
+qualified Vars. The guest implements the [[file:../../../editor.org::*CIDER][CIDER operations]] listed in
+=describe= without a JVM classpath or middleware injection. An interrupted
+or finished request detaches its output streams. Subsequent output from
+futures retaining these streams goes to active =cider/out-subscribe=
+listeners on the same server. Terminal output stays with the terminal.
 
 Each listener allows 64 retained sessions and 128 queued or running
 requests. A bencode frame has a 4 MiB limit. Printed fields in a single

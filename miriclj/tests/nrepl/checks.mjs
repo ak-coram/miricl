@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
-import {connect, encode} from './wire.mjs';
+import {readForms, connect, encode} from './wire.mjs';
 
-const sections = (await readFile(new URL('requests.clj', import.meta.url), 'utf8')).split(/^;; ([-a-z]+)\r?\n/mu);
-const code = {};
-for (let i = 1; i < sections.length; i += 2) code[sections[i]] = sections[i + 1].trimEnd();
+const code = await readForms('requests.clj');
 const status = (replies, label) => replies.some(r => r.status?.includes(label));
 const values = replies => replies.filter(r => 'value' in r).map(r => r.value);
 const text = (replies, stream) => replies.map(r => r[stream] ?? '').join('');

@@ -27,6 +27,7 @@
 
 (defun report-error (request condition diagnostic)
   (miriclj::set-bound-var (dynamic-var "*e") condition)
+  (setf (session-diagnostic (request-session request)) (cons condition diagnostic))
   (let ((hook (or *caught-function* (miriclj::read-var "nrepl.middleware.caught/*caught-fn*")))
         (message (dict "status" '("eval-error") "ex" (exception-name condition)
                        "root-ex" (exception-name (root-cause condition)))))
@@ -42,6 +43,8 @@
         (reply request message))))
 
 (defun report-value (request value load-p)
+  (when (query-flag (field request "inspect"))
+    (return-from report-value (reply request (inspect-result request value))))
   (let* ((miriclj::*diagnostic-phase* :print-eval-result)
          (message (dict "value" value)))
     (unless load-p (setf (gethash "ns" message) miriclj::*current-namespace*))
@@ -54,20 +57,23 @@
 
 (defun evaluate-forms (request)
   (let ((load-p (equal (field request "op") "load-file")) (last nil) (seen nil)
+        (inspect-p (query-flag (field request "inspect")))
         (custom (qualified-var (field request "eval")))
-        (*print-function* (resolve-hook request "nrepl.middleware.print/print" "nrepl.middleware.print/error"))
+        (*print-function* (request-printer request))
         (*caught-function* (resolve-hook request "nrepl.middleware.caught/caught" "nrepl.middleware.caught/error")))
     (labels ((failed (condition diagnostic)
                (report-error request condition diagnostic)
-               (when load-p (return-from evaluate-forms nil)))
+               (when (or load-p inspect-p) (return-from evaluate-forms nil)))
              (consume (form evaluate)
                (attempt
                  (lambda ()
                    (let ((value (if custom (miriclj::invoke-value-1 custom (miriclj::quoted-value form))
                                     (funcall evaluate))))
+                     (record-namespace-source form)
                      (shift-history value)
                      (flush-output)
-                     (if load-p (setf last value seen t) (report-value request value nil))))
+                     (if (or load-p inspect-p) (setf last value seen t)
+                         (report-value request value nil))))
                  #'failed)))
       (attempt
         (lambda ()
@@ -78,7 +84,7 @@
                          (cond ((equal mode "allow") :allow) ((equal mode "preserve") :preserve)
                                (t (miriclj::raise-clj :reader "Invalid read-cond value"))))
             :consume #'consume)
-          (when seen (report-value request last t)))
+          (when seen (report-value request last load-p)))
         #'failed))))
 
 (defun queue-evaluation (request)
@@ -89,12 +95,15 @@
           ((and ns (not (gethash ns miriclj::*namespaces*)))
            (failure request "namespace-not-found" "ns" ns))
           (t (queue-job request (lambda (job)
-                                  (with-session job (lambda () (evaluate-forms job)))
+                                  (with-session job (lambda ()
+                                                      (evaluate-forms job)
+                                                      (notify-cider-state job)))
                                   nil))))))
 
 (register "eval" 'queue-evaluation "Read and evaluate successive Clojure forms in the live application."
           (dict "code" "Clojure source." "session" "Session to use.")
           (eval-options "id" "Request ID." "ns" "Temporary existing namespace."
+                "inspect" "Inspect the result in this session."
                 "eval" "Qualified function of a Clojure form."
                 "file" "Source path." "file-name" "Source filename."
                 "line" "Initial line." "column" "Initial column." "read-cond" "allow or preserve.")

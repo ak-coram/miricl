@@ -7,10 +7,11 @@
 (defvar *session-vars* nil)
 (defvar *layout-installed* nil)
 (unless *layout-installed*
-  (defstruct server listener bindings thread closed peers (sessions (dict)) (count 0) (bytes 0))
+  (defstruct server listener bindings thread closed peers (subscribers (list nil)) (sessions (dict)) (count 0) (bytes 0))
   (defstruct peer server socket reader writer closed
     (ready (miricl-threads:make-semaphore)) frames (bytes 0) jobs)
   (defstruct session id retained bindings out-limit closed current queue
+    inspector subscription cider-state diagnostic
     waiter input (index 0) (size 0) after-cr)
   (defstruct request peer fields session size handler thread running cancelled interrupt)
   (setf *layout-installed* t))
@@ -90,6 +91,10 @@
   (let ((bindings (copy-alist (if parent (session-bindings parent) (server-bindings server)))))
     (setf (cdr (assoc (dynamic-var "*ns*") bindings)) (miriclj::intern-namespace "user"))
     (make-session :id (miriclj::clj-uuid-text (funcall (miriclj::core-function "random-uuid")))
+                  :cider-state (let ((client (gethash "client-name" fields)))
+                                 (when (and parent (stringp client) (string-equal client "CIDER"))
+                                   :initial))
+                  :diagnostic (and parent (session-diagnostic parent))
                   :retained (and parent t) :bindings bindings
                   :out-limit (or (gethash "out-limit" fields)
                                  (and parent (session-out-limit parent)) 1024))))

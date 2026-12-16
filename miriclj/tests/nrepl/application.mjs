@@ -8,6 +8,10 @@ import {promisify} from 'node:util';
 import {startHost, testPorts, waitFor} from '../../../tests/repl-bridge-fixture.mjs';
 import {connect} from './wire.mjs';
 import {basic, concurrent, language, malformed, options} from './checks.mjs';
+import {ciderQueries} from './cider-queries.mjs';
+import {ciderInspect} from './cider-inspect.mjs';
+import {ciderState} from './cider-state.mjs';
+import {ciderStacktrace} from './cider-stacktrace.mjs';
 
 export const editorPort = 7888 + testPorts.tcp - 4005;
 const file = 'miriclj-nrepl.wasm';
@@ -90,6 +94,10 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     await options(editorPort);
     await concurrent(editorPort);
     await malformed(editorPort);
+    await ciderQueries(editorPort);
+    await ciderInspect(editorPort);
+    await ciderState(editorPort);
+    await ciderStacktrace(editorPort);
     await stock();
     await terminal(stop);
     await waitFor(() => first.closed, 'nREPL listener shutdown');
@@ -123,7 +131,7 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     await terminal(stop);
     await absent();
   } finally {fresh.close();}
-  console.log(runtime + ' passed nREPL bencode, live application, sessions, input, interrupt, lookup and reconnect.');
+  console.log(runtime + ' passed nREPL bencode, live application, sessions, input, interrupt, lookup, CIDER and reconnect.');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

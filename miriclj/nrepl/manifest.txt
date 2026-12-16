@@ -3,8 +3,14 @@ bencode.lisp
 values.lisp
 protocol.lisp
 jobs.lisp
+output.lisp
 streams.lisp
 lookup.lisp
 print.lisp
+queries.lisp
+trace.lisp
+state.lisp
+inspect.lisp
+stacktrace.lisp
 evaluation.lisp
 server.lisp

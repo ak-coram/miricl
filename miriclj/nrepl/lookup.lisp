@@ -70,7 +70,7 @@
                    (setf (gethash key info) (miriclj:pr-value v))))))
         (add-hints info meta t t)
         (setf (gethash "arglists-str" info) (gethash "arglists" info ""))
-        info))))
+        (values info var meta)))))
 
 (defun starts-with (text prefix)
   (and (<= (length prefix) (length text)) (string= prefix text :end2 (length prefix))))
@@ -131,6 +131,20 @@
                          (miriclj::truthy-p (meta-field meta "private"))))
           (values meta owner))))))
 
+(defun registry-vars (&optional ns)
+  (let ((prefix (and ns (concatenate 'string ns "/"))))
+    (miricl-threads:without-interrupts
+      (loop for var being the hash-values of miriclj::*vars*
+            when (and (miriclj::clj-var-p var)
+                      (or (not prefix) (starts-with (miriclj::clj-var-qualified-name var) prefix)))
+              collect var))))
+
+(defun var-kind (var meta)
+  (let ((root (miriclj::clj-var-root var)))
+    (cond ((miriclj::clj-var-macro-p var) "macro")
+          ((or (meta-field meta "arglists") (functionp root) (miriclj::clj-function-p root)) "function")
+          (t "var"))))
+
 (defun var-candidates (prefix ns extras)
   (when (starts-with prefix ":") (return-from var-candidates (keyword-candidates prefix ns)))
   (let* ((literal (or (find-if (lambda (s) (starts-with prefix s)) '("@@#'" "@#'" "#'" "'" "@")) ""))
@@ -144,23 +158,15 @@
          (head (if slash (subseq prefix 0 (- (length prefix) (length tail))) literal))
          (docs (member "docs" extras :test #'equal))
          (args (member "arglists" extras :test #'equal))
-         (vars (miricl-threads:without-interrupts
-                 (loop for v being the hash-values of miriclj::*vars*
-                       when (miriclj::clj-var-p v) collect v)))
          (results nil))
-    (dolist (var vars)
+    (dolist (var (registry-vars))
       (let* ((qualified (miriclj::clj-var-qualified-name var))
              (name (subseq qualified (1+ (position #\/ qualified)))))
         (when (matches-name name tail)
           (multiple-value-bind (meta owner) (visible-var var name scope ns literal)
             (when meta
-              (let* ((root (miriclj::clj-var-root var))
-                     (kind (cond ((miriclj::clj-var-macro-p var) "macro")
-                                 ((or (meta-field meta "arglists") (functionp root)
-                                      (miriclj::clj-function-p root)) "function")
-                                 (t "var")))
-                     (candidate (dict "candidate" (concatenate 'string head name)
-                                      "type" kind "ns" owner)))
+              (let ((candidate (dict "candidate" (concatenate 'string head name)
+                                     "type" (var-kind var meta) "ns" owner)))
                 (push (add-hints candidate meta docs args) results)))))))
     (unless (or slash (plusp (length literal)))
       (dolist (entry *special-forms*)

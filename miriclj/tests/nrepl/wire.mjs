@@ -1,9 +1,17 @@
 // Independent nREPL bencode fixture. Use byte lengths and literal reference
 // messages to catch differences even if both endpoints made the same mistake.
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import net from 'node:net';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
+
+export async function readForms(file) {
+  const sections = (await readFile(new URL(file, import.meta.url), 'utf8')).split(/^;; ([-a-z]+)\r?\n/mu);
+  const code = {};
+  for (let i = 1; i < sections.length; i += 2) code[sections[i]] = sections[i + 1].trimEnd();
+  return code;
+}
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const bytes = value => Buffer.from(value);

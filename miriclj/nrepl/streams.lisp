@@ -61,18 +61,25 @@
 
   (defclass reply-stream (miricl-gray:fundamental-character-output-stream)
     ((request :initarg :request :accessor stream-request)
+     (subscribers :initarg :subscribers :initform nil :reader output-subscribers)
+     (generation :initform nil :accessor output-generation)
      (key :initarg :key :reader stream-key)
      (buffer :initform (make-string-output-stream) :reader output-buffer)
      (used :initform 0 :accessor output-used)
+     (column :initform nil :accessor output-column)
      (remaining :initarg :quota :initform nil :accessor output-remaining)
      (limit :initarg :limit :reader output-limit)))
 
   (defmethod miricl-gray:stream-finish-output ((stream reply-stream))
     (miricl-threads:without-interrupts
       (let ((request (stream-request stream)))
-        (when (and request (output-limit stream) (plusp (output-used stream)))
+        (when (and (output-limit stream) (plusp (output-used stream)))
           (setf (output-used stream) 0)
-          (respond request (stream-key stream) (get-output-stream-string (output-buffer stream))))))
+          (let ((text (get-output-stream-string (output-buffer stream))))
+            (if request (respond request (stream-key stream) text)
+                (when (eq (output-generation stream) (cdr (output-subscribers stream)))
+                  (dolist (target (car (output-subscribers stream)))
+                    (ignore-errors (respond target (stream-key stream) text)))))))))
     nil)
 
   (defmethod miricl-gray:stream-force-output ((stream reply-stream))
@@ -80,8 +87,15 @@
 
   (defmethod miricl-gray:stream-write-char ((stream reply-stream) character)
     (miricl-threads:without-interrupts
-      (when (stream-request stream)
+      (when (or (stream-request stream) (car (output-subscribers stream)))
         (let ((size (miricl-utf8:width character)) (limit (output-limit stream)))
+          ;; A partial line from an older subscription must never be
+          ;; delivered to a newly attached client.
+          (unless (or (stream-request stream)
+                      (eq (output-generation stream) (cdr (output-subscribers stream))))
+            (get-output-stream-string (output-buffer stream))
+            (setf (output-used stream) 0
+                  (output-generation stream) (cdr (output-subscribers stream))))
           ;; Stop realization at the first whole scalar that doesn't fit.
           (when (and (output-remaining stream) (minusp (decf (output-remaining stream) size)))
             (throw stream :truncated))
@@ -89,7 +103,11 @@
             (miricl-gray:stream-finish-output stream))
           (write-char character (output-buffer stream))
           (incf (output-used stream) size)
-          (when (and limit (>= (output-used stream) limit))
+          (when (output-column stream)
+            (if (char= character #\Newline) (setf (output-column stream) 0)
+                (incf (output-column stream))))
+          (when (and limit (or (>= (output-used stream) limit)
+                               (and (not (stream-request stream)) (char= character #\Newline))))
             (miricl-gray:stream-finish-output stream)))))
     character)
 
@@ -99,7 +117,8 @@
   (let* ((default (session-out-limit (request-session request)))
          (limit (field request "out-limit" default)))
     (unless (typep limit '(integer 1 65536)) (error "Invalid nREPL out-limit."))
-    (make-instance 'reply-stream :request request :key key :limit limit)))
+    (make-instance 'reply-stream :request request :key key :limit limit
+                   :subscribers (server-subscribers (owner request)))))
 
 (defun flush-output ()
   (miricl-gray:stream-finish-output *error-output*)
@@ -123,8 +142,10 @@
     (unwind-protect
          (prog1 (miriclj::call-with-var-bindings (append local bindings) function)
            (unless (request-cancelled request) (setf (session-bindings session) bindings)))
-      (unwind-protect (flush-output)
-        (miricl-threads:without-interrupts
+      ;; Finish and detach together. A future writing between these two
+      ;; steps would otherwise lose its last partial line.
+      (miricl-threads:without-interrupts
+        (unwind-protect (flush-output)
           (setf (stream-request *standard-input*) nil
                 (stream-request *standard-output*) nil (stream-request *error-output*) nil)
           (wake-input session))))))

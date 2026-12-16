@@ -13,6 +13,13 @@
 
 (defun resolve-hook (request key error-key)
   (let* ((name (field request key)) (var (qualified-var name)))
+    ;; CIDER sends these wrapper names even when cider-nrepl is absent.
+    ;; An actual guest Var with the requested name always has priority.
+    (when (and (not var) (equal key "nrepl.middleware.print/print"))
+      (cond ((equal name "cider.nrepl.pprint/pr") (setf var :cider-pr))
+            ((member name '("cider.nrepl.pprint/clojure-pprint" "cider.nrepl.pprint/pprint")
+                     :test #'equal)
+             (setf var :cider-pprint))))
     (when (and name (not var))
       (respond request "status" (list error-key)
                error-key (format nil "Couldn't resolve var ~A" name)))
@@ -23,9 +30,60 @@
     (field request (concatenate 'string prefix key)
            (miriclj::read-var (concatenate 'string prefix "*" key "*")))))
 
+(defun request-printer (request)
+  (resolve-hook request "nrepl.middleware.print/print" "nrepl.middleware.print/error"))
+
+(defun cider-print (request value stream pretty)
+  ;; Keep lazy collections on the quota-aware stream. A soft margin breaks
+  ;; at element boundaries without looking ahead or printing elements twice.
+  (let* ((options (field request "nrepl.middleware.print/options"))
+         (options (if (or (null options) (hash-table-p options)) options
+                      (error "Expected a CIDER print options map.")))
+         (limit (and options (gethash "length" options)))
+         (level (and options (gethash "level" options)))
+         (margin (and pretty (or (and options (gethash "right-margin" options)) 72)))
+         (readably (miriclj::print-readably-p)))
+    (unless (and (or (null limit) (typep limit '(integer 0 *)))
+                 (or (null level) (typep level '(integer 0 *)))
+                 (or (null margin) (typep margin '(integer 1 *))))
+      (error "Invalid CIDER print length, level or right margin."))
+    (unless (or limit level margin)
+      (return-from cider-print (miriclj::write-clj-value value stream readably)))
+    (when margin (setf (output-column stream) 0))
+    (labels ((separate (depth)
+               (if (and margin (>= (output-column stream) (1- margin)))
+                   (progn (terpri stream)
+                          (loop repeat (min depth (floor margin 2)) do (write-char #\Space stream)))
+                   (write-char #\Space stream)))
+             (emit (item depth)
+               (cond
+                 ((not (or (miriclj::collection-p item) (miriclj::record-value-p item)))
+                  (miriclj::write-clj-value item stream readably))
+                 ((and level (>= depth level)) (write-char #\# stream))
+                 ((>= depth 128) (error "CIDER print nesting limit exceeded."))
+                 (t
+                  (let* ((record (miriclj::record-value-p item))
+                         (kind (if record :map (miriclj::collection-kind item))))
+                    (when record (format stream "#~A" (miriclj::language-class-name (class-of item))))
+                    (write-string (case kind (:map "{") (:set "#{") (:vector "[") (t "(")) stream)
+                    (loop for cursor = (miriclj::seq-value item) then (miriclj::seq-next cursor)
+                          while cursor for index from 0 do
+                      (when (plusp index) (separate (1+ depth)))
+                      (when (and limit (>= index limit)) (write-string "..." stream) (return))
+                      (let ((child (miriclj::seq-first cursor)))
+                        (if (eq kind :map)
+                            (progn (emit (miriclj::value-get child 0) (1+ depth))
+                                   (separate (1+ depth))
+                                   (emit (miriclj::value-get child 1) (1+ depth)))
+                            (emit child (1+ depth)))))
+                    (write-char (case kind ((:map :set) #\}) (:vector #\]) (t #\))) stream))))))
+      (emit value 0))))
+
 (defun print-to-stream (request value stream)
   (let ((default (miriclj::read-var "nrepl.middleware.print/*print-fn*")))
-    (cond (*print-function*
+    (cond ((member *print-function* '(:cider-pr :cider-pprint))
+           (cider-print request value stream (eq *print-function* :cider-pprint)))
+          (*print-function*
            (let ((options (field request "nrepl.middleware.print/options")))
              (miriclj::invoke-value-3 *print-function* value stream (and options (option-value options)))))
           (default (miriclj::invoke-value-2 default value stream))

@@ -6,6 +6,8 @@
   (let ((session (request-session request)))
     (miricl-threads:without-interrupts
       (setf (session-closed session) t)
+      (unsubscribe-session session)
+      (drop-trace-subscriptions nil session)
       (remhash (session-id session) (server-sessions (owner request)))
       (when (session-current session) (cancel-job (session-current session)))
       (mapc #'cancel-job (session-queue session)))
@@ -21,6 +23,8 @@
       (let ((server (peer-server peer)))
         (setf (peer-closed peer) t (peer-frames peer) nil
               (server-peers server) (delete peer (server-peers server))))
+      (unsubscribe-peer peer)
+      (drop-trace-subscriptions peer nil)
       (miricl-net:close-socket (peer-socket peer) :abort t)
       (mapc #'cancel-job (peer-jobs peer))
       (miricl-threads:signal-semaphore (peer-ready peer)))))
