@@ -52,6 +52,7 @@ export function patchLispMode(files, replaceChecked) {
       ['(defun delete-lisp-connection (connection)', '(defun delete-lisp-connection (connection)\n  (close-local-connection connection) (remove-and-change-connection connection))'],
       ['(defun compute-context-menu-items ()', '(defun compute-context-menu-items ()\n  (list (lem/context-menu:make-item :label "Clear eval results"\n         :callback (lambda (&rest args) (declare (ignore args))\n                     (uiop:symbol-call :lem-lisp-mode/eval :lisp-eval-clear)))))'],
       ['(defun compilation-finished (result)', '(defun compilation-finished (result) (local-compilation-finished result))'],
+      ['(define-command lisp-compile-region (start end)', '(define-command lisp-compile-region (start end) (:region)\n  (check-connection) (local-submit-region start end :compile-and-load))'],
       ['(define-command lisp-compile-and-load-file ()', '(define-command lisp-compile-and-load-file () ()\n  (unsupported-operation "file compilation; use compile-region or compile-defun"))'],
       ['(defun lisp-eval-async (form &optional cont (package (current-package)))', '(defun lisp-eval-async (form &optional cont (package (current-package)))\n  (local-lisp-eval-async form cont package))'],
       ['(defun read-package-name ()', `(defun read-package-name ()
@@ -62,6 +63,8 @@ export function patchLispMode(files, replaceChecked) {
      :test-function (lambda (string) (find-package string)) :history-symbol 'mh-lisp-package)))`],
       ['(define-command lisp-interrupt ()', '(define-command lisp-interrupt () () (local-interrupt))']
     ]) source = form(source, anchor, replacement);
+    source = replaceChecked(source, '            (interactive-eval string))))))',
+      '            (local-submit-region start end :eval string))))))', 'definition source region');
     source = replaceChecked(source,
       "  (setf (variable-value 'completion-spec)\n        (make-completion-spec 'completion-symbol-async :async t))",
       "  ;; Local lexical completion is a separate service capability.\n  (setf (variable-value 'completion-spec) nil)", 'local Lisp completion');
@@ -117,6 +120,8 @@ export function patchLispMode(files, replaceChecked) {
   });
   patch('ext/eval', source => {
     source = form(source, '(defun eval-region (start end)', '(defun eval-region (start end) (local-eval-region start end))');
+    source = form(source, '(define-command lisp-eval-region (start end)',
+      '(define-command lisp-eval-region (start end) (:region)\n  (check-connection) (lem-lisp-mode/internal::local-submit-region start end :eval))');
     source = form(source, '(defun compute-context-menu-items ()', `(defun compute-context-menu-items ()
   (list (lem/context-menu:make-item :label "Clear eval results"
          :callback (lambda (&rest args) (declare (ignore args)) (lisp-eval-clear)))))`);

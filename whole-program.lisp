@@ -1045,17 +1045,9 @@ With STRIP NIL, retain every definition and compact only the representation."
              (list 'lambda nil (list 'funcall (list 'load-hir-code (list 'quote wire)))))
            (hir-code-to-unit-checked payload))))
     (:native
-     (unless (= (length initializer) 5) (error "Invalid native initializer."))
-     (let ((function (gensym "NATIVE-INITIALIZER-")))
-       (compile-to-hir
-         (list 'lambda nil
-           (list 'let (list (list function
-             (list 'miricl::%%compile 17 (list 'quote (svref initializer 1))
-                   (list 'quote (svref initializer 2)) nil)))
-             (if (svref initializer 3)
-                 (list 'funcall (list 'miricl::%%compile 34 function
-                         (list 'quote (svref initializer 3)) (svref initializer 4)))
-                 (list 'funcall function)))))))
+     (miricl::%check-native-initializer initializer)
+     (compile-to-hir
+       (list 'lambda nil (list 'miricl::%execute-fasl-initializer (list 'quote initializer)))))
     (otherwise (error "Unknown compiled initializer kind."))))
 
 (defun file-installed-child (hir)
@@ -1163,10 +1155,10 @@ With STRIP NIL, retain every definition and compact only the representation."
               (funcall
                 (or (and (eq :hir (svref form 0)) (compiler-primitive 21 nil)
                          (constant-initializer-function hir))
-                    (multiple-value-bind (bytes literals) (emit-native-module-checked hir nil)
+                    (multiple-value-bind (bytes literals debug) (emit-native-module-checked hir nil)
                       (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
                         (unless native (error "This host cannot execute native bundle initializers."))
-                        function))))))))
+                        (if debug (compiler-primitive 34 function debug 0) function)))))))))
       ;; A LOAD-TIME-VALUE can create objects that cannot be dumped,
       ;; including closures or instances containing functions. Retain its
       ;; creation recipe instead of imposing MAKE-LOAD-FORM on the result.

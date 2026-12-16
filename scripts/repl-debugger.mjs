@@ -1,11 +1,21 @@
 // Debugger dialog shared by the REPLs.
-export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, onFrame}) {
+export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, onFrame, diagnosticUI, editor}) {
   let debuggerState;
   const debuggerSessions = new Map();
   const debuggerPane = document.getElementById('debugger');
   const debugFrame = document.getElementById('debug-frame');
   const debugThreads = document.getElementById('debug-threads');
   const debugViews = new Map();
+  const condition = document.getElementById('debug-condition'), stack = document.getElementById('debug-stack');
+  const stackDetails = document.getElementById('debug-stack-details');
+  const frameSite = document.createElement('pre'), allFrames = document.createElement('details');
+  if (diagnosticUI) {
+    frameSite.id = 'debug-frame-site'; frameSite.hidden = true;
+    document.getElementById('debug-form').after(frameSite);
+    const title = document.createElement('summary'); title.textContent = 'All miricl frames';
+    allFrames.id = 'debug-all-frames'; allFrames.hidden = true;
+    allFrames.append(title, document.createElement('pre')); stackDetails.after(allFrames);
+  }
 
   function debugView(sessionId = debuggerState?.sessionId) {
     if (!debugViews.has(sessionId)) debugViews.set(sessionId, {history: [], expression: '', arguments: ''});
@@ -13,16 +23,20 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
   }
   function saveDebugView() {
     if (!debuggerState) return;
-    Object.assign(debugView(), {frame: debugFrame.value,
+    Object.assign(debugView(), {frame: debugFrame.value, stack: stackDetails.open, all: allFrames.open,
       expression: document.getElementById('debug-expression').value,
       arguments: document.getElementById('debug-arguments').value});
   }
   function showDebugFrame() {
-    const frame = debuggerState?.frames.find(frame => frame.id === Number(debugFrame.value));
+    const frame = debuggerState?.frames.find(frame => frame.inspectable && frame.id === Number(debugFrame.value));
     onFrame?.(frame);
     document.getElementById('debug-form').textContent = frame?.form ?? '';
     document.getElementById('debug-locals').textContent = frame
       ? frame.locals.map(({name, value}) => `  ${name} = ${value}`).join('\n') : '';
+    if (diagnosticUI) {
+      if (!frame) frameSite.replaceChildren();
+      frameSite.hidden = !frame || !diagnosticUI.render(frameSite, debuggerState.diagnostic, {editor, frame});
+    }
     if (debuggerState) debugView().frame = debugFrame.value;
   }
   function showDebugHistory() {
@@ -78,6 +92,12 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
     debuggerPane.hidden = !state;
     if (!state) {
       debugThreads.replaceChildren();
+      condition.replaceChildren(); stack.replaceChildren(); frameSite.replaceChildren();
+      allFrames.lastElementChild?.replaceChildren();
+      debugFrame.replaceChildren();
+      for (const id of ['debug-form', 'debug-locals', 'debug-restarts', 'debug-result', 'debug-command-error'])
+        document.getElementById(id).replaceChildren();
+      document.getElementById('debug-expression').value = document.getElementById('debug-arguments').value = '';
       if (debuggerPane.open) debuggerPane.close();
       if (wasPaused) onStatus(isBusy() ? 'Running…' : 'Ready');
       return;
@@ -104,8 +124,20 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
       return button;
     }));
     document.getElementById('debug-panel').setAttribute('aria-labelledby', `debug-thread-${state.threadId}`);
-    document.getElementById('debug-condition').textContent = `${state.condition.type}: ${state.condition.message}`;
-    document.getElementById('debug-stack').textContent = state.backtrace;
+    allFrames.lastElementChild?.replaceChildren();
+    if (diagnosticUI && state.diagnostic) {
+      condition.className = 'diagnostic';
+      diagnosticUI.render(condition, state.diagnostic, {editor});
+      stackDetails.open = !!view.stack;
+      stackDetails.hidden = !diagnosticUI.render(stack, state.diagnostic, {editor, details: true, backtrace: state.backtrace});
+      allFrames.hidden = state.diagnostic.language !== 'clojure' || !state.diagnostic.frames?.length;
+      allFrames.open = !!view.all;
+      if (!allFrames.hidden) diagnosticUI.render(allFrames.lastElementChild, state.diagnostic, {editor, details: 'all'});
+    } else {
+      condition.className = '';
+      condition.textContent = `${state.condition.type}: ${state.condition.message}`;
+      stack.textContent = state.backtrace; stackDetails.hidden = false; allFrames.hidden = true;
+    }
     const inspectable = state.frames.filter(frame => frame.inspectable);
     debugFrame.replaceChildren(...inspectable.map(({id, name}) => {
       const option = document.createElement('option');
@@ -125,7 +157,7 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
     document.getElementById('debug-restarts').replaceChildren(...state.restarts.map(({id, name, description}) => {
       const button = document.createElement('button');
       button.textContent = `${String(id).padStart(2, ' ')}: ${name} — ${description}`;
-      button.onclick = () => debugCommand({op: 'restart', frame: id, source: document.getElementById('debug-arguments').value,
+      button.onclick = () => state === debuggerState && debugCommand({op: 'restart', frame: id, source: document.getElementById('debug-arguments').value,
         ...(preferredLanguage && debugFrame.value !== '' ? {frameId: Number(debugFrame.value)} : {})});
       return button;
     }));

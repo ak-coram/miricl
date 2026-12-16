@@ -75,27 +75,93 @@
   (let ((var (find-var (resolve-qualified name))))
     (when (and var (clj-var-macro-p var)) var)))
 
+(defun check-hook-result (result invocation)
+  ;; A custom frontend hook hands syntax directly to lowering, bypassing
+  ;; VALUE-FORM. Check it before examining an operator or traversing a spine.
+  (let ((remaining 65536) (*diagnostic-kind* :macro-result))
+    (labels ((invalid (detail)
+               (compile-error-at invocation "Invalid expansion hook result. ~A" detail))
+             (visit (node depth)
+               (when (or (> depth 128) (minusp (decf remaining)))
+                 (invalid "Code exceeds form size or nesting limit"))
+               (unless (and (form-p node) (stringp (form-file node))
+                            (typep (form-line node) '(integer 1 *))
+                            (typep (form-column node) '(integer 1 *))
+                            (or (not (or (form-start node) (form-end node)))
+                                (and (typep (form-start node) '(unsigned-byte 30))
+                                     (typep (form-end node) '(unsigned-byte 30))
+                                     (<= (form-start node) (form-end node))
+                                     (or (not *diagnostic-reader*)
+                                         (not (eq (source-reader-stamp *diagnostic-reader*) (form-stamp node)))
+                                         (let ((base (source-reader-base *diagnostic-reader*)))
+                                           (<= base (form-start node) (form-end node)
+                                               (+ base (length (source-reader-text *diagnostic-reader*))))))))
+                            (or (not (form-meta node)) (map-value-p (form-meta node))))
+                 (invalid "Expected a Clojure form"))
+               (let ((items (form-value node)))
+                 (case (form-kind node)
+                   ((:symbol :keyword)
+                    (unless (and (stringp items) (plusp (length items))) (invalid "Expected a name")))
+                   (:literal nil)
+                   ((:list :map :vector :set :js-array :js-object)
+                    (let ((odd nil))
+                      (loop while (consp items) do
+                        (setf odd (not odd))
+                        (visit (pop items) (1+ depth)))
+                      (when items (invalid "Expected a proper list of forms"))
+                      (when (and odd (member (form-kind node) '(:map :js-object)))
+                        (invalid "Missing value for the last key"))))
+                   (t (invalid "Unknown syntax kind"))))))
+      (visit result 0)))
+  result)
+
+(defun begin-expansion (op source kind)
+  (car (push (expansion-step op source kind) *diagnostic-steps*)))
+
+(defun finish-expansion (step output)
+  (setf (expansion-step-status step) :expanded
+        (expansion-step-output step) output))
+
+(defun invoke-language-macro (var form lexical-names)
+  (let* ((environment (make-data :map (loop for name in
+                                           (remove-duplicates lexical-names :test #'equal :from-end t)
+                                           append (list (%name :symbol name) t))))
+         (function (var-value var))
+         (origins (make-hash-table :test 'eq))
+         (whole (let ((*argument-origins* origins)) (quoted-value form)))
+         (operands (let ((*argument-origins* origins)) (mapcar #'quoted-value (rest (form-value form)))))
+         (result (let ((*expanding-macro* function))
+                   (apply #'invoke-value function whole environment operands))))
+    (setf (expansion-step-status (first *diagnostic-steps*)) :invalid-result)
+    (value-form result form origins)))
+
 (defun expand-language-once (form lexical-names)
   (let ((op (operator-name form)))
-    (cond
-      ((or (null op) (member op lexical-names :test #'equal)) form)
-      (t (let* ((other (if *expand-hook* (funcall *expand-hook* form lexical-names) form))
-                (var (and (eq form other) (language-macro-var op))))
-           (check-var-access var form)
-           (cond ((and var (stringp (clj-var-macro-p var)))
-                  ;; A bootstrap macro changes only its operator. Keep each
-                  ;; operand's original source position for lowering/debugging.
-                  (derived-form form :list
-                    (cons (derived-form (car (form-value form)) :symbol (clj-var-macro-p var))
-                          (cdr (form-value form))) (form-meta form)))
-                 (var
-                  (let ((environment (make-data :map (loop for name in
-                                                    (remove-duplicates lexical-names :test #'equal :from-end t)
-                                                    append (list (%name :symbol name) t)))))
-                    (value-form (apply #'invoke-value (var-value var) (quoted-value form)
-                                    environment (mapcar #'quoted-value (rest (form-value form))))
-                                form)))
-                 (t other)))))))
+    (when (or (null op) (member op lexical-names :test #'equal))
+      (return-from expand-language-once form))
+    (when *expand-hook*
+      (let* ((*diagnostic-phase* :macroexpansion) (*diagnostic-form* form)
+             (step (begin-expansion op form :hook))
+             (other (funcall *expand-hook* form lexical-names)))
+        ;; A hook can mutate the input and return that same object.
+        (setf (expansion-step-status step) :invalid-result)
+        (check-hook-result other form)
+        (if (eq other form)
+            (pop *diagnostic-steps*)
+            (return-from expand-language-once (finish-expansion step other)))))
+    (let ((var (language-macro-var op)))
+      (unless var (return-from expand-language-once form))
+      (check-var-access var (first (form-value form)))
+      (let* ((*diagnostic-phase* :macroexpansion) (*diagnostic-form* form)
+             (step (begin-expansion op form :macro))
+             (bootstrap (clj-var-macro-p var)))
+        (finish-expansion step
+          (if (stringp bootstrap)
+              ;; Only the operator is generated. Keep operand occurrences.
+              (derived-form form :list
+                (cons (derived-form (car (form-value form)) :symbol bootstrap)
+                      (cdr (form-value form))) (form-meta form))
+              (invoke-language-macro var form lexical-names)))))))
 
 (defun expand-value-once (value)
   ;; Only the operator is inspected unless a macro actually consumes the
@@ -105,10 +171,17 @@
            (var (and (named-value-p op) (eq :symbol (named-value-kind op))
                      (language-macro-var (named-value-text op)))))
       (when var
-        (return-from expand-value-once
-          (if (stringp (clj-var-macro-p var))
-              (cons-value (%name :symbol (clj-var-macro-p var)) (seq-tail cursor))
-              (apply-values (var-value var) value nil (seq-tail cursor)))))))
+        (let* ((*diagnostic-phase* :macroexpansion)
+               (step (begin-expansion (named-value-text op) nil :macro))
+               (result
+                 (if (stringp (clj-var-macro-p var))
+                     (cons-value (%name :symbol (clj-var-macro-p var)) (seq-tail cursor))
+                     (let ((*expanding-macro* (var-value var)))
+                       (apply-values *expanding-macro* value nil (seq-tail cursor))))))
+          ;; A computed expansion can be a lazy sequence. Do not read it
+          ;; here, even to capture an expansion preview.
+          (finish-expansion step nil)
+          (return-from expand-value-once result)))))
   value)
 
 (defun expand-code-value (value once)
@@ -116,18 +189,25 @@
     (loop repeat 64 for current = value then next
           for next = (expand-value-once current)
           when (or once (eq current next)) return next
-          finally (raise-clj :compile "Macro expansion limit exceeded"))))
+          finally (let ((*diagnostic-kind* :macro-limit) (*diagnostic-phase* :macroexpansion))
+                    (raise-clj :compile "Macro expansion limit exceeded")))))
 
-(defcore "macroexpand-1" (1 1) (value) (expand-code-value value t))
-(defcore "macroexpand" (1 1) (value) (expand-code-value value nil))
+(defun macroexpand-value (value once)
+  (let ((*diagnostic-steps* *diagnostic-steps*) (*diagnostic-operation* :macroexpand))
+    (expand-code-value value once)))
+
+(defcore "macroexpand-1" (1 1) (value) (macroexpand-value value t))
+(defcore "macroexpand" (1 1) (value) (macroexpand-value value nil))
 
 (defun language-expand (form lexical-names)
   (loop repeat 64 for current = form then next
         for next = (expand-language-once current lexical-names)
         when (eq current next) return current
         do (when (minusp (decf *macro-expansions-left*))
-             (compile-error-at form "Macro expansion work limit exceeded"))
-        finally (compile-error-at form "Macro expansion limit exceeded")))
+             (let ((*diagnostic-kind* :macro-limit) (*diagnostic-phase* :macroexpansion))
+               (compile-error-at form "Macro expansion work limit exceeded")))
+        finally (let ((*diagnostic-kind* :macro-limit) (*diagnostic-phase* :macroexpansion))
+                  (compile-error-at form "Macro expansion limit exceeded"))))
 
 (defun macro-parameters (params)
   (unless (eq (form-kind params) :vector) (compile-error-at params "Expected macro parameter vector"))

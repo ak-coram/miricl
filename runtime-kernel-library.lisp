@@ -179,23 +179,24 @@ result in bit 4. Bounds and callable definitions are validated before entry."
       (error 'type-error :datum object :expected-type (list 'integer 0 limit)))))
 
 (defun check-keyword-pairs (arguments allowed allow)
-  "Validate a proper argument spine, honoring the first allowance pair."
+  "Return NIL on success, otherwise (missing-value-p . offending-name)."
   (declare (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr symbolp eq))
+           (inline checked-path-car checked-path-cdr symbolp eq cons))
   (values (block done
-    (let ((scan arguments) (seen nil) (unknown nil))
+    (let ((scan arguments) (seen nil) (unknown nil) (offender nil))
       (tagbody next
         (if scan nil (go finish))
         (let* ((key (checked-path-car scan)) (tail (checked-path-cdr scan)))
-          (if tail nil (error 'program-error))
-          (if (symbolp key) nil (error 'program-error))
+          (if tail nil (return-from done (cons t key)))
+          (if (symbolp key) nil (return-from done (cons nil key)))
           (if (eq key :allow-other-keys)
               (if seen nil
                   (progn (setq seen t) (if allow nil (setq allow (checked-path-car tail)))))
               (if allow nil
                   (let ((names allowed))
                     (tagbody search
-                      (if names nil (progn (setq unknown t) (go found)))
+                      (if names nil
+                          (progn (if unknown nil (setq unknown t offender key)) (go found)))
                       (if (eq key (checked-path-car names)) (go found))
                       (setq names (checked-path-cdr names))
                       (go search)
@@ -203,8 +204,8 @@ result in bit 4. Bounds and callable definitions are validated before entry."
           (setq scan (checked-path-cdr tail)))
         (go next)
        finish
-        (if allow nil (if unknown (error 'program-error)))
-        (return-from done nil))))))
+        ;; A later :ALLOW-OTHER-KEYS may authorize earlier unknown keys.
+        (return-from done (if allow nil (if unknown (cons nil offender)))))))))
 
 (defun list-cursor-buffer (cursor count)
   "Record exactly COUNT successive cursors, sharing their original cons cells."
@@ -243,9 +244,9 @@ result in bit 4. Bounds and callable definitions are validated before entry."
       (go next)))))
 
 (defun check-generic-arguments (parameters arguments)
-  "Check required/optional counts; REST or KEY permits additional arguments."
+  "Return counts for an invalid call. REST or KEY permits extra arguments."
   (declare (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr eq length 1+ < >))
+           (inline checked-path-car checked-path-cdr eq length 1+ < > list))
   (values (block done
     (let ((minimum 0) (maximum 0) (optional nil) (unbounded nil) (count (packet-length arguments)))
       (declare (type (integer 0 #x7fffffff) minimum maximum count))
@@ -262,9 +263,9 @@ result in bit 4. Bounds and callable definitions are validated before entry."
         (setq parameters (checked-path-cdr parameters))
         (go next)
        check
-        (if (< count minimum) (error 'program-error))
-        (if unbounded nil (if (> count maximum) (error 'program-error)))
-        (return-from done nil))))))
+        (if unbounded (setq maximum #x7fffffff))
+        (if (< count minimum) nil (if (> count maximum) nil (return-from done nil)))
+        (return-from done (list count minimum maximum)))))))
 
 (defun copy-proper-list (items)
   "Copy a private proper spine, sharing its elements and checking dotted tails."
@@ -1595,27 +1596,30 @@ uses this worker for physical storage beyond a vector's fill pointer."
         (if (eq (packet-ref packet index) key) (return-from found (+ index 1)))
         (setq index (the (integer 0 #x7fffffff) (+ index 2))) (go next))))))
 (defun check-packet-keywords (packet start allowed allow)
+  "As CHECK-KEYWORD-PAIRS, using checked packet positions after defaults."
   (declare (type (integer 0 #x7fffffff) start) (optimize (safety 0) (debug 0))
-           (inline < + eq symbolp checked-path-car checked-path-cdr))
-  (values (let ((count (packet-length packet)) (index start) (seen nil) (unknown nil))
+           (inline < + eq symbolp cons checked-path-car checked-path-cdr))
+  (values (block checked
+    (let ((count (packet-length packet)) (index start) (seen nil) (unknown nil) (offender nil))
     (declare (type (integer 0 #x7fffffff) count index))
     (tagbody next
       (if (< index count) nil (go done))
-      (if (< (+ index 1) count) nil (error 'program-error))
       (let ((key (packet-ref packet index)))
-        (if (symbolp key) nil (error 'program-error))
+        (if (< (+ index 1) count) nil (return-from checked (cons t key)))
+        (if (symbolp key) nil (return-from checked (cons nil key)))
         (if (eq key :allow-other-keys)
             (if seen nil (progn (setq seen t) (if allow nil (setq allow (packet-ref packet (+ index 1))))))
             (if allow nil
                 (let ((names allowed))
                   (tagbody search
-                    (if names nil (progn (setq unknown t) (go found)))
+                    (if names nil
+                        (progn (if unknown nil (setq unknown t offender key)) (go found)))
                     (if (eq key (checked-path-car names)) (go found))
                     (setq names (checked-path-cdr names)) (go search)
                    found)))))
       (setq index (the (integer 0 #x7fffffff) (+ index 2))) (go next)
-     done
-      (if allow nil (if unknown (error 'program-error)))) nil)))
+     done)
+    (if allow nil (if unknown (cons nil offender)))))))
 
 (defun argument-value (arguments index)
   (declare (type (integer 0 #x7fffffff) index) (optimize (safety 0) (debug 0))
@@ -1743,11 +1747,16 @@ signal a condition before a private binder can traverse unchecked input."
   (values (let ((count (list-length items)))
     (if count count (error 'type-error :datum items :expected-type (list 'satisfies 'list-length))))))
 
+(defun validate-apply-tail (tail)
+  "The kernel adapter checks the same spine without calling user code."
+  (proper-list-count tail)
+  tail)
+
 (defun splice-call-arguments (arguments proper-tail-p)
   "Copy a private nonempty argument spine onto its last object.
 PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
   (declare (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr cons rplacd proper-list-count))
+           (inline checked-path-car checked-path-cdr cons rplacd))
   (values (block done
     (let ((scan arguments) (head nil) (tail nil))
       (tagbody next
@@ -1758,7 +1767,7 @@ PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
         (go next)
        last
         (let ((remaining (checked-path-car scan)))
-          (when proper-tail-p (proper-list-count remaining))
+          (when proper-tail-p (validate-apply-tail remaining))
           (if tail (progn (rplacd (the cons tail) remaining) (return-from done head))
               (return-from done remaining))))))))
 (defun list-star-value (arguments)
@@ -1827,19 +1836,23 @@ PROPER-TAIL-P retains APPLY's final-list boundary; LIST* accepts any tail."
         (setq phase (not phase))
         (go next))))))
 (defun array-subscript-value (array subscripts query)
+  ;; A valid index is an integer. On a bad coordinate return the observed
+  ;; axis, value and bound to the condition constructor without walking the
+  ;; array or the user argument list a second time. NIL axis means rank.
   (declare (type array array) (optimize (safety 0) (debug 0))
            (inline checked-path-car checked-path-cdr = < >= + * 1+ list))
   (values (block done
     (let ((rank (array-rank array)) (axis 0) (index 0) (outside nil))
       (declare (type (integer 0 255) rank axis) (type (integer 0 #x7fffffff) index))
-      (if (= rank (length subscripts)) nil (error 'program-error))
+      (let ((count (length subscripts)))
+        (if (= rank count) nil (return-from done (list nil count rank))))
       (tagbody next
         (if (= axis rank) (return-from done (if outside -1 index)))
         (let ((dimension (array-dimension array axis)) (value (checked-path-car subscripts)))
-          (if (integerp value) nil (error 'type-error :datum value :expected-type 'integer))
+          (if (integerp value) nil (return-from done (list axis value nil)))
           (if (if (< value 0) t (>= value dimension))
               (progn (setq outside t)
-                (if query nil (error 'type-error :datum value :expected-type (list 'integer 0 (list dimension)))))
+                (if query nil (return-from done (list axis value dimension))))
               (if outside nil (setq index (the (integer 0 #x7fffffff) (+ (* index dimension) value))))))
         (setq subscripts (checked-path-cdr subscripts) axis (the (integer 0 255) (1+ axis)))
         (go next))))))

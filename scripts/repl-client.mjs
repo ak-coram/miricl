@@ -1,8 +1,10 @@
 // The HTML builder embeds this module and its dependencies in the page.
 import {config} from './repl-examples.mjs';
 import {createReplDebugger} from './repl-debugger.mjs';
+import {diagnosticUI} from './repl-diagnostics.mjs';
 
 config.createDebugger = createReplDebugger;
+config.diagnosticUI = diagnosticUI;
 config.createWorker = () => {
   const url = URL.createObjectURL(new Blob([document.getElementById('miricl-worker').textContent], {type: 'text/javascript'}));
   const running = new Worker(url);

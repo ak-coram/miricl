@@ -1,4 +1,4 @@
-;;;; Interpreter debugging. Native code carries no debugger instrumentation.
+;;;; Interpreter debugging and live HIR inspection.
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
@@ -85,6 +85,17 @@
     #@(block (global.set $debug-frames (local.get $saved)) (global.set $debug-evaluating (local.get $enabled)))))
 
 (define-runtime-function $eval (($form :nullable-object) ($env :nullable-object)) (:nullable-object)
+  ;; Only a reader occurrence establishes dynamic state. Ordinary library
+  ;; forms and tail calls retain the small evaluator entry.
+  #@(if (i32.and (ref.test (ref $cons) (local.get $form))
+                 (i32.eqz (ref.is_null (global.get $diagnostic-input))))
+    (then (if (struct.get $cons $hash (ref.cast (ref $cons) (local.get $form)))
+      (then (return_call $diagnostic-run
+        (call $diagnostic-index (local.get $form) (ref.null eq) (i32.const 0))
+        (local.get $form) (local.get $env) (i32.const 0))))))
+  #@(return_call $eval-entry (local.get $form) (local.get $env)))
+
+(define-runtime-function $eval-entry (($form :nullable-object) ($env :nullable-object)) (:nullable-object)
   #@(if (global.get $debug-evaluating)
     (then (return_call $debug-eval (local.get $form) (local.get $env))))
   #@(return_call $eval0 (local.get $form) (local.get $env)))
@@ -171,6 +182,8 @@
   #@(local.set $op (call $natural-count (call $car (local.get $args))))
   #@(local.set $a (call $car (call $cdr (local.get $args))))
   #@(local.set $b (call $car (call $cdr (call $cdr (local.get $args)))))
+  #@(if (i32.ge_u (local.get $op) (i32.const 14))
+    (then (return_call $diagnostic-operation (local.get $op) (local.get $a) (local.get $b))))
   #@(if (i32.eqz (local.get $op)) (then (return (call $copy-spine (global.get $debug-frames) (i32.const 0)))))
   #@(if (i32.eq (local.get $op) (i32.const 3))
     (then (return_call $debug-stack-string)))
@@ -194,7 +207,7 @@
       (if (ref.is_null (table.get $debug-terminal-services (i32.const 0))) (then ,(wat-fail :unsupported)))
       (return (call_indirect $debug-terminal-services (type $debug-terminal-service-type)
         (i32.sub (local.get $op) (i32.const 12)) (local.get $a) (i32.const 0)))))
-  #@(if (i32.eqz (call $member-eq (local.get $a) (global.get $debug-frames))) (then ,(wat-fail :control-error)))
+  #@(if (i32.eqz (call $member-eq (local.get $a) (global.get $debug-frames))) (then ,(wat-fail :control-error :expired-frame)))
   #@(local.set $frame-data (call $vector-data (local.get $a)))
   #@(if (i32.lt_u (call $vector-length (local.get $frame-data)) (i32.const 6)) (then ,(wat-fail :malformed-form)))
   #@(if (i32.and (i32.eq (local.get $op) (i32.const 1)) (i32.gt_u (call $vector-length (local.get $frame-data)) (i32.const 6)))
@@ -234,7 +247,7 @@
   #@(ref.null eq))
 
 (define-runtime-section source-debugger-runtime-wat ()
-  ($debug-declarations) ($debug-closure-body) ($debug-body) ($eval) ($debug-eval))
+  ($debug-declarations) ($debug-closure-body) ($debug-body) ($eval) ($eval-entry) ($debug-eval))
 
 (define-runtime-section debugger-runtime-wat ()
   #@(type $debug-terminal-service-type (func (param i32 (ref null eq)) (result (ref null eq))))

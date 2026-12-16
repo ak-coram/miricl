@@ -4,6 +4,25 @@
 
 (with-interpreter (vm :fuel 5000000000 :native-service t)
   (evaluate-string vm "(setq miricl-compiler:*compile-evaluations* nil miricl-compiler::*compiler-state* :interpreted)")
+  ;; Binary requests carry Lisp objects without a source spelling. An error
+  ;; must not overwrite earlier output or the detached warning packet.
+  (let ((warning nil) (failure nil))
+    (assert (equal "before"
+              (with-output-to-string (*standard-output*)
+                (handler-bind ((interpreter-warning
+                                (lambda (c)
+                                  (setq warning (interpreter-warning-diagnostic c))
+                                  (muffle-warning c))))
+                  (handler-case (evaluate vm '(progn (write-string "before") (warn "first") (+ 1 "two")))
+                    (interpreter-error (c) (setq failure (interpreter-error-diagnostic c))))))))
+    (assert (and (eq (getf warning :severity) :warning) (equal (getf warning :message) "first")))
+    (assert (and (eq (getf failure :language) :common-lisp) (eq (getf failure :kind) :type-error)
+                 (equal (getf failure :expected) "NUMBER") (equal (getf failure :actual) "\"two\"")
+                 (not (getf failure :primary)))))
+  (assert (handler-case (progn (evaluate vm 'missing-host-value) nil)
+            (interpreter-unbound-variable (c)
+              (and (eq 'missing-host-value (cell-error-name c))
+                   (eq :unbound-variable (getf (interpreter-error-diagnostic c) :kind))))))
   (assert (equal '(42 43)
     (evaluate-string vm
       "(let ((function (miricl-compiler:compile-native '(lambda (x) (values (+ x 2) (+ x 3))))))

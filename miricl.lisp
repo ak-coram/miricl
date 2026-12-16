@@ -4,6 +4,7 @@
 (define-condition interpreter-error (error)
   ((code :initarg :code :reader interpreter-error-code)
    (message :initarg :message :reader interpreter-error-message)
+   (diagnostic :initarg :diagnostic :initform nil :reader interpreter-error-diagnostic)
    (backtrace :initarg :backtrace :initform "" :reader interpreter-error-backtrace))
   (:report (lambda (condition stream)
              (write-string (interpreter-error-message condition) stream)
@@ -14,7 +15,8 @@
 (define-condition interpreter-package-error (interpreter-error) ())
 (define-condition interpreter-unbound-variable (interpreter-error unbound-variable) ())
 (define-condition interpreter-warning (warning)
-  ((message :initarg :message :reader interpreter-warning-message))
+  ((message :initarg :message :reader interpreter-warning-message)
+   (diagnostic :initarg :diagnostic :initform nil :reader interpreter-warning-diagnostic))
   (:report (lambda (condition stream) (write-string (interpreter-warning-message condition) stream))))
 
 (defstruct (guest-function (:constructor %guest-function (owner id))) owner id)
@@ -574,6 +576,18 @@ COMPILER NIL writes the smaller interpreter-only image."
             (progn (wt::wasmtime-global-get (interpreter-context interpreter) global raw)
                    (wt:read-value raw)))))))
 
+(defun host-diagnostic (value)
+  ;; Decode only the bounded record supplied by the guest. Map known keys
+  ;; without interning arbitrary user names or retaining guest handles.
+  (cond ((consp value) (mapcar #'host-diagnostic value))
+        ((guest-symbol-p value)
+         (let* ((name (guest-symbol-name value))
+                (package (guest-symbol-package value))
+                (owner (and package (guest-package-name package))))
+           (or (and (equal owner "KEYWORD") (find-symbol name :keyword))
+               (and (equal owner "COMMON-LISP") (equal name "T") t) name)))
+        (t value)))
+
 (defun guest-request (interpreter operation form &rest arguments)
   (unless (interpreter-context interpreter) (error "Interpreter is closed."))
   (let ((context (interpreter-context interpreter)) (instance (interpreter-instance interpreter))
@@ -593,6 +607,7 @@ COMPILER NIL writes the smaller interpreter-only image."
                   (wt:wasm-trap (condition)
                     (let* ((code (guest-status interpreter))
                            (backtrace "")
+                           (diagnostic nil)
                            (message (if (and (< 0 code) (< code (length *guest-errors*)))
                                         (aref *guest-errors* code) (princ-to-string condition))))
                       ;; Wasm traps bypass guest returns; unwind all dynamic bindings.
@@ -607,13 +622,17 @@ COMPILER NIL writes the smaller interpreter-only image."
                           (let ((size (wt:instance-call context instance "format-backtrace")))
                             (cffi:foreign-string-to-lisp (wt:wasmtime-memory-data context memory)
                               :count size :encoding :utf-8))) "")))
+                      (when (and (plusp code) (equal operation "evaluate"))
+                        (setf diagnostic (ignore-errors
+                           (host-diagnostic (guest-request interpreter "condition-diagnostic" nil)))))
                       (when (= code (runtime-error-code :unbound-variable))
                         (let ((id (wt:instance-call context instance "unbound-symbol")))
                           (error 'interpreter-unbound-variable :code code :message message :backtrace backtrace
+                            :diagnostic diagnostic
                             :name (or (gethash id (interpreter-symbol-names interpreter))
                                       (guest-request interpreter "unbound-variable-name" nil)))))
                       (error (if (member code '(12 13)) 'interpreter-package-error 'interpreter-error)
-                        :code code :message message :backtrace backtrace))))))
+                        :code code :message message :backtrace backtrace :diagnostic diagnostic))))))
           ;; Guest serialization can grow memory; reacquire its base pointer.
           (let ((output (make-array length :element-type '(unsigned-byte 8)))
                 (data (wt:wasmtime-memory-data context memory)))
@@ -624,8 +643,8 @@ COMPILER NIL writes the smaller interpreter-only image."
   "Evaluate FORM in WASM and return its multiple values as host representations."
   (unwind-protect (guest-request interpreter "evaluate" form)
     (write-string (guest-request interpreter "output" nil))
-    (dolist (message (guest-request interpreter "warnings" nil))
-      (warn 'interpreter-warning :message message))))
+    (dolist (warning (guest-request interpreter "warnings" nil))
+      (warn 'interpreter-warning :message (car warning) :diagnostic (host-diagnostic (cdr warning))))))
 
 (defun repl (&key (input *standard-input*) (output *standard-output*) interpreter)
   "Read host CL forms and evaluate them in WASM until EOF or :QUIT."

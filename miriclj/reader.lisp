@@ -1,22 +1,29 @@
 (in-package #:miriclj)
 
-(defstruct form kind value meta file line column)
+(defstruct form kind value meta file line column stamp start end generated-p)
 (defstruct (js-literal-code (:constructor js-literal-code (kind children))) kind children)
 (defstruct (source-reader (:constructor make-source-reader (text &optional (file "<repl>") (mode :code) options)))
-  text file mode options (index 0) (line 1) (column 1) (depth 0) anonymous-p)
+  text file mode options (stamp (list nil)) revision (base 0)
+  (index 0) (line 1) (column 1) (depth 0) anonymous-p)
 
-(defvar *debug-source-text* nil)
-(defvar *debug-source-ranges* nil)
+(defvar *argument-origins* nil)
+(defvar *reader-opener* nil)
+
+(defun form-range (form)
+  "Describe the decoded, half-open range of a form returned by READ-FORM."
+  (check-type form form)
+  (when (and (form-start form) (form-end form))
+    (list :source (copy-seq (form-file form)) :line (form-line form) :column (form-column form)
+          :start (form-start form) :end (form-end form))))
 
 (defun derived-form (origin kind value &optional meta)
-  (let ((form (make-form :kind kind :value value :meta meta :file (form-file origin)
-                         :line (form-line origin) :column (form-column origin))))
-    ;; Generated forms inherit the range of the source macro call, just as
-    ;; they inherit its file and coordinates. Existing operands keep theirs.
-    (when *debug-source-ranges*
-      (let ((range (gethash origin *debug-source-ranges*)))
-        (when range (setf (gethash form *debug-source-ranges*) range))))
-    form))
+  ;; A syntax node carries offsets and an identity without retaining the
+  ;; input text. Reader origins are open until NEXT-READER-FORM accepts a
+  ;; node. Forms derived later inherit the written invocation's range.
+  (make-form :kind kind :value value :meta meta :file (form-file origin)
+             :line (form-line origin) :column (form-column origin)
+             :stamp (form-stamp origin) :start (form-start origin) :end (form-end origin)
+             :generated-p (and (form-end origin) t)))
 
 (defun quoted-value (form)
   (let ((value (form-value form)))
@@ -26,16 +33,33 @@
                     (:keyword (keyword-value value))
                     ((:js-array :js-object) (js-literal-code (form-kind form) (mapcar #'quoted-value value)))
                     (t (make-data (form-kind form) (mapcar #'quoted-value value))))))
-      (if (form-meta form) (with-value-meta result (form-meta form)) result))))
+      (when (form-meta form) (setf result (with-value-meta result (form-meta form))))
+      ;; Only freshly allocated, immutable syntax values identify a unique
+      ;; input occurrence. In particular keywords and empty lists may alias.
+      (when (and *argument-origins* (< (hash-table-count *argument-origins*) 4096)
+                 (or (eq :symbol (form-kind form))
+                     (and (form-value form) (member (form-kind form) '(:list :map :vector :set)))))
+        (setf (gethash result *argument-origins*) form))
+      result)))
 
-(defun value-form (value origin)
+(defun value-form (value origin &optional origins)
   ;; A macro can return an unbounded range or a small shared graph whose
   ;; expansion as a tree would be exponential. Charge nodes as we traverse.
   (let ((remaining 65536))
     (labels ((walk (v depth)
+               (let ((original (and origins (gethash v origins))))
+                 ;; Still perform the ordinary conversion and all its checks.
+                 ;; An unchanged argument may have been forwarded deep into a
+                 ;; generated form such as the branch of IF-LET.
+                 (if original
+                     (let ((node (convert v depth original)))
+                       (setf (form-generated-p node) (form-generated-p original))
+                       node)
+                     (convert v depth origin))))
+             (convert (v depth origin)
                (when (or (> depth 128) (minusp (decf remaining)))
-                 (raise-clj :compile "~A:~D:~D: Code exceeds form size or nesting limit"
-                            (form-file origin) (form-line origin) (form-column origin)))
+                 (let ((*diagnostic-kind* :form-limit))
+                   (compile-error-at origin "Code exceeds form size or nesting limit")))
                (cond ((collection-p v)
                       (let ((kind (collection-kind v)) (children nil))
                         ;; Quoted data is carried as a literal. Its identity and
@@ -46,7 +70,7 @@
                                        (equal "quote" (named-value-text op)))
                               (let ((args (seq-next cursor)))
                                 (when (and args (null (seq-next args)))
-                                  (return-from walk
+                                  (return-from convert
                                     (derived-form origin :list
                                       (list (derived-form origin :symbol "quote")
                                             (if (js-literal-code-p (seq-first args)) (walk (seq-first args) (1+ depth))
@@ -75,8 +99,19 @@
       (walk value 0))))
 
 (defun reader-issue (reader category control &rest args)
-  (raise-clj category "~A:~D:~D: ~A" (source-reader-file reader)
-             (source-reader-line reader) (source-reader-column reader) (apply #'format nil control args)))
+  (let* ((*diagnostic-reader* reader)
+         (*diagnostic-phase* :read-source)
+         (*diagnostic-message* (apply #'format nil control args))
+         ;; A nested reader can report EOF after READ-FORM has returned.
+         ;; Its caller's invocation belongs in the related locations.
+         (*diagnostic-form*
+           (when (and *diagnostic-form*
+                      (eq (source-reader-stamp reader) (form-stamp *diagnostic-form*)))
+             *diagnostic-form*)))
+    (raise-clj category "~A:~D:~D: ~A" (source-reader-file reader)
+               (if *diagnostic-form* (form-line *diagnostic-form*) (source-reader-line reader))
+               (if *diagnostic-form* (form-column *diagnostic-form*) (source-reader-column reader))
+               *diagnostic-message*)))
 
 (defun peek-source (reader)
   (let ((i (source-reader-index reader)) (s (source-reader-text reader)))
@@ -86,8 +121,12 @@
   (let ((char (peek-source reader)))
     (when char
       (incf (source-reader-index reader))
-      (if (char= char #\Newline)
-          (progn (incf (source-reader-line reader)) (setf (source-reader-column reader) 1))
+      (if (member char '(#\Return #\Newline))
+          (progn
+            (unless (and (char= char #\Newline) (> (source-reader-index reader) 1)
+                         (char= #\Return (char (source-reader-text reader) (- (source-reader-index reader) 2))))
+              (incf (source-reader-line reader)))
+            (setf (source-reader-column reader) 1))
           (incf (source-reader-column reader))))
     char))
 
@@ -98,13 +137,14 @@
   (let* ((text (source-reader-text r)) (length (length text))
          (start (source-reader-index r)) (pos start)
          (line (source-reader-line r)) (line-start nil) (comment nil))
-    ;; Both CR and LF end a comment. Only LF starts a new source line.
+    ;; Preserve both input offsets in CRLF but count only one line break.
     (loop while (< pos length)
           for c = (char text pos)
-          do (cond ((char= c #\Newline)
-                    (incf line)
+          do (cond ((or (char= c #\Newline) (char= c #\Return))
+                    (unless (and (char= c #\Newline) (plusp pos) (char= (char text (1- pos)) #\Return))
+                      (incf line))
                     (setq line-start (1+ pos) comment nil))
-                   (comment (when (char= c #\Return) (setq comment nil)))
+                   (comment nil)
                    ((char= c #\;) (setq comment t))
                    ((not (whitespace-p c)) (return)))
              (incf pos))
@@ -300,7 +340,9 @@
                (let* ((slash (and (> (length name) 1) (position #\/ name)))
                       (owner (if slash (gethash (qualified-name *current-namespace* (subseq name 0 slash))
                                                 *namespace-aliases*) *current-namespace*)))
-                 (unless owner (reader-issue r :reader "Unknown namespace alias in ~A" text))
+                 (unless owner
+                   (let ((*diagnostic-kind* :namespace-alias))
+                     (reader-issue r :reader "Unknown namespace alias in ~A" text)))
                  (setf name (qualified-name owner (if slash (subseq name (1+ slash)) name)))))
              (derived-form origin (if kw :keyword :symbol) name)))))
 
@@ -318,28 +360,40 @@
         (when end (reader-issue r :incomplete "Expected closing ~A" end))
         (return nil))
       (when (eql c end) (take-source r) (return nil)))
-    (let ((start (source-reader-index r)))
-      (multiple-value-bind (node splice) (read-source-node r)
-        (when (and node *debug-source-ranges* (eq *debug-source-text* (source-reader-text r))
-                   (not (gethash node *debug-source-ranges*)))
-          (setf (gethash node *debug-source-ranges*) (cons start (source-reader-index r))))
-        (cond (splice
-               (when (eq *pending-reader-forms* :toplevel)
-                 (reader-issue r :reader "Splicing requires a collection context"))
-               (setf *pending-reader-forms* (form-value node)))
-              (node (return (if (and (eq (source-reader-mode r) :edn) (not (eq (form-kind node) :literal)))
-                                (derived-form node :literal (quoted-value node))
-                                node))))))))
+    (multiple-value-bind (node splice) (read-source-node r)
+      ;; A selected conditional branch or metadata target may already
+      ;; carry a narrower, exact spelling.
+      (when (and node (not (form-end node)))
+        (setf (form-end node) (+ (source-reader-base r) (source-reader-index r))))
+      (cond (splice
+             (when (eq *pending-reader-forms* :toplevel)
+               (reader-issue r :reader "Splicing requires a collection context"))
+             (setf *pending-reader-forms* (form-value node)))
+            (node
+             (return
+               (if (and (eq (source-reader-mode r) :edn) (not (eq (form-kind node) :literal)))
+                   (let ((*diagnostic-form* node)) (derived-form node :literal (quoted-value node)))
+                   node)))))))
 
 (defun required-form (r)
   (or (next-reader-form r) (reader-issue r :incomplete "Expected a form")))
 
 (defun read-delimited (r end)
-  (let ((*pending-reader-forms* nil))
+  (let ((*pending-reader-forms* nil) (*reader-opener* *diagnostic-form*))
     (loop for form = (next-reader-form r end) while form collect form)))
 
+(defun check-map-entries (reader pairs)
+  (when (oddp (length pairs))
+    (let ((*diagnostic-kind* :map-entry)
+          (*diagnostic-form* (car (last pairs))))
+      (reader-issue reader :reader "Map literal requires an even number of forms. This key has no value."))))
+
 (defun unary-form (origin name operand)
-  (derived-form origin :list (list (derived-form origin :symbol name) operand)))
+  (let ((operator (derived-form origin :symbol name)))
+    ;; A selected reader-conditional branch can end before the whole
+    ;; operand. NEXT-READER-FORM closes the written prefix expression.
+    (setf (form-generated-p operator) t (form-end operator) (form-end operand))
+    (derived-form origin :list (list operator operand))))
 
 (defun reader-conditional (r origin)
   (let ((splice (eql (peek-source r) #\@)))
@@ -347,7 +401,7 @@
     (skip-space r)
     (unless (peek-source r) (reader-issue r :incomplete "Expected reader conditional branches"))
     (unless (eql (take-source r) #\() (reader-issue r :reader "Reader conditional expects a list"))
-    (let ((*pending-reader-forms* nil) (selected nil))
+    (let ((*pending-reader-forms* nil) (*reader-opener* origin) (selected nil))
       (loop for feature = (next-reader-form r #\)) while feature do
         (unless (eq :keyword (form-kind feature)) (reader-issue r :reader "Expected feature keyword"))
         (when (member (form-value feature) '("else" "none") :test #'string=)
@@ -380,6 +434,8 @@
                           (derived-form origin :list (read-delimited r #\))))
                  (setf (source-reader-anonymous-p r) nil)))
          (symbols nil) (required 0) (rest-p nil))
+    (setf (form-end origin) (+ (source-reader-base r) (source-reader-index r))
+          (form-end body) (form-end origin))
     (labels ((number-of (name)
                (cond ((string= name "%") 1) ((string= name "%&") :rest)
                      ((and (> (length name) 1) (char= (char name 0) #\%))
@@ -447,10 +503,13 @@
        (let* ((name (token-text r (1- (source-reader-index r))))
               (tag (parse-atom r origin name)))
          (unless (eq (form-kind tag) :symbol) (reader-issue r :reader "Reader tag must be a symbol"))
-         (let ((body (required-form r)))
+         (let* ((end (+ (source-reader-base r) (source-reader-index r)))
+                (body (required-form r)))
+           (setf (form-end tag) end)
            (cond (*suppress-data-readers* (derived-form origin :literal nil))
                  ((and (eq (source-reader-mode r) :code) (equal name "js")) (read-js-literal r origin body))
-                 (t (derived-form origin :literal (read-tagged-value r name (quoted-value body)))))))))))
+                 (t (let ((*diagnostic-form* tag))
+                      (derived-form origin :literal (read-tagged-value r name (quoted-value body))))))))))))
 
 (defun read-meta-form (r)
   (when (eq (source-reader-mode r) :edn) (return-from read-meta-form (read-edn-meta r)))
@@ -473,18 +532,24 @@
   (when (>= (source-reader-depth r) 128) (reader-issue r :reader "Reader nesting exceeds 128 forms"))
   (incf (source-reader-depth r))
   (unwind-protect
-       (let* ((origin (make-form :file (source-reader-file r) :line (source-reader-line r)
-                                 :column (source-reader-column r)))
-              (start (source-reader-index r)) (c (take-source r)))
+       (let* ((start (source-reader-index r))
+              (origin (make-form :file (source-reader-file r) :line (source-reader-line r)
+                                 :column (source-reader-column r) :stamp (source-reader-stamp r)
+                                 :start (+ (source-reader-base r) start)))
+              (*diagnostic-form* origin)
+              (c (take-source r)))
          (when (and (eq (source-reader-mode r) :edn) (find c "@`~"))
            (reader-issue r :reader "Invalid leading EDN character ~A" c))
          (case c
            (#\( (derived-form origin :list (read-delimited r #\))))
            (#\[ (derived-form origin :vector (read-delimited r #\])))
            (#\{ (let ((pairs (read-delimited r #\})))
-                  (when (oddp (length pairs)) (reader-issue r :reader "Map literal requires an even number of forms"))
+                  (check-map-entries r pairs)
                   (derived-form origin :map pairs)))
-           ((#\) #\] #\}) (reader-issue r :reader "Unexpected closing ~A" c))
+           ((#\) #\] #\})
+            (let ((*diagnostic-kind* :delimiter)
+                  (*diagnostic-related* (when *reader-opener* (list (form-location *reader-opener* :opener)))))
+              (reader-issue r :reader "Unexpected closing ~A" c)))
            (#\" (derived-form origin :literal (read-string-body r)))
            (#\\ (derived-form origin :literal (read-character-body r)))
            (#\# (read-dispatch r origin))
@@ -500,7 +565,10 @@
 
 (defun read-form (r)
   (let ((*pending-reader-forms* :toplevel) (*suppress-data-readers* nil)
-        (*template-work-left* 65536))
+        (*reader-opener* nil) (*template-work-left* 65536)
+        (miricl-debugger:*diagnostic-provider* #'clojure-diagnostic)
+        (*diagnostic-reader* r) (*diagnostic-phase* :read-source)
+        (*diagnostic-steps* nil) (*diagnostic-form* nil))
     (next-reader-form r)))
 
 (defun write-escaped-character (c s)
@@ -542,6 +610,21 @@
   ;; cdr permits sequence realization only for an explicit evaluation.
   (when (and preview (minusp (decf (car preview))))
     (return-from write-clj-value (write-string "..." s)))
+  (when preview
+    (cond ((or (and (integerp value) (> (integer-length value) 256))
+               (and (clj-bigint-p value) (> (integer-length (clj-bigint-integer value)) 256))
+               (and (clj-decimal-p value) (> (integer-length (clj-decimal-unscaled value)) 256))
+               (and (typep value 'ratio)
+                    (or (> (integer-length (numerator value)) 256)
+                        (> (integer-length (denominator value)) 256))))
+           (return-from write-clj-value (write-string "#<large number>" s)))
+          ((clj-pattern-p value) (return-from write-clj-value (write-string "#<pattern>" s)))
+          ((record-value-p value) (return-from write-clj-value (write-string "#<record>" s)))
+          ((typep value 'clj-error) (return-from write-clj-value (write-string "#<exception>" s)))
+          ((or (and (named-value-p value) (> (length (named-value-text value)) 256))
+               (and (fboundp 'clj-var-p) (clj-var-p value) (> (length (clj-var-qualified-name value)) 256))
+               (and (fboundp 'unbound-root-p) (unbound-root-p value)))
+           (return-from write-clj-value (write-string "#<name>" s)))))
   (cond ((null value) (write-string "nil" s))
         ((eq :js-undefined value) (write-string "#js/undefined" s))
         ((eq t value) (write-string "true" s))

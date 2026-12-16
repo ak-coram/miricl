@@ -67,7 +67,7 @@ async function prepareDependencies() {
 async function buildOverlays(dependencies) {
   const compiler = await loadMiricl(runtime);
   try {
-    for (const name of ['packages.lisp', 'data.lisp', 'reader.lisp', 'builder.lisp', 'lower.lisp', 'string.lisp', 'regex.lisp', 'edn.lisp', 'refs.lisp', 'async.lisp', 'macros.lisp',
+    for (const name of ['packages.lisp', 'data.lisp', 'diagnostics.lisp', 'reader.lisp', 'builder.lisp', 'lower.lisp', 'string.lisp', 'regex.lisp', 'edn.lisp', 'refs.lisp', 'async.lisp', 'macros.lisp',
       'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp', 'io.lisp', 'core.clj', 'load-core.lisp', 'build-bundle.lisp', 'miricl-asdf.wasm']) {
       compiler.mountFile('/' + name, await fs.readFile(path.join(app, name)));
     }
@@ -94,7 +94,7 @@ const site = await fs.mkdtemp(path.join(directory, 'site-'));
 await fs.mkdir(path.join(site, 'examples'));
 const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs',
   ...new Set(examples.map(example => example.file))];
-const shared = ['repl-debugger.mjs', 'miricl-loader.mjs'];
+const shared = ['repl-debugger.mjs', 'repl-diagnostics.mjs', 'miricl-loader.mjs'];
 const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];
 await Promise.all([
   ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),

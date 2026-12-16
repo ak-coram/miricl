@@ -345,6 +345,56 @@
                             ,(if hidden (core-field-default (core-unmut field))
                                  (core-field-write (core-unmut field) `(local.get ,(core-field-variable index))))))))))
 
+(defun core-hir-location-check ()
+  ;; Restoring the graph precedes publication of any Lisp roots. Walk only
+  ;; instruction boundaries using the VM's shape inventory, without calling
+  ;; the ordinary decoder's condition machinery or any application handlers.
+  `(func (export "core-check-hir-locations") (param $text externref) (param $limit i32) (result i32)
+     (local $code (ref $packed-vector)) (local $end i32) (local $pc i32) (local $opcode i32)
+     (local $shape i32) (local $count i32) (local $rest i32) (local $variable i32)
+     (local $b i32) (local $shift i32) (local $n i32)
+     (local.set $code (ref.cast (ref $packed-vector) (any.convert_extern (local.get $text))))
+     (local.set $end (call $packed-length (local.get $code)))
+     (block $invalid (loop $next
+       (if (i32.eq (local.get $pc) (local.get $end)) (then (return (i32.const 1))))
+       (local.set $opcode (call $simple-string-code (local.get $code) (local.get $pc)))
+       (br_if $invalid (i32.gt_u (local.get $opcode) (i32.const 255)))
+       (local.set $pc (i32.add (local.get $pc) (i32.const 1)))
+       (local.set $opcode (i32.and (local.get $opcode) (i32.const 63)))
+       (br_if $invalid (i32.ge_u (local.get $opcode) (array.len (global.get $hir-operation-shapes))))
+       (local.set $shape (array.get $digits (global.get $hir-operation-shapes) (local.get $opcode)))
+       ;; Output register, inputs (possibly counted), attributes.
+       (local.set $count (i32.and (local.get $shape) (i32.const 255)))
+       (local.set $rest (i32.and (i32.shr_u (local.get $shape) (i32.const 9)) (i32.const 3)))
+       (local.set $variable (i32.const 0))
+       (if (i32.eq (local.get $count) (i32.const 255))
+         (then (local.set $count (i32.const 1))
+           (local.set $variable (i32.add (local.get $rest) (i32.const 1)))))
+       (local.set $rest (i32.add (i32.add (local.get $count) (local.get $rest))
+         (i32.and (i32.shr_u (local.get $shape) (i32.const 8)) (i32.const 1))))
+       (loop $operand
+         (br_if $next (i32.eqz (local.get $rest)))
+         (local.set $n (i32.const 0)) (local.set $shift (i32.const 0))
+         (loop $word
+           (br_if $invalid (i32.ge_u (local.get $pc) (local.get $end)))
+           (local.set $b (call $simple-string-code (local.get $code) (local.get $pc)))
+           (br_if $invalid (i32.or (i32.gt_u (local.get $b) (i32.const 255))
+             (i32.and (i32.eq (local.get $shift) (i32.const 28)) (i32.ge_u (local.get $b) (i32.const 8)))))
+           (local.set $pc (i32.add (local.get $pc) (i32.const 1)))
+           (local.set $n (i32.or (local.get $n)
+             (i32.shl (i32.and (local.get $b) (i32.const 127)) (local.get $shift))))
+           (local.set $shift (i32.add (local.get $shift) (i32.const 7)))
+           (br_if $word (i32.ge_u (local.get $b) (i32.const 128))))
+         (br_if $invalid (i32.and
+           (i32.eq (local.get $opcode) (i32.const ,(position :location miricl-compiler::*hir-code-operations* :key #'car)))
+           (i32.or (i32.eqz (local.get $limit)) (i32.gt_u (local.get $n) (local.get $limit)))))
+         (if (i32.eq (local.get $rest) (local.get $variable)) (then
+           (local.set $rest (i32.add (local.get $rest) (local.get $n)))
+           (local.set $variable (i32.const 0))))
+         (local.set $rest (i32.sub (local.get $rest) (i32.const 1)))
+         (br $operand))))
+     (i32.const 0)))
+
 (defun core-image-runtime-wat ()
   (let ((types (remove-if (lambda (type)
                  ;; Runtime value carriers and executable grants belong to
@@ -353,11 +403,12 @@
                                       $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan
                                       $method-worker $method-binding $native-scalar-function $initialization-check)
                          :test #'string-equal)) *core-types*))
-        (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value)))
+        (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value $diagnostic-input)))
     (runtime-wat-forms
       (append
         (core-root-functions types)
-        `((global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
+        `(,(core-hir-location-check)
+          (global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
           (export "core-vector-type" (global $core-vector-type))
           (func (export "core-vector-word") (param $data externref) (result i32)
             (local $vector (ref $vector)) (local $word (ref null eq))

@@ -250,6 +250,8 @@
       (if (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'file-position)))
         (then (call $list-type-error (local.get $stream) (i32.const ,(runtime-symbol-id 'file-stream)))))
       (local.set $result (call $gray-call (i32.const 18) (local.get $stream) (local.get $argument) (call $bool (local.get $supplied))))
+      (if (i32.and (local.get $supplied) (i32.eqz (ref.is_null (local.get $result))))
+        (then (call $diagnostic-reposition (local.get $stream) (i32.const 0))))
       (call $clear-values) (return (local.get $result))))
   #@(if (i32.and (i32.ge_u (call $tag (local.get $stream)) (i32.const 45))
       (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'file-position)))) (then (return (ref.null eq))))

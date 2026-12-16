@@ -9,6 +9,7 @@
                            name parent parameters nil nil nil nil nil nil 0 0 *hir-debug-level*
                            miricl-compiler::*hir-size-policy*))
          (*hir-origin* nil) (*inactive-site* nil)
+         (miricl-compiler::*hir-location* (miriclj::clojure-location :definition (null name)))
          (*hir-block* (hir-new-block))
          (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
     (setf (hir-function-entry *hir-function*) *hir-block*
@@ -40,7 +41,8 @@
          (miricl-compiler::*hir-named-definition* nil) (miricl-compiler::*hir-inline-policy* nil))
     (function-body nil name parameters emitter)
     (setf (hir-unit-functions *hir-unit*) (nreverse (hir-unit-functions *hir-unit*)))
-    (miricl-compiler:emit-hir-code *hir-unit*)))
+    (let ((miriclj::*diagnostic-phase* :compilation))
+      (miricl-compiler:emit-hir-code *hir-unit*))))
 
 (defun closure (name parameters emitter)
   (let ((function (function-body *hir-function* name parameters emitter)))
@@ -83,6 +85,8 @@
 
 (defun at-origin (description environment emitter native-disassembly)
   (let* ((outer *hir-origin*)
+         ;; A location is independent of lexical inspection and stepping.
+         (miricl-compiler::*hir-location* (miriclj::clojure-location :operation))
          (*hir-debug-info-enabled* (and description t))
          (*hir-debug-level* (cond (description 3)
                                   (native-disassembly (max 2 *ordinary-debug-level*))

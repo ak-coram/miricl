@@ -6,6 +6,7 @@ import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {openNodeSession} from '../node.mjs';
+import {checkLocations, checkRetainedText, definitions} from './locations.mjs';
 
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
   : new URL('../../build/miriclj/site/', import.meta.url);
@@ -18,7 +19,8 @@ const terminal = execFileSync(process.execPath, [
   input: '(def greeting "Hello")\n(missing-call)\n(str greeting\n " from Node!")\n',
   encoding: 'utf8',
 });
-assert.match(terminal, /Error:.*missing-call/u);
+assert.match(terminal, /error \[resolution\].*missing-call/iu);
+assert.match(terminal, /<stdin>:2:2/u);
 assert.match(terminal, /"Hello from Node!"/u);
 const bundle = await fs.readFile(new URL('../miriclj.wasm', site));
 const image = await fs.readFile(process.argv[2] ?? new URL('../miricl.wasm', import.meta.url));
@@ -34,6 +36,9 @@ try {
   await original.evaluateAsync('(load "/miriclj.wasm")');
   await evaluate(original, 'snapshot.clj', 'native');
   assert.equal(await evaluate(original, 'snapshot-check.clj', 'hir'), '"[true true true true true :ok 13 13 true true 1]"');
+  // This low-level overlay test submits literal CL forms to the host.
+  // Displace those forms before saving the application state.
+  await original.evaluateAsync('0 0 0 0');
   bytes = original.saveImage();
 } finally {original.close();}
 const restored = await loadMiricl(bytes);
@@ -59,14 +64,33 @@ try {
   await first.evaluateClojure('(defn apply-change [x] (+ x 2))', {mode: 'native'});
   assert.equal(first.clojureFunction(name), change);
   assert.equal(change(4), 6);
+  for (const mode of ['hir', 'native']) {
+    const owner = 'saved.' + mode, file = mode + '.clj';
+    await first.evaluateClojure(definitions.replaceAll('saved.locations', owner), {mode, file, revision: 1});
+    await checkLocations(first.evaluateClojure, mode, owner, file, false);
+  }
+  await first.evaluateClojure('(ns snapshot-isolation) ; private-source-marker');
+  await first.terminal.start();
+  const failure = await first.terminal.readLine('(throw (ex-info "Terminal example" {})) ; failed-source-marker');
+  assert.match(failure.output, /error \[ex-info\].*Terminal example/iu);
+  assert.match((await first.terminal.readLine('(inc ; pending-source-marker')).output, /\.\.\. $/u);
   bytes = first.saveImage();
+  assert.match((await first.terminal.readLine('41)')).output, /42\r?\n/u);
+  assert.match((await first.terminal.readLine('(miriclj.repl/trace)')).output, /Last terminal failure/u);
 } finally {first.close();}
 const edited = await loadMiricl(bytes);
 try {
+  checkRetainedText(edited);
+  const history = await edited.evaluateAsync('(list + ++ +++)');
+  assert.doesNotMatch(history.output, /-source-marker/u);
+  const clean = await edited.terminal.readLine('(miriclj.repl/trace) (inc 41)');
+  assert.doesNotMatch(clean.output, /Last terminal failure|error \[/iu);
+  assert.match(clean.output, /42\r?\n/u);
   assert.equal(edited.clojureFunction('snapshot-isolation/apply-change')(4), 6);
   for (const mode of ['hir', 'native']) {
     const result = await edited.evaluateClojure('session-only', {mode});
     assert.equal(result.value, '42');
+    await checkLocations(edited.evaluateClojure, mode, 'saved.' + mode, mode + '.clj', true);
   }
 } finally {edited.close();}
 const next = await openNodeSession({site});

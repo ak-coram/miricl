@@ -18,6 +18,9 @@ import {examples as lispExamples} from './repl-examples.mjs';
 const [site, output, ...options] = process.argv.slice(2);
 if (!site || !output) throw new Error('Expected SITE OUTPUT.json [--app NAME] [--timeout MILLISECONDS].');
 const root = path.resolve(site), selected = [], all = ['repl', 'todo', 'game-of-life', 'maxima', 'fricas', 'acl2', 'coalton', 'mcclim'];
+for (const example of lispExamples) {
+  if (example.file) example.code = await fs.readFile(new URL(example.file, import.meta.url), 'utf8');
+}
 let timeout = 300000, samples = 3, sourceCommit, baseline = false;
 const selectedExamples = [];
 for (let i = 0; i < options.length; i++) {
@@ -133,7 +136,8 @@ async function browserSession() {
         constructor(...args) {super(...args); globalThis.performanceWorker=this; this.addEventListener('message', ({data}) => {
           if(globalThis.performanceWorker!==this) return;
           if (data.type === 'result' || data.type === 'error') performanceResults.push({...data,benchmarkAt:performance.now()});
-          if (data.type === 'error') performanceWorkerError = [data.message,data.output,data.backtrace].filter(Boolean).join('\\n');
+          if (data.type === 'debugger' && data.event.type === 'stopped') globalThis.lastDebuggerStop = data.event.stop;
+          if (data.type === 'error' && !globalThis.expectDiagnostic) performanceWorkerError = [data.message,data.output,data.backtrace].filter(Boolean).join('\\n');
         }); this.addEventListener('error', event => {if(globalThis.performanceWorker===this) performanceWorkerError = event.message;});}
       };
     `});
@@ -174,6 +178,153 @@ async function measureExample(application, example, run, repeatable = false) {
   console.log(`${application.id}/${example.id}: ${result.passed ? 'PASS' : 'FAIL'} ${Math.round(result.milliseconds)} ms`);
 }
 
+async function recoverOrder({js, wait}, inspect) {
+  await wait('document.querySelector("#debugger").open || performanceResults.length > performanceResultCount', 'Macroexpansion stop');
+  const observation = await js(`(() => {
+    const dialog = document.querySelector('#debugger');
+    const frame = document.querySelector('#debug-frame');
+    const condition = document.querySelector('#debug-condition');
+    const source = document.querySelector('#source');
+    const stack = document.querySelector('#debug-stack-details');
+    if (!dialog.open) return {open:false};
+    stack.open = true;
+    for (const option of frame.options) {
+      frame.value = option.value;
+      frame.dispatchEvent(new Event('change'));
+      const locals = document.querySelector('#debug-locals').textContent;
+      if (locals.includes('QUANTITY') && locals.includes('FORM')) break;
+    }
+    const diagnostic = lastDebuggerStop.diagnostic, site = diagnostic?.primary;
+    condition.querySelector('button')?.click();
+    return {open:true, message:condition.textContent, marked:condition.querySelector('mark')?.textContent,
+      selected:source.value.slice(source.selectionStart, source.selectionEnd), phase:diagnostic?.phase,
+      file:site?.source, locals:document.querySelector('#debug-locals').textContent,
+      details:document.querySelector('#debug-stack').textContent};
+  })()`);
+  assert.equal(observation.open, true, 'Expected a live expander error.');
+  assert.equal(observation.phase, 'expand');
+  assert.equal(observation.marked, '(order-soda "7")', observation.message);
+  assert.equal(observation.selected, observation.marked, 'The stop links to exactly the written form.');
+  assert.match(observation.message, /ORDER-SODA.*→.*BOTTLES-IN/u);
+  assert.match(observation.message, /\([^()]*BOTTLES-IN "7"\)/u);
+  assert.match(observation.details, /BOTTLES-IN/u);
+  if (inspect) {
+    assert.equal(observation.file, 'examples/diagnostics.lisp');
+    assert.match(observation.locals, /QUANTITY\s*=\s*"7"/u);
+    assert.match(observation.locals, /FORM\s*=\s*\([^()]*BOTTLES-IN "7"\)/u);
+  }
+  assert.equal(await js(`(() => {
+    const button = [...document.querySelectorAll('#debug-restarts button')].find(item => item.textContent.includes('STORE-VALUE'));
+    if (!button || button.disabled) return false;
+    document.querySelector('#debug-arguments').value = '(list 7)';
+    button.click(); return true;
+  })()`), true, 'The paused expander must offer STORE-VALUE.');
+  await wait(`performanceResults.length > performanceResultCount || document.querySelector('#debug-command-error:not([hidden])')`,
+    'STORE-VALUE result');
+  assert.equal(await js('document.querySelector("#debug-command-error").textContent'), '');
+  assert.match(await js('performanceResults.at(-1).output'), /(?:^|\n)42\s*$/u);
+}
+
+async function checkOrderCorrection({js, wait}, example) {
+  const run = (text, prefix = '') => js(`(() => {
+    const input = document.querySelector('#source');
+    input.value = ${quote(prefix + text)}; input.dispatchEvent(new Event('input'));
+    input.setSelectionRange(${prefix.length}, input.value.length);
+    globalThis.expectDiagnostic = ${!!prefix};
+    globalThis.lastDebuggerStop = undefined;
+    globalThis.performanceResultCount = performanceResults.length;
+    document.querySelector('#form').requestSubmit();
+  })()`);
+  await run(example.code.replace('(order-soda "7")', '(order-soda 7)'));
+  await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', 'Corrected order');
+  assert.equal(await js('!!lastDebuggerStop'), false, 'The corrected call must not enter the debugger.');
+  assert.match(await js('performanceResults.at(-1).output'), /(?:^|\n)42\s*$/u);
+  // The range and generated call also belong to ordinary default-policy
+  // macroexpansion, even if the expander frame has no inspectable locals.
+  const prefix = '; 🙂\n\t';
+  const ordinary = example.code.replace('(declare (optimize (debug 3)))', '');
+  await run(ordinary, prefix);
+  await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', 'Default-level expansion error');
+  await js('globalThis.expectDiagnostic = false');
+  if (await js('!!lastDebuggerStop')) return recoverOrder({js, wait}, false);
+  const record = await js('performanceResults.at(-1).diagnostic');
+  assert.equal(record?.phase, 'expand', JSON.stringify(record));
+  assert.equal([...prefix + ordinary].slice(record.primary.start, record.primary.end).join(''), '(order-soda "7")');
+  assert.equal(record.actual, '"7"');
+  const rendered = await js(`(() => {
+    const report = document.querySelector('#history li:last-child .diagnostic');
+    const input = document.querySelector('#source');
+    report.querySelector('button').click();
+    const selected = input.value.slice(input.selectionStart, input.selectionEnd);
+    input.setRangeText('(order-soda 7)'); input.dispatchEvent(new Event('input'));
+    return {selected, linked:!!report.querySelector('button'), text:report.textContent,
+      marked:report.querySelector('mark').textContent};
+  })()`);
+  assert.equal(rendered.selected, '(order-soda "7")');
+  assert.equal(rendered.marked, rendered.selected);
+  assert.equal(rendered.linked, false, 'Editing must disable stale selections.');
+  assert.match(rendered.text, /ORDER-SODA.*→.*BOTTLES-IN/u);
+  assert.match(rendered.text, /\([^()]*BOTTLES-IN "7"\)/u);
+}
+
+async function checkInvoice({js, wait}, example, listing) {
+  // The listing and later failure should agree on the written macro call.
+  // No instruction names, byte offsets or implementation frame IDs assumed.
+  assert.match(listing, /examples\/cost\.lisp:4:7[^\n]*DOUBLE-COUNT/iu);
+  assert.match(listing, /(?:^|\n)11\s*$/u);
+  const evaluate = async (target, failure, edit = false) => {
+    await js(`(() => {
+      const input = document.querySelector('#source');
+      if (${edit}) {
+        input.value = input.value.replace('double-count qty', 'other-symbol qty');
+        input.dispatchEvent(new Event('input'));
+      }
+      const from = input.value.indexOf(${quote(target)});
+      if (from < 0) throw new Error('Example no longer contains the requested call.');
+      input.setSelectionRange(from, from + ${target.length});
+      globalThis.expectDiagnostic = ${failure};
+      globalThis.lastDebuggerStop = undefined;
+      globalThis.performanceResultCount = performanceResults.length;
+      document.querySelector('#form').requestSubmit();
+    })()`);
+    await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', 'Later invoice call');
+    await js('globalThis.expectDiagnostic = false');
+    assert.equal(await js('!!lastDebuggerStop'), false, 'DEBUG 2 reports the error without stopping for locals.');
+    const result = await js('performanceResults.at(-1)');
+    assert.equal(result.type, failure ? 'error' : 'result', result.message);
+    return result;
+  };
+  const target = '(invoice "five")';
+  const {diagnostic} = await evaluate(target, true);
+  const site = diagnostic?.frames?.find(frame => frame.name?.includes('INVOICE'))?.site;
+  assert.equal(site?.source, example.file, JSON.stringify(diagnostic));
+  assert.equal(site.line, 4);
+  assert.equal(site.column, 7);
+  assert.equal(example.code.slice(site.start, site.end), '(double-count qty)');
+  const read = () => js(`(() => {
+    const row = document.querySelector('#history li:last-child'), input = document.querySelector('#source');
+    const head = row.querySelector('.diagnostic'), stack = row.querySelector('.diagnostic-details');
+    const link = [...row.querySelectorAll('button.diagnostic-link')].find(item => item.textContent.endsWith('cost.lisp:4:7'));
+    link?.click();
+    return {linked:!!link, selected:input.value.slice(input.selectionStart, input.selectionEnd),
+      message:head?.textContent, marked:head?.querySelector('mark')?.textContent, trace:stack?.textContent};
+  })()`);
+  const live = await read();
+  assert.match(live.trace, /INVOICE[^\n]*cost\.lisp:4:7/iu);
+  assert.match(live.message, /DOUBLE-COUNT/iu);
+  assert.equal(live.marked, '(double-count qty)', live.message);
+  assert.equal(live.linked, true);
+  assert.equal(live.selected, live.marked);
+  // The definition has not been re-evaluated. Keep reporting its saved
+  // coordinates without consulting the edited source at those offsets.
+  await evaluate(target, true, true);
+  const stale = await read();
+  assert.equal(stale.linked, false);
+  assert.match(stale.message, /cost\.lisp:4:7.*historical/iu);
+  assert.doesNotMatch(stale.message, /other-symbol/iu);
+  assert.match((await evaluate('(invoice 5)', false)).output, /(?:^|\n)11\s*$/u);
+}
+
 async function workerExamples(application, {js, wait}) {
   const buttons = await js('Array.from(document.querySelectorAll("[data-example]"), b => ({id:b.dataset.example,title:b.textContent.trim()}))');
   if (!baseline) assert.deepEqual(new Set(buttons.map(button => button.id)), new Set(manifests[application.id].map(example => example.id)), 'Every provided example must be covered.');
@@ -199,6 +350,7 @@ async function workerExamples(application, {js, wait}) {
     const embeddedSourceMatches = !baseline || application.id !== 'repl' ||
       await js(`document.querySelector('[data-example="${example.id}"]').click(); document.querySelector('#source').value`) === example.code;
     const debuggerExample = application.id === 'repl' && example.id === 'debugger';
+    const orderExample = application.id === 'repl' && example.id === 'diagnostics' && embeddedSourceMatches;
     const timerExample = embeddedSourceMatches && application.id === 'repl' && example.id === 'timeout';
     await measureExample(application, example, async () => {
       const workload = await js(`(() => {performanceWorkerError=null; document.querySelector('[data-example="${example.id}"]').click();
@@ -208,6 +360,7 @@ async function workerExamples(application, {js, wait}) {
         document.querySelector('#form').requestSubmit();
         return input;})()`);
       if (!baseline) assert.equal(workload.source, example.code, `${example.id}: source differs from the current manifest.`);
+      if (orderExample) await recoverOrder({js, wait}, true);
       if (debuggerExample) {
         await wait('document.querySelector("#debugger").open', 'Debugger pause');
         // Both thread stops may arrive in either order. Resume every visible
@@ -240,6 +393,11 @@ async function workerExamples(application, {js, wait}) {
       for (const check of checkedExample.checks ?? []) assert.ok(measured.output.includes(check), `${example.id}: missing ${check}\n${measured.output}`);
       if (checkedExample.pattern) assert.match(measured.output, new RegExp(checkedExample.pattern));
       assert.doesNotMatch(measured.output, /System error|Internal Error|ACL2 Error|HARD ACL2 ERROR/i);
+      if (application.id === 'repl' && example.id === 'compilation' && embeddedSourceMatches)
+        assert.match(measured.output, /(?:^|\n)144\s+25\s*$/u, 'Both recompiled functions should run.');
+      if (orderExample) await checkOrderCorrection({js, wait}, example);
+      if (application.id === 'repl' && example.id === 'cost' && embeddedSourceMatches)
+        await checkInvoice({js, wait}, example, measured.output);
       return {milliseconds: measured.milliseconds, executionMilliseconds: measured.executionMilliseconds, output: measured.output,
         expectationSource:!embeddedSourceMatches ? 'Changed embedded reference source: worker and error checks only.'
           : baseline && application.id !== 'repl' ? 'Reference application manifest.' : 'Current application manifest.',

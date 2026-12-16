@@ -31,13 +31,23 @@
   (let ((binding (assoc name environment :test #'equal))) (if binding (cdr binding) name)))
 
 (defun %file-code-cons (original operator args)
-  (let ((flags (%%compile 8 original)))
-    (if (plusp flags) (%%compile flags operator args) (cons operator args))))
+  ;; Alpha conversion is the final source rewrite before HIR. Transfer the
+  ;; occurrence from the executable syntax, without looking through literals.
+  (let* ((flags (%%compile 8 original))
+         (copy (if (plusp flags) (%%compile flags operator args) (cons operator args))))
+    (when miricl-debugger::*origin*
+      (miricl-debugger::%remember copy (miricl-debugger::%origin original nil)))
+    copy))
 
 (defun %file-lexical-forms (forms variables functions blocks tags)
   (declare (type list variables functions blocks tags))
   (dolist (name (%file-lexical-specials forms)) (push (cons name name) variables))
-  (mapcar (lambda (form) (%file-lexical-form form variables functions blocks tags)) forms))
+  (let ((slots (make-list (length forms))))
+    (loop for old on forms for new on slots do
+      (rplaca new (%file-lexical-form (car old) variables functions blocks tags))
+      (when (and miricl-debugger::*origin* (atom (car old)))
+        (miricl-debugger::%remember (car new) (miricl-debugger::%origin (car old) nil old) new)))
+    slots))
 
 (defun %file-literal-parameters-p (parameters)
   ;; The ordinary lambda list has been validated. These initforms can go
@@ -90,7 +100,10 @@
              (environment (third task)))
         (cond
           ((atom source)
-           (rplaca destination (if (symbolp source) (%file-lexical-reference source environment) source)))
+           (rplaca destination (if (symbolp source) (%file-lexical-reference source environment) source))
+           (when (and miricl-debugger::*origin* (cdddr task))
+             (miricl-debugger::%remember (car destination)
+               (miricl-debugger::%origin source nil (cdddr task)) destination)))
           ((member (car source) '(let let*))
            (let* ((outer environment) (specials (%file-lexical-specials (cddr source)))
                   (bindings nil) (initializers nil) (forms (cddr source))
@@ -102,16 +115,17 @@
                  (setq environment (%file-lexical-bind name environment specials))
                  (let ((copy (list (cdar environment) nil)))
                    (push copy bindings)
-                   (push (list init (cdr copy) initial-environment) initializers))))
+                   (push (list* init (cdr copy) initial-environment
+                                (when (consp binding) (cdr binding))) initializers))))
              (dolist (name specials) (push (cons name name) environment))
              (rplaca destination (%file-code-cons source (car source) (cons (nreverse bindings) slots)))
-             (loop for form in forms for slot on slots do (push (list form slot environment) work))
+             (loop for cell on forms for slot on slots do (push (list* (car cell) slot environment cell) work))
              (dolist (task initializers) (push task work))))
           ((eq (car source) 'locally)
            (let* ((forms (cdr source)) (slots (make-list (length forms))))
              (dolist (name (%file-lexical-specials forms)) (push (cons name name) environment))
              (rplaca destination (%file-code-cons source 'locally slots))
-             (loop for form in forms for slot on slots do (push (list form slot environment) work))))
+             (loop for cell on forms for slot on slots do (push (list* (car cell) slot environment cell) work))))
           ((eq (car source) 'multiple-value-bind)
            (let* ((outer environment) (specials (%file-lexical-specials (cdddr source)))
                   (names nil) (forms (cdddr source)) (slots (make-list (length forms))))
@@ -122,8 +136,8 @@
              (rplaca destination
                (%file-code-cons source 'multiple-value-bind (list* (nreverse names) nil slots)))
              ;; The value form is outside both the bindings and declarations.
-             (loop for form in forms for slot on slots do (push (list form slot environment) work))
-             (push (list (third source) (cddr (car destination)) outer) work)))
+             (loop for cell on forms for slot on slots do (push (list* (car cell) slot environment cell) work))
+             (push (list* (third source) (cddr (car destination)) outer (cddr source)) work)))
           ((member (car source)
              '(quote lambda let let* flet labels locally function block return-from tagbody go the
                defvar defparameter defconstant declare %%case-form %%list-test %%list-accumulate
@@ -138,8 +152,8 @@
              (rplaca destination copy)
              (dolist (name (%file-lexical-specials args))
                (push (cons name name) argument-environment))
-             (loop for argument in args for slot on slots do
-               (push (list argument slot argument-environment) work))
+             (loop for cell on args for slot on slots do
+               (push (list* (car cell) slot argument-environment cell) work))
              (unless (symbolp operator) (push (list operator copy environment) work)))))))
     (car result)))
 
@@ -345,9 +359,10 @@
     (cons operator (nreverse compiled))))
 (defun %compile-forms (forms environment)
   (declare (type list environment))
-  (let ((result nil))
-    (dolist (form forms) (push (%compile-form form environment) result))
-    (nreverse result)))
+  (let ((result (make-list (length forms))))
+    (loop for cell on forms for slot on result do
+      (%compile-form (car cell) environment cell slot))
+    result))
 (defun %compile-body (body environment)
   (declare (type list environment))
   (let ((declarations nil))
@@ -426,10 +441,13 @@
     (dolist (definition definitions)
       (setq new-environment (%%compile 4 new-environment (car definition))))
     (dolist (definition definitions)
-      (let ((parts (%compile-lambda-parts (cadr definition) (cddr definition)
-                     (if (eq operator 'labels) new-environment environment))))
-        (push (if %compilation-complete (%%compile 2 (car definition) parts)
-                  (cons (car definition) parts)) compiled)))
+      (let* ((miricl-debugger::*origin* (when miricl-debugger::*origin*
+               (miricl-debugger::%origin definition miricl-debugger::*origin*)))
+             (parts (%compile-lambda-parts (cadr definition) (cddr definition)
+                      (if (eq operator 'labels) new-environment environment))))
+        (push (miricl-debugger::%remember
+                (if %compilation-complete (%%compile 2 (car definition) parts)
+                    (cons (car definition) parts)) miricl-debugger::*origin*) compiled)))
     (list* operator (nreverse compiled) (%compile-body body new-environment))))
 (defun %expand-backquote (form)
   ;; Expand an inner backquote before processing its enclosing template.
@@ -575,21 +593,28 @@
         (return (values form expanded)))
       (multiple-value-bind (expansion expanded-p) (macroexpand-1 form environment)
         (unless expanded-p (return (values form expanded)))
+        (when miricl-debugger::*origin*
+          (setq miricl-debugger::*origin*
+                (miricl-debugger::%origin expansion miricl-debugger::*origin*)))
         (setq form expansion expanded t)))))
-(defun %compile-form (form environment)
+(defun %compile-form (form environment &optional source-cell (result (list nil)))
   (declare (type list environment))
   ;; Macro expansions routinely contain much deeper trees than their source.
   ;; Keep pending conversions on the heap, preserving expansion order and the
   ;; lexical environment of each initializer and body.
-  (let ((result (list nil)) (work nil))
+  (let ((work nil))
     (labels
-        ((defer (function)
-           (push (cons function %compiler-source-path) work))
+        ((task (function)
+           ;; A sibling can run after both the expander and the surrounding
+           ;; walker have returned. Its path and provenance are independent.
+           (list* function miricl-debugger::*origin* %compiler-source-path))
+         (defer (function)
+           (push (task function) work))
          (forms (items environment)
            (let ((slots (make-list (length items))) (tasks nil))
-             (loop for item in items for slot on slots do
-               (let ((source item) (place slot))
-                 (push (cons (lambda () (walk source environment place)) %compiler-source-path) tasks)))
+             (loop for item on items for slot on slots do
+               (let ((source (car item)) (place slot) (cell item))
+                 (push (task (lambda () (walk source environment place cell))) tasks)))
              (setq work (nconc (nreverse tasks) work))
              slots))
          (body (items environment)
@@ -606,7 +631,9 @@
            (if (null remaining)
                (progn
                  (when specials (push (list 'declare (cons 'special (nreverse specials))) items))
-                 (rplaca destination (list* operator (nreverse compiled) (body items local))))
+                 (rplaca destination
+                   (miricl-debugger::%remember (list* operator (nreverse compiled) (body items local))
+                                                miricl-debugger::*origin*)))
                (let* ((binding (car remaining))
                       (name (if (consp binding) (car binding) binding))
                       (slot (list nil)))
@@ -616,8 +643,10 @@
                            (if (%%compile 18 name) (cons name specials) specials) items destination)))
                  (defer (lambda ()
                          (walk (if (consp binding) (cadr binding) nil)
-                           (if (eq operator 'let*) local outer) slot))))))
-         (walk (form environment destination)
+                           (if (eq operator 'let*) local outer) slot (and (consp binding) (cdr binding))))))))
+         (walk (form environment destination &optional cell)
+           (when miricl-debugger::*origin*
+             (setq miricl-debugger::*origin* (miricl-debugger::%origin form miricl-debugger::*origin* cell)))
            (when (fboundp 'miricl-compiler::compiler-source-form)
              (miricl-compiler::compiler-source-form form))
            (setq form (%compile-macroexpand form environment))
@@ -641,7 +670,7 @@
                   (rplaca destination
                     (list* 'multiple-value-bind (second form) nil (body items local))))
                 (let ((source (third form)) (slot (cddr (car destination))))
-                  (defer (lambda () (walk source environment slot))))))
+                  (defer (lambda () (walk source environment slot (cddr form)))))))
              ((member (car form) '(block return-from the))
               (rplaca destination (list* (car form) (second form) (forms (cddr form) environment))))
              ((eq (car form) 'locally)
@@ -655,10 +684,15 @@
               (rplaca destination (%compile-recursive-form form environment)))
              ;; A fresh symbol can name a lexical function or a forward global
              ;; call. Its operands have the same lexical scope as any other call.
-             (t (rplaca destination (%%compile 1 (car form) (forms (cdr form) environment))))))))
-      (defer (lambda () (walk form environment result)))
+             (t (rplaca destination (%%compile 1 (car form) (forms (cdr form) environment)))))
+            (when miricl-debugger::*origin*
+              (miricl-debugger::%remember (car destination) miricl-debugger::*origin*
+                                         (when (and cell (atom form)) destination))))))
+      (defer (lambda () (walk form environment result source-cell)))
       (loop while work do
-        (let* ((task (pop work)) (%compiler-source-path (cdr task))) (funcall (car task))))
+        (let* ((task (pop work)) (miricl-debugger::*origin* (second task))
+               (%compiler-source-path (cddr task)))
+          (funcall (car task))))
       (car result))))
 
 (defun %compile-recursive-form (form environment)
@@ -708,12 +742,19 @@
             (setq new-environment (%%compile 6 new-environment (car binding) (cadr binding))))
           (cons 'locally (%compile-body (cdr args) new-environment))))
       (setq
-        (let ((compiled nil))
+        (let ((compiled nil) (parent miricl-debugger::*origin*))
           (loop while args do
-            (let ((name (pop args)) (value (pop args)))
-              (if (nth-value 1 (macroexpand name environment))
-                  (push (%compile-form (list 'setf name value) environment) compiled)
-                  (push (list 'setq name (%compile-form value environment)) compiled))))
+            (let* ((cell args) (name (pop args)) (value (pop args))
+                   (miricl-debugger::*origin* (when parent (miricl-debugger::%origin name parent cell))))
+              (multiple-value-bind (expansion expanded) (macroexpand-1 name environment)
+                (if expanded
+                    (progn
+                      (when miricl-debugger::*origin*
+                        (setq miricl-debugger::*origin*
+                              (miricl-debugger::%origin expansion miricl-debugger::*origin*)))
+                      (push (%compile-form (list 'setf expansion value) environment) compiled))
+                    (let ((miricl-debugger::*origin* parent))
+                      (push (list 'setq name (%compile-form value environment (cdr cell))) compiled))))))
           (cons 'progn (nreverse compiled))))
       ((block return-from the)
         (list* operator (car args) (%compile-forms (cdr args) environment)))

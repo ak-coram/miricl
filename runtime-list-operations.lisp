@@ -75,10 +75,24 @@
   #@(if (result i32) (i64.gt_u (local.get $count) (i64.const 2147483647))
     (then (i32.const -1)) (else (i32.wrap_i64 (local.get $count)))))
 
+;; Only APPLY's final argument gets this rule. Other argument and property
+;; spines reuse the same checked walker and keep their own error context.
+(define-runtime-function $checked-apply-tail (($tail :nullable-object)) (i32)
+  (:locals ($count i64))
+  #@(local.set $count (call $checked-list-length (local.get $tail) (i32.const 1)))
+  #@(if (i64.lt_s (local.get $count) (i64.const 0))
+    (then (call $type-fail-detail (local.get $tail)
+      (call $symbol-value ,(clos-library-reference '%proper-list-type))
+      (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :apply-tail))))
+  #@(if (result i32) (i64.gt_u (local.get $count) (i64.const 2147483647))
+    (then (i32.const -1)) (else (i32.wrap_i64 (local.get $count)))))
+
+(define-runtime-function $validate-apply-tail (($tail :nullable-object)) (:nullable-object)
+  #@(drop (call $checked-apply-tail (local.get $tail)))
+  #@(local.get $tail))
+
 (define-runtime-function $check-apply-arguments (($args :nullable-object) ($count i32)) (:nullable-object)
-  ;; ARITY counts through the checked proper-list walker before comparing.
-  ;; A separate properness pass would traverse the same spine twice.
-  #@(call $arity (local.get $args) (local.get $count) (local.get $count))
+  #@(call $arity-count (call $checked-apply-tail (local.get $args)) (local.get $count) (local.get $count))
   #@(ref.null eq))
 
 (defun $list-star-cl ()
@@ -96,6 +110,21 @@
 (defun $pop-argument-cl ()
   (runtime-function-definition '$pop-argument-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$pop-argument-cl 'miricl-runtime:pop-argument-box))))
+
+;; The source evaluator normalizes optional arguments into an &REST box.
+;; A private REST can have a terminal atom. Bounded arity requires
+;; a proper list. Check the physical spine before consuming it.
+(define-runtime-function $argument-box
+    (($args :nullable-object) ($minimum i32) ($maximum :nullable-object)) (:nullable-object)
+  (:locals ($count i64) ($upper i32))
+  #@(local.set $upper (if (result i32) (ref.is_null (local.get $maximum))
+    (then (i32.const 2147483647)) (else (call $natural-count (local.get $maximum)))))
+  (wat-fail-when #@(i32.lt_u (local.get $upper) (local.get $minimum)) :malformed-form)
+  #@(local.set $count (call $checked-spine-count (local.get $args)
+    (select (i32.const 3) (i32.const 1) (ref.is_null (local.get $maximum)))))
+  (wat-fail-when #@(i64.gt_u (local.get $count) (i64.const 2147483647)) :malformed-form)
+  #@(call $arity-count (i32.wrap_i64 (local.get $count)) (local.get $minimum) (local.get $upper))
+  #@(call $cons (local.get $args) (ref.null eq)))
 
 (define-runtime-function $pop-argument (($box :nullable-object) ($required :nullable-object)) (:nullable-object)
   #@(if (i32.ne (call $tag (local.get $box)) (i32.const 7))
@@ -169,8 +198,24 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$check-generic-arguments 'miricl-runtime:check-generic-arguments))))
 
 (define-runtime-function $check-generic-arity (($params :nullable-object) ($args :nullable-object)) (:nullable-object)
+  #@(return_call $check-remaining-arity (local.get $params) (local.get $args) (i32.const 0)))
+
+;; The source binder has already consumed BOUND required arguments. Inspect
+;; only the unconsumed suffix, with no reread of the caller's argument list.
+(define-runtime-function $check-remaining-arity
+    (($params :nullable-object) ($args :nullable-object) ($bound i32)) (:nullable-object)
+  (:locals ($counts :nullable-object) ($maximum i32))
   #@(call $check-apply-list (local.get $params))
-  #@(call $check-generic-arguments (local.get $params) (local.get $args)))
+  #@(local.set $counts (call $check-generic-arguments (local.get $params) (local.get $args)))
+  #@(if (i32.eqz (ref.is_null (local.get $counts)))
+    (then
+      (local.set $maximum (call $natural-count (call $car (call $cdr (call $cdr (local.get $counts))))))
+      (call $arity-count
+        (i32.add (local.get $bound) (call $natural-count (call $car (local.get $counts))))
+        (i32.add (local.get $bound) (call $natural-count (call $car (call $cdr (local.get $counts)))))
+        (select (local.get $maximum) (i32.add (local.get $bound) (local.get $maximum))
+          (i32.eq (local.get $maximum) (i32.const 2147483647))))))
+  #@(ref.null eq))
 
 (define-runtime-function $list-type-error (($x :nullable-object) ($type i32)) ()
   #@(call $type-fail (local.get $x) (call $symbol (local.get $type))
@@ -366,10 +411,10 @@
   #@(local.get $cursor) #@(local.get $done) #@(local.get $repeat))
 
 (define-runtime-function $list-cycle-error (($items :nullable-object)) ()
-  #@(call $type-fail (local.get $items)
+  #@(call $type-fail-detail (local.get $items)
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'satisfies)))
       (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'list-length))) (ref.null eq)))
-    (i32.const ,(runtime-error-code :expected-designator))))
+    (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :circular-list)))
 
 (define-runtime-function $list-advance (($cursor :nullable-object) ($count i32) ($finite i32)) (:nullable-object i32)
   (:locals ($done i32) ($strip i32) ($repeat i32) ($power i64) ($span i64)
@@ -497,7 +542,10 @@
   #@(local.set $power (i64.const 1))
   #@(loop $next
     (if (ref.is_null (local.get $items)) (then (return (call $int64 (local.get $count)))))
-    (if (i32.eqz (ref.test (ref $cons) (local.get $items))) (then (return_call $cdr (local.get $items))))
+    (if (i32.eqz (ref.test (ref $cons) (local.get $items)))
+      (then
+        (if (i64.eqz (local.get $count)) (then (return_call $cdr (local.get $items))))
+        (return_call $proper-tail-cdr (local.get $items))))
     (local.set $limit (call $unit-strip-limit (if (result i32)
       (i64.ge_u (i64.sub (local.get $power) (local.get $span)) (i64.const 2048))
       (then (i32.const 2048)) (else (i32.wrap_i64 (i64.sub (local.get $power) (local.get $span)))))))
@@ -1003,14 +1051,14 @@
 (define-runtime-function $list-test-apply (($args :nullable-object) ($mode i32)) (:nullable-object)
   (:locals ($a :nullable-object) ($b :nullable-object) ($key :nullable-object)
            ($test :nullable-object) ($test-not :nullable-object) ($keyword :nullable-object)
-           ($value :nullable-object) ($seen i32) ($id i32) ($unknown i32) ($allow i32))
+           ($value :nullable-object) ($seen i32) ($id i32) ($unknown i32) ($offender :nullable-object) ($allow i32))
   (wat-arity 2 2147483647 #@(call $checked-apply-count (local.get $args)))
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $args (call $cdr (call $cdr (local.get $args))))
   #@(block $bound (loop $keys (br_if $bound (ref.is_null (local.get $args)))
     (local.set $keyword (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
-    ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
+    ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity :odd-keywords #@(local.get $keyword))
     (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
     (local.set $id (call $id (local.get $keyword)))
     ,(runtime-wat-forms
@@ -1022,18 +1070,22 @@
               (then (local.set ,variable ,(if (eq variable '$allow)
                 '(i32.eqz (ref.is_null (local.get $value))) '(local.get $value)))
                 (local.set $seen (i32.or (local.get $seen) (i32.const ,bit))))) (br $keys)))))
-    (local.set $unknown (i32.const 1)) (br $keys)))
-  (wat-fail-when #@(i32.and (local.get $unknown) (i32.eqz (local.get $allow))) :wrong-arity)
+    (local.set $offender (local.get $keyword)) (local.set $unknown (i32.const 1)) (br $keys)))
+  #@(if (i32.and (local.get $unknown) (i32.eqz (local.get $allow)))
+    (then (call $unknown-keyword (local.get $offender))))
   ;; Both test keywords are unknown for unary searches. Suppression can
   ;; come later in the list. Never resolve a discarded designator.
   #@(if (i32.ge_u (local.get $mode) (i32.const 12))
     (then
-      ,(wat-fail-when #@(i32.and (i32.eqz (local.get $allow))
-        (i32.ne (i32.and (local.get $seen) (i32.const 6)) (i32.const 0))) :wrong-arity)
+      (if (i32.and (i32.eqz (local.get $allow))
+            (i32.ne (i32.and (local.get $seen) (i32.const 6)) (i32.const 0)))
+        (then (call $unknown-keyword (call $symbol
+          (select (i32.const ,(runtime-symbol-id :test)) (i32.const ,(runtime-symbol-id :test-not))
+            (i32.and (local.get $seen) (i32.const 2)))))))
       (return_call $search-list-native (i32.and (local.get $mode) (i32.const 3))
         (i32.shr_u (i32.sub (local.get $mode) (i32.const 8)) (i32.const 2))
         (local.get $a) (local.get $b) (local.get $key) (ref.null eq) (ref.null eq))))
-  (wat-fail-when #@(i32.eq (i32.and (local.get $seen) (i32.const 6)) (i32.const 6)) :wrong-arity)
+  (wat-fail-when #@(i32.eq (i32.and (local.get $seen) (i32.const 6)) (i32.const 6)) :wrong-arity :conflicting-tests)
   #@(if (i32.eqz (i32.and (local.get $seen) (i32.const 2)))
     (then (local.set $test (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'eql)) (i32.const 0)))))
   #@(if (i32.and (local.get $seen) (i32.const 4))
@@ -1221,6 +1273,21 @@
   (runtime-function-definition '$check-keyword-pairs
     (wat-fragment (miricl-cross:runtime-kernel-wat '$check-keyword-pairs 'miricl-runtime:check-keyword-pairs))))
 
+(define-runtime-function $unknown-keyword (($key :nullable-object)) ()
+  #@(if (call $symbolp (local.get $key))
+    (then ,(wat-fail :wrong-arity :unknown-keyword #@(local.get $key)))
+    (else ,(wat-fail :wrong-arity :invalid-keyword #@(local.get $key)))))
+
+(define-runtime-function $keyword-result (($problem :nullable-object)) (:nullable-object)
+  ;; Both binders return the offending key directly, including NIL. Never
+  ;; traverse the arguments again or run a default just for a diagnostic.
+  #@(if (i32.eqz (ref.is_null (local.get $problem)))
+    (then
+      ,(wat-fail-when #@(i32.eqz (ref.is_null (call $car (local.get $problem))))
+                      :wrong-arity :odd-keywords #@(call $cdr (local.get $problem)))
+      (call $unknown-keyword (call $cdr (local.get $problem)))))
+  #@(ref.null eq))
+
 (define-runtime-function $keyword-single-pair-valid-p
     (($name :nullable-object) ($allowed :nullable-object) ($allow i32)) (i32)
   #@(if (i32.eqz (call $symbolp (local.get $name))) (then (return (i32.const 0))))
@@ -1239,7 +1306,8 @@
     (then (if (call $keyword-single-pair-valid-p (call $car (local.get $args))
                 (local.get $allowed) (local.get $allow))
             (then (return (ref.null eq))))))
-  #@(call $check-keyword-pairs (local.get $args) (local.get $allowed) (call $bool (local.get $allow))))
+  #@(call $keyword-result
+    (call $check-keyword-pairs (local.get $args) (local.get $allowed) (call $bool (local.get $allow)))))
 
 ;; One descriptor table and operand decoder serve the ordinary APPLY dispatcher
 ;; and checked fixed object adapters. Selector conversion retains the same
@@ -1360,6 +1428,7 @@
         (%%define-condition 1 $define-condition (0 (:null)))
         (%%dispatch-eql-key 2 $dispatch-eql-key (0 1))
         (%pop-arg 2 $pop-argument (0 1))
+        (%%argument-box 3 $argument-box (0 (:index 1) 2))
         (%list-eq 2 $list-eq (0 1))
         (%nth 2 $method-context-element (0 1))
         (%%find-method 3 $find-method-list (0 1 2))
@@ -1501,7 +1570,7 @@
     (then
       ;; LENGTH validates the entire original list, including dotted tails and
       ;; cycles. No service occurs between this proof and the bounded reads.
-      ,(wat-fail-when #@(i32.ne (call $length (local.get $args)) (local.get $arity)) :wrong-arity)
+      (call $arity (local.get $args) (local.get $arity) (local.get $arity))
       (block $read
         ,@(loop for arg in '($a $b $c $d) append
             `((local.set $cell (ref.cast (ref $cons) (local.get $args)))
@@ -1555,9 +1624,11 @@
   #@(ref.null eq))
 
 (define-runtime-section list-operations-runtime-wat ()
-  ($check-apply-list) ($checked-property-cell) ($checked-spine-count) ($checked-apply-count) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
-  ($check-generic-arguments) ($check-generic-arity)
-  ($check-keyword-pairs) ($keyword-single-pair-valid-p) ($check-keywords-native)
+  ($check-apply-list) ($checked-property-cell) ($checked-spine-count) ($checked-apply-count) ($checked-apply-tail)
+  ($validate-apply-tail) ($check-apply-arguments) ($list-star-cl) ($list-star-native) ($argument-box)
+  ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
+  ($check-generic-arguments) ($check-generic-arity) ($check-remaining-arity)
+  ($check-keyword-pairs) ($unknown-keyword) ($keyword-result) ($keyword-single-pair-valid-p) ($check-keywords-native)
   ($list-type-error) ($require-list-cl) ($require-list) ($natural-count-cl) ($natural-count) ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)
   ($clos-copy-spine) ($copy-checked-spine) ($clos-list-snapshot)
   ($reverse-copy-onto) ($reverse-mutate-onto) ($reverse-onto) ($reverse-sequence)

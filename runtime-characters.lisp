@@ -117,7 +117,8 @@
 (define-runtime-function $character-compare (($args :nullable-object) ($op i32)) (:nullable-object)
   (:locals ($scan :nullable-object) ($pairs :nullable-object)
            ($a i32) ($b i32) ($fold i32) ($match i32))
-  (wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
+  #@(if (ref.is_null (local.get $args))
+    (then (call $arity-count (i32.const 0) (i32.const 1) (i32.const 2147483647))))
   ;; Validate all arguments before an early mismatch can return. In particular,
   ;; a bad later argument must not be hidden by an earlier unequal pair.
   #@(local.set $scan (local.get $args))

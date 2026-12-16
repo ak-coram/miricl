@@ -10,7 +10,20 @@
 (defpackage #:miricl-debugger
   (:use #:cl)
   (:export #:frames #:frame-name #:frame-form #:frame-locals #:eval-in-frame
+           #:condition-diagnostic #:complete-diagnostic #:format-diagnostic #:copy-diagnostic
+           #:with-diagnostic-input #:*diagnostic-context* #:*diagnostic-observer*
+           #:*diagnostic-provider* #:*diagnostic-excerpts* #:*diagnostic-values*
            #:*step-hook* #:set-breakpoint #:remove-breakpoint #:clear-breakpoints))
+
+;; The host lowers forms without a guest reader or a live source request.
+(defvar miricl-debugger::*origin* nil)
+(defvar miricl-debugger::*phase* nil)
+(defvar miricl-debugger::*related-binding* nil)
+(defvar miricl-debugger:*diagnostic-values* t)
+(defun miricl-debugger::%origin (form parent &optional cell)
+  (declare (ignore form cell)) parent)
+(defun miricl-debugger::%location (origin level &optional definition leaf)
+  (declare (ignore origin level definition leaf)) nil)
 
 (defpackage #:miricl-js
   (:use #:cl)
@@ -81,8 +94,8 @@
            #:evaluate #:evaluate-string #:load-source #:read-form #:repl
            #:interpreter-wasm #:write-interpreter-wasm
            #:interpreter-error #:interpreter-package-error #:interpreter-unbound-variable
-           #:interpreter-error-backtrace
-           #:interpreter-warning
+           #:interpreter-error-backtrace #:interpreter-error-diagnostic
+           #:interpreter-warning #:interpreter-warning-diagnostic
            #:guest-function-p #:guest-instance-p
            #:guest-opaque-object-p
            #:guest-condition-p #:guest-restart-p

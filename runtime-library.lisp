@@ -1,9 +1,7 @@
 ;;;; Build-time lowering of private Lisp libraries into guest object literals.
 (in-package #:miricl)
 
-(defparameter *shared-loop-symbols*
-  '(%%while %%arithmetic-step %%case-form %%list-test %%list-accumulate
-    %%numeric-collect %%parallel-place-form %iterator-operations))
+(defvar *shared-loop-symbols* nil) ; computed with the LOOP symbol bank
 
 (defvar *runtime-library-compiler-statistics* t)
 

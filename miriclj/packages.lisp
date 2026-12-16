@@ -1,7 +1,7 @@
 (defpackage #:miriclj
   (:use #:cl)
-  (:export #:pr-value #:make-source-reader #:read-form #:clj-error
-           #:clj-error-message #:clj-error-category #:clj-error-data))
+  (:export #:pr-value #:make-source-reader #:read-form #:form-range #:clj-error
+           #:clj-error-message #:clj-error-category #:clj-error-data #:clj-error-cause))
 
 (defpackage :miriclj.hir
   (:use :cl)

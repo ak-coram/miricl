@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
+import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 
 const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: []};
@@ -17,6 +18,7 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--repl-bridge') { options.tcpBridge = true; continue; }
   if (arg === '--dev-server') { options.devServer = true; continue; }
   if (arg === '--native') { options.native = true; continue; }
+  if (arg === '--full-trace') { options.fullTrace = true; continue; }
   if (arg === '--no-strip') { options.noStrip = true; continue; }
   if (arg === '--help' || arg === '-h') { help = true; continue; }
   const name = arg.split('=', 1)[0];
@@ -57,6 +59,8 @@ if (help) {
   --dev-server --repl-bridge  Browser REPL, HTTP server, and TCP listener
 
   Local evaluation defaults to miricl.wasm. Listener modes default to miricl-repl.wasm.
+  --full-trace               Print full local traces and expansion details
+  ,details                   Show the last local reports until the next input
 
   --bundle SYSTEM            Compile one ASDF system and its dependencies, then exit
   --optimize SYSTEM          Remove unreachable definitions from an ASDF FASL bundle
@@ -76,10 +80,37 @@ if (help) {
   const bridge = await startReplBridge(image ?? 'miricl-repl.wasm', options);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => bridge.close());
 } else {
+  const fullTrace = options.fullTrace || !!(options.bundle || options.optimize);
+  let reports = [];
+  function remember(diagnostic, backtrace) {
+    if (!diagnostic) return;
+    if (reports.length >= 32) reports.shift();
+    reports.push({diagnostic, backtrace});
+  }
+  function warnings(result) {
+    // WARN already wrote to the selected stream in program order. Keep
+    // presentation data available separately without echoing that message.
+    for (const warning of result.warnings ?? []) {
+      remember(warning);
+      if (fullTrace) {
+        const details = [diagnosticUI.text(warning, {omitHeading: true}),
+          diagnosticUI.text(warning, {details: 'all'})].filter(Boolean).join('\n');
+        if (details) process.stderr.write(details + '\n');
+      }
+    }
+  }
   function report(error) {
     if (error.output) process.stdout.write(error.output);
-    process.stderr.write(`Error: ${error.message}\n`);
-    if (error.backtrace) process.stderr.write(error.backtrace);
+    warnings(error);
+    const {diagnostic, backtrace} = error;
+    if (diagnostic) {
+      if (diagnostic.id !== undefined && reports.some(item => item.diagnostic.id === diagnostic.id)) return;
+      remember(diagnostic, backtrace);
+      process.stderr.write(diagnosticUI.format(diagnostic, fullTrace && 'all', backtrace) + '\n');
+    } else {
+      process.stderr.write(`Error: ${diagnosticUI.escape(error.message)}\n`);
+      if (backtrace) process.stderr.write(diagnosticUI.trace(backtrace));
+    }
   }
   const {replCompilerImage} = await import('./repl-bridge.mjs');
   const selectedImage = image ?? 'miricl.wasm';
@@ -88,10 +119,14 @@ if (help) {
   const compilerImage = options.bundle || options.optimize || path.basename(selectedImage) === 'miricl-repl.wasm'
     ? await replCompilerImage(selectedImage) : undefined;
   const {TerminalDebugger} = await import('./terminal-debugger.mjs');
-  const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger();
+  const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
   const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
     onOutput: output => process.stdout.write(output), onThreadError: report,
-    onDebugger: debuggerUI && (event => debuggerUI.handle(event))
+    onDebugger: debuggerUI && (event => {
+      if (event.type === 'stopped' && !debuggerUI.sessions.has(event.stop.sessionId))
+        remember(event.stop.diagnostic, event.stop.backtrace);
+      debuggerUI.handle(event);
+    })
   });
   const {HostFilesystem} = await import('./host-filesystem.mjs');
   const filesystem = new HostFilesystem(interpreter, options.directory);
@@ -113,6 +148,7 @@ if (help) {
           reason: options.native ? 'Collects portable ASDF compilation and retained native compilation together.' : undefined},
         () => interpreter.evaluateAsync(`(${operation} ${system}${output}${optimization})`, {eof: true}));
       if (result.output) process.stdout.write(result.output);
+      warnings(result);
       await filesystem.publish();
       if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
         await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
@@ -132,7 +168,7 @@ if (help) {
   } else {
     const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
     const input = readline.createInterface({input: process.stdin, output: process.stdout, terminal});
-    let pending = '', quit = false, ended = false, evaluating = false, finished = false;
+    let pending = '', submission = 0, quit = false, ended = false, evaluating = false, finished = false;
     const lines = [];
     const commands = new Set();
     let finish;
@@ -145,9 +181,12 @@ if (help) {
     }
     async function submit(source, eof = false) {
       evaluating = true;
+      reports = [];
       try {
-        const result = await interpreter.evaluateAsync(source, {eof});
+        const result = await interpreter.evaluateAsync(source,
+          {eof, source: `<repl-${submission}>`, revision: submission});
         if (result.output) process.stdout.write(result.output);
+        warnings(result);
         await filesystem.publish();
         if (!result.incomplete) pending = '';
         if (result.quit) {quit = true; lines.length = 0; input.close();}
@@ -167,7 +206,19 @@ if (help) {
         return;
       }
       if (evaluating) return;
-      if (lines.length) {pending += lines.shift() + '\n'; void submit(pending); return;}
+      while (!pending && lines[0]?.trim() === ',details') {
+        lines.shift();
+        if (!reports.length) process.stderr.write('No diagnostic for the previous input.\n');
+        for (const {diagnostic, backtrace} of reports)
+          process.stderr.write(diagnosticUI.format(diagnostic, 'all', backtrace) + '\n');
+        prompt();
+      }
+      if (lines.length) {
+        if (!pending) submission++;
+        pending += lines.shift() + '\n';
+        void submit(pending);
+        return;
+      }
       if (ended) {
         if (pending && !quit) {const source = pending; pending = ''; void submit(source, true);}
         else {finished = true; finish();}

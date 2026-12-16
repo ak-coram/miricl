@@ -101,8 +101,8 @@
   #@(block $done (loop $copy (br_if $done (i32.ge_u (local.get $i) (local.get $length)))
     (i32.store8 (local.get $i) (array.get $digits (local.get $bytes) (local.get $i)))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
+  #@(global.set $diagnostic-eof (local.get $eof))
   #@(drop (call $evaluate-source (local.get $length)))
-  (wat-fail-when #@(i32.and (local.get $eof) (i32.eq (global.get $text-status) (i32.const 1))) :incomplete-input)
   #@(call $terminal-write)
   #@(global.get $text-status))
 
@@ -166,6 +166,16 @@
     (global.set $terminal-bundle-failed (i32.const 1)))
   #@(call $terminal-write))
 
+(define-runtime-function $terminal-error () ()
+  (:locals ($text :nullable-object))
+  #@(if (i32.eqz (ref.is_null (global.get $diagnostic-event)))
+    (then (local.set $text (call $car (call $property-cell (global.get $diagnostic-event)
+            ,(clos-library-reference :text))))))
+  #@(if (call $stringp-native (local.get $text))
+    (then (call $print-text (local.get $text)))
+    (else ,(emit-text "Error: ") (call $print-error)))
+  #@(call $emit-char (i32.const 10)))
+
 (define-runtime-function $terminal-start
     ()
     ()
@@ -206,8 +216,7 @@
       (call $unwind)
       (global.set $source (ref.null eq))
       (global.set $source-end (i32.const 0))
-      (global.set $cursor (global.get $text-output-length)) ,(emit-text "Error: ") (call $print-error)
-      (call $emit-char (i32.const 10)) (call $print-backtrace)
+      (global.set $cursor (global.get $text-output-length)) (call $terminal-error)
       (call $terminal-write) (local.set $status (i32.const 0)))
     (if (i32.or (i32.eq (local.get $c) (i32.const -1)) (i32.eq (local.get $status) (i32.const 2))) (then (return)))
     (if (i32.eqz (local.get $status)) (then (local.set $length (i32.const 0)))) (br $prompt)))
@@ -241,5 +250,5 @@
   #@(global $terminal-build-report (mut (ref null eq)) (ref.null eq))
   #@(global $terminal-bundle-failed (export "terminal-bundle-failed") (mut i32) (i32.const 0))
   ($terminal-bundle-configure) ($terminal-build-option) ($terminal-bundle)
-  ($terminal-submit)
+  ($terminal-submit) ($terminal-error)
   ($terminal-start))

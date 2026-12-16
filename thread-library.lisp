@@ -47,20 +47,16 @@
 (defparameter *default-special-bindings* nil)
 
 (defun %entry (thread function bindings)
+  ;; A declining SIGNAL must be able to return, even for an ERROR object.
+  ;; The scheduler records a failed outcome only if a transfer actually
+  ;; escapes this entry, after the thread's hooks, restarts and cleanups.
   (let ((outcome
           (catch '%thread-exit
-            (handler-case
-                (progn
-                  (%thread 16)
-                  (let ((bindings (remove-duplicates bindings :key #'car :from-end t)))
-                    (progv (mapcar #'car bindings)
-                        (mapcar (lambda (binding) (eval (cdr binding))) bindings)
-                      (cons (multiple-value-list
-                        (if (or (miricl::%%debugger 11) *debugger-hook*)
-                            (handler-bind ((serious-condition #'miricl-debugger::%unhandled-thread-condition))
-                              (funcall function))
-                            (funcall function))) nil))))
-              (serious-condition (condition) (cons nil condition))))))
+            (%thread 16)
+            (let ((bindings (remove-duplicates bindings :key #'car :from-end t)))
+              (progv (mapcar #'car bindings)
+                  (mapcar (lambda (binding) (eval (cdr binding))) bindings)
+                (cons (multiple-value-list (funcall function)) nil))))))
     (%finish thread outcome)))
 (defun %finish (thread outcome)
   (%critical

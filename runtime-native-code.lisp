@@ -194,6 +194,7 @@
     (local.get $arity) (local.get $slot)))
 
 (define-runtime-function $native-with-arity (($function :nullable-object) ($arity i32)) (:nullable-object)
+  (:locals ($copy (ref $native-function)))
   (wat-fail-when #@(i32.or (i32.gt_u (local.get $arity) (i32.const 16))
     (i32.eqz (ref.test (ref $native-function) (local.get $function)))) :expected-designator)
   ;; The installer has already set the arity of a checked direct root.
@@ -201,7 +202,7 @@
   #@(if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $function)))
     (f64.convert_i32_u (i32.add (local.get $arity) (i32.const 2))))
     (then (return (local.get $function))))
-  #@(struct.new $native-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
+  #@(local.set $copy (struct.new $native-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (f64.convert_i32_u (i32.add (local.get $arity) (i32.const 2)))
     (ref.null $digits)
     (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))) (struct.get $obj $b (ref.cast (ref $obj) (local.get $function)))
@@ -216,6 +217,11 @@
           (f64.gt (struct.get $obj $f (ref.cast (ref $obj) (local.get $function))) (f64.const 6))))
       (then (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $function))))
       (else (ref.null $native-direct-code)))))
+  #@(if (ref.test (ref $native-debug-function) (local.get $function))
+    (then (return_call $native-debug-wrap (local.get $copy)
+      (struct.get $native-debug-function $debug-code (ref.cast (ref $native-debug-function) (local.get $function)))
+      (struct.get $native-debug-function $debug-id (ref.cast (ref $native-debug-function) (local.get $function))))))
+  #@(local.get $copy))
 
 (define-runtime-function $native-code-size (($function :nullable-object)) (:nullable-object)
   (:locals ($size i32))
@@ -239,6 +245,10 @@
     (($function :nullable-object) ($code :object) ($id i32)) (:object)
   ;; Only debug-enabled modules allocate this subtype. Ordinary functions keep
   ;; their existing layout, allocation path and calling convention.
+  (wat-fail-when #@(i32.eqz (i32.and (ref.test (ref $native-function) (local.get $function))
+    (ref.test (ref $obj) (local.get $code)))) :malformed-form)
+  (wat-fail-when #@(i32.ge_u (local.get $id) (call $vector-length (call $vector-data
+    (struct.get $obj $a (ref.cast (ref $obj) (local.get $code)))))) :malformed-form)
   #@(struct.new $native-debug-function (call $allocate-object-tag (i32.const 8)) (i32.const 0)
     (struct.get $obj $f (ref.cast (ref $obj) (local.get $function)))
     (ref.null $digits)
@@ -252,61 +262,131 @@
 
 (define-runtime-function $native-debug-attach
     (($function :nullable-object) ($descriptor :nullable-object) ($id i32)) (:object)
-  (:locals ($slots (ref $vector)) ($code :nullable-object) ($data :digits)
-           ($start i32) ($length i32) ($i i32) ($word i32))
-  #@(local.set $slots (call $vector-data (local.get $descriptor)))
-  (wat-fail-when #@(i32.lt_u (call $vector-length (local.get $slots)) (i32.const 2)) :malformed-form)
-  #@(local.set $code (array.get $vector (local.get $slots) (i32.const 0)))
-  #@(if (i32.ne (call $tag (local.get $code)) (i32.const 9))
+  (:locals ($slots (ref $vector)) ($source :nullable-object) ($info :nullable-object)
+           ($code (ref null $obj)) ($data (ref null $native-bytes)) ($module (ref null $native-bytes))
+           ($start i32) ($length i32) ($i i32))
+  ;; Release the one in-progress FASL snapshot on normal and exceptional
+  ;; exits. A nested load can evict it. The next root then validates anew.
+  #@(if (i32.and (ref.is_null (local.get $function)) (ref.is_null (local.get $descriptor)))
     (then
-      ;; Pack the byte vector once per module. The descriptor is shared by
-      ;; entry points and closures; it never refers back to a function.
-      (call $native-code-bytes (extern.convert_any (local.get $code)))
-      (local.set $length) (local.set $start)
-      (local.set $data (array.new_default $digits
-        (i32.shr_u (i32.add (local.get $length) (i32.const 3)) (i32.const 2))))
-      (block $done (loop $pack (br_if $done (i32.eq (local.get $i) (local.get $length)))
-        (local.set $word (i32.shr_u (local.get $i) (i32.const 2)))
-        (array.set $digits (local.get $data) (local.get $word)
-          (i32.or (array.get $digits (local.get $data) (local.get $word))
-            (i32.shl (i32.load8_u (i32.add (local.get $start) (local.get $i)))
-              (i32.shl (i32.and (local.get $i) (i32.const 3)) (i32.const 3)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $pack)))
+      (global.set $native-debug-descriptor (ref.null eq))
+      (global.set $native-debug-code (ref.null $obj))
+      (global.set $native-debug-module (ref.null $native-bytes))
+      (return (call $symbol (i32.const 1)))))
+  #@(local.set $slots (call $vector-data (local.get $descriptor)))
+  (wat-fail-when #@(i32.ne (call $vector-length (local.get $slots)) (i32.const 4)) :malformed-form)
+  ;; A native FASL validates and packs a private snapshot before installing
+  ;; any entry. Its entries share that snapshot, keyed by descriptor identity.
+  ;; The cache has one slot outside image roots and never owns a callable.
+  #@(if (ref.eq (local.get $descriptor) (global.get $native-debug-descriptor))
+    (then (local.set $code (ref.as_non_null (global.get $native-debug-code))))
+    (else
+      (local.set $info (call $apply ,(clos-library-reference 'miricl-compiler::copy-native-debug-info)
+        (call $cons (local.get $descriptor) (ref.null eq))))
+      (local.set $source (call $vector-slot (local.get $slots) (i32.const 0)))
+      (if (i32.eqz (ref.is_null (local.get $source))) (then
+        (call $native-code-bytes (extern.convert_any (local.get $source)))
+        (local.set $length) (local.set $start)
+        (local.set $data (array.new_default $native-bytes (local.get $length)))
+        (block $done (loop $pack (br_if $done (i32.eq (local.get $i) (local.get $length)))
+          (array.set $native-bytes (local.get $data) (local.get $i)
+            (i32.load8_u (i32.add (local.get $start) (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $pack)))))
       (local.set $code ,(wat-new-object #@(i32.const 9) :n #@(local.get $length)
-        :digits #@(local.get $data) :a #@(array.get $vector (local.get $slots) (i32.const 1))))
-      (array.set $vector (local.get $slots) (i32.const 0) (local.get $code))))
+        :a #@(call $car (local.get $info)) :b #@(call $cdr (local.get $info)) :c #@(local.get $data)))
+      (if (ref.is_null (local.get $function)) (then
+        (global.set $native-debug-descriptor (local.get $descriptor))
+        (global.set $native-debug-module (ref.null $native-bytes))
+        (global.set $native-debug-code (local.get $code))))))
+  #@(if (ref.is_null (local.get $function)) (then (return (local.get $slots))))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $function))) :malformed-form)
+  #@(local.set $module (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $function))))
+  ;; Only the executable owns a reference to the module in an image. Keep
+  ;; private listing bytes solely on hosts without packed module storage.
+  #@(if (i32.eqz (ref.is_null (local.get $module))) (then
+    (local.set $data (ref.cast (ref null $native-bytes) (struct.get $obj $c (local.get $code))))
+    (if (i32.eqz (ref.is_null (local.get $data)))
+      (then
+        (local.set $length (struct.get $obj $n (local.get $code)))
+        ,(wat-fail-when #@(i32.ne (array.len (local.get $module)) (local.get $length)) :malformed-form)
+        (local.set $i (i32.const 0))
+        (block $done (loop $check (br_if $done (i32.eq (local.get $i) (local.get $length)))
+          ,(wat-fail-when #@(i32.ne (array.get_u $native-bytes (local.get $module) (local.get $i))
+                                    (array.get_u $native-bytes (local.get $data) (local.get $i))) :malformed-form)
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $check)))
+        (struct.set $obj $c (local.get $code) (ref.null eq))
+        (if (ref.eq (global.get $native-debug-code) (local.get $code))
+          (then (global.set $native-debug-module (local.get $module)))))
+      (else
+        ,(wat-fail-when #@(i32.and (i32.ne (struct.get $obj $n (local.get $code)) (i32.const 0))
+          (i32.eqz (ref.eq (global.get $native-debug-module) (local.get $module)))) :malformed-form)))))
   #@(call $native-debug-wrap (local.get $function) (ref.as_non_null (local.get $code)) (local.get $id)))
 
 (define-runtime-function $native-debug-close
     (($function externref) ($parent externref) ($id i32)) (externref)
   (:export-raw "native-debug-close")
-  (:locals ($owner :nullable-object))
-  #@(local.set $owner ,(native-object '(local.get $parent)))
+  (:locals ($owner :nullable-object) ($child :nullable-object))
+  #@(local.set $owner (call $native-checked-object (local.get $parent)))
   #@(if (ref.test (ref $native-debug-function) (local.get $owner))
-    (then (return (extern.convert_any (call $native-debug-wrap ,(native-object '(local.get $function))
-      (struct.get $native-debug-function $debug-code (ref.cast (ref $native-debug-function) (local.get $owner)))
-      (local.get $id))))))
+    (then
+      (local.set $child (call $native-checked-object (local.get $function)))
+      ,(wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $child))) :malformed-form)
+      ,(wat-fail-when #@(i32.eqz (ref.eq
+        (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $child)))
+        (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $owner))))) :malformed-form)
+      (return (extern.convert_any (call $native-debug-wrap (local.get $child)
+        (struct.get $native-debug-function $debug-code (ref.cast (ref $native-debug-function) (local.get $owner)))
+        (local.get $id))))))
   #@(local.get $function))
 
+(define-runtime-function $native-location-map (($owner (ref $native-debug-function))) (:nullable-object)
+  (:locals ($code :object) ($maps :nullable-object))
+  #@(local.set $code (struct.get $native-debug-function $debug-code (local.get $owner)))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (local.get $code))) :malformed-form)
+  #@(local.set $maps (struct.get $obj $b (ref.cast (ref $obj) (local.get $code))))
+  #@(if (ref.is_null (local.get $maps)) (then (return (ref.null eq))))
+  #@(call $vector-slot (call $vector-data (local.get $maps))
+    (struct.get $native-debug-function $debug-id (local.get $owner))))
+
+(define-runtime-function $native-site (($owner externref) ($id i32)) ()
+  (:export-raw "native-site")
+  (:locals ($function (ref $native-debug-function)) ($map :nullable-object))
+  #@(if (ref.test (ref $native-debug-function) (any.convert_extern (local.get $owner)))
+    (then
+      (local.set $function (ref.cast (ref $native-debug-function) (any.convert_extern (local.get $owner))))
+      (local.set $map (call $native-location-map (local.get $function)))
+      (if (i32.eqz (ref.is_null (local.get $map)))
+        (then (call $set-frame-location (local.get $function) (local.get $map) (local.get $id)))))))
+
 (define-runtime-function $native-debug-info (($function :nullable-object)) (:nullable-object)
-  (:locals ($code :object) ($index :nullable-object) ($bytes (ref $vector))
-           ($data :digits) ($length i32) ($i i32))
+  (:locals ($code :object) ($index :nullable-object) ($bytes (ref $vector)) ($map :nullable-object)
+           ($data (ref null $native-bytes)) ($length i32) ($i i32))
   #@(if (i32.eqz (ref.test (ref $native-debug-function) (local.get $function))) (then (return (ref.null eq))))
   #@(local.set $code (struct.get $native-debug-function $debug-code
     (ref.cast (ref $native-debug-function) (local.get $function))))
+  #@(local.set $map (call $native-location-map (ref.cast (ref $native-debug-function) (local.get $function))))
   #@(local.set $index (call $vector-slot (call $vector-data (struct.get $obj $a (ref.cast (ref $obj) (local.get $code))))
     (struct.get $native-debug-function $debug-id (ref.cast (ref $native-debug-function) (local.get $function)))))
   #@(if (ref.is_null (local.get $index)) (then (return (ref.null eq))))
   ;; Expand only while DISASSEMBLE runs, for the existing Lisp byte reader.
   #@(local.set $length (call $value-n (local.get $code)))
-  #@(local.set $data (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $code)))))
+  #@(if (ref.is_null (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $function))))
+    (then
+      ,(wat-fail-when #@(i32.eqz (ref.test (ref $native-bytes)
+        (struct.get $obj $c (ref.cast (ref $obj) (local.get $code))))) :malformed-form)
+      (local.set $data (ref.cast (ref $native-bytes) (struct.get $obj $c (ref.cast (ref $obj) (local.get $code))))))
+    (else (local.set $data (ref.as_non_null
+      (struct.get $native-function $module (ref.cast (ref $native-function) (local.get $function)))))))
+  (wat-fail-when #@(i32.ne (local.get $length) (array.len (local.get $data))) :malformed-form)
   #@(local.set $bytes (call $vector-allocate (local.get $length)))
   #@(block $done (loop $unpack (br_if $done (i32.eq (local.get $i) (local.get $length)))
     (array.set $vector (local.get $bytes) (local.get $i)
-      (call $int (i32.and (i32.shr_u
-        (array.get $digits (local.get $data) (i32.shr_u (local.get $i) (i32.const 2)))
-        (i32.shl (i32.and (local.get $i) (i32.const 3)) (i32.const 3))) (i32.const 255))))
+      (call $int (array.get_u $native-bytes (local.get $data) (local.get $i))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $unpack)))
+  #@(if (i32.eqz (ref.is_null (local.get $map))) (then
+    (local.set $index (call $cons (local.get $index)
+      (call $apply ,(clos-library-reference 'miricl-compiler::copy-location-map)
+        (call $cons (local.get $map) (call $cons (local.get $index) (ref.null eq))))))))
   #@(call $cons (local.get $bytes) (local.get $index)))
 
 (defun native-bank-slot-wat (field)
@@ -1125,8 +1205,8 @@
   ;; here instead of validating and then traversing the same spine again.
   #@(local.set $count (call $list-length-native (local.get $args)))
   #@(if (ref.is_null (local.get $count))
-    (then (call $type-fail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-      (i32.const ,(runtime-error-code :expected-designator)))))
+    (then (call $type-fail-detail (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+      (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :circular-list))))
   #@(local.get $count))
 
 (define-runtime-function $native-packet-ref-cl (($args :nullable-object) ($index :nullable-object)) (:nullable-object)
@@ -1319,9 +1399,8 @@
         ,(wat-fail-when #@(i32.eqz (call $native-check-arguments-cl
           (local.get $value) (call $int (local.get $count)) (call $int (local.get $maximum)))) :wrong-arity)
         (return)))))
-  (wat-fail-when #@(i32.or (i32.lt_u (local.get $size) (local.get $count))
-    (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
-      (i32.gt_u (local.get $size) (local.get $maximum)))) :wrong-arity))
+  #@(call $arity-count (local.get $size) (local.get $count)
+    (select (i32.const 2147483647) (local.get $maximum) (i32.lt_s (local.get $maximum) (i32.const 0)))))
 
 (define-runtime-function $native-unpack4 (($args externref) ($arity i32))
     (externref externref externref externref)
@@ -1608,8 +1687,8 @@
           (if (call $keyword-single-pair-valid-p (array.get $objects (local.get $packet) (local.get $start))
                 (local.get $names) (local.get $allow))
             (then (return)))))))
-  #@(drop (call $native-check-keywords-cl (local.get $value)
-    (call $int (local.get $start)) (local.get $names) (call $bool (local.get $allow)))))
+  #@(drop (call $keyword-result (call $native-check-keywords-cl (local.get $value)
+    (call $int (local.get $start)) (local.get $names) (call $bool (local.get $allow))))))
 
 (define-runtime-function $native-check-apply-arguments (($args externref) ($count i32)) ()
   (:export-raw "native-check-apply-arguments")
@@ -1659,7 +1738,7 @@
 
 (define-runtime-function $native-check-apply-list (($args externref)) ()
   (:export-raw "native-check-apply-list")
-  #@(call $check-apply-list (call $native-checked-value (local.get $args))))
+  #@(drop (call $checked-apply-tail (call $native-checked-value (local.get $args)))))
 
 (define-runtime-function $native-environment () (externref)
   (:export-raw "native-environment")
@@ -1879,17 +1958,18 @@
   (:export-raw "native-block-return")
   (:locals ($target :nullable-object))
   #@(local.set $target ,(native-object '(local.get $token)))
-  (wat-fail-when #@(i32.ne (call $tag (local.get $target)) (i32.const 21)) :control-error)
+  (wat-fail-when #@(i32.ne (call $tag (local.get $target)) (i32.const 21)) :control-error :invalid-transfer)
   ;; Source TAGBODY entries retain the resume spine and their shared owner.
   ;; HIR closures can capture these tokens while their enclosing source frame
   ;; is still active; use its ordinary transfer packet and cleanup machinery.
   #@(if (i32.eq (call $value-n (local.get $target)) (i32.const 1))
     (then
       ,(wat-fail-when #@(i32.eqz (call $member-eq
-        (struct.get $obj $c (ref.cast (ref $obj) (local.get $target))) (global.get $targets))) :control-error)
+        (struct.get $obj $c (ref.cast (ref $obj) (local.get $target))) (global.get $targets)))
+          :control-error :expired-tag #@(struct.get $obj $a (ref.cast (ref $obj) (local.get $target))))
       (call $transfer-to (struct.get $obj $c (ref.cast (ref $obj) (local.get $target))) (local.get $target))
       (unreachable)))
-  (wat-fail-when #@(i32.eqz (call $member-eq (local.get $target) (global.get $targets))) :control-error)
+  (wat-fail-when #@(i32.eqz (call $member-eq (local.get $target) (global.get $targets))) :control-error :expired-target)
   #@(call $transfer-to (local.get $target) ,(native-object '(local.get $values))))
 
 (define-runtime-function $native-block-match (($token externref)) (i32)
@@ -2077,7 +2157,7 @@
     (if (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $target))) ,(native-object '(local.get $tag)))
       (then (call $transfer-to (local.get $target) ,(native-object '(local.get $values)))))
     (local.set $scan (call $cdr (local.get $scan))) (br $next)))
-  (wat-fail :control-error))
+  (wat-fail :control-error :unmatched-throw (wat-string (native-object '(local.get $tag)))))
 
 (defun fixed-array-operations (write)
   (if write '(aref bit sbit) '(aref bit sbit array-in-bounds-p array-row-major-index)))
@@ -2927,11 +3007,13 @@
 
 (define-runtime-function $checked-sbit-ref
     (($array :nullable-object) ($index :nullable-object)) (:nullable-object)
-  (:locals ($bit :nullable-object))
+  (:locals ($bit :nullable-object) ($rank i32))
   #@(local.set $bit (call $packed-bit-ref (local.get $array) (local.get $index)))
   #@(if (i32.eqz (ref.is_null (local.get $bit))) (then (return (local.get $bit))))
   #@(call $array-bit-check (local.get $array) (i32.const 1))
-  (wat-fail-when #@(i32.ne (call $array-rank-value (local.get $array)) (i32.const 1)) :wrong-arity)
+  (wat-fail-when #@(i32.ne (local.tee $rank (call $array-rank-value (local.get $array))) (i32.const 1))
+    :wrong-arity :array-subscript #@(call $cons2 (ref.null eq) (call $int (i32.const 1))
+      (call $cons (call $int (local.get $rank)) (ref.null eq))))
   #@(call $array-element (local.get $array) (local.get $index) (ref.null eq) (i32.const 0)))
 
 (define-runtime-function $checked-sbit-raw (($array :nullable-object) ($index :nullable-object)) (i64)
@@ -3219,8 +3301,8 @@
   #@(if (ref.test (ref null $cons) (local.get $list))
     (then (local.set $size (call $public-list-length (local.get $list)))
       (if (ref.is_null (local.get $size))
-        (then (call $type-fail (local.get $list) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-          (i32.const ,(runtime-error-code :expected-designator)))))
+        (then (call $type-fail-detail (local.get $list) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+          (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :circular-list))))
       (return (extern.convert_any (local.get $size)))))
   #@(extern.convert_any (call $int (call $proper-sequence-length
     ,(native-object '(local.get $sequence))))))
@@ -7899,8 +7981,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (then
           (local.set $size (call $public-list-length (local.get $x)))
           (if (ref.is_null (local.get $size))
-            (then (call $type-fail (local.get $x) (call $symbol-value ,(clos-library-reference '%proper-list-type))
-                    (i32.const ,(runtime-error-code :expected-designator)))))
+            (then (call $type-fail-detail (local.get $x) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+                    (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :circular-list))))
           (local.set $limit (call $scalar-integer-value (local.get $size)))
           (if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $mode (i32.const 0)))))
         (else
@@ -8061,7 +8143,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-install) ($native-function) ($native-function-with-code) ($native-capture-count) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-cached-entries) ($native-close-scalar) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture-cell) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
   ($native-attach-scalar-root) ($runtime-owner-remember) ($runtime-owner-p) ($native-scalar-owner-p) ($native-scalar-ignores-first-p)
   ($native-scalar-apply-ready) ($native-check-scalar-inputs) ($native-scalar-ingress)
-  ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-debug-info)
+  #@(global $native-debug-descriptor (mut (ref null eq)) (ref.null eq))
+  #@(global $native-debug-code (mut (ref null $obj)) (ref.null $obj))
+  #@(global $native-debug-module (mut (ref null $native-bytes)) (ref.null $native-bytes))
+  ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-location-map)
+  ($native-site) ($native-debug-info)
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-ordinary-apply) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   ($native-checked-object) ($native-checked-value) ($native-checked-designator) ($native-arguments)

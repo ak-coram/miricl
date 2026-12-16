@@ -381,8 +381,8 @@
       (call $natural-count (struct.get $obj $b (ref.cast (ref $obj) (local.get $request)))) (struct.get $obj $c (ref.cast (ref $obj) (local.get $request))))) (br $finished)))
     (local.set $thrown (i32.const 1)))
   #@(global.set $dynamic-variables (local.get $saved))
-  #@(drop (call $pretty-finish (local.get $document)))
-  #@(if (local.get $thrown) (then (throw $transfer))))
+  #@(if (local.get $thrown) (then (return_call $finish-output-transfer (local.get $document) (ref.null eq))))
+  #@(drop (call $pretty-finish (local.get $document))))
 
 (define-runtime-function $pretty-action (($function :nullable-object) ($stream :nullable-object)) ()
   #@(if (i32.eq (call $tag (local.get $function)) (i32.const 13))

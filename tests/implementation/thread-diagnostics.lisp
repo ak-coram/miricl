@@ -1,0 +1,37 @@
+;;;; Thread-local source and publication at the scheduler boundary.
+(let* ((condition (make-condition 'simple-error :format-control "return normally"))
+       (events nil)
+       (normal (miricl-threads:make-thread
+                 (lambda ()
+                   (let ((miricl-debugger:*diagnostic-observer*
+                           (lambda (record object) (push (cons record object) events))))
+                     (signal condition)
+                     (handler-case (error condition) (simple-error (c) (values :handled c))))))))
+  (assert (equal (multiple-value-list (miricl-threads:join-thread normal))
+                 (list :handled condition)))
+  (assert (null events))
+  (let ((reports (make-array 2 :initial-element nil)))
+    (labels ((start (i name source)
+               (miricl-threads:make-thread
+                 (lambda ()
+                   (with-input-from-string (input source)
+                     (miricl-debugger:with-diagnostic-input
+                         (input :source name :text source :operation :read)
+                       (let ((miricl-debugger:*diagnostic-observer*
+                               (lambda (record object) (push (cons record object) (svref reports i)))))
+                         (read input)
+                         (miricl-threads:thread-yield)
+                         (read input)))))))
+             (check (i worker name offset)
+               (handler-case (progn (miricl-threads:join-thread worker) nil)
+                 (miricl-threads:abnormal-exit (failure)
+                   (let* ((object (miricl-threads:abnormal-exit-condition failure))
+                          (event (car (svref reports i)))
+                          (site (getf (car event) :primary)))
+                     (and (typep object 'reader-error)
+                          (eq object (cdr event)) (null (cdr (svref reports i)))
+                          (eq :read (getf (car event) :phase))
+                          (equal name (getf site :source))
+                          (eql offset (getf site :start))))))))
+      (let ((a (start 0 "first" "42 )")) (b (start 1 "second" "12345 )")))
+        (and (check 1 b "second" 6) (check 0 a "first" 3))))))

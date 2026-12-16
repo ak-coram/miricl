@@ -155,8 +155,8 @@
     (then
       (local.set $count (call $natural-count (local.get $argument)))
       (if (i32.eq (local.get $count) (i32.const 0)) (then (call $type-fail (local.get $object) (ref.null eq) (i32.const ,(runtime-error-code :malformed-form)))))
-      (if (i32.eq (local.get $count) (i32.const 1)) (then (call $fail (i32.const ,(runtime-error-code :empty-vector)))))
-      (if (i32.eq (local.get $count) (i32.const 2)) (then (call $fail (i32.const ,(runtime-error-code :not-adjustable)))))
+      (if (i32.eq (local.get $count) (i32.const 1)) (then ,(wat-fail :empty-vector :empty-vector)))
+      (if (i32.eq (local.get $count) (i32.const 2)) (then ,(wat-fail :not-adjustable :not-adjustable)))
       (if (i32.eq (local.get $count) (i32.const 3)) (then (call $type-fail (local.get $object) (ref.null eq) (i32.const ,(runtime-error-code :malformed-form)))))
       (if (i32.eq (local.get $count) (i32.const 4))
         (then (call $type-fail (local.get $object)
@@ -259,7 +259,7 @@
       ,(wat-fail-when #@(i32.or (i32.ne (call $tag (local.get $object)) (i32.const 35))
                               (i32.ne (call $tag (local.get $argument)) (i32.const 35))) :malformed-form)
       ,(wat-fail-when #@(i32.or (i32.eqz (i32.and (call $value-n (local.get $object)) (i32.const 4)))
-                              (i32.eqz (i32.and (call $value-n (local.get $argument)) (i32.const 4)))) :not-adjustable)
+                              (i32.eqz (i32.and (call $value-n (local.get $argument)) (i32.const 4)))) :not-adjustable :not-adjustable)
       ,(wat-fail-when #@(i32.ne (call $array-kind (local.get $object)) (call $array-kind (local.get $argument))) :malformed-form)
       ,(wat-fail-when #@(i32.ne (call $array-rank-value (local.get $object)) (call $array-rank-value (local.get $argument))) :malformed-form)
       ;; The callback itself is public: repeat the checked chain boundary before
@@ -440,7 +440,7 @@
       (call $array-adjust-check (call $car (local.get $args)))
       (local.set $vector (call $require-fill-pointer (call $car (local.get $args))))
       (local.set $fill (struct.get $array $fill (local.get $vector)))
-      ,(wat-fail-when #@(i32.eqz (local.get $fill)) :empty-vector)
+      ,(wat-fail-when #@(i32.eqz (local.get $fill)) :empty-vector :empty-vector)
       (local.set $fill (i32.sub (local.get $fill) (i32.const 1)))
       (struct.set $array $fill (local.get $vector) (local.get $fill))
       (return (call $array-element (local.get $vector) (call $int (local.get $fill)) (ref.null eq) (i32.const 0)))))
@@ -466,7 +466,7 @@
   #@(if (i32.eq (local.get $fill) (local.get $length))
     (then
       (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'vector-push))) (then (return (ref.null eq))))
-      ,(wat-fail-when #@(i32.eqz (i32.and (call $value-n (local.get $array)) (i32.const 4))) :not-adjustable)
+      ,(wat-fail-when #@(i32.eqz (i32.and (call $value-n (local.get $array)) (i32.const 4))) :not-adjustable :not-adjustable)
       (local.set $kind (call $array-kind (local.get $array)))
       ;; Check the new element before any growth can change the vector.
       (if (i32.and (i32.ne (local.get $kind) (i32.const 0)) (i32.ne (local.get $kind) (i32.const 3)))

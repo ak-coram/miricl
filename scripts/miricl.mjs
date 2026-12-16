@@ -1,5 +1,32 @@
-const coreImageVersion = 25;
-var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}async evaluate(t,{eof:e=!1}={},s=!1){if(this.closed)throw new Error("The interpreter has been closed.");if(this.main)throw new Error("An evaluation is already running.");if(this.owner.javascript?.depth>0)throw new Error("Cannot start an evaluation inside a Lisp callback.");this.main=!0,this.initialized||(this.vm["thread-save"](),this.initialized=!0),this.vm["thread-enter"](0),this.vm["thread-main-state"](0),this.vm["thread-active"].value=1;const r=this.owner.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0,this.startSegment();try{const n=await this.evaluateSource(s?-1:r.length),o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.owner.text(n),incomplete:o===1,quit:o===2}}catch(n){throw n instanceof MiriclError?n:(this.vm["thread-active"].value=0,this.owner.failure(n))}finally{this.endSegment(),this.vm["thread-save"](),this.vm["thread-main-state"](1),this.vm["thread-active"].value=0,this.main=!1,this.schedule()}}}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
+const coreImageVersion = 26;
+var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}
+  async evaluate(source, options = {}, restart = false) {
+    if (this.closed) throw new Error("The interpreter has been closed.");
+    if (this.main) throw new Error("An evaluation is already running.");
+    if (this.owner.javascript?.depth > 0) throw new Error("Cannot start an evaluation inside a Lisp callback.");
+    this.main = true;
+    if (!this.initialized) { this.vm["thread-save"](); this.initialized = true; }
+    this.vm["thread-enter"](0);
+    this.vm["thread-main-state"](0);
+    this.vm["thread-active"].value = 1;
+    try {
+      const length = this.owner.prepareInput(source, options);
+      this.startSegment();
+      try {
+        return this.owner.evaluationResult(await this.evaluateSource(restart ? -1 : length));
+      } catch (error) {
+        this.vm["thread-active"].value = 0;
+        throw error instanceof MiriclError ? error : this.owner.failure(error);
+      } finally { this.endSegment(); }
+    } finally {
+      this.vm["thread-save"]();
+      this.vm["thread-main-state"](1);
+      this.vm["thread-active"].value = 0;
+      this.main = false;
+      this.schedule();
+    }
+  }
+}class te{static{S(this,"WeakHashTables")}constructor(t){this.host=t,this.vm=t.vm,this.tables=new WeakMap,this.iterators=new WeakSet}bridge(t,e,s=null,r=null){return this.vm["weak-hash-bridge"](t,e,s,r)}mode(t){return this.bridge(0,t)}create(t,e){if(typeof WeakRef!="function"||typeof FinalizationRegistry!="function")throw new Error("This JavaScript host does not support weak references.");const s=this.host.text(this.host.link(7,e));if(!["KEY","VALUE"].includes(s))throw new Error("Unsupported weak hash table weakness.");return this.bridge(s==="KEY"?3:4,t),this.state(t),t}state(t){let e=this.tables.get(t);if(e)return e;const s=this.mode(t);if(s!==1&&s!==2)throw new TypeError("Expected a weak hash table.");return this.hasTables=!0,e={mode:s,buckets:new Map,ephemerons:new WeakMap,version:{}},e.registry=new FinalizationRegistry(r=>{r.active=!1,e.version={};const i=e.buckets.get(r.hash);if(!i)return;const n=i.filter(o=>o.active);n.length?e.buckets.set(r.hash,n):e.buckets.delete(r.hash)}),this.tables.set(t,e),e}target(t){return t.weak?t.weak.deref():t.target}pair(t,e){if(!e.active)return;if(!e.weak)return e.pair;const s=e.weak.deref();if(s!==void 0)return t.ephemerons.get(s)?.get(e)}remove(t,e){if(e.active)t.version={};const s=this.target(e);if(e.weak&&s!==void 0){const r=t.ephemerons.get(s);r?.delete(e),r?.size||t.ephemerons.delete(s),t.registry.unregister(e)}e.active=!1,e.pair=void 0,e.target=void 0}find(table, key) {
   const hash = this.bridge(1, table, key);
   //~ EQUALP can descend into an ordinary table and invoke its callbacks.
   //~ A comparison is usable only while the same weak backing is current.
@@ -1853,6 +1880,8 @@ function le(w,t,e,tables){
     A[id] = layout.create();
   }
   const nativeBytes = new Map(), nativeBytesType = w['core-native-bytes-type'].value;
+  const listingBounds = new Map(), locationOwners = [];
+  let packedBytes = 0;
   const digitsType = w['core-digits-type'].value;
   const scratch = w['javascript-buffer'];
   const blocksType = w['core-blocks-type'].value;
@@ -2012,6 +2041,7 @@ function le(w,t,e,tables){
       const length = coreColumn(cols, 0, open).word();
       if (length > 0x7fffffff || (layout.type === blocksType && (length & 1)))
         throw new Error('Invalid array length in Miricl image.');
+      if (layout.type === blocksType) packedBytes += 8 * length;
       const vector = layout.type === w['core-vector-type'].value;
       const meta = vector ? coreColumn(cols, 1, open).word() : 0;
       if (!O(layout.signature)) A[id] = numericArray(id, layout, length);
@@ -2074,6 +2104,7 @@ function le(w,t,e,tables){
         let module = E.get(code);
         if (!module) E.set(code, module = {entries: new Set()});
         module.entries.add(layout.values[entry]);
+        if (layout.signature.endsWith('ri')) module.debug = true;
         //~ Native functions and debug wrappers have a size and direct-code field.
         //~ Direct-code records share the module but carry no size.
         if (layout.signature[entry + 2] === 'R') {
@@ -2115,7 +2146,13 @@ function le(w,t,e,tables){
       if (!bytes) throw new Error('Invalid native code reference in Miricl image.');
       if (module.size !== undefined && bytes.length !== module.size)
         throw new Error('Invalid native code size in Miricl image.');
-      E.set(code, he(w, bytes, module.entries, e));
+      if (module.debug) {
+        const executable = new WebAssembly.Module(bytes);
+        const first = WebAssembly.Module.imports(executable).filter(row => row.kind === 'function').length;
+        for (const {kind, payload} of q(bytes)) if (kind === 10)
+          listingBounds.set(A[code >>> 1], [first, first + new $(payload).word(), bytes.length]);
+        E.set(code, loadNativeInstance(executable, bytes, w, e, module.entries).bindings);
+      } else E.set(code, he(w, bytes, module.entries, e));
     } else {
       const entries = new Map();
       for (const name of ['core-compiler-functions', 'core-frontend-functions']) {
@@ -2233,6 +2270,9 @@ function le(w,t,e,tables){
     const layout = x[g[index]];
     if (layout.entry >= 0 && layout.signature[layout.entry + 2] === "R")
       w["core-intern-restored-arity"](A[index]);
+    if ((layout.entry >= 0 && layout.signature.endsWith('ri')) ||
+        ((R(layout.prefix ?? 0) & 63) === 8 && layout.signature === 'iIlrRRR' &&
+         layout.read(A[index])[1] === 2147483641)) locationOwners.push(index);
     if (layout.type === arrayType || ((R(layout.prefix ?? 0) & 63) === 35 &&
       layout.signature.startsWith("iIlrRRR"))) {
       try {
@@ -2300,6 +2340,129 @@ function le(w,t,e,tables){
       const claim = privateStorage.get(ref);
       if (!claim) privateStorage.set(ref, {table, index, descriptor: position % 6 === 0});
       else throw new Error(`Invalid hash table at object ${index} in Miricl image: shared private storage.`);
+    }
+  }
+  //~ Validate diagnostic data before publishing roots. Only generated WasmGC
+  //~ accessors are used here; even malformed tables cannot run a Lisp reader,
+  //~ printer, condition handler, or source lookup. Never follow names as paths.
+  if (locationOwners.length) {
+    const vectors = r[w['core-vector-type'].value], at = vectors.read;
+    const visited = new Map(), number = new DataView(new ArrayBuffer(8));
+    let work = wordCount + t.length + packedBytes;
+    const require = (ok, why) => {if (!ok) throw new Error(why);};
+    const natural = n => Number.isInteger(n) && n >= 0;
+    function length(vector, min, max = min) {
+      require(type(vector) === vectors.type, 'Expected a location vector.');
+      const count = vectors.length(vector);
+      require(count >= min && count <= max && (work -= count) >= 0, 'Invalid location table length.');
+      return count;
+    }
+    function text(value, limit) {
+      require(type(value) === packedType, 'Expected location text.');
+      const [, size, kind] = r[packedType].read(value);
+      require(size <= limit && (kind === 1 || (kind === 3 && !size)), 'Invalid location text bounds.');
+      return size;
+    }
+    function operators(names) {
+      for (let j = length(names, 1, 12); j; ) text(at(names, --j), 128);
+    }
+    function locationMap(table, expected, level, bounds) {
+      if (table === null) return 0;
+      length(table, 4);
+      const owner = at(table, 0), entries = at(table, 1), key = at(table, 2);
+      require(natural(owner) && (expected === null || expected === owner) &&
+        (!bounds || (owner >= bounds[0] && owner < bounds[1])), 'Invalid source location owner.');
+      if (key !== null) {
+        length(key, 1);
+        const slot = at(key, 0);
+        require(natural(slot) && slot < 512, 'Invalid session location key.');
+      }
+      const count = length(entries, 1, 4096);
+      require(at(table, 3) === count, 'Truncated source location table.');
+      for (let i = 0; i < count; i++) {
+        const entry = at(entries, i);
+        if (entry === null) continue;
+        const width = length(entry, 12, 13);
+        const [flags, source, revision, start, end, line, column, excerpt, base, name, arity, parents, request] =
+          Array.from({length: width}, (_, field) => at(entry, field));
+        const quality = flags & 3;
+        require(natural(flags) && flags < 96 && quality >= 2 && quality <= level, 'Invalid source location kind.');
+        if (source !== null) {
+          text(source, 1024);
+          if (revision !== null && !natural(revision)) text(revision, 128);
+          require(natural(start) && natural(end) && start <= end && natural(line) && line &&
+            natural(column) && column, 'Invalid source location extent.');
+        } else require(name !== null && [revision, start, end, line, column, excerpt].every(x => x === null),
+          'Missing source location identity.');
+        if (name !== null) text(name, 256);
+        if (arity !== null) text(arity, 32);
+        require(excerpt === null ? base === null :
+          quality === 3 && natural(base) && base <= start && start <= base + text(excerpt, 240),
+          'Invalid source excerpt.');
+        if (parents !== null) operators(parents);
+        if (width === 13) {
+          if (flags & 4) length(request, 0);
+          else operators(request);
+        }
+      }
+      return count;
+    }
+    for (const index of locationOwners) {
+      const layout = x[g[index]], fields = layout.read(A[index]), slot = layout.entry;
+      try {
+        if (slot >= 0) {
+          const module = fields[slot - 1], code = fields[slot + 3], id = fields[slot + 4];
+          const bounds = listingBounds.get(module), header = r[type(code)];
+          require(bounds && header?.signature === 'iIlrRRR', 'Invalid native listing descriptor.');
+          const [tag, size, , , indices, maps, extra] = header.read(code);
+          require((tag & 63) === 9 && extra === null && (!size || size === bounds[2]),
+            'Invalid native listing storage.');
+          if (!visited.has(code)) {
+            visited.set(code, module);
+            const count = length(indices, 1, 1048576);
+            if (maps !== null) length(maps, count);
+            for (let i = 0; i < count; i++) {
+              const body = at(indices, i);
+              require(body === null || (size && natural(body) && body >= bounds[0] && body < bounds[1]),
+                'Invalid native listing index.');
+              if (maps !== null) locationMap(at(maps, i), body, body === null ? 0 : 3, bounds);
+            }
+          }
+          require(visited.get(code) === module && natural(id) && id < vectors.length(indices),
+            'Invalid native listing generation.');
+          const body = at(indices, id);
+          require(body === null || body === F(fields[slot]), 'Native listing names another function.');
+        } else {
+          const payload = fields[4];
+          length(payload, 2);
+          const functions = at(payload, 1);
+          number.setBigInt64(0, fields[2]);
+          const id = number.getFloat64(0);
+          require(natural(id) && type(functions) === vectors.type && id < vectors.length(functions),
+            'Invalid HIR function ordinal.');
+          if (visited.has(payload)) continue;
+          visited.set(payload, null);
+          const count = length(functions, 1, 1048576);
+          for (let i = 0; i < count; i++) {
+            const fn = at(functions, i);
+            length(fn, 14);
+            const info = at(fn, 6), level = at(fn, 12);
+            require(natural(level) && level <= 3, 'Invalid HIR debug level.');
+            //~ Plain HIR may omit the map. Any marker still requires one.
+            const limit = info === null || length(info, 3, 4) === 3 ? 0 : locationMap(at(info, 3), i, level);
+            const blocks = at(fn, 5);
+            for (let n = length(blocks, 1, wordCount); n; ) {
+              const block = at(blocks, --n);
+              length(block, 3);
+              const code = at(block, 2);
+              require((work -= text(code, work)) >= 0 && w['core-check-hir-locations'](code, limit),
+                'Invalid HIR location instruction.');
+            }
+          }
+        }
+      } catch (cause) {
+        throw new Error(`Invalid source locations at object ${index} in Miricl image: ${cause.message}`, {cause});
+      }
     }
   }
   //~ Resolve each displacement edge once, including chains sharing a suffix.
@@ -2398,7 +2561,82 @@ if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate
     this.dev.filesystem = filesystem;
   } catch (error) { filesystem?.close(); throw error; }
 }
-saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}failure(t){const e=this.vm.error.value,s=this.text(this.vm["text-output-length"].value);!e&&this.vm["capture-backtrace"]&&this.vm["capture-backtrace"](),this.vm.unwind();const r=e?this.text(this.vm["format-error"]()):t.message;let i="";if(this.vm["format-backtrace"])try{i=this.text(this.vm["format-backtrace"]())}catch{this.vm.unwind()}return new MiriclError(r,e,s,i,t)}hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
+saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}
+  prepareInput(source, {source: name, revision, line = 1, column = 1, start = 0, eof = false}) {
+    const bridge = this.javascript;
+    const valid = (value, min) => Number.isSafeInteger(value) && value >= min && value <= 0x3fffffff;
+    if (!valid(line, 1) || !valid(column, 1) || !valid(start, 0) ||
+        (name != null && typeof name !== "string") ||
+        (revision != null && typeof revision !== "string" && !(Number.isSafeInteger(revision) && revision >= 0)))
+      throw new TypeError("Invalid source name, revision or starting position.");
+    this.vm["diagnostic-request"](name == null ? null : bridge.makeText(name),
+      revision == null ? null : typeof revision === "string" ? bridge.makeText(revision) : bridge.makeInteger(BigInt(revision)),
+      start, line, column, eof ? 1 : 0);
+    const bytes = this.encoder.encode(source), extra = bytes.length - this.vm.memory.buffer.byteLength;
+    if (extra > 0) this.vm.memory.grow(Math.ceil(extra / 65536));
+    new Uint8Array(this.vm.memory.buffer).set(bytes);
+    this.vm.error.value = 0;
+    return bytes.length;
+  }
+
+  diagnostic(warnings = false) {
+    const root = this.vm["diagnostic-event"](warnings ? 1 : 0);
+    if (!root) return warnings ? [] : undefined;
+    //~ The bridge already exposes CAR, CDR, SYMBOL-NAME and scalar conversion.
+    //~ A plist starts with a keyword. Sequences contain records or strings.
+    const bridge = this.javascript;
+    let budget = 65536;
+    const read = (object, depth) => {
+      if (depth > 16 || --budget <= 0) throw new Error("Diagnostic nesting or size exceeds limit.");
+      if (object === null || object === bridge.true) return object !== null;
+      const kind = bridge.kind(object);
+      if (kind === 6) return bridge.text(bridge.link(7, object)).toLowerCase();
+      if (kind !== 7) return bridge.toJS(object);
+      const fields = [];
+      const record = bridge.kind(bridge.link(0, object)) === 6;
+      for (; object !== null; object = bridge.link(1, object))
+        fields.push(read(bridge.link(0, object), depth + 1));
+      if (!record) return fields;
+      const result = {};
+      for (let i = 0; i < fields.length; i += 2) {
+        const name = fields[i].replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+        if (name !== "__proto__") result[name] = fields[i + 1];
+      }
+      return result;
+    };
+    try {
+      const record = read(root, 0);
+      return warnings ? record.reverse() : record;
+    } catch { return warnings ? [] : undefined; }
+  }
+
+  evaluationResult(length) {
+    const output = this.text(length), status = this.vm["text-status"].value;
+    const warnings = this.diagnostic(true), incomplete = status === 1;
+    return {output, incomplete, quit: status === 2, warnings,
+      ...(incomplete ? {pending: this.diagnostic()} : {})};
+  }
+
+  failure(cause) {
+    const code = this.vm.error.value, output = this.text(this.vm["text-output-length"].value);
+    if (!code && this.vm["capture-backtrace"]) this.vm["capture-backtrace"]();
+    this.vm.unwind();
+    const diagnostic = code ? this.diagnostic() : undefined;
+    let message = diagnostic?.message ?? cause.message, backtrace = "";
+    if (code && !diagnostic) {
+      try { message = this.text(this.vm["format-error"]()); }
+      catch { this.vm.unwind(); }
+    }
+    if (this.vm["format-backtrace"]) {
+      try { backtrace = this.text(this.vm["format-backtrace"]()); }
+      catch { this.vm.unwind(); }
+    }
+    const error = new MiriclError(message, code, output, backtrace, cause);
+    error.diagnostic = diagnostic;
+    error.warnings = this.diagnostic(true);
+    return error;
+  }
+  hostService(t,e){switch(t){case 0:return Date.now()/1e3+2208988800;case 1:return performance.now()-this.realOrigin;case 2:return this.cpuUsage?this.cpuUsage()-this.cpuOrigin:this.runTime+(this.activeStart===null?0:performance.now()-this.activeStart-this.sleepTime);case 3:{this.sleepBuffer??=new Int32Array(typeof SharedArrayBuffer=="function"?new SharedArrayBuffer(4):new WebAssembly.Memory({initial:1,maximum:1,shared:!0}).buffer);const s=performance.now();try{Atomics.wait(this.sleepBuffer,0,0,e)}catch{return-1}return this.sleepTime+=performance.now()-s,0}default:return-1}}text(t){return this.decoder.decode(new Uint8Array(this.vm.memory.buffer,0,t))}mountFile(t,e){if(typeof t!="string")throw new TypeError("mountFile expects a string path.");const s=S(r=>`"${r.replace(/["\\]/g,"\\$&")}"`,"string");if(e instanceof ArrayBuffer||ArrayBuffer.isView(e)){const r=e instanceof ArrayBuffer?new Uint8Array(e):new Uint8Array(e.buffer,e.byteOffset,e.byteLength),i=this.vm["filesystem-services"]?.get(0);this.vm["filesystem-services"]?.set(0,null);try{if(this.vm["filesystem-mount"]&&this.javascript){const n=this.javascript.makeText(t),o=this.vm["javascript-buffer"](r.length);return new Uint8Array(this.vm.memory.buffer,o,r.length).set(r),this.vm["filesystem-mount"](n,r.length),{output:"",incomplete:!1,quit:!1}}return this.evaluate(`(cl:progn
 \x20         (cl:with-open-file (stream ${s(t)} :direction :output
 \x20             :element-type '(cl:unsigned-byte 8) :if-exists :supersede)
 \x20           (cl:write-sequence '#(${r.join(" ")}) stream)) (cl:values))`,{eof:!0})}catch(n){throw n instanceof MiriclError?n:this.failure(n)}finally{this.vm["filesystem-services"]?.set(0,i??null)}}if(typeof e!="string")throw new TypeError("mountFile expects UTF-8 text or a byte buffer.");return this.evaluate(`(cl::register-source-file ${s(t)} ${s(e)})`,{eof:!0})}async readFile(t){if(typeof t!="string")throw new TypeError("readFile expects a string path.");if(this.vm["filesystem-local-data"]&&this.javascript)try{const[r,i]=this.vm["filesystem-local-data"](this.javascript.makeText(t));if(r>=0)return new Uint8Array(this.vm.memory.buffer,r,i).slice()}catch(r){throw this.failure(r)}const e=`"${t.replace(/["\\]/g,"\\$&")}"`,{output:s}=await this.evaluateAsync(`(cl:with-open-file
@@ -2413,19 +2651,20 @@ saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires t
       descriptions, restartDescriptions, canStep, hasResult, values, output, error] = fields;
     const indices = new Map(descriptions.map(([id], index) => [id, index]));
     const frames = [];
-    function addFrame(id, stackName) {
+    const diagnostic = this.diagnostic();
+    function addFrame(id, stackName, site, role) {
       const description = descriptions[indices.get(id)];
+      const context = {...(site ? {site, expansion: site.expansion} : {}), ...(role ? {role} : {})};
       if (!description) {
-        frames.push({id, name: stackName, inspectable: false, form: null, locals: []});
+        frames.push({id, name: stackName, inspectable: false, form: null, locals: [], ...context});
         return;
       }
       const [, name, form, bindings, language] = description;
       frames.push({id, name: language ? name : stackName ?? name, inspectable: true, form,
-        locals: bindings.map(([name, value]) => ({name, value})), ...(language ? {language} : {})});
+        locals: bindings.map(([name, value]) => ({name, value})), ...(language ? {language} : {}), ...context});
     }
-    for (const line of backtrace.split("\n")) {
-      const match = /^\s*(\d+): (.*)$/.exec(line);
-      if (match) addFrame(Number(match[1]), match[2]);
+    for (const frame of diagnostic?.frames ?? []) {
+      if (Number.isInteger(frame.id)) addFrame(frame.id, frame.name, frame.site, frame.role);
     }
     for (const [id] of descriptions) {
       if (!frames.some(frame => frame.id === id)) addFrame(id);
@@ -2433,7 +2672,7 @@ saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires t
     const result = hasResult ? {values, output, ...(error ? {error} : {})} : null;
     const restarts = restartDescriptions.map(([name, description], id) => ({id, name, description}));
     const stop = new re(this, {sessionId, stopId, threadId, threadName, level, parentSessionId: parentSessionId || null,
-      condition: {type, message}, backtrace, frames, restarts, canStep, result});
+      condition: {type, message}, diagnostic, backtrace, frames, restarts, canStep, result});
     const previous = this.debugSessions.get(sessionId);
     this.debugSessions.set(sessionId, {stop, reply, indices});
     if (previous?.pending && hasResult) {
@@ -2447,5 +2686,24 @@ saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires t
       if (!i.indices.has(frameId)) throw new Error("Choose an inspectable frame for restart arguments.");
       selected = " " + i.indices.get(frameId);
     }
-    const n=i.reply,o=`"${r.replace(/["\\]/g,"\\$&")}"`,a=new Promise((d,k)=>{i.pending={resolve:d,reject:k,op:e}});i.reply=null;try{n(`(:${e} ${s} ${o}${selected})`),this.threads.schedule()}catch(d){i.pending.reject(d)}return a}close(){for(const t of this.debugSessions.values())t.pending?.reject(new Error("The interpreter was closed."));this.debugSessions.clear(),this.dev?.close(),this.threads?.close()}evaluateAsync(t,e){return this.threads?this.threads.evaluate(t,e):Promise.resolve(this.evaluate(t,e))}evaluate(t,{eof:e=!1}={},s=!1){if(this.javascript?.depth>0)throw new Error("Use a Lisp callback to reenter an active interpreter.");if(this.threads?.main)throw new Error("An asynchronous evaluation is already running.");this.threads?.initialized&&this.vm["thread-enter"](0),this.vm["thread-active"]&&(this.vm["thread-active"].value=0);const r=this.encoder.encode(t),i=r.length-this.vm.memory.buffer.byteLength;i>0&&this.vm.memory.grow(Math.ceil(i/65536)),new Uint8Array(this.vm.memory.buffer).set(r),this.vm.error.value=0;let n;this.activeStart=performance.now(),this.sleepTime=0;try{n=this.vm["evaluate-source"](s?-1:r.length)}catch(a){throw this.failure(a)}finally{this.runTime+=performance.now()-this.activeStart-this.sleepTime,this.activeStart=null,this.threads?.initialized&&this.vm["thread-save"]()}const o=this.vm["text-status"].value;if(e&&o===1)throw new MiriclError("Incomplete input.",16);return{output:this.text(n),incomplete:o===1,quit:o===2}}}
+    const n=i.reply,o=`"${r.replace(/["\\]/g,"\\$&")}"`,a=new Promise((d,k)=>{i.pending={resolve:d,reject:k,op:e}});i.reply=null;try{n(`(:${e} ${s} ${o}${selected})`),this.threads.schedule()}catch(d){i.pending.reject(d)}return a}close(){for(const t of this.debugSessions.values())t.pending?.reject(new Error("The interpreter was closed."));this.debugSessions.clear(),this.dev?.close(),this.threads?.close()}evaluateAsync(t,e){return this.threads?this.threads.evaluate(t,e):Promise.resolve(this.evaluate(t,e))}
+  evaluate(source, options = {}, restart = false) {
+    if (this.javascript?.depth > 0) throw new Error("Use a Lisp callback to reenter an active interpreter.");
+    if (this.threads?.main) throw new Error("An asynchronous evaluation is already running.");
+    if (this.threads?.initialized) this.vm["thread-enter"](0);
+    if (this.vm["thread-active"]) this.vm["thread-active"].value = 0;
+    const length = this.prepareInput(source, options);
+    this.activeStart = performance.now();
+    this.sleepTime = 0;
+    try {
+      return this.evaluationResult(this.vm["evaluate-source"](restart ? -1 : length));
+    } catch (cause) {
+      throw this.failure(cause);
+    } finally {
+      this.runTime += performance.now() - this.activeStart - this.sleepTime;
+      this.activeStart = null;
+      if (this.threads?.initialized) this.vm["thread-save"]();
+    }
+  }
+}
 export {Miricl,MiriclError};

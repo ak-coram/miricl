@@ -34,7 +34,8 @@
    (directory :initform nil :accessor connection-process-directory)
    (patterns :initform nil :accessor connection-system-file-patterns)
    (plist :initform nil :accessor connection-plist)))
-(defstruct local-request connection id service source destination tick callback finalizer
+(defstruct local-region name revision start line column)
+(defstruct local-request connection id service source destination tick region callback finalizer
   (kind :eval) (active t))
 (defun unsupported-operation (operation)
   (lem:editor-error "Local MIRICL Lisp service: ~A is unavailable." operation))

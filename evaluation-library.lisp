@@ -7,7 +7,10 @@
   (let* ((interpreted (or (not miricl-compiler:*compile-evaluations*)
                           miricl-compiler::*compiling-evaluation*
                           (eq miricl-compiler:*compile-evaluations* :interpreted)))
-         (miricl-compiler::*compiling-evaluation* t))
+         (miricl-compiler::*compiling-evaluation* t)
+         (miricl-compiler::*hir-transient-locations* (and (null name) (not retained-entry)))
+         (miricl-debugger::*phase* :compile)
+         (miricl-debugger::*definition* (or name miricl-debugger::*definition*)))
     (when (and retained-entry
                (or interpreted
                    (not (boundp 'miricl-compiler::*compiler-state*))
@@ -37,7 +40,14 @@
 (defun %compiler-evaluate (form &optional path)
   ;; Keep the validated source route for bootstrap/compiler preparation and
   ;; when automatic compilation is disabled. Explicit :INTERPRETED and
-  ;; DEBUG 3 compilation still use the checked HIR interpreter.
+  ;; definitions requesting locations still use the checked HIR interpreter.
+  (let* ((outer (if path miricl-debugger::*origin* (%%debugger 16)))
+         (miricl-debugger::*origin*
+           (if (and (not path) outer (not (eq form (svref outer 1))))
+               (miricl-debugger::%computed-origin :eval form)
+               (miricl-debugger::%origin form outer)))
+         (miricl-debugger::*phase* nil)
+         (miricl-debugger::*definition* nil))
   (when miricl-compiler::*compiling-evaluation*
     (return-from %compiler-evaluate (%%eval form)))
   ;; Preserve EVAL's ordinary-call argument boundary before the compiler's
@@ -49,9 +59,12 @@
   (when (not miricl-compiler:*compile-evaluations*)
     (let ((miricl-compiler::*compiling-evaluation* t))
       (miricl-compiler::compiler-source-form form))
-    ;; Keep sequential top-level processing and its executable-cycle guard
-    ;; even when ordinary execution uses the source evaluator.
-    (unless (and (consp form) (member (car form) '(progn eval-when)))
+    ;; Preserve sequential top-level processing. Definitions requesting
+    ;; retained locations need portable code even in a compiler-free image.
+    (unless (and (consp form)
+                 (or (member (car form) '(progn eval-when))
+                     (and (eq (car form) 'defun)
+                          (or (>= %debug-default-level 2) (%debug-form-p form 2)))))
       (return-from %compiler-evaluate (%%eval form))))
   (when (or (atom form) (eq (car form) 'quote))
     (return-from %compiler-evaluate (%%eval form)))
@@ -105,4 +118,4 @@
        (multiple-value-bind (expansion expanded)
            (let ((miricl-compiler::*compiling-evaluation* t)) (macroexpand-1 form))
          (if expanded (%compiler-evaluate expansion path)
-             (funcall (%compile-evaluation (list 'lambda nil form) nil))))))))
+             (funcall (%compile-evaluation (list 'lambda nil form) nil)))))))))

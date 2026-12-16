@@ -25,7 +25,7 @@
   (:locals ($new :nullable-object) ($item :nullable-object) ($tree :nullable-object) ($key :nullable-object)
            ($test :nullable-object) ($test-not :nullable-object) ($function :nullable-object)
            ($keyword :nullable-object) ($value :nullable-object) ($result :nullable-object)
-           ($mode i32) ($write i32) ($alist i32) ($seen i32) ($id i32) ($unknown i32) ($allow i32) ($negate i32))
+           ($mode i32) ($write i32) ($alist i32) ($seen i32) ($id i32) ($unknown i32) ($offender :nullable-object) ($allow i32) ($negate i32))
   #@(if (i32.lt_u (local.get $op) (i32.const 6))
     (then
       ,(wat-arity 3 2147483647)
@@ -40,7 +40,7 @@
   #@(local.set $args (call $cdr (call $cdr (local.get $args))))
   #@(block $bound (loop $keys (br_if $bound (ref.is_null (local.get $args)))
     (local.set $keyword (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
-    ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
+    ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity :odd-keywords #@(local.get $keyword))
     (local.set $value (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
     (local.set $id (call $id (local.get $keyword)))
     ,(runtime-wat-forms
@@ -51,14 +51,15 @@
         for bit = 1 then (* bit 2) collect
         `(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id keyword)))
           (then
-            ,@(when enabled `((if (i32.eqz ,enabled) (then (local.set $unknown (i32.const 1)) (br $keys)))))
+            ,@(when enabled `((if (i32.eqz ,enabled) (then (local.set $offender (local.get $keyword)) (local.set $unknown (i32.const 1)) (br $keys)))))
             (if (i32.eqz (i32.and (local.get $seen) (i32.const ,bit)))
               (then (local.set ,variable ,(if (eq variable '$allow)
                 '(i32.eqz (ref.is_null (local.get $value))) '(local.get $value)))
                 (local.set $seen (i32.or (local.get $seen) (i32.const ,bit))))) (br $keys)))))
-    (local.set $unknown (i32.const 1)) (br $keys)))
-  (wat-fail-when #@(i32.and (local.get $unknown) (i32.eqz (local.get $allow))) :wrong-arity)
-  (wat-fail-when #@(i32.eq (i32.and (local.get $seen) (i32.const 6)) (i32.const 6)) :wrong-arity)
+    (local.set $offender (local.get $keyword)) (local.set $unknown (i32.const 1)) (br $keys)))
+  #@(if (i32.and (local.get $unknown) (i32.eqz (local.get $allow)))
+    (then (call $unknown-keyword (local.get $offender))))
+  (wat-fail-when #@(i32.eq (i32.and (local.get $seen) (i32.const 6)) (i32.const 6)) :wrong-arity :conflicting-tests)
   #@(local.set $negate (i32.ne (i32.and (local.get $seen) (i32.const 4)) (i32.const 0)))
   #@(if (i32.eqz (ref.is_null (local.get $key))) (then (local.set $key (call $callable (local.get $key)))))
   #@(if (i32.eqz (i32.and (local.get $seen) (i32.const 6)))

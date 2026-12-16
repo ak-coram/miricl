@@ -4,7 +4,7 @@ import {once} from 'node:events';
 import {closeSync, openSync, readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
-const image = fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
+const image = process.argv[2] ?? fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
 const example = name => readFileSync(new URL('../examples/' + name, import.meta.url), 'utf8');
 const input = [
   example('ledger.clj'), example('interval.clj'),
@@ -14,6 +14,16 @@ const input = [
   '(get {} :absent "árvíz")',
   '(re-find #"([A-Z]+)-([0-9]+)" "ticket AZ-24")',
   '(missing-call 10)',
+  example('diagnostics.clj'),
+  '(let [quantity 7',
+  '      bottles-per-box 6]',
+  '  (* quantity bottles-per-box))',
+  '(defn charge [x] (throw (ex-info "Over budget" {:amount x})))',
+  '(charge 14)',
+  '(miriclj.repl/trace)',
+  '(miriclj.repl/trace :all)',
+  '(lazy-seq (throw (ex-info "Too late" {})))',
+  '(let [x 1) x)',
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
   '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
@@ -40,18 +50,32 @@ assert.match(output, /\[8 \[8 12 15\]\]/u);
 assert.match(output, /\.\.\. 41\r?\n/u);
 assert.match(output, /"árvíz"/u);
 assert.ok(output.includes('["AZ-24" "AZ" "24"]'));
-assert.match(output, /Error:[^\n]*missing-call/iu);
+assert.match(output, /error \[resolution\][^\n]*missing-call/iu);
+assert.match(output, /error \[resolution\][^\n]*quntity/iu);
+assert.match(output, /local quantity/u);
+const lines = input.split('\n');
+const number = fragment => 1 + lines.findIndex(line => line.includes(fragment));
+assert.ok(output.includes('<stdin>:' + number('quntity') + ':6'));
+assert.match(output, /\.\.\. 42\r?\n/u);
+assert.match(output, /error \[ex-info\].*Over budget/iu);
+assert.ok(output.includes('<stdin>:' + number('Over budget') + ':18'));
+assert.match(output, /user\/charge/u);
+assert.equal(output.match(/Last terminal failure/gu)?.length, 2);
+assert.match(output, /print-eval-result/u);
+assert.match(output, /error \[delimiter\].*closing \)/iu);
 assert.match(output, /user=> :standalone-wasi/u);
 assert.match(output, /user=> :caught-unavailable-js/u);
 assert.match(output, /user=> \[:resumed 42\]/u);
 assert.match(output, /\{:cash 17 :rail 4\}/u);
-assert.match(output, /Error:[^\n]*closing \)\s*$/iu);
+assert.equal(output.match(/error \[incomplete\]/giu)?.length, 1, output);
+assert.match(output, /error \[incomplete\].*closing \)/iu);
+assert.ok(output.includes('<stdin>:' + lines.length + ':1'));
 
 const file = openSync(new URL('../examples/ledger.clj', import.meta.url), 'r');
 try {
   const redirected = await runTerminal(file);
   assert.match(redirected, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);
-  assert.doesNotMatch(redirected, /Error:/u);
+  assert.doesNotMatch(redirected, /error[ :]/iu);
 } finally {
   closeSync(file);
 }

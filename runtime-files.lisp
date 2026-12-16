@@ -27,10 +27,13 @@
   #@(if (struct.get $source-entry $dirty (ref.cast (ref $source-entry) (local.get $entry))) (then (call $touch-source-file (local.get $entry)))))
 
 (define-runtime-function $file-error (($path :nullable-object)) ()
+  #@(return_call $file-action-error (local.get $path) (ref.null eq)))
+
+(define-runtime-function $file-action-error (($path :nullable-object) ($action :nullable-object)) ()
   #@(drop (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'error)))
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'file-error)))
-      (call $cons (call $symbol (i32.const ,(runtime-symbol-id :pathname)))
-        (call $cons (local.get $path) (ref.null eq))))))
+      (call $cons2 (call $symbol (i32.const ,(runtime-symbol-id :pathname))) (local.get $path)
+        (call $cons2 ,(clos-library-reference :operation) (local.get $action) (ref.null eq))))))
   #@(unreachable))
 
 (define-runtime-function $file-type-error (($stream :nullable-object) ($binary i32)) ()
@@ -261,20 +264,23 @@
     (($path :nullable-object) ($pathname :nullable-object) ($direction i32) ($exists i32) ($missing i32)
      ($type :nullable-object) ($width i32) ($signed i32)) (:nullable-object)
   (:locals ($entry :nullable-object) ($old :nullable-object) ($stream :nullable-object) ($flags i32) ($backup :nullable-object))
-  #@(if (call $source-directory-p (local.get $path)) (then (call $file-error (local.get $pathname))))
+  #@(if (call $source-directory-p (local.get $path))
+    (then (call $file-action-error (local.get $pathname) ,(clos-library-reference :open))))
   #@(local.set $entry (call $source-file (local.get $path)))
   #@(local.set $flags (local.get $direction))
   #@(if (ref.is_null (local.get $entry))
     (then
       (if (i32.eqz (local.get $missing)) (then (return (ref.null eq))))
-      (if (i32.eq (local.get $missing) (i32.const 1)) (then (call $file-error (local.get $pathname))))
+      (if (i32.eq (local.get $missing) (i32.const 1))
+        (then (call $file-action-error (local.get $pathname) ,(clos-library-reference :open))))
       (local.set $flags (i32.or (local.get $flags) (i32.const 4)))))
   #@(if (i32.and (local.get $direction) (i32.const 2))
     (then
       (if (i32.eqz (ref.is_null (local.get $entry)))
         (then
           (if (i32.eqz (local.get $exists)) (then (return (ref.null eq))))
-          (if (i32.eq (local.get $exists) (i32.const 1)) (then (call $file-error (local.get $pathname))))
+          (if (i32.eq (local.get $exists) (i32.const 1))
+            (then (call $file-action-error (local.get $pathname) ,(clos-library-reference :open))))
           ;; Materialize a private overlay before mutating a host-backed file.
           (if (ref.is_null (call $local-source-file (local.get $path)))
             (then (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))))
@@ -510,6 +516,7 @@
             ,(wat-fail-when #@(i32.gt_u (local.get $count) (i32.div_u (i32.const 536870910) (local.get $width))) :allocation)
             (i32.mul (local.get $count) (local.get $width)))))))
       (wat-fail-when #@(i32.gt_u (local.get $position) (i32.const 536870910)) :allocation)
+      #@(call $diagnostic-reposition (local.get $stream) (i32.const 0))
       #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (local.get $position))
       #@(array.set $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 3) (i32.const -1))
       #@(array.set $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 4) (i32.const -1))
@@ -569,6 +576,6 @@
   ($source-path-prefix) ($source-directory-p) ($source-directory-delete)
   ($make-logical-path) ($print-pathname) ($pathname-metadata) ($pathname-parts) ($pathname-match-native)
   ($file-time) ($new-source-file) ($touch-source-file) ($flush-source-file)
-  ($file-type-error) ($file-error) ($file-buffer) ($compiled-file-p-cl) ($compiled-file-p) ($compiled-source) ($file-source) ($file-grow) ($file-unlink)
+  ($file-type-error) ($file-error) ($file-action-error) ($file-buffer) ($compiled-file-p-cl) ($compiled-file-p) ($compiled-source) ($file-source) ($file-grow) ($file-unlink)
   ($filesystem-native) ($open-file-native) ($close-file-native)
   ($file-column-cl) ($file-column) ($file-write-text) ($file-byte) ($file-decode-scalar) ($file-character) ($file-query))

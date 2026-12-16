@@ -193,6 +193,13 @@ takes precedence over the namespace setting.
 
 * Debugging and disassembly
 
+Ordinary HIR and native calls can report source locations, the expansion
+chain and a Clojure stack trace. Session locations can expire and are
+omitted from saved images and libraries. Use =^:miriclj/native-disassembly=
+to keep locations and the native listing, or =^:miriclj/debug= for
+interactive HIR with bounded source excerpts. The worksheet can also
+show the currently submitted text and all captured miricl frames.
+
 In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
 and re-evaluate its definition to inspect it if an error reaches the
 debugger. You can also mark a single expression, or use =(ns ^:miriclj/debug billing.core)=

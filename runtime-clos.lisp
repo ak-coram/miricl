@@ -125,6 +125,7 @@
     %%fasl-builtin-function-code %%fasl-builtin-function %%clos-list-snapshot)))
 
 (setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
+(setf *clos-primitives* (append *clos-primitives* '(%%argument-box)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 
@@ -229,7 +230,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
         (compiler-names nil) (private-names nil) (groups nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
-                                  "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
+                                  "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "diagnostics-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
     unless (and (not compiler)
                (member file '("whole-program.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp"
                               "wasm-optimizer.lisp" "wasm-disassembly.lisp") :test #'equal)) append
@@ -341,9 +342,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (when group (push (cons file (nreverse group)) groups))))
         ;; Establish the native package and symbol identities before DEFSTRUCT
         ;; generates accessors. Public exports are declared in PACKAGE.LISP.
-        (when (member file '("thread-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
+        (when (member file '("thread-library.lisp" "diagnostics-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
           (let* ((package (find-package (cond ((equal file "thread-library.lisp") :miricl-threads)
-                                            ((equal file "debugger-library.lisp") :miricl-debugger)
+                                            ((member file '("diagnostics-library.lisp" "debugger-library.lisp") :test #'equal) :miricl-debugger)
                                             ((equal file "bundle-library.lisp") :miricl-bundle)
                                             ((equal file "core-library.lisp") :miricl-core)
                                             (t :miricl-compiler))))
@@ -384,8 +385,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defparameter *interpreter-library* (read-clos-library nil))
 (defun clos-library-symbols (forms)
   ;; UNION may share its tail with the primitive list, whose order defines IDs.
-  (stable-sort (copy-list (union *native-clos-symbols*
-                          (union *clos-primitives* (runtime-library-symbols forms))))
+  (stable-sort (copy-list (remove-if #'loop-library-keyword-p
+                            (union *native-clos-symbols*
+                              (union *clos-primitives* (runtime-library-symbols forms)))))
                #'string< :key #'symbol-name))
 (defparameter *clos-library-symbols* (clos-library-symbols *clos-library*))
 
@@ -396,10 +398,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (defun clos-library-reference (symbol)
   (let ((id (position symbol *runtime-symbols*)))
-    (if id `(call $symbol-object (i32.const ,id))
-        `(array.get $objects (global.get $clos-library-symbols)
-                    (i32.const ,(or (position symbol *clos-library-symbols*)
-                                   (error "Unknown object library symbol ~S" symbol)))))))
+    (cond (id `(call $symbol-object (i32.const ,id)))
+          ((loop-library-keyword-p symbol) (loop-library-reference symbol))
+          (t `(array.get $objects (global.get $clos-library-symbols)
+                      (i32.const ,(or (position symbol *clos-library-symbols*)
+                                     (error "Unknown object library symbol ~S" symbol))))))))
 
 (defun clos-library-bytes ()
   (runtime-library-bytes (compiler-image-library-forms) *clos-library-symbols* 24 *loop-library-symbols*))
@@ -1102,12 +1105,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
     ,(clos-library-reference :struct-initargs))))
   #@(local.set $scan (local.get $args))
   #@(block $checked (loop $check (br_if $checked (ref.is_null (local.get $scan)))
-    ,(wat-fail-when #@(ref.is_null (call $cdr (local.get $scan))) :wrong-arity)
+    ,(wat-fail-when #@(ref.is_null (call $cdr (local.get $scan)))
+                    :wrong-arity :odd-keywords #@(call $car (local.get $scan)))
     (if (i32.eqz (local.get $allow))
       (then
         (local.set $name (call $car (local.get $scan)))
         (if (i32.ne (call $id (local.get $name)) (i32.const ,(runtime-symbol-id :allow-other-keys)))
-          (then ,(wat-fail-when #@(i32.eqz (call $member-eq (local.get $name) (local.get $allowed))) :wrong-arity)))))
+          (then (if (i32.eqz (call $member-eq (local.get $name) (local.get $allowed)))
+            (then (call $unknown-keyword (local.get $name))))))))
     (local.set $scan (call $cdr (call $cdr (local.get $scan)))) (br $check)))
   #@(return_call $structure-build (local.get $class) (local.get $slots) (local.get $args)
     (ref.null $vector) (ref.null eq)))

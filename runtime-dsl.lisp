@@ -379,13 +379,16 @@ of converting them to the ordinary top-level host trap."
            `(call $emit-literal (i32.const ,(car entry)) (i32.const ,(cdr entry)))))
         (t `(call $print-text ,(wat-text-literal string)))))
 
-(defun wat-fail (error)
-  "Signal a named guest error, preserving the bootstrap error codes."
-  (wat-fragment #@(call $fail (i32.const ,(runtime-error-code error)))))
+(defun wat-fail (error &optional rule datum)
+  "Signal the usual guest error. A rejecting check can also identify its rule."
+  (if rule
+      (wat-fragment #@(call $fail-detail (i32.const ,(runtime-error-code error))
+        ,(clos-library-reference rule) ,(if datum (runtime-wat-sequence datum) '(ref.null eq))))
+      (wat-fragment #@(call $fail (i32.const ,(runtime-error-code error))))))
 
-(defun wat-fail-when (condition error)
+(defun wat-fail-when (condition error &optional rule datum)
   "Signal ERROR when a rendered WAT CONDITION is nonzero."
-  (wat-fragment #@(if ,(runtime-wat-sequence condition) (then ,(wat-fail error)))))
+  (wat-fragment #@(if ,(runtime-wat-sequence condition) (then ,(wat-fail error rule datum)))))
 
 (defun wat-new-object (tag &key (n #@(i32.const 0)) (f #@(f64.const 0))
                               (digits #@(ref.null $digits))

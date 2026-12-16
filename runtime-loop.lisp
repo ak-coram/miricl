@@ -20,16 +20,18 @@
      (defun %word (x text)
        (and (symbolp x) x (string= (symbol-name x) text)))
      (defun %peek (text) (%word (car %tokens) text))
+     (defun %loop-error (rule value)
+       (error 'program-error :diagnostic-rule (cons rule value)))
      (defun %take ()
-       (unless %tokens (error 'program-error))
+       (unless %tokens (%loop-error :loop-end nil))
        (pop %tokens))
      (defun %accept (text)
        (if (%peek text) (progn (%take) t) nil))
      (defun %bind (name init)
-       (unless (and name (symbolp name)) (error 'program-error))
+       (unless (and name (symbolp name)) (%loop-error :loop-variable name))
        (let ((scan %variables))
          (%%while scan
-           (when (eq name (car scan)) (error 'program-error))
+           (when (eq name (car scan)) (%loop-error :loop-duplicate name))
            (setq scan (cdr scan))))
        (push name %variables)
        (push (list name init) %bindings)
@@ -42,7 +44,7 @@
        (let ((forms nil))
          (%%while (and %tokens (typep (car %tokens) 'cons))
            (push (%take) forms))
-         (unless forms (error 'program-error))
+         (unless forms (%loop-error :loop-body (car %tokens)))
          (cons 'progn (reverse forms))))
      (defun %pattern (pattern expr init) (%typed-pattern pattern expr init nil))
      (defun %typed-pattern (pattern expr init type)
@@ -57,7 +59,7 @@
                     (progn (%bind temp nil) (push (list 'setq temp expr) %body)))
                 (%typed-pattern (car pattern) (list 'car temp) init (if (consp type) (car type) type))
                 (%typed-pattern (cdr pattern) (list 'cdr temp) init (if (consp type) (cdr type) type))))
-             (t (error 'program-error))))
+             (t (%loop-error :loop-pattern pattern))))
      ;; These calls construct a nonempty private spine. Snapshot its syntax
      ;; while checking the argument count and the literal NIL tail. Leave
      ;; the call itself (including NOTINLINE) and all subforms intact.
@@ -209,26 +211,26 @@
               (%%while kind
                 (cond
                   ((or (%word kind "FROM") (%word kind "UPFROM") (%word kind "DOWNFROM"))
-                   (when start (error 'program-error))
+                   (when start (%loop-error :loop-repeated kind))
                    (setq start (%bind (gensym) (list 'the (if type type 'number) (%take)))))
                   ((%word kind "BY")
-                   (when by (error 'program-error))
+                   (when by (%loop-error :loop-repeated kind))
                    (setq by (%bind (gensym) (list 'the '(real (0)) (%take)))))
                   (t
-                   (when bound (error 'program-error))
+                   (when bound (%loop-error :loop-repeated kind))
                    (setq bound kind limit (%bind (gensym) (list 'the 'real (%take))))))
                 (let ((next-direction
                         (cond ((or (%word kind "DOWNFROM") (%word kind "DOWNTO") (%word kind "ABOVE")) -1)
                               ((or (%word kind "UPFROM") (%word kind "UPTO") (%word kind "BELOW")) 1)
                               (t nil))))
                   (when next-direction
-                    (when (and direction (/= direction next-direction)) (error 'program-error))
+                    (when (and direction (/= direction next-direction)) (%loop-error :loop-direction kind))
                     (setq direction next-direction)))
                 (setq kind (if (or (%peek "FROM") (%peek "UPFROM") (%peek "DOWNFROM")
                                    (%peek "TO") (%peek "UPTO") (%peek "BELOW")
                                    (%peek "DOWNTO") (%peek "ABOVE") (%peek "BY")) (%take) nil)))
               (setq down (eql direction -1))
-              (when (and down (not start)) (error 'program-error))
+              (when (and down (not start)) (%loop-error :loop-start bound))
               (%bind var (if start start 0))
               (unless by (setq by 1))
               (when bound
@@ -240,9 +242,9 @@
                     (list '%%arithmetic-step var by limit
                       (+ (if down 1 0) (if (or (%word bound "BELOW") (%word bound "ABOVE")) 2 0)) type)
                     (list 'setq var (if type (list 'the type next) next))) %steps))))
-           (t (error 'program-error)))))
+           (t (%loop-error :loop-driver kind)))))
      (defun %iterator-driver (var type)
-       (unless (or (%accept "EACH") (%accept "THE")) (error 'program-error))
+       (unless (or (%accept "EACH") (%accept "THE")) (%loop-error :loop-each (car %tokens)))
        (let* ((kind (%take))
               (keyp (or (%word kind "HASH-KEY") (%word kind "HASH-KEYS")))
               (hashp (or keyp (%word kind "HASH-VALUE") (%word kind "HASH-VALUES")))
@@ -250,11 +252,11 @@
               (presentp (or (%word kind "PRESENT-SYMBOL") (%word kind "PRESENT-SYMBOLS")))
               (externalp (or (%word kind "EXTERNAL-SYMBOL") (%word kind "EXTERNAL-SYMBOLS")))
               (source (if (or (%accept "IN") (%accept "OF")) (%take)
-                          (if hashp (error 'program-error) '*package*)))
+                          (if hashp (%loop-error :loop-table kind) '*package*)))
               (operations (%iterator-operations (if hashp source (list 'list source))
                 (cond (hashp nil) (allp '(:internal :external :inherited))
                       (presentp '(:internal :external)) (externalp '(:external))
-                      (t (error 'program-error)))))
+                      (t (%loop-error :loop-iterator kind)))))
               (state (%bind (gensym) (car operations)))
               (more (%bind (gensym) nil)) (key (%bind (gensym) nil))
               (value (and hashp (or (not keyp) (%peek "USING")) (%bind (gensym) nil)))
@@ -270,7 +272,7 @@
            (let ((spec (%take)))
              (unless (and hashp (consp spec) (= (length spec) 2)
                           (%word (car spec) (if keyp "HASH-VALUE" "HASH-KEY")))
-               (error 'program-error))
+               (%loop-error :loop-using spec))
              (%pattern (cadr spec) (if keyp value key) t)
              (%pattern (cadr spec) (if keyp value key) nil)))
          (push advance %steps)))
@@ -280,7 +282,7 @@
            (when (eq var (car (car scan))) (setq found (car scan)))
            (setq scan (cdr scan)))
          (when found
-           (unless (string= family (cadr found)) (error 'program-error)))
+           (unless (string= family (cadr found)) (%loop-error :loop-combination var)))
          (unless found
            (let ((tail (%bind (gensym) nil)))
              ;; Every clause for this destination uses the same tail
@@ -313,7 +315,7 @@
            ((or (%word kind "ALWAYS") (%word kind "NEVER") (%word kind "THEREIS"))
             (setq expr (%value (%take)))
             (let ((mode (if (%word kind "THEREIS") "THEREIS" "BOOLEAN")))
-              (when (and %result-mode (not (string= mode %result-mode))) (error 'program-error))
+              (when (and %result-mode (not (string= mode %result-mode))) (%loop-error :loop-combination kind))
               (setq %result-mode mode))
             (setq %result (if (%word kind "THEREIS") nil t))
             (let ((temp (gensym)))
@@ -346,7 +348,7 @@
               (when (and acc-type (string= family "NUMBER"))
                 (rplaca (cdr (assoc var %bindings)) (or (%default-value acc-type) 0)))
               (unless named
-                (when (and %result-mode (not (string= family %result-mode))) (error 'program-error))
+                (when (and %result-mode (not (string= family %result-mode))) (%loop-error :loop-combination kind))
                 (setq %result-mode family)
                 (setq %result var))
               (cond
@@ -379,7 +381,7 @@
                 (countp (list 'if expr (list 'setq var
                           (if acc-type (list 'the acc-type (list '1+ var)) (list '1+ var)))))
                 (t (list 'setq var (if acc-type (list 'the acc-type (list '+ var expr)) (list '+ var expr)))))))
-           (t (error 'program-error)))))
+           (t (%loop-error :loop-clause kind)))))
      (defun %expand-loop (tokens)
        (let ((%tokens tokens) (%bindings nil) (%steps nil) (%initial nil)
              (%final nil) (%body nil) (%first-stop nil) (%accumulators nil) (%result nil) (%result-mode nil)
@@ -424,6 +426,19 @@
 (defparameter *loop-library-symbols*
   (stable-sort (append '(%%list-test %%list-accumulate %%case-form %%numeric-collect %%arithmetic-step)
                       (runtime-library-symbols *loop-library*)) #'string< :key #'symbol-name))
+
+;; The private libraries normally have distinct uninterned names. Keywords
+;; are interned instead. A second allocation of the same keyword would reuse
+;; its first ID and shift every subsequent ID in the image's dense banks.
+;; LOOP is installed first. Reuse its keyword slots in both literal and WAT
+;; references, alongside the deliberately shared private operators.
+(defparameter *shared-loop-symbols*
+  (append '(%%while %%arithmetic-step %%case-form %%list-test %%list-accumulate
+            %%numeric-collect %%parallel-place-form %iterator-operations)
+          (remove-if-not #'keywordp *loop-library-symbols*)))
+
+(defun loop-library-keyword-p (symbol)
+  (and (keywordp symbol) (member symbol *shared-loop-symbols*)))
 
 (defun loop-library-reference (symbol)
   `(array.get $objects (global.get $loop-library-symbols)

@@ -1,8 +1,11 @@
 // Text frontend for the same stop handles used by browser applications.
+import {diagnosticUI} from './repl-diagnostics.mjs';
+
 export class TerminalDebugger {
-  constructor({write = text => process.stdout.write(text), onReady = () => {}} = {}) {
+  constructor({write = text => process.stdout.write(text), onReady = () => {}, fullTrace = false} = {}) {
     this.write = write;
     this.onReady = onReady;
+    this.fullTrace = fullTrace;
     this.sessions = new Map();
     this.waiting = new Set();
     this.frameIds = new Map();
@@ -31,15 +34,18 @@ export class TerminalDebugger {
     this.sessions.set(stop.sessionId, stop);
     this.waiting.add(stop.sessionId);
     if (this.selected === undefined || stop.parentSessionId === this.selected) this.selected = stop.sessionId;
-    if (!this.frameIds.has(stop.sessionId)) this.frameIds.set(stop.sessionId, stop.frames.find(frame => frame.inspectable)?.id);
+    if (!stop.frames.some(frame => frame.inspectable && frame.id === this.frameIds.get(stop.sessionId)))
+      this.frameIds.set(stop.sessionId, stop.frames.find(frame => frame.inspectable)?.id);
     if (first) {
-      this.write(`\nDebugger: ${stop.threadName} (#${stop.threadId}), level ${stop.level}, session ${stop.sessionId}\n`);
-      this.write(`${stop.condition.type}: ${stop.condition.message}\n${stop.backtrace}`);
+      this.write(`\nDebugger: ${diagnosticUI.escape(stop.threadName)} (#${stop.threadId}), level ${stop.level}, session ${stop.sessionId}\n`);
+      this.write(stop.diagnostic ? diagnosticUI.format(stop.diagnostic, this.fullTrace && 'all', stop.backtrace) + '\n' :
+        `${diagnosticUI.escape(stop.condition.type)}: ${diagnosticUI.escape(stop.condition.message)}\n${diagnosticUI.trace(stop.backtrace)}`);
       this.write(this.restarts(stop));
       this.write('Commands: bt, frame N, locals, eval FORM, restart N [LIST-FORM], into, next, out, resume, abort, sessions, session N, help\n');
     } else if (stop.result) {
       this.write(stop.result.output);
-      this.write(stop.result.error ? `Error: ${stop.result.error}\n` : stop.result.values.map(value => `${value}\n`).join(''));
+      this.write(stop.result.error ? `Error: ${diagnosticUI.escape(stop.result.error)}\n` :
+        stop.result.values.map(value => `${diagnosticUI.escape(value)}\n`).join(''));
     }
     if (this.selected === stop.sessionId) this.showFrame(stop);
     else this.write(`Session ${stop.sessionId} is waiting; use "session ${stop.sessionId}" to select it.\n`);
@@ -48,12 +54,16 @@ export class TerminalDebugger {
 
   restarts(stop) {
     return 'Restarts:\n' + (stop.restarts.length ? stop.restarts.map(restart =>
-      `  ${String(restart.id).padStart(2)}: ${restart.name} — ${restart.description}\n`).join('') : '      No restarts are available.\n');
+      `  ${String(restart.id).padStart(2)}: ${diagnosticUI.escape(restart.name)} — ${diagnosticUI.escape(restart.description)}\n`).join('') : '      No restarts are available.\n');
   }
 
   showFrame(stop = this.active) {
     const frame = stop?.frames.find(frame => frame.id === this.frameIds.get(stop.sessionId));
-    if (frame) this.write(`  ${String(frame.id).padStart(2)}: ${frame.name}\n      ${frame.form}\n`);
+    if (frame) {
+      this.write(`  ${String(frame.id).padStart(2)}: ${diagnosticUI.escape(frame.name)}\n      ${diagnosticUI.escape(frame.form)}\n`);
+      const location = diagnosticUI.text(stop.diagnostic, {frame});
+      if (location) this.write(location + '\n');
+    }
   }
 
   async command(line) {
@@ -72,11 +82,14 @@ export class TerminalDebugger {
             'restart N [LIST-FORM]: invoke a listed restart; a number alone also invokes it\n' +
             'into / next / out / resume: stepping controls; abort: unwind this debugger entry\n' +
             'sessions: list paused threads; session N: select a debugger session\n'); return;
-        case 'bt': case 'backtrace': this.write(stop.backtrace); return;
+        case 'details': case 'bt': case 'backtrace':
+          this.write(stop.diagnostic ? diagnosticUI.text(stop.diagnostic, {details: 'all', backtrace: stop.backtrace}) + '\n' :
+            diagnosticUI.trace(stop.backtrace));
+          return;
         case 'restarts': this.write(this.restarts(stop)); return;
         case 'sessions': case 'threads':
           for (const session of this.sessions.values()) this.write(
-            `${session.sessionId === this.selected ? '*' : ' '} ${String(session.sessionId).padStart(2)}: ${session.threadName} (#${session.threadId}), level ${session.level}\n`);
+            `${session.sessionId === this.selected ? '*' : ' '} ${String(session.sessionId).padStart(2)}: ${diagnosticUI.escape(session.threadName)} (#${session.threadId}), level ${session.level}\n`);
           return;
         case 'session': {
           const id = Number(argument);
@@ -90,7 +103,8 @@ export class TerminalDebugger {
           this.frameIds.set(stop.sessionId, id); this.showFrame(); return;
         }
         case 'locals':
-          for (const {name, value} of await stop.locals(frameId)) this.write(`      ${name} = ${value}\n`);
+          for (const {name, value} of await stop.locals(frameId))
+            this.write(`      ${diagnosticUI.escape(name)} = ${diagnosticUI.escape(value)}\n`);
           return;
         case 'eval': return await send(() => stop.evaluate(frameId, argument));
         case 'restart': {
@@ -108,7 +122,7 @@ export class TerminalDebugger {
           return await send(() => stop.evaluate(frameId, text));
       }
     } catch (error) {
-      this.write(`Error: ${error.message}\n`);
+      this.write(`Error: ${diagnosticUI.escape(error.message)}\n`);
       // A command rejected before transport leaves the same stop usable.
       if (this.sessions.get(stop.sessionId)?.stopId === stop.stopId) this.waiting.add(stop.sessionId);
     }

@@ -111,9 +111,10 @@ try {
     return lastEntry('.result');
   }
   async function abortToRepl() {
+    const report = await content('debug-condition');
     await js(`[...document.querySelectorAll('#debug-restarts button')].find(x => x.textContent.includes('Return to the Clojure REPL')).click()`);
     await until(`!${byId('debugger')}.open && !${byId('evaluate')}.disabled`, true);
-    assert.equal(await lastEntry('.error'), 'Evaluation aborted.');
+    assert.equal(await lastEntry('.error.diagnostic'), report);
   }
   await run('Page.enable'); await run('Network.enable'); await run('Runtime.enable');
   const start = performance.now();
@@ -157,11 +158,44 @@ try {
   assert.match(brakingOutput, /HIR function/i);
   assert.match(brakingOutput, /Wasm instructions/i);
   assert.equal(await submit(braking.replace(':speed 20', ':speed 30')), '[127.5 127.5]');
+  for (const mode of ['native', 'hir']) {
+    await js(`window.history.replaceState(null, '', '?mode=${mode}')`);
+    await selectExample('diagnostics');
+    const order = await js(byId('source') + '.value');
+    await click('evaluate');
+    await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('quntity')`, true);
+    const report = await content('debug-condition');
+    assert.match(report, /examples\/diagnostics\.clj:3:6/u);
+    assert.match(report, /compile-syntax-check.*\buser\b/u);
+    assert.match(report, /local quantity/u);
+    assert.equal(await js("document.querySelector('#debug-condition mark').textContent"), 'quntity');
+    await js("document.querySelector('#debug-condition button.diagnostic-link').click()");
+    const first = order.indexOf('quntity');
+    assert.deepEqual(await js(`[${byId('source')}.selectionStart, ${byId('source')}.selectionEnd]`),
+      [first, first + 'quntity'.length]);
+    await abortToRepl();
+    assert.equal(await lastEntry('.diagnostic mark'), 'quntity');
+    const savedReports = await js(`(() => {
+      const saved = JSON.parse(localStorage.getItem('miricl.miriclj.sessions.v1'));
+      return saved.sessions.find(s => s.id === saved.active).entries.at(-1).outputs
+        .filter(output => output.className.includes('diagnostic')).map(output => output.text).join('\\n');
+    })()`);
+    assert.match(savedReports, /examples\/diagnostics\.clj:3:6/u);
+    assert.doesNotMatch(savedReports, /\(\* quntity bottles-per-box\)/u);
+    await setSource(order.replace('quntity', 'quantity'));
+    assert.equal(await lastEntry('.diagnostic button.diagnostic-link'), undefined);
+    assert.equal(await submit(), '42', mode);
+  }
+  await js("window.history.replaceState(null, '', location.pathname)");
   await selectExample('invoice');
   await click('evaluate');
   await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);
   assert.match(await js(`${byId('debug-frame')}.selectedOptions[0].textContent`), /user\/price-line/u);
   assert.match(await content('debug-locals'), /sku = :cable/u);
+  assert.match(await content('debug-stack'), /user\/subtotal/u);
+  assert.match(await content('debug-all-frames'), /user\/price-line/u);
+  await js("document.querySelector('#debug-stack-details summary').click()");
+  await js("document.querySelector('#debug-all-frames summary').click()");
   for (const [name, local] of [['price-line', /quantity.* = 3/iu], ['subtotal', /paid.* = 36/iu], ['invoice', /order/iu]]) {
     await js(`{
       const select = document.getElementById('debug-frame');
@@ -236,7 +270,9 @@ try {
       assert.match(await terminal.send('(def n (atom 0)) (swap! n inc) (mapv', '... '), /1\r?\n/u);
       assert.match(await terminal.send(' inc [8 9])', 'user=> '), /\[9 10\]/u);
       assert.equal(await submit('@n'), '1');
-      assert.match(await terminal.send('(missing-bridge-var)', 'user=> '), /Error:.*missing-bridge-var/u);
+      const issue = await terminal.send('(missing-bridge-var)', 'user=> ');
+      assert.match(issue, /error \[resolution\].*missing-bridge-var/iu);
+      assert.match(issue, /<stdin>:\d+:2/u);
       await terminal.send('(ns bridge-demo)', 'bridge-demo=> ');
       await until('document.querySelector("#namespace").textContent === "bridge-demo"');
       await submit('(def labels ["ice" "fog"])');

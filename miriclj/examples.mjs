@@ -2,7 +2,7 @@ export const config = {
   name: 'miriclj', storageKey: 'miricl.miriclj.sessions.v1', draftKey: 'miricl.miriclj.draft.v1',
   // Previously recorded worksheets can still replay their selected mode.
   modes: ['native', 'hir'],
-  allowSelection: true, inputHistory: true,
+  allowSelection: true, inputHistory: true, defaultFile: 'repl.clj',
   storedResultPrefix: '(value) ',
   busyStatus: 'Evaluating…', rejectedMessage: 'Evaluation failed.', cancelledMessage: 'Evaluation cancelled.',
   manualBase: 'https://clojure.org/reference/',
@@ -29,6 +29,8 @@ export const examples = [
     note: 'Two futures wait for the same promise. Edit the delivered batch and compare the minimum, maximum and spread.'},
   {id: 'query', file: 'examples/query.clj', category: 'JavaScript interop', title: 'Edit a map link with the host URL API', manual: 'java_interop',
     note: 'Add a third tag. The JavaScript iterator calls a Clojure function for each query parameter.'},
+  {id: 'diagnostics', file: 'examples/diagnostics.clj', category: 'Diagnostics', title: 'Count seven six-packs', manual: 'repl_and_main#_error_printing',
+    note: 'Evaluate the order and follow the reported location. Replace quntity with quantity, then rerun to get 42 bottles.'},
   {id: 'invoice', file: 'examples/invoice.clj', category: 'Debugger', title: 'Find a missing invoice price', manual: 'special_forms#throw',
     note: 'At the error, evaluate (get prices sku) in price-line. Select subtotal and inspect paid. Return to the REPL, add :cable 4 to the price list, and rerun.'},
   {id: 'restarts', file: 'examples/restarts.clj', category: 'Conditions and restarts', title: 'Set a missing price or waive the charge', manual: 'https://www.lispworks.com/documentation/HyperSpec/Body/m_rst_ca.htm',

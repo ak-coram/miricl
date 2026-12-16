@@ -235,11 +235,13 @@ for expression/selected-region evaluation, and =lisp-eval-buffer= for the buffer
 REPL; =C-c g= cancels local requests from a Lisp source buffer. Traditional
 compilation writes a private scratch source, calls the guest =COMPILE-FILE=,
 loads its actual result on success and cleans its scratch files. Compilation
-retains warnings, failure status and diagnostics. This operation makes no
-native-Wasm claim, and scratch =*COMPILE-FILE-PATHNAME*= is not an original-file
-source map. The additional native compile-and-evaluate operation is not exposed.
+retains warnings, failure status and diagnostics. Reports map the scratch
+input back to the submitted buffer while preserving nested file paths and
+the real =*COMPILE-FILE-PATHNAME*=. Use =C-c C-n= and =C-c C-p= to move
+between reported regions until the next edit. The additional native
+compile-and-evaluate operation is not exposed.
 File compilation and explicit compile-policy overrides report useful unavailable
-operation conditions; region/definition compilation does not substitute scratch
+operation conditions. Region and definition compilation do not substitute scratch
 file identity for a requested original-file compilation.
 The listener accepts one request at a time and keeps its input read-only until
 completion or cancellation produces the next prompt. Navigation and source-buffer

@@ -737,7 +737,8 @@
       ;; checked count for both the initarg parity check and the result.
       (local.set $count (call $length (local.get $object)))
       ,(wat-fail-when #@(i32.and (i32.eq (local.get $selector) (i32.const 10))
-                        (i32.and (local.get $count) (i32.const 1))) :wrong-arity)
+                        (i32.and (local.get $count) (i32.const 1)))
+                       :wrong-arity :odd-keyword-count #@(call $int (local.get $count)))
       (return (call $int (local.get $count)))))
   #@(if (i32.eq (local.get $selector) (i32.const 12))
     (then (return ,(clos-default-call 'error
@@ -1818,7 +1819,8 @@
   (:locals ($method :nullable-object) ($count i32))
   #@(call $check-type (local.get $class) ,(clos-library-reference 'class))
   #@(local.set $count (call $length (local.get $properties)))
-  (wat-fail-when #@(i32.and (local.get $count) (i32.const 1)) :wrong-arity)
+  (wat-fail-when #@(i32.and (local.get $count) (i32.const 1))
+                 :wrong-arity :odd-keyword-count #@(call $int (local.get $count)))
   ;; Own the property spine before attaching a private descriptor. No caller
   ;; can retain its cells through the allocation input.
   #@(local.set $properties (call $copy-spine (local.get $properties) (i32.const 0)))

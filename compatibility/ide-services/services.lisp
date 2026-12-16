@@ -4,7 +4,7 @@
   (:export #:make-session #:session-package #:session-readtable #:session-live-p
            #:session-worker-alive-p #:close-session #:submit #:cancel #:result
            #:forget-result #:request-id #:request-state #:request-values
-           #:request-output #:request-printed-values #:request-condition
+           #:request-output #:request-printed-values #:request-condition #:request-diagnostics
            #:request-package #:request-start-package #:request-compilation #:request-operation
            #:request-cancelled #:input-unavailable #:debugger-unavailable))
 (in-package #:miricl-ide-services)
@@ -13,6 +13,7 @@
 (defconstant +output-limit+ 65536)
 (defconstant +queue-limit+ 32)
 (defconstant +result-limit+ 128)
+(defconstant +diagnostic-limit+ 16)
 (defconstant +form-spine-limit+ 65536)
 
 (define-condition request-cancelled (error) () (:report "The Lisp request was cancelled."))
@@ -64,9 +65,9 @@
   package readtable (live-p t) worker current (queue nil) (next-id 0)
   (results nil) (history (make-list 9)) compile-evaluations notification-error)
 (defstruct (request (:constructor %make-request))
-  session id operation source package start-package callback history-p
+  session id operation source context package start-package callback observer history-p
   (state :queued) (values nil) (output "") (printed-values "") condition
-  compilation (cancel-p nil))
+  compilation diagnostics (cancel-p nil))
 (defun make-session (&key (package "CL-USER") (readtable *readtable*))
   (check-type readtable readtable)
   (%make-session :package (checked-package package) :readtable (copy-readtable readtable)
@@ -88,27 +89,96 @@
   (push (cons (request-id request) request) (session-results session))
   (when (> (length (session-results session)) +result-limit+)
     (setf (cdr (nthcdr (1- +result-limit+) (session-results session))) nil)))
-(defun print-values (values)
+
+(defun publish-diagnostic (request report condition &optional warning-p)
+  ;; The dynamically visible observer may be called directly from a request.
+  ;; Check the record, copy it before invoking user code, and never expose
+  ;; the copy held by the service to an observer. Reserve the final slot for
+  ;; the principal failure even after a burst of displayed warnings.
+  (when (and (eq (request-state request) :running)
+             (not (request-cancel-p request)))
+    (let ((reports (request-diagnostics request)))
+      (when (and warning-p (>= (length reports) (1- +diagnostic-limit+)))
+        (setf (getf (car (last reports)) :truncated) t)
+        (return-from publish-diagnostic nil))
+      (let ((copy (miricl-debugger:copy-diagnostic report (if warning-p 2048 32768))))
+        (when (and copy (or (not warning-p) (eq :warning (getf copy :severity))))
+          (setf (request-diagnostics request) (nconc reports (list copy)))
+          (when (request-observer request)
+            (let ((miricl-debugger:*diagnostic-observer* nil))
+              (handler-case
+                  (funcall (request-observer request) (miricl-debugger:copy-diagnostic copy) condition)
+                (request-cancelled (c) (error c))
+                (serious-condition () nil))))
+          copy)))))
+
+(defun escaping-condition (function &optional phase)
+  ;; A HANDLER-CASE for SERIOUS-CONDITION would also intercept a returning
+  ;; (SIGNAL 'ERROR). Decline every notification and leave only on debugger
+  ;; entry. Preserve the active site there, but defer the report until the
+  ;; transfer has survived user cleanup forms. A successful call returns NIL.
+  (let ((tag (list nil)) (notified nil))
+    (catch tag
+      (let ((*debugger-hook*
+              (lambda (condition hook)
+                (declare (ignore hook))
+                (unless (or (null phase) (eq condition notified))
+                  ;; INVOKE-DEBUGGER without a preceding notification.
+                  (setf condition (make-condition 'debugger-unavailable
+                                    :description (describe-safely condition))))
+                (throw tag
+                  (values condition
+                          (when phase
+                            (handler-case
+                                (miricl-debugger:condition-diagnostic condition
+                                 :phase (funcall phase) :provisional t)
+                              (request-cancelled (c) (error c))
+                              (serious-condition () nil))))))))
+        (handler-bind ((condition (lambda (c) (setf notified c))))
+          (funcall function))
+        nil))))
+
+(defun publish-failure (request condition provisional)
+  (publish-diagnostic request
+    (if provisional (miricl-debugger:complete-diagnostic provisional condition)
+        (miricl-debugger:condition-diagnostic condition))
+    condition))
+
+(defun print-values (values request)
   (let ((*print-readably* nil) (*print-circle* t) (*print-level* 6) (*print-length* 32)
         (out (make-instance 'capture-stream)))
-    (handler-case
-        (if values
-            (loop for tail on values do (prin1 (car tail) out)
-                  (when (cdr tail) (terpri out)))
-            (write-string "; No value" out))
-      (request-cancelled (condition) (error condition))
-      (error () (write-string "<value printing failed>" out)))
+    (multiple-value-bind (condition report)
+        (escaping-condition
+         (lambda ()
+           (if values
+               (loop for tail on values do (prin1 (car tail) out)
+                     (when (cdr tail) (terpri out)))
+               (write-string "; No value" out)))
+         (lambda () :display))
+      (when condition
+        (publish-failure request condition report)
+        (write-string "<value printing failed>" out)))
     (captured-string out)))
 
-(defun read-query-form (source)
+(defmacro with-request-input ((stream request) &body body)
+  (let ((context (gensym)) (text (gensym)))
+    `(let ((,context (request-context ,request)) (,text (request-source ,request)))
+       (with-input-from-string (,stream ,text)
+         (miricl-debugger:with-diagnostic-input
+             (,stream :text ,text :source (getf ,context :source) :revision (getf ,context :revision)
+                      :start (getf ,context :start) :line (getf ,context :line)
+                      :column (getf ,context :column) :operation (getf ,context :operation))
+           ,@body)))))
+
+(defun read-query-form (stream)
   ;; The second READ enforces exactly one form before expansion. Both READs
   ;; retain normal target reader effects, including #. and custom readers.
-  (with-input-from-string (stream source)
-    (let* ((eof (list nil)) (form (read stream nil eof)))
-      (when (eq form eof) (error "Macroexpansion requires one Lisp form."))
+  (let* ((eof (list nil)) (form (read stream nil eof)))
+    (when (eq form eof) (error "Macroexpansion requires one Lisp form."))
+    (let ((origin (miricl-debugger::%origin form nil)))
       (unless (eq eof (read stream nil eof))
         (error "Macroexpansion accepts exactly one Lisp form; trailing input remains."))
-      form)))
+      (values form origin))))
 (defun check-query-form-spine (form)
   ;; Only the outer call spine is traversed. Arguments are opaque: quoted or
   ;; shared/circular data does not become executable syntax by being an argument.
@@ -124,20 +194,19 @@
                (when (eq slow fast) (error "Macroexpansion form has a circular call spine."))
             finally (error "Macroexpansion call spine exceeds the validation work limit."))))
   form)
-(defun query-failure-description (condition phase source)
-  ;; Some target reader conditions have no descriptive report yet. Add bounded
-  ;; phase/type/source context to the terminal diagnostic without replacing the
-  ;; actual signalled condition or changing reader effects.
+(defun query-failure-description (report phase source)
+  ;; Preserve the query stage in addition to the phase of a nested failure.
+  ;; The condition's :REPORT has already supplied the detached message.
   (concatenate 'string
                (case phase
                  (:read "Macroexpansion reader failed")
                  (:validate "Macroexpansion input validation failed")
                  (:display "Macroexpansion display failed")
                  (otherwise "Macroexpansion failed"))
-               " (condition " (describe-safely (type-of condition) 128) "): "
-               (describe-safely condition)
-               (if (eq phase :read)
-                   (concatenate 'string "; source prefix: " (subseq source 0 (min 160 (length source))))
+               " — " report
+               (if (and source (eq phase :read) miricl-debugger:*diagnostic-excerpts*)
+                   (concatenate 'string "; source prefix: "
+                                (miricl-debugger::%plain (subseq source 0 (min 160 (length source)))))
                    "")))
 (defun print-expansion (expansion)
   ;; Unlike the listener formatter, an error here is a query presentation error.
@@ -147,23 +216,28 @@
     (prin1 expansion out)
     (captured-string out)))
 
-(defun evaluate-source (request)
-  (with-input-from-string (stream (request-source request))
-    (let ((eof (list nil)) (last-form nil) (values nil))
+(defun evaluate-source (request finish)
+  (with-request-input (stream request)
+    (let ((eof (list nil)) (last-form nil) (origin nil) (values nil))
       (loop for form = (read stream nil eof) until (eq form eof)
-            do (setf last-form form values (multiple-value-list (eval form)))
+            do (setf last-form form origin (miricl-debugger::%origin form nil)
+                     values (multiple-value-list (eval form)))
                (finish-output))
       ;; Match Micros' request-level history: a failing later form leaves the
       ;; previous completed request's history intact.
       (when (request-history-p request)
         (setf *** ** ** * * (first values)
               /// // // / / values +++ ++ ++ + + last-form))
-      values)))
+      ;; Result printing belongs to the last submitted form. The trailing
+      ;; EOF check has already advanced the actual reader past it.
+      (let ((miricl-debugger::*origin* origin))
+        (funcall finish values)))))
 (defun compile-source (request)
   (let* ((stem (format nil "/tmp/miricl-ide-~A-~D" (symbol-name (gensym)) (request-id request)))
          (source (concatenate 'string stem ".lisp"))
          (output (concatenate 'string stem ".fasl"))
-         (diagnostics nil) (paths nil))
+         (paths nil))
+    (setf (request-compilation request) (list :aborted t :loaded nil))
     (unwind-protect
          (progn
            (ensure-directories-exist source)
@@ -173,21 +247,72 @@
              (push source paths) (write-string (request-source request) stream))
            ;; Both paths are reserved while this single cooperative request runs.
            (push output paths)
-           (handler-bind ((warning (lambda (condition)
-                                     (push (describe-safely condition) diagnostics))))
-             (multiple-value-bind (pathname warnings failure)
-                 (compile-file source :output-file output :verbose nil :print nil)
-               (setf (request-compilation request)
-                     (list :pathname (and pathname (namestring pathname))
-                           :warnings warnings :failure failure :loaded nil
-                           :diagnostics (nreverse diagnostics)))
-               (when (or failure (null pathname))
-                 (error "Compilation failed~{~%~A~}." (getf (request-compilation request) :diagnostics)))
-               (let ((loaded (load pathname :verbose nil :print nil)))
-                 (setf (getf (request-compilation request) :loaded) loaded)
-                 (unless loaded (error "The compiled file was not loaded."))
-                 (list loaded)))))
+           ;; Only the matching compiler input may borrow the editor's
+           ;; identity. Nested inputs and ordinary pathname bindings stay real.
+           (multiple-value-bind (pathname warnings failure)
+               (let ((miricl-debugger:*diagnostic-context*
+                       (list* :path source :text (request-source request) (request-context request))))
+                 (compile-file source :output-file output :verbose nil :print nil))
+             (setf (request-compilation request)
+                   (list :pathname (and pathname (namestring pathname))
+                         :warnings warnings :failure failure :loaded nil))
+             (when (or failure (null pathname)) (error "Compilation failed."))
+             (let ((loaded (load pathname :verbose nil :print nil)))
+               (setf (getf (request-compilation request) :loaded) loaded)
+               (unless loaded (error "The compiled file was not loaded."))
+               (list loaded))))
       (dolist (path paths) (when (probe-file path) (delete-file path))))))
+
+(defun run-operation (request)
+  (let ((phase nil))
+    (multiple-value-bind (condition provisional)
+        (escaping-condition
+         (lambda ()
+           (when (request-cancel-p request) (error 'request-cancelled))
+           ;; A queued package can have been deleted. Validate before copying
+           ;; its name or invoking any user reader, hook, macro or printer.
+           (unless (and (package-name *package*)
+                        (eq *package* (find-package (package-name *package*))))
+             (error "The request's Lisp package was deleted."))
+           (check-type *readtable* readtable)
+           (setf (request-start-package request) (copy-seq (package-name *package*)))
+           (flet ((finish (values)
+                    ;; Keep :RUNNING through user printers. A failing
+                    ;; expansion printer must not erase the actual values.
+                    (setf (request-values request) values phase :display
+                          (request-printed-values request)
+                          (if (eq :macroexpand-1 (request-operation request))
+                              (print-expansion (first values))
+                              (print-values values request)))))
+             (ecase (request-operation request)
+               (:eval (evaluate-source request #'finish))
+               (:compile-and-load (finish (compile-source request)))
+               (:macroexpand-1
+                (with-request-input (stream request)
+                  (setf phase :read)
+                  (multiple-value-bind (form origin) (read-query-form stream)
+                    ;; A successful trailing EOF check has advanced the
+                    ;; reader. Restore only the first actual occurrence.
+                    (let ((miricl-debugger::*origin* origin))
+                      (setf phase :validate)
+                      (check-query-form-spine form)
+                      (setf phase :expand)
+                      (finish (multiple-value-list (macroexpand-1 form nil))))))))))
+         (lambda () phase))
+      (if (null condition)
+          (values :ok nil)
+          (handler-case
+              (let* ((copy (publish-failure request condition provisional))
+                     (text (if copy (miricl-debugger:format-diagnostic copy)
+                               "The Lisp request failed.")))
+                (values :error
+                        (if (eq :macroexpand-1 (request-operation request))
+                            (query-failure-description text phase
+                              (and copy (not (getf copy :hide-excerpts)) (request-source request)))
+                            text)))
+            (request-cancelled (c) (error c))
+            (serious-condition ()
+              (values :error "The Lisp request failed while formatting a condition.")))))))
 
 (defun execute-request (session request)
   ;; Scalar reader/printer controls reset for each request; the explicitly
@@ -196,59 +321,24 @@
    (let* ((sink (make-instance 'capture-stream))
          (*package* (request-package request)) (*readtable* (session-readtable session))
          (miricl-compiler:*compile-evaluations* (session-compile-evaluations session))
+         (miricl-debugger::*diagnostic-cancellation* 'request-cancelled)
+         (miricl-debugger:*diagnostic-observer*
+           (lambda (record condition) (publish-diagnostic request record condition t)))
          (*standard-output* sink) (*error-output* sink) (*trace-output* sink)
          (*print-readably* nil)
          (*standard-input* (make-instance 'unavailable-input))
          (*terminal-io* (make-two-way-stream *standard-input* sink))
          (*query-io* *terminal-io*) (*debug-io* *terminal-io*)
-         (*debugger-hook* (lambda (condition hook)
-                           (declare (ignore hook))
-                           (error 'debugger-unavailable :description (describe-safely condition))))
          (* (first (session-history session))) (** (second (session-history session)))
          (*** (third (session-history session))) (+ (fourth (session-history session)))
          (++ (fifth (session-history session))) (+++ (sixth (session-history session)))
          (/ (seventh (session-history session))) (// (eighth (session-history session)))
-         (/// (ninth (session-history session))) (state :ok) (failure nil) (phase :operation))
+         (/// (ninth (session-history session))) (state :ok) (failure nil))
     (unwind-protect
          (handler-case
-             (progn
-               (when (request-cancel-p request) (error 'request-cancelled))
-               ;; A queued package can have been deleted. Validate before copying
-               ;; its name or invoking any user reader, hook, macro or printer.
-               (unless (and (package-name *package*)
-                            (eq *package* (find-package (package-name *package*))))
-                 (error "The request's Lisp package was deleted."))
-               (check-type *readtable* readtable)
-               (setf (request-start-package request) (copy-seq (package-name *package*)))
-               (setf (request-values request)
-                     (ecase (request-operation request)
-                       (:eval (evaluate-source request))
-                       (:compile-and-load (compile-source request))
-                       (:macroexpand-1
-                        (setf phase :read)
-                        (let ((form (read-query-form (request-source request))))
-                          (setf phase :validate)
-                          (check-query-form-spine form)
-                          (setf phase :expand)
-                          ;; Source syntax is not a captured lexical environment.
-                          ;; Preserve both actual values; never evaluate expansion.
-                          (multiple-value-list (macroexpand-1 form nil))))))
-               ;; Keep :RUNNING through all user printers and diagnostics.
-               (setf phase :display
-                     (request-printed-values request)
-                     (if (eq :macroexpand-1 (request-operation request))
-                         (print-expansion (first (request-values request)))
-                         (print-values (request-values request)))))
+             (multiple-value-setq (state failure) (run-operation request))
            (request-cancelled ()
-             (setf state :cancelled failure "The Lisp request was cancelled."))
-           (serious-condition (condition)
-             (handler-case
-                 (setf state :error
-                       failure (if (eq :macroexpand-1 (request-operation request))
-                                   (query-failure-description condition phase (request-source request))
-                                   (describe-safely condition)))
-               (request-cancelled ()
-                 (setf state :cancelled failure "The Lisp request was cancelled.")))))
+             (setf state :cancelled failure "The Lisp request was cancelled.")))
       (miricl-threads:without-interrupts
         (setf (request-output request) (captured-string sink)
               (request-package request) *package*
@@ -268,8 +358,13 @@
   ;; deferred or with authority to cancel the next request.
   (miricl-threads:without-interrupts
     (let ((callback (request-callback request)))
+      (when (request-compilation request)
+        (setf (getf (request-compilation request) :diagnostics)
+              (loop for report in (request-diagnostics request)
+                    when (eq (getf report :severity) :warning) collect (getf report :message))))
       (setf (request-state request) state (request-condition request) condition
             (request-callback request) nil (request-source request) nil
+            (request-observer request) nil (request-context request) nil
             (session-current session) nil)
       (retain-result session request)
       callback)))
@@ -284,15 +379,16 @@
                  (unless request (return))
                  (setf (request-state request) :running)
                  (let ((state :ok) (failure nil))
+                   ;; An infrastructure failure during cleanup must still
+                   ;; settle this job. Avoid a second arbitrary printer.
                    (handler-case
-                       (multiple-value-setq (state failure)
-                         (miricl-threads:with-interrupts (execute-request session request)))
+                       (when (escaping-condition
+                              (lambda ()
+                                (multiple-value-setq (state failure)
+                                  (miricl-threads:with-interrupts (execute-request session request)))))
+                         (setf state :error failure "The Lisp request could not be finalized."))
                      (request-cancelled ()
-                       (setf state :cancelled failure "The Lisp request was cancelled."))
-                     (serious-condition ()
-                       ;; An infrastructure failure during cleanup must still
-                       ;; settle this job; do not invoke another arbitrary printer.
-                       (setf state :error failure "The Lisp request could not be finalized.")))
+                       (setf state :cancelled failure "The Lisp request was cancelled.")))
                    (when (request-cancel-p request)
                      (setf state :cancelled failure "The Lisp request was cancelled."))
                    (setf callback (settle-request session request state failure))))
@@ -308,20 +404,42 @@
           (dolist (request pending)
             (notify-request session request
               (settle-request session request :cancelled "The Lisp service worker exited."))))))))
-(defun submit (session operation source &key package callback history-p)
+(defun checked-context (operation source source-name revision start line column)
+  (check-type source-name string)
+  (unless (<= 1 (length source-name) 512) (error "Expected a source name of 1 to 512 characters."))
+  (check-type revision (or null string (and fixnum (integer 0 *))))
+  (when (and (stringp revision) (> (length revision) 128))
+    (error "The source revision exceeds 128 characters."))
+  (check-type start (and fixnum (integer 0 *)))
+  (check-type line (and fixnum (integer 1 *)))
+  (check-type column (and fixnum (integer 1 *)))
+  (when (> (+ (max start line column) (length source)) most-positive-fixnum)
+    (error "The submitted region exceeds the supported source position range."))
+  (list :operation (if (eq operation :compile-and-load) :compile-file operation)
+        :source (copy-seq source-name)
+        :revision (if (stringp revision) (copy-seq revision) revision)
+        :start start :line line :column column))
+(defun submit (session operation source &key package callback history-p observer
+                                            (source-name "<request>") revision
+                                            (start 0) (line 1) (column 1))
+  "Queue a source region at a zero-based character offset and one-based line
+and column. OBSERVER receives each detached report and live condition on the
+worker. CALLBACK receives the settled request, including REQUEST-DIAGNOSTICS."
   (check-type session session)
   (unless (member operation '(:eval :compile-and-load :macroexpand-1)) (error "Unknown Lisp service operation ~S." operation))
   (check-type source string)
   (unless (<= (length source) +source-limit+) (error "Lisp source exceeds the 1,048,576 character request limit."))
   (when callback (check-type callback function))
-  (let ((package (checked-package (or package (session-package session)))))
+  (when observer (check-type observer function))
+  (let ((package (checked-package (or package (session-package session))))
+        (context (checked-context operation source source-name revision start line column)))
     (miricl-threads:without-interrupts
       (unless (session-live-p session) (error "The local Lisp session is closed."))
       (when (>= (+ (length (session-queue session)) (if (session-current session) 1 0)) +queue-limit+)
         (error "The local Lisp request queue is full."))
       (let ((request (%make-request :session session :id (incf (session-next-id session))
                        :operation operation :source (copy-seq source) :package package
-                       :callback callback :history-p history-p)))
+                       :context context :observer observer :callback callback :history-p history-p)))
         (setf (session-queue session) (nconc (session-queue session) (list request)))
         (unless (session-worker-alive-p session)
           (handler-case
@@ -331,6 +449,7 @@
               ;; A rejected submission cannot execute on some later submit.
               (setf (session-queue session) (delete request (session-queue session))
                     (request-callback request) nil (request-source request) nil
+                    (request-observer request) nil (request-context request) nil
                     (request-state request) :rejected)
               (error condition))))
         request))))

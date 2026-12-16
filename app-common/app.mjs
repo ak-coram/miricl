@@ -2,6 +2,8 @@ import {examples, config} from './examples.mjs';
 import {newSession, sessionStore, sharedSessionURL, sessionFromURL} from './session-store.mjs';
 const $ = selector => document.querySelector(selector);
 const source = $('#source'), answers = $('#answers'), status = $('#status'), evaluate = $('#evaluate');
+const reports = config.diagnosticUI;
+const editor = reports?.editor(source, examples, config.defaultFile);
 const mode = $('#mode');
 const defaultMode = config.defaultMode ?? 'lisp';
 function inputMode(entry) {
@@ -9,6 +11,7 @@ function inputMode(entry) {
   return config.modes?.includes(entry.mode) ? {mode: entry.mode} : {};
 }
 function restoreInput(entry) {
+  editor?.invalidate();
   source.value = entry.source; answers.value = entry.answers ?? '';
   if (mode) mode.value = entry.mode ?? defaultMode;
   saveDraft(); source.focus();
@@ -53,12 +56,13 @@ let recording = true, replay = null, evaluated = false;
 let starting = false, readyAction;
 let sharedImport = 0;
 const debuggerUI = config.createDebugger?.({send: data => worker?.postMessage(data),
-  onStatus: text => setStatus(text), isBusy: () => busy});
+  onStatus: text => setStatus(text), isBusy: () => busy, diagnosticUI: reports, editor});
 const inputHistory = [];
 let inputHistoryIndex = 0, inputDraft = '';
-function sendEvaluation(entry) {
+function sendEvaluation(entry, selection = false) {
   evaluated = true;
-  worker.postMessage({type: 'evaluate', source: entry.source, answers: entry.answers ?? '', ...inputMode(entry)});
+  worker.postMessage({type: 'evaluate', source: entry.source, answers: entry.answers ?? '',
+    ...inputMode(entry), ...editor?.begin(entry.source, selection, replay)});
 }
 const setStatus = text => {status.textContent = text;};
 function controls() {
@@ -94,9 +98,44 @@ function save() {
   else if (!storageError) $('#save-status').textContent = recording ? 'Recording is on.' : 'Recording is paused. Export to keep new inputs.';
   savedList(); controls();
 }
+const detailTitles = new Map([
+  ['diagnostic-details', 'Stack trace and expansion details'],
+  ['diagnostic-all', 'All miricl frames'],
+  ['diagnostic-warning', 'Warning details'],
+]);
 function append(text, className = '', node = activeNode) {
-  const pre = document.createElement('pre'); pre.textContent = text; pre.className = className; node.append(pre);
+  const pre = document.createElement('pre'); pre.textContent = text; pre.className = className;
+  const title = detailTitles.get(className);
+  if (title) {
+    const disclosure = document.createElement('details'), summary = document.createElement('summary');
+    summary.textContent = title;
+    disclosure.append(summary, pre); node.append(disclosure);
+  } else node.append(pre);
   history.scrollTop = history.scrollHeight;
+  return pre;
+}
+function recordDiagnostic(record, backtrace, className = 'error diagnostic', entry = active, node = activeNode) {
+  // The transcript stores inert plain text. Only a live, unchanged input
+  // can supply selection buttons, including after a worker round trip.
+  function section(style, details = false) {
+    const options = {editor, details, backtrace};
+    const text = reports.text(record, {...options, history: record.language === 'clojure'});
+    if (text) entry.outputs.push({text, className: style});
+    if (text || reports.text(record, options)) {
+      reports.render(append('', style, node), record, options);
+      history.scrollTop = history.scrollHeight;
+    }
+  }
+  section(className);
+  if (className === 'diagnostic-warning') return;
+  section('diagnostic-details', true);
+  if (record.language === 'clojure' && record.frames?.length) section('diagnostic-all', 'all');
+}
+function recordWarnings(data, entry = active, node = activeNode) {
+  // Preserve the actual WARN text in output order. Its corresponding
+  // source information lives in a separate, initially closed disclosure.
+  if (reports) for (const warning of data.warnings ?? [])
+    recordDiagnostic(warning, '', 'diagnostic-warning', entry, node);
 }
 function renderEntry(entry, index) {
   const node = document.createElement('li'), heading = document.createElement('div'); heading.className = 'entry-head';
@@ -119,6 +158,7 @@ function render() {
   history.replaceChildren(); current.entries.forEach(renderEntry); $('#session-name').value = current.name; savedList(); controls();
 }
 function cancel() {
+  editor?.invalidate();
   if (active?.state === 'running') {active.state = 'cancelled'; append(config.cancelledMessage ?? 'Calculation cancelled.', 'error'); save();}
   active = null; activeNode = null; replay = null; readyAction = undefined; busy = false; prompt.hidden = true;
 }
@@ -153,6 +193,16 @@ function start(onReady) {
       else if (config.backgroundOutput && !replay && current.entries.length)
         recordOutput(data.output, '', current.entries.at(-1), history.lastElementChild);
     }
+    if (data.type === 'thread-error' && current.entries.length && !replay) {
+      // A background failure must never settle the main submission.
+      const entry = current.entries.at(-1), node = history.lastElementChild;
+      if (data.output) recordOutput(data.output, '', entry, node);
+      recordWarnings(data, entry, node);
+      recordOutput('Background thread', 'notice', entry, node);
+      if (reports && data.diagnostic) recordDiagnostic(data.diagnostic, data.backtrace, 'error diagnostic', entry, node);
+      else recordOutput(data.message, 'error', entry, node);
+      save();
+    }
     if (data.type === 'result') {
       if (data.quit) {
         ready = false; running.terminate();
@@ -165,10 +215,13 @@ function start(onReady) {
       }
       if (active) {
         if (data.output) recordOutput(data.output);
+        recordWarnings(data);
         for (const result of data.results ?? []) {
           recordOutput(result.label ? `(${result.label.toLowerCase()}) ${result.text}` : result.text, 'result');
         }
-        if (data.failed) recordOutput(data.errorMessage ?? config.rejectedMessage ?? 'Input failed.', 'error');
+        if (data.incomplete && reports && data.pending) recordDiagnostic(data.pending, '', 'notice diagnostic');
+        else if (data.failed && reports && data.diagnostic) recordDiagnostic(data.diagnostic, data.backtrace);
+        else if (data.failed) recordOutput(data.errorMessage ?? config.rejectedMessage ?? 'Input failed.', 'error');
         if (data.notice) recordOutput(data.notice, 'notice');
         active.state = data.failed ? 'error' : 'complete'; active.milliseconds = data.milliseconds;
         const time = document.createElement('div'); time.className = 'entry-time'; time.textContent = `${data.milliseconds} ms`; activeNode.append(time);
@@ -180,11 +233,15 @@ function start(onReady) {
       if (replay) {replay = null; busy = false; viewing = true; controls(); setStatus(`Resume stopped: ${data.message}`); return;}
       if (active) {
         if (data.output) recordOutput(data.output);
-        recordOutput(data.message, 'error');
-        if (data.backtrace) recordOutput(data.backtrace, 'error');
+        recordWarnings(data);
+        if (reports && data.diagnostic) recordDiagnostic(data.diagnostic, data.backtrace);
+        else {
+          recordOutput(data.message, 'error');
+          if (data.backtrace) recordOutput(data.backtrace, 'error');
+        }
         active.state = 'error'; active = null; activeNode = null; busy = false; save();
       }
-      setStatus(data.message); controls();
+      setStatus(reports && data.diagnostic ? config.rejectedMessage : data.message); controls();
     }
   };
   running.onerror = event => {
@@ -236,7 +293,8 @@ $('#resume').onclick = () => {
 };
 $('#form').onsubmit = event => {
   event.preventDefault(); if (evaluate.disabled || !source.value.trim()) return;
-  const input = (config.allowSelection && source.value.slice(source.selectionStart, source.selectionEnd)) || source.value;
+  const selection = config.allowSelection && source.selectionStart !== source.selectionEnd;
+  const input = selection ? source.value.slice(source.selectionStart, source.selectionEnd) : source.value;
   if (!input.trim()) return;
   if (inputHistory.at(-1) !== input) inputHistory.push(input);
   inputHistoryIndex = inputHistory.length; inputDraft = source.value;
@@ -244,7 +302,7 @@ $('#form').onsubmit = event => {
   Object.assign(active, inputMode({mode: mode?.value})); saveDraft();
   current.entries.push(active); activeNode = renderEntry(active, current.entries.length - 1);
   busy = true; save(); setStatus(config.busyStatus ?? 'Calculating…');
-  sendEvaluation(active);
+  sendEvaluation(active, selection);
 };
 source.onkeydown = event => {
   if (event.isComposing) return;
@@ -252,6 +310,7 @@ source.onkeydown = event => {
   else if (config.inputHistory && event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
     event.preventDefault(); if (!inputHistory.length) return;
     if (inputHistoryIndex === inputHistory.length) inputDraft = source.value;
+    editor?.invalidate();
     inputHistoryIndex = Math.max(0, Math.min(inputHistory.length, inputHistoryIndex + (event.key === 'ArrowUp' ? -1 : 1)));
     source.value = inputHistoryIndex === inputHistory.length ? inputDraft : inputHistory[inputHistoryIndex];
     source.setSelectionRange(source.value.length, source.value.length); saveDraft();
@@ -262,6 +321,7 @@ $('#restart').onclick = () => fresh(true);
 if ($('#stop')) $('#stop').onclick = () => fresh(true);
 if ($('#clear')) $('#clear').onclick = () => {
   if (busy) return;
+  editor?.invalidate();
   current.entries = []; viewing = false; render();
   if (recording) store.save(current);
 };

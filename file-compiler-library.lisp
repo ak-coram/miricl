@@ -7,6 +7,7 @@
 (defvar %fasl-values nil)
 (defvar %fasl-states nil)
 (defvar %fasl-pending nil)
+(defvar %fasl-debug nil)
 (defvar %fasl-readtable nil)
 (defvar %file-top-declarations nil)
 (defvar %fasl-work nil)
@@ -168,20 +169,61 @@
                      (typep (svref site 1) '(unsigned-byte 31)))
           (miricl-compiler::hir-code-error site "invalid file call register or definition index"))))))
 
+(defun %check-native-initializer (initializer)
+  (declare (optimize (safety 3)))
+  (unless (and (simple-vector-p initializer) (= (length initializer) 5)
+               (eq (svref initializer 0) :native) (consp (svref initializer 1))
+               (typep (car (svref initializer 1)) 'simple-string)
+               (typep (cdr (svref initializer 1)) '(unsigned-byte 30))
+               (simple-vector-p (svref initializer 2)))
+    (miricl-compiler::hir-code-error initializer "invalid native initializer"))
+  (let* ((pair (svref initializer 1)) (index (cdr pair))
+         (debug (svref initializer 3)) (id (svref initializer 4)))
+    (cond (debug
+           (unless (and (simple-vector-p debug) (= (length debug) 4)
+                        (eq (svref debug 0) (car pair))
+                        (simple-vector-p (svref debug 2)) (< index (length (svref debug 2)))
+                        (typep id '(unsigned-byte 30)) (eql id (svref (svref debug 2) index)))
+             (miricl-compiler::hir-code-error initializer "native debug descriptor does not own this entry"))
+           ;; A unit can have many roots sharing the same module. Only
+           ;; share a checked snapshot within this load. Pin its entry
+           ;; ordinals privately before any initializer can change them.
+           (if %fasl-debug
+               (let ((private (and (consp %fasl-debug) (eq (car %fasl-debug) debug)
+                                   (cdr %fasl-debug))))
+                 (unless private
+                   (when (> (length (svref debug 2)) 1048576)
+                     (miricl-compiler::hir-code-error debug "too many native debug entries"))
+                   (setq private (copy-seq debug))
+                   (setf (svref private 2) (copy-seq (svref debug 2)))
+                   (setq %fasl-debug (cons debug private)))
+                 (unless (and (eq (svref private 0) (car pair)) (< index (length (svref private 2)))
+                              (eql id (svref (svref private 2) index)))
+                   (miricl-compiler::hir-code-error initializer "native debug entry changed during load"))
+                 (%%compile 34 nil private id)
+                 private)
+               (progn (miricl-compiler::copy-native-debug-info debug) debug)))
+          ((not (eql id 0))
+           (miricl-compiler::hir-code-error initializer "native debug entry lacks a descriptor")))))
+
 (defun %execute-fasl-initializer (initializer)
-  (unless (and (simple-vector-p initializer) (plusp (length initializer)))
-    (error "Invalid compiled initializer."))
-  (case (svref initializer 0)
-    (:hir
-     (%check-file-hir-initializer initializer)
-     (funcall (miricl-compiler:load-hir-code (svref initializer 1))))
-    (:native
-     (unless (= (length initializer) 5) (error "Invalid native initializer."))
-     (let ((function (%%compile 17 (svref initializer 1) (svref initializer 2) nil))
-           (debug (svref initializer 3)))
-       (when debug (setq function (%%compile 34 function debug (svref initializer 4))))
-       (funcall function)))
-    (otherwise (error "Unknown compiled initializer kind."))))
+  (let ((miricl-debugger::*phase* :validate))
+    (unless (and (simple-vector-p initializer) (plusp (length initializer)))
+      (error "Invalid compiled initializer."))
+    (case (svref initializer 0)
+      (:hir
+       (%check-file-hir-initializer initializer)
+       (let ((function (miricl-compiler:load-hir-code (svref initializer 1))))
+         (setq miricl-debugger::*phase* :initialize)
+         (funcall function)))
+      (:native
+       (let ((debug (%check-native-initializer initializer)))
+         (setq miricl-debugger::*phase* :link)
+         (let ((function (%%compile 17 (svref initializer 1) (svref initializer 2) nil)))
+           (when debug (setq function (%%compile 34 function debug (svref initializer 4))))
+           (setq miricl-debugger::*phase* :initialize)
+           (funcall function))))
+      (otherwise (error "Unknown compiled initializer kind.")))))
 
 (defun %fasl-dump (object)
   ;; Reserve graph references before encoding their contents. A worklist keeps
@@ -428,8 +470,11 @@
     (when definitions
       ;; The block is one indivisible initializer in the file IR. The existing
       ;; LABELS lowering owns escape analysis, calls, argument checks and types.
-      (let ((%file-definition nil))
-        (%file-emit-body (list* 'labels definitions forms) (and complete (not source-p)) nil source-p t)))))
+      (let ((%file-definition nil)
+            (miricl-debugger::*phase* :compile)
+            (miricl-debugger::*origin* (miricl-debugger::%computed-origin :compile-file nil)))
+        (%file-emit-body (list* 'labels definitions forms) (and complete (not source-p)) nil source-p t)
+        (when miricl-debugger::*block-origins* (clrhash miricl-debugger::*block-origins*))))))
 
 (defun %file-block-declaration (spec)
   (when (and %file-compiling %file-block-mode)
@@ -495,8 +540,12 @@
                                    (not (intersection (car parts) '(&optional &key &aux))))
                               (cons (car parts) (cons (copy-tree (first body)) (cdr parts)))
                               parts)))))
-        (when source-p (setq %file-block-source-p t))
-        (push (if (and %compilation-complete (not source-p)) (%%compile 2 name parts) (cons name parts)) %file-block-definitions)
+        (when source-p
+          (setq %file-block-source-p t)
+          (miricl-debugger::%defer-source form))
+        (push (miricl-debugger::%remember
+                (if (and %compilation-complete (not source-p)) (%%compile 2 name parts) (cons name parts))
+                miricl-debugger::*origin*) %file-block-definitions)
         (setq %file-block-complete (and %file-block-complete %compilation-complete)))
       (when (or (null %file-block-entries) (member name %file-block-entries :test #'equal))
         (push (%compile-form (list 'setf (list 'fdefinition (list 'quote name))
@@ -521,6 +570,12 @@
     (let ((%file-top-declarations (append %file-top-declarations (nreverse declarations))))
       (dolist (form body) (%compile-top-level form environment compile-time-too)))))
 (defun %compile-top-level (form environment compile-time-too)
+  (let* ((miricl-debugger::*origin*
+           (miricl-debugger::%origin form (or miricl-debugger::*origin* (%%debugger 16))))
+         (miricl-debugger::*definition*
+           (if (and (consp form) (member (car form) '(defun defmacro)) (consp (cdr form)))
+               (second form) miricl-debugger::*definition*))
+         (miricl-debugger::*phase* :compile))
   (when (fboundp 'miricl-compiler::compiler-source-form)
     (miricl-compiler::compiler-source-form form))
   ;; Defining forms establish the compilation environment before later forms
@@ -567,7 +622,9 @@
                             (and compile-time-too (intersection situations '(:execute eval)))))
                (load (intersection situations '(:load-toplevel load))))
           (if load (dolist (child (cddr form)) (%compile-top-level child environment compile))
-              (when compile (%%compile 7 environment (cons 'progn (cddr form)))))))
+              (when compile
+                (let ((miricl-debugger::*phase* :compile-time))
+                  (%%compile 7 environment (cons 'progn (cddr form))))))))
       (progn (dolist (child (cdr form)) (%compile-top-level child environment compile-time-too)))
       (locally (%compile-top-body (cdr form) environment compile-time-too))
       ((macrolet symbol-macrolet)
@@ -581,7 +638,8 @@
                       (apply '%macro-lambda (car definition) (cadr definition) (cddr definition)))))))
           (%compile-top-body (cddr form) new-environment compile-time-too)))
       (otherwise
-        (when compile-time-too (%%compile 7 environment form))
+        (when compile-time-too
+          (let ((miricl-debugger::*phase* :compile-time)) (%%compile 7 environment form)))
         (let ((%compilation-complete t))
           (let* ((source-p (or (eql %debug-default-level 3)
                               (%debug-form-p (cons 'locally (append %file-top-declarations (list form))))))
@@ -589,14 +647,15 @@
             (let ((body (if %file-top-declarations
                          (cons 'locally (append %file-top-declarations (list compiled))) compiled)))
               (if (and %file-block-active %file-block-definitions)
-                  (progn (push body %file-block-forms)
+                  (progn (when source-p (miricl-debugger::%defer-source form))
+                         (push (miricl-debugger::%remember body miricl-debugger::*origin*) %file-block-forms)
                          (when (and source-p environment)
                            (unless miricl-compiler::*hir-source-environments*
                              (setq miricl-compiler::*hir-source-environments* (make-hash-table :test 'eq)))
                            (setf (gethash body miricl-compiler::*hir-source-environments*) environment))
                          (when source-p (setq %file-block-source-p t))
                          (setq %file-block-complete (and %file-block-complete %compilation-complete)))
-                  (%file-emit-body body (and %compilation-complete (not source-p)) environment source-p)))))))))
+                  (%file-emit-body body (and %compilation-complete (not source-p)) environment source-p))))))))))
 
 (defun %fasl-write (path roots records &optional metadata)
   (with-open-file (stream path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
@@ -633,17 +692,24 @@
          (payload (miricl-compiler::read-unit-payload stream end))
          (%fasl-records (coerce (second payload) 'vector))
          (%fasl-values (make-array (length %fasl-records)))
-         (%fasl-states (make-array (length %fasl-records) :initial-element 0)) (%fasl-pending nil))
+         (%fasl-states (make-array (length %fasl-records) :initial-element 0))
+         (%fasl-pending nil) (%fasl-debug t))
     ;; Reconstruct and execute each root before touching the next one. The
     ;; native loop preserves load-time dependencies without Lisp dispatch for
     ;; every root and every empty pending-initialization check.
-    (%%compile 31 (first payload) print)))
+    (let ((miricl-debugger::*phase* :initialize))
+      (unwind-protect (%%compile 31 (first payload) print)
+        (when (consp %fasl-debug) (%%compile 34 nil nil 0))))))
 (defun %load-compiled-file (pathname truename options)
-  (let ((*load-pathname* pathname) (*load-truename* truename))
+  (let ((*load-pathname* pathname) (*load-truename* truename)
+        (miricl-debugger::*artifact* (namestring truename)) (miricl-debugger::*section-start* nil)
+        (miricl-debugger::*operation* :load) (miricl-debugger::*phase* :decode)
+        (miricl-debugger::*definition* nil))
     (%load-message truename (car options))
     (with-open-file (binary truename :element-type '(unsigned-byte 8))
       (%fasl-read-header binary)
-      (loop while (< (file-position binary) (file-length binary)) do
+      (loop for start = (file-position binary) while (< start (file-length binary)) do
+        (setq miricl-debugger::*section-start* start)
         (let ((end (%fasl-section-end binary)))
           (%load-compiled-unit binary end (cadr options))
           (file-position binary end))))
@@ -693,9 +759,12 @@
          (%file-block-entries (and (eq block-compile t) (copy-list entry-points))) (%file-block-definitions nil)
          (%file-block-forms nil) (%file-block-complete t) (%file-block-source-p nil)
          (miricl-compiler::*hir-source-environments* nil)
+         (miricl-debugger::*block-origins* (and block-compile (make-hash-table :test 'eq)))
+         (miricl-debugger::*operation* :compile-file)
          (warnings nil) (failure nil))
     (when verbose (format t "~&; Compiling ~A~%" *compile-file-truename*))
-    (handler-bind ((warning (lambda (condition) (setq warnings t) (unless (typep condition 'style-warning) (setq failure t)))))
+    (handler-bind ((warning (lambda (condition) (setq warnings t) (unless (typep condition 'style-warning) (setq failure t))))
+                   (error (lambda (condition) (declare (ignore condition)) (setq warnings t failure t))))
       (dolist (input inputs)
         (let ((*compile-file-pathname* (merge-pathnames input)) (*compile-file-truename* (truename input))
               (%file-defun nil)
@@ -703,17 +772,21 @@
                 (when (and (null block-compile) (fboundp 'miricl-compiler::ensure-compiler))
                   (make-hash-table :test 'equal))))
           (with-open-file (stream *compile-file-truename* :external-format external-format)
-            (let ((eof (list nil)))
-              (loop for form = (read stream nil eof) until (eq form eof) do
-                (when print (format t "~&; ~S~%" (if (consp form) (car form) form)))
-                (%compile-top-level form nil nil))))))
+            (miricl-debugger:with-diagnostic-input
+                (stream :source (namestring *compile-file-truename*) :operation :compile-file)
+              (let ((eof (list nil)))
+                (loop for form = (read stream nil eof) until (eq form eof) do
+                  (when print (format t "~&; ~S~%" (if (consp form) (car form) form)))
+                  (%compile-top-level form nil nil)))))))
       (%file-block-flush)
-      (if compact
-          (let ((records (coerce %fasl-records 'simple-vector)))
-            (setq %fasl-records nil %fasl-seen nil %file-load-values nil
-                  %file-lexical-names nil miricl-compiler::*hir-source-environments* nil)
-            (miricl-compiler::write-compact-file target (nreverse %fasl-roots) records))
-          (%fasl-write target (nreverse %fasl-roots) %fasl-records
-            (when (fboundp 'miricl-compiler::definition-info)
-              (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir))))))
+      (let ((miricl-debugger::*artifact* (namestring target)) (miricl-debugger::*section-start* nil)
+            (miricl-debugger::*phase* :encode))
+        (if compact
+            (let ((records (coerce %fasl-records 'simple-vector)))
+              (setq %fasl-records nil %fasl-seen nil %file-load-values nil
+                    %file-lexical-names nil miricl-compiler::*hir-source-environments* nil)
+              (miricl-compiler::write-compact-file target (nreverse %fasl-roots) records))
+            (%fasl-write target (nreverse %fasl-roots) %fasl-records
+              (when (fboundp 'miricl-compiler::definition-info)
+                (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir)))))))
     (values (truename target) warnings failure))))

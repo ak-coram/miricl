@@ -178,12 +178,15 @@
                      collect (aref bytes position)))))
           (t (error "Unexpected native instruction ~D." code)))))
 
-(defun disassemble-native (bytes index)
-  (declare (type vector bytes) (type (unsigned-byte 32) index))
-  (multiple-value-bind (body imports offset signature) (native-disassembly-body bytes index)
+(defun disassemble-native (bytes selection)
+  (declare (type vector bytes))
+  (let ((index (if (consp selection) (car selection) selection))
+        (map (and (consp selection) (cdr selection))))
+   (multiple-value-bind (body imports offset signature) (native-disassembly-body bytes index)
     ;; Share the optimizer's decoder, including instruction boundaries and
     ;; signed immediates. No recompilation or execution of the target is needed.
-    (let ((ops (native-read-ops body)) (position 0) (groups nil) (local (length (first signature))) (depth 1))
+    (let ((ops (native-read-ops body)) (position 0) (groups nil) (local (length (first signature))) (depth 1)
+          (site (and map (position '("m" "site") imports :test #'equal))) (active 0))
       (format t "; Wasm instructions for function ~D (~D body bytes).~%" index (length body))
       (format t "(func $function~D~A~A~%" index
         (if (first signature) (format nil " (param~{ ~A~})" (first signature)) "")
@@ -201,11 +204,16 @@
                                      (native-read-heap-type body (1+ position)))))))
           (setq position (native-local-type-end body position))
           (incf local count)))
-      (loop for op across ops for code = (native-op-code op) do
+      (loop for op across ops for code = (native-op-code op) for i from 0 do
+        (when site
+          (let ((number (native-location-immediate ops i site)))
+            (when (and number (/= number active))
+              (setq active number)
+              (print-location-comment (location-entry map number)))))
         (when (member code '(#x05 #x0b)) (decf depth))
         (format t "  ~6,'0X: ~A~A~%" (+ offset (native-op-start op))
           (make-string (* 2 (max 0 depth)) :initial-element #\Space)
           (native-disassembly-instruction op body imports))
         (when (member code '(#x02 #x03 #x04 #x05 #x1f)) (incf depth)))
-      (write-line ")")))
+      (write-line ")"))))
   nil)

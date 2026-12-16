@@ -90,6 +90,11 @@ wasmtime run -W stack-switching=y -S p3=y miricl-repl.wasm
 
 Try =(+ 20 22)=. You should see =42=. Enter =:quit= to exit.
 
+At DEBUG 0 and the default DEBUG 1, error reports can show the current
+input. Add =(declare (optimize (debug 2)))= to a function to keep source
+locations for later failures and disassembly. DEBUG 3 adds stepping, access
+to local variables and short source excerpts that can travel with saved code.
+
 For all the examples below, you can get the complete =miricl-runtime=
 archive from a successful [[https://github.com/ak-coram/miricl/actions/workflows/CI.yml][CI run]].
 

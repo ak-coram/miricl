@@ -795,7 +795,11 @@
       (hir-emit :poll nil nil nil :control)
       (dolist (ins contents)
         (let* ((opcode (hir-instruction-opcode ins)) (attrs (hir-instruction-attributes ins))
-               (original (hir-instruction-output ins)) (*hir-origin* (hir-instruction-origin ins))
+               (original (hir-instruction-output ins)) (origin (hir-instruction-origin ins))
+               ;; The callback's activation no longer exists. Keep the
+               ;; source of the moved operation under its surviving owner.
+               (*hir-origin* (if (hir-location-p origin)
+                                 (list* 'hir-location *hir-function* (cddr origin)) origin))
                (*hir-safety-level* (hir-instruction-safety-level ins))
                (result
                  (case opcode

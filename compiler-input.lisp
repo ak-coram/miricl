@@ -8,9 +8,10 @@
    (reason :initarg :reason :reader compiler-error-reason))
   (:report (lambda (condition stream)
     (let ((*print-circle* t) (*print-level* 4) (*print-length* 8))
-      (format stream "Invalid compiler ~A: ~A.~%  Input: ~S"
-        (compiler-error-context condition) (compiler-error-reason condition)
-        (compiler-input-summary (compiler-error-datum condition)))))))
+      (format stream "Invalid compiler ~A: ~A."
+        (compiler-error-context condition) (compiler-error-reason condition))
+      (when miricl-debugger:*diagnostic-values*
+        (format stream " Input: ~S" (compiler-input-summary (compiler-error-datum condition))))))))
 
 (defun compiler-input-summary (datum)
   (declare (optimize (safety 3)))
@@ -41,15 +42,26 @@
                     (dotimes (i 8)
                       (unless (and (consp tail) (> nodes 0) (> characters 0)) (return))
                       (push (walk (car tail) (1- depth)) items) (setq tail (cdr tail)))
-                    (nreconc items (if tail (list (if (consp tail) "..." (walk tail (1- depth)))) nil))))
+                    ;; Preserve a dotted tail. Turning it into the last
+                    ;; element would display the very shape we rejected.
+                    (nreconc items (cond ((null tail) nil)
+                                         ((consp tail) (list "..."))
+                                         (t (walk tail (1- depth)))))))
                  ((simple-vector-p object)
                   (coerce (loop for i below (min 8 (length object)) collect (walk (svref object i) (1- depth))) 'vector))
                  (t "<object>"))))
       (walk datum 4))))
 
-(defun compiler-input-fail (context datum reason)
+(defun compiler-input-fail (context datum reason &optional cell earlier)
   (declare (optimize (safety 3)))
-  (error 'compiler-input-error :context context :datum datum :reason reason))
+  ;; At a rejecting check the syntax is still in scope. Use the actual
+  ;; operand cells for repeated names, even when both names are EQ.
+  (let* ((miricl-debugger::*origin*
+           (when miricl-debugger::*origin*
+             (miricl-debugger::%origin datum miricl-debugger::*origin* cell)))
+         (miricl-debugger::*related-binding*
+           (and miricl-debugger::*origin* earlier (miricl-debugger::%origin (car earlier) nil earlier))))
+    (error 'compiler-input-error :context context :datum datum :reason reason)))
 
 (defun compiler-list-length (object context)
   (declare (optimize (safety 3)))
@@ -155,72 +167,78 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                   (unless (= size 2) (compiler-input-fail "EQL type" item "expected exactly one object"))))))))))
     type))
 
-(defun compiler-variable-name (name context)
+(defun compiler-variable-name (name context &optional cell)
   (declare (optimize (safety 3)))
   (unless (and (symbolp name) name (not (constantp name)))
-    (compiler-input-fail context name "expected a nonconstant variable name"))
+    (compiler-input-fail context name "expected a nonconstant variable name" cell))
   name)
 
-(defun compiler-function-name (name context)
+(defun compiler-function-name (name context &optional cell)
   (declare (optimize (safety 3)))
   (unless (or (symbolp name)
               (and (consp name) (= (compiler-list-length name context) 2)
                    (eq (first name) 'setf) (symbolp (second name))))
-    (compiler-input-fail context name "expected a symbol or (SETF symbol)"))
+    (compiler-input-fail context name "expected a symbol or (SETF symbol)" cell))
   name)
 
 (defun compiler-lambda-list (parameters)
   (declare (optimize (safety 3)))
   (compiler-list-length parameters "lambda list")
   (let ((mode :required) (seen nil) (markers nil))
-    (labels ((variable (name)
-               (compiler-variable-name name "lambda parameter")
-               ;; Lambda-list markers remain syntax in parameter positions,
-               ;; but are ordinary variable names in LET, SETQ and declarations.
-               (when (member name lambda-list-keywords)
-                 (compiler-input-fail "lambda parameter" name "lambda-list keyword is not a parameter name"))
-               ;; &AUX introduces sequential LET*-style bindings, which may
-               ;; shadow parameters and earlier auxiliary bindings.
-               (unless (eq mode :aux)
-                 (when (member name seen)
-                   (compiler-input-fail "lambda parameter" name "duplicate parameter name"))
-                 (push name seen))))
-      (loop while parameters for parameter = (pop parameters) do
+    ;; Store the supplying cells in the two existing lists. ASSOC compares
+    ;; their names and returns the first occurrence on a duplicate.
+    (labels ((variable (cell)
+               (let ((name (first cell)))
+                 (compiler-variable-name name "lambda parameter" cell)
+                 ;; Lambda-list markers remain syntax in parameter positions,
+                 ;; but are ordinary variable names in LET, SETQ and declarations.
+                 (when (member name lambda-list-keywords)
+                   (compiler-input-fail "lambda parameter" name "lambda-list keyword is not a parameter name" cell))
+                 ;; &AUX introduces sequential LET*-style bindings, which may
+                 ;; shadow parameters and earlier auxiliary bindings.
+                 (unless (eq mode :aux)
+                   (let ((earlier (assoc name seen)))
+                     (when earlier
+                       (compiler-input-fail "lambda parameter" name "duplicate parameter name" cell earlier)))
+                   (push cell seen)))))
+      (loop while parameters for cell = parameters for parameter = (pop parameters) do
         (cond
           ((member parameter lambda-list-keywords)
-           (when (member parameter markers)
-             (compiler-input-fail "lambda list" parameter "repeated lambda-list keyword"))
+           (let ((earlier (assoc parameter markers)))
+             (when earlier
+               (compiler-input-fail "lambda list" parameter "repeated lambda-list keyword" cell earlier)))
            (case parameter
              (&optional (unless (eq mode :required)
-                          (compiler-input-fail "lambda list" parameter "misplaced &OPTIONAL"))
+                          (compiler-input-fail "lambda list" parameter "misplaced &OPTIONAL" cell))
                         (setq mode :optional))
              (&rest (unless (and (member mode '(:required :optional)) parameters)
-                      (compiler-input-fail "lambda list" parameter "&REST requires one variable before &KEY or &AUX"))
-                    (variable (pop parameters)) (setq mode :after-rest))
+                      (compiler-input-fail "lambda list" parameter "&REST requires one variable before &KEY or &AUX" cell))
+                    (variable parameters) (pop parameters) (setq mode :after-rest))
              (&key (unless (member mode '(:required :optional :after-rest))
-                     (compiler-input-fail "lambda list" parameter "misplaced &KEY"))
+                     (compiler-input-fail "lambda list" parameter "misplaced &KEY" cell))
                    (setq mode :key))
              (&allow-other-keys (unless (eq mode :key)
-                                  (compiler-input-fail "lambda list" parameter "misplaced &ALLOW-OTHER-KEYS"))
+                                  (compiler-input-fail "lambda list" parameter "misplaced &ALLOW-OTHER-KEYS" cell))
                                 (setq mode :after-keys))
              (&aux (setq mode :aux))
-             (otherwise (compiler-input-fail "lambda list" parameter "keyword is not valid in an ordinary lambda list")))
-           (push parameter markers))
+             (otherwise (compiler-input-fail "lambda list" parameter "keyword is not valid in an ordinary lambda list" cell)))
+           (push cell markers))
           ((member mode '(:after-rest :after-keys))
-           (compiler-input-fail "lambda list" parameter "unexpected parameter after &REST or &ALLOW-OTHER-KEYS"))
-          ((symbolp parameter) (variable parameter))
+           (compiler-input-fail "lambda list" parameter "unexpected parameter after &REST or &ALLOW-OTHER-KEYS" cell))
+          ((symbolp parameter) (variable cell))
           (t
            (let ((size (compiler-list-length parameter "lambda parameter")))
              (unless (and (not (eq mode :required))
                           (<= 1 size (if (eq mode :aux) 2 3)))
                (compiler-input-fail "lambda parameter" parameter "invalid parameter specification"))
              (let ((name (first parameter)))
-               (when (and (eq mode :key) (consp name))
-                 (unless (and (= (compiler-list-length name "keyword parameter") 2) (symbolp (first name)))
-                   (compiler-input-fail "keyword parameter" name "expected (keyword-name variable)"))
-                 (setq name (second name)))
-               (variable name))
-             (when (= size 3) (variable (third parameter))))))))
+               (if (and (eq mode :key) (consp name))
+                   (progn
+                     (unless (and (= (compiler-list-length name "keyword parameter") 2) (symbolp (first name)))
+                       (compiler-input-fail "keyword parameter" name "expected (keyword-name variable)"))
+                     (variable (cdr name)))
+                   (variable parameter)))
+             (when (= size 3) (variable (cddr parameter))))))))
   t))
 
 (defun compiler-declaration-body (body)
@@ -343,9 +361,21 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
            ;; CASE, ECASE and CCASE allow a list of keys. Each key is data.
            (when (and (member (second form) '(0 2 4)) (consp (first clause)))
              (compiler-list-length (first clause) "CASE keys"))))
-        ((quote function go)
+        ((quote go)
          (unless (= size 2) (compiler-input-fail "source form" form "expected exactly one argument")))
-        (if (unless (<= 3 size 4) (compiler-input-fail "IF form" form "expected a test, consequent and optional alternative")))
+        (function
+         (unless (= size 2)
+           (compiler-input-fail "FUNCTION form" form "expected a function name or lambda expression"))
+         (let ((name (second form)))
+           (if (and (consp name) (eq (car name) 'lambda))
+               (compiler-source-form name)
+               (compiler-function-name name "FUNCTION name" (cdr form)))))
+        (if (unless (<= 3 size 4)
+              (compiler-input-fail "IF form" form
+                (case size
+                  (1 "missing test and consequent")
+                  (2 "missing consequent after the test")
+                  (t "expected a test, consequent and at most one alternative")))))
         (the (unless (= size 3) (compiler-input-fail "THE form" form "expected a type and a value form"))
              (compiler-type-specifier (second form)))
         (load-time-value
@@ -356,21 +386,25 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
          (compiler-lambda-list (second form)) (compiler-body (cddr form) t))
         (defun
          (unless (>= size 3) (compiler-input-fail "DEFUN form" form "expected a name, lambda list and body"))
-         (compiler-function-name (second form) "function name")
+         (compiler-function-name (second form) "function name" (cdr form))
          (compiler-lambda-list (third form)) (compiler-body (cdddr form) t))
         ((let let*)
          (unless (>= size 2) (compiler-input-fail "binding form" form "missing binding list"))
          (compiler-list-length (second form) "binding list")
          (let ((names nil))
-           (dolist (binding (second form))
+           (loop for tail on (second form) for binding = (car tail) do
              (let ((name binding))
                (when (consp binding)
                  (unless (<= 1 (compiler-list-length binding "binding") 2)
                    (compiler-input-fail "binding" binding "expected a variable and optional initializer"))
                  (setq name (first binding)))
-               (compiler-variable-name name "binding")
+               (compiler-variable-name name "binding" (if (consp binding) binding tail))
                (when (and (eq operator 'let) (member name names))
-                 (compiler-input-fail "LET binding" binding "duplicate variable name"))
+                 (let ((earlier (loop for prior on (second form) for item = (car prior)
+                                      when (eq name (if (consp item) (car item) item))
+                                        return (if (consp item) item prior))))
+                   (compiler-input-fail "LET binding" name "duplicate variable name"
+                                        (if (consp binding) binding tail) earlier)))
                (push name names))))
          (compiler-body (cddr form)))
         (multiple-value-bind
@@ -378,11 +412,12 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
            (compiler-input-fail "MULTIPLE-VALUE-BIND form" form "expected variables and a value form"))
          (compiler-list-length (second form) "MULTIPLE-VALUE-BIND variables")
          (let ((names nil))
-           (dolist (name (second form))
-             (compiler-variable-name name "MULTIPLE-VALUE-BIND variable")
-             (when (member name names)
-               (compiler-input-fail "MULTIPLE-VALUE-BIND variables" (second form) "duplicate variable name"))
-             (push name names)))
+           (loop for cell on (second form) for name = (car cell) do
+             (compiler-variable-name name "MULTIPLE-VALUE-BIND variable" cell)
+             (let ((earlier (assoc name names)))
+               (when earlier
+                 (compiler-input-fail "MULTIPLE-VALUE-BIND variables" name "duplicate variable name" cell earlier)))
+             (push cell names)))
          (compiler-body (cdddr form)))
         ((flet labels)
          (unless (>= size 2) (compiler-input-fail "local functions" form "missing definition list"))
@@ -391,7 +426,7 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
            (dolist (definition (second form))
              (unless (>= (compiler-list-length definition "local function definition") 2)
                (compiler-input-fail "local function definition" definition "expected a name, lambda list and body"))
-             (compiler-function-name (first definition) "local function name")
+             (compiler-function-name (first definition) "local function name" definition)
              (when (member (first definition) names :test #'equal)
                (compiler-input-fail "local function definition" definition "duplicate function name"))
              (push (first definition) names)
@@ -411,7 +446,7 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
         (locally (compiler-body (cdr form)))
         (setq
          (unless (oddp size) (compiler-input-fail "SETQ form" form "expected variable/value pairs"))
-         (loop for pairs on (cdr form) by #'cddr do (compiler-variable-name (first pairs) "SETQ variable")))
+         (loop for pairs on (cdr form) by #'cddr do (compiler-variable-name (first pairs) "SETQ variable" pairs)))
         (block
          (unless (and (>= size 2) (symbolp (second form)))
            (compiler-input-fail "BLOCK form" form "expected a block name followed by body forms")))

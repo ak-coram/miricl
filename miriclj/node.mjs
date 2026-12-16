@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import {createInterface} from 'node:readline/promises';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {diagnosticUI} from '../scripts/repl-diagnostics.mjs';
 
 export async function openNodeSession({site = new URL('../build/miriclj/site/', import.meta.url), ...options} = {}) {
   const base = site instanceof URL ? site : pathToFileURL(path.resolve(site) + path.sep);
@@ -13,12 +14,27 @@ export async function openNodeSession({site = new URL('../build/miriclj/site/', 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  if (args[0] === '--native') args.shift();
-  const session = await openNodeSession({onOutput: text => process.stdout.write(text)});
+  if (args[0] === '--help') {
+    console.log('node miriclj/node.mjs [--native|--hir] [--trace|--trace=all] [FILE ...]');
+    console.log('Use --trace for Clojure calls or --trace=all to include miricl helper frames.');
+    process.exit(0);
+  }
+  let mode, details = false;
+  while (args.length) {
+    if (args[0] === '--native' || args[0] === '--hir') mode = args.shift().slice(2);
+    else if (args[0] === '--trace' || args[0] === '--trace=all') details = args.shift() === '--trace' || 'all';
+    else break;
+  }
+  const session = await openNodeSession({onOutput: text => process.stdout.write(text), onThreadError: report});
   async function submit(source, file) {
-    const {value, output} = await session.evaluate(source, {file});
+    const {value, output} = await session.evaluate(source, {file, mode});
     if (output) process.stdout.write(output);
     if (value !== undefined) console.log(value);
+  }
+  function report(error) {
+    if (error.output) process.stdout.write(error.output);
+    console.error(error.diagnostic ? diagnosticUI.format(error.diagnostic, details, error.backtrace) : error.message);
+    if (details && !error.diagnostic && error.backtrace) console.error(error.backtrace);
   }
   try {
     if (args.length) {
@@ -32,7 +48,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         if (line.trim()) lines.push(line);
         else if (lines.length) {
           try {await submit(lines.join('\n'), 'repl.clj');}
-          catch (error) {console.error(error.message);}
+          catch (error) {report(error);}
           lines = [];
         }
         input.setPrompt(lines.length ? '  … ' : `${session.namespace}=> `); input.prompt();
@@ -43,5 +59,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       for await (const chunk of process.stdin) source += chunk;
       await submit(source, 'stdin.clj');
     }
+  } catch (error) {
+    report(error);
+    process.exitCode = 1;
   } finally {session.close();}
 }

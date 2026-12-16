@@ -6,7 +6,7 @@
 ;; Establish packages before the loader reconstructs the sealed block's literals.
 ;; All DEFUNs retain entries for generated Clojure HIR and named FSet callbacks.
 (multiple-value-bind (file warnings failed)
-    (compile-file '("/packages.lisp" "/data.lisp" "/reader.lisp" "/builder.lisp"
+    (compile-file '("/packages.lisp" "/data.lisp" "/diagnostics.lisp" "/reader.lisp" "/builder.lisp"
                     "/lower.lisp" "/refs.lisp" "/async.lisp" "/string.lisp" "/regex.lisp" "/edn.lisp" "/macros.lisp" "/type-runtime.lisp" "/type-frontend.lisp"
                     "/hierarchies.lisp" "/transients.lisp" "/arrays.lisp" "/interop.lisp" "/io.lisp")
                   :block-compile t :output-file "/frontend-portable.wasm")

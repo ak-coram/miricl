@@ -799,18 +799,30 @@
          (*load-truename* (when *load-pathname* (truename stream)))
          (eof (list nil)))
     (%load-message stream (first options))
-    (loop for form = (read stream nil eof) until (eq form eof) do
-      (let ((value (eval form))) (when (second options) (print value))))
+    (miricl-debugger:with-diagnostic-input
+        (stream :source (if *load-truename* (namestring *load-truename*) "<stream>") :operation :load)
+      (loop for form = (read stream nil eof) until (eq form eof) do
+        (let ((value (eval form))) (when (second options) (print value)))))
     t))
 
-(defun %featurep (expression)
-  (if (symbolp expression) (not (not (member expression *features*)))
-    (cond ((eq (car expression) :and) (every #'%featurep (cdr expression)))
-          ((eq (car expression) :or) (some #'%featurep (cdr expression)))
-          ((eq (car expression) :not)
-           (unless (= (length expression) 2) (error 'reader-error))
-           (not (%featurep (cadr expression))))
-          (t (error 'reader-error)))))
+(defun %featurep (expression &optional ancestors)
+  (cond ((symbolp expression) (not (not (member expression *features*))))
+        ((or (not (consp expression)) (minusp (%%compile 40 expression))
+             (member expression ancestors :test #'eq))
+         (error 'reader-error :diagnostic-rule (cons :feature-form expression)))
+        (t
+         ;; A feature test can share subforms. Reject only a back edge to
+         ;; an active expression, preserving the AND and OR short circuits.
+         (let ((path (cons expression ancestors)))
+           (flet ((test (item) (%featurep item path)))
+             (case (car expression)
+               (:and (every #'test (cdr expression)))
+               (:or (some #'test (cdr expression)))
+               (:not
+                (unless (and (cdr expression) (null (cddr expression)))
+                  (error 'reader-error :diagnostic-rule (cons :feature-not expression)))
+                (not (test (cadr expression))))
+               (otherwise (error 'reader-error :diagnostic-rule (cons :feature-form expression)))))))))
 
 (defvar %debug-default-level 1)
 (defvar %safety-default-level 1)
@@ -857,7 +869,7 @@
     (when (eq (if (consp quality) (first quality) quality) 'safety)
       (setq inherited (if (consp quality) (second quality) 3)))))
 
-(defun %debug-form-p (form)
+(defun %debug-form-p (form &optional (minimum 3))
   ;; This policy scan is not a source validator: macros may consume arbitrary
   ;; cyclic data. Visit each cons once, skip quoted data, and let checked
   ;; lowering reject cycles in executable positions after macro expansion.
@@ -880,7 +892,7 @@
                               (let ((spec (spine quality)))
                                 (when (and (= (length spec) 2) (typep (second spec) '(integer 0 3)))
                                   (setq level (second spec)))))))))
-                 (eql level 3))))
+                 (and level (>= level minimum)))))
       (loop while work do
         (let ((object (pop work)))
           (when (and (consp object) (not (gethash object seen)))

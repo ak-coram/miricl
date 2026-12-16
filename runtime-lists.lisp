@@ -29,6 +29,14 @@
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(struct.get $cons $cdr (ref.cast (ref $cons) (local.get $x))))
 
+;; A non-null tail in a proper-list walk has a stronger obligation than
+;; an arbitrary CDR argument. Keep the rejected tail as TYPE-ERROR-DATUM.
+(define-runtime-function $proper-tail-cdr (($x :nullable-object)) (:nullable-object)
+  #@(if (i32.eqz (call $checked-consp (local.get $x)))
+    (then (call $type-fail-detail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'list)))
+      (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :dotted-list))))
+  #@(struct.get $cons $cdr (ref.cast (ref $cons) (local.get $x))))
+
 ;; Checked proper-list count for internal argument spines. Keep the original
 ;; raw ABI while rejecting dotted and cyclic input before unchecked callers.
 (define-runtime-function $length (($list :nullable-object)) (i32)
@@ -36,18 +44,14 @@
   #@(local.set $fast (local.get $list)) #@(local.set $slow (local.get $list))
   #@(block $done (loop $next
     (br_if $done (ref.is_null (local.get $fast)))
-    (local.set $fast (call $cdr (local.get $fast)))
+    (local.set $fast (call $proper-tail-cdr (local.get $fast)))
     (local.set $count (i32.add (local.get $count) (i32.const 1)))
     (br_if $done (ref.is_null (local.get $fast)))
-    (local.set $fast (call $cdr (local.get $fast)))
+    (local.set $fast (call $proper-tail-cdr (local.get $fast)))
     ;; FAST has already checked every cell traversed by SLOW.
     (local.set $slow (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $slow))))
     (local.set $count (i32.add (local.get $count) (i32.const 1)))
-    (if (ref.eq (local.get $fast) (local.get $slow))
-      (then (call $type-fail (local.get $list)
-        (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'satisfies)))
-          (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'list-length))) (ref.null eq)))
-        (i32.const ,(runtime-error-code :expected-designator)))))
+    (if (ref.eq (local.get $fast) (local.get $slow)) (then (call $list-cycle-error (local.get $list))))
     (br $next)))
   #@(local.get $count))
 
@@ -61,14 +65,31 @@
 (define-runtime-function $arity-count
     (($n i32) ($min i32) ($max i32))
     ()
-  (wat-fail-when #@(i32.or (i32.lt_u (local.get $n) (local.get $min)) (i32.gt_u (local.get $n) (local.get $max))) :wrong-arity))
+  (:locals ($condition :nullable-object))
+  #@(if (i32.or (i32.lt_u (local.get $n) (local.get $min)) (i32.gt_u (local.get $n) (local.get $max)))
+    (then
+      (local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'program-error)))
+        (call $cons2 ,(clos-library-reference :arity)
+          (call $cons2 (call $int (local.get $n)) (call $int (local.get $min))
+            (call $cons (call $int (local.get $max)) (ref.null eq))) (ref.null eq))))
+      (struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (i32.const ,(runtime-error-code :wrong-arity)))
+      (call $signal-condition (local.get $condition))
+      (call $debug-condition (local.get $condition)))))
+
+;; Fixed native entries know the count before there is an argument spine.
+;; The scalar import never authorizes an unchecked call or a packet read.
+(define-runtime-function $native-arity-count (($n i32) ($min i32) ($max i32)) ()
+  (:export-raw "native-arity-count")
+  (wat-fail-when #@(i32.or (i32.lt_s (i32.or (local.get $n) (local.get $max)) (i32.const 0))
+                           (i32.gt_u (local.get $min) (local.get $max))) :malformed-form :arity-range)
+  #@(return_call $arity-count (local.get $n) (local.get $min) (local.get $max)))
 
 ;; Shared exact checks avoid repeating two constant operands at every call.
 ;; LENGTH retains the same dotted-list validation as the general checker.
 (define-runtime-function $arity0 (($args :nullable-object)) ()
-  (wat-fail-when #@(call $length (local.get $args)) :wrong-arity))
+  #@(return_call $arity (local.get $args) (i32.const 0) (i32.const 0)))
 (define-runtime-function $arity1 (($args :nullable-object)) ()
-  (wat-fail-when #@(i32.ne (call $length (local.get $args)) (i32.const 1)) :wrong-arity))
+  #@(return_call $arity (local.get $args) (i32.const 1) (i32.const 1)))
 (define-runtime-function $arity2 (($args :nullable-object)) ()
   (:locals ($tail :nullable-object))
   ;; Ending at NIL after two checked cons cells proves the common successful
@@ -80,9 +101,9 @@
     (br_if $slow (i32.ne (call $tag (local.get $tail)) (i32.const 7)))
     (if (ref.is_null (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
       (then (return))))
-  (wat-fail-when #@(i32.ne (call $length (local.get $args)) (i32.const 2)) :wrong-arity))
+  #@(return_call $arity (local.get $args) (i32.const 2) (i32.const 2)))
 (define-runtime-function $arity3 (($args :nullable-object)) ()
-  (wat-fail-when #@(i32.ne (call $length (local.get $args)) (i32.const 3)) :wrong-arity))
+  #@(return_call $arity (local.get $args) (i32.const 3) (i32.const 3)))
 
 (define-runtime-function $list-accessor-code (($id i32)) (i32)
   ;; The low bit selects the first traversal step (A=0/D=1), and the
@@ -160,8 +181,10 @@
   ($cons) ($cons2)
   ($car)
   ($cdr)
+  ($proper-tail-cdr)
   ($length)
-  ($arity) ($arity-count) ($arity0) ($arity1) ($arity2) ($arity3) ($list-accessor-code) ($read-list-path) ($write-list-path) ($list-accessor)
+  ($arity) ($arity-count) ($native-arity-count) ($arity0) ($arity1) ($arity2) ($arity3)
+  ($list-accessor-code) ($read-list-path) ($write-list-path) ($list-accessor)
   ($checked-list-path-code) ($native-list-path) ($native-set-list-path))
 
 (defun $member-eq ()

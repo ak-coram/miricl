@@ -213,6 +213,7 @@
       ,(environment-runtime-wat)
       ,(condition-runtime-wat)
       ,(backtrace-runtime-wat)
+      ,(diagnostic-runtime-wat)
       ,(debugger-runtime-wat)
       ,(eval-runtime-wat)
       ,(loop-runtime-wat)

@@ -26,10 +26,6 @@
 (defun remove-breakpoint (name) (setq %breakpoints (remove name %breakpoints :test #'equal)) name)
 (defun clear-breakpoints () (setq %breakpoints nil))
 
-(defun %unhandled-thread-condition (condition)
-  (when (and (frames) (or (miricl::%%debugger 11) *debugger-hook*))
-    (invoke-debugger condition)))
-
 (define-condition step-condition (condition) ()
   (:report (lambda (condition stream) (declare (ignore condition))
              (write-string "Interpreter stopped before evaluating the current form." stream))))
@@ -66,10 +62,12 @@
 (defun %frame-input (frame source operation)
   (let ((handler (and frame *frame-frontend* (funcall *frame-frontend* frame))))
     (if handler (funcall handler operation frame source)
-        (let ((form (read-from-string source)))
-          (ecase operation
-            (:eval (mapcar #'%text (multiple-value-list (eval-in-frame form frame))))
-            (:restart (%restart-arguments (if frame (eval-in-frame form frame) (eval form)))))))))
+        (with-input-from-string (stream source)
+          (with-diagnostic-input (stream :source "<debugger>" :text source :operation operation)
+            (let* ((form (read stream)) (*origin* (miricl::%%debugger 16)))
+              (ecase operation
+                (:eval (mapcar #'%text (multiple-value-list (eval-in-frame form frame))))
+                (:restart (%restart-arguments (if frame (eval-in-frame form frame) (eval form)))))))))))
 
 (defun %frame-description (frame depth)
   (multiple-value-bind (name form bindings language) (%frame-details frame)
@@ -81,9 +79,10 @@
   (let* ((%debugger-level (1+ %debugger-level))
          (thread (miricl::%%debugger 9))
          (stack (miricl::%%debugger 3)) (depth (miricl::%%debugger 8))
+         (event (miricl::%%debugger 24))
          (restarts (compute-restarts condition)) (selected (first (frames)))
-         (message (format nil "~%Debugger: thread #~D, level ~D~%~A: ~A~%~A"
-                    thread %debugger-level (%text (type-of condition)) (%text condition t) stack)))
+         (message (format nil "~%Debugger: thread #~D, level ~D~%~A~%"
+                    thread %debugger-level (or (getf event :text) (%text condition t)))))
     (miricl-threads::%critical
       (unless %terminal-lock (setq %terminal-lock (miricl-threads:make-recursive-lock :name "Debugger terminal"))))
     ;; Like a terminal's foreground session, only one stopped thread reads
@@ -110,11 +109,17 @@
                          (setq message "bt | frame N | locals | eval FORM | restarts | restart N [LIST-FORM] | into | next | out | resume | abort
 Other threads may wait for terminal input; resolve this session to give them the foreground.
 "))
-                        ((equal name "BT") (setq message stack))
+                        ((equal name "BT")
+                         (setq message (if (getf event :frames)
+                                           (format nil "~A~%" (format-diagnostic event t)) stack)))
                         ((equal name "FRAME")
                          (setq selected (find index (frames) :key (lambda (frame) (- depth (svref frame 5)))))
                          (unless selected (error 'control-error))
-                         (setq message (format nil "  ~2D: ~A~%      ~A~%" index (%text (frame-name selected)) (%text (frame-form selected)))))
+                         (setq message (with-output-to-string (out)
+                           (format out "  ~2D: ~A~%      ~A~%" index (%text (frame-name selected)) (%text (frame-form selected)))
+                           (let ((site (getf (find index (getf event :frames)
+                                               :key (lambda (item) (getf item :id))) :site)))
+                             (when site (%show-site site out t) (terpri out))))))
                         ((equal name "LOCALS")
                          (unless selected (error 'control-error))
                          (setq message (with-output-to-string (out)
@@ -158,6 +163,7 @@ Other threads may wait for terminal input; resolve this session to give them the
          (thread-name (if public-thread (miricl-threads:thread-name public-thread) "Main thread"))
          (pending (list nil))
          (stack (miricl::%%debugger 3)) (stack-depth (miricl::%%debugger 8))
+         (message (or (getf (miricl::%%debugger 24) :message) (%text condition t)))
          (restarts (compute-restarts condition))
          (has-result nil) (result-values nil) (result-output "") (result-error nil))
     ;; Commands execute on the application's stopped thread. Nested sessions
@@ -166,7 +172,7 @@ Other threads may wait for terminal input; resolve this session to give them the
       (loop
         (%host-stop
           (js:array session (miricl-threads::%critical (incf %stop-counter))
-            (miricl::%%debugger 9) thread-name %debugger-level parent (%text (type-of condition)) (%text condition t) stack
+            (miricl::%%debugger 9) thread-name %debugger-level parent (%text (type-of condition)) message stack
             (apply #'js:array (mapcar (lambda (frame) (%frame-description frame stack-depth)) (frames)))
             (apply #'js:array (mapcar (lambda (restart)
               (js:array (%text (restart-name restart)) (%text restart t))) restarts))

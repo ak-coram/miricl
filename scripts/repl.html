@@ -63,23 +63,39 @@
       <textarea id="debug-expression" rows="2" spellcheck="false"></textarea>
       <button id="debug-evaluate">Evaluate in frame</button>
       <div id="debug-result" role="log" aria-label="Frame evaluation history"></div>
-      <details id="debug-stack-details" open><summary>Stack trace</summary><pre id="debug-stack"></pre></details>
+      <details id="debug-stack-details"><summary>Stack trace and expansion details</summary><pre id="debug-stack"></pre></details>
     </div>
   </dialog>
   <footer><span>Common Lisp · miricl / Wasm</span><span>Runs entirely in your browser, including offline. Restart starts fresh; Resume restores saved inputs.</span><span><a href="todo.html">CLOS TODO example</a> · <a href="ansi-results.html">Full ANSI test results</a></span></footer>
 </main>
 <noscript>This REPL needs JavaScript and WebAssembly.</noscript>
 <script id="miricl-wasm" type="application/gzip">@@MIRICL_WASM@@</script>
+<script id="miricl-example-compilation" type="text/plain">@@MIRICL_COMPILATION_EXAMPLE@@</script>
+<script id="miricl-example-diagnostics" type="text/plain">@@MIRICL_DIAGNOSTICS_EXAMPLE@@</script>
+<script id="miricl-example-cost" type="text/plain">@@MIRICL_COST_EXAMPLE@@</script>
 <script id="miricl-worker" type="text/plain">
 @@MIRICL_LOADER@@
 
 let interpreter;
 const debuggerStops = new Map();
+function reportFields(error) {
+  // Host exceptions can contain unclonable Wasm objects. Keep their
+  // description distinct from the guest report and Lisp backtrace.
+  let cause;
+  try {
+    const {name, message} = error.cause ?? {};
+    if (typeof message === 'string') cause = {
+      name: typeof name === 'string' ? name.slice(0, 128) : 'Error', message: message.slice(0, 2048)};
+  } catch {}
+  return {message: error.message, code: error.code, diagnostic: error.diagnostic,
+    warnings: error.warnings, output: error.output ?? '', backtrace: error.backtrace ?? '', cause};
+}
 self.onmessage = async ({data}) => {
   try {
     if (data.type === 'initialize') {
       interpreter = await loadMiricl(data.bytes, {
         onOutput: output => self.postMessage({type: 'output', output}),
+        onThreadError: error => self.postMessage({type: 'thread-error', ...reportFields(error)}),
         onDebugger: event => {
           if (event.type === 'stopped') {
             debuggerStops.set(event.stop.sessionId, event.stop);
@@ -97,7 +113,8 @@ self.onmessage = async ({data}) => {
       await interpreter.debugCommand(stop, data.command);
     } else if (data.type === 'evaluate') {
       const start = performance.now();
-      const result = await interpreter.evaluateAsync(data.source);
+      const {file: source, revision, line, column, start: offset} = data;
+      const result = await interpreter.evaluateAsync(data.source, {source, revision, line, column, start: offset});
       if (result.quit) interpreter.close();
       self.postMessage({type: 'result', ...result, milliseconds: Math.round(performance.now() - start),
         ...(result.incomplete ? {failed: true, status: 'Waiting for complete input',
@@ -105,15 +122,15 @@ self.onmessage = async ({data}) => {
         ...(result.quit ? {status: 'Session ended', notice: 'Session ended. Press Restart to start again.'} : {})});
     }
   } catch (error) {
-    self.postMessage({type: data.type === 'initialize' ? 'error' : data.type === 'debug-command' ? 'debug-command-error' : 'error',
-      sessionId: data.sessionId, stopId: data.stopId, message: data.type === 'evaluate' ? 'Error: ' + error.message : error.message,
-      fatal: data.type === 'initialize', output: error.output ?? '', backtrace: error.backtrace ?? ''});
+    self.postMessage({type: data.type === 'debug-command' ? 'debug-command-error' : 'error',
+      sessionId: data.sessionId, stopId: data.stopId, fatal: data.type === 'initialize', ...reportFields(error)});
   }
 };
 </script>
 <script type="module">
 @@MIRICL_SESSION_STORE@@
 @@MIRICL_REPL_EXAMPLES@@
+@@MIRICL_REPL_DIAGNOSTICS@@
 @@MIRICL_REPL_DEBUGGER@@
 @@MIRICL_REPL_CLIENT@@
 @@MIRICL_SESSION_APP@@

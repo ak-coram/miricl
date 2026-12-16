@@ -34,7 +34,7 @@
                    ((:new-version :supersede :rename-and-delete) 4) (:rename 5)
                    (otherwise (error 'type-error :datum if-exists
                      :expected-type '(member nil :error :overwrite :append :new-version :supersede :rename :rename-and-delete))))))
-    (when (wild-pathname-p path) (error 'file-error :pathname path))
+    (when (wild-pathname-p path) (error 'file-error :pathname path :operation :open))
     (unless missingp
       (setq if-does-not-exist
         (cond ((eq direction :probe) nil)
@@ -42,7 +42,7 @@
               (t :create))))
     (multiple-value-bind (actual width signed) (%file-element-type element-type)
       (when (and (zerop width) (not (member external-format '(:default :utf-8 :utf8))))
-        (error 'error))
+        (error 'error :diagnostic-rule (cons :external-format external-format)))
       (%%open-file name path flags exists
         (case if-does-not-exist ((nil) 0) (:error 1) (:create 2)
           (otherwise (error 'type-error :datum if-does-not-exist :expected-type '(member nil :error :create))))

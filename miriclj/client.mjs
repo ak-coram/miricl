@@ -1,7 +1,9 @@
 import {config, examples} from './examples.mjs';
 import {createReplDebugger} from './repl-debugger.mjs';
+import {diagnosticUI} from './repl-diagnostics.mjs';
 
 const namespace = document.getElementById('namespace');
+config.diagnosticUI = diagnosticUI;
 config.createDebugger = options => createReplDebugger({...options, preferredLanguage: 'clojure',
   onFrame(frame) {
     const clojure = !frame || frame.language === 'clojure';
@@ -35,8 +37,9 @@ config.createWorker = () => {
         return post({...data, development: {url: `ws://127.0.0.1:${websocketPort}/repl`}});
       }
     }
-    const example = data.type === 'evaluate' && examples.find(item => item.code === data.source);
-    post(example ? {...data, file: example.file} : data);
+    // Recorded evaluations take precedence over a requested session mode.
+    const mode = new URLSearchParams(location.search).get('mode');
+    post(data.type === 'evaluate' && !data.mode && config.modes.includes(mode) ? {...data, mode} : data);
   };
   return worker;
 };

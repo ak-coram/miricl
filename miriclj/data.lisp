@@ -953,6 +953,19 @@
                (setf result (conj-one result entry)) finally (return result))))
         (t (raise-clj :type "conj requires a collection"))))
 
+(defvar *expanding-macro* nil)
+
+(defun wrong-function-arity (function count more)
+  (let* ((macro (eq *expanding-macro* function))
+         (*diagnostic-kind* (if macro :macro-arguments :arity))
+         (user-count (if macro (max 0 (- count 2)) count))
+         (limit (clj-function-limit function)))
+    (declare (special *diagnostic-kind*))
+    (if more
+        (raise-clj :arity "More than ~D arguments for ~A" (if macro (max 0 (- limit 2)) limit)
+                   (clj-function-name function))
+        (raise-clj :arity "Wrong number of arguments (~D) for ~A" user-count (clj-function-name function)))))
+
 (defun invoke-clj-variadic (function count args more)
   ;; MORE is the nonempty suffix of an applied sequence after LIMIT leading
   ;; arguments. A direct invocation instead supplies all arguments in ARGS.
@@ -964,8 +977,7 @@
                           (loop for i from 0 to limit
                                 collect (if (< i limit) (pop args)
                                             (or more (and args (%collection :list args))))))))
-          (more (raise-clj :arity "More than ~D arguments for ~A" limit (clj-function-name function)))
-          (t (raise-clj :arity "Wrong number of arguments (~D) for ~A" count (clj-function-name function))))))
+          (t (wrong-function-arity function count more)))))
 
 (defun invoke-clj-function (function args &optional more)
   (let* ((count (length args))

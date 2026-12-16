@@ -38,26 +38,32 @@
 (install-var "miriclj.internal" "invoke-with-monitor" #'invoke-with-monitor)
 
 (defstruct (clj-delay (:constructor new-delay (thunk)))
-  thunk value failure (state (make-reference-state)))
+  thunk value failure trace (state (make-reference-state)))
 
 (defun force-delay (delay)
   (with-reference-lock ((clj-delay-state delay))
     (when (clj-delay-thunk delay)
-      (handler-case (setf (clj-delay-value delay) (invoke-value-0 (clj-delay-thunk delay)))
-        (error (condition) (setf (clj-delay-failure delay) condition)))
+      (cache-failure
+        (lambda () (setf (clj-delay-value delay) (invoke-value-0 (clj-delay-thunk delay))))
+        (lambda (condition trace)
+          (setf (clj-delay-failure delay) condition (clj-delay-trace delay) trace)))
       (setf (clj-delay-thunk delay) nil))
-    (if (clj-delay-failure delay) (error (clj-delay-failure delay)) (clj-delay-value delay))))
+    (if (clj-delay-failure delay)
+        (with-caught-throw (clj-delay-failure delay) (clj-delay-trace delay)
+          (lambda () (error (clj-delay-failure delay))))
+        (clj-delay-value delay))))
 
 (defcore "delay?" (1 1) (value) (clj-bool (clj-delay-p value)))
 (defcore "force" (1 1) (value) (if (clj-delay-p value) (force-delay value) value))
 
 (defstruct completion status value waiters (state (make-reference-state)))
 (defstruct (clj-promise (:include completion)))
-(defstruct (clj-future (:include completion)) thread)
+(defstruct (clj-future (:include completion)) thread trace)
 
-(defun complete-pending (object status value)
+(defun complete-pending (object status value &optional trace)
   (with-reference-lock ((completion-state object))
     (unless (completion-status object)
+      (when (eq status :error) (setf (clj-future-trace object) trace))
       (setf (completion-value object) value (completion-status object) status)
       (dolist (waiter (completion-waiters object)) (wake-waiter waiter))
       (setf (completion-waiters object) nil)
@@ -66,8 +72,11 @@
 (defun completion-result (object)
   (case (completion-status object)
     (:value (completion-value object))
-    (:error (error 'clj-error :category :execution :cause (completion-value object)
-                              :message (format nil "Future failed: ~A" (completion-value object))))
+    (:error
+     (with-caught-throw (completion-value object) (clj-future-trace object)
+       (lambda ()
+         (error 'clj-error :category :execution :cause (completion-value object)
+                :message (format nil "Future failed: ~A" (completion-value object))))))
     (:cancelled (raise-clj :cancellation "Future was cancelled"))))
 
 (defun read-completion (object ms default)
@@ -103,11 +112,12 @@
                (let ((*var-bindings* bindings) (*conveyed-bindings* bindings)
                      (*current-namespace* namespace) (*evaluation-mode* mode))
                  (unwind-protect
-                      (handler-case
+                      (cache-failure
+                        (lambda ()
                           (let ((*executing-future* future))
                             (unless (completion-status future)
-                              (complete-pending future :value (invoke-value-0 function))))
-                        (error (condition) (complete-pending future :error condition)))
+                              (complete-pending future :value (invoke-value-0 function)))))
+                        (lambda (condition trace) (complete-pending future :error condition trace)))
                    (with-reference-lock ((completion-state future))
                      (setf (clj-future-thread future) nil)))))
              "Clojure future")))

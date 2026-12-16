@@ -54,9 +54,14 @@
               (setf (hir-block-environment block) (svref vs (1- (svref bd 1)))))))))
     (dotimes (fi count)
       (let* ((d (svref descriptors fi)) (f (svref functions fi))
+             (locations (hir-code-location-map (svref d 6)))
+             (origins (when locations
+                        (map 'vector (lambda (entry) (when entry (list* 'hir-location f entry)))
+                             (svref locations 1))))
              (vs (svref values fi)) (bs (svref blocks fi)) (next-group (svref d 1)))
         (dotimes (bi (length bs))
-          (let* ((block (svref bs bi)) (code (svref (svref (svref d 5) bi) 2)) (pc 0) (body nil))
+          (let* ((block (svref bs bi)) (code (svref (svref (svref d 5) bi) 2))
+                 (pc 0) (body nil) (origin nil))
             (let ((scratch (make-array (+ 6 (svref d 7)) :initial-element 0)))
               (loop while (< pc (length code)) do
                 (setq pc (read-hir-code-instruction code pc scratch))
@@ -68,18 +73,27 @@
                        (a (when (plusp (fourth spec)) (svref scratch 4)))
                        (b (when (> (fourth spec) 1) (svref scratch 5)))
                        (output (when (plusp out) (svref vs (1- out))))
-                       (instruction (make-hir-instruction-record opcode inputs output nil nil
+                       (instruction (make-hir-instruction-record opcode inputs output nil origin
                                       (case opcode
                                         ((:argument-present :keyword-present :keyword-argument) :read)
                                         (:check-keywords :check) (otherwise :control))
                                       (svref scratch 1))))
+                  ;; A marker refers to the following instructions in this
+                  ;; block. It is not a step or an operation in semantic HIR.
+                  (when (eq opcode :location)
+                    (setq origin
+                      (when (plusp a)
+                        (or (svref origins (1- a))
+                            (let ((entry (location-entry locations a t)))
+                              (when entry
+                                (setf (svref origins (1- a)) (list* 'hir-location f entry))))))))
                   (when (eq opcode :call-primary)
                     ;; Reconstruct ordinary semantic HIR. The shared native
                     ;; liveness pass can scalarize this pair again; consumers
                     ;; need no second set of call/type/control-flow rules.
                     (let* ((group (svref vs next-group))
                            (call (make-hir-instruction-record :call inputs group
-                                    (when (seventh spec) (list (seventh spec))) nil :call (svref scratch 1))))
+                                    (when (seventh spec) (list (seventh spec))) origin :call (svref scratch 1))))
                       (incf next-group)
                       (setf (hir-value-kind group) :multiple (hir-value-producer group) call
                             (hir-instruction-opcode instruction) :primary
@@ -128,9 +142,9 @@
                     ;; The source frontend normally dominates this private
                     ;; access with an APPLY check. Reestablish that boundary
                     ;; for serialized IR before native list traversal.
-                    (let ((check (make-hir-instruction-record :check-apply-list inputs nil nil nil :check)))
+                    (let ((check (make-hir-instruction-record :check-apply-list inputs nil nil origin :check)))
                       (push (list fi check) instructions) (push check body)))
-                  (unless (member opcode '(:debug-step :debug-resume))
+                  (unless (member opcode '(:location :debug-step :debug-resume))
                     (push (list fi instruction) instructions)
                     (if (sixth spec) (setf (hir-block-terminator block) instruction)
                         (push instruction body)))))

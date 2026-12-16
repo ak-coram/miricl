@@ -411,9 +411,106 @@
     #@(call $hir-word (ref.as_non_null (local.get $bytes)) (local.get $pc))
     #@(local.set $pc) `(local.set ,local)))
 
+;; The index is a hint. Require the exact runtime-issued vector so an
+;; evicted or restored entry can never pick up another generation's table.
+;; Bound both registrations and records, without holding the callable as
+;; a key or keeping any of the tables in *CORE-ROOT-NAMES*.
+(define-runtime-function $transient-locations
+    (($key :nullable-object) ($table :nullable-object)) (:nullable-object)
+  (:locals ($token (ref $vector)) ($slot i32) ($count i32))
+  #@(if (ref.is_null (local.get $table))
+    (then
+      (local.set $token (call $vector-data (local.get $key)))
+      ,(wat-fail-when #@(i32.ne (call $vector-length (local.get $token)) (i32.const 1)) :malformed-form)
+      (local.set $slot (call $natural-count (array.get $vector (local.get $token) (i32.const 0))))
+      ,(wat-fail-when #@(i32.ge_u (local.get $slot) (i32.const 512)) :malformed-form)
+      (if (ref.eq (local.get $token) (array.get $objects (global.get $location-keys) (local.get $slot)))
+        (then (return (array.get $objects (global.get $location-tables) (local.get $slot)))))
+      (return (ref.null eq))))
+  #@(local.set $count (call $vector-length (call $vector-data (local.get $table))))
+  (wat-fail-when #@(i32.or (i32.eqz (ref.is_null (local.get $key)))
+    (i32.gt_u (i32.sub (local.get $count) (i32.const 1)) (i32.const 4095))) :malformed-form)
+  #@(block $room (loop $evict
+    (br_if $room (i32.and (i32.lt_u (global.get $location-size) (i32.const 512))
+      (i32.le_u (i32.add (global.get $location-weight) (local.get $count)) (i32.const 32768))))
+    (local.set $slot (global.get $location-first))
+    (global.set $location-weight (i32.sub (global.get $location-weight)
+      (call $vector-length (call $vector-data (array.get $objects (global.get $location-tables) (local.get $slot))))))
+    (array.set $objects (global.get $location-tables) (local.get $slot) (ref.null eq))
+    (array.set $objects (global.get $location-keys) (local.get $slot) (ref.null eq))
+    (global.set $location-first (i32.and (i32.add (local.get $slot) (i32.const 1)) (i32.const 511)))
+    (global.set $location-size (i32.sub (global.get $location-size) (i32.const 1)))
+    (br $evict)))
+  #@(local.set $slot (i32.and (i32.add (global.get $location-first) (global.get $location-size)) (i32.const 511)))
+  #@(local.set $token (call $vector-allocate (i32.const 1)))
+  #@(array.set $vector (local.get $token) (i32.const 0) (ref.i31 (local.get $slot)))
+  #@(array.set $objects (global.get $location-keys) (local.get $slot) (local.get $token))
+  #@(array.set $objects (global.get $location-tables) (local.get $slot) (local.get $table))
+  #@(global.set $location-size (i32.add (global.get $location-size) (i32.const 1)))
+  #@(global.set $location-weight (i32.add (global.get $location-weight) (local.get $count)))
+  #@(local.get $token))
+
+;; Wrap only a marked activation. The ring already saves, replaces and
+;; restores a complete slot on tail calls, thread switches, ordinary return
+;; and unwinding, including an overwritten outer slot. A private sentinel
+;; distinguishes this node from a symbol, closure or invalid designator.
+(define-runtime-function $located-frame-p (($frame :nullable-object)) (i32)
+  #@(if (ref.test (ref $obj) (local.get $frame))
+    (then (return (ref.eq (struct.get $obj $c (ref.cast (ref $obj) (local.get $frame)))
+                      (global.get $location-marker)))))
+  #@(i32.const 0))
+
+(define-runtime-function $frame-owner (($frame :nullable-object)) (:nullable-object)
+  #@(if (call $located-frame-p (local.get $frame))
+    (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $frame))))))
+  #@(local.get $frame))
+
+(define-runtime-function $frame-location (($frame :nullable-object)) (:nullable-object)
+  #@(if (call $located-frame-p (local.get $frame))
+    (then (return (struct.get $obj $b (ref.cast (ref $obj) (local.get $frame))))))
+  #@(ref.null eq))
+
+(define-runtime-function $set-frame-location
+    (($function :nullable-object) ($map :nullable-object) ($index i32)) ()
+  (:locals ($slot i32) ($frame :nullable-object) ($data (ref $vector)) ($saved (ref $vector))
+           ($site :nullable-object) ($key :nullable-object) ($temporary :nullable-object))
+  #@(if (i32.eqz (global.get $backtrace-depth)) (then (return)))
+  #@(local.set $slot (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)))
+  #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot)))
+  ;; A frameless entry cannot borrow a caller's location.
+  #@(if (i32.eqz (ref.eq (call $frame-owner (local.get $frame)) (local.get $function))) (then (return)))
+  #@(if (local.get $index)
+    (then
+      (local.set $data (call $vector-data (local.get $map)))
+      (local.set $saved (call $vector-data (call $vector-slot (local.get $data) (i32.const 1))))
+      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+      (local.set $site (call $vector-slot (local.get $saved) (local.get $index)))
+      (if (ref.is_null (local.get $site))
+        (then
+          (local.set $key (call $vector-slot (local.get $data) (i32.const 2)))
+          (if (i32.eqz (ref.is_null (local.get $key)))
+            (then
+              (local.set $temporary (call $transient-locations (local.get $key) (ref.null eq)))
+              (if (i32.eqz (ref.is_null (local.get $temporary)))
+                (then (local.set $site (call $vector-slot
+                  (call $vector-data (local.get $temporary)) (local.get $index)))))))))))
+  #@(if (ref.eq (local.get $frame) (local.get $function))
+    (then
+      (if (i32.eqz (ref.is_null (local.get $site)))
+        (then (array.set $objects (global.get $backtrace-frames) (local.get $slot)
+          (call $node (i32.const 9) (i32.const 0) (local.get $function)
+                      (local.get $site) (global.get $location-marker))))))
+    (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $frame)) (local.get $site)))))
+
 (defun hir-operation-wat (opcode &optional call-arity)
   (let ((result nil) (effects nil))
     (case opcode
+      (:location
+       (push '(local.set $location (local.get $a)) effects)
+       (push `(call $set-frame-location (local.get $function)
+                (call $vector-slot (call $vector-data
+                  (array.get $vector (local.get $descriptor) (i32.const 6))) (i32.const 3))
+                (local.get $a)) effects))
       ((:debug-step :debug-resume)
        (push `(call $hir-debug-site (local.get $frame)
          (if (result (ref null eq)) (local.get $a)
@@ -465,7 +562,7 @@
       (:capture (setf result '(array.get $vector (local.get $captures) (local.get $a))))
       (:closure (setf result `(call $hir-function (local.get $payload) (local.get $a)
         (call $hir-capture-vector (local.get $registers) (local.get $decoded) (local.get $count)))))
-      (:check-apply-list (push `(call $check-apply-list ,(hir-input 0)) effects))
+      (:check-apply-list (push `(drop (call $checked-apply-tail ,(hir-input 0))) effects))
       (:check-apply-arguments (push `(drop (call $check-apply-arguments ,(hir-input 0) (local.get $a))) effects))
       (:block-enter (setf result (native-object `(call $native-block-enter ,(hir-context-input)))))
       (:block-environment
@@ -511,7 +608,7 @@
       ;; The dispatcher and nonlocal landing path establish one value. These
       ;; operations only manipulate explicit registers and cannot change the
       ;; ambient value packet. Calls still capture their results and clear it.
-      (unless (member opcode '(:constant :argument :argument-present :rest-argument :dynamic-rest-argument :check-arguments
+      (unless (member opcode '(:location :constant :argument :argument-present :rest-argument :dynamic-rest-argument :check-arguments
                                :keyword-present :keyword-argument :check-keywords :truth
                                :values :values-list :list :value-ref :checked-argument
                                :cell-new :cell-read :cell-write :primary :copy :capture :closure
@@ -541,7 +638,7 @@
            ($bytes :nullable-object) ($pc i32) ($block i32) ($enter i32) ($opcode i32) ($header i32)
            ($cache (ref null $objects)) ($instruction (ref $hir-decoded-instruction)) ($info i64) ($attributes i64)
            ($output i32) ($count i32) ($a i32) ($b i32) ($i i32) ($word i32)
-           ($value :nullable-object) ($incoming :nullable-object) ($ticks i32))
+           ($value :nullable-object) ($incoming :nullable-object) ($ticks i32) ($location i32))
   #@(local.set $payload (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))))
   #@(local.set $blocks (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 5))))
   ;; Consecutive blocks span distinct sets. A short loop and a short callee
@@ -576,6 +673,10 @@
             (then ,(interpreter-checkpoint-wat)))
           (if (local.get $enter)
             (then
+              ;; Every block starts a new run, including nonlocal landings.
+              (if (local.get $location)
+                (then (call $set-frame-location (local.get $function) (ref.null eq) (i32.const 0))
+                      (local.set $location (i32.const 0))))
               ;; Both the checked loader and the compiler own these private
               ;; descriptors. Match the exact descriptor before using its
               ;; decoded map and register IDs. Keep all live state in locals.
@@ -787,6 +888,12 @@
       (global.set $debug-evaluating (local.get $enabled)))))
 
 (define-runtime-section hir-runtime-wat ()
+  #@(global $location-marker (ref $objects) (array.new_default $objects (i32.const 0)))
+  #@(global $location-keys (ref $objects) (array.new_default $objects (i32.const 512)))
+  #@(global $location-tables (ref $objects) (array.new_default $objects (i32.const 512)))
+  #@(global $location-first (mut i32) (i32.const 0))
+  #@(global $location-size (mut i32) (i32.const 0))
+  #@(global $location-weight (mut i32) (i32.const 0))
   #@(type $hir-decoded-instruction (struct (field $info i64) (field $attributes i64) (field $inputs (ref $digits))))
   #@(global $hir-empty-inputs (ref $digits) (array.new_default $digits (i32.const 0)))
   #@(global $hir-cache-keys (ref $objects) (array.new_default $objects (i32.const 64)))
@@ -804,4 +911,5 @@
   ($hir-read-instruction) ($hir-cached-block) ($hir-read-instruction-primitive)
   ($hir-unpack-blocks)
   ($hir-control-data)
+  ($transient-locations) ($located-frame-p) ($frame-owner) ($frame-location) ($set-frame-location)
   ($hir-function) ($hir-function-recipe) ($hir-function-restore) ($hir-load) ($hir-load-checked) ($hir-debug-snapshot) ($hir-debug-environment) ($hir-debug-site) ($hir-execute) ($hir-apply))

@@ -24,6 +24,10 @@ for (const [name, source] of threadCases) {
   console.log(`PASS ${name}`);
 }
 
+const threadDiagnostics = await fs.readFile(new URL('./thread-diagnostics.lisp', import.meta.url), 'utf8');
+assert.equal((await vm.evaluateAsync(threadDiagnostics, {eof: true})).output, 'T\n');
+console.log('PASS handled conditions return and escaped reader errors retain their own thread and source');
+
 // A discarded proved ENDP keeps its checkpoint. Snapshot the captured cell
 // directly after it: a following callback would introduce another poll and
 // conceal removal of the operation's original checkpoint.

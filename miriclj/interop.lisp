@@ -57,7 +57,8 @@
    (or (gethash callable *foreign-callbacks*)
        (setf (gethash callable *foreign-callbacks*)
              (lambda (&rest wrapped)
-               (to-foreign (apply #'invoke-value callable (mapcar #'from-foreign wrapped))))))))
+               (with-clojure-diagnostics (nil :callback)
+                 (to-foreign (apply #'invoke-value callable (mapcar #'from-foreign wrapped)))))))))
 
 (defun foreign-unit-string (units)
   ;; JS strings can contain unmatched surrogates. Pass bounded groups of UTF-16

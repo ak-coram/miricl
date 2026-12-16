@@ -378,7 +378,7 @@
   (declare (optimize (safety 3)))
   (unless (and (vectorp records) (not (stringp records)))
     (compiler-input-fail "FASL records" records "expected a record vector"))
-  (let ((count (length records)))
+  (let ((count (length records)) (index 0))
     (labels ((reference (id)
                (unless (and (typep id '(unsigned-byte 31)) (< id count))
                  (compiler-input-fail "FASL reference" id "record reference out of range")))
@@ -387,7 +387,8 @@
              (references (object)
                (spine object "FASL reference list") (dolist (id object) (reference id)))
              (invalid (record)
-               (compiler-input-fail "FASL record" record "invalid record shape or field")))
+               (compiler-input-fail (format nil "FASL record ~D" index)
+                                    record "invalid record shape or field")))
       (declare (inline reference spine references invalid))
       (references roots)
       (loop for record across records do
@@ -426,7 +427,8 @@
                                  (and (typep (third record) '(integer 0 2)) (eql (fifth record) -1))))
                   (invalid record))
                 (reference (fourth record)) (reference (sixth record))
-                (when (zerop (second record)) (reference (fifth record)))))))))
+                (when (zerop (second record)) (reference (fifth record))))))
+        (incf index))))
   t)
 
 (defun write-indexed-unit (stream roots records &key metadata definitions)
@@ -511,7 +513,9 @@
       (unless (and rootp (listp roots) (eq metap (logbitp 0 flags))
                    (= (hash-table-count blocks) (ceiling count +fasl-block-size+)))
         (error "Missing binary FASL roots or records."))
-      (when records-p (validate-fasl-graph roots records))
+      (when records-p
+        (let ((miricl-debugger::*phase* :validate))
+          (validate-fasl-graph roots records)))
       (values (list roots records metadata) count))))
 
 (defun read-unit-payload (stream end &key metadata (records t))

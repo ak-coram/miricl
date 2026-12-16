@@ -39,6 +39,11 @@
     ()
     ()
   (:export "unwind")
+  #@(global.set $diagnostic-input (ref.null $diagnostic-input))
+  #@(global.set $diagnostic-request (ref.null $vector))
+  #@(global.set $diagnostic-eval (ref.null eq))
+  #@(global.set $diagnostic-expansion (ref.null eq))
+  #@(global.set $diagnostic-busy (i32.const 0))
   #@(global.set $debug-frames (ref.null eq))
   #@(global.set $debug-evaluating (i32.const 0))
   #@(global.set $debug-internal (i32.const 0))
@@ -124,8 +129,8 @@
     (:object)
   (:locals ($p :nullable-object))
   #@(local.set $p (call $find-package (local.get $name)))
-  (wat-fail-when #@(ref.is_null (local.get $p)) :invalid-package)
-  (wat-fail-when #@(ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))) :invalid-package)
+  (wat-fail-when #@(ref.is_null (local.get $p)) :invalid-package :unknown-package #@(local.get $name))
+  (wat-fail-when #@(ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))) :invalid-package :unknown-package #@(local.get $name))
   #@(ref.as_non_null (local.get $p)))
 
 (defun $copy-package-local-names-cl ()
@@ -315,7 +320,8 @@
     (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
-  (wat-fail-when #@(i32.eq (call $tag (local.get $result)) (i32.const 1)) :package-conflict)
+  (wat-fail-when #@(i32.eq (call $tag (local.get $result)) (i32.const 1)) :package-conflict
+                 :symbol-conflict #@(call $cons (local.get $name) (local.get $p)))
   #@(local.get $result))
 
 (defun $accessible-entry-cl ()
@@ -392,7 +398,7 @@
     (call $package-entry-function (i32.const 0))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
-  (wat-fail-when #@(i32.eqz (local.get $ok)) :package-conflict))
+  (wat-fail-when #@(i32.eqz (local.get $ok)) :package-conflict :package-names #@(local.get $names)))
 
 (defun $bootstrap-package-name-list-cl ()
   (runtime-function-definition '$bootstrap-package-name-list-cl
@@ -415,7 +421,8 @@
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
 
-(define-runtime-function $package-cerror (($message :nullable-object) ($package :nullable-object)) ()
+(define-runtime-function $package-cerror
+    (($message :nullable-object) ($package :nullable-object) ($rule :nullable-object) ($detail :nullable-object)) ()
   (:locals ($condition :nullable-object))
   #@(local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'package-error)))
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id :package)))
@@ -423,6 +430,8 @@
   ;; Keep the host frontend's package error classification after an unhandled
   ;; correctable error, just as for native package validation failures.
   #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (i32.const ,(runtime-error-code :invalid-package)))
+  #@(call $put-condition-slot (local.get $condition) ,(clos-library-reference :diagnostic-rule)
+      (call $cons (local.get $rule) (local.get $detail)))
   #@(drop (call $condition-apply (i32.const ,(runtime-symbol-id 'cerror))
     (call $cons (local.get $message) (call $cons (local.get $condition) (ref.null eq))))))
 
@@ -436,7 +445,8 @@
   ;; continuing a duplicate nickname omits that nickname from the new one.
   #@(local.set $found (call $find-global-package (call $car (local.get $names))))
   #@(if (i32.eqz (ref.is_null (local.get $found)))
-    (then (call $package-cerror ,(wat-text-literal "Use the existing package.") (local.get $found))
+    (then (call $package-cerror ,(wat-text-literal "Use the existing package.") (local.get $found)
+            ,(clos-library-reference :package-name-taken) (call $car (local.get $names)))
       (return (ref.as_non_null (local.get $found)))))
   #@(local.set $scan (local.get $names))
   #@(block $done (loop $next
@@ -444,7 +454,8 @@
     (br_if $done (ref.is_null (local.get $next)))
     (local.set $found (call $find-global-package (call $car (local.get $next))))
     (if (ref.is_null (local.get $found)) (then (local.set $scan (local.get $next)))
-      (else (call $package-cerror ,(wat-text-literal "Omit this nickname.") (local.get $found))
+      (else (call $package-cerror ,(wat-text-literal "Omit this nickname.") (local.get $found)
+              ,(clos-library-reference :package-name-taken) (call $car (local.get $next)))
         (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $scan)) (call $cdr (local.get $next)))))
     (br $next)))
   #@(local.set $p (call $node (i32.const 12) (global.get $next-package) (local.get $names) (ref.null eq)
@@ -483,7 +494,8 @@
       (call $package-node-ref (local.get $p) (i32.const 3) (ref.null eq))))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
-  (wat-fail-when #@(local.get $result) :package-conflict))
+  (wat-fail-when #@(local.get $result) :package-conflict :symbol-conflict
+                 #@(call $cons (call $symbol-name (local.get $symbol)) (local.get $p))))
 
 (define-runtime-function $use-package
     (($used :nullable-object) ($p :nullable-object))
@@ -551,7 +563,9 @@
   #@(if (i32.eqz (ref.is_null (local.get $entry)))
       (then (if (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol)))
                 (then (if (i32.eqz (local.get $shadow))
-                  (then (call $package-cerror ,(wat-text-literal "Skip this import.") (local.get $p))
+                  (then (call $package-cerror ,(wat-text-literal "Skip this import.") (local.get $p)
+                          ,(clos-library-reference :symbol-conflict)
+                          (call $cons (call $symbol-name (local.get $symbol)) (local.get $p)))
                     (return)))))))
   #@(local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
   #@(if (i32.eqz (ref.is_null (local.get $entry)))
@@ -624,8 +638,10 @@
   (:locals ($entry :nullable-object)
            ($list :nullable-object))
   #@(local.set $entry (call $accessible (call $symbol-name (local.get $symbol)) (local.get $p)))
-  (wat-fail-when #@(ref.is_null (local.get $entry)) :invalid-package)
-  (wat-fail-when #@(i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol))) :package-conflict)
+  (wat-fail-when #@(ref.is_null (local.get $entry)) :invalid-package :inaccessible-symbol
+                 #@(call $cons (call $symbol-name (local.get $symbol)) (local.get $p)))
+  (wat-fail-when #@(i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol)))
+                 :package-conflict :symbol-conflict #@(call $cons (call $symbol-name (local.get $symbol)) (local.get $p)))
   #@(if (local.get $export)
       (then
         (local.set $list (call $used-by (local.get $p)))
@@ -653,7 +669,8 @@
            ($names :nullable-object) ($kept :nullable-object) ($id i32))
   #@(if (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))) (then (return (i32.const 0))))
   #@(if (i32.eqz (ref.is_null (call $used-by (local.get $p))))
-    (then (call $package-cerror ,(wat-text-literal "Remove dependencies and delete the package.") (local.get $p))
+    (then (call $package-cerror ,(wat-text-literal "Remove dependencies and delete the package.") (local.get $p)
+            ,(clos-library-reference :package-in-use) (call $car (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))))
       (local.set $users (call $used-by (local.get $p)))
       (block $done (loop $next (br_if $done (ref.is_null (local.get $users)))
         (call $unuse-package (local.get $p) (call $car (local.get $users)))
@@ -1206,9 +1223,7 @@
            ($result :nullable-object)
            ($options :nullable-object)
            ($nicknames :nullable-object)
-           ($uses :nullable-object)
-           ($seen i32)
-           ($key i32))
+           ($uses :nullable-object))
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $rest (call $cdr (local.get $args)))
   #@(local.set $b (call $car (local.get $rest)))
@@ -1217,19 +1232,22 @@
       #@(return (call $snapshot-values (local.get $args))))
     (make-package
       (wat-arity 1 2147483647)
-      #@(local.set $options (local.get $rest))
-      #@(block $done (loop $next (br_if $done (ref.is_null (local.get $options)))
-        (local.set $key (call $id (call $car (local.get $options))))
-        (local.set $options (call $cdr (local.get $options)))
-        ,(wat-fail-when #@(ref.is_null (local.get $options)) :wrong-arity)
-        (if (i32.eq (local.get $key) (i32.const ,(runtime-symbol-id :nicknames)))
-            (then (local.set $nicknames (call $car (local.get $options))))
-            (else (if (i32.eq (local.get $key) (i32.const ,(runtime-symbol-id :use)))
-                      (then (local.set $uses (call $car (local.get $options))) (local.set $seen (i32.const 1)))
-                      (else ,(wat-fail :unsupported)))))
-        (local.set $options (call $cdr (local.get $options))) (br $next)))
+      ;; Resolve the leftmost option, including an explicit :USE NIL. Check
+      ;; the entire list before publishing any package or nickname.
+      #@(if (i32.eqz (ref.is_null (local.get $rest)))
+        (then
+          (drop (call $check-keywords-native (local.get $rest)
+            (call $cons2 (call $symbol (i32.const ,(runtime-symbol-id :nicknames)))
+                         (call $symbol (i32.const ,(runtime-symbol-id :use))) (ref.null eq))
+            (i32.const 0)))
+          (local.set $nicknames (call $car (call $checked-property-cell
+            (local.get $rest) (call $symbol (i32.const ,(runtime-symbol-id :nicknames))))))
+          (local.set $options (call $checked-property-cell
+            (local.get $rest) (call $symbol (i32.const ,(runtime-symbol-id :use)))))))
+      #@(local.set $uses (if (result (ref null eq)) (ref.is_null (local.get $options))
+        (then (call $cons (global.get $cl-package) (ref.null eq)))
+        (else (call $car (local.get $options)))))
       #@(local.set $p (call $make-package (local.get $a) (local.get $nicknames)))
-      #@(if (i32.eqz (local.get $seen)) (then (local.set $uses (call $cons (global.get $cl-package) (ref.null eq)))))
       #@(block $done (loop $next (br_if $done (ref.is_null (local.get $uses)))
         (call $use-package (call $require-package (call $car (local.get $uses))) (local.get $p))
         (local.set $uses (call $cdr (local.get $uses))) (br $next)))
@@ -1249,7 +1267,8 @@
       (wat-arity 1)
       #@(local.set $p (call $find-package (local.get $a)))
       #@(if (ref.is_null (local.get $p))
-        (then (call $package-cerror ,(wat-text-literal "Ignore the missing package.") (local.get $a))
+        (then (call $package-cerror ,(wat-text-literal "Ignore the missing package.") (local.get $a)
+                ,(clos-library-reference :unknown-package) (local.get $a))
           (return (ref.null eq))))
       #@(return (call $bool (call $delete-package (local.get $p))))))
   (runtime-wat-forms (loop for function in '(package-name package-nicknames package-use-list package-used-by-list package-shadowing-symbols)

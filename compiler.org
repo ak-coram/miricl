@@ -36,9 +36,10 @@ adapters for target macro expansion and LOAD-TIME-VALUE.
 =miricl-compiler:*compile-evaluations*= controls REPL, EVAL and source LOAD.
 Native evaluation compiles executable forms and processes top-level PROGN,
 EVAL-WHEN, definitions and environment changes in order. =:interpreted= and
-DEBUG 3 use checked HIR execution. NIL selects source evaluation, including
-bootstrap and lexical adapters. Expansion and load-time evaluation use
-target objects and dynamic bindings.
+DEBUG 3 use checked HIR execution. NIL selects source evaluation for
+bootstrap and lexical adapters. Top-level DEFUNs requesting DEBUG 2 or 3
+still use portable HIR so they can retain [[*Source locations][source locations]].
+Expansion and load-time evaluation use target objects and dynamic bindings.
 
 When native evaluation is enabled, =CL:COMPILE= can compile an explicit
 lambda expression directly once the compiler and host module loader
@@ -151,10 +152,10 @@ their lexical scopes through deferred work and inlining.
 | COMPILATION-SPEED | Independently bounds analysis effort. |
 | SAFETY 0 | Permits unchecked use of declarations after boundary validation. |
 | Positive SAFETY | Specialization needs executable evidence for its assumptions. |
-| DEBUG 0 | Permits eligible frame omission. |
-| DEBUG 1 | Allows bounded inlining, owned tail-frame reuse and audited leaf omission. |
-| DEBUG 2 | Retains native listings. |
-| DEBUG 3 | Selects interactive HIR. |
+| DEBUG 0 | Permits eligible frame omission. Definitions carry no location table. |
+| DEBUG 1 | Allows bounded inlining, owned tail-frame reuse and audited leaf omission. Locations are transient. |
+| DEBUG 2 | Retains source coordinates, macro ancestry and available native listings. |
+| DEBUG 3 | Selects interactive HIR and retains excerpts from marked leaf expressions. |
 | Visibility and STRIP | Explicitly control external access and retention. |
 
 *** Target types and standard operations
@@ -1562,6 +1563,8 @@ serves static output and fresh string construction.
 Cold startup and restoration reconstruct required passive tables in
 private GC storage before creating packages. Per-instance decode caches
 stay outside the saved graph. Cold startup evaluates LOOP and CLOS.
+Keywords shared by the two libraries use a single LOOP symbol slot so
+that the dense startup IDs match those checked at image restoration.
 The adapter preserves base symbol-name data before passive segments drop.
 A saved image can omit cold library bodies and then requires a saved graph.
 
@@ -1680,10 +1683,16 @@ invocation when a step runs.
 
 *** Debugging and conditions
 
-The Clojure frontend reads boolean =:miriclj/debug= metadata from
-namespaces, definitions and expressions. It retains executable HIR for
-the top-level compilation unit containing a debug region. Source sites
-within that region carry the defining namespace and a source description.
+Miriclj supplies namespace, phase, exception data, expansion steps and
+Clojure frame names through the [[*Condition reports][condition report]] interface.
+Ordinary submissions can use the current input. Later calls use a bounded
+session table of locations without text. The table stays outside saved
+images. Eviction or restoration leaves only information owned by the code.
+=:miriclj/native-disassembly= retains coordinates with native listings.
+
+Boolean =:miriclj/debug= metadata on namespaces, definitions and
+expressions selects executable HIR for the enclosing top-level unit.
+Marked sites retain the defining namespace and bounded source excerpts.
 On an error stop, the frontend formats the visible bindings as Clojure
 values. Frame evaluation lowers a Clojure expression with those lexical
 names bound to the stopped thread's objects. Frame input and display
@@ -1704,7 +1713,7 @@ applicable restarts. A caller can invoke a restart object directly while
 it is active, even inside another binding of the same name. Control
 unwinds to the selected clause, which supplies the =restart-case= result.
 
-Clojure =throw= signals a MiriclJ exception through =error=. The =try=
+Clojure =throw= signals a miriclj exception through =error=. The =try=
 form shares the handler and restart machinery. Its =handle= and =catch=
 clauses are considered in source order. A =handle= runs before unwinding.
 A matching =catch= transfers the exception to its clause after unwinding.
@@ -1712,6 +1721,66 @@ The =finally= clause encloses the protected expression, handlers and
 restart clauses.
 
 ** Debugging, limits and references
+
+*** Condition reports
+
+The reader tracks occurrences on the executing thread. Ranges count
+decoded characters from zero, with an exclusive end. Lines and columns
+start at one. A supplying list cell distinguishes repeated atoms.
+Nested reads and loads keep the enclosing site. An unfinished submission
+can identify its opener while waiting for input. Final EOF ends the read.
+
+Macroexpansion records the selected invocation before calling the
+expander and passes its origin to the consumer of the result. A directly
+returned, uniquely identified operand keeps its location and the
+forwarding step. An independently written child has its own origin.
+Generated syntax with no proven correspondence uses the invocation.
+Deferred compilation carries these associations separately from syntax
+and cycle checks. Reporting never rereads a form or repeats expansion.
+
+=miricl-debugger:condition-diagnostic= describes a live occurrence as a
+property list. Handlers can request a provisional copy and call
+=complete-diagnostic= after the corresponding exit. A bound
+=*diagnostic-observer*= receives events at a debugger stop, escaping
+error or unmuffled warning. An ordinary
+SIGNAL can return without a report. A stop and its terminal failure share
+one event and one rendering of the condition. Compiler warning and failure
+flags track detections independently of presentation.
+
+The detached record contains a message, language, severity, phase and kind.
+Available evidence adds a primary location, related sites, expansion steps,
+frames and details from the rejecting check. A compiled section has an
+artifact name and byte offset independent of any claimed source position.
+=copy-diagnostic= bounds and checks the tree for consumers.
+=format-diagnostic= renders plain text. The record carries no live restart,
+condition, frame handle or lexical environment.
+
+*** Source locations
+
+HIR assigns sites under the effective DEBUG policy before discarding
+source forms. A transient listener expression can have sites at any
+level. This does not opt its definitions into retention. DEBUG 3 copies
+at most 200 characters on the first line of a known marked leaf. Composite
+origins retain only coordinates so that a nested opt-out cannot expose
+its text. Saved excerpts can contain comments and literals. Existing
+code literals, debugger forms, files and REPL history have separate
+lifetimes.
+
+An executable marker selects a location in the current activation.
+The portable interpreter reads the marker in its block. Native code calls
+the site import, and the final module decoder finds surviving markers
+after rewriting and relocation. The same records annotate disassembly
+and the per-thread backtrace ring. An omitted frame stays absent.
+The tables share strings and coalesce adjacent equal sites. Exhausting
+the tracking budget drops detail without changing execution.
+
+Retained tables travel with the owning code through FASLs, bundles
+and saved images. Readers check field bounds, marker references and
+ownership before installation. Source metadata grants no execution
+permissions. Transient registrations use fresh identities, so a reused
+slot or redefined function cannot relabel a previous activation. A source
+name alone never requests a file read. Editor overlays require a matching
+revision.
 
 *** Inspection
 
@@ -1756,6 +1825,7 @@ costs that affect the [[*Module layout and relocation][complete module]].
 | File compilation, definition graph and codec | =compiler-library.lisp=, =file-compiler-library.lisp=, =whole-program.lisp=, =fasl-format.lisp=, =runtime-fasl-codec.lisp= |
 | Cross-compilation and kernel linking | =cross-compiler.lisp= |
 | Runtime calls, values and HIR execution | =runtime-native-code.lisp=, =runtime-symbol-functions.lisp=, =runtime-values.lisp=, =runtime-generic-functions.lisp=, =runtime-hir.lisp= |
+| Condition reports and active locations | =diagnostics-library.lisp=, =runtime-diagnostics.lisp=, =runtime-backtrace.lisp=, =debugger-library.lisp=, =miriclj/diagnostics.lisp= |
 | Installation, saved images and embedded adapter | =scripts/miricl.mjs=, =host-native-service.lisp=, =runtime-core.lisp=, =image-adapter.lisp=, =scripts/miricl-loader.mjs= |
 
 ANSI references include the [[https://www.lispworks.com/documentation/HyperSpec/Body/11_abab.htm][COMMON-LISP package constraints]],

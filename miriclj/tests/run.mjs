@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {runUpstream} from './suite-report.mjs';
 import {checkReduce} from './reduce.mjs';
+import {checkDiagnostics} from './diagnostics.mjs';
 import './suite-report-check.mjs';
 import {enableCompilationStatistics, disableCompilationStatistics, readCompilationStatistics} from '../../scripts/compilation-statistics.mjs';
 import {openNodeSession} from '../node.mjs';
@@ -91,13 +92,22 @@ async function checkClojureDebugger(session, events) {
     const restart = stop.restarts.find(restart => restart.description.includes('Return to the Clojure REPL'));
     assert.ok(restart);
     await stop.invokeRestart(restart.id, options);
-    assert.ok((await running).aborted);
+    const result = await running;
+    assert.ok(result.aborted);
+    assert.equal(result.diagnostic?.id, stop.diagnostic.id);
+    assert.equal(result.value, undefined);
+    return result;
   }
   try {
     const example = await fs.readFile(new URL('examples/invoice.clj', site), 'utf8');
-    let running = session.evaluate(example, {file: 'examples/invoice.clj'});
+    let running = session.evaluate(example, {file: 'examples/invoice.clj', requestId: 'inspect'});
     let stop = await nextStop(running);
     assert.match(stop.condition.message, /Missing unit price/u);
+    assert.equal(stop.diagnostic.language, 'clojure');
+    assert.equal(stop.diagnostic.phase, 'execution');
+    assert.equal(stop.diagnostic.primary.source, 'examples/invoice.clj');
+    await assert.rejects(session.evaluate('(inc 0)'), /already in progress/u);
+    await assert.rejects(session.vm.terminal.readLine('(inc 0)'), /already in progress/u);
     const frame = name => stop.frames.find(f => f.inspectable && f.name.includes(name));
     const line = frame('price-line');
     assert.match(line.form, /examples\/invoice\.clj:\d+:\d+/u);
@@ -112,7 +122,7 @@ async function checkClojureDebugger(session, events) {
     stop = await nextStop(running);
     assert.deepEqual((await stop.evaluate(frame('subtotal').id, '[paid (:id order)]')).values,
       ['[36 "A-17"]']);
-    await returnToRepl(await nextStop(running), running);
+    assert.equal((await returnToRepl(await nextStop(running), running)).requestId, 'inspect');
     assert.equal((await uninterrupted('(price-line :cable 3 {:cable 4})')).value, '12');
     assert.equal((await uninterrupted('(try (price-line :cable 3 {}) (catch Exception e (:sku (ex-data e))))')).value,
       ':cable');
@@ -198,7 +208,12 @@ async function checkPackaged(mode) {
   const session = await openNodeSession({site, onDebugger: mode === 'hir' ? onDebugger : undefined});
   try {
     console.log(`${mode} session ready in ${Math.round(performance.now() - started)} ms`);
-    if (mode === 'native') checkInstalledModule(session.vm);
+    if (mode === 'native') {
+      checkInstalledModule(session.vm);
+      // The debugger-free session exercises actual host rejection in both
+      // modes. A separate session above checks interactive stop handling.
+      for (const backend of ['native', 'hir']) await checkDiagnostics(session, backend);
+    }
     if (mode === 'hir') await checkClojureDebugger(session, events);
     // Measure the default and an explicit HIR control on the same form.
     // The session has already loaded the compiler and disables compilation of the Lisp bridge.
@@ -231,6 +246,22 @@ async function checkPackaged(mode) {
     assert.match(await run('(miriclj::check-data)'), /:DATA-PASSED$/);
     assert.match(await run(`(miriclj::check-hir-language :${mode})`), /:HIR-LANGUAGE-PASSED$/);
     assert.match(await run(`(miriclj::check-language :${mode})`), /:LANGUAGE-PASSED$/);
+    const interrupted = await session.evaluate('(println "Before interrupt") (miriclj.test/interrupt) 99 ; interrupted-history-marker',
+      {mode, requestId: 'stopped'});
+    assert.equal(interrupted.requestId, 'stopped');
+    assert.equal(interrupted.aborted, true);
+    assert.equal(interrupted.value, undefined);
+    assert.equal(interrupted.diagnostic, undefined);
+    assert.match(interrupted.output, /Before interrupt/u);
+    assert.doesNotMatch(await run('(list + ++ +++)'), /interrupted-history-marker/u);
+    assert.equal((await session.evaluate('(inc 41)', {mode})).value, '42');
+    await session.vm.terminal.start();
+    await session.vm.terminal.readLine('41\r\n42\r');
+    const line = await session.vm.terminal.readLine('(miriclj.test/interrupt :terminal) ; terminal-history-marker');
+    assert.match(line.output, /error \[interrupted\].*Test interrupt delivered/iu);
+    assert.match(line.output, /<stdin>:3:1/u);
+    assert.match((await session.vm.terminal.readLine('(inc 41)')).output, /42\r?\n/u);
+    assert.doesNotMatch(await run('(list + ++ +++)'), /terminal-history-marker/u);
     await checkJavaScript(session, mode);
     await checkReduce(session, mode);
     const arithmetic = 'arithmetic.clj';

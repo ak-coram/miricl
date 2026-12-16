@@ -16,13 +16,15 @@
                        $restart-associations $catches $targets $transfer-target
                        $transfer-values $transfer-function $last-condition $undefined-name
                        $debug-frames $derived-type-environment $format-stream $format-list-stream
-                       $format-list-state $source-labels $reader-stream $reader-readtable $warnings)
+                       $format-list-state $source-labels $reader-stream $reader-readtable $warnings
+                       $diagnostic-event $diagnostic-warnings $diagnostic-expansion $diagnostic-eval)
           collect (list name '(ref null eq) '(ref.null eq)))
     (loop for name in '($error $unbound-symbol $backtrace-depth $backtrace-saved-depth
                        $debug-evaluating $debug-internal $debug-depth $cursor $limit $loop-expansion-slot $source-generic $source-end $source-position
                        $source-depth $source-bq-depth $source-suppress $text-status
                        $text-output-length $format-base $format-column $method-print-depth
-                       $circle-phase $circle-label $javascript-depth $thread-mask)
+                       $circle-phase $circle-label $javascript-depth $thread-mask
+                       $diagnostic-eof $diagnostic-binary $diagnostic-busy $diagnostic-warning-count)
           collect (list name 'i32 '(i32.const 0)))
     '(($debug-step-depth i32 (i32.const -1))
       ($value-count i32 (i32.const 1))
@@ -31,6 +33,9 @@
       ($circle-table (ref null eq) (ref.null eq))
       ($circle-stream (ref null eq) (ref.null eq))
       ($source (ref null eq) (ref.null eq))
+      ($diagnostic-input (ref null $diagnostic-input) (ref.null $diagnostic-input))
+      ($diagnostic-request (ref null $vector) (ref.null $vector))
+      ($backtrace-sites (ref $objects) (array.new_default $objects (i32.const 64)))
       ($backtrace-frames (ref $objects) (array.new_default $objects (i32.const 64)))
       ($backtrace-saved (ref $objects) (array.new_default $objects (i32.const 64))))))
 
@@ -352,7 +357,19 @@
   (:export-raw "thread-run")
   (:locals ($thread (ref $green-thread)))
   #@(local.set $thread (call $thread-find (local.get $id)))
-  #@(drop (call $callback0 (struct.get $obj $a (ref.cast (ref $obj) (local.get $thread)))))
+  #@(block $finished
+    (block $escaped
+      (try_table (catch $transfer $escaped)
+        (drop (call $callback0 (struct.get $obj $a (ref.cast (ref $obj) (local.get $thread)))))
+        (br $finished)))
+    ;; Preserve the actual condition for JOIN-THREAD. A platform failure
+    ;; or unrelated transfer must still take the host failure path.
+    (if (i32.or (i32.eqz (global.get $error))
+                (i32.eqz (ref.is_null (global.get $transfer-target)))) (then (throw $transfer)))
+    (global.set $error (i32.const 0))
+    (drop (call $apply ,(clos-library-reference 'miricl-threads::%finish)
+      (call $cons2 (struct.get $green-thread $public (local.get $thread))
+        (call $cons (ref.null eq) (global.get $last-condition)) (ref.null eq)))))
   #@(struct.set $green-thread $state (local.get $thread) (i32.const 2)))
 
 (define-runtime-function $thread-failed (($id i32)) ()

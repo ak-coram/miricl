@@ -30,7 +30,8 @@
     (:call 2 nil 0 t nil :speed) (:call-primary 2 nil 0 t nil :speed)
     (:argument-present 0 0 1 t) (:keyword-present 0 0 2 t)
     (:keyword-argument 0 0 2 t) (:check-keywords 0 0 2 nil)
-    (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)) 'simple-vector))
+    (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)
+    (:location 0 0 1 nil)) 'simple-vector))
 
 (defun hir-code-error (object reason)
   (error 'hir-code-input-error :datum object :reason reason))
@@ -116,10 +117,256 @@
           (unless (= pc end) (hir-code-error bytes "trailing block table data"))
           blocks)))))
 
-(defun copy-hir-debug-info (info registers captures)
+(defvar *hir-request-key* nil)
+
+;; A site is data, never a form to print or evaluate. A flat, bounded vector
+;; can be saved on a trace without keeping the owner, code or lexical scope.
+;; The low bits are the local DEBUG quality (1 is transient), followed by
+;; language, definition and role. Ancestry is a short outer-to-inner sequence
+;; of names. No parent pointers, symbol lookups or printer calls are needed.
+(defun copy-location-entry (entry &optional transient dictionary (request t))
+  (declare (optimize (safety 3)))
+  (unless (and (simple-vector-p entry) (<= 12 (length entry) 13))
+    (hir-code-error entry "invalid source location record"))
+  (let* ((copy (copy-seq entry)) (flags (svref copy 0))
+         (start (svref copy 3)) (end (svref copy 4)) (line (svref copy 5))
+         (column (svref copy 6)) (excerpt (svref copy 7)) (base (svref copy 8))
+         (expansion (svref copy 11)))
+    (labels ((position-p (n) (typep n '(unsigned-byte 30)))
+             (text (value limit)
+               (when value
+                 (unless (and (typep value 'simple-string) (<= (length value) limit))
+                   (hir-code-error value "invalid or oversized source location text"))
+                 (if dictionary
+                     (or (gethash value dictionary)
+                         (let ((owned (copy-seq value))) (setf (gethash owned dictionary) owned)))
+                     (copy-seq value))))
+             (operators (names)
+               (unless (and (simple-vector-p names) (<= 1 (length names) 12))
+                 (hir-code-error names "invalid source ancestry"))
+               (map 'vector (lambda (name)
+                              (or (text name 128) (hir-code-error name "missing source operator")))
+                    names)))
+      (unless (and (typep flags '(integer 1 95))
+                   (if transient (= (logand flags 3) 1) (>= (logand flags 3) 2))
+                   (or (= (length copy) 12) (not (logbitp 2 flags))
+                       (and (simple-vector-p (svref copy 12))
+                            (zerop (length (svref copy 12)))))
+                   (or (svref copy 1) (svref copy 9))
+                   (if (svref copy 1)
+                       (and (position-p start) (position-p end) (<= start end)
+                            (position-p line) (plusp line) (position-p column) (plusp column))
+                       (not (or start end line column excerpt (svref copy 2))))
+                   (if excerpt
+                       (and (or (= (logand flags 3) 3)
+                                (and transient (not (logbitp 2 flags))))
+                            (position-p base) (<= base start)
+                            (typep excerpt 'simple-string) (<= start (+ base (length excerpt))))
+                       (null base)))
+        (hir-code-error entry "invalid source location kind, range, excerpt or expansion"))
+      (setf (svref copy 1) (text (svref copy 1) 1024)
+            (svref copy 2) (if (position-p (svref copy 2)) (svref copy 2) (text (svref copy 2) 128))
+            (svref copy 7) (text excerpt 240)
+            (svref copy 9) (text (svref copy 9) 256)
+            (svref copy 10) (text (svref copy 10) 32)
+            (svref copy 11) (when expansion (operators expansion)))
+      (cond ((= (length copy) 12) copy)
+            ((logbitp 2 flags) (if request copy (subseq copy 0 12)))
+            (t (setf (svref copy 12) (operators (svref copy 12))) copy)))))
+
+(defun frame-location-plist (entry)
+  ;; Expose copies, including the strings. A debugger client may edit its
+  ;; report without changing a suspended frame or a later listing.
+  (declare (optimize (safety 3)))
+  (when entry
+    (let* ((site (copy-location-entry entry (and (simple-vector-p entry) (plusp (length entry))
+                                                (integerp (svref entry 0)) (= (logand (svref entry 0) 3) 1))))
+           (flags (svref site 0)))
+      (append
+        (list :language (if (logbitp 2 flags) :clojure :common-lisp)
+              :kind (if (logbitp 3 flags) :definition :operation)
+              :role (nth (ash flags -4) '(:expression :invocation :user :toplevel :helper :definition)))
+        (when (svref site 1)
+          (list :source (svref site 1) :start (svref site 3) :end (svref site 4)
+                :line (svref site 5) :column (svref site 6)))
+        (when (svref site 2) (list :revision (svref site 2)))
+        (when (svref site 7) (list :excerpt (svref site 7) :excerpt-start (svref site 8)))
+        (when (svref site 9) (list :name (svref site 9)))
+        (when (svref site 10) (list :arity (svref site 10)))
+        (when (= (length site) 13)
+          (cond ((not (logbitp 2 flags))
+                 (list :inline (loop for name across (svref site 12) collect (list :operator name))))
+                ((and *hir-request-key* (eq *hir-request-key* (svref site 12)))
+                 (list :current-source t))))
+        (when (svref site 11)
+          (list :expansion (loop for name across (svref site 11)
+                                 collect (list :operator name :status :expanded))))))))
+
+(defun print-location-comment (site)
+  (flet ((safe (text)
+           (map 'string (lambda (ch)
+                          (if (or (< (char-code ch) 32) (<= 127 (char-code ch) 159)) #\Space ch))
+                text)))
+    (when (and site (svref site 1))
+      (format t "  ;; ~A:~D:~D" (safe (svref site 1)) (svref site 5) (svref site 6))
+      (when (logbitp 3 (svref site 0)) (write-string "  (definition)"))
+      (when (svref site 7) (format t "  ~A" (safe (svref site 7))))
+      (when (svref site 11)
+        (format t "  (expansion of ~{~A~^ -> ~})" (map 'list #'safe (svref site 11))))
+      (when (and (= (length site) 13) (not (logbitp 2 (svref site 0))))
+        (format t "  (inlined ~{~A~^ -> ~})" (map 'list #'safe (svref site 12))))
+      (terpri))))
+
+(defun copy-location-map (map owner &optional session pool (level 3))
+  ;; The same table format is used at HIR block markers and native site
+  ;; imports. Slot zero is the final function index, never a printed name.
+  ;; A session key has identity only, with no path to a source or a closure.
+  (declare (optimize (safety 3)))
+  (when map
+    (unless (and (simple-vector-p map) (= (length map) 4) (eql (svref map 0) owner)
+                 (simple-vector-p (svref map 1)) (<= 1 (length (svref map 1)) 4096)
+                 (eql (svref map 3) (length (svref map 1)))
+                 (or (null (svref map 2))
+                     (and (simple-vector-p (svref map 2)) (= (length (svref map 2)) 1)
+                          (typep (svref (svref map 2) 0) '(unsigned-byte 9)))))
+      (hir-code-error map "invalid source location map or owner"))
+    ;; Share paths, revisions, names and excerpt strings across the unit.
+    ;; Charge repeated references as well as physically distinct records.
+    (when (and pool (minusp (decf (car pool) (length (svref map 1)))))
+      (hir-code-error map "too many source locations in one unit"))
+    (let* ((entries (svref map 1)) (key (and session (svref map 2)))
+           (temporary (and key (compiler-primitive 57 key nil)))
+           (dictionary (or (cdr pool) (make-hash-table :test 'equal)))
+           (saved (make-array (length entries))) (next nil))
+      (when pool (setf (cdr pool) dictionary))
+      (when temporary
+        (unless (and (simple-vector-p temporary) (= (length entries) (length temporary)))
+          (hir-code-error map "source location session size mismatch"))
+        (setq next (make-array (length entries) :initial-element nil)))
+      (dotimes (i (length entries))
+        (let ((entry (svref entries i)))
+          (setf (svref saved i) (when entry (copy-location-entry entry nil dictionary session)))
+          (when (and entry (> (logand 3 (svref (svref saved i) 0)) level))
+            (hir-code-error entry "source location exceeds function debug level"))
+          (when (and temporary (null entry) (svref temporary i))
+            (setf (svref next i) (copy-location-entry (svref temporary i) t dictionary)))))
+      (vector owner saved (when next (compiler-primitive 57 nil next))
+              (length saved)))))
+
+(defun location-entry (map index &optional session)
+  (when (and map (plusp index))
+    (let ((saved (svref map 1)))
+      (unless (<= index (length saved)) (hir-code-error index "source location outside its map"))
+      (or (svref saved (1- index))
+          (when (and session (svref map 2))
+            (let ((temporary (compiler-primitive 57 (svref map 2) nil)))
+              (when temporary (svref temporary (1- index)))))))))
+
+(defun native-debug-bounds (code indices entries)
+  ;; A compiler-free load also has to reject references to imports, missing
+  ;; bodies and fictitious owners. Only read the directory of our current
+  ;; native module format. The host validates executable Wasm separately.
+  (declare (optimize (safety 3)))
+  (unless (vectorp code) (hir-code-error code "expected native listing bytes"))
+  (let ((pc 0) (end (length code)) (imports 0)
+        (roots (max 1 (length entries))) (exports nil))
+    (labels ((invalid () (hir-code-error pc "invalid native listing section or index"))
+             (byte-at ()
+               (when (>= pc end) (invalid))
+               (let ((b (aref code pc)))
+                 (incf pc)
+                 (when (characterp b) (setq b (char-code b)))
+                 (unless (typep b '(unsigned-byte 8)) (invalid))
+                 b))
+             (word ()
+               (loop with n = 0 for shift from 0 to 28 by 7 for b = (byte-at) do
+                 (setq n (logior n (ash (logand b 127) shift)))
+                 (when (< b 128) (return n))
+                 finally (invalid)))
+             (skip (n) (incf pc n) (when (> pc end) (invalid)))
+             (entry (ordinal index)
+               (let* ((id (if (zerop (length entries)) 0 (svref entries ordinal)))
+                      (owner (svref indices id)))
+                 (when (and owner (not (eql owner index)))
+                   (hir-code-error owner "native listing belongs to a different exported function")))))
+      (dolist (byte '(0 97 115 109 1 0 0 0)) (unless (= byte (byte-at)) (invalid)))
+      (loop while (< pc (length code)) do
+        (let* ((kind (byte-at)) (size (word)))
+          (setq end (+ pc size))
+          (when (> end (length code)) (invalid))
+          (case kind
+            (2 (loop repeat (word) do
+                 (skip (word)) (skip (word))
+                 (case (byte-at)
+                   (0 (word) (incf imports))
+                   (3 (skip 2))
+                   (4 (skip 1) (word))
+                   (otherwise (invalid)))))
+            ;; NATIVE-ENTRY-SECTIONS emits either the ordinary entry
+            ;; functions in order or one table populated by segment zero.
+            ;; Check the actual entry, even if a forged index and map agree.
+            (7 (when (or exports (zerop (word))) (invalid))
+               (skip (word))
+               (case (byte-at)
+                 (0 (entry 0 (word))
+                    (loop for i from 1 below roots do
+                      (skip (word)) (unless (zerop (byte-at)) (invalid))
+                      (entry i (word)))
+                    (setq exports t))
+                 (1 (unless (zerop (word)) (invalid)) (setq exports :table))
+                 (otherwise (invalid))))
+            (9 (when (eq exports :table)
+                 (when (zerop (word)) (invalid))
+                 (dolist (byte '(0 65 0 11)) (unless (= byte (byte-at)) (invalid)))
+                 (when (< (word) roots) (invalid))
+                 (dotimes (i roots) (entry i (word)))
+                 (setq exports t)))
+            (10 (let ((count (word)))
+                  (unless (eq exports t) (invalid))
+                  (loop repeat count do (skip (word)))
+                  (unless (= end pc) (invalid))
+                  (return-from native-debug-bounds (values imports (+ imports count))))))
+          (setq pc end end (length code))))
+      (invalid))))
+
+(defun copy-native-debug-info (descriptor)
+  (declare (optimize (safety 3)))
+  (unless (and (simple-vector-p descriptor) (= (length descriptor) 4))
+    (hir-code-error descriptor "invalid native debug descriptor"))
+  (let ((code (svref descriptor 0)) (indices (svref descriptor 1))
+        (entries (svref descriptor 2)) (maps (svref descriptor 3)))
+    (unless (and (simple-vector-p indices) (<= 1 (length indices) 1048576)
+                 (simple-vector-p entries) (<= (length entries) (length indices))
+                 (or (null maps) (and (simple-vector-p maps) (= (length maps) (length indices)))))
+      (hir-code-error descriptor "invalid native debug table sizes"))
+    (loop for id across entries do
+      (unless (and (typep id '(unsigned-byte 30)) (< id (length indices)))
+        (hir-code-error id "native debug entry outside function table")))
+    (multiple-value-bind (first end) (when code (native-debug-bounds code indices entries))
+      (let ((indices (copy-seq indices)) (copies (and maps (make-array (length maps))))
+            (pool (and maps (cons 65536 nil))))
+        (dotimes (i (length indices))
+          (let ((index (svref indices i)) (map (and maps (svref maps i))))
+            (when (and index (not (and code (typep index '(unsigned-byte 30)) (<= first index) (< index end))))
+              (hir-code-error index "native listing index does not name a body"))
+            (when map
+              (unless (and (simple-vector-p map) (= (length map) 4)
+                           (typep (svref map 0) '(unsigned-byte 30)) (simple-vector-p (svref map 1))
+                           (or index (not (stringp code)))
+                           (not (and (stringp code) (svref map 2))))
+                (hir-code-error map "invalid native location owner or retention"))
+              (setf (svref copies i)
+                    (copy-location-map map (or index (svref map 0)) t pool (if index 3 0))))
+            (when (and copies (null map)) (setf (svref copies i) nil))))
+        (cons indices copies)))))
+
+(defun hir-code-location-map (debug)
+  (when (= (length debug) 4) (svref debug 3)))
+
+(defun copy-hir-debug-info (info registers captures owner session pool level)
   (declare (optimize (safety 3)))
   (when (null info) (return-from copy-hir-debug-info (vector (vector) (vector) (vector))))
-  (unless (and (simple-vector-p info) (= (length info) 3)
+  (unless (and (simple-vector-p info) (<= 3 (length info) 4)
                (simple-vector-p (svref info 2))
                (simple-vector-p (svref info 0)) (zerop (mod (length (svref info 0)) 3))
                (simple-vector-p (svref info 1)) (= (length (svref info 1)) (* captures 2)))
@@ -139,7 +386,9 @@
       (loop for i from 0 below (length closed) by 2 do
         (unless (member (svref closed (1+ i)) '(0 1 2)) (hir-code-error closed "invalid capture debug namespace"))
         (setf (svref closed i) (name (svref closed i) (svref closed (1+ i)))))
-      (vector bindings closed (copy-hir-debug-sites (svref info 2) registers captures)))))
+      (let ((sites (copy-hir-debug-sites (svref info 2) registers captures))
+            (map (copy-location-map (hir-code-location-map info) owner session pool level)))
+        (if map (vector bindings closed sites map) (vector bindings closed sites))))))
 
 (defun copy-hir-debug-type (type)
   ;; Copy executable type syntax; MEMBER/EQL and opaque DEFTYPE arguments
@@ -249,13 +498,14 @@
    (reason :initarg :reason :reader hir-code-error-reason))
   (:report (lambda (condition stream)
     ;; Do not invoke user printers or dump an entire corrupt code string.
-    (let ((datum (hir-code-error-datum condition)))
-      (format stream "Invalid executable HIR: ~A. Input: ~A"
-        (hir-code-error-reason condition)
-        (cond ((integerp datum) (if (< (integer-length datum) 64) datum "<large integer>"))
-              ((stringp datum) (subseq datum 0 (min 80 (length datum))))
-              ((simple-vector-p datum) "<vector>")
-              ((null datum) "NIL") (t "<object>")))))))
+    (format stream "Invalid executable HIR: ~A." (hir-code-error-reason condition))
+    (when miricl-debugger:*diagnostic-values*
+      (let ((datum (hir-code-error-datum condition)))
+        (format stream " Input: ~A"
+          (cond ((integerp datum) (if (< (integer-length datum) 64) datum "<large integer>"))
+                ((stringp datum) (subseq datum 0 (min 80 (length datum))))
+                ((simple-vector-p datum) "<vector>")
+                ((null datum) "NIL") (t "<object>"))))))))
 
 (defun validate-hir-code (payload)
   ;; Never retain caller-owned executable containers. Literal objects are
@@ -268,7 +518,7 @@
                (plusp (length (svref payload 1))))
     (hir-code-error payload "expected literal and function vectors"))
   (let* ((literals (copy-seq (svref payload 0))) (functions (svref payload 1))
-         (copy (make-array (length functions))))
+         (copy (make-array (length functions))) (pool (cons 65536 nil)))
     (unless (and (simple-vector-p (svref functions 0)) (= (length (svref functions 0)) 10)
                  (eql (svref (svref functions 0) 4) 0))
       (hir-code-error payload "root function must have no captures"))
@@ -286,6 +536,9 @@
                      (typep (svref function 9) '(unsigned-byte 8)))
           (hir-code-error function "invalid function descriptor"))
         (let* ((registers (svref function 1)) (blocks (unpack-hir-blocks (svref function 5)))
+               (debug (copy-hir-debug-info (svref function 6) registers (svref function 4) fi t
+                                           pool (logand 3 (svref function 9))))
+               (locations (hir-code-location-map debug))
                (block-copy blocks) (bytes 0) (max-inputs 0) (targets nil) (single-calls 0))
           (unless (< (svref function 3) (length blocks)) (hir-code-error function "entry block out of range"))
           (loop for i from 0 below (length (svref function 7)) by 2 do
@@ -331,10 +584,11 @@
                          (bounded a (length literals) "literal out of range")
                          (when (member (first spec) '(:global-read :global-write :dynamic-bind))
                            (unless (symbolp (svref literals a)) (hir-code-error a "expected symbol literal"))))
+                        (:location
+                         (unless (and locations (<= a (length (svref locations 1))))
+                           (hir-code-error a "source location outside its map")))
                         ((:debug-step :debug-resume)
-                         (unless (and (simple-vector-p (svref function 6)) (= (length (svref function 6)) 3)
-                                      (simple-vector-p (svref (svref function 6) 2))
-                                      (<= a (length (svref (svref function 6) 2))))
+                         (unless (<= a (length (svref debug 2)))
                            (hir-code-error a "debug site out of range")))
                         (:capture (bounded a (svref function 4) "capture out of range"))
                         (:closure
@@ -371,7 +625,7 @@
                 (unless terminated (hir-code-error code "block has no terminator")))))
           (setf (svref copy fi) (vector (svref function 0) registers (svref function 2)
             (svref function 3) (svref function 4) block-copy
-            (copy-hir-debug-info (svref function 6) registers (svref function 4))
+            debug
             max-inputs (coerce (nreverse targets) 'simple-vector) (copy-seq (svref function 7))
             (copy-hir-parameters (svref function 8)) single-calls
             (logand 3 (svref function 9)) (ash (svref function 9) -2))))))
@@ -418,26 +672,46 @@
 (defun copy-hir-code (payload)
   ;; Export a fresh wire representation, never the VM's executable containers.
   (declare (optimize (safety 3)))
-  (let ((literals (copy-seq (svref payload 0))))
-    ;; Executable keyword metadata must not become mutable through an exported
-    ;; recipe. Ordinary literal objects retain their normal identity/sharing.
-    (loop for function across (svref payload 1) do
-      (let ((scratch (make-array (+ 6 (svref function 7)) :initial-element 0)))
-        (loop for block across (svref function 5) do
-          (let ((code (svref block 2)) (pc 0))
+  (let* ((literals (copy-seq (svref payload 0))) (functions (svref payload 1))
+         (copy (make-array (length functions))) (pool (cons 65536 nil)))
+    (dotimes (owner (length functions))
+      (let* ((function (svref functions owner))
+             (scratch (make-array (+ 6 (svref function 7)) :initial-element 0))
+             (debug (copy-hir-debug-info (svref function 6) (svref function 1) (svref function 4) owner nil
+                                         pool (svref function 12)))
+             (map (hir-code-location-map debug))
+             (strip (and map (not (some #'identity (svref map 1)))))
+             (blocks (if strip (copy-seq (svref function 5)) (svref function 5))))
+        ;; A session-only function needs neither a map nor its markers in a
+        ;; library. Branch targets name blocks, so byte deletion is local.
+        ;; In a mixed map the empty entries still delimit unmarked regions.
+        (dotimes (bi (length blocks))
+          (let* ((block (svref blocks bi)) (code (svref block 2)) (pc 0)
+                 (plain (when strip (make-string (length code)))) (used 0))
             (loop while (< pc (length code)) do
-              (setq pc (read-hir-code-instruction code pc scratch))
-              (when (eq (first (svref *hir-code-operations* (svref scratch 0))) :check-keywords)
-                (setf (svref literals (svref scratch 5))
-                  (copy-hir-keyword-check (svref literals (svref scratch 5))))))))))
-  (vector literals
-    (map 'vector (lambda (function)
-      (vector (svref function 0) (svref function 1) (svref function 2) (svref function 3)
-        (svref function 4)
-        (pack-hir-blocks (svref function 5))
-        (copy-hir-debug-info (svref function 6) (svref function 1) (svref function 4))
-        (copy-seq (svref function 9)) (copy-hir-parameters (svref function 10))
-        (+ (svref function 12) (* 4 (svref function 13))))) (svref payload 1)))))
+              (let ((start pc))
+                (setq pc (read-hir-code-instruction code pc scratch))
+                (let ((op (first (svref *hir-code-operations* (svref scratch 0)))))
+                  ;; Ordinary literals keep identity, executable keyword
+                  ;; metadata is copied before it leaves the VM.
+                  (when (eq op :check-keywords)
+                    (setf (svref literals (svref scratch 5))
+                          (copy-hir-keyword-check (svref literals (svref scratch 5)))))
+                  (when (and strip (not (eq op :location)))
+                    (replace plain code :start1 used :start2 start :end2 pc)
+                    (incf used (- pc start))))))
+            (when strip
+              (setf (svref blocks bi)
+                    (vector (svref block 0) (svref block 1) (subseq plain 0 used))))))
+        (setf (svref copy owner)
+              (vector (svref function 0) (svref function 1) (svref function 2) (svref function 3)
+                (svref function 4) (pack-hir-blocks blocks) (if strip (subseq debug 0 3) debug)
+                (copy-seq (svref function 9)) (copy-hir-parameters (svref function 10))
+                (+ (svref function 12) (* 4 (svref function 13)))))))
+    (vector literals copy)))
+
+(defun strip-transient-locations (wire)
+  (copy-hir-code (validate-hir-code wire)))
 
 (defun disassemble-hir-code (payload &optional (index 0))
   "Print executable HIR without requiring the compiler or retained source."
@@ -446,6 +720,7 @@
     (unless (and (typep index '(unsigned-byte 31)) (< index (length functions)))
       (hir-code-error index "disassembly function out of range"))
     (let* ((function (svref functions index)) (literals (svref payload 0)) (blocks (svref function 5))
+           (locations (hir-code-location-map (svref function 6)))
            (names (make-array (svref function 1) :initial-element nil))
            (types (make-array (svref function 1) :initial-element t))
            (bindings (svref (svref function 6) 0)) (captures (svref (svref function 6) 1))
@@ -481,28 +756,31 @@
                   (setf (svref names (1- output)) (svref names (first inputs))))
                 (when (and (eq operation :capture) (< (* a 2) (length captures)))
                   (setf (svref names (1- output)) (svref captures (* a 2))))
-                (write-string "  ")
-                (when (plusp output) (format t "~A <- " (register (1- output))))
-                (case operation
-                  (:branch (format t "if ~A then B~D else B~D" (register (first inputs)) a b))
-                  ((:jump :checked-jump) (format t "jump B~D~{ ~A~}" a (mapcar #'register inputs)))
-                  (:constant (format t "constant ~S" (literal a)))
-                  ((:function-reference :function-reference-inline :function-reference-notinline)
-                   (format t "function ~S" (literal a)))
-                  ((:global-read :global-write :dynamic-bind)
-                   (format t "~A ~S~{ ~A~}" (string-downcase (symbol-name operation)) (literal a)
-                     (mapcar #'register inputs)))
-                  ((:keyword-present :keyword-argument)
-                   (format t "~A from ~D key ~S" (string-downcase (symbol-name operation)) a (literal b)))
-                  (:check-keywords
-                   (format t "check-keywords from ~D ~S" a (literal b)))
-                  (:closure (format t "closure F~D~{ ~A~}" a (mapcar #'register inputs)))
-                  (:capture (format t "capture ~D~@[ [~S]~]" a
-                    (and (< (* a 2) (length captures)) (svref captures (* a 2)))))
-                  (otherwise
-                   (format t "~A~{ ~A~}" (string-downcase (symbol-name operation)) (mapcar #'register inputs))
-                   (when (plusp (fourth spec)) (format t " (~D~@[, ~D~])" a (when (> (fourth spec) 1) b)))))
-                (when (and (plusp output) (not (eq (svref types (1- output)) t)))
-                  (format t " : ~S" (svref types (1- output))))
-                (terpri)))))
+                (if (eq operation :location)
+                    (print-location-comment (location-entry locations a))
+                    (progn
+                      (write-string "  ")
+                      (when (plusp output) (format t "~A <- " (register (1- output))))
+                      (case operation
+                        (:branch (format t "if ~A then B~D else B~D" (register (first inputs)) a b))
+                        ((:jump :checked-jump) (format t "jump B~D~{ ~A~}" a (mapcar #'register inputs)))
+                        (:constant (format t "constant ~S" (literal a)))
+                        ((:function-reference :function-reference-inline :function-reference-notinline)
+                         (format t "function ~S" (literal a)))
+                        ((:global-read :global-write :dynamic-bind)
+                         (format t "~A ~S~{ ~A~}" (string-downcase (symbol-name operation)) (literal a)
+                           (mapcar #'register inputs)))
+                        ((:keyword-present :keyword-argument)
+                         (format t "~A from ~D key ~S" (string-downcase (symbol-name operation)) a (literal b)))
+                        (:check-keywords
+                         (format t "check-keywords from ~D ~S" a (literal b)))
+                        (:closure (format t "closure F~D~{ ~A~}" a (mapcar #'register inputs)))
+                        (:capture (format t "capture ~D~@[ [~S]~]" a
+                          (and (< (* a 2) (length captures)) (svref captures (* a 2)))))
+                        (otherwise
+                         (format t "~A~{ ~A~}" (string-downcase (symbol-name operation)) (mapcar #'register inputs))
+                         (when (plusp (fourth spec)) (format t " (~D~@[, ~D~])" a (when (> (fourth spec) 1) b)))))
+                      (when (and (plusp output) (not (eq (svref types (1- output)) t)))
+                        (format t " : ~S" (svref types (1- output))))
+                      (terpri)))))))
         nil))))

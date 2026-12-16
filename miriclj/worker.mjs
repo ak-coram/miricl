@@ -34,17 +34,23 @@ onmessage = async ({data}) => {
       postMessage({type: 'status', message: 'Loading miriclj'});
       session = await loadMiricl(new URL('miriclj-image.wasm.gz', import.meta.url), {onDebugger, dev: data.development,
         onNamespace: namespace => postMessage({type: 'namespace', namespace}),
+        onThreadError: ({message, output, diagnostic, warnings, backtrace}) =>
+          postMessage({type: 'thread-error', message, output, diagnostic, warnings, backtrace}),
         onOutput: output => postMessage({type: 'output', output})});
       postMessage({type: 'ready', namespace: session.clojureNamespace});
     } else if (data.type === 'evaluate') {
       if (!session) throw new Error('miriclj has not finished loading.');
       const start = performance.now();
-      const {value, output, namespace, aborted} = await session.evaluateClojure(data.source, {file: data.file, mode: data.mode});
-      postMessage({type: 'result', output, namespace, milliseconds: Math.round(performance.now() - start),
+      const {value, output, namespace, aborted, diagnostic, warnings, backtrace, requestId} =
+        await session.evaluateClojure(data.source, {file: data.file, mode: data.mode, revision: data.revision,
+          start: data.start, line: data.line, column: data.column});
+      postMessage({type: 'result', output, namespace, requestId, diagnostic, warnings, backtrace,
+        milliseconds: Math.round(performance.now() - start),
         ...(aborted ? {failed: true, errorMessage: 'Evaluation aborted.'} : {results: [{text: value}]})});
     }
   } catch (error) {
     postMessage({type: 'error', message: error.message, namespace: session?.clojureNamespace,
-      output: error.output, backtrace: error.backtrace});
+      output: error.output, backtrace: error.backtrace, diagnostic: error.diagnostic,
+      warnings: error.warnings, requestId: error.requestId});
   } finally {busy = false;}
 };

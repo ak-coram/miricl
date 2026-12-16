@@ -10,6 +10,7 @@ try {
   await vm.evaluateAsync(applicationCheck, {eof: true});
   await vm.evaluateAsync(await fs.readFile(new URL('ide-services.lisp', import.meta.url), 'utf8'), {eof: true});
   assert.equal((await vm.evaluateAsync('(lem-browser-ide-service-tests:check-macroexpansion)', {eof:true})).output, 'T\n');
+  assert.equal((await vm.evaluateAsync('(lem-browser-ide-service-tests:check-diagnostics)', {eof:true})).output, 'T\n');
   const result = await vm.evaluateAsync(`
     (progn
     (let ((session (miricl-ide-services:make-session)))

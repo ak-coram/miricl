@@ -43,40 +43,6 @@ const exampleSources = {
 (format t "Recovered total: ~A~%" (debug-order 3))`,
   arithmetic: '(+ 1/3 2/3)\n(expt 2 100)\n(values "hello λ 🙂" #c(1 2))',
   function: '(defun factorial (n)\n  (if (zerop n)\n      1\n      (* n (factorial (1- n)))))\n\n(factorial 30)',
-  compilation: `;; The shipped compiler is ready at startup. Compare two compilations.
-;; Define interpreted functions first so their Lisp bodies can be inspected.
-(let ((miricl-compiler:*compile-evaluations* nil))
-  (eval '(progn
-;; DEBUG 2 keeps optimized Wasm bytes for DISASSEMBLE.
-(defun square (x)
-  (declare (optimize (debug 2)))
-  (* x x))
-;; DEBUG 1 is the default; native instruction listings require DEBUG 2.
-(defun sum-of-squares (x y)
-  (declare (optimize (debug 1)))
-  (+ (* x x) (* y y)))
-
-;; Inspect the Lisp code and its packed size before compilation.
-(disassemble #'square)
-(disassemble #'sum-of-squares)
-
-(format t "First compilation:~%")
-(time
-  (setf (symbol-function 'square)
-    (miricl-compiler:compile-native
-      (function-lambda-expression #'square) :name 'square)))
-
-(format t "Second compilation:~%")
-(time
-  (setf (symbol-function 'sum-of-squares)
-    (miricl-compiler:compile-native
-      (function-lambda-expression #'sum-of-squares) :name 'sum-of-squares)))
-
-;; Native sizes measure each Wasm module, including its imports.
-;; SQUARE also shows its Wasm instructions, enabled by DEBUG 2.
-(disassemble #'square)
-(disassemble #'sum-of-squares)
-(values (square 12) (sum-of-squares 3 4)))))`,
   loop: '(loop for n from 1 to 5\n      do (format t "~D squared is ~D~%" n (* n n))\n      collect (* n n))',
   environment: `;; Open your browser's developer console to inspect the logged object.
 (let* ((navigator (js:global "navigator"))
@@ -129,6 +95,20 @@ export const examples = [
     "A price, a restart and two threads"
   ],
   [
+    "diagnostics",
+    "DIAGNOSTICS",
+    "Fix a type error during macroexpansion",
+    "Inspect FORM and QUANTITY. Enter (list 7) for STORE-VALUE, then fix the call and rerun for 42.",
+    "Body/m_check_.htm"
+  ],
+  [
+    "cost",
+    "DEBUG 2",
+    "Trace an invoice from a call to its listing",
+    "Evaluate the whole input, then select just (invoice \"five\") in the comment and evaluate the selection.",
+    "Body/f_disass.htm"
+  ],
+  [
     "loop",
     "ITERATION",
     "A loop that prints and collects"
@@ -143,7 +123,10 @@ export const examples = [
     "CALLBACKS",
     "A Lisp closure on a timer"
   ]
-].map(([id, category, title]) => ({
-  id, category, title, code: exampleSources[id], note: 'Edit the example and evaluate it in your session.',
-  manual: 'Front/index.htm', source: 'Common Lisp HyperSpec',
+].map(([id, category, title, note, manual]) => ({
+  id, category, title, note: note ?? 'Edit the example and evaluate it in your session.',
+  manual: manual ?? 'Front/index.htm', source: 'Common Lisp HyperSpec',
+  ...(id in exampleSources ? {code: exampleSources[id]} : {
+    file: `examples/${id}.lisp`, code: globalThis.document?.getElementById(`miricl-example-${id}`).textContent,
+  }),
 }));

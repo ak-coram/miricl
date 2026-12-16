@@ -5,9 +5,9 @@
           stream-sequence-transfer-value stream-broadcast-sequence-value))
 
 (defun stream-sequence-control-values (arguments mode operations)
-  "Return #(sequence stream first stop), or NIL for a malformed keyword packet.
-OPERATIONS captures canonical LENGTH and ERROR, independently of public bindings. Native callers
-retain their established arity reporter for a NIL result."
+  "Return #(sequence stream first stop), an insufficient count, or
+(missing-value-p . offending-key). OPERATIONS captures canonical LENGTH
+and ERROR independently of public bindings."
   (declare (type (integer 0 3) mode) (type simple-vector operations)
            (optimize (safety 0) (debug 0))
            (inline consp car cdr checked-path-car checked-path-cdr eq >= < = -
@@ -22,18 +22,18 @@ retain their established arity reporter for a NIL result."
      ;; an early keyword or arity would otherwise end parsing.
      (let ((count (funcall size arguments)))
        (declare (type (integer 0 #x7fffffff) count))
-       (if (< count (if (< mode 2) 2 1)) (return-from rejected nil)))
+       (if (< count (if (< mode 2) 2 1)) (return-from rejected count)))
      (let* ((sequence (checked-path-car arguments))
             (scan (checked-path-cdr arguments))
             (stream (if scan (checked-path-car scan)))
             (first 0) (stop nil) (seen-start nil) (seen-end nil)
-            (seen-allow nil) (allow nil) (unknown nil))
+            (seen-allow nil) (allow nil) (unknown nil) (offender nil))
        (if scan (setq scan (checked-path-cdr scan)))
        (tagbody key
           (if scan nil (go bounded))
           (let ((keyword (checked-path-car scan)))
             (setq scan (checked-path-cdr scan))
-            (if scan nil (return-from rejected nil))
+            (if scan nil (return-from rejected (cons t keyword)))
             (let ((value (checked-path-car scan)))
               (setq scan (checked-path-cdr scan))
               (if (eq keyword :start)
@@ -42,10 +42,10 @@ retain their established arity reporter for a NIL result."
                       (if seen-end nil (setq stop value seen-end t))
                       (if (eq keyword :allow-other-keys)
                           (if seen-allow nil (setq allow value seen-allow t))
-                          (setq unknown t))))))
+                          (if unknown nil (setq unknown t offender keyword)))))))
           (go key)
          bounded)
-       (if unknown (if allow nil (return-from rejected nil)))
+       (if unknown (if allow nil (return-from rejected (cons nil offender))))
        (if (>= mode 2)
            (if (stringp sequence) nil (funcall fail 'type-error :datum sequence :expected-type 'string)))
        (let* ((limit (funcall size sequence)) (value stop) (startp nil)

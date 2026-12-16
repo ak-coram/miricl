@@ -1,6 +1,67 @@
 (in-package #:lem-lisp-mode/connection)
 
 (defun live-buffer-p (buffer) (member buffer (lem:buffer-list) :test #'eq))
+(defun region-name (buffer) (or (lem:buffer-filename buffer) (lem:buffer-name buffer)))
+(defvar *next-source-revision* 0)
+(defun clear-region-notes (buffer)
+  (dolist (overlay (lem-lisp-mode/internal::buffer-compilation-notes-overlays buffer))
+    (lem:delete-overlay overlay))
+  (setf (lem-lisp-mode/internal::buffer-compilation-notes-overlays buffer) nil))
+(defun invalidate-region (point change)
+  (declare (ignore change))
+  (let ((buffer (lem:point-buffer point)))
+    (when (lem:buffer-value buffer 'source-revision)
+      (setf (lem:buffer-value buffer 'source-revision) nil)
+      (clear-region-notes buffer))))
+(defun region-at (point)
+  ;; LEM's modified tick can repeat after save or undo. Watch the buffer
+  ;; before submitting work so an edit invalidates even a pending result.
+  ;; POSITION-AT-POINT is one-based. POINT-CHARPOS counts characters on
+  ;; the line, unlike POINT-COLUMN which measures the display width.
+  (let ((buffer (lem:point-buffer point)))
+    (lem:add-hook (lem:variable-value 'lem:before-change-functions :buffer buffer)
+                  'invalidate-region)
+    (make-local-region :name (copy-seq (region-name buffer))
+                       :revision (or (lem:buffer-value buffer 'source-revision)
+                                     (setf (lem:buffer-value buffer 'source-revision)
+                                           (incf *next-source-revision*)))
+                       :start (1- (lem:position-at-point point))
+                       :line (lem:line-number-at-point point) :column (1+ (lem:point-charpos point)))))
+(defun current-region-p (buffer region tick)
+  (and region (live-buffer-p buffer) (= tick (lem:buffer-modified-tick buffer))
+       (eql (local-region-revision region) (lem:buffer-value buffer 'source-revision))
+       (equal (local-region-name region) (region-name buffer))))
+(defun display-region-notes (request result)
+  ;; Reuse LEM's next/previous compilation-note commands. Only the exact
+  ;; unchanged source buffer can receive overlays, even if a nested file has
+  ;; the same basename. Never follow a diagnostic pathname to open a buffer.
+  (let ((region (local-request-region request)) (buffer (local-request-source request))
+        (tick (local-request-tick request)) (groups nil))
+    (when (and (current-region-p buffer region tick)
+               (not (eq (miricl-ide-services:request-state result) :cancelled)))
+      (clear-region-notes buffer)
+      (dolist (record (miricl-ide-services:request-diagnostics result))
+        (let* ((site (getf record :primary)) (from (getf site :start)) (to (getf site :end)))
+          (when (and (equal (getf site :source) (local-region-name region))
+                     (eql (getf site :revision) (local-region-revision region))
+                     (integerp from) (integerp to) (<= 0 from) (< from to most-positive-fixnum))
+            ;; A warning and a failure can concern the very same call.
+            ;; Keep both reports in order at one navigation target.
+            (let* ((range (cons from to))
+                   (group (or (assoc range groups :test #'equal)
+                              (car (push (list range) groups)))))
+              (push (miricl-debugger:format-diagnostic record) (cdr group))))))
+      (dolist (group groups)
+        ;; A retained site can be outside the latest selection. Both
+        ;; endpoints must still be valid positions in this exact revision.
+        (lem:with-point ((start (lem:buffer-point buffer)) (end (lem:buffer-point buffer)))
+          (when (and (lem:move-to-position start (1+ (caar group)))
+                     (lem:move-to-position end (1+ (cdar group))))
+            (let ((overlay (lem:make-overlay start end 'lem:compiler-note-attribute))
+                  (message (format nil "~{~A~^~%~}" (nreverse (cdr group)))))
+              (lem:overlay-put overlay 'lem-lisp-mode/internal::message message)
+              (lem:set-hover-message overlay message :style '(:gravity :mouse-cursor :offset-y 1))
+              (push overlay (lem-lisp-mode/internal::buffer-compilation-notes-overlays buffer)))))))))
 (defun macroexpand-request-p (request) (eq :macroexpand-1 (local-request-kind request)))
 (defun destination-live-p (request)
   (and (connection-live-p (local-request-connection request))
@@ -19,7 +80,8 @@
                (eq request (lem:buffer-value (local-request-destination request) 'macroexpand-owner)))
       (setf (lem:buffer-value (local-request-destination request) 'macroexpand-owner) nil))
     (setf (local-request-active request) nil (local-request-callback request) nil
-          (local-request-source request) nil (local-request-destination request) nil)
+          (local-request-source request) nil (local-request-destination request) nil
+          (local-request-region request) nil)
     (let ((connection (local-request-connection request)))
       (setf (connection-requests connection) (delete request (connection-requests connection))))))
 (defun finalize-local-requests (connection)
@@ -93,6 +155,7 @@
                   (name (and (packagep package) (package-name package)))
                   (failure (miricl-ide-services:request-condition result))
                   (output (miricl-ide-services:request-output result))
+                  (region (local-request-region request))
                   (listener (eq :listener (local-request-kind request))))
              (when name (setf (connection-package connection) name
                               (connection-prompt-string connection) name))
@@ -101,9 +164,13 @@
                  (when (or listener (plusp (length output))
                        (not (member (local-request-kind request) '(:packages :package))))
                (lem-lisp-mode/internal:write-string-to-repl
-                (format nil "~&; Request ~D (~A)~%~A~A~%"
-                        (local-request-id request) (local-request-kind request) output
+                (format nil "~&; Request ~D (~A)~A~%~A~A~%"
+                        (local-request-id request) (local-request-kind request)
+                        (if region (format nil " — ~A (tick ~D)" (local-region-name region)
+                                           (local-request-tick request)) "")
+                        output
                         (or failure (miricl-ide-services:request-printed-values result))))))
+             (display-region-notes request result)
              (let ((callback (local-request-callback request)))
                (when callback
                  (funcall callback
@@ -132,7 +199,7 @@
                       (connection-live-p (local-request-connection request)))
              (release-ui-request request))))))))
 (defun submit-local-source (connection operation source
-                            &key continuation package request-id (kind :eval) finalizer destination
+                            &key continuation package request-id (kind :eval) finalizer destination region
                               (source-buffer (lem:current-buffer))
                               (source-tick (lem:buffer-modified-tick source-buffer)))
   (check-type connection connection)
@@ -141,7 +208,7 @@
   (let* ((origin source-buffer)
          (destination (or destination (lem-lisp-mode/internal::ensure-repl-buffer-exist)))
          (request (make-local-request :connection connection :id (or request-id (new-request-id))
-                   :source origin :destination destination :tick source-tick
+                   :source origin :destination destination :tick source-tick :region region
                    :callback continuation :kind kind :finalizer finalizer)))
     (handler-case
         (progn
@@ -154,7 +221,8 @@
                           'cancel-macroexpand-buffer-request))
           (unless (and (lem:bufferp origin) (not (lem:deleted-buffer-p origin)))
             (error "The Lisp request source buffer was deleted."))
-          (check-type source-tick (integer 0 *))
+          (check-type source-tick integer)
+          (when region (check-type region local-region))
           ;; Include completed requests whose terminal editor event is pending.
           ;; Establish query ownership first so rejection is displayed there.
           (when (>= (length (connection-requests connection)) 32)
@@ -164,6 +232,13 @@
                 (miricl-ide-services:submit
                  (connection-session connection) operation source
                  :package (or package (connection-package connection))
+                 :source-name (if region (local-region-name region)
+                                  (format nil "<~A-~D>" (if (eq kind :listener) "listener" "request")
+                                          (local-request-id request)))
+                 :revision (and region (local-region-revision region))
+                 :start (if region (local-region-start region) 0)
+                 :line (if region (local-region-line region) 1)
+                 :column (if region (local-region-column region) 1)
                  :history-p (eq kind :listener)
                  :callback (lambda (result) (enqueue-result request result))))
           (local-request-id request))
@@ -185,7 +260,7 @@
   (loop for tail = form then (cdr tail) for size from 0 to 16
         when (null tail) return size unless (consp tail) return nil finally (return nil)))
 (defun submit-local-form (connection form &key continuation package request-id destination finalizer
-                         source-buffer source-tick)
+                         source-buffer source-tick region)
   (unless (and (bounded-form-size form) (symbolp (first form)))
     (lem:editor-error "Malformed local Lisp service form."))
   (let ((operator (first form)) (arguments (rest form)))
@@ -210,7 +285,7 @@
        (submit-local-source connection :macroexpand-1 (first arguments) :kind :macroexpand-1
                            :continuation continuation :package package :request-id request-id
                            :destination destination :finalizer finalizer
-                           :source-buffer source-buffer :source-tick source-tick))
+                           :source-buffer source-buffer :source-tick source-tick :region region))
       ((eq operator 'micros:compile-file-for-emacs)
        (unsupported-operation "file compilation; use compile-region or compile-defun"))
       ((eq operator 'micros:list-all-package-names)
@@ -229,6 +304,19 @@
       (t (unsupported-operation (format nil "~S" operator))))))
 
 (in-package #:lem-lisp-mode/internal)
+(defun local-submit-region (start end operation &optional (source (points-to-string start end)))
+  (let* ((connection (ensure-local-connection))
+         (buffer (point-buffer start)) (tick (buffer-modified-tick buffer))
+         (region (lem-lisp-mode/connection::region-at start))
+         (compile-p (eq operation :compile-and-load)))
+    (when compile-p (run-hooks (variable-value 'before-compile-functions) start end))
+    (submit-local-source
+     connection operation source :kind (if compile-p :compile :eval) :package (current-package)
+     :source-buffer buffer :source-tick tick :region region
+     :continuation (lambda (outcome)
+                     (cond ((eq :abort (first outcome)) (display-message "~A" (second outcome)))
+                           (compile-p (compilation-finished (second outcome)))
+                           (t (display-message "~A" (second outcome))))))))
 (defun local-macroexpand-1 (expander)
   (unless (eq expander 'micros:swank-macroexpand-1)
     (unsupported-operation "full, recursive or lexical macroexpansion"))
@@ -237,6 +325,9 @@
          (origin (current-buffer)) (tick (buffer-modified-tick origin))
          (name (lem-lisp-mode/connection::query-text-prefix (buffer-name origin) 256))
          (source (form-string-at-point)) (package (copy-seq (current-package)))
+         (region (with-point ((point (current-point)))
+                   (skip-chars-backward point #'syntax-symbol-char-p)
+                   (lem-lisp-mode/connection::region-at point)))
          (buffer (make-buffer (unique-buffer-name "*lisp-macroexpand*")))
          (spinner nil) (handed-off nil) (finalized nil))
     (labels ((finish ()
@@ -259,7 +350,7 @@
                                                   :loading-message "Expanding once..."))
              (lem-lisp-mode/connection:submit-local-form
               connection (list expander source) :package package :destination buffer :finalizer #'finish
-              :source-buffer origin :source-tick tick)
+              :source-buffer origin :source-tick tick :region region)
              ;; Use LEM's actual typeout window once, on the command thread.
              ;; Completion only updates its owned buffer, never steals later focus
              ;; or recreates a dismissed/deleted window or buffer.
@@ -345,6 +436,7 @@
   (let* ((connection (lem-lisp-mode/connection:ensure-local-connection))
          (buffer (point-buffer start)) (tick (buffer-modified-tick buffer))
          (source (points-to-string start end)) (package (lem-lisp-mode/internal:current-package))
+         (region (lem-lisp-mode/connection::region-at start))
          (spinner (lem/loading-spinner:start-loading-spinner :region :start start :end end))
          (handed-off nil) (finalized nil))
     (labels ((finish ()
@@ -356,16 +448,17 @@
              (setf (spinner-eval-request-id spinner)
                    (lem-lisp-mode/connection:submit-local-source
                     connection :eval source :kind :pretty :package package
+                    :source-buffer buffer :source-tick tick
+                    :region region
                     :continuation
                     (lambda (outcome)
                       (when (and (not finalized)
-                                 (lem-lisp-mode/connection::live-buffer-p buffer)
-                                 (= tick (buffer-modified-tick buffer)))
+                                 (lem-lisp-mode/connection::current-region-p buffer region tick))
                         (lem/loading-spinner:with-line-spinner-points (a b spinner)
                           (if (eq :ok (first outcome))
                               (display-evaluated-message a b (getf (second outcome) :value)
                                                         :id (getf (second outcome) :id))
-                              (display-evaluated-message a b (second outcome) :is-error t)))))
+                              (display-message "~A" (second outcome))))))
                     :finalizer #'finish))
              (setf handed-off t))
         (unless handed-off (finish))))))

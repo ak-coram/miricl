@@ -519,6 +519,10 @@ complete image sizes and JavaScript adapter growth separately.
 
 # Documentation
 
+Spell the project names `miricl` and `miriclj` in lowercase. At the start of
+a sentence, `Miricl` and `Miriclj` are also fine. Preserve the exact case of
+code identifiers and quoted output.
+
 Prefer Org files (`.org`) over Markdown for project documentation, plans,
 and successor prompts.
 

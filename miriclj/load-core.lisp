@@ -39,11 +39,23 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
           (roots nil))
       (progv (mapcar #'file-symbol '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-COLLECT-OBJECT-REFERENCES"))
              (list records (make-hash-table :test 'eq) nil)
-        (flet ((emit (initializer)
-                 (push (funcall dump initializer) roots)
+        (labels ((emit (initializer &optional serialized)
+                 (push (funcall dump (or serialized initializer)) roots)
                  ;; Subsequent forms see namespace changes, declarations and
                  ;; macro definitions exactly as they do during an interactive LOAD.
-                 (funcall execute initializer)))
+                 (funcall execute initializer))
+                 (compile-source-form (original expanded)
+                   (let ((debug (if (eq *debug-region* :namespace)
+                                    (namespace-option original "miriclj/debug") *debug-region*)))
+                     (multiple-value-bind (wire declarations) (form-payload original expanded debug)
+                       (when declarations
+                         (emit (funcall initializer-for `(mapc #'intern-var ',declarations))))
+                       ;; Execute the annotated wire while each reader
+                       ;; is live. Only explicit retention goes on disk.
+                       (let ((*diagnostic-phase* :execution))
+                         (emit (vector :hir wire)
+                               (unless *building-core-library*
+                                 (vector :hir (miricl-compiler::strip-transient-locations wire)))))))))
           ;; Lowering normally installs primitive Vars on first name resolution.
           ;; A runtime loading precompiled code goes straight to the Var reads.
           (when *building-core-library*
@@ -60,18 +72,15 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
                      (install-var "miriclj.internal" "assertion-failed" #'assertion-failed)
                      (install-var "miriclj.internal" "with-decimal-context" #'with-decimal-context)))))
           (dolist (source sources)
-            (with-open-file (stream source)
-              (let* ((text (make-string (file-length stream)))
-                     (end (read-sequence text stream))
-                     (reader (make-source-reader (subseq text 0 end) (namestring source))))
+            (let ((reader (make-source-reader "" (namestring source)))
+                  (*debug-region* :namespace) (*native-disassembly* :namespace))
+              (with-clojure-diagnostics (reader :compile-file)
+                (let ((*diagnostic-phase* :read-source))
+                  (with-open-file (stream source)
+                    (let ((text (make-string (file-length stream))))
+                      (setf (source-reader-text reader) (subseq text 0 (read-sequence text stream))))))
                 (loop for form = (read-form reader) while form do
-                  (process-top-level form
-                    (lambda (original expanded)
-                      (multiple-value-bind (wire declarations) (form-payload original expanded nil)
-                        (when declarations
-                          (emit (funcall initializer-for
-                                  `(mapc #'intern-var ',declarations))))
-                        (emit (vector :hir wire)))))))))
+                  (process-top-level form #'compile-source-form)))))
           (miricl-compiler::write-compact-file portable (nreverse roots) (coerce records 'simple-vector))))))
   (values (pathname portable) (when native (miricl-compiler:compile-native-bundle portable native))))
 

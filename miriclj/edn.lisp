@@ -156,7 +156,7 @@
       (skip-space r)
       (unless (eql (take-source r) #\{) (reader-issue r :reader "Namespaced map requires a map"))
       (let ((items (read-delimited r #\})))
-        (when (oddp (length items)) (reader-issue r :reader "Map literal requires an even number of forms"))
+        (check-map-entries r items)
         (loop for pair on items by #'cddr for k = (car pair)
               when (member (form-kind k) '(:symbol :keyword :literal)) do
           (let ((id (quoted-value k)))

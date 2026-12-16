@@ -37,6 +37,7 @@ let cli = (await read('repl.mjs')).replace(/^#!.*\n/, '').replace(/^import .*;\n
   .replace("const {TerminalDebugger} = await import('./terminal-debugger.mjs');", '')
   .replace('node scripts/repl.mjs', 'node miricl.js');
 const terminalSupport = await localModule('host-filesystem.mjs', 'HostFilesystem') +
+  await localModule('repl-diagnostics.mjs', 'diagnosticUI') +
   await localModule('terminal-debugger.mjs', 'TerminalDebugger') +
   await localModule('miricl-loader.mjs', 'loadMiricl, getMiriclAdapter, extractComponentCore') +
   await localModule('repl-bridge.mjs', 'startReplBridge, replCompilerImage') +

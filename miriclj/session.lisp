@@ -1,8 +1,13 @@
 (in-package :miriclj)
 
+(js:define-import take-repl-input ("miriclj" "input") () :string)
 (js:define-import publish-repl-value ("miriclj" "value") (:string) :void)
 (js:define-import publish-repl-namespace ("miriclj" "namespace") (:string) :void)
 (js:define-import publish-function-lookup ("miriclj" "lookup") (:value) :void)
+(js:define-import pending-line ("miriclj" "pending") () :string)
+(js:define-import publish-pending-line ("miriclj" "savePending") (:string) :void)
+(js:define-import previous-trace ("miriclj" "trace") (:boolean) :string)
+(js:define-import publish-trace ("miriclj" "saveTrace") (:string :string) :void)
 
 (defun lookup-clojure-function (name)
   ;; Wrap the Var so installed listeners follow subsequent definitions.
@@ -16,6 +21,8 @@
           (t js:+null+))))
 
 (defun initialize-session ()
+  (setf *terminal-trace-reader* #'previous-trace *terminal-trace-writer* #'publish-trace)
+  (reset-terminal-input)
   (publish-repl-namespace *current-namespace*)
   (publish-function-lookup (js:callback #'lookup-clojure-function))
   (values))
@@ -29,16 +36,16 @@
 (defun eval-debug-expression (source locals)
   ;; Pass the stopped thread's objects directly. Reading their printed previews
   ;; would lose identity and cannot reproduce closures, atoms or lazy sequences.
-  (let* ((reader (make-source-reader source "<debugger>"))
-         (form (read-form reader))
-         (*evaluation-mode* :hir))
-    (unless (and form (null (read-form reader)))
-      (raise-clj :reader "Expected one Clojure expression"))
-    (multiple-value-bind (wire declarations) (form-payload form nil nil (mapcar #'car locals))
-      (let ((function (miricl-compiler:load-hir-code wire)))
-        (mapc #'intern-var declarations)
-        (if locals (funcall function (map 'vector #'cdr locals))
-            (funcall function))))))
+  (let ((reader (make-source-reader source "<debugger>")) (*evaluation-mode* :hir))
+    (with-clojure-diagnostics (reader :debugger-eval)
+      (let ((*diagnostic-form* (read-form reader)))
+        (unless (and *diagnostic-form* (null (read-form reader)))
+          (reader-issue reader :reader "Expected one Clojure expression"))
+        (multiple-value-bind (wire declarations) (form-payload *diagnostic-form* nil nil (mapcar #'car locals))
+          (let ((function (miricl-compiler:load-hir-code wire)))
+            (mapc #'intern-var declarations)
+            (if locals (funcall function (map 'vector #'cdr locals))
+                (funcall function))))))))
 
 (defun clojure-frame-command (operation frame source)
   (let* ((site (miricl-debugger:frame-form frame))
@@ -48,12 +55,9 @@
                    (miricl-debugger:frame-locals frame))))
     (ecase operation
       (:describe
-       (let ((name (miricl-debugger:frame-name frame)))
-         (values (qualified-name *current-namespace*
-                   (if (and name (symbolp name)) (symbol-name name) "<fn>"))
-                 (third site)
-                 (mapcar (lambda (pair) (cons (symbol-name (car pair)) (debug-value-text (cdr pair)))) locals)
-                 "clojure")))
+       (values (fourth site) (third site)
+               (mapcar (lambda (pair) (cons (symbol-name (car pair)) (debug-value-text (cdr pair)))) locals)
+               "clojure"))
       (:eval (list (debug-value-text (eval-debug-expression source locals) t)))
       (:restart
        (let ((arguments (eval-debug-expression source locals)))
@@ -65,25 +69,36 @@
   (let ((site (miricl-debugger:frame-form frame)))
     (when (and (consp site) (eq (car site) 'debug-site)
                (consp (cdr site)) (stringp (second site))
-               (consp (cddr site)) (stringp (third site)) (null (cdddr site)))
+               (consp (cddr site)) (stringp (third site))
+               (consp (cdddr site)) (stringp (fourth site)) (null (cddddr site)))
       #'clojure-frame-command)))
 
 (setf miricl-debugger::*frame-frontend* #'clojure-frame-frontend)
 
-(defun submit-repl-source (source mode file step)
+(defun submit-repl-source (mode file step revision start line column)
   (declare (optimize (debug 3)))
   (unwind-protect
        (progn
          (when step (miricl-debugger:set-breakpoint 'submission))
          (restart-case
-             (publish-repl-value (pr-value (eval-source source :mode mode :file file)))
+             (publish-repl-value (eval-source (take-repl-input) :mode mode :file file :print-result t
+                                              :revision revision :start start :line line :column column))
            (abort () :report "Return to the Clojure REPL." nil)))
     (when step (miricl-debugger:remove-breakpoint 'submission))
     (publish-repl-namespace *current-namespace*))
   (values))
 
-(defun submit-repl-line (line first)
-  (when first (reset-terminal-input))
-  (wasi-repl-line line 1048576)
-  (publish-repl-namespace *current-namespace*)
+(defun submit-repl-line (operation)
+  ;; An incomplete submission is live input for this terminal. Keep it
+  ;; available to the next line without rooting it in a saved image.
+  (let ((*wasi-pending* (if (member operation '(:start :first)) "" (pending-line))))
+    (unwind-protect
+         (ecase operation
+           (:start (wasi-repl-start))
+           (:end (wasi-repl-eof))
+           ((:first :line)
+            (when (eq operation :first) (reset-terminal-input))
+            (wasi-repl-line (take-repl-input) 1048576)))
+      (publish-pending-line *wasi-pending*)
+      (publish-repl-namespace *current-namespace*)))
   (values))

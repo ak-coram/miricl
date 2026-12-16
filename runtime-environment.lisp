@@ -152,7 +152,7 @@
                       ,(wat-fail-when #@(i32.ne (call $vector-length (local.get $cell)) (i32.const 2)) :malformed-form)
                       (local.set $state (call $cell-header-state (array.get $vector (local.get $cell) (i32.const 0))))
                       (if (i32.eq (local.get $state) (i32.const 2))
-                        (then (return (call $evaluate-in-environment (call $macroexpand-1 (local.get $name) (local.get $env)) (local.get $env)))))
+                        (then (return_call $diagnostic-symbol-read (local.get $name) (local.get $env))))
                       ,(wat-fail-when #@(local.get $state) :unbound-variable)
                       (return (array.get $vector (local.get $cell) (i32.const 1)))))
             (local.set $value (call $symbol-value (local.get $name)))
@@ -162,7 +162,7 @@
     ;; FIND already proved no lexical binding, without running a callback or
     ;; checkpoint. Probe only global symbol macros; expansion still sees ENV.
     (then (if (i32.eqz (ref.is_null (call $symbol-macro-binding (local.get $name) (ref.null eq))))
-      (then (return (call $evaluate-in-environment (call $macroexpand-1 (local.get $name) (local.get $env)) (local.get $env)))))))
+      (then (return_call $diagnostic-symbol-read (local.get $name) (local.get $env))))))
   #@(call $symbol-value (local.get $name)))
 
 (define-runtime-function $assign

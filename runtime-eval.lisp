@@ -32,8 +32,8 @@
     ;; No work remains after the final body form. Keep the evaluator's
     ;; dispatch frames off the native stack; the caller still owns unwinding.
     (if (ref.is_null (call $cdr (local.get $body)))
-      (then (return_call $eval (call $car (local.get $body)) (local.get $env))))
-    (local.set $value (call $eval (call $car (local.get $body)) (local.get $env)))
+      (then (return_call $eval-cell (local.get $body) (local.get $env))))
+    (local.set $value (call $eval-cell (local.get $body) (local.get $env)))
     (local.set $body (call $cdr (local.get $body))) (br $next)))
   #@(local.get $value))
 
@@ -41,7 +41,7 @@
     (($args :nullable-object) ($env :nullable-object))
     (:nullable-object)
   #@(if (result (ref null eq)) (ref.is_null (local.get $args)) (then (ref.null eq))
-      (else (call $cons (call $eval (call $car (local.get $args)) (local.get $env))
+      (else (call $cons (call $eval-cell (local.get $args) (local.get $env))
                         (call $eval-list (call $cdr (local.get $args)) (local.get $env))))))
 
 (define-runtime-function $eval-small-values
@@ -85,7 +85,7 @@
     (block $done (loop $next
       (br_if $done (ref.is_null (local.get $scan)))
       (br_if $invalid (i32.ne (call $tag (local.get $scan)) (i32.const 7)))
-      (local.set $cell (call $cons (call $eval (call $car (local.get $scan)) (local.get $env)) (ref.null eq)))
+      (local.set $cell (call $cons (call $eval-cell (local.get $scan) (local.get $env)) (ref.null eq)))
       (if (ref.is_null (local.get $tail)) (then (local.set $head (local.get $cell)))
         (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $tail)) (local.get $cell))))
       (local.set $tail (local.get $cell))
@@ -111,12 +111,12 @@
   #@(local.set $scan (local.get $forms))
   #@(if (i32.eqz (ref.is_null (local.get $scan)))
     (then
-      (local.set $a (call $eval (call $car (local.get $scan)) (local.get $env)))
+      (local.set $a (call $eval-cell (local.get $scan) (local.get $env)))
       (local.set $scan (call $cdr (local.get $scan)))
       (local.set $count (i32.const 1))
       (if (i32.eqz (ref.is_null (local.get $scan)))
         (then
-          (local.set $b (call $eval (call $car (local.get $scan)) (local.get $env)))
+          (local.set $b (call $eval-cell (local.get $scan) (local.get $env)))
           (local.set $scan (call $cdr (local.get $scan)))
           (local.set $count (i32.const 2))
           (if (i32.eqz (ref.is_null (local.get $scan)))
@@ -425,6 +425,14 @@
     (wat-fragment #@(return_call $eval1 (local.get $form) (local.get $env) (local.get $id))))
   (wat-dynamic-call #@(call $eval1 (local.get $form) (local.get $env) (local.get $id))))
 
+;; A macro result can reach the source evaluator without going through
+;; the compiler input checker. The operands here describe syntax, not an
+;; evaluated argument list. Keep the original error code on rejection.
+(defun wat-form-arity (rule min &optional (max min))
+  (wat-fail-when #@(i32.gt_u
+    (i32.sub (local.tee $index (call $length (local.get $args))) (i32.const ,min))
+    (i32.const ,(- max min))) :wrong-arity rule #@(call $int (local.get $index))))
+
 (define-runtime-function $eval1
     (($form :nullable-object) ($env :nullable-object) ($id i32))
     (:nullable-object)
@@ -450,16 +458,16 @@
   ;; its checked arity, operand order, checkpoints and final-value tail call.
   (wat-symbol-case #@(local.get $id)
     (quote
-      (wat-arity 1)
+      (wat-form-arity :quote-form 1)
       #@(return (call $car (local.get $args))))
     (if
-      (wat-arity 2 3)
-      #@(local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+      (wat-form-arity :if-form 2 3)
+      #@(local.set $value (call $eval-cell (local.get $args) (local.get $env)))
       #@(local.set $args (call $cdr (local.get $args)))
       #@(if (ref.is_null (local.get $value)) (then (local.set $args (call $cdr (local.get $args)))))
-      #@(return_call $eval (call $car (local.get $args)) (local.get $env)))
+      #@(return_call $eval-cell (local.get $args) (local.get $env)))
     (function
-      (wat-arity 1)
+      (wat-form-arity :function-form 1)
       #@(local.set $name (call $car (local.get $args)))
       #@(if (call $symbolp (local.get $name))
         (then (local.set $value (call $lexical-function (local.get $name) (local.get $env)))
@@ -471,7 +479,8 @@
             (if (i32.eq (call $tag (local.get $value)) (i32.const 32))
               (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $value))))))
             (return (call $fdefinition (local.get $name)))))
-      (wat-fail-when #@(i32.ne (call $id (call $car (local.get $name))) (i32.const ,(runtime-symbol-id 'lambda))) :malformed-form)
+      (wat-fail-when #@(i32.ne (call $operator (local.get $name)) (i32.const ,(runtime-symbol-id 'lambda)))
+                     :malformed-form :function-name #@(local.get $name))
       #@(local.set $args (call $cdr (local.get $name)))
       #@(return (call $closure (call $car (local.get $args))
                           (call $cdr (local.get $args)) (local.get $env)))))
@@ -480,7 +489,7 @@
         (block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
           (if (ref.is_null (call $cdr (local.get $args)))
             (then (return_call $eval (call $car (local.get $args)) (local.get $env))))
-          (local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+          (local.set $value (call $eval-cell (local.get $args) (local.get $env)))
           (local.set $args (call $cdr (local.get $args))) (br $next))) (return (local.get $value))))
   #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'quasiquote)))
     (then ,(wat-arity 1)
@@ -534,7 +543,8 @@
                   (i32.and (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'multiple-value-list)))
                     (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'nth-value)))))))))
         (then (local.set $value (call $macroexpand-1 (local.get $form) (local.get $env)))
-          (return_call $eval (local.get $value) (local.get $env))))))
+          (return_call $diagnostic-run (global.get $diagnostic-expansion)
+            (local.get $value) (local.get $env) (i32.const 1))))))
   ;; Public condition macros expand to one internal special form. This keeps
   ;; their lexical environment and the native unwind/restart implementation.
   #@(if (if (result i32) (array.len (global.get $clos-library-symbols))
@@ -558,7 +568,7 @@
   #@(if (ref.eq (local.get $name) ,(loop-library-reference '%%while))
       (then
         (block $done (loop $next
-          (br_if $done (ref.is_null (call $eval (call $car (local.get $args)) (local.get $env))))
+          (br_if $done (ref.is_null (call $eval-cell (local.get $args) (local.get $env))))
           (drop (call $body (call $cdr (local.get $args)) (local.get $env) (local.get $env)))
           (br $next)))
         (call $clear-values) (return (ref.null eq))))
@@ -597,12 +607,12 @@
       #@(return (call $active-package)))
     (multiple-value-call
       (wat-arity 1 2147483647)
-      #@(local.set $name (call $eval (call $car (local.get $args)) (local.get $env)))
+      #@(local.set $name (call $eval-cell (local.get $args) (local.get $env)))
       #@(local.set $bindings (ref.null eq))
       #@(local.set $binding (ref.null eq))
       #@(local.set $args (call $cdr (local.get $args)))
       (wat-list-loop ($args)
-        #@(local.set $params (call $value-list (call $eval (call $car (local.get $args)) (local.get $env))))
+        #@(local.set $params (call $value-list (call $eval-cell (local.get $args) (local.get $env))))
         #@(if (i32.eqz (ref.is_null (local.get $params)))
           (then
             (if (ref.is_null (local.get $binding)) (then (local.set $bindings (local.get $params)))
@@ -615,18 +625,18 @@
       #@(return (call $apply-mode (local.get $name) (local.get $bindings) (call $source-ieee-mode (local.get $env)))))
     (multiple-value-prog1
       (wat-arity 1 2147483647)
-      #@(local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+      #@(local.set $value (call $eval-cell (local.get $args) (local.get $env)))
       #@(call $capture-values)
       #@(local.set $values-count) #@(local.set $params)
       #@(local.set $tertiary) #@(local.set $secondary)
       #@(local.set $args (call $cdr (local.get $args)))
-      (wat-list-loop ($args) #@(drop (call $eval (call $car (local.get $args)) (local.get $env))))
+      (wat-list-loop ($args) #@(drop (call $eval-cell (local.get $args) (local.get $env))))
       #@(call $restore-values (local.get $secondary) (local.get $tertiary)
         (local.get $params) (local.get $values-count))
       #@(return (local.get $value)))
     (multiple-value-list
       (wat-arity 1)
-      #@(local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+      #@(local.set $value (call $eval-cell (local.get $args) (local.get $env)))
       #@(local.set $value (call $value-list (local.get $value)))
       #@(call $clear-values)
       #@(return (local.get $value)))
@@ -651,7 +661,7 @@
       #@(return (call $body (call $cdr (call $cdr (local.get $args))) (local.get $new-env) (local.get $env))))
     (nth-value
       (wat-arity 2)
-      #@(local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+      #@(local.set $value (call $eval-cell (local.get $args) (local.get $env)))
       #@(local.set $id (call $natural-count (local.get $value)))
       #@(local.set $value (call $eval (call $car (call $cdr (local.get $args))) (local.get $env)))
       #@(call $capture-value-cursor)
@@ -695,7 +705,7 @@
               (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'or))))
       (then (local.set $value (call $bool (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'and)))))
             (block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
-              (local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+              (local.set $value (call $eval-cell (local.get $args) (local.get $env)))
               (local.set $args (call $cdr (local.get $args)))
               (br_if $done (ref.is_null (local.get $args)))
               (if (i32.eq (ref.is_null (local.get $value))
@@ -718,26 +728,28 @@
       #@(if (i32.and (i32.eqz (ref.is_null (local.get $args)))
                     (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'defparameter)))
                             (i32.eqz (call $boundp (local.get $name)))))
-          (then (drop (call $set-symbol-value (local.get $name) (call $eval (call $car (local.get $args)) (local.get $env))))))
+          (then (drop (call $set-symbol-value (local.get $name) (call $eval-cell (local.get $args) (local.get $env))))))
       #@(call $clear-values)
       #@(return (local.get $name)))
     (setf
       #@(call $clear-values)
       #@(block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
+        (local.set $params (local.get $args))
         (local.set $name (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
-        ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
-        (local.set $value (call $eval-setf (local.get $name) (call $car (local.get $args)) (local.get $env)))
+        ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity :setf-pair #@(local.get $name))
+        (local.set $value (call $diagnostic-place (local.get $params) (local.get $name) (call $car (local.get $args)) (local.get $env)))
         (local.set $args (call $cdr (local.get $args))) (br $next)))
       #@(return (local.get $value)))
     (setq
       #@(block $done (loop $next
               (br_if $done (ref.is_null (local.get $args)))
+              (local.set $params (local.get $args))
               (local.set $name (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))
-              ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
+              ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity :setq-pair #@(local.get $name))
               (if (ref.is_null (call $symbol-macro-binding (local.get $name) (local.get $env)))
-                (then (local.set $value (call $eval (call $car (local.get $args)) (local.get $env)))
+                (then (local.set $value (call $eval-cell (local.get $args) (local.get $env)))
                   (call $assign (local.get $env) (local.get $name) (local.get $value)))
-                (else (local.set $value (call $eval-setf (local.get $name) (call $car (local.get $args)) (local.get $env)))))
+                (else (local.set $value (call $diagnostic-place (local.get $params) (local.get $name) (call $car (local.get $args)) (local.get $env)))))
               (local.set $args (call $cdr (local.get $args))) (br $next)))
       #@(call $clear-values)
       #@(return (local.get $value)))
@@ -756,7 +768,7 @@
       #@(drop (call $set-fdefinition (local.get $name) (local.get $value)))
       #@(return (local.get $name)))
     (the
-      (wat-arity 2)
+      (wat-form-arity :the-form 2)
       #@(local.set $value (call $eval (call $car (call $cdr (local.get $args))) (local.get $env)))
       #@(call $check-value-types (local.get $value) (call $car (local.get $args)))
       #@(return (local.get $value)))
@@ -770,7 +782,8 @@
     (locally
       #@(return (call $body (local.get $args) (local.get $env) (local.get $env)))))
   #@(if (i32.eq (call $tag (local.get $name)) (i32.const 7))
-      (then ,(wat-fail-when #@(i32.ne (call $id (call $car (local.get $name))) (i32.const ,(runtime-symbol-id 'lambda))) :malformed-form)
+      (then ,(wat-fail-when #@(i32.ne (call $id (call $car (local.get $name))) (i32.const ,(runtime-symbol-id 'lambda)))
+                           :malformed-form :operator-name #@(local.get $name))
             (local.set $params (call $cdr (local.get $name)))
             (local.set $name (call $closure (call $car (local.get $params))
                                          (call $cdr (local.get $params)) (local.get $env)))))
@@ -836,7 +849,7 @@
            ($binding :nullable-object) ($id i32))
   #@(if (call $symbolp (local.get $place))
       (then (if (i32.eqz (ref.is_null (call $symbol-macro-binding (local.get $place) (local.get $env))))
-              (then (return (call $eval-setf (call $macroexpand-1 (local.get $place) (local.get $env))
+              (then (return (call $diagnostic-place (ref.null eq) (call $macroexpand-1 (local.get $place) (local.get $env))
                 (local.get $form) (local.get $env)))))
             (local.set $value (call $eval (local.get $form) (local.get $env)))
             (call $assign (local.get $env) (local.get $place) (local.get $value))

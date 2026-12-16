@@ -1,4 +1,4 @@
-// Test the real shared UI for all four apps with a worker protocol fixture.
+// Test the real shared UI with a worker protocol fixture.
 // Native compiler and application semantics are covered by their browser suites.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -18,6 +18,28 @@ const fixtureWorker = `
     if (data.type === 'evaluate') {
       if (data.source === 'set 42') value = 42;
       if (data.source === 'ask') {postMessage({type:'prompt', question:'A sign?'}); return;}
+      if (data.source === 'background' && data.revision !== undefined) {
+        postMessage({type:'thread-error', output:'worker output', diagnostic:{
+          severity:'error', phase:'eval', kind:'thread', message:'Worker failed'}});
+        postMessage({type:'result', output:'Main finished', milliseconds:1});
+        return;
+      }
+      if (data.source === '(' && data.revision !== undefined) {
+        postMessage({type:'result', failed:true, incomplete:true, milliseconds:1,
+          pending:{severity:'note', phase:'read', kind:'incomplete', message:'Unfinished list',
+            primary:{source:data.file, revision:data.revision, line:1, column:1, start:0, end:1}}});
+        return;
+      }
+      if (data.source === 'error' && data.revision !== undefined) {
+        const primary = {source:data.file, revision:data.revision, line:data.line, column:data.column,
+          start:data.start, end:data.start + 5, excerptStart:data.start, excerpt:data.source};
+        const message = '<img src=x onerror="globalThis.injected=true">';
+        postMessage({type:'error', message, output:'before\\nwarning output\\nafter\\n',
+          warnings:[{severity:'warning', phase:'read', kind:'notice', primary, message:'warning output'}],
+          diagnostic:{severity:'error', phase:'eval', kind:'value', message, primary,
+            frames:[{id:7, name:'invoice', site:primary}]}});
+        return;
+      }
       postMessage({type:'result', output:data.source === 'get' ? String(value) : data.source,
         failed:data.source === 'error', milliseconds:1});
     }
@@ -130,6 +152,19 @@ try {
     await run('ask', app === 'coalton' ? 'expression' : undefined);
     await run('get', app === 'coalton' ? 'lisp' : undefined);
     await run('error');
+    if (app === 'lisp') {
+      const last = '#history li:last-child';
+      assert.equal(await js(`document.querySelector('${last} .diagnostic mark').textContent`), 'error');
+      assert.equal(await js(`!!document.querySelector('${last} img')`), false, 'Reports use text nodes.');
+      assert.match(await js(`document.querySelector('${last} pre:not(.input)').textContent`),
+        /before\nwarning output\nafter/u);
+      assert.match(await js(`document.querySelector('${last} .diagnostic-warning').textContent`), /warning output/u);
+      assert.match(await js(`document.querySelector('${last} .diagnostic-details').textContent`), /7: invoice/u);
+      await js(`document.querySelector('${last} .diagnostic-link').click()`);
+      assert.equal(await js(`document.querySelector('#source').selectionEnd`), 'error'.length);
+      await js("document.querySelector('#source').dispatchEvent(new Event('input'))");
+      assert.equal(await js(`!!document.querySelector('${last} .diagnostic-link')`), false);
+    }
     await js(`document.querySelector('#session-name').value = ${JSON.stringify(name)};
       document.querySelector('#session-name').dispatchEvent(new Event('input'))`);
     const original = await js(`JSON.parse(localStorage.getItem(${JSON.stringify(key)})).sessions[0]`);
@@ -159,6 +194,11 @@ try {
     assert.equal(await js('document.querySelectorAll("#history li").length'), 4);
     assert.equal(await js('evaluations.length'), evaluationCount, 'Import must not execute shared inputs.');
     assert.equal(await js('!!globalThis.injected'), false);
+    if (app === 'lisp') {
+      assert.equal(await js('!!document.querySelector("#history .diagnostic-link")'), false,
+        'Reading a saved transcript cannot acquire navigation authority.');
+      assert.match(await js('document.querySelector("#history .diagnostic-details").textContent'), /invoice/u);
+    }
     assert.equal(await js('location.hash'), '');
     const imported = await js(`JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`);
     assert.equal(imported.sessions.length, 3);
@@ -226,6 +266,42 @@ try {
     await js('document.querySelector("#restart").click()');
     await waitFor('!document.querySelector("#evaluate").disabled');
     assert.equal(await js('workerStarts'), 2, 'Explicit Restart still replaces the VM.');
+    if (app === 'lisp') {
+      const prefix = '; 🙂\n\t🙂 ';
+      for (const edit of [false, true]) {
+        await js(`(() => {
+          const input = document.querySelector('#source');
+          input.value = ${JSON.stringify(prefix + 'error')};
+          input.setSelectionRange(${prefix.length}, input.value.length);
+          document.querySelector('#form').requestSubmit();
+          input.setSelectionRange(0, 0);
+          if (${edit}) {input.value = 'new text'; input.dispatchEvent(new Event('input'));}
+        })()`);
+        await waitFor('!document.querySelector("#evaluate").disabled');
+        const event = await js('evaluations.at(-1)');
+        assert.equal(event.line, 2);
+        assert.equal(event.column, 4);
+        assert.equal(event.start, [...prefix].length);
+        const location = '#history li:last-child .diagnostic-link';
+        assert.equal(await js(`!!document.querySelector('${location}')`), !edit);
+        if (!edit) {
+          await js(`document.querySelector('${location}').click()`);
+          assert.equal(await js('document.querySelector("#source").selectionStart'), prefix.length);
+        } else {
+          assert.equal(await js('document.querySelector("#source").value'), 'new text');
+          assert.equal(await js('document.querySelector("#source").selectionStart'),
+            await js('document.querySelector("#source").selectionEnd'));
+        }
+      }
+      await run('background');
+      assert.match(await js('document.querySelector("#history li:last-child").textContent'),
+        /worker output.*Worker failed.*Main finished/su, 'A child failure must not settle the active main input.');
+      await run('(');
+      assert.equal(await js('document.querySelector("#history li:last-child .notice.diagnostic mark").textContent'), '(');
+      await run('get');
+      assert.equal(await js('!!document.querySelector("#history li:last-child .diagnostic")'), false);
+    }
+    const beforeLarge = await js('evaluations.length');
     const large = {...newSession(), name: `${app} large notebook`, entries: [
       {source: '(print "λ🙂")\n'.repeat(4000), outputs: [{text: 'Large output 世界\n'.repeat(4000)}], state: 'complete'},
     ]};
@@ -233,7 +309,7 @@ try {
     await command('Page.navigate', {url:largeLink});
     await waitFor(`document.querySelector('#session-name').value === ${JSON.stringify(large.name)}`);
     assert.equal(await js('document.querySelector("#history .input").textContent'), large.entries[0].source);
-    assert.equal(await js('evaluations.length'), 0, 'Large compressed imports never execute input automatically.');
+    assert.equal(await js('evaluations.length'), beforeLarge, 'Large compressed imports never execute input automatically.');
     // Delay the first decode so a later navigation finishes first. Only the
     // newest request may change the session, even after the old stream resumes.
     await js(`globalThis.originalDecompressionStream = DecompressionStream;

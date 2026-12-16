@@ -204,7 +204,7 @@
   #@(local.set $source (ref.cast (ref $objects) (local.get $args)))
   #@(call $native-validate-packet (ref.as_non_null (local.get $source)))
   #@(local.set $count (array.len (local.get $source)))
-  (wat-fail-when #@(i32.lt_u (local.get $count) (i32.const 2)) :wrong-arity)
+  #@(call $arity-count (local.get $count) (i32.const 2) (i32.const 2147483647))
   #@(return_call $native-spread-list (local.get $source)
     (i32.sub (local.get $count) (i32.const 2))
     (array.get $objects (local.get $source) (i32.sub (local.get $count) (i32.const 1)))))
@@ -215,9 +215,8 @@
     (($source (ref null $objects)) ($prefix i32) ($tail :nullable-object)) (:nullable-object)
   (:locals ($tail-count i32) ($total i32))
   ;; Reuse the proper-list walk's count immediately, before any callback or
-  ;; checkpoint can mutate the public final spine. A cycle keeps the same
-  ;; CHECK-APPLY-LIST condition; dotted tails fail inside the checked walker.
-  #@(local.set $tail-count (call $checked-apply-count (local.get $tail)))
+  ;; checkpoint can mutate the public final spine.
+  #@(local.set $tail-count (call $checked-apply-tail (local.get $tail)))
   (wat-fail-when #@(i32.ge_u (local.get $tail-count) (i32.sub (i32.const 65536) (local.get $prefix))) :malformed-form)
   #@(local.set $total (i32.add (local.get $prefix) (local.get $tail-count)))
   #@(return_call $copy-apply-arguments
@@ -445,7 +444,7 @@
       ,(wat-apply-frame
         #@(block (result (ref null eq))
           (if (i32.and (local.get $mode) (i32.const 2))
-            (then (call $check-apply-list (local.get $args)))
+            (then (drop (call $checked-apply-tail (local.get $args))))
             (else (local.set $args (call $native-spread-list (ref.null $objects) (i32.const 0) (local.get $args)))))
           (call $native-apply-list-selected (local.get $name) (local.get $args)))
         '$outer)
@@ -471,7 +470,8 @@
     (i32.const 1)))
 
 (define-runtime-function $apply-source (($name :nullable-object) ($args :nullable-object)) (:nullable-object)
-  (:locals ($params :nullable-object) ($param :nullable-object) ($env :nullable-object) ($stop :nullable-object))
+  (:locals ($params :nullable-object) ($param :nullable-object) ($env :nullable-object) ($stop :nullable-object)
+           ($bound i32))
   #@(block (result (ref null eq))
         (local.set $params (struct.get $obj $a (ref.cast (ref $obj) (local.get $name))))
         ;; Successful binding checks names and allocates private cells without a
@@ -484,13 +484,18 @@
             (then
               (local.set $env (call $bind (local.get $env) (call $car (call $cdr (local.get $params))) (local.get $args)))
               (local.set $args (ref.null eq)) (br $done)))
-          ,(wat-fail-when #@(ref.is_null (local.get $args)) :wrong-arity)
+          (if (ref.is_null (local.get $args))
+            (then (drop (call $check-remaining-arity (local.get $params) (ref.null eq) (local.get $bound)))
+              ,(wat-fail :wrong-arity)))
           (local.set $env (call $bind (local.get $env) (local.get $param) (call $car (local.get $args))))
+          (local.set $bound (i32.add (local.get $bound) (i32.const 1)))
           ;; Each checked CAR above proved its current non-NIL cell. Successful
           ;; binding cannot callback or checkpoint before these same-cell reads.
           (local.set $args (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $args))))
           (local.set $params (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $params)))) (br $next)))
-        ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $args))) :wrong-arity)
+        (if (i32.eqz (ref.is_null (local.get $args)))
+          (then (call $arity-count (i32.add (local.get $bound) (call $checked-apply-count (local.get $args)))
+                  (local.get $bound) (local.get $bound))))
         (call $activate-bindings (local.get $env) (local.get $stop))
         (local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $name))))
         ;; Activation may checkpoint while resolving *PACKAGE*. Reload the
@@ -573,7 +578,8 @@
     (($op i32) ($count i32) ($value :nullable-object) ($ieee i32) ($args :nullable-object)) (:object)
   #@(if (i32.eqz (local.get $count))
     (then
-      ,(wat-fail-when #@(i32.and (local.get $op) (i32.const 1)) :wrong-arity)
+      (if (i32.and (local.get $op) (i32.const 1))
+        (then (call $arity-count (i32.const 0) (i32.const 1) (i32.const 2147483647))))
       (return (ref.i31 (i32.eq (local.get $op) (i32.const 2))))))
   #@(drop (call $number (local.get $value)))
   #@(if (i32.eq (local.get $op) (i32.const 1))
@@ -735,9 +741,18 @@
            ($packet (ref $objects)) ($bit-operation i32) ($bit-count i32)
            ($bit-index i32) ($bit-value :nullable-object) ($bit-word i64) ($bit-next i64))
   #@(if (call $symbolp (local.get $name))
-      (then (local.set $name (call $fdefinition (local.get $name)))))
+      (then (local.set $name (call $fdefinition (local.get $name)))
+        ;; Markers authenticate the actual callable, including a symbol
+        ;; designator that has been rebound since the frame was entered.
+        (if (global.get $backtrace-depth)
+          (then (if (i32.or (ref.test (ref $native-debug-function) (local.get $name))
+                            (i32.eq (call $value-n (local.get $name)) (i32.const 2147483641)))
+            (then (array.set $objects (global.get $backtrace-frames)
+              (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+              (local.get $name))))))))
   #@(if (i32.ne (call $tag (local.get $name)) (i32.const 8))
-      (then (global.set $undefined-name (local.get $name)) ,(wat-fail :undefined-function)))
+      (then (global.set $undefined-name (local.get $name))
+            ,(wat-fail :undefined-function :function-designator #@(local.get $name))))
   #@(if (ref.test (ref $native-function) (local.get $name))
     (then (return (call $native-checked-value
       (call_ref $native-entry (extern.convert_any (local.get $name)) (extern.convert_any (local.get $args))

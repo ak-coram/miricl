@@ -13,6 +13,10 @@
                             bundle-path source-path))
          (start-form "(miriclj::wasi-repl-start)")
          (line-prefix "(miriclj::wasi-repl-line \"")
+         ;; This private CL driver has no user-facing CL history. Advance
+         ;; CL:- and clear the transport in CL:+ before it shifts to CL:++.
+         ;; Only an incomplete Clojure form should keep the submitted text.
+         (clear-form "(progn (setq + nil) (values))")
          (eof-form "(miriclj::wasi-repl-eof)")
          (segments nil))
     (labels ((segment (bytes)
@@ -90,15 +94,15 @@
                    (if (i32.or (i32.eqz (local.get $eof))
                                (i32.gt_u (local.get $end) (i32.const ,(+ 16 (length line-prefix)))))
                      (then
-                       (if (i32.and (i32.eqz (local.get $eof))
-                             (i32.eq (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 13)))
-                         (then (local.set $end (i32.sub (local.get $end) (i32.const 1)))))
+                       ;; Keep the CR of CRLF for decoded source offsets.
+                       ;; The guest appends LF and counts the pair as one line.
                        ;; Append the closing quote and parenthesis. The source now
                        ;; runs from byte 16 through END + 1, inclusive.
                        (i32.store16 (local.get $end) (i32.const 0x2922))
                        (local.set $end (i32.sub (local.get $end) (i32.const 14)))
                        (memory.copy (i32.const 0) (i32.const 16) (local.get $end))
-                       (call $submit (local.get $end))))
+                       (call $submit (local.get $end))
+                       ,(call-guest clear-form)))
                    (br_if $lines (i32.eqz (local.get $eof))))
                  ,(call-guest eof-form))
                (func (export "start")

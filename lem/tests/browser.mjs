@@ -398,7 +398,29 @@ try {
       (result (miricl-ide-services:result session (miricl-ide-services::session-next-id session))))
     (and (eq :compile-and-load (miricl-ide-services:request-operation result))
       (getf (miricl-ide-services:request-compilation result) :loaded) t))`), 'T\n');
-  await queue('(lem:switch-to-buffer *browser-test-original-buffer*)');
+  stage='local-lisp-diagnostics';
+  await lisp(await fs.readFile(new URL('ide-navigation.lisp', import.meta.url), 'utf8'));
+  await queue('(browser-compile-bad-region)');
+  await wait(async () => await providerIdle() === 'T\n', 'Failing compilation did not settle');
+  await queue('(browser-check-note)');
+  assert.equal(await lisp('(and *browser-note-observation* (null (browser-note-overlays)))'), 'T\n',
+    'C-c C-n should reach the failing call and the next edit should remove its overlay');
+  await queue('(browser-start-late-region)');
+  await wait(async () => await lisp('*browser-note-started*') === 'T\n', 'Delayed region did not start');
+  await queue('(browser-edit-late-region)');
+  await lisp('(setq *browser-note-release* t)');
+  await wait(async () => await providerIdle() === 'T\n', 'Edited evaluation did not settle');
+  assert.equal(await lisp('(browser-late-note-delivered-p)'), 'T\n',
+    'Transcript survives a stale result without overlaying changed text');
+  await queue('(browser-eval-invoice-part t)');
+  await wait(async () => await providerIdle() === 'T\n', 'Debug 2 definition did not settle');
+  assert.equal(await lisp("(and (fboundp 'browser-invoice) t)"), 'T\n');
+  await queue('(browser-eval-invoice-part nil)');
+  await wait(async () => await providerIdle() === 'T\n', 'Debug 2 call did not settle');
+  assert.equal(await lisp('(browser-invoice-note-p)'), 'T\n',
+    'A later call can point back into the unchanged definition in the same buffer');
+  observations.push({regionDiagnosticNavigation:true,lateTranscriptWithoutOverlay:true,retainedLocation:true});
+  await queue('(lem:switch-to-buffer *browser-test-original-buffer*) (lem:delete-buffer *browser-note-buffer*)');
   await expectState('abc\ndA!λzptqv', 2, 9);
   observations.push({localListenerValuesOutputErrorRecovery:true,guestCompileRegionLoaded:true});
   stage='manual-macroexpand';

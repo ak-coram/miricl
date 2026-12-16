@@ -521,6 +521,7 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
 (defun kernel-direct-adapters ()
   ;; These operations exist only in the trusted host kernel linker.
   '((miricl-runtime:packet-length "native-packet-length" 1 "$native-packet-length-cl")
+    (miricl-runtime::validate-apply-tail "native-validate-apply-tail" 1 "$validate-apply-tail")
     (miricl-runtime:packet-ref "native-packet-ref" 2 "$native-packet-ref-cl")
     (miricl-runtime::copy-packed-segment-p "native-copy-packed-segment" 4 "$copy-packed-segment")
     (miricl-runtime::mapping-scalar-kind "native-mapping-scalar-kind" 3 "$mapping-scalar-kind")
@@ -894,7 +895,8 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
                  ((string= target "native-list2") (write-line "ref.null eq call $cons2" out))
                  ((string= target "native-function-reference") (write-line "call $kernel-function-reference" out))
                  ((string= target "native-environment") (write-line "ref.null eq" out))
-                 ((string= target "native-check-apply-list") (write-line "call $check-apply-list" out))
+                 ((string= target "native-check-apply-list") (write-line "call $checked-apply-tail drop" out))
+                 ((string= target "native-arity-count") (write-line "call $arity-count" out))
                  ((string= target "native-call")
                   (format out "local.set ~D local.set ~D drop local.get ~D local.get ~D call $apply call $value-list call $clear-values~%"
                     (1+ call-base) call-base call-base (1+ call-base)))
