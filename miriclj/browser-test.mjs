@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
 import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-bridge-fixture.mjs';
+import {examples} from './examples.mjs';
 
 const target = process.argv[2] ?? 'build/miriclj/site';
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'miriclj-chromium-'));
@@ -99,7 +100,17 @@ try {
   const content = id => js(byId(id) + '.textContent');
   const click = id => js(byId(id) + '.click()');
   const lastEntry = selector => js(`document.querySelector('#history li:last-child ${selector}')?.textContent`);
-  const selectExample = id => js(`document.querySelector('[data-example="${id}"]').click()`);
+  const selectExample = async id => {
+    const group = await js(`(() => {
+      const button = document.querySelector('[data-example="${id}"]');
+      const section = button.closest('details'), summary = section.querySelector('summary');
+      if (!section.open) summary.click();
+      if (!button.getClientRects().length) throw new Error('Example is still hidden');
+      button.click();
+      return summary.firstChild.textContent;
+    })()`);
+    assert.equal(group, examples.find(example => example.id === id).group);
+  };
   async function setSource(source) {
     await js(`${byId('source')}.value = ${JSON.stringify(source)}; ${byId('source')}.dispatchEvent(new Event('input'))`);
   }
@@ -128,6 +139,9 @@ try {
   console.log(`${product}, miriclj startup ${startupMilliseconds} ms`);
   assert.equal(await js(byId('source') + '.value'), '');
   assert.equal(await js("document.querySelector('#mode') === null"), true, 'Clojure uses a single evaluation action');
+  assert.deepEqual(new Set(await js("Array.from(document.querySelectorAll('[data-example]'), b => b.dataset.example)")),
+    new Set(examples.map(example => example.id)));
+  assert.equal(await js(`[...document.querySelectorAll('#examples details')].some(s => !s.open)`), true);
   await selectExample('ledger');
   const ledger = await js(byId('source') + '.value');
   assert.equal(await submit(), '[[100 72 27 37] [100 100 100 100]]');
@@ -185,6 +199,44 @@ try {
     await setSource(order.replace('quntity', 'quantity'));
     assert.equal(await lastEntry('.diagnostic button.diagnostic-link'), undefined);
     assert.equal(await submit(), '42', mode);
+    for (const [id, phase, mark, details, from, to, result] of [
+      ['delimiters', 'read-source', ')', /opener/u, 'rolls 6)', 'rolls 6]', '24'],
+      ['gate', 'compile-syntax-check', '(scan true)', /scan → check-pass[\s\S]*produced \(if true\)[\s\S]*invalid-result/u,
+        'valid?))', 'valid? :enter :wait))', ':enter'],
+      ['crossing', 'execution', '(throw (ex-info "Delivery delayed" {:parcel parcel} cause))',
+        /:parcel 104[\s\S]*caused by.*Bridge closed[\s\S]*:until "17:00"[\s\S]*user\/cross/u,
+        '104 :east', '104 :west', ':delivered'],
+      ['forecast', 'execution', '(js/JSON.parse feed)', /javascript[\s\S]*user\/forecast/iu,
+        '3.5 EUR', '3.5', '28.0'],
+    ]) {
+      await selectExample(id);
+      const source = await js(byId('source') + '.value');
+      await click('evaluate');
+      await until(`${byId('debugger')}.open || !${byId('evaluate')}.disabled`, true);
+      const stopped = await js(byId('debugger') + '.open');
+      const target = stopped ? '#debug-condition' : '#history li:last-child .error.diagnostic';
+      const problem = await js(`(() => {
+        const report = document.querySelector('${target}');
+        const stack = document.querySelector('${stopped ? '#debug-stack' : '#history li:last-child .diagnostic-details'}');
+        if (stack) stack.closest('details').open = true;
+        const input = document.querySelector('#source');
+        const selections = Array.from(report.querySelectorAll('.diagnostic-link'), link => {
+          link.click();
+          return input.value.slice(input.selectionStart, input.selectionEnd);
+        });
+        return {text: report.textContent, details: stack?.textContent,
+          mark: report.querySelector('mark')?.textContent, selections};
+      })()`);
+      assert.ok(problem.text.includes('examples/' + id + '.clj:') && problem.text.includes(phase), problem.text);
+      assert.equal(problem.mark, mark, problem.text);
+      assert.equal(problem.selections[0], mark, problem.text);
+      if (id === 'delimiters') assert.ok(problem.selections.includes('['));
+      assert.match(problem.text + '\n' + problem.details, details);
+      if (stopped) await abortToRepl();
+      await setSource(source.replace(from, to));
+      assert.equal(await lastEntry('.diagnostic button.diagnostic-link'), undefined);
+      assert.equal(await submit(), result, id + ' in ' + mode);
+    }
   }
   await js("window.history.replaceState(null, '', location.pathname)");
   await selectExample('invoice');

@@ -24,7 +24,9 @@
 (defun compile (name &optional (definition nil suppliedp))
   ;; Detection precedes any enclosing handler's decision to muffle the
   ;; warning. A note or a declined SIGNAL of a non-warning sets no flag.
+  (with-compilation-unit ()
   (let ((warnings nil) (failure nil)
+        (miricl-debugger::*analysis* (when miricl-debugger:*compiler-notes* (make-hash-table :test 'eq)))
         (miricl-debugger::*phase* :compile)
         (miricl-debugger::*operation* :compile)
         (miricl-debugger::*definition* name)
@@ -33,7 +35,7 @@
                               (setq warnings t)
                               (unless (typep condition 'style-warning) (setq failure t))))
                    (error (lambda (condition) (declare (ignore condition)) (setq warnings t failure t))))
-      (values (%compile-definition name definition suppliedp) warnings failure))))
+      (values (%compile-definition name definition suppliedp) warnings failure)))))
 
 (defun %compile-definition (name definition suppliedp)
   (when (and suppliedp (consp definition) (fboundp 'miricl-compiler::compiler-source-form))

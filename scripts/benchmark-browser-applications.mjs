@@ -325,9 +325,81 @@ async function checkInvoice({js, wait}, example, listing) {
   assert.match((await evaluate('(invoice 5)', false)).output, /(?:^|\n)11\s*$/u);
 }
 
+// Run the actual broken source first. A successful correction must also
+// invalidate the old links and leave the same session ready for more input.
+const exercises = {
+  receipt: {kind: 'type-error', marked: '"12"', message: /argument 3/iu,
+    edit: ['5 "12"', '5 12'], result: '42'},
+  bindings: {kind: 'compiler-input-error', marked: 'width', message: /first binding/iu,
+    edit: ['width 5', 'height 5'], result: '40'},
+  timetable: {kind: 'macro-error', marked: '(trip-minutes (1 20) (15))', message: /argument 2/iu,
+    edit: ['(15)', '(0 15)'], result: '95'},
+  seats: {kind: 'type-error', marked: '(aref seats 1 3)', message: /below 3 for axis 1/iu,
+    edit: ['seats 1 3', 'seats 1 2'], result: ':B3'},
+  stock: {warning: true, kind: 'warning', marked: '(reserve 10 8)', message: /Only 2 left/iu,
+    edit: ['10 8', '10 6'], result: '4'},
+  'compiler-notes': {edit: ['wieght', 'weight'], result: '(T NIL NIL)'},
+};
+
+async function checkExercise({js, wait}, example, exercise, measured) {
+  const {kind, marked, message, warning, edit, result} = exercise;
+  if (kind) {
+    const report = await js(`(() => {
+      const event = performanceResults.at(-1), input = document.querySelector('#source');
+      const record = ${warning ? 'event.warnings?.[0]' : 'event.diagnostic'};
+      const view = document.querySelector('#history li:last-child .${warning ? 'diagnostic-warning' : 'error.diagnostic'}');
+      if (view?.closest('details')) view.closest('details').open = true;
+      const selections = Array.from(view?.querySelectorAll('button.diagnostic-link') ?? [], link => {
+        link.click();
+        return input.selectionStart;
+      });
+      return {kind: record?.kind, source: record?.primary?.source, start: record?.primary?.start,
+        message: view?.textContent, marked: view?.querySelector('mark')?.textContent, selections};
+    })()`);
+    assert.equal(report.kind, kind, measured.output);
+    assert.equal(report.source, example.file);
+    assert.equal(report.marked, marked, report.message);
+    assert.equal(report.selections[0], report.start);
+    assert.match(report.message, message);
+    if (example.id === 'receipt') {
+      assert.equal(report.start, example.code.lastIndexOf(marked));
+      assert.match(measured.output, /Parcel 12/u);
+    }
+    if (example.id === 'bindings') {
+      assert.equal(report.start, example.code.indexOf('width 5'));
+      assert.ok(report.selections.includes(example.code.indexOf('width 8')));
+    }
+    if (warning) assert.match(measured.output, /(?:^|\n)2\s*(?:\n|$)/u);
+  } else {
+    assert.match(measured.output, /unresolved-reference[\s\S]*Did you mean WEIGHT/u);
+    assert.match(measured.output, /unused-variable/u);
+    assert.ok(measured.output.trimEnd().endsWith(result));
+  }
+  const corrected = example.code.replace(...edit);
+  assert.notEqual(corrected, example.code);
+  assert.equal(await js(`(() => {
+    const input = document.querySelector('#source');
+    input.value = ${quote(corrected)}; input.dispatchEvent(new Event('input'));
+    const stale = document.querySelector('#history li:last-child button.diagnostic-link');
+    globalThis.performanceResultCount = performanceResults.length;
+    globalThis.lastDebuggerStop = undefined;
+    document.querySelector('#form').requestSubmit();
+    return !!stale;
+  })()`), false, 'Editing must disable stale selections.');
+  await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', example.id + ' correction');
+  assert.equal(await js('!!lastDebuggerStop'), false);
+  const correctedEvent = await js('performanceResults.at(-1)');
+  assert.equal(correctedEvent.type, 'result');
+  assert.ok(correctedEvent.output.trimEnd().endsWith(result), correctedEvent.output);
+  assert.ok(!correctedEvent.warnings?.length && !correctedEvent.diagnostic);
+  assert.doesNotMatch(correctedEvent.output, /note \[/u);
+}
+
 async function workerExamples(application, {js, wait}) {
   const buttons = await js('Array.from(document.querySelectorAll("[data-example]"), b => ({id:b.dataset.example,title:b.textContent.trim()}))');
   if (!baseline) assert.deepEqual(new Set(buttons.map(button => button.id)), new Set(manifests[application.id].map(example => example.id)), 'Every provided example must be covered.');
+  if (!baseline && application.id === 'repl')
+    assert.ok(await js(`document.querySelector('#examples details:not([open])') !== null`));
   // Reference assets execute only in the browser sandbox. Their own manifest
   // supplies expectations when an example retains its ID but changes source.
   const expectations = baseline && application.id !== 'repl'
@@ -351,9 +423,18 @@ async function workerExamples(application, {js, wait}) {
       await js(`document.querySelector('[data-example="${example.id}"]').click(); document.querySelector('#source').value`) === example.code;
     const debuggerExample = application.id === 'repl' && example.id === 'debugger';
     const orderExample = application.id === 'repl' && example.id === 'diagnostics' && embeddedSourceMatches;
+    const exercise = application.id === 'repl' && embeddedSourceMatches && exercises[example.id];
+    const expectError = !!exercise?.kind && !exercise.warning;
     const timerExample = embeddedSourceMatches && application.id === 'repl' && example.id === 'timeout';
     await measureExample(application, example, async () => {
-      const workload = await js(`(() => {performanceWorkerError=null; document.querySelector('[data-example="${example.id}"]').click();
+      const workload = await js(`(() => {performanceWorkerError=null;
+        const button = document.querySelector('[data-example="${example.id}"]');
+        const section = button.closest('details');
+        if (section && !section.open) section.querySelector('summary').click();
+        if (!button.getClientRects().length) throw new Error('Example is hidden');
+        button.click();
+        globalThis.expectDiagnostic = ${expectError};
+        globalThis.lastDebuggerStop = undefined;
         const input={source:document.querySelector('#source').value,mode:document.querySelector('#mode')?.value ?? 'default'};
         globalThis.performanceExampleStart=performance.now();
         globalThis.performanceResultCount=performanceResults.length;
@@ -361,6 +442,10 @@ async function workerExamples(application, {js, wait}) {
         return input;})()`);
       if (!baseline) assert.equal(workload.source, example.code, `${example.id}: source differs from the current manifest.`);
       if (orderExample) await recoverOrder({js, wait}, true);
+      if (expectError) {
+        await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', example.id + ' diagnostic');
+        await js('if (lastDebuggerStop) document.querySelector("#debug-abort").click()');
+      }
       if (debuggerExample) {
         await wait('document.querySelector("#debugger").open', 'Debugger pause');
         // Both thread stops may arrive in either order. Resume every visible
@@ -378,13 +463,15 @@ async function workerExamples(application, {js, wait}) {
         })()`, 'Resume both debugger threads');
       }
       await wait('performanceResults.length>performanceResultCount && !document.querySelector("#evaluate").disabled', `${example.id} result`);
+      await js('globalThis.expectDiagnostic = false');
       if (timerExample)
         await wait('Array.from(document.querySelectorAll("#history li:last-child pre:not(.input)"),n=>n.textContent).join("\\n").includes("Hello from a Lisp callback!")', 'Timer callback output');
       const measured = await js(`({milliseconds:${timerExample ? 'performance.now()' : 'performanceResults.at(-1).benchmarkAt'}-performanceExampleStart,
         executionMilliseconds:performanceResults.at(-1).milliseconds,
         output:Array.from(document.querySelectorAll('#history li:last-child pre:not(.input)'),n=>n.textContent).join('\\n'),
         error:document.querySelector('#history li:last-child .error')?.textContent})`);
-      assert.ok(!measured.error, measured.error);
+      if (!expectError) assert.ok(!measured.error, measured.error);
+      if (exercise) await checkExercise({js, wait}, example, exercise, measured);
       const checkedExample = embeddedSourceMatches ? example : {};
       const expected = checkedExample.expected ?? (application.id === 'repl' && embeddedSourceMatches ? {arithmetic: '1267650600228229401496703205376',
         function: '265252859812191058636308480000000', compilation: '144', debugger: 'Recovered total: 162/5',

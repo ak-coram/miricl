@@ -96,7 +96,9 @@
   #@(unreachable))
 
 (define-runtime-function $vector-index-error (($index :nullable-object) ($length i32)) ()
-  #@(return_call $index-error (local.get $index) (local.get $length)))
+  #@(return_call $array-subscript-error
+    (call $cons2 (ref.i31 (i32.const 0)) (local.get $index) (call $cons (call $int (local.get $length)) (ref.null eq)))
+    ,(clos-library-reference :array-subscript) (i32.const ,(runtime-error-code :expected-designator))))
 
 (define-runtime-function $vector-index-in-range (($index (ref null any)) ($length i32)) (i32)
   (:locals ($slot i32) ($wide i64) ($miss i32))

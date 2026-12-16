@@ -1,5 +1,8 @@
 // Presentation must preserve frame identities and worksheet privacy.
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
 import {diagnosticUI} from '../../scripts/repl-diagnostics.mjs';
 import {TerminalDebugger} from '../../scripts/terminal-debugger.mjs';
 import {DevRepl} from '../../scripts/dev-repl.mjs';
@@ -75,6 +78,19 @@ await terminal.command('eval total');
 assert.deepEqual(evaluated, {id: 7, expression: 'total'});
 terminal.handle({type: 'closed', sessionId: 3});
 assert.equal(terminal.active, undefined);
+
+// A warning burst can fill the report history between a stop and the
+// corresponding abort. The debugger already displayed this occurrence.
+const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)),
+  process.argv[2] ?? 'miricl.wasm', '--full-trace'], {
+  input: await readFile(new URL('terminal-diagnostics.lisp', import.meta.url)), encoding: 'utf8', timeout: 60000,
+});
+if (cli.error) throw cli.error;
+assert.equal(cli.status, 0, cli.stderr);
+assert.match(cli.stdout, /Warning: check order 47/u);
+assert.match(cli.stdout, /^error \[.*\] +order failed/mu);
+assert.doesNotMatch(cli.stderr, /^error \[.*\] +order failed/mu);
+assert.match(cli.stdout, /^42$/mu);
 
 // The development bridge is a line-oriented terminal, including when
 // several commands and a partial-output failure share a single packet.

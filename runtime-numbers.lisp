@@ -369,6 +369,9 @@
       (return (call $bignum-step (ref.as_non_null (local.get $x)) (local.get $step)))))
   ;; The rest of the numeric tower retains checked
   ;; arithmetic, including numeric contagion and useful type conditions.
+  #@(drop (call $numeric-argument-tag (local.get $x)
+    (select (i32.const ,(runtime-symbol-id '1+)) (i32.const ,(runtime-symbol-id '1-))
+      (i32.gt_s (local.get $step) (i32.const 0))) (i32.const 1) (i32.const 1)))
   #@(call $op (i32.const 0) (local.get $x) (ref.i31 (local.get $step))))
 
 (define-runtime-function $radix30-bignum-length (($value :object)) (i32)
@@ -1170,23 +1173,37 @@
   ($numerator)
   ($denominator))
 
-(define-runtime-function $number-tag (($x :nullable-object)) (i32)
+;; A nonzero ordinal belongs to the actual numeric call. Internal numeric
+;; helpers have no source operands and pass zero. Preserve the distinction
+;; between a non-number and a complex value rejected by a real operation.
+(define-runtime-function $numeric-argument-tag
+    (($x :nullable-object) ($id i32) ($ordinal i32) ($complex i32)) (i32)
   (:locals ($kind i32))
-  #@(if (i32.gt_u (i32.sub (local.tee $kind (call $tag (local.get $x))) (i32.const 1)) (i32.const 4))
-      (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'number)))
-        (i32.const ,(runtime-error-code :expected-number)))))
+  #@(if (i32.ge_u (i32.sub (local.tee $kind (call $tag (local.get $x))) (i32.const 1))
+                   (i32.add (i32.const 4) (local.get $complex)))
+    (then (call $type-fail-at (local.get $x)
+      (call $symbol (select (i32.const ,(runtime-symbol-id 'real)) (i32.const ,(runtime-symbol-id 'number))
+        (i32.eq (local.get $kind) (i32.const 5))))
+      (i32.const ,(runtime-error-code :expected-number)) ,(clos-library-reference :numeric-argument)
+      (if (result (ref null eq)) (local.get $ordinal)
+        (then (call $cons (call $symbol (local.get $id)) (call $int (local.get $ordinal))))
+        (else (ref.null eq))))))
   #@(local.get $kind))
+
+(define-runtime-function $number-tag (($x :nullable-object)) (i32)
+  #@(return_call $numeric-argument-tag (local.get $x) (i32.const 0) (i32.const 0) (i32.const 1)))
+
+(define-runtime-function $numeric-argument
+    (($x :nullable-object) ($id i32) ($ordinal i32) ($complex i32)) (:object)
+  #@(drop (call $numeric-argument-tag (local.get $x) (local.get $id) (local.get $ordinal) (local.get $complex)))
+  #@(ref.as_non_null (local.get $x)))
 
 (define-runtime-function $number (($x :nullable-object)) (:object)
   #@(drop (call $number-tag (local.get $x)))
   #@(ref.as_non_null (local.get $x)))
 
 (define-runtime-function $real-tag (($x :nullable-object)) (i32)
-  (:locals ($kind i32))
-  #@(if (i32.eq (local.tee $kind (call $number-tag (local.get $x))) (i32.const 5))
-      (then (call $type-fail (local.get $x) (call $symbol (i32.const ,(runtime-symbol-id 'real)))
-        (i32.const ,(runtime-error-code :expected-number)))))
-  #@(local.get $kind))
+  #@(return_call $numeric-argument-tag (local.get $x) (i32.const 0) (i32.const 0) (i32.const 0)))
 
 (define-runtime-function $real (($x :nullable-object)) (:object)
   #@(drop (call $real-tag (local.get $x)))
@@ -1580,7 +1597,9 @@
 (define-runtime-function $root-signum-native (($number :nullable-object) ($signum i32) ($ieee i32)) (:nullable-object)
   (:locals ($z :object) ($a :object) ($b :object) ($scale-object :object)
            ($kind i32) ($x f64) ($y f64) ($scale f64) ($norm f64) ($root f64) ($real f64) ($imag f64))
-  #@(local.set $z (call $number (local.get $number)))
+  #@(local.set $z (call $numeric-argument (local.get $number)
+    (select (i32.const ,(runtime-symbol-id 'signum)) (i32.const ,(runtime-symbol-id 'sqrt))
+      (local.get $signum)) (i32.const 1) (i32.const 1)))
   #@(if (local.get $signum)
     (then (if (call $zero (local.get $z)) (then (return (local.get $z))))))
   #@(if (i32.ne (call $tag (local.get $z)) (i32.const 5))
@@ -1796,10 +1815,10 @@
     (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32))
     (:object)
   #@(return_call $op-mode-arguments (local.get $op) (local.get $a) (local.get $b)
-    (local.get $ieee) (ref.null eq)))
+    (local.get $ieee) (ref.null eq) (i32.const 0)))
 
 (define-runtime-function $op-mode-arguments
-    (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32) ($args :nullable-object))
+    (($op i32) ($a :nullable-object) ($b :nullable-object) ($ieee i32) ($args :nullable-object) ($ordinal i32))
     (:object)
   (:locals ($ta i32) ($tb i32)
            ($ar :object)
@@ -1834,7 +1853,8 @@
         (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $ieee)
         (local.get $args) (local.get $ta) (local.get $tb))))
   #@(drop (call $number (local.get $a)))
-  #@(drop (call $number (local.get $b)))
+  #@(drop (call $numeric-argument-tag (local.get $b)
+    (i32.add (i32.const ,(runtime-symbol-id '+)) (local.get $op)) (local.get $ordinal) (i32.const 1)))
   #@(local.set $ar (call $part (ref.as_non_null (local.get $a)) (i32.const 0)))
   #@(local.set $ai (call $part (ref.as_non_null (local.get $a)) (i32.const 1)))
   #@(local.set $br (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
@@ -1993,12 +2013,18 @@
     (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b)) (local.get $tag-a) (local.get $tag-b)))
 
 (define-runtime-function $extremum (($args :nullable-object) ($minimum i32)) (:nullable-object)
-  (:locals ($result :object) ($candidate :object) ($comparison i32))
+  (:locals ($result :object) ($candidate :object) ($comparison i32) ($id i32) ($ordinal i32))
   (wat-arity 1 2147483647)
-  #@(local.set $result (call $real (call $car (local.get $args))))
+  #@(local.set $id (select (i32.const ,(runtime-symbol-id 'min)) (i32.const ,(runtime-symbol-id 'max))
+    (local.get $minimum)))
+  #@(local.set $ordinal (i32.const 1))
+  #@(local.set $result (call $numeric-argument (call $car (local.get $args))
+    (local.get $id) (local.get $ordinal) (i32.const 0)))
   #@(local.set $args (call $cdr (local.get $args)))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $args)))
-    (local.set $candidate (call $real (call $car (local.get $args))))
+    (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+    (local.set $candidate (call $numeric-argument (call $car (local.get $args))
+      (local.get $id) (local.get $ordinal) (i32.const 0)))
     (local.set $comparison (call $compare (local.get $candidate) (local.get $result)))
     ;; Returning an original argument is permitted without float contagion.
     ;; Keep the first argument in a tie, including signed zero.
@@ -2028,6 +2054,7 @@
   #@(local.get $one))
 
 (define-runtime-section numeric-runtime-wat ()
+  ($numeric-argument-tag) ($numeric-argument)
   ($zero)
   ($negate-number) ($lcm-native-cl) ($lcm-native) ($isqrt-native-cl) ($isqrt-native)
   ($hypotenuse) ($complex-absolute) ($root-signum-native)

@@ -587,6 +587,9 @@
            (or %file-definition
                (and (fboundp 'miricl-compiler::definition-info)
                     (miricl-compiler::definition-info form (incf %file-definition-id))))))
+    (when (and (member operator '(defun defmacro defgeneric defvar defconstant defparameter))
+               (consp (cdr form)) (symbolp (second form)))
+      (miricl-debugger::%note-definition (second form) operator))
     (when (and (eq operator 'defun) (%file-block-defun form environment compile-time-too))
       (return-from %compile-top-level nil))
     ;; A literal global PROCLAIM can delimit blocks without EVAL-WHEN. DECLAIM
@@ -728,7 +731,9 @@
 
 (defun compile-file (input-file &key (output-file nil outputp) (verbose *compile-verbose*) (print *compile-print*) (external-format :default)
                                    (block-compile miricl-compiler:*block-compile-default*) entry-points compact)
-  (let ((miricl-compiler::*compiling-evaluation* t))
+  (with-compilation-unit ()
+  (let ((miricl-compiler::*compiling-evaluation* t)
+        (miricl-debugger::*analysis* (when miricl-debugger:*compiler-notes* (make-hash-table :test 'eq))))
   (when (fboundp 'miricl-compiler::ensure-compiler) (miricl-compiler::ensure-compiler))
   (when (and compact (not (fboundp 'miricl-compiler::write-compact-file)))
     (error "Compact file output requires the whole-program compiler."))
@@ -789,4 +794,4 @@
             (%fasl-write target (nreverse %fasl-roots) %fasl-records
               (when (fboundp 'miricl-compiler::definition-info)
                 (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir)))))))
-    (values (truename target) warnings failure))))
+    (values (truename target) warnings failure)))))

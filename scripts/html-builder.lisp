@@ -50,6 +50,18 @@
       (error "Embedded module ~A contains an HTML script terminator." pathname))
     source))
 
+(defun browser-example-sources (root)
+  ;; Keep the editable sources outside both the runtime and JS strings.
+  (with-output-to-string (out)
+    (dolist (name '("compilation" "diagnostics" "cost" "bindings" "timetable"
+                    "seats" "receipt" "compiler-notes" "stock"))
+      (let* ((file (merge-pathnames (format nil "scripts/examples/~A.lisp" name) root))
+             (source (uiop:read-file-string file :external-format :utf-8)))
+        (when (search "</script" source :test #'char-equal)
+          (error "~A contains an HTML script terminator." file))
+        (format out "<script id=\"miricl-example-~A\" type=\"text/plain\">~A</script>~%"
+                name source)))))
+
 (defun build-browser-page (template-name output-name output-directory &key (compiler t) image)
   (let* ((root *browser-page-root*)
          (output (uiop:ensure-directory-pathname output-directory))
@@ -84,15 +96,8 @@
                     (uiop:read-file-string (merge-pathnames "app-common/worksheet.css" root)
                                            :external-format :utf-8))
               replacements))
-      (dolist (entry '(("@@MIRICL_COMPILATION_EXAMPLE@@" . "scripts/examples/compilation.lisp")
-                       ("@@MIRICL_DIAGNOSTICS_EXAMPLE@@" . "scripts/examples/diagnostics.lisp")
-                       ("@@MIRICL_COST_EXAMPLE@@" . "scripts/examples/cost.lisp")))
-        (when (search (car entry) template)
-          (let ((source (uiop:read-file-string (merge-pathnames (cdr entry) root)
-                                               :external-format :utf-8)))
-            (when (search "</script" source :test #'char-equal)
-              (error "~A contains an HTML script terminator." (cdr entry)))
-            (push (cons (car entry) source) replacements))))
+      (when (search "@@MIRICL_EXAMPLE_SOURCES@@" template)
+        (push (cons "@@MIRICL_EXAMPLE_SOURCES@@" (browser-example-sources root)) replacements))
       (dolist (entry '(("@@MIRICL_SESSION_STORE@@" . "app-common/session-store.mjs")
                        ("@@MIRICL_REPL_EXAMPLES@@" . "scripts/repl-examples.mjs")
                        ("@@MIRICL_REPL_DIAGNOSTICS@@" . "scripts/repl-diagnostics.mjs")

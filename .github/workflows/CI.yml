@@ -67,7 +67,13 @@ jobs:
       - name: Compile and load the bootstrap system
         env:
           MIRICL_TEST_CLEAN_REVISION: ${{ github.sha }}
-        run: ros -L "$LISP" --load scripts/check-host-compilation.lisp
+        run: |
+          # A clean build can exhaust SBCL's default 1 GiB heap on macOS.
+          if [[ "$LISP" == sbcl-bin ]]; then
+            ros -L "$LISP" run -- --dynamic-space-size 2048 --disable-debugger --load scripts/check-host-compilation.lisp
+          else
+            ros -L "$LISP" --load scripts/check-host-compilation.lisp
+          fi
 
   runtime:
     name: Build shared runtime and standalone pages

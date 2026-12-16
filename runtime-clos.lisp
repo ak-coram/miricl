@@ -125,7 +125,7 @@
     %%fasl-builtin-function-code %%fasl-builtin-function %%clos-list-snapshot)))
 
 (setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
-(setf *clos-primitives* (append *clos-primitives* '(%%argument-box)))
+(setf *clos-primitives* (append *clos-primitives* '(%%argument-box %%pattern-arguments)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 
@@ -230,7 +230,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
         (compiler-names nil) (private-names nil) (groups nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
-                                  "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "diagnostics-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
+                                  "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "diagnostics-library.lisp" "compiler-notes.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
     unless (and (not compiler)
                (member file '("whole-program.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp"
                               "wasm-optimizer.lisp" "wasm-disassembly.lisp") :test #'equal)) append
@@ -342,9 +342,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (when group (push (cons file (nreverse group)) groups))))
         ;; Establish the native package and symbol identities before DEFSTRUCT
         ;; generates accessors. Public exports are declared in PACKAGE.LISP.
-        (when (member file '("thread-library.lisp" "diagnostics-library.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
+        (when (member file '("thread-library.lisp" "diagnostics-library.lisp" "compiler-notes.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp") :test #'equal)
           (let* ((package (find-package (cond ((equal file "thread-library.lisp") :miricl-threads)
-                                            ((member file '("diagnostics-library.lisp" "debugger-library.lisp") :test #'equal) :miricl-debugger)
+                                            ((member file '("diagnostics-library.lisp" "compiler-notes.lisp" "debugger-library.lisp") :test #'equal) :miricl-debugger)
                                             ((equal file "bundle-library.lisp") :miricl-bundle)
                                             ((equal file "core-library.lisp") :miricl-core)
                                             (t :miricl-compiler))))

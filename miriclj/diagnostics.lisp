@@ -191,26 +191,13 @@
                  result)
         finally (return result)))
 
-(defun one-edit-p (a b)
-  ;; Restrict a suggestion to a single insertion, deletion, substitution
-  ;; or adjacent transposition. Both inputs are short, already-visible names.
-  (let* ((n (length a)) (m (length b)) (i (mismatch a b)))
-    (and i
-         (cond ((= n m)
-                (or (string= a b :start1 (1+ i) :start2 (1+ i))
-                    (and (< (1+ i) n) (char= (char a i) (char b (1+ i)))
-                         (char= (char b i) (char a (1+ i)))
-                         (string= a b :start1 (+ i 2) :start2 (+ i 2)))))
-               ((= n (1+ m)) (string= a b :start1 (1+ i) :start2 i))
-               ((= m (1+ n)) (string= a b :start1 i :start2 (1+ i)))))))
-
 (defun nearby-local (spelling environment)
-  (when (and (<= 3 (length spelling) 64) (not (find #\/ spelling)))
+  (when (and (<= 3 (length spelling) 64) (not (find #\/ spelling)) (null (nthcdr 64 environment)))
     (let ((answer nil))
       (loop for pair in environment repeat 64 for candidate = (symbol-name (car pair))
             when (and *binding-origins* (gethash (cdr pair) *binding-origins*)
                       (<= 3 (length candidate) 64)
-                      (not (find #\/ candidate)) (one-edit-p candidate spelling)) do
+                      (not (find #\/ candidate)) (miricl-debugger::%one-edit-p candidate spelling)) do
               (cond ((null answer) (setf answer pair))
                     ((not (eq (car answer) (car pair))) (return-from nearby-local nil))))
       answer)))

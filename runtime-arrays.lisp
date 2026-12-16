@@ -1742,7 +1742,11 @@
   #@(local.set $length (call $array-length (local.get $array)))
   #@(local.set $n (call $natural-count (local.get $index)))
   #@(if (i32.ge_u (local.get $n) (local.get $length))
-    (then (call $index-error (local.get $index) (local.get $length))))
+    (then
+      ;; A linear position is an axis coordinate only for a vector.
+      (if (call $vectorp-native (local.get $array))
+        (then (call $vector-index-error (local.get $index) (local.get $length)))
+        (else (call $index-error (local.get $index) (local.get $length))))))
   #@(call $array-raw-element (local.get $array) (local.get $n) (local.get $value) (local.get $write)))
 
 (define-runtime-function $sequence-value (($sequence :nullable-object) ($index i32)) (:nullable-object)
@@ -1754,11 +1758,13 @@
   (runtime-function-definition '$array-subscript-index-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$array-subscript-index-cl 'miricl-runtime:array-subscript-value))))
 
-(define-runtime-function $array-subscript-error (($problem :nullable-object)) ()
+(define-runtime-function $array-subscript-error
+    (($problem :nullable-object) ($rule :nullable-object) ($code i32)) ()
   (:locals ($condition :nullable-object) ($type :nullable-object) ($dimension :nullable-object))
   ;; Keep the original program/type condition classes, datum and type
   ;; slots, and the code used by the Lisp ERROR path.
-  #@(if (ref.is_null (call $car (local.get $problem)))
+  #@(if (i32.and (ref.eq (local.get $rule) ,(clos-library-reference :array-subscript))
+                 (ref.is_null (call $car (local.get $problem))))
     (then (local.set $condition (call $make-condition
             (call $symbol (i32.const ,(runtime-symbol-id 'program-error))) (ref.null eq))))
     (else
@@ -1770,8 +1776,10 @@
       (local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'type-error)))
         (call $cons2 (call $symbol (i32.const ,(runtime-symbol-id :datum))) (call $car (call $cdr (local.get $problem)))
           (call $cons2 (call $symbol (i32.const ,(runtime-symbol-id :expected-type))) (local.get $type) (ref.null eq)))))))
+  #@(if (local.get $code)
+    (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (local.get $code))))
   #@(call $put-condition-slot (local.get $condition) ,(clos-library-reference :diagnostic-rule)
-      (call $cons ,(clos-library-reference :array-subscript) (local.get $problem)))
+      (call $cons (local.get $rule) (local.get $problem)))
   #@(call $signal-condition (local.get $condition))
   #@(return_call $debug-condition (local.get $condition)))
 
@@ -1810,7 +1818,8 @@
         (local.set $rest (call $cdr (local.get $rest)))
         (br_if $validate (local.tee $rank (i32.sub (local.get $rank) (i32.const 1)))))))
   #@(local.set $rest (call $array-subscript-index-cl (local.get $array) (local.get $subscripts) (call $bool (local.get $query))))
-  #@(if (ref.test (ref $cons) (local.get $rest)) (then (call $array-subscript-error (local.get $rest))))
+  #@(if (ref.test (ref $cons) (local.get $rest))
+    (then (call $array-subscript-error (local.get $rest) ,(clos-library-reference :array-subscript) (i32.const 0))))
   #@(i32.wrap_i64 (call $scalar-integer-value (local.get $rest))))
 
 (define-runtime-function $array-new
@@ -2387,11 +2396,9 @@
   #@(drop (call $fill-array-region-cl (local.get $array) (call $int (local.get $first)) (call $int (local.get $count)) (local.get $value))))
 
 (define-runtime-function $index-error (($index :nullable-object) ($bound i32)) ()
-  #@(call $type-fail-detail (local.get $index)
-    (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
-      (call $cons (call $int (i32.const 0))
-        (call $cons (call $cons (call $int (local.get $bound)) (ref.null eq)) (ref.null eq))))
-    (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :index-bounds)))
+  #@(return_call $array-subscript-error
+    (call $cons2 (ref.null eq) (local.get $index) (call $cons (call $int (local.get $bound)) (ref.null eq)))
+    ,(clos-library-reference :index-bounds) (i32.const ,(runtime-error-code :expected-designator))))
 
 (define-runtime-function $elt-element
     (($sequence :nullable-object) ($index :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)

@@ -65,16 +65,21 @@
 (define-runtime-function $arity-count
     (($n i32) ($min i32) ($max i32))
     ()
-  (:locals ($condition :nullable-object))
   #@(if (i32.or (i32.lt_u (local.get $n) (local.get $min)) (i32.gt_u (local.get $n) (local.get $max)))
-    (then
-      (local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'program-error)))
-        (call $cons2 ,(clos-library-reference :arity)
-          (call $cons2 (call $int (local.get $n)) (call $int (local.get $min))
-            (call $cons (call $int (local.get $max)) (ref.null eq))) (ref.null eq))))
-      (struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (i32.const ,(runtime-error-code :wrong-arity)))
-      (call $signal-condition (local.get $condition))
-      (call $debug-condition (local.get $condition)))))
+    (then (return_call $arity-error (local.get $n) (local.get $min) (local.get $max) (ref.null eq)))))
+
+(define-runtime-function $arity-error
+    (($n i32) ($min i32) ($max i32) ($path :nullable-object)) ()
+  (:locals ($condition :nullable-object))
+  #@(local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'program-error)))
+    (call $cons2 ,(clos-library-reference :arity)
+      (call $cons2 (call $int (local.get $n)) (call $int (local.get $min))
+        (call $cons (call $int (local.get $max)) (ref.null eq))) (ref.null eq))))
+  #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (i32.const ,(runtime-error-code :wrong-arity)))
+  #@(if (i32.eqz (ref.is_null (local.get $path)))
+    (then (call $put-condition-slot (local.get $condition) ,(clos-library-reference :pattern-path) (local.get $path))))
+  #@(call $signal-condition (local.get $condition))
+  #@(return_call $debug-condition (local.get $condition)))
 
 ;; Fixed native entries know the count before there is an argument spine.
 ;; The scalar import never authorizes an unchecked call or a packet read.
@@ -183,7 +188,7 @@
   ($cdr)
   ($proper-tail-cdr)
   ($length)
-  ($arity) ($arity-count) ($native-arity-count) ($arity0) ($arity1) ($arity2) ($arity3)
+  ($arity) ($arity-count) ($arity-error) ($native-arity-count) ($arity0) ($arity1) ($arity2) ($arity3)
   ($list-accessor-code) ($read-list-path) ($write-list-path) ($list-accessor)
   ($checked-list-path-code) ($native-list-path) ($native-set-list-path))
 

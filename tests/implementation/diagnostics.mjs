@@ -78,6 +78,32 @@ async function exercise(path, mode) {
     const computed = failure(source.computed).diagnostic;
     assert.equal(computed.primary?.start, undefined);
     assert.match(computed.form, /IF 42/u);
+    const binding = failure(source['computed-binding']).diagnostic;
+    assert.equal(binding.primary?.start, undefined);
+    assert.match(binding.path, /LET binding 2$/u);
+    assert.equal(failure(source['computed-shared']).diagnostic.path, undefined);
+    const pair = failure(source['short-pair']).diagnostic;
+    assert.equal(pair.phase, 'expand');
+    assert.equal(pair.argument, 2);
+    assert.match(pair.message, /Expected 2, got 1/iu);
+    assert.equal(selected(source['short-pair'], pair.primary), source['short-pair']);
+    const dotted = failure(source['dotted-pair']).diagnostic;
+    assert.equal(dotted.argument, 1);
+    assert.match(dotted.condition, /TYPE-ERROR$/u);
+    assert.match(failure(source['nested-pair']).diagnostic.path, /argument 1 .*element 2/u);
+    assert.equal(failure(source['empty-pattern']).diagnostic.argument, 2);
+    check('default-pair', '((1) 1 1)');
+    check('pairs', '42');
+    const names = source['macro-parameters'];
+    const repeated = failure(names).diagnostic;
+    assert.equal(repeated.primary.start, names.indexOf('price)'));
+    assert.ok(repeated.related.some(item => item.start === names.indexOf('price')));
+    const rest = source['macro-rest'];
+    assert.equal(selected(rest, failure(rest).diagnostic.primary), '&rest');
+    for (const test of ['macro-cycle', 'macro-tree-cycle']) {
+      assert.match(failure(source[test]).diagnostic.message, /circular destructuring/iu);
+      check('dotted-pattern', '42');
+    }
     const deep = failure(source.deep).diagnostic;
     assert.ok(deep.truncated && deep.expansion.length < 22);
     assert.equal(selected(source.deep, deep.primary), source.deep);
@@ -179,6 +205,9 @@ async function exercise(path, mode) {
     assert.doesNotMatch(JSON.stringify(foreign), /private host exception/u);
     const badType = failure(source.type).diagnostic;
     assert.equal(badType.kind, 'type-error');
+    assert.equal(badType.operator, '+');
+    assert.equal(badType.argument, 2);
+    assert.equal(selected(source.type, badType.primary), '"two"');
     assert.equal(badType.expected, 'NUMBER');
     assert.equal(badType.actual, '"two"');
     assert.equal(failure(source.explicit).diagnostic.actual, 'NIL');
@@ -195,6 +224,13 @@ async function exercise(path, mode) {
     assert.equal(division.kind, 'division-by-zero');
     assert.equal(division.operator, '/');
     assert.match(division.actual, /2 0/u);
+    for (const name of ['vector-index', 'vector-set', 'bit-index', 'linear-index']) {
+      const d = failure(source[name]).diagnostic;
+      assert.equal(d.kind, 'type-error');
+      assert.equal(d.limit, 2, d.text);
+      assert.equal(d.actual, '4');
+      assert.equal(d.axis, name === 'linear-index' ? undefined : 0, d.text);
+    }
     for (const [name, rule, evidence] of [
       ['subscript', 'array-subscript', /axis 1.*4/iu], ['rank', 'array-subscript', /2.*1/u],
       ['contents', 'array-contents', /axis 1.*1/iu], ['index', 'index-bounds', /4.*5/u],
@@ -249,6 +285,17 @@ async function exercise(path, mode) {
     check('flag-file', '(T T NIL)');
     vm.mountFile('/flag.lisp', source['warning-file']);
     check('flag-file', '(T T T)');
+    vm.mountFile('/notes.lisp', source['notes-file']);
+    vm.mountFile('/later.lisp', source['notes-later']);
+    check('notes-unit');
+    check('notes-lexical');
+    if (mode === 'native') {
+      check('notes-types');
+      check('notes-private');
+    }
+    const plain = run('notes-plain');
+    assert.match(plain.output, /note.*INVOICE-QTY/iu);
+    assert.deepEqual(plain.warnings, []);
     check('malformed');
     check('privacy');
     check('ok', '42');

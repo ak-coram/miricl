@@ -131,13 +131,13 @@
                (setf (getf record :message) "observer copy")
                (let ((name (getf (getf record :primary) :source)))
                  (when (and name (plusp (length name))) (setf (char name 0) #\!))))
-             (run (operation source &optional (state :error))
+             (run (operation source &optional (state :error) compiler-notes)
                (setf observed nil)
                (let ((request
                        (await-request session
                          (miricl-ide-services:submit session operation source
                            :source-name "invoice.lisp" :revision "r7" :start base
-                           :line 12 :column 9 :observer #'observe))))
+                           :line 12 :column 9 :observer #'observe :compiler-notes compiler-notes))))
                  (assert (eq state (miricl-ide-services:request-state request)))
                  (assert (not (miricl-ide-services::request-source request)))
                  (assert (not (miricl-ide-services::request-context request)))
@@ -206,6 +206,18 @@
                              (failure (car (last (miricl-ide-services:request-diagnostics request)))))
                         (assert (equal path (getf (getf failure :primary) :source)))))
                  (when (probe-file path) (delete-file path))))
+             (let* ((source "(defun region-price (total) (list total totla))")
+                    (request (run :compile-and-load source :ok t))
+                    (record (first (miricl-ide-services:request-diagnostics request)))
+                    (result (miricl-ide-services:request-compilation request)))
+               (assert (equal observed '((:note))))
+               (assert (eq (getf record :kind) :unresolved-reference))
+               (assert (equal "totla" (region-selection record source base)))
+               (assert (search "TOTAL" (first (getf record :help))))
+               (assert (and (getf result :loaded) (not (getf result :warnings))
+                            (not (getf result :failure)) (null (getf result :diagnostics))))
+               (assert (null (miricl-ide-services:request-diagnostics
+                               (run :compile-and-load source :ok)))))
              (setf *report-calls* 0)
              (let ((request (run :eval "(signal 'failing-report)
                                         (catch 'recovered

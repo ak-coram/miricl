@@ -9,6 +9,7 @@
 (defmacro outer (x) (list 'inner x))
 (defmacro bad (x) (list 'if x))
 (defmacro pass-through (x) x)
+(defmacro diag-pairs ((a b) (c d)) (list '+ a b c d))
 (defmacro mutate (x) (let ((form (list 'if x))) (setf (cdr form) form) form))
 (defmacro wrap-level (n) (if (zerop n) '(bad qty) (list 'wrap-level (1- n))))
 (defmacro diag-warning () (warn "warning during compilation") 42)
@@ -60,6 +61,35 @@
 (diag-external)
 ;;; @computed
 (eval (list 'if 42))
+;;; @computed-binding
+(eval (list 'let (list (list 'x 1) (list 'x 2)) 'x))
+;;; @computed-shared
+(let ((form (list 'let (list (list 'x 1) (list 'x 2)) 'x)))
+  (compile nil (list 'lambda nil form form)))
+;;; @short-pair
+(diag-pairs (1 2) (3))
+;;; @dotted-pair
+(diag-pairs (1 . 2) (3 4))
+;;; @nested-pair
+(destructuring-bind ((a (b c))) '((1 (2))) (list a b c))
+;;; @default-pair
+(let ((n 0))
+  (destructuring-bind (&optional ((&whole w a) (progn (incf n) (list n)))) '()
+    (list w a n)))
+;;; @empty-pattern
+(destructuring-bind (a ()) '(1 (2)) a)
+;;; @pairs
+(diag-pairs (10 11) (12 9))
+;;; @macro-parameters
+(defmacro diag-repeat ((price tax) price) (list price tax))
+;;; @macro-rest
+(defmacro diag-no-rest (a (&rest)) (list a))
+;;; @macro-cycle
+(defmacro diag-cycle (#1=(x . #1#)) 1)
+;;; @macro-tree-cycle
+(destructuring-bind (#1=(#1#)) nil 1)
+;;; @dotted-pattern
+(destructuring-bind ((a . b)) '((20 . 22)) (+ a b))
 ;;; @cyclic
 (mutate qty)
 ;;; @deep
@@ -111,6 +141,14 @@ price
 (make-array '(2 2) :initial-contents '((1 2) (3)))
 ;;; @index
 (elt "text" 5)
+;;; @vector-index
+(aref #(8 9) 4)
+;;; @vector-set
+(setf (svref (vector 8 9) 4) 0)
+;;; @bit-index
+(sbit #*11 4)
+;;; @linear-index
+(row-major-aref #2a((8 9)) 4)
 ;;; @empty
 (vector-pop (make-array 2 :fill-pointer 0))
 ;;; @growth
@@ -261,6 +299,93 @@ cl:dont-intern-me
                  :actual "secret" :expansion ((:operator "test" :input "secret"))))))
   (and (getf copy :hide-excerpts) (getf copy :hide-values)
        (not (search "secret" (prin1-to-string copy)))))
+;;; @notes-file
+(defun diag-totals (total unused other)
+  (declare (ignore other))
+  (let ((amount 7)) (+ totla amount other (diag-later total))))
+(defun diag-charge (n)
+  (flet ((invoice (a b) (+ a b))) (invoice n)))
+;;; @notes-later
+(defun diag-later (count) (+ 1 count))
+;;; @notes-unit
+(let* ((reports nil) (runs 0)
+       (miricl-debugger:*compiler-notes* t)
+       (miricl-debugger:*diagnostic-observer*
+         (lambda (item condition)
+           (when (and (not condition) (eq :note (getf item :severity))) (push item reports)))))
+  (flet ((build (path)
+           (multiple-value-bind (file warnings failure) (compile-file path :print nil :verbose nil)
+             (assert (and file (not warnings) (not failure))))))
+    (assert (equal '(1 2)
+              (multiple-value-list
+                (with-compilation-unit ()
+                  (build "/notes.lisp")
+                  (with-compilation-unit (:override (progn (incf runs) nil)) (build "/later.lisp"))
+                  (assert (null reports))
+                  (values 1 2)))))
+    (assert (and (= runs 1) (= 4 (length reports))))
+    (let ((missing (find :unresolved-reference reports :key (lambda (r) (getf r :kind)))))
+      (assert (equal "TOTLA" (getf missing :name)))
+      (assert (search "TOTAL" (first (getf missing :help))))
+      (assert (equal "/notes.lisp" (getf (getf missing :primary) :source)))
+      (assert (= 3 (getf (getf missing :primary) :line))))
+    (dolist (kind '(:ignored-variable :unused-variable :suspect-arity))
+      (assert (find kind reports :key (lambda (r) (getf r :kind)))))
+    (setq reports nil)
+    (with-compilation-unit ()
+      (with-compilation-unit (:override t) (build "/notes.lisp"))
+      (assert (= 5 (length reports)))
+      (build "/later.lisp"))
+    (= 5 (length reports))))
+;;; @notes-lexical
+(let* ((reports nil)
+       (miricl-debugger:*diagnostic-observer* (lambda (r c) (declare (ignore c)) (push r reports))))
+  (flet ((build (source)
+           (multiple-value-bind (fn warnings failure) (compile nil source)
+             (assert (and fn (not warnings) (not failure))))))
+    (build '(lambda (unused) 42))
+    (assert (null reports))
+    (let ((miricl-debugger:*compiler-notes* t))
+      (build '(lambda (x &optional (y x)) (function (lambda () y))))
+      (build '(lambda (x) (declare (ignorable x)) (let ((x 2)) x)))
+      (build '(lambda (fn) (funcall fn 42)))
+      (assert (null reports))
+      (build '(lambda (x) (let ((x 2)) x)))
+      (assert (and (= (length reports) 1) (eq (getf (first reports) :kind) :unused-variable)))
+      (build '(lambda (cat bet) (list cat bet bat)))
+      (assert (null (getf (first reports) :help)))
+      (build '(lambda (total) (ttoal total)))
+      (assert (null (getf (first reports) :help)))
+      (build '(lambda (x) (flet ((invoice (a) a)) (invoiec x))))
+      (assert (search "INVOICE" (first (getf (first reports) :help))))
+      (catch 'leave
+        (with-compilation-unit () (build '(lambda (lost) 0)) (throw 'leave nil)))
+      (= (length reports) 4))))
+;;; @notes-types
+(let* ((reports nil) (miricl-debugger:*compiler-notes* t)
+       (miricl-debugger:*diagnostic-observer* (lambda (r c) (declare (ignore c)) (push r reports))))
+  (compile nil '(lambda (x) (declare (type integer x) (type string x)) x))
+  (compile nil '(lambda (x) (declare (type string x)) (+ 10 x)))
+  (compile nil '(lambda (x) (car x 1)))
+  (and (equal (mapcar (lambda (r) (getf r :kind)) reports)
+              '(:suspect-arity :type-mismatch :inconsistent-declarations))
+       (= 2 (getf (second reports) :argument))
+       (equal "NUMBER" (getf (second reports) :expected))))
+;;; @notes-private
+(let* ((reports nil) (miricl-debugger:*compiler-notes* t)
+       (miricl-debugger:*diagnostic-values* nil)
+       (miricl-debugger:*diagnostic-excerpts* nil)
+       (miricl-debugger:*diagnostic-observer* (lambda (r c) (declare (ignore c)) (push r reports))))
+  (compile nil '(lambda () (car 9876543)))
+  (compile nil '(lambda (x) (declare (type (integer 9876543 9876543) x) (type string x)) x))
+  (let ((call (find :type-mismatch reports :key (lambda (r) (getf r :kind)))))
+    (and call (equal "LIST" (getf call :expected))
+         (find :inconsistent-declarations reports :key (lambda (r) (getf r :kind)))
+         (not (search "9876543" (prin1-to-string reports))))))
+;;; @notes-plain
+(with-output-to-string (*error-output*)
+  (let ((miricl-debugger:*compiler-notes* t))
+    (compile nil '(lambda (invoice-qty) 42))))
 ;;; @hir
 (setf miricl-compiler:*compile-evaluations* :interpreted)
 ;;; @ok

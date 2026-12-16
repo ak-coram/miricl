@@ -290,14 +290,20 @@
 
 (define-runtime-function $type-fail-detail
     (($datum :nullable-object) ($type :nullable-object) ($code i32) ($rule :nullable-object)) ()
+  #@(return_call $type-fail-at (local.get $datum) (local.get $type) (local.get $code)
+    ,(clos-library-reference :diagnostic-rule)
+    (if (result (ref null eq)) (ref.is_null (local.get $rule))
+      (then (ref.null eq)) (else (call $cons (local.get $rule) (local.get $datum))))))
+
+(define-runtime-function $type-fail-at
+    (($datum :nullable-object) ($type :nullable-object) ($code i32) ($key :nullable-object) ($detail :nullable-object)) ()
   (:locals ($condition :nullable-object))
   #@(local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'type-error)))
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id :datum))) (call $cons (local.get $datum)
       (call $cons (call $symbol (i32.const ,(runtime-symbol-id :expected-type))) (call $cons (local.get $type) (ref.null eq)))))))
   #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (local.get $code))
-  #@(if (i32.eqz (ref.is_null (local.get $rule)))
-    (then (call $put-condition-slot (local.get $condition) ,(clos-library-reference :diagnostic-rule)
-            (call $cons (local.get $rule) (local.get $datum)))))
+  #@(if (i32.eqz (ref.is_null (local.get $detail)))
+    (then (call $put-condition-slot (local.get $condition) (local.get $key) (local.get $detail))))
   #@(call $signal-condition (local.get $condition))
   #@(call $debug-condition (local.get $condition)))
 
@@ -1099,7 +1105,7 @@
       collect `(global ,name (mut (ref null eq)) (ref.null eq))))
   ($condition-class) ($register-condition-class) ($condition-subtype-p) ($condition-slot) ($put-condition-slot)
   ($condition-init-value) ($condition-defaults) ($slot-initarg-p) ($slot-initarg-value) ($condition-init-slots) ($make-condition) ($coerce-condition)
-  ($transfer-to) ($signal-condition) ($debug-condition) ($fail) ($fail-detail) ($type-fail) ($type-fail-detail)
+  ($transfer-to) ($signal-condition) ($debug-condition) ($fail) ($fail-detail) ($type-fail) ($type-fail-detail) ($type-fail-at)
   ($division-error) ($condition-access) ($condition-reader)
   ($function-body-documentation-cl) ($function-body-documentation) ($function-block-body-cl) ($function-block-body) ($closure-debug-body) ($closure) ($validate-condition-slots) ($define-condition) ($new-restart) ($restart-visible-p) ($compute-restarts)
   ($find-restart) ($invoke-restart) ($system-restart) ($unbound-value) ($condition-apply)

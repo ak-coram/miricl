@@ -112,18 +112,25 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$pop-argument-cl 'miricl-runtime:pop-argument-box))))
 
 ;; The source evaluator normalizes optional arguments into an &REST box.
-;; A private REST can have a terminal atom. Bounded arity requires
-;; a proper list. Check the physical spine before consuming it.
+;; A nested pattern checks the same shape before handing the original
+;; sublist to its private binder. The path describes the pattern, never a
+;; source operand recovered from the identity of the argument value.
 (define-runtime-function $argument-box
-    (($args :nullable-object) ($minimum i32) ($maximum :nullable-object)) (:nullable-object)
-  (:locals ($count i64) ($upper i32))
+    (($args :nullable-object) ($minimum i32) ($maximum :nullable-object) ($path :nullable-object)) (:nullable-object)
+  (:locals ($count i64) ($upper i32) ($n i32))
   #@(local.set $upper (if (result i32) (ref.is_null (local.get $maximum))
     (then (i32.const 2147483647)) (else (call $natural-count (local.get $maximum)))))
   (wat-fail-when #@(i32.lt_u (local.get $upper) (local.get $minimum)) :malformed-form)
-  #@(local.set $count (call $checked-spine-count (local.get $args)
+  #@(local.set $count (call $checked-list-length (local.get $args)
     (select (i32.const 3) (i32.const 1) (ref.is_null (local.get $maximum)))))
+  #@(if (i64.lt_s (local.get $count) (i64.const 0))
+    (then (call $type-fail-at (local.get $args) (call $symbol-value ,(clos-library-reference '%proper-list-type))
+            (i32.const ,(runtime-error-code :expected-designator)) ,(clos-library-reference :pattern-path) (local.get $path))))
   (wat-fail-when #@(i64.gt_u (local.get $count) (i64.const 2147483647)) :malformed-form)
-  #@(call $arity-count (i32.wrap_i64 (local.get $count)) (local.get $minimum) (local.get $upper))
+  #@(local.set $n (i32.wrap_i64 (local.get $count)))
+  #@(if (i32.or (i32.lt_u (local.get $n) (local.get $minimum)) (i32.gt_u (local.get $n) (local.get $upper)))
+    (then (call $arity-error (local.get $n) (local.get $minimum) (local.get $upper) (local.get $path))))
+  #@(if (i32.eqz (ref.is_null (local.get $path))) (then (return (local.get $args))))
   #@(call $cons (local.get $args) (ref.null eq)))
 
 (define-runtime-function $pop-argument (($box :nullable-object) ($required :nullable-object)) (:nullable-object)
@@ -1428,7 +1435,8 @@
         (%%define-condition 1 $define-condition (0 (:null)))
         (%%dispatch-eql-key 2 $dispatch-eql-key (0 1))
         (%pop-arg 2 $pop-argument (0 1))
-        (%%argument-box 3 $argument-box (0 (:index 1) 2))
+        (%%argument-box 3 $argument-box (0 (:index 1) 2 (:null)))
+        (%%pattern-arguments 4 $argument-box (0 (:index 1) 2 3))
         (%list-eq 2 $list-eq (0 1))
         (%nth 2 $method-context-element (0 1))
         (%%find-method 3 $find-method-list (0 1 2))

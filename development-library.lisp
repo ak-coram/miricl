@@ -298,9 +298,20 @@
         (list* 'lambda (car normalized) (list 'declare (list '%prepared-destructure))
                (cadr normalized)))
       (list* 'lambda params body)))
-(defun %destructure-lambda (params whole environment body &optional type-defaults prepare)
+(defun %destructure-lambda (params whole environment body &optional type-defaults prepare path)
+  ;; Check every nested spine before generating binders. During early
+  ;; bootstrap the library's own macro definitions precede the compiler.
+  (when (and params (not path) (fboundp 'miricl-compiler::compiler-macro-parameters))
+    (miricl-compiler::compiler-macro-parameters params environment))
+  ;; A deferred default may have effects. Its value supplies both &WHOLE
+  ;; and the nested arguments, so evaluate it once before decomposing it.
+  (when (and path (consp whole))
+    (let ((temp (gensym)))
+      (return-from %destructure-lambda
+        (list 'let (list (list temp whole))
+          (%destructure-lambda params temp environment body type-defaults prepare path)))))
   (let ((ordinary nil) (bindings nil) (prefix nil) (whole-bindings nil) (mode nil)
-        (normalize nil))
+        (normalize nil) (minimum 0) (position 0) (unbounded nil))
     (%%while (consp params)
       (let ((spec (pop params)))
         (cond
@@ -312,16 +323,25 @@
                    (push (list target temp) whole-bindings))
                  (push (list target whole) prefix))))
           ((eq spec '&environment) (push (list (pop params) environment) prefix))
-          ((or (eq spec '&body) (eq spec '&rest)) (push '&rest ordinary) (setq mode '&rest))
+          ((or (eq spec '&body) (eq spec '&rest)) (push '&rest ordinary) (setq mode '&rest unbounded t))
           ((%member spec '(&optional &key &aux &allow-other-keys))
            (push spec ordinary)
+           (when (eq spec '&key) (setq unbounded t))
            (unless (eq spec '&allow-other-keys) (setq mode spec normalize t)))
           (t
            (let* ((compound (and (%member mode '(&optional &key &aux)) (consp spec)))
                   (target (if compound (car spec) spec))
-                  (key nil))
-             (when (and (eq mode '&key) (consp target))
+                  (key-p (and (eq mode '&key) (consp target)))
+                  (key nil) (part nil))
+             (when key-p
                (setq key (car target) target (cadr target)))
+             (when (or (not mode) (eq mode '&optional)) (setq position (1+ position)))
+             (unless mode (setq minimum position))
+             (when (listp target)
+               (setq part (cond ((eq mode '&key) (list key))
+                                ((eq mode '&optional) (- position))
+                                (mode mode)
+                                (t position))))
              ;; A later default can refer to variables introduced by an
              ;; earlier pattern. Bind its raw argument first and defer the
              ;; default until the enclosing destructuring bindings exist.
@@ -331,21 +351,21 @@
                                   (if type-defaults (list 'quote '*) nil)))
                         (supplied (and compound (caddr spec))))
                    (push (list target (if (eq mode '&aux) init
-                                         (list 'if present raw init))) bindings)
+                                         (list 'if present raw init)) part) bindings)
                    (when supplied (push (list supplied present) bindings))
-                   (when (and (eq mode '&key) (not key))
-                     (setq key (intern (symbol-name target) :keyword)))
+                   (when (and (eq mode '&key) (not key-p))
+                     (setq key (intern (symbol-name target) :keyword) key-p t))
                    (setq target raw compound t
                          spec (if (eq mode '&aux) (list raw nil) (list raw nil present))))
                  (when (listp target)
-                 (let ((temp (gensym)))
-                   (push (list target temp) bindings)
-                   (setq target temp))))
-             (when key (setq target (list key target)))
+                   (let ((temp (gensym)))
+                     (push (list target temp part) bindings)
+                     (setq target temp))))
+             (when key-p (setq target (list key target)))
              (push (if (and type-defaults (%member mode '(&optional &key)))
                        (cons target (if (and compound (cdr spec)) (cdr spec) (list (list 'quote '*))))
                        (if compound (cons target (cdr spec)) target)) ordinary))))))
-    (when params (push '&rest ordinary) (push params ordinary))
+    (when params (setq unbounded t) (push '&rest ordinary) (push params ordinary))
     ;; Wrap from right to left so earlier bindings enclose later defaults.
     (%%while bindings
       (let* ((binding (pop bindings)) (target (car binding)) (value (cadr binding)))
@@ -355,28 +375,33 @@
             ;; function entry so native argument validation preserves this
             ;; destructuring mismatch as a PROGRAM-ERROR.
             ((null target)
-             (list 'if value (list 'error (list 'quote 'program-error))
+             (list 'if value (list 'error (list 'quote 'program-error)
+                               :pattern-path (list 'quote (cons (third binding) path))
+                               :diagnostic-rule (list 'quote '(:empty-pattern)))
                    (cons 'locally body)))
             ((listp target)
-             (list '%%apply (list 'function
-               (%destructure-lambda target value environment body type-defaults prepare)) value))
+             (%destructure-lambda target value environment body type-defaults prepare
+               (cons (third binding) path)))
             (t (list* 'let (list (list target value)) body)))))))
     ;; Only the generated body envelope and a symbol-only ordinary spine
     ;; belong to this constructor. A compound spec can share its source tail.
     (let ((function (%destructuring-lambda-form (reverse ordinary) body
                      (and prepare normalize (every #'symbolp ordinary)))))
-      (if prefix
+      (when prefix
         (let* ((args (gensym)) (call (list '%%apply (list 'function function) args)))
           ;; &WHOLE bindings, including patterns, precede parameter defaults.
           (%%while whole-bindings
             (let ((binding (pop whole-bindings)))
-              (setq call (list '%%apply
-                (list 'function (%destructure-lambda (car binding) (cadr binding)
-                                  environment (list call) type-defaults prepare))
-                (cadr binding)))))
-          (list 'lambda (list '&rest args)
-            (list 'let* (reverse prefix) call)))
-        function))))
+              (setq call (%destructure-lambda (car binding) (cadr binding)
+                           environment (list call) type-defaults prepare (cons '&whole path)))))
+          (setq function (list 'lambda (list '&rest args)
+                           (list 'let* (reverse prefix) call)))))
+      ;; Only nested patterns need extra information. Carry their route
+      ;; through the parameter list, never a copy of the user's syntax.
+      (if path
+          (list '%%apply (list 'function function)
+            (list '%%pattern-arguments whole minimum (unless unbounded position) (list 'quote path)))
+          function))))
 (defun %macro-lambda (name params &rest body)
   (when (and (null params) (consp body) (null (cdr body))
              (consp (car body)) (eq (caar body) 'quote)
@@ -1040,9 +1065,16 @@
   (unless symbol-types (error 'program-error))
   (%with-iterator name (%iterator-operations packages symbol-types) body))
 
-;; This implementation currently defers no compiler diagnostics.
 (defmacro with-compilation-unit ((&key override) &body body)
-  (list* 'progn override (or body (list nil))))
+  ;; Only the owner of the queue resolves forward references. An abnormal
+  ;; exit drops its queue without invoking observers during unwinding.
+  (let ((outer (gensym)))
+    (list 'let*
+      (list (list outer (list 'unless override 'miricl-debugger::*compilation-unit*))
+            (list 'miricl-debugger::*compilation-unit*
+              (list 'or outer (list 'miricl-debugger::%new-compilation-unit))))
+      (list 'multiple-value-prog1 (cons 'progn body)
+        (list 'unless outer (list 'miricl-debugger::%finish-compilation-unit))))))
 
 (defvar *modules* nil)
 (defparameter * nil)

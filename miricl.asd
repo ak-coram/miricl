@@ -117,6 +117,7 @@
                (:static-file "javascript-library.lisp")
                (:static-file "thread-library.lisp")
                (:static-file "diagnostics-library.lisp")
+               (:static-file "compiler-notes.lisp")
                (:static-file "debugger-library.lisp")
                (:static-file "bundle-library.lisp")
                (:static-file "core-library.lisp")

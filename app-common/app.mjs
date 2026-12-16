@@ -4,6 +4,7 @@ const $ = selector => document.querySelector(selector);
 const source = $('#source'), answers = $('#answers'), status = $('#status'), evaluate = $('#evaluate');
 const reports = config.diagnosticUI;
 const editor = reports?.editor(source, examples, config.defaultFile);
+const originalRows = source.rows;
 const mode = $('#mode');
 const defaultMode = config.defaultMode ?? 'lisp';
 function inputMode(entry) {
@@ -12,6 +13,11 @@ function inputMode(entry) {
 }
 function restoreInput(entry) {
   editor?.invalidate();
+  if (editor) {
+    source.rows = originalRows;
+    $('#example-note').hidden = true;
+    $('#examples [aria-current]')?.removeAttribute('aria-current');
+  }
   source.value = entry.source; answers.value = entry.answers ?? '';
   if (mode) mode.value = entry.mode ?? defaultMode;
   saveDraft(); source.focus();
@@ -384,18 +390,41 @@ function answer() {
 }
 $('#answer').onclick = answer;
 answerText.onkeydown = event => {if (event.key === 'Enter') {event.preventDefault(); answer();}};
+const shelves = new Map();
+function exampleShelf(group) {
+  if (!group) return $('#examples');
+  if (!shelves.has(group)) {
+    const section = document.createElement('details');
+    section.className = 'example-group';
+    section.open = shelves.size === 0;
+    const summary = document.createElement('summary');
+    const count = document.createElement('span');
+    count.textContent = examples.filter(example => example.group === group).length;
+    summary.append(group, count);
+    const items = document.createElement('div');
+    items.className = 'examples';
+    section.append(summary, items);
+    $('#examples').append(section);
+    shelves.set(group, items);
+  }
+  return shelves.get(group);
+}
 for (const example of examples) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'example'; button.dataset.example = example.id;
   const category = document.createElement('span'); category.textContent = example.category; button.append(category, example.title);
   button.onclick = () => {
     restoreInput({source: example.code, mode: example.mode});
+    if (editor) {
+      button.setAttribute('aria-current', 'true');
+      source.rows = Math.max(originalRows, Math.min(15, example.code.trimEnd().split('\n').length));
+    }
     $('#example-note').replaceChildren(document.createTextNode(example.note + ' '));
     const link = document.createElement('a');
     link.href = example.manual.startsWith('https://') ? example.manual : config.manualBase + example.manual;
     link.target = '_blank'; link.rel = 'noopener'; link.textContent = 'Documentation ↗';
     $('#example-note').append(link); $('#example-note').hidden = false; source.focus();
   };
-  $('#examples').append(button);
+  exampleShelf(example.group).append(button);
 }
 window.addEventListener('pagehide', save);
 window.addEventListener('hashchange', importSharedSession);

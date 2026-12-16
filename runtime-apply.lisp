@@ -581,12 +581,13 @@
       (if (i32.and (local.get $op) (i32.const 1))
         (then (call $arity-count (i32.const 0) (i32.const 1) (i32.const 2147483647))))
       (return (ref.i31 (i32.eq (local.get $op) (i32.const 2))))))
-  #@(drop (call $number (local.get $value)))
+  #@(drop (call $numeric-argument-tag (local.get $value)
+    (i32.add (i32.const ,(runtime-symbol-id '+)) (local.get $op)) (i32.const 1) (i32.const 1)))
   #@(if (i32.eq (local.get $op) (i32.const 1))
     (then (return_call $negate-number (ref.as_non_null (local.get $value)))))
   #@(if (i32.eq (local.get $op) (i32.const 3))
     (then (return_call $op-mode-arguments (local.get $op) (ref.i31 (i32.const 1))
-      (local.get $value) (local.get $ieee) (local.get $args))))
+      (local.get $value) (local.get $ieee) (local.get $args) (i32.const 1))))
   #@(ref.as_non_null (local.get $value)))
 
 (define-runtime-function $packet-arithmetic
@@ -608,7 +609,8 @@
         (block $initial-miss
           ,(wat-decode-scalar-integer '$value '$word '$initial-miss)
           (br $decoded))
-        (local.set $result (call $number (call $checked-numeric-layout (local.get $value) (i32.const 5))))
+        (local.set $result (call $numeric-argument (call $checked-numeric-layout (local.get $value) (i32.const 5))
+          (i32.add (i32.const ,(runtime-symbol-id '+)) (local.get $op)) (i32.const 1) (i32.const 1)))
         (br $general))
       (loop $scalar
         (if (i32.eq (local.get $index) (local.get $count))
@@ -648,16 +650,10 @@
   #@(loop $next-operand
     (local.set $result (call $op-mode-arguments (local.get $op) (local.get $result)
       (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index)) (i32.const 5))
-      (local.get $ieee) (local.get $packet)))
+      (local.get $ieee) (local.get $packet) (i32.add (local.get $index) (i32.const 1))))
     (local.set $index (i32.add (local.get $index) (i32.const 1)))
     (br_if $next-operand (i32.lt_u (local.get $index) (local.get $count))))
   #@(ref.as_non_null (local.get $result)))
-
-(defun wat-numeric-relation-tag (value)
-  ;; Equality accepts complex operands. Ordering and extrema require reals.
-  `(if (result i32) (local.get $numeric-equality)
-     (then (call $number-tag (local.get ,value)))
-     (else (call $real-tag (local.get ,value)))))
 
 (define-runtime-function $numeric-pair-test
     (($id i32) ($a :nullable-object) ($b :nullable-object) ($tag-a i32) ($tag-b i32)) (i32)
@@ -688,14 +684,16 @@
   (wat-symbol-branch '(local.get $id) '(max min) (wat-fragment #@(local.set $extreme (i32.const 1))))
   #@(local.set $selected (call $checked-numeric-layout (array.get $objects (local.get $packet) (i32.const 0))
     (i32.const 5)))
-  #@(local.set $tag-a ,(wat-numeric-relation-tag '$selected))
+  #@(local.set $tag-a (call $numeric-argument-tag (local.get $selected)
+    (local.get $id) (i32.const 1) (local.get $numeric-equality)))
   #@(local.set $index (i32.const 1))
   #@(local.set $test (i32.const 1))
   #@(block $done (loop $next
     (br_if $done (i32.eq (local.get $index) (local.get $count)))
     (local.set $value (call $checked-numeric-layout (array.get $objects (local.get $packet) (local.get $index))
       (i32.const 5)))
-    (local.set $tag-b ,(wat-numeric-relation-tag '$value))
+    (local.set $tag-b (call $numeric-argument-tag (local.get $value)
+      (local.get $id) (i32.add (local.get $index) (i32.const 1)) (local.get $numeric-equality)))
     (local.set $other (i32.const 0))
     (loop $compare
       (if (local.get $distinct)
@@ -726,7 +724,7 @@
            ($n i32)
            ($op i32)
            ($cmp i32)
-           ($tag-a i32) ($numeric-equality i32)
+           ($tag-a i32) ($numeric-equality i32) ($ordinal i32) ($other i32)
            ($a :nullable-object)
            ($b :nullable-object)
            ($result :nullable-object)
@@ -973,11 +971,13 @@
         (if (i32.le_u (local.get $n) (i32.const 1))
           (then (return_call $short-arithmetic (local.get $op) (local.get $n)
             (local.get $a) (local.get $ieee) (local.get $args))))
-        (local.set $result (call $number (local.get $a)))
+        (local.set $result (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 1)))
+        (local.set $ordinal (i32.const 1))
         ;; Keep the original argument list available to arithmetic conditions.
         (block $done (loop $next (br_if $done (ref.is_null (local.get $rest)))
           (local.set $result (call $op-mode-arguments (local.get $op) (local.get $result)
-            (call $car (local.get $rest)) (local.get $ieee) (local.get $args)))
+            (call $car (local.get $rest)) (local.get $ieee) (local.get $args)
+            (local.tee $ordinal (i32.add (local.get $ordinal) (i32.const 1)))))
           (local.set $rest (call $cdr (local.get $rest))) (br $next))) (return (local.get $result))))
   #@(if (i32.and (i32.ge_s (local.get $id) (i32.const ,(runtime-symbol-id '=)))
                (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id '/=))))
@@ -989,13 +989,18 @@
         (block $done (loop $next
           (br_if $done (ref.is_null (local.get $args)))
           (local.set $a (call $car (local.get $args)))
-          (local.set $tag-a ,(wat-numeric-relation-tag '$a))
+          (local.set $ordinal (i32.add (local.get $ordinal) (i32.const 1)))
+          (local.set $tag-a (call $numeric-argument-tag (local.get $a) (local.get $id)
+            (local.get $ordinal) (local.get $numeric-equality)))
+          (local.set $other (local.get $ordinal))
           (local.set $scan (call $cdr (local.get $args)))
           (block $scan-done (loop $pair
             (br_if $scan-done (ref.is_null (local.get $scan)))
             (local.set $b (call $car (local.get $scan)))
             (local.set $op (i32.and (local.get $op) (call $numeric-pair-test
-              (local.get $id) (local.get $a) (local.get $b) (local.get $tag-a) ,(wat-numeric-relation-tag '$b))))
+              (local.get $id) (local.get $a) (local.get $b) (local.get $tag-a)
+              (call $numeric-argument-tag (local.get $b) (local.get $id)
+                (local.tee $other (i32.add (local.get $other) (i32.const 1))) (local.get $numeric-equality)))))
             (if (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id '/=))) (then (br $scan-done)))
             (local.set $scan (call $cdr (local.get $scan))) (br $pair)))
           (local.set $args (call $cdr (local.get $args))) (br $next)))
@@ -1008,7 +1013,7 @@
   (wat-symbol-case #@(local.get $id)
     (abs
       (wat-arity 1 1 #@(local.get $n))
-      #@(drop (call $number (local.get $a)))
+      #@(drop (call $numeric-argument-tag (local.get $a) (local.get $id) (i32.const 1) (i32.const 1)))
       #@(if (i32.eq (call $tag (local.get $a)) (i32.const 5))
           (then (return (call $complex-absolute (ref.as_non_null (local.get $a)) (local.get $ieee)))))
       #@(if (i32.ge_u (call $tag (local.get $a)) (i32.const 3))
@@ -1026,18 +1031,21 @@
     (complex
       (wat-arity 1 2 #@(local.get $n))
       #@(if (ref.is_null (local.get $rest)) (then (local.set $b (call $int (i32.const 0)))))
-      #@(return (call $complex-mode (call $real (local.get $a)) (call $real (local.get $b)) (local.get $ieee)))))
+      #@(return (call $complex-mode
+        (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 0))
+        (call $numeric-argument (local.get $b) (local.get $id) (i32.const 2) (i32.const 0)) (local.get $ieee)))))
   #@(if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'realpart)))
               (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'imagpart))))
       (then ,(wat-arity 1 1 #@(local.get $n))
-            (return (call $part (call $number (local.get $a)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'imagpart)))))))
+            (return (call $part (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 1))
+              (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'imagpart)))))))
   (wat-symbol-case #@(local.get $id)
     (rational
       (wat-arity 1 1 #@(local.get $n))
-      #@(return (call $rational (call $real (local.get $a)))))
+      #@(return (call $rational (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 0)))))
     (float
       (wat-arity 1 2 #@(local.get $n))
-      #@(drop (call $real (local.get $a)))
+      #@(drop (call $numeric-argument-tag (local.get $a) (local.get $id) (i32.const 1) (i32.const 0)))
       #@(local.set $op (select (call $tag (local.get $a)) (i32.const 3) (i32.ge_u (call $tag (local.get $a)) (i32.const 3))))
       #@(if (i32.eqz (ref.is_null (local.get $rest)))
           (then ,(wat-fail-when #@(i32.eqz (call $typep (local.get $b) (call $symbol (i32.const ,(runtime-symbol-id 'float))))) :expected-number)
@@ -1052,8 +1060,11 @@
               (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'minusp)))))
       (then ,(wat-arity 1 1 #@(local.get $n))
             (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'zerop)))
-                (then (return (call $bool (call $zero (call $number (local.get $a)))))))
-            (local.set $cmp (call $compare (local.get $a) (call $int (i32.const 0))))
+                (then (return (call $bool (call $zero
+                  (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 1)))))))
+            (local.set $tag-a (call $numeric-argument-tag (local.get $a) (local.get $id) (i32.const 1) (i32.const 0)))
+            (local.set $cmp (call $compare-reals-tagged
+              (ref.as_non_null (local.get $a)) (call $int (i32.const 0)) (local.get $tag-a) (i32.const 1)))
             (return (call $bool (if (result i32) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'plusp)))
                  (then (i32.gt_s (local.get $cmp) (i32.const 0))) (else (i32.lt_s (local.get $cmp) (i32.const 0))))))))
   (wat-symbol-case #@(local.get $id)
@@ -1088,8 +1099,8 @@
       #@(return (local.get $power)))
     (expt
       (wat-arity 2 2 #@(local.get $n))
-      #@(drop (call $number (local.get $a)))
-      #@(drop (call $number (local.get $b)))
+      #@(drop (call $numeric-argument-tag (local.get $a) (local.get $id) (i32.const 1) (i32.const 1)))
+      #@(drop (call $numeric-argument-tag (local.get $b) (local.get $id) (i32.const 2) (i32.const 1)))
       #@(if (i32.ne (call $tag (local.get $b)) (i32.const 1))
         (then
           (if (call $zero (ref.as_non_null (local.get $b)))

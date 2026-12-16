@@ -67,7 +67,7 @@
 (defstruct (request (:constructor %make-request))
   session id operation source context package start-package callback observer history-p
   (state :queued) (values nil) (output "") (printed-values "") condition
-  compilation diagnostics (cancel-p nil))
+  compilation diagnostics compiler-notes (cancel-p nil))
 (defun make-session (&key (package "CL-USER") (readtable *readtable*))
   (check-type readtable readtable)
   (%make-session :package (checked-package package) :readtable (copy-readtable readtable)
@@ -90,7 +90,7 @@
   (when (> (length (session-results session)) +result-limit+)
     (setf (cdr (nthcdr (1- +result-limit+) (session-results session))) nil)))
 
-(defun publish-diagnostic (request report condition &optional warning-p)
+(defun publish-diagnostic (request report condition &optional secondary-p)
   ;; The dynamically visible observer may be called directly from a request.
   ;; Check the record, copy it before invoking user code, and never expose
   ;; the copy held by the service to an observer. Reserve the final slot for
@@ -98,11 +98,11 @@
   (when (and (eq (request-state request) :running)
              (not (request-cancel-p request)))
     (let ((reports (request-diagnostics request)))
-      (when (and warning-p (>= (length reports) (1- +diagnostic-limit+)))
+      (when (and secondary-p (>= (length reports) (1- +diagnostic-limit+)))
         (setf (getf (car (last reports)) :truncated) t)
         (return-from publish-diagnostic nil))
-      (let ((copy (miricl-debugger:copy-diagnostic report (if warning-p 2048 32768))))
-        (when (and copy (or (not warning-p) (eq :warning (getf copy :severity))))
+      (let ((copy (miricl-debugger:copy-diagnostic report (if secondary-p 2048 32768))))
+        (when (and copy (or (not secondary-p) (member (getf copy :severity) '(:warning :note))))
           (setf (request-diagnostics request) (nconc reports (list copy)))
           (when (request-observer request)
             (let ((miricl-debugger:*diagnostic-observer* nil))
@@ -321,6 +321,7 @@
    (let* ((sink (make-instance 'capture-stream))
          (*package* (request-package request)) (*readtable* (session-readtable session))
          (miricl-compiler:*compile-evaluations* (session-compile-evaluations session))
+         (miricl-debugger:*compiler-notes* (request-compiler-notes request))
          (miricl-debugger::*diagnostic-cancellation* 'request-cancelled)
          (miricl-debugger:*diagnostic-observer*
            (lambda (record condition) (publish-diagnostic request record condition t)))
@@ -420,11 +421,13 @@
         :revision (if (stringp revision) (copy-seq revision) revision)
         :start start :line line :column column))
 (defun submit (session operation source &key package callback history-p observer
+                                            (compiler-notes miricl-debugger:*compiler-notes*)
                                             (source-name "<request>") revision
                                             (start 0) (line 1) (column 1))
   "Queue a source region at a zero-based character offset and one-based line
 and column. OBSERVER receives each detached report and live condition on the
-worker. CALLBACK receives the settled request, including REQUEST-DIAGNOSTICS."
+worker, or NIL for an opt-in compiler note. CALLBACK receives the settled
+request, including REQUEST-DIAGNOSTICS."
   (check-type session session)
   (unless (member operation '(:eval :compile-and-load :macroexpand-1)) (error "Unknown Lisp service operation ~S." operation))
   (check-type source string)
@@ -439,7 +442,8 @@ worker. CALLBACK receives the settled request, including REQUEST-DIAGNOSTICS."
         (error "The local Lisp request queue is full."))
       (let ((request (%make-request :session session :id (incf (session-next-id session))
                        :operation operation :source (copy-seq source) :package package
-                       :context context :observer observer :callback callback :history-p history-p)))
+                       :context context :observer observer :callback callback :history-p history-p
+                       :compiler-notes (not (null compiler-notes)))))
         (setf (session-queue session) (nconc (session-queue session) (list request)))
         (unless (session-worker-alive-p session)
           (handler-case

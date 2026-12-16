@@ -3416,20 +3416,18 @@
     (then (return (extern.convert_any (call $bool (i32.eqz
       (i31.get_s (ref.cast (ref i31) ,(native-object '(local.get $value))))))))))
   #@(extern.convert_any (call $bool (call $zero
-    (call $number ,(native-object '(local.get $value)))))))
+    (call $numeric-argument ,(native-object '(local.get $value))
+      (i32.const ,(runtime-symbol-id 'zerop)) (i32.const 1) (i32.const 1))))))
 
 (define-runtime-function $ordered-compare-native
     (($left :nullable-object) ($right :nullable-object) ($mode i32)) (:nullable-object)
-  (:locals ($comparison i32))
-  #@(local.set $comparison (call $compare (local.get $left) (local.get $right)))
-  #@(call $bool
-    (if (result i32) (i32.eq (local.get $mode) (i32.const 0))
-      (then (i32.lt_s (local.get $comparison) (i32.const 0)))
-      (else (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
-        (then (i32.gt_s (local.get $comparison) (i32.const 0)))
-        (else (if (result i32) (i32.eq (local.get $mode) (i32.const 2))
-          (then (i32.le_s (local.get $comparison) (i32.const 0)))
-          (else (i32.ge_s (local.get $comparison) (i32.const 0))))))))))
+  (:locals ($id i32))
+  ;; The emitted modes are in the same order as <, >, <= and >=.
+  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 3)) :malformed-form)
+  #@(local.set $id (i32.add (i32.const ,(runtime-symbol-id '<)) (local.get $mode)))
+  #@(call $bool (call $numeric-pair-test (local.get $id) (local.get $left) (local.get $right)
+    (call $numeric-argument-tag (local.get $left) (local.get $id) (i32.const 1) (i32.const 0))
+    (call $numeric-argument-tag (local.get $right) (local.get $id) (i32.const 2) (i32.const 0)))))
 
 (define-runtime-function $native-ordered-compare-inline
     (($left externref) ($right externref) ($mode i32)) (externref)
@@ -5963,7 +5961,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (abs
       ;; Validate before the shared magnitude helpers inspect numeric fields.
       ;; REAL-ABSOLUTE preserves the target's real type and signed-zero rules.
-      #@(local.set $a (call $number (local.get $a)))
+      #@(local.set $a (call $numeric-argument (local.get $a) (local.get $id) (i32.const 1) (i32.const 1)))
       #@(local.set $direct-result
         (if (result (ref eq)) (i32.eq (local.get $tag) (i32.const 5))
           (then (call $complex-absolute (ref.as_non_null (local.get $a)) (i32.const 0)))

@@ -10,6 +10,7 @@
 (defvar *origin* nil)
 (defvar *definition* nil)
 (defvar *related-binding* nil)
+(defvar *rejected-cell* nil)
 (defvar *operation* nil)
 (defvar *phase* nil)
 (defvar *artifact* nil)
@@ -127,6 +128,11 @@
          (concatenate 'string "(SETF " (%name (cadr symbol) qualified) ")"))
         (t "<anonymous>")))
 
+(defun %small-real-p (value)
+  (or (floatp value)
+      (and (rationalp value) (<= (integer-length (numerator value)) 128)
+           (<= (integer-length (denominator value)) 128))))
+
 (defun %preview (datum)
   ;; Summarize before invoking the ordinary printer. Do not dispatch on
   ;; arbitrary user values or traverse an unbounded spine, array or bignum.
@@ -134,7 +140,11 @@
       (let ((*print-pretty* nil) (*print-level* 5) (*print-length* 8)
             (*print-base* 10) (*print-radix* nil) (*print-readably* nil)
             (*print-case* :upcase) (*print-circle* nil))
-        (%short (prin1-to-string (miricl-compiler::compiler-input-summary datum))))
+        (%short (prin1-to-string
+                  (if (or (and (typep datum 'ratio) (%small-real-p datum))
+                          (and (complexp datum) (%small-real-p (realpart datum))
+                               (%small-real-p (imagpart datum))))
+                      datum (miricl-compiler::compiler-input-summary datum)))))
     (error (c) (%secondary-error c "<unavailable>"))))
 
 (defun %steps (origin detail)
@@ -202,16 +212,17 @@
   (and *diagnostic-values*
        (or (cdr detail) (member (car detail)
          '(:unknown-keyword :odd-keywords :invalid-keyword :inactive-block :inactive-restart
-           :unmatched-throw :index-bounds :element-type :function-designator
+           :unmatched-throw :element-type :function-designator
            :loop-variable :loop-driver :loop-clause :loop-using :missing-class
            :structure-form :structure-slot-value :structure-constructor)))))
 
 (defun %array-problem-p (detail)
-  (and (consp detail) (member (car detail) '(:array-contents :array-subscript))
+  (and (consp detail) (member (car detail) '(:array-contents :array-subscript :index-bounds))
        (consp (cdr detail)) (consp (cddr detail)) (consp (cdddr detail))
-       (or (typep (second detail) '(integer 0 255))
-           (and (eq (car detail) :array-subscript) (null (second detail))))
-       (or (typep (fourth detail) '(integer 0 536870910))
+       (if (second detail)
+           (and (not (eq (car detail) :index-bounds)) (typep (second detail) '(integer 0 255)))
+           (not (eq (car detail) :array-contents)))
+       (or (typep (fourth detail) '(integer 0 2147483647))
            (and (eq (car detail) :array-subscript) (second detail) (null (fourth detail))))))
 
 (defun %arity-range (condition)
@@ -234,7 +245,8 @@
     (let ((axis (second detail)) (actual (third detail)) (bound (fourth detail)))
       (return-from %rule-message
         (format nil "~A~A."
-          (cond ((null axis) (format nil "Expected ~D array subscripts" bound))
+          (cond ((eq (car detail) :index-bounds) (format nil "Expected an index from 0 below ~D" bound))
+                ((null axis) (format nil "Expected ~D array subscripts" bound))
                 ((eq (car detail) :array-contents)
                  (format nil "Expected ~D elements along axis ~D" bound axis))
                 (bound (format nil "Expected an index from 0 below ~D for axis ~D" bound axis))
@@ -256,6 +268,7 @@
           (case (car detail)
             (:unmatched-close "Unexpected closing parenthesis")
             (:leading-dot "A dot in a list needs a preceding element")
+            (:empty-pattern "An empty destructuring pattern requires NIL")
             (:dotted-tail "Only one object may follow a dot in a list")
             (:dot-token "A token made entirely of dots must be escaped")
             (:misplaced-comma "A comma requires an enclosing backquote")
@@ -332,9 +345,6 @@
             (:conflicting-tests "Cannot supply both :TEST and :TEST-NOT")
             (:apply-tail "The last argument to APPLY must be a proper list")
             (:array-options "Incompatible array initialization or displacement options")
-            (:index-bounds (if expected
-                               (format nil "Index out of bounds. Expected ~A" (%preview (car expected)))
-                               "Index out of bounds"))
             (:element-type (if expected
                                (format nil "Array element must have type ~A" (%preview (car expected)))
                                "Invalid array element"))
@@ -352,12 +362,19 @@
     (when reason
       (if (%detail-value-p detail)
           (format nil (case (car detail)
-                        ((:index-bounds :element-type :function-designator :function-name :operator-name)
+                        ((:element-type :function-designator :function-name :operator-name)
                          "~A, got ~A.")
                         ((:if-form :quote-form :function-form :the-form)
                          "~A. Subforms supplied: ~A.")
                         (t "~A (~A).")) reason (%preview (cdr detail)))
           (concatenate 'string reason ".")))))
+
+(defun %numeric-argument (condition)
+  (let ((pair (car (%slot condition :numeric-argument))))
+    (and (consp pair) (member (car pair) '(+ - * / 1+ 1- = /= < > <= >= min max
+                                          zerop plusp minusp abs sqrt signum expt
+                                          complex realpart imagpart rational float))
+         (typep (cdr pair) '(integer 1 2147483647)) pair)))
 
 (defun %basic-message (condition)
   ;; This is also the fallback for PRINC. No presentation context, handlers
@@ -373,8 +390,13 @@
       ((and name (typep condition 'unbound-slot))
        (format nil "The slot ~A is unbound." (%name (car name))))
       ((typep condition 'type-error)
-       (let ((expected (%slot condition :expected-type)) (datum (%slot condition :datum)))
-         (cond ((and datum expected *diagnostic-values*)
+       (let ((expected (%slot condition :expected-type)) (datum (%slot condition :datum))
+             (argument (%numeric-argument condition)))
+         (cond ((and argument expected)
+                (format nil "~A expected ~A for argument ~D~A."
+                  (%name (car argument)) (%preview (car expected)) (cdr argument)
+                  (if (and datum *diagnostic-values*) (format nil ", got ~A" (%preview (car datum))) "")))
+               ((and datum expected *diagnostic-values*)
                 (format nil "Expected ~A, got ~A." (%preview (car expected)) (%preview (car datum))))
                (expected (format nil "Expected ~A." (%preview (car expected)))))))
       ((typep condition 'arithmetic-error)
@@ -464,12 +486,67 @@
     (40 "list") (34 "string") (39 "quote") (96 "backquote") (44 "comma")
     (35 "dispatch") (256 "block comment") (otherwise "token")))
 
+(defun %pattern-location (condition)
+  ;; Paths run from the failing subpattern outwards. A default, keyword
+  ;; or &WHOLE binding need not have an operand in the written invocation.
+  ;; Treat condition initargs as arbitrary objects, including circular lists.
+  (let ((parts (car (%slot condition :pattern-path))) (route nil))
+    (loop repeat 16 while (consp parts) do (push (pop parts) route))
+    (when (and route (null parts))
+      (let ((first (car route)) (labels nil))
+        (dolist (part route)
+          (push (cond ((typep part '(integer 1 2147483647))
+                       (format nil (if labels "element ~D" "argument ~D") part))
+                      ((typep part '(integer -2147483647 -1))
+                       (format nil "optional parameter ~D" (- part)))
+                      ((member part '(&whole &aux &rest)) (%name part))
+                      ((and (consp part) (symbolp (car part)) (null (cdr part)))
+                       (format nil "keyword ~A" (%name (car part))))
+                      (t (return-from %pattern-location nil))) labels))
+        (append (list :path (format nil "Destructuring ~{~A~^ / ~}" (nreverse labels)))
+                (when (and (integerp first) (plusp first)) (list :argument first)))))))
+
+(defun %syntax-path (origin datum)
+  ;; On rejection of computed syntax, look for the actual rejected cell
+  ;; (or list), never an EQ name or literal. Give up on a second route,
+  ;; a cycle or incomplete search. Do not descend into quoted data.
+  (when (and origin (not (svref origin 2)) (or *rejected-cell* (consp datum)))
+    (let ((fuel 512) (found nil))
+      (labels ((walk (form route depth)
+                 (when (> depth 16) (return-from %syntax-path nil))
+                 (when (and (consp form) (not (eq (car form) 'quote)))
+                   (loop for cell = form then (cdr cell) for index from 0
+                         while (consp cell) do
+                     (when (minusp (decf fuel)) (return-from %syntax-path nil))
+                     (when (if *rejected-cell* (eq cell *rejected-cell*) (eq (car cell) datum))
+                       (when found (return-from %syntax-path nil))
+                       (setq found (cons (cons (car form) index) route)))
+                     (when (consp (car cell))
+                       (walk (car cell) (cons (cons (car form) index) route) (1+ depth)))))))
+        (walk (svref origin 1) nil 0))
+      (let ((route (nreverse found)) (parts nil))
+        (loop while route for step = (pop route) for op = (car step) for n = (cdr step) do
+          (let ((group (case op
+                         ((let let*) (when (= n 1) "binding"))
+                         ((lambda multiple-value-bind) (when (= n 1) "parameter"))
+                         ((defun defmacro) (when (= n 2) "parameter"))
+                         ((flet labels macrolet) (when (= n 1) "definition")))))
+            (cond ((and group route)
+                   (push (format nil "~A ~A ~D" op group (1+ (cdr (pop route)))) parts)
+                   (when (and route (zerop (cdar route))) (pop route)))
+                  ((and (eq op 'lambda) (>= n 2)) (push (format nil "LAMBDA body ~D" (1- n)) parts))
+                  ((and (eq op 'setq) (oddp n)) (push (format nil "SETQ variable ~D" (ceiling n 2)) parts))
+                  ((and (symbolp op) (plusp n)) (push (format nil "~A operand ~D" (%name op) n) parts))
+                  (t (push (format nil "element ~D" (1+ n)) parts)))))
+        (when parts (list :path (%short (format nil "~{~A~^ / ~}" (nreverse parts)) 512)))))))
+
 (defun %input-error (condition)
   (when (and condition (typep condition 'miricl-compiler::compiler-input-error))
     (let ((context (miricl-compiler::compiler-error-context condition))
           (reason (miricl-compiler::compiler-error-reason condition)))
       (when (and (stringp context) (stringp reason))
         (append (list :context (%short context) :reason (%short reason))
+          (%syntax-path *origin* (miricl-compiler::compiler-error-datum condition))
           (when *diagnostic-values* (list :actual (%preview (miricl-compiler::compiler-error-datum condition)))))))))
 
 (defun %metadata (condition kind)
@@ -494,8 +571,10 @@
                   (when expected (list :expected (%preview (car expected)))))))))
   (case kind
     (:type-error
-     (let ((expected (%slot condition :expected-type)) (actual (%slot condition :datum)))
-       (append (when expected (list :expected (%preview (car expected))))
+     (let ((expected (%slot condition :expected-type)) (actual (%slot condition :datum))
+           (argument (%numeric-argument condition)))
+       (append (when argument (list :operator (%name (car argument)) :argument (cdr argument)))
+               (when expected (list :expected (%preview (car expected))))
                (when (and actual *diagnostic-values*) (list :actual (%preview (car actual)))))))
     (:arity
      (let ((range (%arity-range condition)))
@@ -523,6 +602,28 @@
   (and a b (equal (getf a :source) (getf b :source))
        (equal (getf a :revision) (getf b :revision))
        (eql (getf a :start) (getf b :start)) (eql (getf a :end) (getf b :end))))
+
+(defun %operand-site (pair origin here site)
+  ;; A runtime ordinal need not be a source operand. Require an unexpanded
+  ;; direct call at this very occurrence and no intervening execution in
+  ;; its arguments. Look up the exact reader cell, never the failing value.
+  (when (and pair origin (getf here :start) (not (svref origin 6))
+             (or (not site) (%same-source site here))
+             (eq (svref origin 8) (car pair)) (consp (svref origin 1))
+             (eq (car (svref origin 1)) (car pair)))
+    (let ((tail (cdr (svref origin 1))) (target nil))
+      (loop for index from 1 to 64 while (consp tail) do
+        (let ((item (car tail)))
+          (when (or (consp item) (and (symbolp item) item (not (eq item t)) (not (keywordp item))))
+            (return-from %operand-site nil))
+          (when (= index (cdr pair)) (setq target tail))
+          (setq tail (cdr tail))))
+      (when (and (not tail) target)
+        (let* ((child (%origin (car target) nil target)) (where (%location child nil)))
+          (when (and child (eq (svref child 0) (svref origin 0))
+                     (eq target (svref child 5)) (getf where :start)
+                     (<= (getf here :start) (getf where :start) (getf where :end) (getf here :end)))
+            where))))))
 
 (defun %containing-invocation (origin)
   ;; A uniquely forwarded argument may have its own range. Do not lose
@@ -591,12 +692,14 @@
          (frame (and (not computed) (not child) (eq phase :eval)
                      (find-if (lambda (item) (getf (getf item :site) :source)) frames)))
          (site (getf frame :site))
+         (operand (and (eq phase :eval) (eq kind :type-error)
+                       (%operand-site (%numeric-argument condition) origin here site)))
          ;; A byte offset in the container does not establish a location
          ;; in the source it claims to represent.
          (primary (cond (artifact (list :source (%short artifact 512) :role :artifact))
-                        (t (or site here))))
+                        (t (or operand site here))))
          (outer (and info (svref info 9)))
-         (related (or (and (or site artifact) (not (%same-source primary here)) here)
+         (related (or (and (or site artifact) (not operand) (not (%same-source primary here)) here)
                       (and outer (%location outer nil))))
          (label (and reading (svref state 3) (svref (svref state 3) 5)))
          (first (cond ((and (simple-vector-p label) (= 9 (length label))) (%location label nil))
@@ -638,6 +741,7 @@
       (when (and info (svref info 7)) (list :form-number (svref info 7)))
       (when (or (and origin (svref origin 7)) (and info (svref info 8))) (list :truncated t))
       (when (and eof reason (plusp reason)) (list :notes (list (format nil "~A opened here" (%unfinished reason)))))
+      (when (member kind '(:arity :type-error :program-error)) (%pattern-location condition))
       (when condition (%metadata condition kind)))))
 
 (defun %record-p (record kind)
@@ -650,7 +754,8 @@
               (case key
                 ((:language :severity :phase :kind :operation :role :rule :status) (keywordp value))
                 ((:message :condition :source :label :name :definition :namespace :package :excerpt :text
-                  :operator :input :output :reason :context :data :form) (stringp value))
+                  :operator :input :output :reason :context :path :data :form) (stringp value))
+                (:argument (and (integerp value) (plusp value)))
                 ((:start :end :excerpt-start :id :form-number :minimum :maximum :axis :limit) (integerp value))
                 ((:revision :expected :actual) (or (stringp value) (integerp value)))
                 ((:hide-excerpts :hide-values :hook :truncated) (or (null value) (eq value t)))
@@ -796,6 +901,10 @@ PROVISIONAL defers the user report until COMPLETE-DIAGNOSTIC."
             (format out " ~A" (%plain (string value))))))
       (write-char #\) out)
       (when site (%show-site (list* :source nil site) out t))
+      (when (and (getf record :form) (not (getf record :hide-values)))
+        (format out "~%  = form  ~A" (%plain (getf record :form))))
+      (when (and (getf record :path) (not (eq (getf record :kind) :file-error)))
+        (format out "~%  = ~A" (%plain (getf record :path))))
       (when steps
         (format out "~%  = expanding ~{~A~^ -> ~}"
           (mapcar (lambda (step) (%plain (getf step :operator))) steps))

@@ -84,7 +84,14 @@ if (help) {
   let reports = [];
   function remember(diagnostic, backtrace) {
     if (!diagnostic) return;
-    if (reports.length >= 32) reports.shift();
+    // Warnings arrive with the result, after a live debugger stop. Do not
+    // evict the stop that identifies an abort, even on warning overflow.
+    if (reports.length >= 32) {
+      const warning = reports.findIndex(item => item.diagnostic.severity === 'warning');
+      if (warning !== -1) reports.splice(warning, 1);
+      else if (diagnostic.severity === 'warning') return;
+      else reports.shift();
+    }
     reports.push({diagnostic, backtrace});
   }
   function warnings(result) {

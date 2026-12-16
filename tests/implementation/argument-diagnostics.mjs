@@ -26,6 +26,20 @@ async function exercise(path, mode) {
   try {
     if (mode === 'hir') run('hir');
     run('definitions');
+    for (const [name, operator, argument, written] of [
+      ['repeated', '+', 1, '"same"'], ['late', '+', 10, 'nil'], ['single', '-', 1, '"no"'],
+      ['product', '*', 3, '"no"'], ['quotient', '/', 3, '"no"'], ['ordered', '<', 2, '#c(2 3)'],
+      ['order-first', '>=', 1, ':bad'], ['distinct', '/=', 4, ':bad'], ['maximum', 'MAX', 2, ':bad'],
+      ['step', '1-', 1, 'nil'], ['dynamic', '+', 2, samples.get('dynamic')],
+      ['inner', '+', 2, samples.get('inner').slice(5, -1)],
+    ]) {
+      const d = failure(name, 'type-error');
+      assert.equal(d.operator, operator, d.text);
+      assert.equal(d.argument, argument, d.text);
+      assert.equal(d.primary.start, samples.get(name).indexOf(written), d.text);
+      assert.equal(samples.get(name).slice(d.primary.start, d.primary.end), written, d.text);
+    }
+    assert.equal(run('numeric-condition'), 'T');
     const many = 2147483647;
     for (const [name, actual, min, max] of [
       ['one', 1, 2, 2], ['extra', 3, 2, 2], ['optional', 3, 1, 2], ['missing', 0, 1, 2],

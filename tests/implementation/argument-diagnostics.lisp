@@ -26,6 +26,33 @@
 
 ;;; @one
 (charge 1)
+;;; @repeated
+(+ "same" "same")
+;;; @late
+(+ 1 2 3 4 5 6 7 8 9 nil)
+;;; @single
+(- "no")
+;;; @product
+(* 3 4 "no")
+;;; @quotient
+(/ 24 6 "no")
+;;; @ordered
+(< 1 #c(2 3))
+;;; @order-first
+(>= :bad 0)
+;;; @distinct
+(/= 3 2 1 :bad)
+;;; @maximum
+(max 1 :bad)
+;;; @step
+(1- nil)
+;;; @dynamic
+(apply #'+ 1 (list "two"))
+;;; @inner
+(+ 1 (funcall #'+ 2 "two"))
+;;; @numeric-condition
+(handler-case (funcall #'+ 1 nil)
+  (type-error (c) (and (null (type-error-datum c)) (eq 'number (type-error-expected-type c)))))
 ;;; @extra
 (funcall #'charge 1 2 3)
 ;;; @optional

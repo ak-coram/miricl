@@ -59,6 +59,7 @@
   (let* ((miricl-debugger::*origin*
            (when miricl-debugger::*origin*
              (miricl-debugger::%origin datum miricl-debugger::*origin* cell)))
+         (miricl-debugger::*rejected-cell* cell)
          (miricl-debugger::*related-binding*
            (and miricl-debugger::*origin* earlier (miricl-debugger::%origin (car earlier) nil earlier))))
     (error 'compiler-input-error :context context :datum datum :reason reason)))
@@ -181,65 +182,119 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
     (compiler-input-fail context name "expected a symbol or (SETF symbol)" cell))
   name)
 
-(defun compiler-lambda-list (parameters)
+(defun compiler-parameters (parameters patterns path environment)
   (declare (optimize (safety 3)))
-  (compiler-list-length parameters "lambda list")
-  (let ((mode :required) (seen nil) (markers nil))
-    ;; Store the supplying cells in the two existing lists. ASSOC compares
-    ;; their names and returns the first occurrence on a duplicate.
-    (labels ((variable (cell)
+  ;; Ordinary and destructuring lists use the same positions and parameter
+  ;; checks. Only the latter need a worklist. Each job remembers its ancestor
+  ;; cells so a shared sublist is not mistaken for circular syntax.
+  (let ((mode :required) (seen nil) (markers nil)
+        (context (if patterns "macro lambda list" "lambda list"))
+        (role (if patterns "macro parameter" "lambda parameter"))
+        (first parameters))
+    ;; Do not expand a generalized place here. The SETF expander can
+    ;; itself use DESTRUCTURING-BIND while bootstrapping the validator.
+    (labels ((enqueue (cell ancestors)
+               (rplaca patterns (cons (cons cell ancestors) (car patterns))))
+             (variable (cell &optional allow-pattern)
                (let ((name (first cell)))
-                 (compiler-variable-name name "lambda parameter" cell)
-                 ;; Lambda-list markers remain syntax in parameter positions,
-                 ;; but are ordinary variable names in LET, SETQ and declarations.
-                 (when (member name lambda-list-keywords)
-                   (compiler-input-fail "lambda parameter" name "lambda-list keyword is not a parameter name" cell))
-                 ;; &AUX introduces sequential LET*-style bindings, which may
-                 ;; shadow parameters and earlier auxiliary bindings.
-                 (unless (eq mode :aux)
-                   (let ((earlier (assoc name seen)))
-                     (when earlier
-                       (compiler-input-fail "lambda parameter" name "duplicate parameter name" cell earlier)))
-                   (push cell seen)))))
-      (loop while parameters for cell = parameters for parameter = (pop parameters) do
+                 (cond
+                   ((and patterns allow-pattern (listp name))
+                    (when name (enqueue cell path)))
+                   (t
+                    (compiler-variable-name name role cell)
+                    (when (member name lambda-list-keywords)
+                      (compiler-input-fail role name "lambda-list keyword is not a parameter name" cell))
+                    ;; Auxiliary bindings are sequential and may shadow.
+                    (unless (eq mode :aux)
+                      (if patterns (enqueue cell nil)
+                          (let ((earlier (assoc name seen)))
+                            (when earlier (compiler-input-fail role name "duplicate parameter name" cell earlier))
+                            (push cell seen))))))))
+             (marker-variable (cell allow-pattern)
+               (unless (consp parameters)
+                 (compiler-input-fail context (car cell) "expected a parameter after this keyword" cell))
+               (variable parameters allow-pattern)
+               (pop parameters)))
+      (loop while (consp parameters) for cell = parameters for parameter = (pop parameters) do
+        (when patterns
+          (when (member cell path :test #'eq)
+            (compiler-input-fail context first "circular destructuring syntax" cell))
+          (push cell path))
         (cond
           ((member parameter lambda-list-keywords)
            (let ((earlier (assoc parameter markers)))
              (when earlier
-               (compiler-input-fail "lambda list" parameter "repeated lambda-list keyword" cell earlier)))
+               (compiler-input-fail context parameter "repeated lambda-list keyword" cell earlier)))
            (case parameter
+             (&whole
+              (unless (and patterns (eq first cell))
+                (compiler-input-fail context parameter "&WHOLE must start a destructuring list" cell))
+              (marker-variable cell t))
+             (&environment
+              (unless environment
+                (compiler-input-fail context parameter "&ENVIRONMENT requires an outer macro lambda list" cell))
+              (marker-variable cell nil))
              (&optional (unless (eq mode :required)
-                          (compiler-input-fail "lambda list" parameter "misplaced &OPTIONAL" cell))
+                          (compiler-input-fail context parameter "misplaced &OPTIONAL" cell))
                         (setq mode :optional))
-             (&rest (unless (and (member mode '(:required :optional)) parameters)
-                      (compiler-input-fail "lambda list" parameter "&REST requires one variable before &KEY or &AUX" cell))
-                    (variable parameters) (pop parameters) (setq mode :after-rest))
+             ((&rest &body)
+              (unless (and (or patterns (eq parameter '&rest)) (member mode '(:required :optional)) (consp parameters))
+                (compiler-input-fail context parameter "expected one rest parameter before &KEY or &AUX" cell))
+              (marker-variable cell t) (setq mode :after-rest))
              (&key (unless (member mode '(:required :optional :after-rest))
-                     (compiler-input-fail "lambda list" parameter "misplaced &KEY" cell))
+                     (compiler-input-fail context parameter "misplaced &KEY" cell))
                    (setq mode :key))
              (&allow-other-keys (unless (eq mode :key)
-                                  (compiler-input-fail "lambda list" parameter "misplaced &ALLOW-OTHER-KEYS" cell))
+                                  (compiler-input-fail context parameter "misplaced &ALLOW-OTHER-KEYS" cell))
                                 (setq mode :after-keys))
              (&aux (setq mode :aux))
-             (otherwise (compiler-input-fail "lambda list" parameter "keyword is not valid in an ordinary lambda list" cell)))
+             (otherwise (compiler-input-fail context parameter "invalid lambda-list keyword" cell)))
            (push cell markers))
           ((member mode '(:after-rest :after-keys))
-           (compiler-input-fail "lambda list" parameter "unexpected parameter after &REST or &ALLOW-OTHER-KEYS" cell))
-          ((symbolp parameter) (variable cell))
+           (compiler-input-fail context parameter "unexpected parameter after &REST or &ALLOW-OTHER-KEYS" cell))
+          ((or (symbolp parameter) (and patterns (eq mode :required)))
+           (variable cell (eq mode :required)))
           (t
-           (let ((size (compiler-list-length parameter "lambda parameter")))
-             (unless (and (not (eq mode :required))
-                          (<= 1 size (if (eq mode :aux) 2 3)))
-               (compiler-input-fail "lambda parameter" parameter "invalid parameter specification"))
+           (let ((size (compiler-list-length parameter role)))
+             (unless (and (not (eq mode :required)) (<= 1 size (if (eq mode :aux) 2 3)))
+               (compiler-input-fail role parameter "invalid parameter specification" cell))
              (let ((name (first parameter)))
                (if (and (eq mode :key) (consp name))
                    (progn
                      (unless (and (= (compiler-list-length name "keyword parameter") 2) (symbolp (first name)))
-                       (compiler-input-fail "keyword parameter" name "expected (keyword-name variable)"))
-                     (variable (cdr name)))
-                   (variable parameter)))
-             (when (= size 3) (variable (cddr parameter))))))))
-  t))
+                       (compiler-input-fail "keyword parameter" name "expected (keyword-name variable)" parameter))
+                     (variable (cdr name) t))
+                   (variable parameter (not (eq mode :key)))))
+             (when (= size 3) (variable (cddr parameter)))))))
+      (when parameters
+        (unless (and patterns (member mode '(:required :optional)) (symbolp parameters))
+          (compiler-input-fail context parameters "invalid dotted rest parameter"))
+        (variable (list parameters)))
+      (when patterns
+        (rplacd patterns (nreconc (car patterns) (cdr patterns)))
+        (rplaca patterns nil)))
+    t))
+
+(defun compiler-lambda-list (parameters)
+  (declare (optimize (safety 3)))
+  (compiler-list-length parameters "lambda list")
+  (compiler-parameters parameters nil nil nil))
+
+(defun compiler-macro-parameters (parameters &optional (environment t))
+  (declare (optimize (safety 3)))
+  ;; Visit variable cells in written order, including across nested
+  ;; patterns. Never descend into default forms or literal data here.
+  (let ((patterns (list nil)) (seen nil))
+    (compiler-parameters parameters patterns nil environment)
+    (loop while (cdr patterns) do
+      (let* ((job (second patterns)) (cell (car job)) (name (car cell)))
+        (rplacd patterns (cddr patterns))
+        (if (cdr job)
+            (compiler-parameters name patterns (cdr job) nil)
+            (let ((earlier (assoc name seen)))
+              (when earlier (compiler-input-fail "macro parameter" name "duplicate parameter name" cell earlier))
+              (push cell seen))))))
+  parameters)
 
 (defun compiler-declaration-body (body)
   ;; In a function body one string can separate leading declarations.
@@ -307,39 +362,6 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
   (when (and (stringp (car body)) (consp (cadr body)) (eq (caadr body) 'declare))
     (compiler-input-fail "body" (cadr body) "declaration after an executable string"))
   t)
-
-(defun compiler-macro-parameters (parameters)
-  ;; Validate destructuring spines before the runtime macro lambda-list
-  ;; adapter. Defaults are forms, whose quoted/macro data may be circular.
-  (let ((work (list (cons parameters nil))))
-    (loop while work do
-      (let* ((job (pop work)) (tail (car job)) (path (cdr job)) (mode nil))
-        (loop while (consp tail) do
-          (when (member tail path :test #'eq)
-            (compiler-input-fail "macro lambda list" parameters "circular destructuring syntax"))
-          (push tail path)
-          (let ((spec (car tail)))
-            (cond
-              ((member spec '(&optional &key &aux &rest &body &whole &environment &allow-other-keys))
-               (unless (eq spec '&allow-other-keys) (setq mode spec)))
-              (t
-               (let ((target spec))
-                 (when (and (member mode '(&optional &key &aux)) (consp spec))
-                   (unless (<= 1 (compiler-list-length spec "macro parameter") (if (eq mode '&aux) 2 3))
-                     (compiler-input-fail "macro parameter" spec "invalid parameter syntax"))
-                   (setq target (car spec))
-                   (when (and (eq mode '&key) (consp target))
-                     (unless (= (compiler-list-length target "macro keyword parameter") 2)
-                       (compiler-input-fail "macro keyword parameter" target "expected keyword and pattern"))
-                     (setq target (second target))))
-                 (cond ((consp target) (push (cons target path) work))
-                       ((not (symbolp target))
-                        (compiler-input-fail "macro parameter" target "expected a variable or pattern"))))
-               (when (member mode '(&whole &environment)) (setq mode nil)))))
-          (setq tail (cdr tail)))
-        (unless (symbolp tail)
-          (compiler-input-fail "macro lambda list" tail "invalid dotted rest variable")))))
-  parameters)
 
 (defun compiler-source-form (form)
   (declare (optimize (safety 3)))

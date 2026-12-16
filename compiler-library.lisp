@@ -37,6 +37,10 @@
          (copy (if (plusp flags) (%%compile flags operator args) (cons operator args))))
     (when miricl-debugger::*origin*
       (miricl-debugger::%remember copy (miricl-debugger::%origin original nil)))
+    (when (and miricl-debugger::*analysis* (consp args) (consp (car args))
+               (or (member operator '(lambda let let* multiple-value-bind flet labels))
+                   (not (eq operator (car original)))))
+      (miricl-debugger::%analyze :alias (car args) (second original)))
     copy))
 
 (defun %file-lexical-forms (forms variables functions blocks tags)

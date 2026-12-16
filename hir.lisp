@@ -462,6 +462,8 @@
   ;; inherit a free declaration on an outer binding. Keep free declarations
   ;; lexical even when their binding is captured or subsequently assigned.
   (let ((environment *hir-types*))
+    (when (and types miricl-debugger::*analysis*)
+      (miricl-debugger::%analyze :types variables types *hir-types*))
     (dolist (entry types environment)
       (let* ((key (or (cdr (assoc (car entry) variables)) (car entry)))
              (previous (assoc key environment)))
@@ -897,6 +899,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                     (hir-emit :cell-read (list (hir-cell-for-binding binding)) :single nil :read)
                     (hir-emit :global-read (list *hir-dynamic*) :single (list name) :read)))
          (type (assoc (or binding name) *hir-types*)))
+    (when miricl-debugger::*analysis*
+      (miricl-debugger::%analyze :read name binding environment type))
     (when type
       (setf (hir-value-type value) (cdr type))
       (when (and (plusp *hir-safety-level*)
@@ -979,6 +983,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                        (let ((policy (hir-reference-policy name)))
                          (if (member policy '(inline notinline)) (list name policy) (list name))) :read)))
           (type (and *hir-inline-policy* (assoc (list :ftype (or binding name)) *hir-inline-policy* :test #'equal))))
+      (when (and miricl-debugger::*analysis* (not binding) (not type))
+        (miricl-debugger::%analyze :function name functions))
       (when type (setf (hir-value-type value) (cdr type)))
       value)))
 
@@ -1480,6 +1486,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (push binding bindings) (push binding (hir-function-bindings *hir-function*))
         (push (cons (first definition) binding) local)))
     (setq bindings (nreverse bindings))
+    (when miricl-debugger::*analysis*
+      (miricl-debugger::%analyze :locals form bindings))
     (loop for definition in definitions for binding in bindings do
       (let ((body (compiler-declaration-body (cddr definition))))
         (setf (hir-binding-local binding)
@@ -1572,6 +1580,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (dolist (name (second form))
           (setq local (hir-bind-value name (hir-nth-value value index) local specials))
           (incf index))
+        (when miricl-debugger::*analysis*
+          (miricl-debugger::%analyze :bindings form local))
         (setq *hir-macro-context* (hir-body-declaration-base body local functions))
         (setq local (hir-shadow-specials local specials))
         (let ((result (let ((*hir-debug-level* (native-debug-level (cdddr form) *hir-debug-level*))
@@ -1804,6 +1814,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                             function variables functions targets valuesp inline-decision call-policy)))
                  (lower (car forms) variables functions targets nil forms))))
          (direct-call (form variables functions targets prepared discard)
+           (when miricl-debugger::*analysis*
+             (miricl-debugger::%analyze :call form functions variables *hir-types*))
            (let* ((name (car form))
                   (traversal
                     (and (member name '(some every notany notevery mapcar mapc mapcan map))
@@ -1869,6 +1881,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                (progn
                  (dolist (binding (nreverse pending))
                    (setq local (hir-bind-value (car binding) (cdr binding) local specials)))
+                 (when miricl-debugger::*analysis*
+                   (miricl-debugger::%analyze :bindings (car *hir-source-path*) local))
                  (unless (eq entry *hir-dynamic*)
                    (defer (lambda ()
                             (unless (hir-block-terminator *hir-block*)
@@ -2325,6 +2339,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         ;; Match the existing source binder's detection point: initializers,
         ;; including AUX forms, precede keyword validation and the body.
         (when key-start (hir-emit :check-keywords nil nil (list key-start (nreverse keys) allow) :check))
+        (when miricl-debugger::*analysis*
+          (miricl-debugger::%analyze :bindings form local))
         (setq *hir-macro-context* (hir-body-declaration-base body local functions))
         (when implicit-block (setq body (list (list* 'block (first implicit-block) body))))
         (setq local (hir-shadow-specials local specials))
@@ -2478,6 +2494,7 @@ Unsupported special operators and parameter syntax signal an error."
         (*hir-debug-sites* nil) (*hir-location* nil) (*hir-location-budget* 65536)
         (*hir-macro-context* (hir-import-macro-context environment nil nil)))
     (hir-lambda lambda-expression nil nil nil nil name)
+    (when miricl-debugger::*analysis* (miricl-debugger::%analyze :finish))
     (setf (hir-unit-functions *hir-unit*) (nreverse (hir-unit-functions *hir-unit*)))
     (when (cdr *hir-file-write-checks*) (hir-prune-file-write-checks (cdr *hir-file-write-checks*)))
     (hir-clear-source *hir-unit*)
