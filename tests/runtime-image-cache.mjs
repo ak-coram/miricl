@@ -9,7 +9,8 @@ test('runtime cache follows compiler and host dependencies independently of appl
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-runtime-inputs-'));
   try {
     await fs.cp(new URL('../scripts/', import.meta.url), path.join(workspace, 'scripts'), {recursive: true});
-    const tracked = ['miricl.asd', 'compiler.lisp', 'lem/provider.lisp', 'patches/asdf/series', 'scripts/ports/runtime.lisp'];
+    const tracked = ['miricl.asd', 'compiler.lisp', 'lem/provider.lisp', 'patches/asdf/series', 'scripts/ports/runtime.lisp',
+      'scripts/repl-loopback.lisp', 'editor/transport.lisp', 'miriclj/nrepl/jobs.lisp'];
     const files = [...tracked, '.github/actions/setup-miricl/action.yml',
       'compatibility/package-local-nicknames.lisp', 'libwasmtime.so', 'vendor/asdf/asdf.lisp'];
     for (const file of files) {
@@ -33,6 +34,8 @@ test('runtime cache follows compiler and host dependencies independently of appl
     const key = () => runtimeInputKey({workspace, execute});
     const initial = await key();
     await fs.writeFile(path.join(workspace, 'lem/provider.lisp'), 'application edit');
+    await fs.writeFile(path.join(workspace, 'editor/transport.lisp'), 'editor library edit');
+    await fs.writeFile(path.join(workspace, 'miriclj/nrepl/jobs.lisp'), 'nREPL edit');
     assert.equal(await key(), initial, 'Application-only source changes reuse the compiler');
     await fs.writeFile(path.join(workspace, 'scripts/repl.html'), 'page template edit');
     assert.equal(await key(), initial, 'Pages regenerate independently of compiler images');
@@ -41,6 +44,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
     await fs.writeFile(dependency, 'changed host library');
     let previous = await key(); assert.notEqual(previous, compilerChanged, 'Host dependency bytes invalidate the distribution');
     for (const file of ['scripts/miricl.mjs', 'scripts/repl-diagnostics.mjs', 'scripts/compiler-image-bootstrap.lisp',
+      'scripts/loopback.mjs', 'scripts/host-loopback.mjs', 'scripts/dev-status.mjs', 'scripts/repl-loopback.lisp',
       'vendor/asdf/asdf.lisp', 'libwasmtime.so']) {
       await fs.appendFile(path.join(workspace, file), '\nchanged input');
       const changed = await key(); assert.notEqual(changed, previous, file); previous = changed;

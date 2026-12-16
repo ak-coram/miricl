@@ -102,6 +102,8 @@
                        ("@@MIRICL_REPL_EXAMPLES@@" . "scripts/repl-examples.mjs")
                        ("@@MIRICL_REPL_DIAGNOSTICS@@" . "scripts/repl-diagnostics.mjs")
                        ("@@MIRICL_REPL_DEBUGGER@@" . "scripts/repl-debugger.mjs")
+                       ("@@MIRICL_DEV_STATUS@@" . "scripts/dev-status.mjs")
+                       ("@@MIRICL_REPL_DEVELOPMENT@@" . "scripts/repl-development.mjs")
                        ("@@MIRICL_REPL_CLIENT@@" . "scripts/repl-client.mjs")
                        ("@@MIRICL_SESSION_APP@@" . "app-common/app.mjs")))
         (when (search (car entry) template)

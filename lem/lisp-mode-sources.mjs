@@ -2,8 +2,8 @@
 // The owning submodule Gitlink is checked by files.mjs before these edits.
 export function patchLispMode(files, replaceChecked) {
   const root = '/lem/extensions/lisp-mode/';
-  function patch(name, transform) {
-    const key = root + name + '.lisp', source = files.get(key);
+  function patch(name, transform, directory = root) {
+    const key = directory + name + '.lisp', source = files.get(key);
     if (!source) throw new Error(`Missing selected Lisp-mode source: ${key}`);
     files.set(key, Buffer.from(transform(source.toString())));
   }
@@ -65,12 +65,8 @@ export function patchLispMode(files, replaceChecked) {
     ]) source = form(source, anchor, replacement);
     source = replaceChecked(source, '            (interactive-eval string))))))',
       '            (local-submit-region start end :eval string))))))', 'definition source region');
-    source = replaceChecked(source,
-      "  (setf (variable-value 'completion-spec)\n        (make-completion-spec 'completion-symbol-async :async t))",
-      "  ;; Local lexical completion is a separate service capability.\n  (setf (variable-value 'completion-spec) nil)", 'local Lisp completion');
-    for (const [variable, value] of [['find-definitions-function', 'lisp-find-definitions'], ['find-references-function', 'lisp-find-references']])
-      source = replaceChecked(source, `(setf (variable-value '${variable}) '${value})`,
-                              `(setf (variable-value '${variable}) nil)`, variable);
+    source = form(source, '(defun completion-symbol-async (point then)',
+      '(defun completion-symbol-async (point then) (local-completion point then))');
     source = replaceChecked(source,
       '(send-message-string (current-connection) (format nil "(:emacs-interrupt ~D)" thread-id))',
       '(local-interrupt)', 'synchronous local interrupt');
@@ -108,16 +104,39 @@ export function patchLispMode(files, replaceChecked) {
     source = form(source, '(defun listener-eval (string)', '(defun listener-eval (string) (local-listener-eval string))');
     source = form(source, '(define-command lisp-repl-interrupt ()', '(define-command lisp-repl-interrupt () () (local-interrupt))');
     source = form(source, '(defun repl-compute-context-menu-items ()', '(defun repl-compute-context-menu-items () nil)');
-    source = replaceChecked(source, "(setf (variable-value 'completion-spec) 'repl-completion)",
-                            "(setf (variable-value 'completion-spec) nil)", 'local REPL completion');
     source = form(source, '(defparameter *welcome-text*', `(defparameter *welcome-text*
   ";; MIRICL local Lisp session in the browser.
-;; C-c C-c cancels local requests. Interactive input and the debugger UI
-;; are unavailable; desktop process and socket operations are unavailable.
+;; C-c C-c cancels local requests. M-x lisp-toggle-debugger enables live debugging.
+;; Interactive input, desktop processes and socket operations are unavailable.
 
 ")`);
     return source;
   });
+  patch('lsp-api', source => {
+    // SYMBOL-CLASSIFICATION-STRING encodes class before type ("bfgctmsp").
+    source = replaceChecked(source, ':type\n                                  :class',
+      ':class\n                                  :type', 'completion class and type flags');
+    // Micros supplies empty variable and type descriptions outside SBCL.
+    // Both completion and hover use the same Markdown builder.
+    source = replaceChecked(source, '(when (boundp symbol) "")',
+      "(write-string (or (documentation symbol 'variable) \"\") stream)", 'variable documentation');
+    source = replaceChecked(source, '(list "Type"\n        (with-output-to-string (stream)\n          ""))',
+      `(list (if (find-class symbol nil) "Class" "Type") (or (documentation symbol 'type) ""))`,
+      'type documentation');
+    // :NOT-AVAILABLE is a sentinel, never a dotted lambda list.
+    source = replaceChecked(source, '(cons symbol (micros/backend:arglist symbol))',
+      '(let ((args (micros/backend:arglist symbol))) (if (listp args) (cons symbol args) symbol))',
+      'hover signature');
+    return replaceChecked(source, '(princ-to-string (cons symbol (micros::arglist symbol)))',
+      '(let ((args (micros/backend:arglist symbol))) (when (listp args) (princ-to-string (cons symbol args))))',
+      'completion signature');
+  }, '/deps/micros/');
+  patch('ext/inspector', source => replaceChecked(source,
+    '`(micros:init-inspector\n                         (format nil "(quote ~a)" ,string))',
+    '(list (quote micros:init-inspector) (format nil "(quote ~a)" string))',
+    'local self-evaluating inspection'));
+  patch('ext/completion', source => form(source, '(defun eval-completions (string package)',
+    '(defun eval-completions (string package) (lisp-eval (list (quote micros/lsp-api:completions) string package) package))'));
   patch('ext/eval', source => {
     source = form(source, '(defun eval-region (start end)', '(defun eval-region (start end) (local-eval-region start end))');
     source = form(source, '(define-command lisp-eval-region (start end)',

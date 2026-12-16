@@ -333,47 +333,73 @@
         (then (return (struct.get $direct-function $owner (ref.cast (ref $direct-function) (local.get $function))))))))
   #@(struct.get $obj $a (local.get $function)))
 
-;; Function-name bindings are separate for FOO and (SETF FOO).
-(define-runtime-function $function-documentation
-    (($function :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
-  (:locals ($env :nullable-object) ($marker :nullable-object))
+;; A private, non-binding entry prefixes a source closure's environment or
+;; a compiled function's name. It lives exactly as long as that function.
+;; The name itself can be a cons, as in (SETF name).
+(define-runtime-function $function-marker (($env :nullable-object)) (:nullable-object)
+  (:locals ($marker :nullable-object))
+  #@(if (ref.test (ref $cons) (local.get $env))
+    (then (local.set $marker (call $car (local.get $env)))
+      (if (ref.test (ref $obj) (local.get $marker))
+        (then (if (i32.and (i32.eq (call $tag (local.get $marker)) (i32.const 9))
+                            (i32.eq (call $value-n (local.get $marker)) (i32.const -1)))
+          (then (return (local.get $marker))))))))
+  #@(ref.null eq))
+
+(define-runtime-function $function-name-or-env (($function :nullable-object)) (:nullable-object)
+  (:locals ($env :nullable-object))
+  #@(local.set $env (struct.get $obj $c (ref.cast (ref $obj) (local.get $function))))
+  #@(if (result (ref null eq)) (ref.is_null (call $function-marker (local.get $env)))
+    (then (local.get $env)) (else (call $cdr (local.get $env)))))
+
+(define-runtime-function $function-attribute
+    (($function :nullable-object) ($value :nullable-object) ($op i32)) (:nullable-object)
+  (:locals ($env :nullable-object) ($marker :nullable-object) ($code i32) ($write i32))
+  #@(local.set $write (i32.and (local.get $op) (i32.const 1)))
   #@(if (i32.ne (call $tag (local.get $function)) (i32.const 8))
     (then (call $type-fail (local.get $function) (call $symbol (i32.const ,(runtime-symbol-id 'function)))
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(if (i32.or (ref.test (ref $direct-function) (local.get $function))
                (ref.test (ref $generic-discriminator) (local.get $function)))
     (then
-      (return_call $function-documentation
+      (return_call $function-attribute
         (call $wrapper-source-function (ref.cast (ref $obj) (local.get $function)))
-        (local.get $value) (local.get $write))))
-  #@(if (local.get $write)
+        (local.get $value) (local.get $op))))
+  #@(if (i32.eq (local.get $op) (i32.const 1))
     (then (if (i32.and (i32.eqz (ref.is_null (local.get $value)))
                       (i32.eqz (call $stringp-native (local.get $value))))
       (then (call $type-fail (local.get $value) (call $symbol (i32.const ,(runtime-symbol-id 'string)))
         (i32.const ,(runtime-error-code :expected-designator)))))))
-  ;; Closure environments can carry a private non-variable entry. Keeping the
-  ;; string with its function avoids retaining obsolete expanders in a table.
-  #@(if (call $value-n (local.get $function))
+  #@(local.set $code (call $value-n (local.get $function)))
+  #@(if (i32.and (i32.ne (local.get $code) (i32.const 0))
+          (i32.and (i32.ge_u (i32.sub (local.get $code) (i32.const ,+clos-primitive-base+))
+                             (i32.const ,(length *clos-primitives*)))
+            (i32.and (i32.ne (local.get $code) (i32.const 2147483641))
+                     (i32.ne (local.get $code) (i32.const 2147483644)))))
     (then (return (if (result (ref null eq)) (local.get $write)
       (then (local.get $value)) (else (ref.null eq))))))
   #@(local.set $env (struct.get $obj $c (ref.cast (ref $obj) (local.get $function))))
-  #@(if (i32.eq (call $tag (local.get $env)) (i32.const 7))
-    (then (local.set $marker (call $car (local.get $env)))
-      (if (i32.ne (call $tag (local.get $marker)) (i32.const 9)) (then (local.set $marker (ref.null eq)))
-        (else (if (i32.ne (call $value-n (local.get $marker)) (i32.const -1))
-          (then (local.set $marker (ref.null eq))))))))
+  #@(local.set $marker (call $function-marker (local.get $env)))
   #@(if (i32.eqz (local.get $write))
-    (then (return (if (result (ref null eq)) (ref.is_null (local.get $marker))
-      (then (ref.null eq)) (else (struct.get $obj $a (ref.cast (ref $obj) (local.get $marker))))))))
+    (then
+      (if (ref.is_null (local.get $marker)) (then (return (ref.null eq))))
+      (return (if (result (ref null eq)) (local.get $op)
+        (then (struct.get $obj $b (ref.cast (ref $obj) (local.get $marker))))
+        (else (struct.get $obj $a (ref.cast (ref $obj) (local.get $marker))))))))
   #@(if (ref.is_null (local.get $marker))
-    (then (if (i32.eqz (ref.is_null (local.get $value)))
-      (then (struct.set $obj $c (ref.cast (ref $obj) (local.get $function))
-        (call $cons (call $node (i32.const 9) (i32.const -1) (local.get $value) (ref.null eq) (ref.null eq))
-          (local.get $env))))))
-    (else (if (ref.is_null (local.get $value))
-      (then (struct.set $obj $c (ref.cast (ref $obj) (local.get $function)) (call $cdr (local.get $env))))
-      (else (struct.set $obj $a (ref.cast (ref $obj) (local.get $marker)) (local.get $value))))))
+    (then
+      (if (ref.is_null (local.get $value)) (then (return (ref.null eq))))
+      (local.set $marker (call $node (i32.const 9) (i32.const -1) (ref.null eq) (ref.null eq) (ref.null eq)))
+      (struct.set $obj $c (ref.cast (ref $obj) (local.get $function))
+        (call $cons (local.get $marker) (local.get $env)))))
+  #@(if (i32.eq (local.get $op) (i32.const 1))
+    (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $marker)) (local.get $value)))
+    (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $marker)) (local.get $value))))
   #@(local.get $value))
+
+(define-runtime-function $function-documentation
+    (($function :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
+  #@(call $function-attribute (local.get $function) (local.get $value) (local.get $write)))
 
 (define-runtime-function $function-lambda-expression-native (($function :nullable-object)) (:nullable-object)
   (:locals ($body :nullable-object) ($scan :nullable-object) ($doc :nullable-object)
@@ -388,18 +414,18 @@
         (call $wrapper-source-function (ref.cast (ref $obj) (local.get $function))))))
   #@(if (ref.test (ref $native-function) (local.get $function))
     (then (return (call $three-values (ref.null eq) (call $symbol (i32.const 1))
-      (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))))))
+      (call $function-name-or-env (local.get $function))))))
   #@(local.set $id (call $value-n (local.get $function)))
   #@(if (i32.eq (local.get $id) (i32.const 2147483641))
     (then (return (call $three-values
       (ref.null eq)
       (call $bool (i32.ne (call $vector-length (call $vector-data
         (struct.get $obj $b (ref.cast (ref $obj) (local.get $function))))) (i32.const 0)))
-      (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))))))
+      (call $function-name-or-env (local.get $function))))))
   #@(local.set $closure (call $symbol (i32.const 1)))
   #@(if (i32.eqz (local.get $id))
     (then
-      (local.set $closure (call $bool (i32.eqz (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))))))
+      (local.set $closure (call $bool (i32.eqz (ref.is_null (call $function-name-or-env (local.get $function))))))
       (local.set $body (struct.get $obj $b (ref.cast (ref $obj) (local.get $function))))
       (local.set $scan (local.get $body))
       (block $declarations-done (loop $declarations
@@ -635,9 +661,15 @@
   #@(local.set $id (call $id (local.get $symbol)))
   ;; Initializer closures acquire their global name when installed. Preserve
   ;; that name when the same function is subsequently installed as an alias.
-  #@(if (ref.test (ref $native-function) (local.get $value))
-    (then (if (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $value))))
-      (then (struct.set $obj $c (ref.cast (ref $obj) (local.get $value)) (local.get $name))))))
+  #@(if (if (result i32) (ref.is_null (local.get $value)) (then (i32.const 0))
+          (else (i32.or (ref.test (ref $native-function) (local.get $value))
+                        (i32.eq (call $value-n (local.get $value)) (i32.const 2147483641)))))
+    (then (if (ref.is_null (call $function-name-or-env (local.get $value)))
+      (then
+        (local.set $symbol (call $function-marker (struct.get $obj $c (ref.cast (ref $obj) (local.get $value)))))
+        (struct.set $obj $c (ref.cast (ref $obj) (local.get $value))
+          (if (result (ref null eq)) (ref.is_null (local.get $symbol)) (then (local.get $name))
+            (else (call $cons (local.get $symbol) (local.get $name)))))))))
   ;; A live slot holds the callable itself. NIL clears the slot and leaves
   ;; any never-used sparse page unallocated.
   #@(call $symbol-index-set
@@ -892,7 +924,8 @@
   ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($checked-write-binding) ($value-binding) ($boundp) ($symbol-value)
   ($float-trapped) ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
-  ($wrapper-source-function) ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
+  ($wrapper-source-function) ($function-marker) ($function-name-or-env) ($function-attribute)
+  ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($setf-name-binding) ($function-binding) ($fdefinition) ($canonical-builtin-function)
   ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)

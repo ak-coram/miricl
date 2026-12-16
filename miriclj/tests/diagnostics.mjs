@@ -98,6 +98,16 @@ export async function checkDiagnostics(session, mode) {
   const defs = await read('diagnostics.clj');
   const definitions = {file: 'definitions.clj', revision: 12};
   await run(defs, definitions);
+  const metadata = "((juxt :file :line :column :miriclj/revision :arglists) (meta #'faulty-worker))";
+  const line = defs.slice(0, defs.indexOf('(defn faulty-worker')).split('\n').length;
+  assert.equal((await run(metadata)).value, '["definitions.clj" ' + line + ' 1 12 ([x] [x y] [x y z & remaining])]');
+  assert.equal((await run("(:file (meta #'clojure.set/difference))")).value, '"/core.clj"');
+  for (const [name, prefix] of [['Diagnose', '(defprotocol Diagnose'], ['diagnose', '(diagnose [this]'],
+    ['Broken', '(deftype Broken'], ['->Broken', '(deftype Broken']]) {
+    const query = "((juxt :file :miriclj/start) (meta #'" + name + '))';
+    assert.equal((await run(query)).value, '["definitions.clj" ' + defs.indexOf(prefix) + ']', name);
+  }
+  assert.equal((await run("(:arglists (meta #'diagnose))")).value, '([this])');
   const method = await reject('(diagnose (->Broken))', 'execution', 'ex-info');
   assert.equal(selected(defs, method.diagnostic.primary), '(throw original)');
   assert.equal(method.diagnostic.primary.name, namespace + '/Broken.diagnose');
@@ -127,6 +137,14 @@ export async function checkDiagnostics(session, mode) {
   assert.equal(calls.length, 4);
   assert.equal(selected(defs, calls[0].site), '(throw original)');
   for (const caller of calls.slice(1)) assert.equal(selected(defs, caller.site), '(descend (dec n))');
+  const stack = recursion.backtrace.split('\n');
+  const definitionLine = defs.slice(0, defs.indexOf('(defn descend')).split('\n').length;
+  for (const [index, {id}] of calls.entries()) {
+    const position = index ? (definitionLine + 3) + ':6' : (definitionLine + 2) + ':5';
+    assert.ok(stack[id + 1].endsWith(definitions.file + ':' + position), recursion.backtrace);
+  }
+  const escaped = await reject('(throw original)', 'execution', 'ex-info', {file: 'sample\nfile.clj'});
+  assert.match(escaped.backtrace, /sample\\u000afile\.clj:1:1/iu);
   const forced = await reject('(first pending)', 'execution', 'ex-info');
   assert.equal(forced.diagnostic.primary.source, definitions.file);
   assert.equal(selected(defs, forced.diagnostic.primary), '(throw original)');
@@ -138,6 +156,7 @@ export async function checkDiagnostics(session, mode) {
   await run('(ns ^:miriclj/direct-linking ' + namespace + ') (defn linked [] [(faulty-worker 1)])');
   await run('(ns ^{:miriclj/direct-linking false} ' + namespace + ') (defn live [] [(faulty-worker 1)])');
   await run('(defn faulty-worker [x] (throw (ex-info "Replacement" {})))', {file: 'new.clj'});
+  assert.equal((await run(metadata)).value, '["new.clj" 1 1 nil ([x])]');
   for (const call of ['(linked)', '(old-worker 1)']) {
     const error = await reject(call, 'execution', 'ex-info');
     assert.equal(error.diagnostic.primary.source, definitions.file);
@@ -146,6 +165,11 @@ export async function checkDiagnostics(session, mode) {
   const live = await reject('(live)', 'execution', 'ex-info');
   assert.equal(live.diagnostic.primary.source, 'new.clj');
   assert.equal(live.diagnostic.message, 'Replacement');
+
+  await run('(def watched 0) (add-watch #\'watched :update (fn [_ _ _ x] (when (= x 1) (def watched 2))))',
+    {file: 'watcher.clj'});
+  await run('(def watched 1)', {file: 'outer.clj'});
+  assert.equal((await run("[watched (:file (meta #'watched))]")).value, '[2 "watcher.clj"]');
 
   const reused = {file: 'reused.clj', revision: 'same'};
   await run('(defn before [] (throw original))', reused);
@@ -206,19 +230,26 @@ export async function checkDiagnostics(session, mode) {
 
   const saved = '(defn ^:miriclj/debug earlier [] (throw original))';
   await run(saved, {file: 'retained.clj'});
-  // Both entry kinds share the bounded session table. Fill it with newer
-  // closures. The old callback still has its own qualified name and the
-  // current caller must stay visible after the old locations expire.
+  // Fill the bounded one-shot table. A callback compiled before the
+  // redefinition still has its original site and invokes the live worker.
   await run('(fn [value] (inc value))\n'.repeat(600), {mode: 'hir', file: 'later.clj'});
-  const stale = await reject('(old-callback)', 'execution', 'ex-info');
-  assert.ok(stale.diagnostic.frames.some(frame => frame.name?.includes(namespace + '/nested')));
-  assert.equal(stale.diagnostic.primary.source, options.file);
-  assert.equal(selected('(old-callback)', stale.diagnostic.primary), '(old-callback)');
-  assert.ok(stale.diagnostic.frames.every(frame => frame.site?.source !== definitions.file));
+  const old = await reject('(old-callback)', 'execution', 'ex-info');
+  assert.ok(old.diagnostic.frames.some(frame => frame.name?.includes(namespace + '/nested') &&
+    frame.site?.source === definitions.file && frame.site.revision === definitions.revision &&
+    selected(defs, frame.site) === '(faulty-worker arg)'));
+  assert.equal(old.diagnostic.primary.source, 'new.clj');
+  assert.equal(old.diagnostic.primary.excerpt, undefined);
+  assert.ok(old.diagnostic.frames.some(frame => frame.site?.source === options.file &&
+    selected('(old-callback)', frame.site) === '(old-callback)'));
+  const savedWorker = await reject('(old-worker 4)', 'execution', 'ex-info');
+  assert.equal(savedWorker.diagnostic.primary.source, definitions.file);
+  assert.equal(savedWorker.diagnostic.primary.revision, definitions.revision);
   const retained = await reject('(earlier)', 'execution', 'ex-info');
   assert.equal(retained.diagnostic.primary.source, 'retained.clj');
   assert.equal(retained.diagnostic.primary.excerpt, '(throw original)');
-  const many = '^:miriclj/debug (do\n' + (' (count "' + 'x'.repeat(156) + '")\n').repeat(160) +
+  // Only nested closures can retain excerpts. The one-shot expression
+  // constructing each closure gets its text from the active input instead.
+  const many = '^:miriclj/debug (do\n' + (' (fn [] (count "' + 'x'.repeat(156) + '"))\n').repeat(160) +
     ' (throw original))';
   const limited = await located(many, '(throw original)', 'execution', 'ex-info', {mode: 'hir'});
   assert.ok(limited.truncated, 'Each top-level child shares the request excerpt budget');

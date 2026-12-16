@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 27;
+const coreImageVersion = 28;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);

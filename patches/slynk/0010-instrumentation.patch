@@ -1,0 +1,213 @@
+From: miricl contributors
+Subject: [PATCH] Scope trace and profiling wrappers and bound trace history
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -2996,7 +2996,7 @@
+   (with-buffer-syntax ()
+     (with-output-to-string (*standard-output*)
+       (let ((*print-readably* nil))
+-        (disassemble (eval (read-from-string form)))))))
++        (disassemble (miricl-editor::without-wrappers (eval (read-from-string form))))))))
+ 
+ 
+ ;;;; Simple arglist display
+@@ -3084,29 +3084,14 @@
+ 
+ ;;;; Tracing
+ 
+-;; Use eval for the sake of portability...
+-(defun tracedp (fspec)
+-  (member fspec (eval '(trace))))
+-
+ (defvar *after-toggle-trace-hook* nil
+   "Hook called whenever a SPEC is traced or untraced.
+ 
+ If non-nil, called with two arguments SPEC and TRACED-P." )
+ (defslyfun slynk-toggle-trace (spec-string)
+   (let* ((spec (from-string spec-string))
+-         (retval (cond ((consp spec) ; handle complicated cases in the backend
+-                        (toggle-trace spec))
+-                       ((tracedp spec)
+-                        (eval `(untrace ,spec))
+-                        (format nil "~S is now untraced." spec))
+-                       (t
+-                        (eval `(trace ,spec))
+-                        (format nil "~S is now traced." spec))))
+-         (traced-p (let* ((tosearch "is now traced.")
+-                          (start (- (length retval)
+-                                    (length tosearch)))
+-                          (end (+ start (length tosearch))))
+-                     (search tosearch (subseq retval start end))))
++         (retval (toggle-trace spec))
++         (traced-p (wrapped-p spec 'slynk-backend::ordinary-trace))
+          (hook-msg (when *after-toggle-trace-hook*
+                      (funcall *after-toggle-trace-hook*
+                               spec
+@@ -3116,7 +3101,7 @@
+         retval)))
+ 
+ (defslyfun untrace-all ()
+-  (untrace))
++  (slynk-backend::end-tracing))
+ 
+ 
+ ;;;; Undefing
+--- a/contrib/slynk-trace-dialog.lisp
++++ b/contrib/slynk-trace-dialog.lisp
+@@ -40,23 +40,22 @@
+ 
+ (defparameter *dialog-trace-follows-trace* nil)
+ 
+-(defvar *traced-specs* '())
++(define-symbol-macro *traced-specs* (mapcar #'car (slynk-backend::subscriptions 'trace-dialog)))
+ 
+-(defparameter *visitor-idx* 0)
++(define-symbol-macro *visitor-idx* (slynk-backend::instruments-cursor (slynk-backend::instrumentation)))
+ 
+-(defparameter *visitor-key* nil)
++(define-symbol-macro *visitor-key* (slynk-backend::instruments-visitor (slynk-backend::instrumentation)))
+ 
+-(defvar *unfinished-traces* '())
++(define-symbol-macro *unfinished-traces* (slynk-backend::instruments-unfinished (slynk-backend::instrumentation)))
+ 
+ 
+ ;;;; `trace-entry' model
+ ;;;;
+-(defvar *traces* (make-array 1000 :fill-pointer 0
+-                                  :adjustable t))
++(define-symbol-macro *traces* (slynk-backend::instruments-traces (slynk-backend::instrumentation)))
+ 
+ (defvar *trace-lock* (slynk-backend:make-lock :name "slynk-trace-dialog lock"))
+ 
+-(defvar *current-trace-by-thread* (make-hash-table))
++(define-symbol-macro *current-trace-by-thread* (slynk-backend::instruments-active (slynk-backend::instrumentation)))
+ 
+ (defclass trace-entry ()
+   ((id         :reader   id-of)
+@@ -78,17 +77,17 @@
+ 
+ (defmethod initialize-instance :after ((entry trace-entry) &key)
+   (with-slots (parent id printed-args args) entry
+-    (if parent
+-        (nconc (children-of parent) (list entry)))
+     (setf printed-args
+           (mapcar (lambda (arg)
+-                    (present-for-emacs arg #'slynk-pprint-to-line))
++                    (slynk::inspector-part-text arg))
+                   args))
+     (slynk-backend:call-with-lock-held
+      *trace-lock*
+      (lambda ()
+-       (setf (slot-value entry 'id) (fill-pointer *traces*))
+-       (vector-push-extend entry *traces*)))))
++       (setf (slot-value entry 'id) (miricl-editor::next-id))
++       (when (< (length *traces*) 512)
++         (when (parent-of entry) (push entry (children-of (parent-of entry))))
++         (vector-push-extend entry *traces*))))))
+ 
+ (defmethod print-object ((entry trace-entry) stream)
+   (print-unreadable-object (entry stream)
+@@ -107,11 +106,12 @@
+            collect (list i (slynk::frame-to-string frame))))))
+ 
+ (defun current-trace ()
+-  (gethash (slynk-backend:current-thread) *current-trace-by-thread*))
++  (gethash (miricl-threads:current-thread) *current-trace-by-thread*))
+ 
+ (defun (setf current-trace) (trace)
+-  (setf (gethash (slynk-backend:current-thread) *current-trace-by-thread*)
+-        trace))
++  (let ((thread (miricl-threads:current-thread)))
++    (if trace (setf (gethash thread *current-trace-by-thread*) trace)
++        (remhash thread *current-trace-by-thread*))))
+ 
+ 
+ ;;;; Helpers
+@@ -142,13 +142,12 @@
+                                 :retlist nil)))
+ 
+ (defslyfun trace-or-lose (id)
+-  (when (<= 0 id (1- (length *traces*)))
+-    (or (aref *traces* id)
+-        (error "No trace with id ~a" id))))
++  (or (find id *traces* :key #'id-of)
++      (error "No trace with id ~a" id)))
+ 
+ (defslyfun report-partial-tree (key)
+   (unless (equal key *visitor-key*)
+-    (setq *visitor-idx* 0
++    (setf *visitor-idx* 0 *unfinished-traces* nil
+           *visitor-key* key))
+   (let* ((recently-finished
+            (loop with i = 0
+@@ -158,7 +157,7 @@
+                    collect trace
+                    and do
+                      (incf i)
+-                     (setq *unfinished-traces*
++                     (setf *unfinished-traces*
+                            (remove trace *unfinished-traces*))))
+          (new (loop for i
+                       from (length recently-finished)
+@@ -187,12 +186,13 @@
+   (length *traces*))
+ 
+ (defslyfun clear-trace-tree ()
+-  (setf *current-trace-by-thread* (clrhash *current-trace-by-thread*)
++  (clrhash *current-trace-by-thread*)
++  (setf *visitor-idx* 0
+         *visitor-key* nil
+         *unfinished-traces* nil)
+   (slynk-backend:call-with-lock-held
+    *trace-lock*
+-   (lambda () (setf (fill-pointer *traces*) 0)))
++   (lambda () (setf *traces* (make-array 16 :adjustable t :fill-pointer 0))))
+   nil)
+ 
+ (defslyfun trace-part-or-lose (id part-id type)
+@@ -200,7 +200,8 @@
+          (l (ecase type
+               (:arg (args-of trace))
+               (:retval (slynk::ensure-list (retlist-of trace))))))
+-    (or (nth part-id l)
++    (if (and (integerp part-id) (<= 0 part-id) (< part-id (length l)))
++        (nth part-id l)
+         (error "Cannot find a trace part with id ~a and part-id ~a"
+                id part-id))))
+ 
+@@ -243,7 +244,7 @@
+                    (setf retlist returned-values
+                          printed-retlist
+                          (mapcar (lambda (obj)
+-                                   (present-for-emacs obj #'slynk-pprint-to-line))
++                                   (slynk::inspector-part-text obj))
+                                  (slynk::ensure-list retlist))
+                          (current-trace) parent))))))
+       (when (dialog-traced-p spec)
+@@ -253,14 +254,12 @@
+             (slynk-backend:wrap spec 'trace-dialog
+                                 :before #'before-hook
+                                 :after #'after-hook))
+-      (pushnew spec *traced-specs*)
+       (format nil "~a is now traced for trace dialog" spec))))
+ 
+ (defslyfun dialog-untrace (spec)
+   (with-simple-restart
+       (continue "Never mind, i really want this trace to go away")
+     (slynk-backend:unwrap spec 'trace-dialog))
+-  (setq *traced-specs* (remove spec *traced-specs* :test #'equal))
+   (format nil "~a is now untraced for trace dialog" spec))
+ 
+ (defslyfun dialog-toggle-trace (spec)
+@@ -272,9 +271,8 @@
+   (find spec *traced-specs* :test #'equal))
+ 
+ (defslyfun dialog-untrace-all ()
+-  (let ((regular (length (trace)))
++  (let ((regular (slynk-backend::end-tracing))
+         (dialog (length *traced-specs*)))
+-    (untrace)
+     (mapcar #'dialog-untrace *traced-specs*)
+     (cons regular dialog)))
+ 

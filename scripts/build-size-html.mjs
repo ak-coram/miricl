@@ -5,12 +5,19 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {measureFile, measureWasm} from './wasm-size.mjs';
 
-const artifacts = [
+const runtime = [
   {file: 'miricl-cold.wasm', description: 'Cold interpreter and compiler for bootstrapping', kind: 'wasm'},
   {file: 'miricl-interpreter.wasm', description: 'Import-free interpreter with the compact HIR compiler', kind: 'wasm'},
   {file: 'miricl.wasm', description: 'Import-free interpreter with bootstrapped native compiler', kind: 'wasm'},
   {file: 'miricl-repl.wasm', description: 'Terminal REPL, precompiled compiler and development relay for Node and WASI', kind: 'wasm'},
   {file: 'miricl-asdf.wasm', description: 'Optional ASDF and UIOP library', kind: 'wasm'},
+];
+const clEditorLibraries = [
+  {file: 'miricl-swank.wasm', description: 'Optional Swank server for SLIME', kind: 'wasm'},
+  {file: 'miricl-slynk.wasm', description: 'Optional Slynk server for SLY', kind: 'wasm'},
+];
+const miricljNrepl = {file: 'miriclj-nrepl.wasm', description: 'Optional nREPL server for miriclj', kind: 'wasm'};
+const applications = [
   {file: 'miricl.html', description: 'Complete browser REPL page', kind: 'html'},
   {file: 'todo.html', description: 'Complete Common Lisp + CLOS TODO page', kind: 'html'},
   {file: 'game-of-life/', description: 'Game of Life — total HTML, loader, runtime image and application',
@@ -79,8 +86,8 @@ const clysmArtifacts = [
     kind: 'application', files: ['index.html', 'filesystem.bin.gz'].map(file => `build/clysm/site/${file}`)},
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
-const artifactDefinitions = [...artifacts, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
+const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
+  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, miricljNrepl, ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const number = value => value.toLocaleString('en-US');
@@ -149,7 +156,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
   if (selection !== 'lem' && fs.existsSync(miricljManifest)) {
     const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
     if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
-        assets.includes(path.basename(miricljWasi.file)) ||
+        [miricljWasi, miricljNrepl, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
         !assets.every(name => typeof name === 'string' && /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.clj)$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
       throw new Error('Invalid miriclj site asset list.');
@@ -157,10 +164,13 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       description: 'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger',
       files: [...assets, 'build.json'].map(name => 'build/miriclj/site/' + name)}, miricljImage, miricljWasi];
   }
-  const selected = selection === 'lem' ? [artifacts.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [...artifacts,
+  // Local builds can produce each editor library independently. Published builds ship all three.
+  const includeLibrary = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
+  const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
+      ...runtime, ...clEditorLibraries.filter(includeLibrary), ...applications,
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
-      ...selectedCoalton, ...miricljArtifacts,
+      ...selectedCoalton, ...miricljArtifacts, ...(includeLibrary(miricljNrepl) ? [miricljNrepl] : []),
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
@@ -201,7 +211,7 @@ function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publ
 }
 
 export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = 'image-sizes.json', downloads = new Map()} = {}) {
-  const required = report.selection === 'lem' ? [{file: 'miricl.wasm'}, ...lemArtifacts] : artifacts;
+  const required = report.selection === 'lem' ? [{file: 'miricl.wasm'}, ...lemArtifacts] : [...runtime, ...applications];
   if (report.schemaVersion !== 1 || !Array.isArray(report.artifacts)
     || (report.selection !== undefined && report.selection !== 'lem')
     || required.some(required => !report.artifacts.some(artifact => artifact.file === required.file)))
@@ -231,15 +241,16 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   </tr>`;
   };
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
+  const isMiriclj = ({file}) => file === 'miriclj/' || file.startsWith('build/miriclj/') || file === miricljNrepl.file;
   const rows = [
-    ['Runtime files', artifact => artifact.kind === 'wasm' && !artifact.file.includes('/')],
+    ['Runtime files', artifact => artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact)],
     ['Standalone applications', artifact => artifact.kind === 'html'],
     ['Game of Life', artifact => artifact.file.startsWith('game-of-life/')],
     ['FriCAS', artifact => artifact.file === 'fricas/' || artifact.file.startsWith('build/fricas/')],
     ['Maxima', artifact => artifact.file === 'maxima/' || artifact.file.startsWith('build/maxima/')],
     [initializedAcl2 ? 'ACL2' : 'ACL2 (development preview)', artifact => artifact.file === 'acl2/' || artifact.file.startsWith('build/acl2/')],
     ['Coalton', artifact => artifact.file === 'coalton/' || artifact.file.startsWith('build/coalton/')],
-    ['miriclj', artifact => artifact.file === 'miriclj/' || artifact.file.startsWith('build/miriclj/')],
+    ['miriclj', isMiriclj],
     ['Clysm', artifact => artifact.file === 'clysm/' || artifact.file.startsWith('build/clysm/')],
     ['LEM', artifact => artifact.file === 'lem/' || artifact.file.startsWith('build/lem/')],
     ['McCLIM', artifact => artifact.file === 'mcclim/' || artifact.file.startsWith('build/mcclim/')],

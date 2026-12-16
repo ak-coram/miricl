@@ -65,12 +65,15 @@
         (let* ((seeds (and bootstrap-ownership-p roots (compiler-image-symbol-seeds records imports)))
                (packed (compiler-image-records-string records seeds))
                (compiler-package (find-package :miricl-compiler)))
-          (labels ((defun-name (form)
+          (labels ((extension-metadata-p (form)
+                     (and (consp form) (eq (car form) 'miricl-debugger::%install-extension-metadata)))
+                   (defun-name (form)
                      (when (and (consp form) (eq (car form) 'defun)) (second form)))
                    (filter-form (form &optional top-level)
                      (let ((name (defun-name form)))
                        (cond
                          ((atom form) form)
+                         ((and top-level (extension-metadata-p form)) nil)
                          ((and (member name names :test #'equal)
                                (or (eq (symbol-package (if (consp name) (second name) name)) compiler-package)
                                    ;; A plain private DEFUN installs only its
@@ -99,7 +102,9 @@
                    (%invalidate-all-dispatch)
                    (setq miricl-compiler::*compiler-state* :ready
                          miricl-compiler::*compiler-origin* :image
-                         miricl-compiler:*compile-evaluations* ,*compile-evaluations-default*))))))))))
+                         miricl-compiler:*compile-evaluations* ,*compile-evaluations-default*))))
+              ;; Attach to the actual compiled entry, after the last factory.
+              (remove-if-not #'extension-metadata-p *clos-library*)))))))
 
 (defun compiler-image-private-functions (names)
   ;; These file preparation and FASL writing helpers are first called after

@@ -14,6 +14,10 @@ cold := build_dir / 'miricl-cold.wasm'
 wasi_repl := build_dir / 'miricl-repl.wasm'
 precompiled := build_dir / 'miricl.wasm'
 interpreter_only := build_dir / 'miricl-interpreter.wasm'
+asdf_image := build_dir / 'miricl-asdf.wasm'
+clojure_dir := 'build/miriclj'
+nrepl := build_dir / 'miriclj-nrepl.wasm'
+editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + quote(node)
 
 # List available commands.
 default:
@@ -57,9 +61,57 @@ update-submodules:
 build:
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-wasm.lisp {{ quote(build_dir) }}
 
-# Report raw, gzip, Brotli, and per-section sizes for all runtime images.
-size: build
-    {{ quote(node) }} scripts/wasm-size.mjs {{ quote(cold) }} {{ quote(interpreter_only) }} {{ quote(precompiled) }} {{ quote(wasi_repl) }}
+# Report the base images and any optional libraries present in the same directory.
+size: build image-sizes
+
+image-sizes:
+    files=({{ quote(cold) }} {{ quote(interpreter_only) }} {{ quote(precompiled) }} {{ quote(wasi_repl) }}); \
+    for file in {{ quote(build_dir) }}/{miricl-asdf,miricl-swank,miricl-slynk,miriclj-nrepl}.wasm; do \
+      if [[ -f "$file" ]]; then files+=("$file"); fi; \
+    done; \
+    {{ quote(node) }} scripts/wasm-size.mjs "${files[@]}"
+
+# Build each optional library against existing matching runtime and ASDF images.
+build-swank:
+    {{ quote(node) }} scripts/build-editor.mjs swank {{ quote(precompiled) }} {{ quote(build_dir / 'miricl-swank.wasm') }} {{ quote(asdf_image) }}
+
+build-slynk:
+    {{ quote(node) }} scripts/build-editor.mjs slynk {{ quote(precompiled) }} {{ quote(build_dir / 'miricl-slynk.wasm') }} {{ quote(asdf_image) }}
+
+build-nrepl:
+    {{ quote(node) }} scripts/build-editor.mjs nrepl {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
+
+build-editors: build-swank build-slynk build-nrepl
+
+# Test actual distribution commands. The browser cases require Chromium.
+test-editor-transport runtime='node':
+    {{ editor_node }} tests/dev-status.mjs {{ quote(precompiled) }} {{ quote(wasi_repl) }} {{ quote(runtime) }}
+    for mode in local browser; do {{ editor_node }} tests/editor-loopback.mjs {{ quote(precompiled) }} {{ quote(wasi_repl) }} {{ quote(runtime) }} "$mode"; done
+
+test-editor-libraries:
+    {{ quote(node) }} tests/editor-metaspec.mjs
+    {{ quote(node) }} tests/editor-libraries.mjs {{ quote(build_dir) }}
+    {{ quote(node) }} tests/editor-help.mjs {{ quote(build_dir) }}
+    {{ quote(node) }} tests/editor-compilation.mjs {{ quote(build_dir) }}
+    {{ quote(node) }} tests/editor-save.mjs {{ quote(build_dir) }}
+
+test-editor-rpc runtime='node' mode='local':
+    {{ editor_node }} tests/editor-rpc.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} {{ quote(mode) }}
+    if [[ {{ quote(mode) }} == browser ]]; then {{ editor_node }} tests/editor-reload.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} browser; fi
+    if [[ {{ quote(mode) }} == browser ]]; then {{ editor_node }} tests/editor-examples.mjs miricl {{ quote(build_dir) }} {{ quote(runtime) }}; fi
+
+# Run the pinned clients in clean Emacs sessions.
+test-editor-clients runtime='node' mode='local' servers='both':
+    {{ editor_node }} tests/editor-clients.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} {{ quote(mode) }} {{ quote(servers) }}
+
+test-editor-reconnect runtime='node' servers='both':
+    {{ editor_node }} tests/editor-reconnect.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} browser {{ quote(servers) }}
+
+test-nrepl:
+    {{ quote(node) }} miriclj/tests/nrepl/library.mjs {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
+    {{ editor_node }} miriclj/tests/nrepl/application.mjs {{ quote(clojure_dir / 'site/miriclj-repl.wasm') }} {{ quote(nrepl) }}
+    {{ editor_node }} miriclj/browser-test.mjs {{ quote(clojure_dir / 'site') }} {{ quote(nrepl) }}
+    for runtime in node wasmtime; do {{ editor_node }} tests/editor-examples.mjs miriclj {{ quote(build_dir) }} "$runtime" {{ quote(clojure_dir / 'site') }}; done
 
 # Inventory migrated CL kernels and remaining runtime WAT source definitions.
 runtime-rewrite-progress output='build/runtime-rewrite-progress.json':

@@ -1,0 +1,64 @@
+From: miricl contributors
+Subject: [PATCH] Dispatch nested editor requests and bound response traversal
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -1028,7 +1028,7 @@
+     (let ((c *emacs-connection*))
+       (etypecase c
+         (multithreaded-connection
+-         (receive-if (lambda (e) (event-match-p e pattern)) timeout))
++         (receive-editor-event pattern timeout))
+         (singlethreaded-connection
+          (wait-for-event/event-loop c pattern timeout))))))
+ 
+@@ -1381,7 +1381,7 @@
+                             :version ,(lisp-implementation-version)
+                             :program ,(lisp-implementation-program))
+       :machine (:instance ,(machine-instance)
+-               :type ,(machine-type)
++               :type ,(or (machine-type) "WebAssembly")
+                :version ,(machine-version))
+       :features ,(features-for-emacs)
+       :modules ,*bundled-modules*
+@@ -2096,7 +2096,10 @@
+              (sldb-condition (c)
+                (handle-sldb-condition c))))))
+     (send-to-emacs `(:debug-return
+-                     ,(current-thread-id) ,level ,*sldb-stepping-p*))
++                     ,(current-thread-id) ,level
++                     ;; SLDB must keep its buffer for the outstanding
++                     ;; EVAL-IN-FRAME callback when returning to a parent.
++                     ,(or *sldb-stepping-p* (> level 1))))
+     (wait-for-event `(:sldb-return ,(1+ level)) t) ; clean event-queue
+     (when (> level 1)
+       (send-event (current-thread) `(:sldb-return ,level)))))
+--- a/swank/rpc.lisp
++++ b/swank/rpc.lisp
+@@ -111,17 +111,6 @@
+   (loop for c across (format nil "~6,'0x" length)
+         do (write-byte (char-code c) stream)))
+ 
+-(defun switch-to-double-floats (x)
+-  (typecase x
+-    (double-float x)
+-    (float (coerce x 'double-float))
+-    (null x)
+-    (list (loop for (x . cdr) on x
+-                collect (switch-to-double-floats x) into result
+-                until (atom cdr)
+-                finally (return (append result (switch-to-double-floats cdr)))))
+-    (t x)))
+-
+ (defun prin1-to-string-for-emacs (object package)
+   (with-standard-io-syntax
+     (let ((*print-case* :downcase)
+@@ -130,7 +119,7 @@
+           (*package* package)
+           ;; Emacs has only double floats.
+           (*read-default-float-format* 'double-float))
+-      (prin1-to-string (switch-to-double-floats object)))))
++      (prin1-to-string (miricl-editor:wire-form object)))))
+ 
+ 
+ #| TEST/DEMO:

@@ -94,7 +94,8 @@ const site = await fs.mkdtemp(path.join(directory, 'site-'));
 await fs.mkdir(path.join(site, 'examples'));
 const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs',
   ...new Set(examples.map(example => example.file))];
-const shared = ['repl-debugger.mjs', 'repl-diagnostics.mjs', 'miricl-loader.mjs'];
+const shared = ['repl-debugger.mjs', 'repl-diagnostics.mjs', 'miricl-loader.mjs',
+  'dev-status.mjs', 'repl-development.mjs'];
 const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];
 await Promise.all([
   ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),

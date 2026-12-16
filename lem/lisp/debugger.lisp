@@ -1,0 +1,155 @@
+;;;; Local debugger. The worker owns the live continuation. Only the editor
+;;;; touches buffers, and every response addresses one particular stop.
+(in-package #:lem-lisp-mode/connection)
+
+(defun debug-buffer (request)
+  (find request (lem:buffer-list) :key (lambda (b) (lem:buffer-value b 'debug-owner))))
+
+(defun close-debug-view (request)
+  (let ((buffer (debug-buffer request)))
+    (when buffer
+      (setf (lem:buffer-value buffer 'debug-owner) nil)
+      (lem:kill-buffer buffer))))
+
+(defun debug-buffer-killed (buffer)
+  (let ((request (lem:buffer-value buffer 'debug-owner)))
+    (when request
+      (setf (lem:buffer-value buffer 'debug-owner) nil)
+      (miricl-ide-services:cancel (connection-session (local-request-connection request))
+                                  (local-request-service request)))))
+
+(defun write-debug-view (stop out)
+  (format out "~A~%~%a abort   c continue   r restart   f frame   e eval   v source~%" (getf stop :message))
+  (when (getf stop :step) (write-line "s step into   x step over   o step out" out))
+  (loop for label in (getf stop :restarts) for n from 0 do (format out "  ~D  ~A~%" n label))
+  (when (getf stop :reply) (format out "~%=> ~A~%" (getf stop :reply)))
+  (format out "~%Frame ~D  ~A~%" (getf stop :index)
+          (or (getf stop :form) "No live lexical environment"))
+  (dolist (pair (getf stop :locals)) (format out "  ~A = ~A~%" (car pair) (cdr pair)))
+  (format out "~%Backtrace~%")
+  (loop for frame in (getf stop :frames) for i from 0 for site = (getf frame :site) do
+    (format out "~A ~D  ~A" (if (= i (getf stop :index)) ">" " ") i (getf frame :name))
+    (when (getf site :source)
+      (format out "  ~A:~D:~D" (getf site :source) (getf site :line) (getf site :column)))
+    (terpri out)))
+
+(defun show-debug-stop (request stop)
+  (let ((buffer (or (debug-buffer request)
+                    (lem:make-buffer (lem:unique-buffer-name "*Lisp Debugger*")))))
+    (lem:switch-to-window (lem:pop-to-buffer buffer))
+    (unless (lem:buffer-value buffer 'debug-owner)
+      (lem:change-buffer-mode buffer 'lem-lisp-mode/internal::local-debug-mode)
+      (setf (lem:buffer-value buffer 'debug-owner) request)
+      (lem:add-hook (lem:variable-value 'lem:kill-buffer-hook :buffer buffer) 'debug-buffer-killed))
+    (setf (lem:buffer-value buffer 'debug-stop) stop)
+    (lem:with-buffer-read-only buffer nil
+      (lem:erase-buffer buffer)
+      (lem:insert-string (lem:buffer-point buffer)
+                         (with-output-to-string (s) (write-debug-view stop s)))
+      (lem:buffer-start (lem:buffer-point buffer)))
+    (setf (lem:buffer-read-only-p buffer) t)))
+
+(defun enqueue-debug-stop (request service stop)
+  (let* ((connection (local-request-connection request))
+         (session (connection-session connection)))
+    (lem:send-event
+     (lambda ()
+       (when (eq stop (miricl-ide-services:request-stop service))
+         (handler-case
+             (if (and (local-request-active request) (destination-live-p request)
+                      (eq service (local-request-service request)))
+                 (show-debug-stop request stop)
+                 (miricl-ide-services:cancel session service))
+           (error (condition)
+             (miricl-ide-services:cancel session service)
+             (lem-browser::record-failure (connection-owner connection) :debugger condition))))))))
+
+(defun active-stop ()
+  (let* ((buffer (lem:current-buffer))
+         (request (lem:buffer-value buffer 'debug-owner))
+         (service (and request (local-request-service request)))
+         (stop (lem:buffer-value buffer 'debug-stop)))
+    (unless (and service stop (connection-live-p (local-request-connection request))
+                 (eq stop (miricl-ide-services:request-stop service)))
+      (lem:editor-error "There is no active debugger stop in this buffer."))
+    (values stop service)))
+
+(defun answer-stop (operation &optional index text)
+  ;; A prompt runs a nested editor loop. Capture ownership before prompting
+  ;; so a cancellation or replacement stop cannot redirect the answer.
+  (multiple-value-bind (stop service) (active-stop)
+    (case operation
+      (:select (unless index (setf index (lem:prompt-for-integer "Frame: " :min 0))))
+      (:eval (unless text (setf text (lem:prompt-for-string "Evaluate in frame: "))))
+      (:restart
+       (unless index (setf index (lem:prompt-for-integer "Restart: " :min 0)))
+       (unless text (setf text (lem:prompt-for-string "Argument list expression (empty for none): ")))
+       (when (zerop (length text)) (setf text nil))))
+    (unless (eq stop (miricl-ide-services:request-stop service))
+      (lem:editor-error "This debugger stop has expired."))
+    (miricl-ide-services:debug-command service stop operation index text)))
+
+(defun visit-frame ()
+  (let* ((stop (active-stop))
+         (site (getf (nth (getf stop :index) (getf stop :frames)) :site))
+         (buffer (local-site-buffer site)))
+    (unless buffer
+      (lem:editor-error "No unchanged source buffer for this frame."))
+    ;; Switching windows restores that window's saved point.
+    (lem:switch-to-window (lem:pop-to-buffer buffer))
+    (unless (lem:move-to-position (lem:current-point) (1+ (getf site :start)))
+      (lem:editor-error "Invalid position for this frame."))))
+
+(in-package #:lem-lisp-mode/internal)
+(define-major-mode local-debug-mode lisp-ui-mode
+    (:name "Local Debugger" :keymap *local-debug-keymap*))
+
+(define-command lisp-toggle-debugger () ()
+  (let* ((connection (ensure-local-connection))
+         (enable (not (connection-value connection :debugger))))
+    (setf (connection-value connection :debugger) enable)
+    (display-message "Local Lisp debugger ~A" (if enable "enabled" "disabled"))))
+
+(define-command lisp-debug-region (start end) (:region)
+  (setf (connection-value (ensure-local-connection) :debugger) t)
+  (local-submit-region start end :eval))
+
+(define-command lisp-debug-defun () ()
+  (setf (connection-value (ensure-local-connection) :debugger) t)
+  (lisp-eval-defun))
+
+(defun local-breakpoint (name add)
+  (let* ((package (find-package (current-package)))
+         (symbol (and package (find-symbol (string-upcase name) package)))
+         (connection (ensure-local-connection)))
+    (unless symbol (editor-error "Unknown symbol in the current package."))
+    (miricl-ide-services:session-breakpoint (connection-session connection) symbol add)
+    (when add (setf (connection-value connection :debugger) t))
+    (display-message "Breakpoint ~A ~A" symbol (if add "set" "removed"))))
+
+(define-command lisp-debug-break (name) ((:string "Function in current package: "))
+  (local-breakpoint name t))
+(define-command lisp-debug-unbreak (name) ((:string "Function in current package: "))
+  (local-breakpoint name nil))
+(define-command lisp-debug-frame (&optional number) ()
+  (lem-lisp-mode/connection::answer-stop :select number))
+(define-command lisp-debug-eval (&optional text) ()
+  (lem-lisp-mode/connection::answer-stop :eval nil text))
+(define-command lisp-debug-source () () (lem-lisp-mode/connection::visit-frame))
+(define-command lisp-debug-restart (&optional number text) ()
+  (lem-lisp-mode/connection::answer-stop :restart number text))
+(define-command lisp-debug-abort () () (lem-lisp-mode/connection::answer-stop :abort))
+(define-command lisp-debug-continue () () (lem-lisp-mode/connection::answer-stop :continue))
+(define-command lisp-debug-step-into () () (lem-lisp-mode/connection::answer-stop :into))
+(define-command lisp-debug-step-over () () (lem-lisp-mode/connection::answer-stop :over))
+(define-command lisp-debug-step-out () () (lem-lisp-mode/connection::answer-stop :out))
+(define-key *local-debug-keymap* "a" 'lisp-debug-abort)
+(define-key *local-debug-keymap* "q" 'lisp-debug-abort)
+(define-key *local-debug-keymap* "c" 'lisp-debug-continue)
+(define-key *local-debug-keymap* "r" 'lisp-debug-restart)
+(define-key *local-debug-keymap* "f" 'lisp-debug-frame)
+(define-key *local-debug-keymap* "e" 'lisp-debug-eval)
+(define-key *local-debug-keymap* "v" 'lisp-debug-source)
+(define-key *local-debug-keymap* "s" 'lisp-debug-step-into)
+(define-key *local-debug-keymap* "x" 'lisp-debug-step-over)
+(define-key *local-debug-keymap* "o" 'lisp-debug-step-out)

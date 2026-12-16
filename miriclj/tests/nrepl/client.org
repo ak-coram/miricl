@@ -1,0 +1,70 @@
+* Check the miriclj listener with a stock client
+
+The guest implements the [[https://github.com/nrepl/nrepl/blob/16cc5cb0f2adae44d389ba23c864a02eaa4e71a5/doc/modules/ROOT/pages/ops.adoc][nREPL 1.8.0 operations]] over bencode.
+[[file:client.clj][The client check]] uses the unmodified =nrepl.core= and =nrepl.transport=
+libraries. It opens two sessions, evaluates multiple forms, loads unsaved
+source, supplies Unicode input and interrupts a busy evaluation. It closes
+both sessions and leaves the server running.
+
+Run these examples from the repository root. Start a listener on
+=127.0.0.1:7888= using the [[file:../../../editor.org][editor guide]]. With a Clojure launcher that
+already has nREPL on its classpath, run
+
+#+begin_src sh
+clojure miriclj/tests/nrepl/client.clj 7888
+#+end_src
+
+** Reproduce the offline release check
+
+We tested the stock nREPL 0.6.0 client and Clojure 1.10.0 bundled with
+Leiningen 2.9.1. On a machine with that standalone distribution already
+installed, the following wrapper uses Leiningen's own classpath. The
+ordinary build and automated tests require no JVM or Clojure installation.
+
+#+begin_src sh
+mkdir -p build/nrepl-client
+cat > build/nrepl-client/project.clj <<'EOF'
+(defproject miriclj-test "0.0.1" :eval-in :leiningen :profiles {:dev {:dependencies ^:replace []}})
+EOF
+cat > build/nrepl-client/stock-client.sh <<'EOF'
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+export LEIN_NO_USER_PROFILES=1 LEIN_OFFLINE=1
+export LEIN_JVM_OPTS='-Xmx128m -XX:ActiveProcessorCount=2'
+exec lein with-profile -base,-dev run -m clojure.main "$1" "$2"
+EOF
+chmod +x build/nrepl-client/stock-client.sh
+build/nrepl-client/stock-client.sh "$PWD/miriclj/tests/nrepl/client.clj" 7888
+#+end_src
+
+Stop the manual listener before running the full matrix. With matching
+miricl and miriclj artifacts built, these commands exercise the Node
+terminal and the Chromium worksheet relayed by Wasmtime and by Node.
+The harness passes an absolute client script path and a port to the
+wrapper. Set =MIRICL_TEST_PORT_OFFSET= to move all test ports together.
+
+#+begin_src sh
+just build-nrepl
+MIRICLJ_NREPL_CLIENT="$PWD/build/nrepl-client/stock-client.sh" just test-nrepl
+#+end_src
+
+Look for =Stock nREPL client verified= on each connection. Without
+=MIRICLJ_NREPL_CLIENT=, the same recipe runs the independent [[file:wire.mjs][wire
+fixture]] and [[file:checks.mjs][protocol checks]] on all three paths.
+
+** Guest boundaries
+
+Send Clojure source text to =eval= and =load-file=. Lookup and completion
+use the live guest namespaces and Vars. Guest hook options name loaded,
+qualified Vars. There is no JVM classpath, CIDER middleware or guest
+root output subscription. Check =describe= for the available operations.
+An interrupted or finished request releases its output streams, including
+streams conveyed to futures.
+
+Each listener allows 64 retained sessions and 128 queued or running
+requests. A bencode frame has a 4 MiB limit. Printed fields in a single
+response truncate at 2 MiB. Use =nrepl.middleware.print/stream?= to
+receive larger results in chunks and =nrepl.middleware.print/quota= to
+bound lazy results. Close unused sessions explicitly. A retained session
+can reconnect until the listener stops or the application reloads.

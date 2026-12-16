@@ -1932,6 +1932,9 @@
                   (%%structure-access object class slot value t)) class slot 1))))))
         (setf (%get class :struct-accessors) accessors))
       (unless constructor-option (setq constructors (list (list (%struct-name "MAKE-" text package)))))
+      ;; Keep actual generated names, including custom and BOA constructors.
+      ;; Typed structures have a descriptor even when they have no class.
+      (setf (%get class :struct-functions) (list* predicate copier (%map 'car constructors)))
       (%%while constructors
         (let* ((spec (pop constructors)) (constructor (car spec)) (boa (cadr spec)))
           (if (cdr spec)
@@ -1996,7 +1999,18 @@
           (car (%cell options :identity-with-one-argument)) (car (%cell options :documentation))))
   (%invalidate-all-dispatch) name)
 (defun %expand-object-form (operator args)
-  (let ((*gensym-counter* 0)) (%expand-object-form-1 operator args)))
+  (let* ((*gensym-counter* 0) (form (%expand-object-form-1 operator args)))
+    (if (and (member operator '(defclass defmethod defgeneric))
+             (boundp 'miricl-debugger::*origin*) miricl-debugger::*origin*
+             (fboundp 'miricl-debugger::%object-form))
+        (miricl-debugger::%object-form form
+          (case operator
+            (defgeneric (remove-if-not (lambda (item) (eq (car item) 'declare)) (cddr args)))
+            (defmethod
+             (let ((rest (cdr args)))
+               (loop while (and rest (atom (car rest)) (car rest)) do (pop rest))
+               (miricl-compiler::compiler-declaration-body (cdr rest))))))
+        form)))
 (defun %expand-object-form-1 (operator args)
   (cond ((eq operator 'define-method-combination)
          (if (or (not (cdr args)) (and (cadr args) (symbolp (cadr args))))

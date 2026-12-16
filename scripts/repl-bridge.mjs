@@ -4,6 +4,7 @@ import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {extractComponentCore} from './miricl-loader.mjs';
+import {checkPorts} from './host-loopback.mjs';
 
 // The REPL deliverable also carries a precompiled core without WASI imports or
 // stack-switching instructions, so Node can use it without experimental flags.
@@ -16,17 +17,17 @@ export async function replCompilerImage(interpreterPath) {
 }
 
 export async function startReplBridge(component, {devServer = false, tcpBridge = false, directory = '.',
-  tcpPort = 4005, websocketPort = 4006, httpPort = 8000} = {}) {
-  for (const port of [tcpPort, websocketPort, httpPort])
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError('Ports must be integers from 1 to 65535.');
+  tcpPort = 4005, websocketPort = 4006, httpPort = 8000, editorPorts = []} = {}) {
   const ports = [websocketPort, ...(tcpBridge ? [tcpPort] : []), ...(devServer ? [httpPort] : [])];
-  if (new Set(ports).size !== ports.length) throw new Error('Enabled listeners need distinct ports.');
+  checkPorts(editorPorts, ports);
+  const authorized = new Set(editorPorts);
   const core = extractComponentCore(await fs.readFile(component), 'miricl.repl-bridge', `${component} (miricl-repl.wasm)`);
-  const memory = new WebAssembly.Memory({initial: 324});
+  const memory = new WebAssembly.Memory({initial: 334});
   const handles = new Map();
   const events = new Map();
   const listeners = [];
   const sockets = new Set();
+  let editorClients = 0;
   const cleanup = [];
   const root = devServer ? await fs.realpath(directory) : undefined;
   if (devServer && !(await fs.stat(root)).isDirectory()) throw new Error('The served path must be a directory.');
@@ -49,15 +50,22 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       while (events.size && budget--) {
         const [handle, {event, result}] = events.entries().next().value;
         events.delete(handle);
-        try { instance.exports.callback(event, handle, result); }
+        try {
+          // A Node bind is asynchronous. Deliver it before any completion
+          // on the same accept stream, even if a peer is already queued.
+          const stream = !event && handles.get(handle);
+          if (stream) stream.binding = result !== 0;
+          instance.exports.callback(event, handle, result);
+          if (stream) readable(stream);
+        }
         catch (error) { if (error === exited) return; throw error; }
       }
       if (events.size) schedule();
     });
   }
   function complete(stream, event, value) {
-    if (closed) return;
-    stream.pending = null;
+    if (closed || handles.get(stream.handle) !== stream) return;
+    if (event) stream.pending = null;
     events.set(stream.handle, {event, result: value});
     schedule();
   }
@@ -80,7 +88,7 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       return 16;
     }
     if (stream.kind === 'accept') {
-      if (!stream.queue.length) return -1;
+      if (stream.binding || !stream.queue.length) return -1;
       store(p, stream.queue.shift());
       return 16;
     }
@@ -149,31 +157,48 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
     create(_family, p) { result(p, allocate({kind: 'socket'})); },
     bind(...args) {
       const resource = handles.get(args[0]);
-      resource.port = args[2];
-      resource.host = args.slice(3, 7).join('.');
-      result(args.at(-1));
+      const port = args[2];
+      const out = args.at(-1);
+      if (args[1] || args.slice(3, 7).join('.') !== '127.0.0.1' ||
+          !(ports.includes(port) || authorized.has(port))) {
+        store(out, 1); store(out + 4, 0);
+      } else {resource.port = port; result(out);}
     },
     listen(handle, p) {
       const resource = handles.get(handle);
-      const stream = {kind: 'accept', queue: []};
+      if (!resource.port || resource.server) {store(p, 1); store(p + 4, 5); return;}
+      const editor = authorized.has(resource.port);
+      const stream = {kind: 'accept', queue: [], binding: editor};
       stream.handle = allocate(stream);
-      const server = net.createServer(socket => {
-        if (stream.queue.length >= 8) { socket.destroy(); return; }
+      const server = net.createServer({allowHalfOpen: editor, highWaterMark: 16384}, socket => {
+        if (closed || !handles.has(stream.handle) || stream.queue.length >= (editor ? 16 : 8) ||
+            (editor && editorClients >= 16)) {
+          socket.destroy(); return;
+        }
+        if (editor) editorClients++;
         sockets.add(socket);
         const peer = {kind: 'socket', socket};
         socket.on('error', () => {});
-        socket.on('close', () => sockets.delete(socket));
+        socket.on('close', () => {if (editor) editorClients--; sockets.delete(socket);});
         stream.queue.push(allocate(peer));
         readable(stream);
       });
       resource.server = server;
       const ready = new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(resource.port, resource.host, () => resolve(server.address()));
+        server.listen(resource.port, '127.0.0.1', () => {
+          if (closed || !handles.has(handle)) server.close();
+          resolve(server.address());
+        });
       });
-      // Install the rejection handler before starting the second listener.
-      ready.catch(() => {});
-      listeners.push({server, ready});
+      if (editor) {
+        ready.then(() => complete(stream, 0, 0), error =>
+          complete(stream, 0, error.code === 'EACCES' || error.code === 'EPERM' ? -4 : -5));
+      } else {
+        // Install the rejection handler before starting the second listener.
+        ready.catch(() => {});
+        listeners.push(ready);
+      }
       result(p, stream.handle);
     },
     receive(handle, p) {
@@ -217,7 +242,13 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       });
       return -1;
     },
-    'cancel-read': cancel, 'cancel-write': cancel,
+    'cancel-read': cancel, 'cancel-write': cancel, 'cancel-accept': cancel,
+    'drop-accept'(handle) {
+      const stream = handles.get(handle);
+      stream.pending = null;
+      for (const peer of stream.queue) services['drop-socket'](peer);
+      handles.delete(handle); events.delete(handle);
+    },
     'drop-reader'(handle) {
       if (handles.get(handle)?.kind === 'file-read') handles.get(handle).socket.destroy();
       handles.delete(handle); events.delete(handle);
@@ -304,7 +335,9 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
     'drop-file-status'(handle) { handles.delete(handle); },
     'drop-task'(handle) { handles.delete(handle); },
     'drop-socket'(handle) {
-      handles.get(handle)?.socket?.destroy();
+      const resource = handles.get(handle);
+      resource?.socket?.destroy();
+      resource?.server?.close();
       handles.delete(handle);
     },
     'new-set': () => allocate({kind: 'set'}),
@@ -316,8 +349,8 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
     events.clear();
     for (const remove of cleanup) remove();
     for (const socket of sockets) socket.destroy();
-    for (const {server} of listeners) server.close();
     for (const resource of handles.values()) {
+      resource.server?.close();
       if (resource.kind === 'file-read') resource.socket.destroy();
       if (resource.kind === 'file') resource.descriptor.close().catch(() => {});
     }
@@ -326,9 +359,13 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
   try {
     ({instance} = await WebAssembly.instantiate(core, {'': services}));
     instance.exports.configure(0, Number(devServer) | Number(tcpBridge) << 1);
-    instance.exports.configure(1, tcpPort); instance.exports.configure(2, websocketPort); instance.exports.configure(3, httpPort);
+    if (tcpBridge) instance.exports.configure(1, tcpPort);
+    instance.exports.configure(2, websocketPort);
+    if (devServer) instance.exports.configure(3, httpPort);
+    for (const port of authorized) instance.exports.configure(4, port);
+    if (authorized.size) instance.exports.configure(5, 1);
     instance.exports.run();
-    const addresses = await Promise.all(listeners.map(listener => listener.ready));
+    const addresses = await Promise.all(listeners);
     const tcp = tcpBridge && addresses.find(address => address.port === tcpPort);
     const websocket = addresses.find(address => address.port === websocketPort);
     const http = devServer && addresses.find(address => address.port === httpPort);

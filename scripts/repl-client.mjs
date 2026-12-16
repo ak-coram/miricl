@@ -2,12 +2,14 @@
 import {config} from './repl-examples.mjs';
 import {createReplDebugger} from './repl-debugger.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
+import {worksheetDevelopment} from './repl-development.mjs';
 
 config.createDebugger = createReplDebugger;
 config.diagnosticUI = diagnosticUI;
 config.createWorker = () => {
   const url = URL.createObjectURL(new Blob([document.getElementById('miricl-worker').textContent], {type: 'text/javascript'}));
   const running = new Worker(url);
+  const development = worksheetDevelopment(running);
   const release = () => URL.revokeObjectURL(url);
   running.addEventListener('message', event => {if (event.data.type === 'ready') release();});
   running.addEventListener('error', release);
@@ -17,7 +19,7 @@ config.createWorker = () => {
     if (data.type === 'start') {
       const encoded = document.getElementById('miricl-wasm').textContent.trim();
       const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-      post({type: 'initialize', bytes: bytes.buffer}, [bytes.buffer]);
+      post({type: 'initialize', bytes: bytes.buffer, development}, [bytes.buffer]);
     } else post(data);
   };
   return running;

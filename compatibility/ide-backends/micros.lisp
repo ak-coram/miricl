@@ -6,6 +6,10 @@
 
 (defimplementation gray-package-name () :miricl-gray)
 
+(defimplementation arglist (name)
+  (multiple-value-bind (parameters known) (miricl-debugger:function-signature name)
+    (if known parameters :not-available)))
+
 (defimplementation package-local-nicknames (package)
   (miricl-packages:package-local-nicknames package))
 

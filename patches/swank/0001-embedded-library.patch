@@ -1,0 +1,65 @@
+From: miricl contributors
+Subject: [PATCH] Use bundled modules and explicit configuration in the Wasm guest
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -762,13 +762,9 @@
+           (error "Incoming connection doesn't know the password.")))
+       (set-stream-timeout stream nil))))
+ 
+-(defun slime-secret ()
+-  "Finds the magic secret from the user's home directory.  Returns nil
+-if the file doesn't exist; otherwise the first line of the file."
+-  (with-open-file (in
+-                   (merge-pathnames (user-homedir-pathname) #p".slime-secret")
+-                   :if-does-not-exist nil)
+-    (and in (read-line in nil ""))))
++(defvar *connection-secret* nil
++  "Optional secret supplied explicitly by the guest application.")
++(defun slime-secret () *connection-secret*)
+ 
+ (defun serve-requests (connection)
+   "Read and process all requests on connections."
+@@ -1425,6 +1421,8 @@
+                              ,@args))
+     (wait-for-emacs-return tag)))
+ 
++(defvar *bundled-modules* nil)
++
+ (defvar *swank-wire-protocol-version* nil
+   "The version of the swank/slime communication protocol.")
+ 
+@@ -1451,7 +1449,7 @@
+                :type ,(machine-type)
+                :version ,(machine-version))
+       :features ,(features-for-emacs)
+-      :modules ,*modules*
++      :modules ,*bundled-modules*
+       :package (:name ,(package-name *package*)
+                :prompt ,(package-string-for-prompt *package*))
+       :version ,*swank-wire-protocol-version*)))
+@@ -2580,16 +2578,14 @@
+ ;;;;; swank-require
+ 
+ (defslimefun swank-require (modules &optional filename)
+-  "Load the module MODULE."
+-  (dolist (module (ensure-list modules))
+-    (unless (member (string module) *modules* :test #'string=)
+-      (catch 'dont-load
+-        (require module (if filename
+-                            (filename-to-pathname filename)
+-                            (module-filename module)))
+-        (assert (member (string module) *modules* :test #'string=)
+-                () "Required module ~s was not provided" module))))
+-  *modules*)
++  "Check the modules already loaded in this application."
++  (declare (ignore filename))
++  ;; Contribs also require previously provided prerequisites during LOAD.
++  (let ((available (or *bundled-modules* *modules*)))
++    (dolist (module (ensure-list modules))
++      (unless (member module available :test #'string-equal)
++        (error "No bundled Swank module ~S." module)))
++    available))
+ 
+ (defvar *find-module* 'find-module
+   "Pluggable function to locate modules.

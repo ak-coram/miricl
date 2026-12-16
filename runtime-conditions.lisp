@@ -207,7 +207,7 @@
 
 (define-runtime-function $debug-condition (($condition :nullable-object)) ()
   (:locals ($hook :nullable-object) ($binding :nullable-object) ($result :nullable-object) ($thrown i32)
-           ($previous :nullable-object) ($event :nullable-object))
+           ($previous :nullable-object) ($event :nullable-object) ($locations :nullable-object))
   #@(call $capture-backtrace)
   #@(local.set $hook (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*debugger-hook*)))))
   #@(if (i32.eqz (ref.is_null (local.get $hook)))
@@ -217,13 +217,26 @@
           (call $symbol (i32.const ,(runtime-symbol-id '*debugger-hook*))) (ref.null eq)))
         (drop (call $callback2 (local.get $hook) (local.get $condition) (local.get $hook)))
         (global.set $dynamic-variables (local.get $binding))))
+  ;; The language hook may decline, and BREAK must bind it to NIL. Give
+  ;; the owning dynamic extent a live debugger before falling back to the
+  ;; connected terminal or worksheet. A restart can still transfer here.
+  #@(if (call $boundp ,(clos-library-reference 'miricl-debugger:*invoke-debugger-hook*))
+    (then (if (i32.eqz (ref.is_null (call $symbol-value
+            ,(clos-library-reference 'miricl-debugger:*invoke-debugger-hook*))))
+      (then (drop (call $apply ,(clos-library-reference 'miricl-debugger::%invoke-debugger)
+        (call $cons (local.get $condition) (ref.null eq))))))))
   #@(local.set $previous (global.get $diagnostic-event))
   #@(local.set $event (call $capture-diagnostic (local.get $condition) (i32.const 0)))
+  ;; A completed error event also carries the saved stack's location
+  ;; suffixes. Keep them private and paired across nested debugger stops.
+  #@(local.set $locations (call $cdr (local.get $event)))
+  #@(local.set $event (call $car (local.get $event)))
   #@(if (i32.and (i32.and (global.get $debug-connected)
       (i32.and (i32.eqz (global.get $debug-internal)) (i32.eqz (ref.is_null (global.get $debug-frames)))))
       (i32.and (global.get $thread-active) (i32.eqz (global.get $javascript-depth))))
     (then (global.set $debug-internal (i32.const 1))
       (global.set $diagnostic-event (local.get $event))
+      (global.set $backtrace-locations (local.get $locations))
       (drop ,(debug-protected-call
         #@(call $apply (if (result (ref null eq)) (i32.eq (global.get $debug-connected) (i32.const 2))
           (then ,(clos-library-reference 'miricl-debugger::%terminal))
@@ -235,6 +248,7 @@
   #@(global.set $last-condition (local.get $condition))
   #@(global.set $error (call $value-n (local.get $condition)))
   #@(call $capture-backtrace)
+  #@(global.set $backtrace-locations (local.get $locations))
   #@(call $transfer-to (ref.null eq) (ref.null eq)))
 
 (define-runtime-function $fail (($code i32)) ()

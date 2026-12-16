@@ -44,9 +44,8 @@ wasmtime run -W stack-switching=y -S p3=y miriclj-repl.wasm
 
 * Develop your own browser app
 
-Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and
-[[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. The inline Clojure runs in the page and has direct
-access to the DOM.
+Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and
+[[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]]. The page starts nREPL only in development mode.
 
 #+begin_src html
 <!doctype html>
@@ -60,12 +59,17 @@ access to the DOM.
           (str "Hello, " name "!")))
   (greet "world")
 </script>
+<script type="text/x-clojure" id="nrepl">
+  (miriclj/load-library "/miriclj-nrepl.wasm")
+  (def editor (nrepl.server/start-server :port 7888))
+</script>
 <script type="module">
   import {loadMiricl} from "./miricl-loader.mjs";
 
   const dev = location.hostname === "127.0.0.1" && location.search === "?dev";
   const app = await loadMiricl("./miriclj-image.wasm.gz", {dev});
   await app.evaluateClojure(document.querySelector("#app").textContent);
+  if (dev) await app.evaluateClojure(document.querySelector("#nrepl").textContent);
   window.clj = app.clojureFunction;
   document.querySelector("button").disabled = false;
 </script>
@@ -76,49 +80,18 @@ directory. Only the HTML, loader and compressed image need to ship.
 
 #+begin_src sh
 # Node.js
-node miricl.js miriclj-repl.wasm --dev-server --repl-bridge
+node miricl.js miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
 
 # Wasmtime
 wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
-  --dir .::. miriclj-repl.wasm --dev-server --repl-bridge
+  --dir .::. miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
 #+end_src
 
-Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. Once the heading says =Hello, world!=,
-enter =(greet "Ada")= in the terminal. The heading changes to =Hello, Ada!=
-without a reload. Open [[http://127.0.0.1:8000/index.html][the same page without ?dev]] to run it without
-the REPL connection.
-
-** Connect Emacs
-
-The terminal and any plain TCP client on =127.0.0.1:4005= share the
-page's Clojure session. In your Clojure source buffer, press =M-:= and
-evaluate this expression.
-
-#+begin_src emacs-lisp
-(progn
-  (require 'inf-lisp)
-  (setq-local inferior-lisp-buffer "*miriclj*")
-  (pop-to-buffer (make-comint "miriclj" '("127.0.0.1" . 4005)))
-  (inferior-lisp-mode))
-#+end_src
-
-Return to the source buffer, select =(greet "Emacs")= and run
-=M-x lisp-eval-region=. The heading changes to =Hello, Emacs!=.
-
-* Run a standalone REPL in Emacs
-
-To work without a browser or TCP server, put the terminal files in your
-source buffer's working directory. Use the same Emacs expression above
-with the =pop-to-buffer= line replaced by one of these calls.
-
-#+begin_src emacs-lisp
-;; Node.js
-(pop-to-buffer (make-comint "miriclj" "node" nil "miricl.js" "miriclj-repl.wasm"))
-
-;; Wasmtime
-(pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"
-                            "-S" "p3=y" "miriclj-repl.wasm"))
-#+end_src
+Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. When the button is enabled, connect
+your nREPL client to =127.0.0.1:7888=. Evaluate =(user/greet "Ada")= in
+the editor or terminal to change the heading without a reload.
+Open [[http://127.0.0.1:8000/index.html][the same page without ?dev]] to run without the REPL connection.
+See [[file:../editor.org][editor setup]] for standalone use.
 
 * Build and package Clojure code
 
@@ -193,12 +166,10 @@ takes precedence over the namespace setting.
 
 * Debugging and disassembly
 
-Ordinary HIR and native calls can report source locations, the expansion
-chain and a Clojure stack trace. Session locations can expire and are
-omitted from saved images and libraries. Use =^:miriclj/native-disassembly=
-to keep locations and the native listing, or =^:miriclj/debug= for
-interactive HIR with bounded source excerpts. The worksheet can also
-show the currently submitted text and all captured miricl frames.
+Definitions keep source locations by default, including in compiled
+libraries and saved images. Inspect a Var with
+=(select-keys (meta #'unit-price) [:file :line :column :arglists :doc])=.
+Redefining it updates the location. Older closures keep their own sites.
 
 In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
 and re-evaluate its definition to inspect it if an error reaches the
@@ -208,18 +179,11 @@ to enable it for subsequent definitions in that namespace. Set
 At a stop, select a Clojure frame and enter an expression such as
 =(get prices sku)= to evaluate it with that frame's locals and namespace.
 
-The miriclj extension =clojure.core/disassemble= prints MIRICL's
-disassembly for every arity of a Clojure function. Ordinary native code,
-including the packaged Clojure core, inherits MIRICL's DEBUG policy.
-At the default DEBUG 1 a native function can report module information
-without retaining an instruction listing. Add =^:miriclj/native-disassembly=
-to a function name, expression or namespace to retain a native listing
-at DEBUG 2 or higher. This also applies MIRICL's optimization policy for
-that DEBUG level. Set =^{:miriclj/native-disassembly false}= to return
-to the inherited MIRICL policy. Use =^:miriclj/debug= for HIR stepping.
-Pass a Var, as in
-=(disassemble #'unit-price)=, or pass a closure
-directly. An argument count, as in =(disassemble unit-price 2)=,
+Use =(disassemble #'unit-price)= to inspect every arity of a function.
+Native functions show module information by default. Add
+=^:miriclj/native-disassembly= to a function name, expression or namespace
+and recompile to retain the instructions. Set =^{:miriclj/native-disassembly false}=
+to cancel an inherited request. An argument count, as in =(disassemble unit-price 2)=,
 selects the worker a call with that many arguments would run. A heading
 such as =Arity 2+= identifies a variadic worker. Built-in functions backed
 by a single Common Lisp entry support the one-argument form. The listing

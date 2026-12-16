@@ -130,6 +130,10 @@ async function exercise(path, mode) {
     assert.equal(edited.primary.line, config.line + 1);
     assert.equal(edited.primary.column, 2);
     assert.equal(edited.primary.revision, config.revision);
+    for (const revision of [-1, 2 ** 30, 'x'.repeat(129), '📄'.repeat(129)])
+      assert.throws(() => evaluate(region, {revision}), /revision/iu);
+    for (const revision of [2 ** 30 - 1, '📄'.repeat(128)])
+      assert.equal(failure(region, {revision}).diagnostic.primary.revision, revision);
     const pending = evaluate(source['unfinished-input'], {eof: false});
     assert.ok(pending.incomplete && pending.pending);
     assert.equal(pending.pending.severity, 'pending');

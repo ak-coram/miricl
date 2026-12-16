@@ -1,0 +1,158 @@
+From: miricl contributors
+Subject: [PATCH] Respect installed binding names and lexical macroexpansion context
+
+--- a/contrib/swank-package-fu.lisp
++++ b/contrib/swank-package-fu.lisp
+@@ -36,21 +36,10 @@
+            (ccl::sd-refnames definition))))
+ 
+ (defun list-class-symbols (name)
+-  (let* ((class (find-class name))
+-         (slots (swank-mop:class-direct-slots class)))
+-    (labels ((extract-symbol (name)
+-               (if (and (consp name) (eql (car name) 'setf))
+-                   (cadr name)
+-                   name))
+-             (slot-accessors (slot)
+-               (nintersection (copy-list (swank-mop:slot-definition-readers slot))
+-                              (copy-list (swank-mop:slot-definition-readers slot))
+-                              :key #'extract-symbol)))
+-      (list* (class-name class)
+-             (mapcan #'slot-accessors slots)))))
++  (swank/backend::miricl-class-symbols name *package*))
+ 
+ (defslimefun export-structure (name package)
+-  (let ((*package* (guess-package package)))
++  (let* ((*package* (guess-package package)) (*buffer-package* *package*))
+     (when *package*
+       (let* ((name (from-string name))
+              (symbols (cond #+(or sbcl ccl)
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -2559,7 +2559,7 @@
+ ;;;; Macroexpansion
+ 
+ (defvar *macroexpand-printer-bindings*
+-  '((*print-circle* . nil)
++  '((*print-circle* . t)
+     (*print-pretty* . t)
+     (*print-escape* . t)
+     (*print-lines* . nil)
+--- a/contrib/swank-macrostep.lisp
++++ b/contrib/swank-macrostep.lisp
+@@ -58,7 +58,7 @@
+ 	(if (not compiler-macros?)
+ 	    (values nil "Not a macro form")
+ 	    (multiple-value-bind (expansion expanded?)
+-		(compiler-macroexpand-1 form)
++		(macroexpand-1-in-context form context t)
+ 	      (if expanded?
+ 		  (values expansion nil)
+ 		  (values nil "Not a macro or compiler-macro form")))))))
+@@ -69,7 +69,7 @@
+            (handler-case
+                (read-from-string string)
+              (error (condition)
+-               (unless (debug-on-swank-error)
++               (unless (swank::debug-on-swank-error)
+                  (return-from macro-form-p
+                    `(:error ,(format nil "Read error: ~A" condition))))))))
+       `(:ok ,(macro-form-type form compiler-macros? context)))))
+@@ -86,7 +86,7 @@
+      :macro)
+     ((and compiler-macros?
+           (multiple-value-bind (expansion expanded?)
+-              (compiler-macroexpand-1 form)
++              (macroexpand-1-in-context form context t)
+             (declare (ignore expansion))
+             expanded?))
+      :compiler-macro)
+@@ -103,18 +103,19 @@
+ (define-condition expansion-in-context-failed (simple-error)
+   ())
+ 
+-(defmacro throw-expansion (form &environment env)
+-  (throw *macrostep-tag* (macroexpand-1 form env)))
++(defmacro throw-expansion (form compiler-p &environment env)
++  (throw *macrostep-tag* (if compiler-p (compiler-macroexpand-1 form env)
++                            (macroexpand-1 form env))))
+ 
+ (defmacro throw-collected-macro-forms (form &environment env)
+   (throw *macrostep-tag* (collect-macro-forms form env)))
+ 
+-(defun macroexpand-1-in-context (form context)
++(defun macroexpand-1-in-context (form context &optional compiler-p)
+   (handler-case
+       (macroexpand-and-catch
+-       `(throw-expansion ,form) context)
++       `(throw-expansion ,form ,compiler-p) context)
+     (error ()
+-      (macroexpand-1 form))))
++      (if compiler-p (compiler-macroexpand-1 form) (macroexpand-1 form)))))
+ 
+ (defun collect-macro-forms-in-context (form context)
+   (handler-case
+@@ -145,18 +146,18 @@
+ 
+ ;;;; Tracking Pretty Printer
+ 
++(defvar *marker-base* #xe000)
++
+ (defun marker-char-p (char)
+-  (<= #xe000 (char-code char) #xe8ff))
++  (<= 0 (- (char-code char) *marker-base*) #x8ff))
+ 
+ (defun make-marker-char (id)
+-  ;; using the private-use characters U+E000..U+F8FF as markers, so
+-  ;; that's our upper limit for how many we can use.
+   (assert (<= 0 id #x8ff))
+-  (code-char (+ #xe000 id)))
++  (code-char (+ *marker-base* id)))
+ 
+ (defun marker-char-id (char)
+   (assert (marker-char-p char))
+-  (- (char-code char) #xe000))
++  (- (char-code char) *marker-base*))
+ 
+ (defparameter +whitespace+ (mapcar #'code-char '(9 13 10 32)))
+ 
+@@ -170,13 +171,22 @@
+ 
+ #-clisp
+ (defun collect-form-positions (expansion printed-expansion forms)
+-  (loop for (start end)
+-     in (collect-marker-positions
+-         (pprint-to-string expansion (make-tracking-pprint-dispatch forms))
+-         (length forms))
+-     collect (when (and start end)
+-               (list (find-non-whitespace-position printed-expansion start)
+-                     (find-non-whitespace-position printed-expansion end)))))
++  ;; Input can itself contain private-use characters. Keep them distinct
++  ;; from the marker IDs, even when they occur inside string literals.
++  (let ((*marker-base*
++          (loop for base in '(#xe000 #xe900 #xf0000 #x100000)
++                unless (let ((*marker-base* base))
++                         (some #'marker-char-p printed-expansion))
++                  return base)))
++    (when (and forms *marker-base*)
++      (when (> (length forms) #x900) (setq forms (subseq forms 0 #x900)))
++      (loop for (start end)
++         in (collect-marker-positions
++             (pprint-to-string expansion (make-tracking-pprint-dispatch forms))
++             (length forms))
++         collect (when (and start end)
++                   (list (find-non-whitespace-position printed-expansion start)
++                         (find-non-whitespace-position printed-expansion end)))))))
+ 
+ ;; The pprint-dispatch table constructed by
+ ;; MAKE-TRACKING-PPRINT-DISPATCH causes an infinite loop and stack
+@@ -212,7 +222,8 @@
+           for char across string
+           unless (whitespacep char)
+             do (if (marker-char-p char)
+-                   (push p (aref positions (marker-char-id char)))
++                   (when (< (marker-char-id char) position-count)
++                     (push p (aref positions (marker-char-id char))))
+                    (incf p)))
+     (map 'list #'reverse positions)))
+ 

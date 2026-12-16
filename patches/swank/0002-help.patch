@@ -1,0 +1,47 @@
+From: miricl contributors
+Subject: [PATCH] Use live definitions and bundled reference text for help
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -2881,18 +2881,16 @@
+ 
+ (defun describe-to-string (object)
+   (with-describe-settings ()
+-    (with-output-to-string (*standard-output*)
+-      (describe object))))
++    (miricl-editor-docs:describe-name object)))
+ 
+ (defslimefun describe-symbol (symbol-name)
+   (with-buffer-syntax ()
+     (describe-to-string (parse-symbol-or-lose symbol-name))))
+ 
+ (defslimefun describe-function (name)
+   (with-buffer-syntax ()
+-    (let ((symbol (parse-symbol-or-lose name)))
+-      (describe-to-string (or (macro-function symbol)
+-                              (symbol-function symbol))))))
++    (with-describe-settings ()
++      (miricl-editor-docs:describe-name (parse-symbol-or-lose name) t))))
+ 
+ (defslimefun describe-definition-for-emacs (name kind)
+   (with-buffer-syntax ()
+@@ -2905,7 +2903,7 @@
+     (multiple-value-bind (sym foundp) (parse-symbol symbol-name)
+       (if foundp
+           (let ((vdoc (documentation sym 'variable))
+-                (fdoc (documentation sym 'function)))
++                (fdoc (miricl-editor-docs:lookup sym 'function)))
+             (with-output-to-string (string)
+               (format string "Documentation for the symbol ~a:~2%" sym)
+               (unless (or vdoc fdoc)
+--- a/contrib/swank-fancy-inspector.lisp
++++ b/contrib/swank-fancy-inspector.lisp
+@@ -135,7 +135,7 @@
+ 
+ (defun docstring-ispec (label object kind)
+   "Return a inspector spec if OBJECT has a docstring of kind KIND."
+-  (let ((docstring (documentation object kind)))
++  (let ((docstring (miricl-editor-docs:lookup object kind)))
+     (cond ((not docstring) nil)
+           ((< (+ (length label) (length docstring))
+               75)

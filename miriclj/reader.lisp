@@ -349,6 +349,7 @@
 (defvar *pending-reader-forms* :toplevel)
 (defvar *suppress-data-readers* nil)
 (defvar *reader-feature-predicate* nil)
+(defvar *read-cond* :allow)
 (defvar *template-work-left* 65536)
 
 (defun next-reader-form (r &optional end)
@@ -395,12 +396,28 @@
     (setf (form-generated-p operator) t (form-end operator) (form-end operand))
     (derived-form origin :list (list operator operand))))
 
+(defstruct (clj-conditional (:constructor make-conditional (text))) text)
+
+(defmethod make-load-form ((value clj-conditional) &optional environment)
+  (declare (ignore environment))
+  `(make-conditional ,(clj-conditional-text value)))
+
 (defun reader-conditional (r origin)
   (let ((splice (eql (peek-source r) #\@)))
     (when splice (take-source r))
     (skip-space r)
     (unless (peek-source r) (reader-issue r :incomplete "Expected reader conditional branches"))
     (unless (eql (take-source r) #\() (reader-issue r :reader "Reader conditional expects a list"))
+    (when (eq *read-cond* :preserve)
+      ;; Validate the syntax even though no branch is selected. Preserve
+      ;; nested tags and splices verbatim without invoking data readers.
+      (let ((*suppress-data-readers* t))
+        (read-delimited r #\))
+        (return-from reader-conditional
+          (derived-form origin :literal
+            (make-conditional (subseq (source-reader-text r)
+                                      (- (form-start origin) (source-reader-base r))
+                                      (source-reader-index r)))))))
     (let ((*pending-reader-forms* nil) (*reader-opener* origin) (selected nil))
       (loop for feature = (next-reader-form r #\)) while feature do
         (unless (eq :keyword (form-kind feature)) (reader-issue r :reader "Expected feature keyword"))
@@ -563,7 +580,7 @@
            (t (parse-atom r origin (token-text r start)))))
     (decf (source-reader-depth r))))
 
-(defun read-form (r)
+(defun read-form (r &optional (*read-cond* :allow))
   (let ((*pending-reader-forms* :toplevel) (*suppress-data-readers* nil)
         (*reader-opener* nil) (*template-work-left* 65536)
         (miricl-debugger:*diagnostic-provider* #'clojure-diagnostic)
@@ -638,6 +655,7 @@
            (when truncated (write-string "..." s))))
         ((clj-pattern-p value) (print-regex value s))
         ((clj-uuid-p value) (format s "#uuid \"~A\"" (clj-uuid-text value)))
+        ((clj-conditional-p value) (write-string (clj-conditional-text value) s))
         ((clj-instant-p value) (write-instant value s t))
         ((surrogate-p value)
          (if readably (format s "\\u~4,'0X" (surrogate-code value))
@@ -660,7 +678,7 @@
          (write-string (named-value-text value) s))
         ((or (collection-p value) (record-value-p value))
          (when (record-value-p value)
-           (format s "#~A" (generated-class-name (symbol-name (class-name (class-of value))))))
+           (format s "#~A" (language-class-name (class-of value))))
          (let* ((kind (if (record-value-p value) :map (collection-kind value)))
                 (map-p (eq kind :map)))
            (write-string (case kind (:map "{") (:set "#{") (:vector "[") (t "(")) s)
@@ -683,7 +701,9 @@
          (format s "#object[Unbound: #'~A]" (unbound-root-qualified-name value)))
         ((and (fboundp 'clj-var-p) (clj-var-p value))
          (format s "#'~A" (clj-var-qualified-name value)))
-        (t (write-string "#<object>" s))))
+        (t (let ((name (language-class-name value)))
+             (write-string (if (and preview name (> (length name) 256))
+                               "#<name>" (or name "#<object>")) s)))))
 
 (defun pr-value (value)
   (with-output-to-string (s) (write-clj-value value s)))

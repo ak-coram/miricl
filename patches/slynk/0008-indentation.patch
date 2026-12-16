@@ -1,0 +1,52 @@
+From: miricl contributors
+Subject: [PATCH] Ignore packages deleted while refreshing indentation hints
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -3904,8 +3904,7 @@
+                (when (or indent (gethash symbol cache))
+                  (unless (equal (gethash symbol cache) indent)
+                    (setf (gethash symbol cache) indent)
+-                   (let ((pkgs (mapcar #'package-name
+-                                       (symbol-packages symbol)))
++                   (let ((pkgs (symbol-package-names symbol))
+                          (name (string-downcase symbol)))
+                      (push (list name indent pkgs) alist)))))))
+       (cond (force
+@@ -3913,21 +3912,28 @@
+                (consider symbol)))
+             ((package-name package)     ; don't try to iterate over a
+                                         ; deleted package.
+-             (do-symbols (symbol package)
+-               (when (eq (symbol-package symbol) package)
+-                 (consider symbol)))))
++             (handler-case
++                 (do-symbols (symbol package)
++                   (when (eq (symbol-package symbol) package)
++                     (consider symbol)))
++               (package-error (c)
++                 (when (package-name package) (error c))))))
+       alist)))
+ 
+ (defun package-names (package)
+   "Return the name and all nicknames of PACKAGE in a fresh list."
+   (cons (package-name package) (copy-list (package-nicknames package))))
+ 
+-(defun symbol-packages (symbol)
+-  "Return the  packages where SYMBOL can be found."
+-  (let ((string (string symbol)))
++(defun symbol-package-names (symbol)
++  "Collect the names of packages where SYMBOL is still accessible."
++  (let ((string (symbol-name symbol)))
+     (loop for p in (list-all-packages)
+-          when (eq symbol (find-symbol string p))
+-          collect p)))
++          ;; Other connections can delete a package between iterations.
++          for name = (miricl-threads:without-interrupts
++                       (let ((name (package-name p)))
++                         (when (and name (eq symbol (find-symbol string p)))
++                           name)))
++          when name collect name)))
+ 
+ (defun cl-symbol-p (symbol)
+   "Is SYMBOL a symbol in the COMMON-LISP package?"

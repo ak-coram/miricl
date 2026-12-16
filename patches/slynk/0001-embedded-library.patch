@@ -1,0 +1,79 @@
+From: miricl contributors
+Subject: [PATCH] Use bundled modules and explicit configuration in the Wasm guest
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -1043,13 +1043,9 @@
+           (error "Incoming connection doesn't know the password.")))
+       (set-stream-timeout stream nil))))
+ 
+-(defun sly-secret ()
+-  "Finds the magic secret from the user's home directory.  Returns nil
+-if the file doesn't exist; otherwise the first line of the file."
+-  (with-open-file (in
+-                   (merge-pathnames (user-homedir-pathname) #p".sly-secret")
+-                   :if-does-not-exist nil)
+-    (and in (read-line in nil ""))))
++(defvar *connection-secret* nil
++  "Optional secret supplied explicitly by the guest application.")
++(defun sly-secret () *connection-secret*)
+ 
+ (defun serve-requests (connection)
+   "Read and process all requests on connections."
+@@ -1666,23 +1662,9 @@
+                ((:error kind . data) (error "~a: ~{~a~}" kind data))
+ 	       ((:abort) (abort))))))))
+ 
+-(defun sly-version-string ()
+-  "Return a string identifying the SLY version.
+-Return nil if nothing appropriate is available."
+-  (let ((this-file #.(or *compile-file-truename* *load-truename*)))
+-    (with-open-file (s (make-pathname :name "sly" :type "el"
+-                                      :directory (butlast
+-                                                  (pathname-directory this-file)
+-                                                  1)
+-                                      :defaults this-file))
+-      (let ((seq (make-array 200 :element-type 'character :initial-element #\null)))
+-        (read-sequence seq s :end 200)
+-        (let* ((beg (search ";; Version:" seq))
+-               (end (position #\NewLine seq :start beg))
+-               (middle (position #\Space seq :from-end t :end end)))
+-          (subseq seq (1+ middle) end))))))
++(defvar *bundled-modules* nil)
+ 
+-(defvar *slynk-wire-protocol-version* (ignore-errors (sly-version-string))
++(defvar *slynk-wire-protocol-version* #.(with-open-file (in "/editor/version.txt") (read-line in))
+   "The version of the slynk/sly communication protocol.")
+ 
+ (defslyfun connection-info ()
+@@ -1708,7 +1690,7 @@
+                :type ,(machine-type)
+                :version ,(machine-version))
+       :features ,(features-for-emacs)
+-      :modules ,*modules*
++      :modules ,*bundled-modules*
+       :package (:name ,(package-name *package*)
+                :prompt ,(package-string-for-prompt *package*))
+       :version ,*slynk-wire-protocol-version*)))
+@@ -3014,11 +2996,10 @@
+     (dolist (module (ensure-list modules))
+       (with-simple-restart (continue "Continue without SLY contrib ~a" module)
+         (funcall #'require-module *module-loading-method* module)
+-        (push module loaded)
+-        (pushnew (string-upcase module) *modules* :test #'equal))
++        (push module loaded))
+       (loop for fn in *slynk-require-hook*
+             do (funcall fn loaded)))
+-    (list *modules* loaded)))
++    (list *bundled-modules* loaded)))
+ 
+ (defslyfun slynk-add-load-paths (paths)
+   (dolist (path paths)
+@@ -4245,7 +4226,6 @@
+ (defun init ()
+   (unless (member :slynk *features*)
+     (pushnew :slynk *features*))
+-  (setq *loaded-user-init-file* (load-user-init-file))
+   (run-hook *after-init-hook*))
+ 
+ ;; Local Variables:

@@ -1,0 +1,25 @@
+From: miricl contributors
+Subject: [PATCH] Resolve method specializer names to classes for FIND-METHOD
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -3117,7 +3117,9 @@
+   "Remove GENERIC-NAME's method with QUALIFIERS and SPECIALIZERS."
+   (let* ((generic-function (read-as-function generic-name))
+          (qualifiers (mapcar #'from-string qualifiers))
+-         (specializers (mapcar #'from-string specializers))
++         (specializers
++           (loop for text in specializers for spec = (from-string text)
++                 collect (if (symbolp spec) (find-class spec) spec)))
+          (method (find-method generic-function qualifiers specializers)))
+     (remove-method generic-function method)
+     t))
+@@ -3130,7 +3132,7 @@
+      (list (mapcar #'prin1-to-string (slynk-mop:method-qualifiers method))
+            (mapcar (lambda (specializer)
+                      (if (typep specializer 'slynk-mop:eql-specializer)
+-                         (format nil "(eql ~A)"
++                         (format nil "(eql ~S)"
+                                  (slynk-mop:eql-specializer-object specializer))
+                          (prin1-to-string (class-name specializer))))
+                    (slynk-mop:method-specializers method))))

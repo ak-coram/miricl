@@ -3,10 +3,11 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
+import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 
-const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: []};
+const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
 let image;
 let help = false;
 let browserRepl = false;
@@ -24,7 +25,7 @@ for (let i = 0; i < args.length; i++) {
   const name = arg.split('=', 1)[0];
   const key = {'--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
     '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
-    '--websocket-port': 'websocketPort', '--http-port': 'httpPort'}[name];
+    '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
   if (key) {
     const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
     if (value === undefined) throw new Error(`Missing value for ${name}.`);
@@ -33,7 +34,8 @@ for (let i = 0; i < args.length; i++) {
     else {
       if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
         throw new RangeError(`${name} must be an integer from 1 to 65535.`);
-      options[key] = Number(value);
+      if (key === 'editorPorts') options.editorPorts.push(Number(value));
+      else options[key] = Number(value);
     }
     continue;
   }
@@ -42,7 +44,8 @@ for (let i = 0; i < args.length; i++) {
   image = arg;
 }
 if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
-if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge))
+checkPorts(options.editorPorts);
+if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || options.editorPorts.length))
   throw new Error('Build operations cannot be combined with browser or server modes.');
 if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
 if (options.optimize && !options.noStrip && !options.entryPoints.length)
@@ -74,6 +77,7 @@ if (help) {
   --websocket-port PORT       Browser connection port (4006)
   --tcp-port PORT             TCP REPL port (4005)
   --http-port PORT            HTTP port (8000)
+  --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
   --directory PATH           Served directory (current directory)`);
 } else if (browserRepl || options.devServer || options.tcpBridge) {
   const {startReplBridge} = await import('./repl-bridge.mjs');
@@ -137,6 +141,7 @@ if (help) {
   });
   const {HostFilesystem} = await import('./host-filesystem.mjs');
   const filesystem = new HostFilesystem(interpreter, options.directory);
+  const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
   if (options.bundle || options.optimize) {
     try {
       const system = lispString(options.bundle ?? options.optimize);
@@ -167,11 +172,20 @@ if (help) {
     // Application images own their reader, multiline input and prompts.
     const {start, readLine, end} = interpreter.terminal;
     const input = readline.createInterface({input: process.stdin, output: process.stdout});
+    let quit = false;
+    input.on('SIGINT', () => { quit = true; input.close(); });
     try {
       process.stdout.write((await start()).output);
-      for await (const line of input) process.stdout.write((await readLine(line)).output);
-      process.stdout.write((await end()).output);
-    } finally { input.close(); filesystem.close(); interpreter.close(); }
+      for await (const line of input) {
+        const result = await readLine(line);
+        process.stdout.write(result.output);
+        if (result.quit) {quit = true; break;}
+      }
+      if (!quit) {
+        process.stdout.write((await end()).output);
+        await sockets?.wait();
+      }
+    } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
   } else {
     const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
     const input = readline.createInterface({input: process.stdin, output: process.stdout, terminal});
@@ -237,11 +251,12 @@ if (help) {
     input.on('SIGINT', () => {
       if (debuggerUI.active) {lines.unshift('abort'); pump();}
       else if (pending) {pending = ''; process.stdout.write('\n'); prompt();}
-      else input.close();
+      else {quit = true; input.close();}
     });
     try {
       prompt();
       await done;
-    } finally { input.close(); filesystem.close(); interpreter.close(); }
+      if (!quit) await sockets?.wait();
+    } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
   }
 }

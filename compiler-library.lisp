@@ -6,6 +6,7 @@
 (defvar %file-load-values nil)
 (defvar %file-lexical-names nil)
 (defvar %compiler-source-path nil)
+(defvar %lexical-debug nil)
 
 (defun %file-lexical-name (index)
   (declare (type (unsigned-byte 32) index) (type vector %file-lexical-names))
@@ -378,7 +379,9 @@
             (dolist (name (cdr spec)) (setq environment (%%compile 3 environment name)))))
         ;; Preparation owns these callbacks; HIR must not execute them again.
         (push (cons 'declare (remove-if (lambda (spec) (and (symbolp (car spec)) (get (car spec) '%declaration-handler))) (cdr form))) declarations)))
-    (append (nreverse declarations) (%compile-forms body environment))))
+    (setq declarations (nreverse declarations))
+    (let ((%lexical-debug (%body-debug-level declarations %lexical-debug)))
+      (append declarations (%compile-forms body environment)))))
 (defun %compile-lambda-parts (params body environment &optional (documented t))
   (declare (type list environment))
   (when (fboundp 'miricl-compiler::compiler-lambda-list)
@@ -587,9 +590,11 @@
   (declare (type list environment))
   ;; Preserve standard value binding and literal projection for HIR. Resolve
   ;; lexical macros and macros that expand into these forms in their scope.
+  ;; A syntax walk explicitly requests the full macro expansion.
   (let ((expanded nil))
     (loop
       (when (and (consp form)
+                 (not (eq %file-compiling :macroexpand))
                  (or (eq (car form) 'multiple-value-bind)
                      (and (eq (car form) 'nth-value)
                           (miricl-compiler::hir-literal-value-index form)))
@@ -611,7 +616,7 @@
         ((task (function)
            ;; A sibling can run after both the expander and the surrounding
            ;; walker have returned. Its path and provenance are independent.
-           (list* function miricl-debugger::*origin* %compiler-source-path))
+           (list* function miricl-debugger::*origin* %lexical-debug %compiler-source-path))
          (defer (function)
            (push (task function) work))
          (forms (items environment)
@@ -630,7 +635,9 @@
                    (when (eq (car spec) 'special)
                      (dolist (name (cdr spec)) (setq environment (%%compile 3 environment name)))))
                  (push (cons 'declare (remove-if (lambda (spec) (and (symbolp (car spec)) (get (car spec) '%declaration-handler))) (cdr declaration))) declarations)))
-             (append (nreverse declarations) (forms items environment))))
+             (setq declarations (nreverse declarations))
+             (let ((%lexical-debug (%body-debug-level declarations %lexical-debug)))
+               (append declarations (forms items environment)))))
          (bindings (remaining operator outer local compiled specials items destination)
            (if (null remaining)
                (progn
@@ -642,9 +649,16 @@
                       (name (if (consp binding) (car binding) binding))
                       (slot (list nil)))
                  (defer (lambda ()
-                         (bindings (cdr remaining) operator outer (%%compile 3 local name)
-                           (cons (list name (car slot)) compiled)
-                           (if (%%compile 18 name) (cons name specials) specials) items destination)))
+                         ;; Reuse the initializer's operand cell. The variable
+                         ;; has its own occurrence even in a parallel LET.
+                         (let ((pair (cons name slot)))
+                           (when miricl-debugger::*reference-observer*
+                             (miricl-debugger::%remember name
+                               (miricl-debugger::%origin name nil
+                                 (if (consp binding) binding remaining)) pair))
+                           (bindings (cdr remaining) operator outer (%%compile 3 local name)
+                             (cons pair compiled)
+                             (if (%%compile 18 name) (cons name specials) specials) items destination))))
                  (defer (lambda ()
                          (walk (if (consp binding) (cadr binding) nil)
                            (if (eq operator 'let*) local outer) slot (and (consp binding) (cdr binding))))))))
@@ -653,6 +667,10 @@
              (setq miricl-debugger::*origin* (miricl-debugger::%origin form miricl-debugger::*origin* cell)))
            (when (fboundp 'miricl-compiler::compiler-source-form)
              (miricl-compiler::compiler-source-form form))
+           ;; Observe checked executable syntax in its actual lexical
+           ;; environment, before it loses identity during macroexpansion.
+           (when miricl-debugger::*reference-observer*
+             (funcall miricl-debugger::*reference-observer* :form form environment))
            (setq form (%compile-macroexpand form environment))
            (when (fboundp 'miricl-compiler::compiler-source-form)
              (miricl-compiler::compiler-source-form form)
@@ -695,7 +713,7 @@
       (defer (lambda () (walk form environment result source-cell)))
       (loop while work do
         (let* ((task (pop work)) (miricl-debugger::*origin* (second task))
-               (%compiler-source-path (cddr task)))
+               (%lexical-debug (third task)) (%compiler-source-path (cdddr task)))
           (funcall (car task))))
       (car result))))
 
@@ -713,11 +731,15 @@
         (if (and (consp (car args)) (eq (caar args) 'lambda))
             (%compile-lambda-form (cadar args) (cddar args) environment) form))
       (load-time-value
-        (list 'quote
-          (if %file-compiling
-              (let ((marker (gensym)))
-                (setf (gethash marker %file-load-values) (list (%compile-form (car args) nil))) marker)
-              (eval (car args)))))
+        ;; The value form owns a null lexical environment. A syntax walk
+        ;; must neither evaluate it nor queue a load-time side effect.
+        (cond ((eq %file-compiling :macroexpand)
+               (list* operator (%compile-form (car args) nil) (cdr args)))
+              (%file-compiling
+               (let ((marker (gensym)))
+                 (setf (gethash marker %file-load-values) (list (%compile-form (car args) nil)))
+                 (list 'quote marker)))
+              (t (list 'quote (eval (car args))))))
       ((let let*) (%compile-bindings operator (car args) (cdr args) environment))
       (multiple-value-bind (%compile-form form environment))
       (progv
@@ -757,8 +779,12 @@
                         (setq miricl-debugger::*origin*
                               (miricl-debugger::%origin expansion miricl-debugger::*origin*)))
                       (push (%compile-form (list 'setf expansion value) environment) compiled))
-                    (let ((miricl-debugger::*origin* parent))
-                      (push (list 'setq name (%compile-form value environment (cdr cell))) compiled))))))
+                    (let ((assignment (list 'setq name nil)))
+                      (when miricl-debugger::*reference-observer*
+                        (miricl-debugger::%remember name miricl-debugger::*origin* (cdr assignment)))
+                      (let ((miricl-debugger::*origin* parent))
+                        (%compile-form value environment (cdr cell) (cddr assignment)))
+                      (push assignment compiled))))))
           (cons 'progn (nreverse compiled))))
       ((block return-from the)
         (list* operator (car args) (%compile-forms (cdr args) environment)))

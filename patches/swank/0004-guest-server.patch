@@ -1,0 +1,214 @@
+From: miricl contributors
+Subject: [PATCH] Run listener and connection workers on the guest scheduler
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -149,6 +149,7 @@
+              (:conc-name connection.)
+              (:print-function print-connection))
+   ;; The listening socket. (usually closed)
++  (thread-group     swank/backend::*thread-group*)
+   (socket           (missing-arg) :type t :read-only t)
+   ;; Character I/O stream of socket connection.  Read-only to avoid
+   ;; race conditions during initialization.
+@@ -319,7 +320,7 @@
+ (defvar *event-history* (make-array 40 :initial-element nil)
+   "A ring buffer to record events for better error messages.")
+ (defvar *event-history-index* 0)
+-(defvar *enable-event-history* t)
++(defvar *enable-event-history* nil)
+ 
+ (defun log-event (format-string &rest args)
+   "Write a message to *terminal-io* when *log-events* is non-nil.
+@@ -511,7 +512,10 @@
+     (push conn *connections*)))
+ 
+ (defun close-connection (connection condition backtrace)
+-  (with-lock *connection-lock*
++  (when (with-lock *connection-lock*
++          (when (member connection *connections*)
++            (setf *connections* (delete connection *connections*))
++            t))
+     (close-connection% connection condition backtrace)))
+ 
+ (defun add-server (socket port thread)
+@@ -528,9 +532,7 @@
+              (destructuring-bind (socket _port thread) probe
+                (declare (ignore _port))
+                (ignore-errors (close-socket socket))
+-               (when (and thread
+-                          (thread-alive-p thread)
+-                          (not (eq thread (current-thread))))
++               (when thread
+                  (ignore-errors (kill-thread thread)))))
+             (t
+              (warn "No server for ~s: ~s" key value))))))
+@@ -692,24 +694,11 @@
+ 
+ (defun setup-server (port announce-fn style dont-close backlog)
+   (init-log-output)
+-  (let* ((socket (socket-quest port backlog))
+-         (port (local-port socket)))
+-    (funcall announce-fn port)
+-    (labels ((serve () (accept-connections socket style dont-close))
+-             (note () (add-server socket port (current-thread)))
+-             (serve-loop () (note) (loop do (serve) while dont-close)))
+-      (ecase style
+-        (:spawn (initialize-multiprocessing
+-                 (lambda ()
+-                   (if (or dont-close
+-                           *main-thread-used*)
+-                       (spawn #'serve-loop :name (format nil "Swank ~s" port))
+-                       (serve-loop)))))
+-        ((:fd-handler :sigio)
+-         (note)
+-         (add-fd-handler socket #'serve))
+-        ((nil) (serve-loop))))
+-    port))
++  (let ((socket (socket-quest port backlog)))
++    (swank/backend::start-listener
++     socket (local-port socket) style dont-close announce-fn
++     #'add-server (lambda (s) (%stop-server :socket s))
++     #'authenticate-client (lambda (client) (start-client socket client style)))))
+ 
+ (defun stop-server (port)
+   "Stop server running on PORT."
+@@ -726,32 +715,10 @@
+   (sleep 5)
+   (create-server :port port :style style :dont-close dont-close))
+ 
+-(defun accept-connections (socket style dont-close)
+-  (let (connection)
+-    (unwind-protect
+-         (let ((client (accept-connection socket :external-format nil
+-                                                 :buffering t)))
+-           (authenticate-client client)
+-           (when (and (not dont-close)
+-                      (eq style :spawn)
+-                      (not *main-thread-used*))
+-             (setf *main-thread* (current-thread)
+-                   *main-thread-used* nil))
+-           (serve-requests (setf connection (make-connection socket client style))))
+-      (unless dont-close
+-        (%stop-server :socket socket)
+-        (when (and connection
+-                   (eq style :spawn))
+-          (with-connection (connection)
+-            (loop
+-             (dcase (wait-for-event `(:run-on-main-thread _))
+-               ((:run-on-main-thread function)
+-                (setf *main-thread-used* (current-thread))
+-                (catch 'exit-to-main-thread
+-                  (funcall function))
+-                (setf *main-thread-used* nil)
+-                (unless *main-thread*
+-                  (return)))))))))))
++(defun start-client (socket client style)
++  (let ((connection (make-connection socket client style)))
++    (handler-case (serve-requests connection)
++      (error (c) (close-connection connection c nil) (error c)))))
+ 
+ (defun authenticate-client (stream)
+   (let ((secret (slime-secret)))
+@@ -882,33 +849,12 @@
+   (connection.socket-io *emacs-connection*))
+ 
+ (defun close-connection% (c condition backtrace)
++  (declare (ignore backtrace))
+   (let ((*debugger-hook* nil))
+-    (log-event "close-connection: ~a ...~%" condition)
+-    (format *log-output* "~&;; swank:close-connection: ~A~%"
+-            (escape-non-ascii (safe-condition-message condition)))
+-    (stop-serving-requests c)
+-    (close (connection.socket-io c))
+-    (setf *connections* (remove c *connections*))
+-    (run-hook *connection-closed-hook* c)
+-    (when (and condition (not (typep condition 'end-of-file)))
+-      (finish-output *log-output*)
+-      (format *log-output* "~&;; Event history start:~%")
+-      (dump-event-history *log-output*)
+-      (format *log-output* "~
+-;; Event history end.~%~
+-;; Backtrace:~%~{~A~%~}~
+-;; Connection to Emacs lost. [~%~
+-;;  condition: ~A~%~
+-;;  type: ~S~%~
+-;;  style: ~S]~%"
+-              (loop for (i f) in backtrace collect
+-                    (ignore-errors
+-                      (format nil "~d: ~a" i (escape-non-ascii f))))
+-              (escape-non-ascii (safe-condition-message condition) )
+-              (type-of condition)
+-              (connection.communication-style c)))
+-    (finish-output *log-output*)
+-    (log-event "close-connection ~a ... done.~%" condition)))
++    (unwind-protect (stop-serving-requests c)
++      (close (connection.socket-io c) :abort t))
++    (log-event "close-connection: ~a~%" condition)
++    (run-hook *connection-closed-hook* c)))
+ 
+ ;;;;;; Thread based communication
+ 
+@@ -916,7 +862,8 @@
+   (let ((input-stream (connection.socket-io connection))
+         (control-thread (mconn.control-thread connection)))
+     (with-swank-error-handler (connection)
+-      (loop (send control-thread (decode-message input-stream))))))
++      (handler-case (loop (send control-thread (decode-message input-stream)))
++        (error (condition) (close-connection connection condition nil))))))
+ 
+ (defun dispatch-loop (connection)
+   (let ((*emacs-connection* connection))
+@@ -1139,20 +1086,7 @@
+     (dispatch-loop connection)))
+ 
+ (defun cleanup-connection-threads (connection)
+-  (let* ((c connection)
+-         (threads (list (mconn.repl-thread c)
+-                        (mconn.reader-thread c)
+-                        (mconn.control-thread c)
+-                        (mconn.auto-flush-thread c)
+-                        (mconn.indentation-cache-thread c))))
+-    (dolist (thread threads)
+-      (when (and thread
+-                 (thread-alive-p thread)
+-                 (not (equal (current-thread) thread)))
+-        (ignore-errors
+-         (if (equal thread *main-thread-used*)
+-             (interrupt-thread thread  (lambda () (throw 'exit-to-main-thread t)))
+-             (kill-thread thread)))))))
++  (swank/backend::stop-thread-group (connection.thread-group connection)))
+ 
+ ;;;;;; Signal driven IO
+ 
+@@ -3650,10 +3584,8 @@
+ 
+ ;;;; Thread listing
+ 
+-(defvar *thread-list* ()
+-  "List of threads displayed in Emacs.  We don't care a about
+-synchronization issues (yet).  There can only be one thread listing at
+-a time.")
++(define-symbol-macro *thread-list*
++  (swank/backend::thread-group-browser swank/backend::*thread-group*))
+ 
+ (defslimefun list-threads ()
+   "Return a list (LABELS (ID NAME STATUS ATTRS ...) ...).
+@@ -3666,7 +3598,7 @@
+    (4 \"control-thread\" \"Semaphore timed wait\" 0)
+    (1 \"listener\" \"Active\" 0)
+    (0 \"Initial\" \"Sleep\" 0))"
+-  (setq *thread-list* (all-threads))
++  (setf *thread-list* (all-threads))
+   (when (and *emacs-connection*
+              (use-threads-p)
+              (equalp (thread-name (current-thread)) "worker"))
+@@ -3685,7 +3617,7 @@
+                                    collect (getf attributes label)))))))
+ 
+ (defslimefun quit-thread-browser ()
+-  (setq *thread-list* nil))
++  (setf *thread-list* nil))
+ 
+ (defun nth-thread (index)
+   (nth index *thread-list*))

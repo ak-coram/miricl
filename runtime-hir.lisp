@@ -411,24 +411,28 @@
     #@(call $hir-word (ref.as_non_null (local.get $bytes)) (local.get $pc))
     #@(local.set $pc) `(local.set ,local)))
 
-;; The index is a hint. Require the exact runtime-issued vector so an
-;; evicted or restored entry can never pick up another generation's table.
-;; Bound both registrations and records, without holding the callable as
-;; a key or keeping any of the tables in *CORE-ROOT-NAMES*.
+;; Session-only records are associated by exact map identity in a bounded
+;; ring outside *CORE-ROOT-NAMES*. No key or pointer to the session is ever
+;; stored in code. Lookup runs only on inspection, reconstruction and copy.
 (define-runtime-function $transient-locations
     (($key :nullable-object) ($table :nullable-object)) (:nullable-object)
   (:locals ($token (ref $vector)) ($slot i32) ($count i32))
+  #@(local.set $token (call $vector-data (local.get $key)))
+  (wat-fail-when #@(i32.ne (call $vector-length (local.get $token)) (i32.const 4)) :malformed-form)
   #@(if (ref.is_null (local.get $table))
     (then
-      (local.set $token (call $vector-data (local.get $key)))
-      ,(wat-fail-when #@(i32.ne (call $vector-length (local.get $token)) (i32.const 1)) :malformed-form)
-      (local.set $slot (call $natural-count (array.get $vector (local.get $token) (i32.const 0))))
-      ,(wat-fail-when #@(i32.ge_u (local.get $slot) (i32.const 512)) :malformed-form)
-      (if (ref.eq (local.get $token) (array.get $objects (global.get $location-keys) (local.get $slot)))
-        (then (return (array.get $objects (global.get $location-tables) (local.get $slot)))))
+      (local.set $count (global.get $location-size))
+      (block $done (loop $find
+        (br_if $done (i32.eqz (local.get $count)))
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (local.set $slot (i32.and (i32.add (global.get $location-first) (local.get $count)) (i32.const 511)))
+        (if (ref.eq (local.get $token) (array.get $objects (global.get $location-keys) (local.get $slot)))
+          (then (return (array.get $objects (global.get $location-tables) (local.get $slot)))))
+        (br $find)))
       (return (ref.null eq))))
   #@(local.set $count (call $vector-length (call $vector-data (local.get $table))))
-  (wat-fail-when #@(i32.or (i32.eqz (ref.is_null (local.get $key)))
+  (wat-fail-when #@(i32.or (i32.ne (local.get $count)
+      (call $natural-count (array.get $vector (local.get $token) (i32.const 3))))
     (i32.gt_u (i32.sub (local.get $count) (i32.const 1)) (i32.const 4095))) :malformed-form)
   #@(block $room (loop $evict
     (br_if $room (i32.and (i32.lt_u (global.get $location-size) (i32.const 512))
@@ -442,8 +446,6 @@
     (global.set $location-size (i32.sub (global.get $location-size) (i32.const 1)))
     (br $evict)))
   #@(local.set $slot (i32.and (i32.add (global.get $location-first) (global.get $location-size)) (i32.const 511)))
-  #@(local.set $token (call $vector-allocate (i32.const 1)))
-  #@(array.set $vector (local.get $token) (i32.const 0) (ref.i31 (local.get $slot)))
   #@(array.set $objects (global.get $location-keys) (local.get $slot) (local.get $token))
   #@(array.set $objects (global.get $location-tables) (local.get $slot) (local.get $table))
   #@(global.set $location-size (i32.add (global.get $location-size) (i32.const 1)))
@@ -466,41 +468,19 @@
   #@(local.get $frame))
 
 (define-runtime-function $frame-location (($frame :nullable-object)) (:nullable-object)
+  (:locals ($entry (ref $obj)) ($index i32))
   #@(if (call $located-frame-p (local.get $frame))
-    (then (return (struct.get $obj $b (ref.cast (ref $obj) (local.get $frame))))))
+    (then
+      (local.set $entry (ref.cast (ref $obj) (local.get $frame)))
+      (local.set $index (struct.get $obj $n (local.get $entry)))
+      (if (local.get $index)
+        (then (return (call $cons (ref.i31 (local.get $index)) (struct.get $obj $b (local.get $entry))))))))
   #@(ref.null eq))
 
 (define-runtime-function $set-frame-location
-    (($function :nullable-object) ($map :nullable-object) ($index i32)) ()
-  (:locals ($slot i32) ($frame :nullable-object) ($data (ref $vector)) ($saved (ref $vector))
-           ($site :nullable-object) ($key :nullable-object) ($temporary :nullable-object))
-  #@(if (i32.eqz (global.get $backtrace-depth)) (then (return)))
-  #@(local.set $slot (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)))
-  #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot)))
-  ;; A frameless entry cannot borrow a caller's location.
-  #@(if (i32.eqz (ref.eq (call $frame-owner (local.get $frame)) (local.get $function))) (then (return)))
-  #@(if (local.get $index)
-    (then
-      (local.set $data (call $vector-data (local.get $map)))
-      (local.set $saved (call $vector-data (call $vector-slot (local.get $data) (i32.const 1))))
-      (local.set $index (i32.sub (local.get $index) (i32.const 1)))
-      (local.set $site (call $vector-slot (local.get $saved) (local.get $index)))
-      (if (ref.is_null (local.get $site))
-        (then
-          (local.set $key (call $vector-slot (local.get $data) (i32.const 2)))
-          (if (i32.eqz (ref.is_null (local.get $key)))
-            (then
-              (local.set $temporary (call $transient-locations (local.get $key) (ref.null eq)))
-              (if (i32.eqz (ref.is_null (local.get $temporary)))
-                (then (local.set $site (call $vector-slot
-                  (call $vector-data (local.get $temporary)) (local.get $index)))))))))))
-  #@(if (ref.eq (local.get $frame) (local.get $function))
-    (then
-      (if (i32.eqz (ref.is_null (local.get $site)))
-        (then (array.set $objects (global.get $backtrace-frames) (local.get $slot)
-          (call $node (i32.const 9) (i32.const 0) (local.get $function)
-                      (local.get $site) (global.get $location-marker))))))
-    (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $frame)) (local.get $site)))))
+    (($function :nullable-object) ($source (ref null $vector)) ($index i32)) ()
+  (:locals ($map (ref null $vector)) ($frame :nullable-object) ($slot i32) ($count i32))
+  (set-frame-location-wat '(local.get $source)))
 
 (defun hir-operation-wat (opcode &optional call-arity)
   (let ((result nil) (effects nil))
@@ -508,8 +488,8 @@
       (:location
        (push '(local.set $location (local.get $a)) effects)
        (push `(call $set-frame-location (local.get $function)
-                (call $vector-slot (call $vector-data
-                  (array.get $vector (local.get $descriptor) (i32.const 6))) (i32.const 3))
+                (call $vector-data (call $vector-slot (call $vector-data
+                  (array.get $vector (local.get $descriptor) (i32.const 6))) (i32.const 3)))
                 (local.get $a)) effects))
       ((:debug-step :debug-resume)
        (push `(call $hir-debug-site (local.get $frame)
@@ -675,7 +655,7 @@
             (then
               ;; Every block starts a new run, including nonlocal landings.
               (if (local.get $location)
-                (then (call $set-frame-location (local.get $function) (ref.null eq) (i32.const 0))
+                (then (call $set-frame-location (local.get $function) (ref.null $vector) (i32.const 0))
                       (local.set $location (i32.const 0))))
               ;; Both the checked loader and the compiler own these private
               ;; descriptors. Match the exact descriptor before using its
@@ -876,9 +856,13 @@
   #@(global.set $debug-evaluating (i32.const 0))
   #@(if (i32.eq (call $natural-count (array.get $vector (local.get $descriptor) (i32.const 12))) (i32.const 3))
     (then
-      (local.set $frame (array.new_fixed $vector 8
-        (array.get $vector (local.get $descriptor) (i32.const 0)) (ref.null eq) (ref.null eq)
-        (call $int (local.get $depth)) (ref.null eq) (call $int (global.get $backtrace-depth)) (ref.null eq) (ref.null eq)))
+      ;; Initializer closures can acquire their name at installation, after
+      ;; their descriptor was emitted. Use the same name as the backtrace.
+      ;; Keep the original arguments even for an internal argument packet.
+      (local.set $frame (array.new_fixed $vector 10
+        (call $function-name-or-env (local.get $function)) (ref.null eq) (ref.null eq)
+        (call $int (local.get $depth)) (ref.null eq) (call $int (global.get $backtrace-depth))
+        (ref.null eq) (call $native-arguments-list (local.get $args)) (local.get $function) (ref.null eq)))
       (global.set $debug-frames (call $cons (local.get $frame) (global.get $debug-frames)))))
   ;; Reuse the private descriptor already decoded for the callee's DEBUG policy.
   ;; Frame construction cannot call Lisp or yield before execution begins.

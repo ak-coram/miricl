@@ -2,6 +2,17 @@
 (in-package #:miricl-debugger)
 
 (defconstant %policy-name 'miricl::%debug-level)
+(defvar *invoke-debugger-hook* nil
+  "Dynamic debugger entry after CL:*DEBUGGER-HOOK*, including calls from BREAK.")
+(defvar *stopped-stack* nil)
+(defun %invoke-debugger (condition)
+  ;; A nested stop may replace the saved backtrace while the outer owner
+  ;; is still waiting for commands. Save the pairs before calling any hook.
+  (let ((hook *invoke-debugger-hook*) (*invoke-debugger-hook* nil) (*debugger-hook* nil)
+        (*stopped-stack* (cons (miricl::%%debugger 8) (miricl::%%debugger 23 nil))))
+    (funcall hook condition hook)))
+(defun %active-stack () (miricl::%%debugger 23 t))
+
 (defvar *step-hook* nil)
 (defvar %breakpoints nil)
 (defvar %session-counter 0)
@@ -12,6 +23,131 @@
 ;; A language frontend can recognize its own source sites. It returns a
 ;; command handler for those frames and NIL for ordinary Common Lisp frames.
 (defvar *frame-frontend* nil)
+
+;; The function owns its written lambda list and source anchor. In particular
+;; there is no name-to-last-definition table retaining obsolete functions.
+;; Keep only small, printable data from defaults. Arbitrary constants, cyclic
+;; literals and closures must neither run user code nor retain a source graph.
+(defun %copy-signature (parameters &optional capture)
+  (declare (optimize (safety 3)))
+  (let ((remaining 4096) (characters 4096))
+    (labels ((invalid (object)
+               (if capture (return-from %copy-signature :unknown)
+                   (miricl-compiler::hir-code-error object "invalid or oversized function signature")))
+             (walk (item depth)
+               (when (or (minusp (decf remaining)) (> depth 32)) (invalid item))
+               (cond
+                 ((consp item)
+                  (let ((head nil))
+                    (loop while (consp item) do
+                      (when (minusp (decf remaining)) (invalid item))
+                      (push (walk (pop item) (1+ depth)) head))
+                    (nreconc head (and item (walk item (1+ depth))))))
+                 ((or (symbolp item) (characterp item) (floatp item)
+                      (and (integerp item) (<= (integer-length item) 256))) item)
+                 ((and (stringp item) (not (minusp (decf characters (length item))))) (copy-seq item))
+                 (capture '|...|)
+                 (t (invalid item)))))
+      (walk parameters 0))))
+
+(defun %copy-definition (data)
+  (declare (optimize (safety 3)))
+  (when data
+    (unless (consp data) (miricl-compiler::hir-code-error data "invalid definition metadata"))
+    (let ((params (%copy-signature (car data))))
+      (unless (eq params :unknown) (miricl-compiler::compiler-macro-parameters params))
+      (cons params (miricl-compiler::copy-location-anchor (cdr data))))))
+
+(defun %anchor ()
+  ;; Definitions have an independent, stable location, even when the
+  ;; optimizer discards every expression from the body.
+  (let ((miricl-compiler::*hir-location-budget* 64)
+        (miricl-compiler::*hir-function* nil)
+        (miricl-compiler::*hir-inlining* nil))
+    (miricl-compiler::location-anchor (cddr (%location *origin* 1 t)))))
+
+;; The image builder captures these before replacing selected public
+;; definitions with primitive or compiled functions. Run once, after those
+;; replacements. All definitions in a source file share their descriptor.
+(defun %install-extension-metadata (groups)
+  (dolist (group groups)
+    (let ((source (vector 9 (car group) nil)))
+      (dolist (entry (cdr group))
+        (destructuring-bind (name parameters position &optional doc) entry
+          (let ((fn (%function-object name)) (anchor (cons position source)))
+            (when fn
+              (if (eq fn (miricl::%%generic-info fn))
+                  (progn
+                    (miricl::%%debugger 29 fn (cons parameters anchor))
+                    (when doc (miricl::%%function-documentation fn doc t)))
+                  (setf (miricl::%get fn '%source) anchor)))))))))
+
+(defun %definition-debug-level (body)
+  ;; A defining macro can be expanded during file preparation or directly
+  ;; by HIR. Each walker owns the declarations of the enclosing lexical scope.
+  (miricl::%body-debug-level body
+    (or (and (boundp 'miricl-compiler::*hir-function*) miricl-compiler::*hir-function*
+             miricl-compiler::*hir-debug-level*)
+        miricl::%lexical-debug
+        (miricl::%body-debug-level miricl::%file-top-declarations miricl::%debug-default-level))))
+
+(defun %retain-definition-p (body)
+  (plusp (%definition-debug-level body)))
+
+(defun %definition-data (parameters body)
+  (when (%retain-definition-p body)
+    (cons (%copy-signature parameters t) (%anchor))))
+
+(defun %record-object (object site)
+  (let ((owned (miricl-compiler::copy-location-anchor site)))
+    (if (symbolp object) (setf (get object '%source) owned)
+        (setf (miricl::%get object '%source) owned)))
+  object)
+
+(defun %object-form (form &optional body)
+  (list '%record-object form (list 'quote (when (%retain-definition-p body) (%anchor)))))
+
+(defun %inherit-definition (from to)
+  (unless (eq from to)
+    (miricl::%%debugger 29 to (miricl::%%debugger 28 from))
+    (miricl::%%function-documentation to (miricl::%%function-documentation from nil nil) t))
+  to)
+
+(defun %function-object (name)
+  (if (functionp name) name
+      (progn
+        (miricl::%%function-name-symbol name)
+        (when (fboundp name)
+          (let ((fn (fdefinition name))) (when (functionp fn) fn))))))
+
+(defun function-signature (name)
+  "Return the written lambda list and a second value indicating availability."
+  (declare (optimize (safety 3)))
+  (let* ((method (typep name 'method))
+         (fn (unless method (%function-object name)))
+         (parameters
+           (cond (method (%copy-signature (miricl::method-lambda-list name) t))
+                 ((null fn) :unknown)
+                 ((not (eq fn (miricl::%%generic-info fn)))
+                  (%copy-signature (miricl::generic-function-lambda-list fn) t))
+                 (t (let ((data (%copy-definition (miricl::%%debugger 28 fn))))
+                      (if data (car data) :unknown))))))
+    (if (eq parameters :unknown) (values nil nil) (values parameters t))))
+
+(defun definition-source (name &optional (kind :function))
+  "Return detached definition coordinates for a name, function, class or method."
+  (declare (optimize (safety 3)))
+  (miricl-compiler::location-anchor-plist
+    (cond ((eq kind :variable) (get name '%source))
+          ((eq kind :class) (let ((class (find-class name nil))) (when class (miricl::%get class '%source))))
+          ((or (typep name 'method) (typep name 'class)) (miricl::%get name '%source))
+          ((eq kind :function)
+           (let ((fn (%function-object name)))
+             (when fn
+               (if (eq fn (miricl::%%generic-info fn))
+                   (cdr (%copy-definition (miricl::%%debugger 28 fn)))
+                   (miricl::%get fn '%source)))))
+          (t (error 'type-error :datum kind :expected-type '(member :function :variable :class))))))
 (js:define-import %host-stop ("miriclDebugger" "stop") (:value :value) :void)
 (js:define-import %host-close ("miriclDebugger" "close") (:number) :void)
 
@@ -35,8 +171,17 @@
     (let ((hook *step-hook*) (*step-hook* nil)) (funcall hook frame)))
   (when (or (and entryp (member (frame-name frame) %breakpoints :test #'equal))
             (miricl::%%debugger 5))
+    (miricl::%%debugger 4 nil)
     (restart-case (invoke-debugger (make-condition 'step-condition))
       (continue () :report "Resume evaluating this form." nil))))
+
+(defun %step (operation frame)
+  (%check-frame frame)
+  (miricl::%%debugger 4
+    (ecase operation
+      (:into 0)
+      (:over (+ 2 (miricl::%%debugger 6)))
+      (:out (1+ (svref frame 3))))))
 
 (defun %text (object &optional display)
   (handler-case

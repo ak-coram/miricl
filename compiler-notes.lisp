@@ -9,6 +9,10 @@ the plain report goes to *ERROR-OUTPUT*. Notes do not set warning flags.")
 (defvar *compilation-unit* nil)
 (defvar *analysis* nil)
 
+;; Optional clients consume resolved source occurrences during compilation.
+;; Do not attach this transient analysis to the file or a compiled function.
+(defvar *reference-observer* nil)
+
 (defun %new-compilation-unit ()
   ;; Remaining work, definitions, detached candidates, space, omissions.
   (vector 8192 nil nil 32 nil))
@@ -133,6 +137,8 @@ the plain report goes to *ERROR-OUTPUT*. Notes do not set warning flags.")
     (dolist (cell cells)
       (let* ((name (car cell)) (entry (pop local)) (key (car entry)) (binding (cdr entry))
              (origin (%origin name nil cell)))
+        (when (and *reference-observer* binding (miricl-compiler::hir-binding-special-p binding))
+          (funcall *reference-observer* :bind name (or origin *origin*)))
         (when (and binding (symbolp name) (symbol-package name)
                    (not (miricl-compiler::hir-binding-special-p binding)))
           (let ((info (or (gethash binding *analysis*) (cons nil nil))))
@@ -267,11 +273,16 @@ the plain report goes to *ERROR-OUTPUT*. Notes do not set warning flags.")
                  repeat 256 do (setf (gethash binding *analysis*) (list (car definition)))))
           (:bindings (%observe-bindings a b))
           (:read
+           (when (and *reference-observer* (or (not b) (miricl-compiler::hir-binding-special-p b)))
+             (funcall *reference-observer* :read a *origin*))
            (cond (b (let ((info (gethash b *analysis*)))
                       (if info (setf (cdr info) t) (setf (gethash b *analysis*) (cons nil t)))))
                  ((not d) (%unresolved a :variable c))))
           (:function (%unresolved a :function b))
-          (:call (%check-call a b c d))
+          (:call
+           (when (and *reference-observer* (not (assoc (car a) b :test #'equal)))
+             (funcall *reference-observer* :call (car a) *origin*))
+           (%check-call a b c d))
           (:types (%check-declarations a b c))
           (:finish (%finish-bindings)))
         (error (condition)

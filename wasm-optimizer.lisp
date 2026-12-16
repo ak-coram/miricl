@@ -962,6 +962,27 @@
         (remove-if-not (lambda (op) (native-op-code op)) ops))))
   (native-simplify-ops-lisp ops bytes clean-scopes))
 
+(defun native-drop-overwritten-sites (ops site)
+  ;; Fixed workers replace packet checks and argument reads with locals.
+  ;; Examine the actual lowered operations before any stack rewriting.
+  ;; A new site supersedes the last one only across straight-line, total
+  ;; operations. In particular every other call, cast, trap and transfer
+  ;; ends the run. The ordinary encoder updates all surviving relocations.
+  (declare (type simple-vector ops))
+  (let ((previous nil) (changed nil))
+    (loop for op across ops for i from 0 for code = (native-op-code op) do
+      (cond ((and (= code #x10) (native-location-immediate ops i site))
+             (when previous
+               (dotimes (j 3) (setf (native-op-code (svref ops (- previous j))) nil))
+               (setq changed t))
+             (setq previous i))
+            ((and previous
+                  (not (or (member code '(#x1a #x20 #x21 #x22 #x41 #x42 #xd0 #xd1 #xd3))
+                           (<= #x45 code #x5a) (<= #x6a code #x6c)
+                           (and (= code #xfb) (member (native-op-argument op) '(#x1a #x1b #x1c))))))
+             (setq previous nil))))
+    (if changed (remove-if-not (lambda (op) (native-op-code op)) ops) ops)))
+
 (defun native-optimize-body (bytes &optional decoded-ops parameter-count local-count local-types)
   (declare (type vector bytes) (type (or null simple-vector) decoded-ops local-types)
            (type (or null (unsigned-byte 32)) parameter-count local-count))
@@ -971,6 +992,9 @@
     ;; The untyped allocator cannot re-encode reference declarations. Raw
     ;; regions also keep their explicit reference clears and audit spans.
     (when preserve (return-from native-optimize-body (values bytes nil)))
+    (when (and *wasm-location-builders* (not *native-module-stack-effects*)
+               (< (hir-function-debug-level *wasm-current-function*) 2))
+      (setq ops (native-drop-overwritten-sites ops (native-import-position "native-site"))))
     (setq ops (native-simplify-ops ops bytes))
     (native-forward-locals ops (+ offset count) offset local-types)
     (native-result-blocks ops bytes offset local-types)
@@ -1210,7 +1234,7 @@
                 (return-from native-outline-local-roles :over-limit))))))))
   discovery)
 
-(defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*))
+(defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*) site)
   "Share repeated regions in checked private body records.
 RECORDS contain bytes, decoded operations, local types and exact stack effects.
 SIGNATURES contain raw parameter/result types in final function-index order.
@@ -1257,6 +1281,9 @@ Return replacement bodies and (body parameters results) helper records."
                         (loop for end from start below (min (length ops) (+ start (if short 16 128)))
                               for op = (aref ops end) for code = (native-op-code op) do
                           (decf work) (decf function-work)
+                          ;; Keep source markers at their owner's instruction
+                          ;; boundaries for the final liveness and index audit.
+                          (when (and site (= code #x10) (= (native-op-argument op) site)) (return))
                           ;; Control, tails, REF.FUNC and unknown operations are
                           ;; barriers. Regions neither consume an outside operand
                           ;; nor introduce a new branch or retained recursive frame.

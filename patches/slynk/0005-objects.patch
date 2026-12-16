@@ -1,0 +1,350 @@
+From: miricl contributors
+Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per connection
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -210,6 +210,8 @@
+   ;; The listening socket. (usually closed)
+   ;;
+   (thread-group     slynk-backend::*thread-group*)
++  (saved-objects nil)
++  (features nil)
+   (socket           (missing-arg) :type t :read-only t)
+   ;; Character I/O stream of socket connection.  Read-only to avoid
+   ;; race conditions during initialization.
+@@ -218,7 +220,6 @@
+   ;; An alist of (ID . CHANNEL) entries. Channels are good for
+   ;; streaming data over the wire (see their description in sly.el)
+   ;;
+-  (channel-counter 0 :type number)
+   (channels '() :type list)
+   ;; A list of LISTENER objects. Each listener has a couple of streams
+   ;; and an environment (an alist of bindings)
+@@ -484,10 +485,9 @@
+ ;;; Channels
+ 
+ (defmacro channels () `(connection-channels *emacs-connection*))
+-(defmacro channel-counter () `(connection-channel-counter *emacs-connection*))
+ 
+ (defclass channel ()
+-  ((id     :initform (incf (channel-counter))
++  ((id     :initform (miricl-editor::next-id)
+            :reader channel-id)
+    (thread :initarg :thread :initform (current-thread)
+            :reader channel-thread)
+@@ -1520,8 +1520,7 @@
+ 
+ 
+ 
+-(defvar *sly-features* nil
+-  "The feature list that has been sent to Emacs.")
++(define-symbol-macro *sly-features* (connection-features *emacs-connection*))
+ 
+ (defun send-oob-to-emacs (object)
+   (send-to-emacs object))
+@@ -1536,11 +1535,8 @@
+   (with-default-listener (*emacs-connection*)
+     (clear-input *standard-input*)))
+ 
+-;; FIXME: not thread safe.
+-(defvar *tag-counter* 0)
+-
+ (defun make-tag ()
+-  (setq *tag-counter* (mod (1+ *tag-counter*) (expt 2 22))))
++  (miricl-editor::next-id))
+ 
+ (defun y-or-n-p-in-emacs (format-string &rest arguments)
+   "Like y-or-n-p, but ask in the Emacs minibuffer."
+@@ -1613,7 +1609,7 @@
+ PACKAGE: a list (&key NAME PROMPT)
+ VERSION: the protocol version"
+   (let ((c *emacs-connection*))
+-    (setq *sly-features* *features*)
++    (setf *sly-features* *features*)
+     `(:pid ,(getpid) :style ,(connection-communication-style c)
+       :encoding (:coding-systems
+                  ,(loop for cs in '("utf-8-unix" "iso-latin-1-unix")
+@@ -2065,7 +2061,7 @@
+     (*print-level*            . nil)
+     (*print-length*           . nil)
+     (*string-elision-length*  . 200)
+-    (*print-circle*           . nil)
++    (*print-circle*           . t)
+     (*print-gensym*           . t)
+     (*print-readably*         . nil))
+   "A list of variables bindings during pretty printing.
+@@ -3359,6 +3355,8 @@
+ 
+ (defmethod initialize-instance :after ((i inspector) &key name)
+   (assert (not (find-inspector name)) nil "Already have an inspector named ~a" name)
++  (when (>= (length (connection-inspectors *emacs-connection*)) 16)
++    (error "Close an inspector before opening another one."))
+   (push i (connection-inspectors *emacs-connection*)))
+ 
+ (defun find-inspector (name)
+@@ -3368,8 +3366,8 @@
+ (defstruct inspector-state)
+ (defstruct (istate (:conc-name istate.) (:include inspector-state))
+   object
+-  (parts (make-array 10 :adjustable t :fill-pointer 0))
+-  (actions (make-array 10 :adjustable t :fill-pointer 0))
++  (parts (miricl-editor::make-handles))
++  (actions (miricl-editor::make-handles))
+   metadata
+   content
+   serial)
+@@ -3403,19 +3401,18 @@
+ 
+ (defun inspect-object (o)
+   (let* ((inspector (target-inspector))
+-         (history (inspector-%history inspector))
+          (istate (make-istate :object o)))
+-    (vector-push-extend istate history)
++    (remember-inspection inspector istate)
+     (let ((*current-inspector* inspector))
+       ;; HACK! because EMACS-INSPECT may call ENSURE-ISTATE-METADATA
+       ;; which expects its object to be the current istate's objects.
+       (setf (istate.content istate)
+             (emacs-inspect o)))
+-    (vector-push-extend :break-history history)
+-    (decf (fill-pointer history))
+     (istate>elisp istate)))
+ 
+ (defun istate>elisp (istate)
++  (miricl-editor::clear-handles (istate.parts istate))
++  (miricl-editor::clear-handles (istate.actions istate))
+   (list :title (prepare-title istate)
+         :id (assign-index (istate.object istate) (istate.parts istate))
+         :content (prepare-range istate 0 500)
+@@ -3425,18 +3422,21 @@
+ (defun prepare-title (istate)
+   (if (inspector-verbose-p (current-inspector))
+       (with-bindings *inspector-verbose-printer-bindings*
+-        (to-string (istate.object istate)))
++        (inspector-part-text (istate.object istate)))
+       (with-string-stream (stream :length 200
+                                   :bindings *inspector-printer-bindings*)
+         (print-unreadable-object
+             ((istate.object istate) stream :type t :identity t)))))
+ 
+ (defun prepare-range (istate start end)
+-  (let* ((range (content-range (istate.content istate) start end))
++  (unless (and (integerp start) (integerp end) (<= 0 start end) (<= start 1048576))
++    (error "Invalid inspector range ~S to ~S." start end))
++  (let* ((end (min end (+ start 500)))
++         (range (content-range (istate.content istate) start end))
+          (ps (loop for part in range append (prepare-part part istate))))
+     (list ps
+-          (if (< (length ps) (- end start))
+-              (+ start (length ps))
++          (if (< (length range) (- end start))
++              (+ start (length range))
+               (+ end 1000))
+           start end)))
+ 
+@@ -3466,14 +3466,12 @@
+ (defun action-part (label lambda refreshp actions)
+   (list :action label (assign-index (list lambda refreshp) actions)))
+ 
+-(defun assign-index (object vector)
+-  (let ((index (fill-pointer vector)))
+-    (vector-push-extend object vector)
+-    index))
++(defun assign-index (object store)
++  (miricl-editor::remember store object))
+ 
+ (defun print-part-to-string (value)
+   (let* ((*print-readably* nil)
+-         (string (slynk-pprint-to-line value))
++         (string (inspector-part-text value))
+          (pos (position value
+                         (inspector-%history (current-inspector))
+                         :key #'istate.object)))
+@@ -3484,16 +3482,14 @@
+ (defun content-range (list start end)
+   (typecase list
+     (list (let ((len (length list)))
+-            (subseq list start (min len end))))
++            (subseq list (min len start) (min len end))))
+     (lcons (llist-range list start end))))
+ 
+ (defslyfun inspector-nth-part (index)
+   "Return the current inspector's INDEXth part.
+ The second value indicates if that part exists at all."
+-  (let* ((parts (istate.parts (current-istate)))
+-         (foundp (< index (length parts))))
+-    (values (and foundp (aref parts index))
+-            foundp)))
++  (let ((state (current-istate)))
++    (miricl-editor::recall (and state (istate.parts state)) index)))
+ 
+ (defslyfun inspector-nth-part-or-lose (index)
+   "Return the current inspector's INDEXth part.
+@@ -3504,13 +3500,13 @@
+ 
+ (defslyfun inspect-nth-part (index)
+   (with-buffer-syntax ()
+-    (inspect-object (inspector-nth-part index))))
++    (inspect-object (inspector-nth-part-or-lose index))))
+ 
+ (defslyfun inspector-range (from to)
+   (prepare-range (current-istate) from to))
+ 
+ (defslyfun inspector-call-nth-action (index &rest args)
+-  (destructuring-bind (fun refreshp) (aref (istate.actions (current-istate)) index)
++  (destructuring-bind (fun refreshp) (miricl-editor::require-handle (istate.actions (current-istate)) index)
+     (apply fun args)
+     (if refreshp
+         (inspector-reinspect)
+@@ -3565,7 +3561,10 @@
+   (slynk-pprint-to-line (inspector-%history (current-inspector))))
+ 
+ (defslyfun quit-inspector ()
+-  (reset-inspector)
++  (let ((inspector (current-inspector)))
++    (reset-inspector inspector)
++    (setf (connection-inspectors *emacs-connection*)
++          (delete inspector (connection-inspectors *emacs-connection*))))
+   nil)
+ 
+ (defslyfun describe-inspectee ()
+@@ -3576,12 +3575,12 @@
+ (defslyfun describe-inspector-part (index)
+   "Describe part INDEX of the currently inspected object."
+   (with-buffer-syntax ()
+-    (describe-to-string (inspector-nth-part index))))
++    (describe-to-string (inspector-nth-part-or-lose index))))
+ 
+ (defslyfun pprint-inspector-part (index)
+   "Pretty-print part INDEX of the currently inspected object."
+   (with-buffer-syntax ()
+-    (slynk-pprint (inspector-nth-part index))))
++    (slynk-pprint (inspector-nth-part-or-lose index))))
+ 
+ (defslyfun inspect-in-frame (string index)
+   (with-buffer-syntax ()
+@@ -3637,8 +3636,7 @@
+              (list* title '(:newline) (inspect-list-aux list))))
+       (cond ((not length)
+              (frob "A circular list:"
+-                   (cons (car list)
+-                         (ldiff (cdr list) list))))
++                   (list-through-first-cycle list)))
+             ((not tail)
+              (frob "A proper list:" list))
+             (t
+@@ -3828,9 +3826,8 @@
+ 
+ (defun sync-features-to-emacs ()
+   "Update Emacs if any relevant Lisp state has changed."
+-  ;; FIXME: *sly-features* should be connection-local
+   (unless (eq *sly-features* *features*)
+-    (setq *sly-features* *features*)
++    (setf *sly-features* *features*)
+     (send-to-emacs (list :new-features (features-for-emacs)))))
+ 
+ (defun features-for-emacs ()
+--- a/contrib/slynk-mrepl.lisp
++++ b/contrib/slynk-mrepl.lisp
+@@ -37,8 +37,7 @@
+                    (*) (**) (***)
+                    (/) (//) (///)
+                    (+) (++) (+++)
+-                   (*history* . ,(make-array 40 :fill-pointer 0
+-                                                :adjustable t))))))
++                   (*history* . ,(miricl-editor::new-repl-history))))))
+ 
+ (defmethod print-object ((r mrepl) stream)
+   (print-unreadable-object (r stream :type t)
+@@ -52,7 +51,7 @@
+ ;;;
+ (defvar *history* nil)
+ 
+-(defvar *saved-objects* nil)
++(define-symbol-macro *saved-objects* (slynk::connection-saved-objects slynk::*emacs-connection*))
+ 
+ (defmethod slynk::drop-unprocessed-events ((r mrepl))
+   "Empty REPL of events, then send prompt to Emacs."
+@@ -66,15 +65,7 @@
+         (setf mode old-mode)))))
+ 
+ (defun mrepl-get-history-entry (entry-idx)
+-  (let ((len (length *history*)))
+-    (assert (and entry-idx
+-                 (integerp entry-idx)
+-                 (< -1 entry-idx len))
+-            nil
+-            "Illegal history entry ~a for ~a-long history"
+-            entry-idx
+-            len)
+-    (aref *history* entry-idx)))
++  (miricl-editor::require-handle *history* entry-idx))
+ 
+ (defun mrepl-get-object-from-history (entry-idx &optional value-idx)
+   (let* ((entry (mrepl-get-history-entry entry-idx))
+@@ -162,7 +153,7 @@
+ (defun make-results (objects)
+   (loop for value in objects
+         collect (list (present-for-emacs value #'slynk-pprint)
+-                      (1- (length *history*))
++                      (1- (miricl-editor::handles-counter *history*))
+                       (cond ((symbolp value)
+                              (with-output-to-string (s)
+                                (unless (keywordp value) (princ "'"  s))
+@@ -236,7 +227,7 @@
+                  (when results
+                    (setq /// //  // /  / results
+                          *** **  ** *  * (car results))
+-                   (vector-push-extend results *history*))
++                   (miricl-editor::remember *history* results))
+                  (send-to-remote-channel
+                   (mrepl-remote-id repl)
+                   `(:write-values ,(make-results results)))))
+@@ -247,7 +238,7 @@
+   `(,(package-name *package*)
+     ,(package-string-for-prompt *package*)
+     ,(length (mrepl-pending-errors repl))
+-    ,(length *history*)
++    ,(miricl-editor::handles-counter *history*)
+     ,@(when condition
+         (list (write-to-string condition
+                                :escape t
+@@ -360,10 +351,8 @@
+ 
+ (define-channel-method :clear-repl-history ((r mrepl))
+   (saving-listener-bindings r
+-    ;; FIXME: duplication... use reinitialize-instance
+-    (setf *history* (make-array 40 :fill-pointer 0
+-                                   :adjustable t)
+-          * nil ** nil *** nil
++    (miricl-editor::clear-handles *history*)
++    (setf * nil ** nil *** nil
+           + nil ++ nil +++ nil
+           / nil // nil /// nil)
+     (send-to-remote-channel (mrepl-remote-id r) `(:clear-repl-history))
+@@ -390,14 +379,14 @@
+           ((not target)
+            (format *standard-output* "~&; Global redirection not setup~%"))))
+       (flush-listener-streams mrepl)
+-      (send-prompt mrepl)
++      (with-listener-bindings mrepl (send-prompt mrepl))
+       (list (channel-id mrepl) (channel-thread-id mrepl)))))
+ 
+ (defslyfun globally-save-object (slave-slyfun &rest args)
+   "Apply SLYFUN to ARGS and save the value.
+  The saved value should be visible to all threads and retrieved via
+  the COPY-TO-REPL slyfun."
+-  (setq *saved-objects* (multiple-value-list (apply slave-slyfun args)))
++  (setf *saved-objects* (multiple-value-list (apply slave-slyfun args)))
+   t)
+ 
+ (defun copy-to-repl-in-emacs (values &key
+@@ -490,7 +479,7 @@
+                  *saved-objects*))))
+     (setq /// //  // /  / objects
+           *** **  ** *  * (car objects))
+-    (vector-push-extend objects *history*)
++    (miricl-editor::remember *history* objects)
+     (values-list (make-results objects))))
+ 
+ (defslyfun sync-package-and-default-directory (&key package-name directory)

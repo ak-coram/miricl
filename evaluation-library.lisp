@@ -1,5 +1,30 @@
 ;;;; Browser/Node evaluation policy; forms and literals stay in the local heap.
 (defvar miricl-compiler::*compiling-evaluation* nil)
+
+;; The same installer serves evaluation, ordinary files and delayed blocks.
+;; Check the detached data before exposing the new binding. No lambda body
+;; or source stream is reachable through the signature.
+(defun %install-defun (function name metadata documentation)
+  (declare (optimize (safety 3)))
+  (%%function-name-symbol name)
+  (%%debugger 29 function (miricl-debugger::%copy-definition metadata))
+  (%%function-documentation function documentation t)
+  (setf (fdefinition name) function)
+  name)
+
+(defun %install-macro (function name metadata documentation)
+  (declare (optimize (safety 3)))
+  (check-type name symbol)
+  (%%debugger 29 function (miricl-debugger::%copy-definition metadata))
+  (%%function-documentation function documentation t)
+  (setf (macro-function name) function)
+  name)
+
+(defun %definition-form (operator function name parameters body)
+  (multiple-value-bind (forms doc) (miricl-compiler::compiler-declaration-body body)
+    (list operator function (list 'quote name)
+      (list 'quote (miricl-debugger::%definition-data parameters forms)) doc)))
+
 (defun %compile-evaluation (form name &optional named-definition retained-entry)
   ;; Interpretation uses the same checked source lowering and compact HIR as
   ;; minimal COMPILE. The dynamic guard covers preparation, not user execution.
@@ -62,9 +87,13 @@
     ;; Preserve sequential top-level processing. Definitions requesting
     ;; retained locations need portable code even in a compiler-free image.
     (unless (and (consp form)
-                 (or (member (car form) '(progn eval-when))
-                     (and (eq (car form) 'defun)
-                          (or (>= %debug-default-level 2) (%debug-form-p form 2)))))
+                 (or (member (car form) '(progn eval-when defmacro defvar defparameter defconstant
+                                          defgeneric defmethod defclass))
+                     (if (eq (car form) 'defun)
+                         (or (plusp %debug-default-level) (%debug-form-p form 1))
+                         ;; An enclosing LET or LOCALLY also controls the
+                         ;; policy of definitions nested in its body.
+                         (and miricl-debugger::*origin* (%debug-form-p form nil)))))
       (return-from %compiler-evaluate (%%eval form))))
   (when (or (atom form) (eq (car form) 'quote))
     (return-from %compiler-evaluate (%%eval form)))
@@ -91,28 +120,27 @@
                          (and (consp (car body)) (eq (caar body) 'declare))) do
            (let ((item (pop body)))
              (if (stringp item) (setq documentation item) (push item prefix))))
-         (let ((function (%compile-evaluation
-                           (list* 'lambda (third form)
-                             (append (nreverse prefix)
-                               (list (list* 'block (if (consp name) (second name) name) body)))) name t)))
-           (setf (fdefinition name) function)
-           (when (and (symbolp name) (macro-function name)) (setf (macro-function name) nil))
-           (setf (documentation name 'function) documentation
-                 (documentation function 'function) documentation) name)))
+         (let* ((forms (append (nreverse prefix)
+                         (list (list* 'block (if (consp name) (second name) name) body))))
+                (function (%compile-evaluation (list* 'lambda (third form) forms) name t)))
+           (%install-defun function name
+             (miricl-debugger::%definition-data (third form) forms) documentation))))
       ;; Variable binding and package/declaration operations keep their native
       ;; evaluator entry points. Defining macros with executable bodies use
       ;; their ordinary expansions below, compiling methods, macro expanders
       ;; and class initfunctions in the same lexical context as the definition.
-      ((defvar defparameter)
+      ((defvar defparameter defconstant)
        (if (and (<= (if (eq operator 'defvar) 2 3) (length form) 4) (symbolp (second form)))
            (progn
-             (proclaim (list 'special (second form)))
-             (if (and (cddr form) (or (eq operator 'defparameter) (not (boundp (second form)))))
-                 (%%eval (list* operator (second form)
-                         (list 'quote (%compiler-evaluate (third form) path)) (cdddr form)))
-                 (%%eval form)))
+             (unless (eq operator 'defconstant) (proclaim (list 'special (second form))))
+             (miricl-debugger::%record-object
+               (if (and (cddr form) (or (not (eq operator 'defvar)) (not (boundp (second form)))))
+                   (%%eval (list* operator (second form)
+                           (list 'quote (%compiler-evaluate (third form) path)) (cdddr form)))
+                   (%%eval form))
+               (when (plusp %debug-default-level) (miricl-debugger::%anchor))))
            (%%eval form)))
-      ((defpackage in-package defconstant declaim proclaim)
+      ((defpackage in-package declaim proclaim)
        (%%eval form))
       (otherwise
        (multiple-value-bind (expansion expanded)

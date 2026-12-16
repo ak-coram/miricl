@@ -108,6 +108,8 @@
                           (:class (and (eq operator 'defclass) (class-info form)))
                           (:method (method-info form)))))
           (when (and (eq kind :structure) (consp name)) (setq name (car name)))
+          (when miricl-debugger::*reference-observer*
+            (funcall miricl-debugger::*reference-observer* :definition form miricl-debugger::*origin*))
           (list group kind (function-key name)
                 ;; Removing a dead binding with a literal initializer has no
                 ;; observable effect in the explicitly closed production world.
@@ -443,6 +445,21 @@
                           ;; An unbounded reflective lookup can expose every
                           ;; supplied definition. Retain them, and explain why.
                           (when (global-function-p operator)
+                            ;; Report only resolved calls. Dependency edges for
+                            ;; literal data, escaped functions and indirect
+                            ;; lookups do not establish executable call sites.
+                            (when (and miricl-debugger::*reference-observer* (symbolp operator)
+                                       (not (special-operator-p operator)))
+                              (let ((site (miricl-debugger::%origin value nil)))
+                                (when site
+                                  (funcall miricl-debugger::*reference-observer* :call operator site)
+                                  (when (and (member operator '(funcall apply))
+                                             (consp (car args))
+                                             (member (caar args) '(function quote))
+                                             (symbolp (cadar args))
+                                             (or (eq (caar args) 'quote)
+                                                 (global-function-p (cadar args))))
+                                    (funcall miricl-debugger::*reference-observer* :call (cadar args) site)))))
                             (when (member operator '(eval compile load compile-file read read-preserving-whitespace read-from-string))
                               (pushnew (symbol-name operator) barriers :test #'equal))
                             (when (member operator '(miricl::class-direct-subclasses miricl::class-direct-superclasses
@@ -1052,7 +1069,8 @@ With STRIP NIL, retain every definition and compact only the representation."
 
 (defun file-installed-child (hir)
   ;; Accept a straight-line initializer returning its only call, the
-  ;; standard FDEFINITION setter applied to its own closure and a name.
+  ;; private DEFUN installer applied to its own closure, a name and literal
+  ;; metadata. Neither the file's annotation nor the metadata grants a call.
   (let* ((functions (hir-unit-functions hir)) (root (first functions)) (child (second functions))
          (block (hir-function-entry root)) (end (hir-block-terminator block)))
     (when (and child (null (cddr functions)) (eq root (hir-function-parent child))
@@ -1060,7 +1078,7 @@ With STRIP NIL, retain every definition and compact only the representation."
       (let* ((call (hir-value-producer (first (hir-instruction-inputs end))))
              (inputs (and (%hir-instruction-p call) (eq :call (hir-instruction-opcode call))
                           (hir-instruction-inputs call))))
-        (when (and (= (length inputs) 4)
+        (when (and (= (length inputs) 6)
                    (every (lambda (ins)
                             (or (eq ins call)
                                 (member (hir-instruction-opcode ins)
@@ -1070,7 +1088,12 @@ With STRIP NIL, retain every definition and compact only the representation."
                 (closure (hir-value-producer (hir-copy-source (third inputs))))
                 (name (hir-value-producer (hir-copy-source (fourth inputs)))))
             (when (and (%hir-instruction-p setter) (eq :function-reference (hir-instruction-opcode setter))
-                       (equal '(setf fdefinition) (first (hir-instruction-attributes setter)))
+                       (eq 'miricl::%install-defun (first (hir-instruction-attributes setter)))
+                       (every (lambda (value)
+                                (let ((ins (hir-value-producer (hir-copy-source value))))
+                                  (and (%hir-instruction-p ins)
+                                       (eq :constant (hir-instruction-opcode ins)))))
+                              (cddddr inputs))
                        (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
                        (eq child (first (hir-instruction-attributes closure)))
                        (%hir-instruction-p name) (eq :constant (hir-instruction-opcode name)))
@@ -1134,7 +1157,8 @@ With STRIP NIL, retain every definition and compact only the representation."
         (*hir-load-time-recipes* (make-hash-table :test 'eq)))
     (declare (type list functions entries recipes) (type (unsigned-byte 32) initializer-count)
              (type (or null hash-table) ordinary seen *hir-load-time-recipes*))
-    (let* ((miricl::%fasl-records (coerce (read-unit-records unit) 'vector))
+    (let* ((*location-dictionary* (make-hash-table :test 'equal))
+           (miricl::%fasl-records (coerce (read-unit-records unit) 'vector))
            (miricl::%fasl-values (make-array (length miricl::%fasl-records)))
            (miricl::%fasl-states (make-array (length miricl::%fasl-records) :initial-element 0))
            (miricl::%fasl-readtable (copy-readtable nil)) (miricl::%fasl-pending nil))

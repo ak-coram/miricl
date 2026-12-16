@@ -31,11 +31,14 @@
 (defun %input-info (source &key text revision (start 0) (line 1) (column 1) operation)
   (check-type source string)
   (check-type text (or null string))
-  (check-type revision (or null string (integer 0 *)))
+  (check-type revision (or null string (unsigned-byte 30)))
+  (when (and (stringp revision) (> (length revision) 128))
+    (error "Source revision exceeds 128 characters."))
   (check-type start (integer 0 *))
   (check-type line (integer 1 *))
   (check-type column (integer 1 *))
-  (vector source operation text revision start line column nil nil nil nil))
+  (vector source operation text (if (stringp revision) (copy-seq revision) revision)
+          start line column nil nil nil nil))
 
 (defun %call-with-input (stream function &key (source "<stream>") text revision
                                            (start 0) (line 1) (column 1) operation)
@@ -173,15 +176,15 @@
   ;; sites receive the same coordinates directly. A retained excerpt stops
   ;; at the marked leaf, even when other forms share its line.
   (when origin
-    (let* ((info (svref origin 0)) (source (%short (or (svref info 0) "<repl>") 512))
+    (let* ((info (svref origin 0)) (source (or (svref info 0) "<repl>"))
            (text (svref info 2)) (revision (svref info 3))
-           (revision (if (stringp revision) (%short revision 128) revision))
            (base (or (svref info 4) 0))
            (line (or (svref info 5) 1)) (column (or (svref info 6) 1))
            (start (svref origin 2)) (end (svref origin 3))
            (role (if (svref origin 6) :invocation :expression))
-           (where (unless level (append (list :source source :role role)
-                                  (when revision (list :revision revision))))))
+           (where (unless level (append (list :source (%short source 1024) :role role)
+                                  (when revision (list :revision (if (stringp revision)
+                                                                  (copy-seq revision) revision)))))))
       (unless (and text start (<= 0 start (length text)))
         (return-from %location (and (svref info 0) where)))
       (setq end (min (length text) (max start (or end (1+ start)))))
@@ -193,7 +196,7 @@
         (incf line (car position))
         (when (plusp left) (setq column 1))
         (incf column (- start left))
-        (when (and *diagnostic-excerpts* (or (not level) (eql level 1) leaf))
+        (when (and *diagnostic-excerpts* (or (not level) (eql level 0) leaf))
           (setq left (if leaf start (max left (- start 80))))
           (let* ((limit (min (+ left 200) (if leaf end (length text))))
                  (right (or (position-if #'%line-end-p text :start start :end limit) limit)))
@@ -274,7 +277,7 @@
             (:misplaced-comma "A comma requires an enclosing backquote")
             (:unknown-dispatch "Unknown dispatch macro character")
             (:source-position "Expected a nonnegative offset and positive line and column numbers")
-            (:source-revision "Expected a string or a nonnegative revision number")
+            (:source-revision "Expected a revision string up to 128 characters or an unsigned 30-bit integer")
             (:external-format "Expected :DEFAULT or UTF-8 for a character file")
             (:dispatch-prefix "This dispatch character does not take a numeric prefix")
             (:read-eval-disabled "Read-time evaluation is disabled by *READ-EVAL*")
@@ -467,7 +470,7 @@
       (let* ((name (car pair))
              (site (and (cdr pair) (miricl-compiler::frame-location-plist (cdr pair))))
              (role (or (and (not saved)
-                            (member name '(miricl::%%debugger %frames %describe condition-diagnostic %event))
+                            (member name '(miricl::%%debugger %frames %describe %diagnostic condition-diagnostic %event))
                             :helper)
                        (and *frame-role* name (symbolp name) (funcall *frame-role* name))
                        (getf site :role) (and (not name) :helper)))
@@ -841,20 +844,27 @@
 (defun condition-diagnostic (condition &key severity phase operation provisional saved)
   "Describe this occurrence while its source context is still active.
 PROVISIONAL defers the user report until COMPLETE-DIAGNOSTIC."
+  (values (%diagnostic condition severity phase operation provisional saved)))
+
+(defun %diagnostic (condition severity phase operation provisional saved)
   (let* ((severity (or severity (if (typep condition 'warning) :warning :error)))
          (provider *diagnostic-provider*) (*diagnostic-provider* nil)
          (record (%describe condition severity phase operation provisional saved)))
-    (or (and provider
-             (handler-case
-                 (let* ((input (copy-diagnostic record))
-                        (reply (let ((*macroexpand-hook* (or *report-hook* *macroexpand-hook*)))
-                                 (funcall provider condition input)))
-                        (replacement (copy-diagnostic reply)))
-                   ;; Render only after the provider has finished editing.
-                   (remf replacement :text)
-                   replacement)
-               (error (c) (%secondary-error c nil))))
-        record)))
+    (values
+      (or (and provider
+               (handler-case
+                   (let* ((input (copy-diagnostic record))
+                          (reply (let ((*macroexpand-hook* (or *report-hook* *macroexpand-hook*)))
+                                   (funcall provider condition input)))
+                          (replacement (copy-diagnostic reply)))
+                     ;; Render only after the provider has finished editing.
+                     (remf replacement :text)
+                     replacement)
+                 (error (c) (%secondary-error c nil))))
+          record)
+      ;; The provider may reorder or omit frames in its detached copy.
+      ;; Keep the original indices for the runtime's raw backtrace.
+      (getf record :frames))))
 
 (defun %escape-character-p (character)
   ;; Match the terminal and browser renderers for controls, line separators
@@ -937,6 +947,18 @@ PROVISIONAL defers the user report until COMPLETE-DIAGNOSTIC."
   (let ((copy (copy-diagnostic record)))
     (if copy (%format-diagnostic copy details) "Invalid diagnostic.")))
 
+(defun %backtrace-locations (frames)
+  ;; Only pre-rendered coordinates cross into the fallback printer. Its
+  ;; output must remain one line per frame regardless of the source name.
+  (when (some (lambda (frame) (getf (getf frame :site) :source)) frames)
+    (let ((*print-pretty* nil) (*print-readably* nil) (*print-base* 10) (*print-radix* nil))
+      (loop for frame in frames for site = (getf frame :site)
+            collect (when (getf site :source)
+                      (coerce (with-output-to-string (out)
+                                (write-string "  " out)
+                                (%show-site site out nil))
+                              'simple-string))))))
+
 (defun %event (condition mode)
   ;; Called only at a presentation boundary, never by ordinary SIGNAL.
   ;; The same text is used for the stop, the host and the terminal.
@@ -944,11 +966,13 @@ PROVISIONAL defers the user report until COMPLETE-DIAGNOSTIC."
   ;; arbitrary failing user macroexpansion hook.
   (let* ((*report-hook* *macroexpand-hook*) (*macroexpand-hook* #'funcall)
          (pending (= mode 2)) (warning (= mode 1))
-         (observer *diagnostic-observer*) (*diagnostic-observer* nil)
+         (observer *diagnostic-observer*) (*diagnostic-observer* nil) (frames nil)
          (record (handler-case
-                   (condition-diagnostic condition
-                     :severity (cond (pending :pending) (warning :warning) (t :error))
-                     :saved (not (or pending warning)))
+                   (multiple-value-bind (report stack)
+                       (%diagnostic condition (cond (pending :pending) (warning :warning) (t :error))
+                                    nil nil nil (zerop mode))
+                     (setq frames stack)
+                     report)
                    (error (c) (%secondary-error c nil)))))
     (when record
       (when (and observer (not pending))
@@ -956,6 +980,10 @@ PROVISIONAL defers the user report until COMPLETE-DIAGNOSTIC."
                         (when copy
                           (let ((*macroexpand-hook* *report-hook*)) (funcall observer copy condition))))
           (error (c) (%secondary-error c nil))))
-      (list* :text (handler-case (%format-diagnostic record nil)
-                     (error (c) (%secondary-error c (getf record :message))))
-             record))))
+      (let ((event (list* :text (handler-case (%format-diagnostic record nil)
+                                  (error (c) (%secondary-error c (getf record :message))))
+                          record)))
+        (if (zerop mode)
+            (cons event (handler-case (%backtrace-locations frames)
+                          (error (c) (%secondary-error c nil))))
+            event)))))

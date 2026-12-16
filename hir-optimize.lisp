@@ -842,6 +842,10 @@
                (go-to (target) (hir-terminate :jump nil (list target)) (seal)))
         (let ((*hir-size-policy* (hir-function-optimization-policy child)))
           (hir-note-optimization-policy))
+        ;; The moved sites keep their lexical DEBUG levels. Admit the
+        ;; callback's retained sites even in an otherwise unmarked owner.
+        (setf (hir-function-debug-level *hir-function*)
+              (max (hir-function-debug-level *hir-function*) (hir-function-debug-level child)))
         ;; Remove both singleton values. The object cannot escape its sole
         ;; argument use, and its own capture operands are already snapshots.
         (dolist (old (list ref closure))

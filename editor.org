@@ -1,0 +1,288 @@
+#+title: Editor connections
+#+options: toc:2 num:nil
+
+* Choose a library
+
+Download the library and language image from the same build. Each library
+runs inside the application and sees the definitions used by its terminal
+and web page. The two Common Lisp servers can run side by side.
+
+| Download | Editor | Browser relay | Standalone terminal |
+|----------+--------+---------------+---------------------|
+| [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | SLIME | Node or Wasmtime | Node or Wasmtime |
+| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY | Node or Wasmtime | Node or Wasmtime |
+| [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients | Node or Wasmtime | Node |
+
+Treat every enabled port as local code execution. Use a trusted project
+directory, leave secrets outside the served tree, and connect only from
+trusted clients. The servers bind to IPv4 loopback. A repeatable
+=--editor-port= authorizes a port. The guest opens it when you start the
+server. A plain terminal or page starts without editor listeners.
+
+** Common Lisp
+
+Put the chosen download beside [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] and, for Node, [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]].
+Run one command. Omit a port you don't need.
+
+#+begin_src sh
+node miricl.js miricl-repl.wasm --directory . --editor-port 4010 --editor-port 4011
+
+wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+  --dir .::. miricl-repl.wasm --editor-port 4010 --editor-port 4011
+#+end_src
+
+For browser development, add =--dev-server --repl-bridge= and use the
+[[file:README.org][development example]]. Open =?dev&swank=, =?dev&slynk= or
+=?dev&swank&slynk= to start those servers automatically.
+
+In the standalone terminal or on the plain =?dev= page, enter each
+form separately so LOAD creates the package first.
+
+#+begin_src lisp
+(load "/miricl-swank.wasm")
+(swank:create-server :port 4010 :style :spawn :dont-close t)
+
+(load "/miricl-slynk.wasm")
+(slynk:create-server :port 4011 :style :spawn :dont-close t)
+#+end_src
+
+In Emacs, use =M-x slime-connect= with =127.0.0.1= port =4010= or
+=M-x sly-connect= with port =4011=. Try =(defun answer () 42)= in
+the editor and =(answer)= in the terminal. The browser bridge also keeps
+the [[file:README.org][inferior Lisp connection]] on port 4005.
+
+Disconnect the client and stop its listener with =(swank:stop-server 4010)=
+or =(slynk:stop-server 4011)=. Stop all listeners and clients before
+saving the image. Start the server explicitly after restoring it.
+
+** Clojure
+
+The [[file:miriclj/README.org][miriclj development page]] starts nREPL on =?dev= with either
+relay. For a standalone session use the Node terminal.
+
+#+begin_src sh
+node miricl.js miriclj-repl.wasm --directory . --editor-port 7888
+#+end_src
+
+Enter the following forms in that terminal. Connect a bencode nREPL
+client to =127.0.0.1:7888=.
+
+#+begin_src clojure
+(miriclj/load-library "/miriclj-nrepl.wasm")
+(def editor (nrepl.server/start-server :port 7888))
+#+end_src
+
+Use =describe= to discover the operations and =clone= to begin a session.
+Disable automatic CIDER middleware injection. Stop the server with
+=(nrepl.server/stop-server editor)=. The server follows the nREPL 1.8.0
+operation names. The [[file:miriclj/tests/nrepl/client.org][stock client check]] uses the nREPL 0.6.0 client
+bundled with Leiningen. JVM-only middleware and host process output are
+unavailable.
+
+* Browser sessions
+
+The first page to complete the WebSocket handshake owns the bridge.
+A filled circle =●= marks that tab. A hollow circle =○= marks pages
+waiting to connect. The symbols appear in the tab title and the bottom
+left corner. The page indicator fades near the pointer and passes clicks
+through. Use ={dev: {indicator: false}}= to hide both symbols or
+={dev: {indicator: "title"}}= for the tab alone. The worksheets accept
+=?dev&indicator=off= or =?dev&indicator=title=.
+
+Waiting pages retry automatically, so another tab can take over when you
+close or reload the live page. Close extra development tabs to keep the
+same page in control. A reload starts a fresh image. The development
+examples repeat the selected startup forms automatically.
+Reconnect the editor after the new listener starts. REPL history, inspector
+handles and stopped frames belong to the old image. Request a fresh nREPL
+session when connecting to the new one.
+
+For automatic reconnection in Emacs, load [[file:editor/miricl-reconnect.el][miricl-reconnect.el]] and run
+=M-x miricl-follow-slime= or =M-x miricl-follow-sly= in a connected REPL.
+Only that connection is followed. The helper retries refused connections
+every half second up to 30 times, then gives up. A successful connection
+uses the normal client handshake and REPL setup. Authentication and version
+failures end the attempt. Disconnect manually or run
+=M-x miricl-cancel-reconnect= to stop following.
+
+If the connection is refused, check the selected tab, the authorized port
+and the server's return value. Use distinct ports for the terminal bridge,
+HTTP, WebSocket and each editor. A missing file usually means the library
+is outside the mounted root or the development page has no file access.
+The browser reads through its development server and writes to its virtual
+filesystem. See the [[file:README.org][development example]] for browser requirements.
+
+* Source and debugging
+
+The mounted directory is =/= in the guest. For example, to visit files
+from an Emacs session dedicated to one project, evaluate this in a buffer
+whose default directory is the mounted root. Use =sly-= in place of
+=slime-= for SLY.
+
+#+begin_src emacs-lisp
+(defvar miricl-project-root (file-truename default-directory))
+(setq slime-to-lisp-filename-function
+      (lambda (path)
+        (unless (file-in-directory-p path miricl-project-root)
+          (user-error "Outside the miricl project"))
+        (concat "/" (file-relative-name (file-truename path) miricl-project-root)))
+      slime-from-lisp-filename-function
+      (lambda (path)
+        (let ((file (expand-file-name (string-remove-prefix "/" path)
+                                      miricl-project-root)))
+          (unless (file-in-directory-p file miricl-project-root)
+            (user-error "Outside the miricl project"))
+          file)))
+#+end_src
+
+Compiling a region records its buffer and character offset, including
+unsaved text. Compile files by their guest paths. Recompile after an
+edit to refresh the locations. Cross-references cover definitions
+compiled through the server and exclude unknown dynamic call targets.
+
+A Common Lisp definition normally keeps a source location, its written
+lambda list and any docstring. This includes public miricl extensions such
+as =js:invoke=. At =DEBUG 0= ordinary functions omit the source and lambda
+list. Documentation is independent. Generic functions and methods can
+also supply parameter information through their metaobjects.
+
+At =DEBUG 1= optimized frames can report locations. At =DEBUG 2= native
+code can retain an instruction listing. Use =C-u C-c C-c= to recompile an
+individual definition at =DEBUG 3= for stepping and lexical inspection.
+Use =C-c C-c= to return to the ordinary compilation policy. In miriclj
+use the source annotations in the [[file:miriclj/README.org][debugging guide]].
+
+Use the client's interrupt command. A non-yielding foreign call can delay
+delivery. Browser guests have no OS process signals, native OS debugger,
+raw file descriptors or executable replacement. Inlined calls and reused
+tail frames can disappear from a backtrace. Tracing and profiling see
+calls through the wrapped binding. Tracing supports global functions and
+SETF names. Individual methods and lexical functions are unavailable.
+Swank profiles count calls and inclusive elapsed time. The caller option
+identifies the nearest profiled caller. A frame needs a live lexical
+environment for local inspection and evaluation. Return from frame and
+restart frame are unavailable.
+
+* What the Common Lisp patches do
+
+The build checks the pinned SLIME 2.32.git and SLY 1.0.43 sources, then
+applies [[file:patches/swank/][Swank]] and [[file:patches/slynk/][Slynk]] patches to temporary copies. The Emacs clients
+and vendor checkouts remain unchanged. The miriclj server implements
+nREPL directly in the guest.
+
+- =0001= reports the bundled modules and wire version. This lets a client
+  use its usual setup without a host Lisp installation or server source
+  tree. The guest accepts an explicitly configured connection secret and
+  avoids looking for a home-directory file under the public document root.
+- =0002= routes documentation requests and inspector help through the
+  current definition. Missing standard function documentation falls back
+  to a locally indexed subset of MetaSpec. It never replaces a docstring.
+- =0003= checks packet lengths, UTF-8 and the request envelope before the
+  Lisp reader runs. A single locked write keeps simultaneous replies from
+  interleaving their headers and bodies.
+- =0004= starts listeners and connection workers on the guest scheduler.
+  It scopes shutdown to a connection, coordinates listener registration
+  and lets SLY manage multiple REPL channels and their prompts.
+- =0005= isolates inspector actions, REPL history and presentations by
+  connection. Bounded tables expire old handles even on hosts without
+  weak references.
+- =0006= allows nested requests while a worker waits for Emacs input.
+  It matches callbacks to their request and bounds traversal of replies.
+- =0007= uses the actual class and structure bindings for package edits,
+  keeps SLIME macrostep in the right lexical scope and refreshes SLY
+  indentation when a definition changes.
+- =0008= skips packages deleted by another connection during an indentation
+  scan. Each lookup checks that the package is still live.
+- =0010= gives each connection its own traces and makes tracing reversible
+  when the two clients wrap the same function. The Slynk patches =0011=
+  and =0012= scope sticker recordings to the client and resolve method
+  specializers before removal.
+
+See the [[file:editor/NOTICE][distribution notices]] for revisions, licenses and the MetaSpec
+digest. The full 1.0.17 source is 4,867,848 bytes, 927,869 with gzip at
+level 9 or 654,528 with Brotli at quality 11. Only the two Common Lisp
+editor downloads carry the rendered help.
+
+* Build and verify
+
+Start with matching runtime and ASDF images. The nREPL build also uses
+the miriclj image from =just build-miriclj=. Each recipe creates one
+portable library. The Common Lisp builds require the pinned client
+sources and verify the cached MetaSpec data before use. To build offline,
+set =MIRICL_METASPEC= to the verified =.sdoc= file.
+
+#+begin_src sh
+just build-swank
+just build-slynk
+just build-nrepl
+just image-sizes
+#+end_src
+
+The [[https://ak-coram.github.io/miricl/image-sizes.html][image size report]] records editor downloads with the base images.
+Release validation uses the full interpreted then native compiler bootstrap.
+Run =just test-editor-libraries= and =just test-nrepl=. For each of
+=node= and =wasmtime=, run the following checks. The browser checks use
+Chromium. The client and reconnect checks use Emacs and the pinned clients.
+
+#+begin_src sh
+just test-editor-transport node
+just test-editor-rpc node local
+just test-editor-rpc node browser
+just test-editor-clients node local both
+just test-editor-clients node browser both
+just test-editor-reconnect node both
+#+end_src
+
+** Common Lisp client checks
+
+The [[file:editor/swank.txt][Swank]] and [[file:editor/slynk.txt][Slynk]] manifests list the shipped upstream modules.
+The checks below exercise the client actions that use those modules.
+They run with both servers in one guest unless a single server is selected.
+
+| Action and check | Implementation and limits |
+|------------------+---------------------------|
+| [[file:tests/editor-rpc.mjs][Connect, authenticate and exchange packets]] | [[file:editor/transport-backend.lisp][Socket operations]], binary Gray streams and [[file:editor/envelope.lisp][packet checks]]. UTF-8, =:spawn=, no host PID. |
+| [[file:tests/editor-client.el][Evaluate, change package, read input and interrupt]] | Upstream REPL and MREPL, [[file:editor/threads.lisp][guest threads and mailboxes]], [[file:editor/callbacks.lisp][nested callbacks]]. Thread selection is scoped to the connection. |
+| [[file:tests/editor-compilation.el][Compile and follow notes]] | [[file:editor/compilation.lisp][Guest file and region compiler]]. [[file:tests/editor-compilation.mjs][Multiple buffers, ASDF, load flags and policy]] also run without Emacs. |
+| [[file:tests/fixtures/editor-compilation.lisp][Find definitions, callers, variable uses and specializations]] | [[file:editor/xref.lisp][Definition and reference indexes]]. Only installed revisions match. Old indexed units and unsaved buffers expire. |
+| [[file:tests/editor-help.el][Autodoc, describe and apropos]] | Upstream arglist formatting with [[file:editor/help-backend.lisp][guest syntax and documentation]]. [[file:tests/editor-help.mjs][Guest checks]] include missing and shadowed names. |
+| [[file:tests/editor-contrib.el][Complete, indent and edit packages]] | Upstream completion, SLIME compound and fuzzy completion, indentation and package-fu with [[file:editor/contrib.lisp][live class and structure names]]. |
+| [[file:tests/editor-contrib.el][Expand macros and use SLIME macrostep]] | Guest macro and compiler-macro expansion in the lexical context. The syntax walk preserves load-time forms. |
+| [[file:tests/editor-inspector.el][Inspect, page, edit and reuse values]] | Both fancy inspectors, [[file:compatibility/ide-backends/mop.lisp][guest MOP]], [[file:editor/inspection.lisp][per-client history]], SLIME presentations and SLY named inspectors. Handles expire. |
+| [[file:tests/editor-debugger.el][Inspect stops, invoke restarts, set breakpoints and step]] | [[file:editor/debugger.lisp][Live frames]] supply SLIME calls and SLY argument values. Lexical operations require a live environment. |
+| [[file:tests/editor-instrumentation.el][Edit values, remove methods, list threads and disassemble]] | Upstream commands, guest definitions, MOP, scheduler and DISASSEMBLE. Native listings depend on compilation policy. |
+| [[file:tests/editor-instrumentation.el][Trace, profile and record SLY stickers]] | [[file:editor/instrumentation.lisp][Per-client wrappers]], both trace dialogs, Swank counters and SLY recordings. Disconnect removes that client's observations. |
+| [[file:tests/editor-reload.mjs][Reload with outstanding requests]] | The relay closes old sockets. [[file:tests/editor-reconnect.el][Opted-in clients]] perform a fresh handshake and create new REPLs. |
+
+* Alternative miriclj inferior Lisp setup
+
+Start the [[file:miriclj/README.org][miriclj development example]] with =--repl-bridge=. The
+terminal and plain TCP client on =127.0.0.1:4005= share the page's
+Clojure session. In your Clojure source buffer, press =M-:= and
+evaluate this expression.
+
+#+begin_src emacs-lisp
+(progn
+  (require 'inf-lisp)
+  (setq-local inferior-lisp-buffer "*miriclj*")
+  (pop-to-buffer (make-comint "miriclj" '("127.0.0.1" . 4005)))
+  (inferior-lisp-mode))
+#+end_src
+
+Return to the source buffer, select =(greet "Emacs")= and run
+=M-x lisp-eval-region=. The heading changes to =Hello, Emacs!=.
+
+** Run a standalone REPL in Emacs
+
+To work without a browser or TCP server, put the terminal files in your
+source buffer's working directory. Use the same Emacs expression above
+with the =pop-to-buffer= line replaced by one of these calls.
+
+#+begin_src emacs-lisp
+;; Node.js
+(pop-to-buffer (make-comint "miriclj" "node" nil "miricl.js" "miriclj-repl.wasm"))
+
+;; Wasmtime
+(pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"
+                            "-S" "p3=y" "miriclj-repl.wasm"))
+#+end_src

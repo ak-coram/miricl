@@ -11,13 +11,14 @@
     (let ((miricl-compiler::*compiling-evaluation* t)
           (miricl-compiler::*hir-debug-info-enabled* t)
           (miricl-compiler::*hir-debug-write-types* t))
-      (if (and source (not closure))
-          (let ((name (or name source-name)))
-            (miricl-compiler::compiler-source-form source)
-            (miricl-compiler::compiler-function-name name "function name")
-            (let ((unit (miricl-compiler::lower-source-to-hir source name)))
-              (miricl-compiler::hir-unit-function unit)))
-          (miricl-compiler::compiler-primitive 0 function)))))
+      (miricl-debugger::%inherit-definition function
+        (if (and source (not closure))
+            (let ((name (or name source-name)))
+              (miricl-compiler::compiler-source-form source)
+              (miricl-compiler::compiler-function-name name "function name")
+              (let ((unit (miricl-compiler::lower-source-to-hir source name)))
+                (miricl-compiler::hir-unit-function unit)))
+            (miricl-compiler::compiler-primitive 0 function))))))
 
 ;; Resolve macro and LOAD-TIME-VALUE references into compact executable forms.
 ;; Preserve lexical cells and literal identity when compiling existing closures.
@@ -62,6 +63,10 @@
                  (if (fboundp 'miricl-compiler::compile-minimal-function)
                      (miricl-compiler::compile-minimal-function function name)
                      (%%compile 0 function))))))
+    (when lambda-source-p
+      (multiple-value-bind (body doc) (miricl-compiler::compiler-declaration-body (cddr definition))
+        (%%debugger 29 function (miricl-debugger::%definition-data (second definition) body))
+        (%%function-documentation function doc t)))
     (when name
       (if macro (setf (macro-function name) function)
           (setf (fdefinition name) function)))

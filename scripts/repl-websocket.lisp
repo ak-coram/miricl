@@ -1,6 +1,6 @@
 ;;;; RFC 6455 framing for the development relay, over WASI TCP byte streams.
-;;;; Binary messages carry the UTF-8 terminal stream; text messages carry
-;;;; terminal text. Control frames may appear between fragments.
+;;;; Plain messages carry terminal bytes. The negotiated miricl-mux
+;;;; subprotocol instead carries one binary record per complete message.
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
@@ -26,6 +26,8 @@
     (data (i32.const 16670) "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
     (data (i32.const 16720) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
     (data (i32.const 16800) "\0d\0a\0d\0a")
+    (data (i32.const 16810) "sec-websocket-protocol")
+    (data (i32.const 16840) "\0d\0aSec-WebSocket-Protocol: miricl-mux")
     (func $lower (param $c i32) (result i32)
       (if (result i32) (i32.and (i32.ge_u (local.get $c) (i32.const 65)) (i32.le_u (local.get $c) (i32.const 90)))
         (then (i32.add (local.get $c) (i32.const 32))) (else (local.get $c))))
@@ -210,7 +212,7 @@
       (i32.store offset=32 (local.get $c) (i32.sub (i32.load offset=32 (local.get $c)) (local.get $n)))
       (memory.copy (call $input (local.get $c)) (i32.add (call $input (local.get $c)) (local.get $n)) (i32.load offset=32 (local.get $c))))
     (func $handshake (param $c i32)
-      (local $p i32) (local $n i32) (local $end i32) (local $key i64)
+      (local $p i32) (local $n i32) (local $end i32) (local $key i64) (local $protocol i64)
       (local.set $p (call $input (local.get $c))) (local.set $n (i32.load offset=32 (local.get $c)))
       (local.set $end (i32.const 4))
       (block $header (loop $scan
@@ -230,6 +232,13 @@
       (call $accept-key (i32.wrap_i64 (local.get $key)))
       (call $queue (local.get $c) (i32.const 16000) (i32.const 97))
       (call $queue (local.get $c) (i32.const 9100) (i32.const 28))
+      (local.set $protocol (call $header (local.get $p) (local.get $end) (i32.const 16810) (i32.const 22)))
+      (global.set $mux (i32.and (i32.ne (global.get $editor-count) (i32.const 0))
+        (call $token (local.get $protocol) (i32.const 16866) (i32.const 10))))
+      (if (global.get $mux)
+        (then (call $queue (local.get $c) (i32.const 16840) (i32.const 36)))
+        (else (if (call $token (local.get $protocol) (i32.const 16866) (i32.const 6))
+          (then (call $queue (local.get $c) (i32.const 16840) (i32.const 32))))))
       (call $queue (local.get $c) (i32.const 16800) (i32.const 4))
       (i32.store (local.get $c) (i32.const 3)) (global.set $browser (local.get $c))
       (i32.store offset=48 (i32.const 5120) (i32.const 0))
@@ -314,17 +323,27 @@
               (i32.store offset=48 (local.get $c) (i32.add (i32.load offset=48 (local.get $c)) (local.get $size)))
               (if (i32.gt_u (i32.load offset=48 (local.get $c)) (i32.const 1048562)) (then (call $ws-error (local.get $c) (i32.const 1009)) return))
               (if (local.get $opcode) (then (i32.store offset=44 (local.get $c) (local.get $opcode))))
-              (if (i32.eq (i32.load offset=44 (local.get $c)) (i32.const 1))
+              (if (i32.or (global.get $mux) (i32.eq (i32.load offset=44 (local.get $c)) (i32.const 1)))
                 (then
+                  (if (global.get $mux)
+                    (then
+                      (if (i32.ne (i32.load offset=44 (local.get $c)) (i32.const 2))
+                        (then (call $ws-error (local.get $c) (i32.const 1003)) return))
+                      (if (i32.gt_u (i32.load offset=48 (local.get $c)) (i32.const 16389))
+                        (then (call $ws-error (local.get $c) (i32.const 1009)) return))))
                   (memory.copy
                     (i32.add (i32.const 18874368) (i32.sub (i32.load offset=48 (local.get $c)) (local.get $size)))
                     (local.get $data) (local.get $size))
                   (if (i32.and (local.get $first) (i32.const 128))
                     (then
-                      (if (i32.eqz (call $utf8 (i32.const 18874368) (i32.load offset=48 (local.get $c))))
-                        (then (call $ws-error (local.get $c) (i32.const 1007)) return))
-                      (call $queue (global.get $emacs) (i32.const 18874368) (i32.load offset=48 (local.get $c)))
-                      (call $queue (i32.const 5120) (i32.const 18874368) (i32.load offset=48 (local.get $c))))))
+                      (if (global.get $mux)
+                        (then (if (i32.eqz (call $editor-message (i32.const 18874368) (i32.load offset=48 (local.get $c))))
+                          (then (call $ws-error (local.get $c) (i32.const 1002)) return)))
+                        (else
+                          (if (i32.eqz (call $utf8 (i32.const 18874368) (i32.load offset=48 (local.get $c))))
+                            (then (call $ws-error (local.get $c) (i32.const 1007)) return))
+                          (call $queue (global.get $emacs) (i32.const 18874368) (i32.load offset=48 (local.get $c)))
+                          (call $queue (i32.const 5120) (i32.const 18874368) (i32.load offset=48 (local.get $c))))))))
                 (else
                   (call $queue (global.get $emacs) (local.get $data) (local.get $size))
                   (call $queue (i32.const 5120) (local.get $data) (local.get $size))))

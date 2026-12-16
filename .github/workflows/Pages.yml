@@ -66,6 +66,9 @@ jobs:
           path: _site
           github-token: ${{ github.token }}
           run-id: ${{ steps.ci.outputs.run-id }}
+      - name: Verify the downloaded editor libraries, notices and matching embedded images
+        if: steps.ci.outputs.run-id != ''
+        run: node tests/editor-distribution.mjs _site
       - uses: actions/download-artifact@v8
         if: steps.ci.outputs.run-id != ''
         with:

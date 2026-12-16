@@ -293,7 +293,12 @@
     (append (if doc (list doc) nil) (reverse decls)
       (list (list* 'block (if (symbolp name) name (cadr name)) body)))))
 (defun %destructuring-lambda-form (params body prepare)
-  (if prepare
+  ;; At DEBUG 3 leave the parameter list for the normal HIR binder.
+  ;; Stepping through a synthetic LET* would expose an unbound parameter
+  ;; at the first stop. The source evaluator uses its own closure marker.
+  (if (and prepare
+           (not (and (fboundp 'miricl-debugger::%definition-debug-level)
+                     (eql (miricl-debugger::%definition-debug-level nil) 3))))
       (let ((normalized (%normalize-lambda params body)))
         (list* 'lambda (car normalized) (list 'declare (list '%prepared-destructure))
                (cadr normalized)))
@@ -923,7 +928,10 @@
           (when (and (consp object) (not (gethash object seen)))
             (setf (gethash object seen) t)
             (unless (eq (car object) 'quote)
-              (when (and (eq (car object) 'declare) (debug-declaration-p object))
+              (when (if minimum
+                        (and (eq (car object) 'declare) (debug-declaration-p object))
+                        (member (car object) '(defun defmacro defgeneric defmethod defclass
+                                               defvar defconstant defparameter)))
                 (return-from %debug-form-p t))
               (loop while (and (consp object) (not (gethash object spines))) do
                 (setf (gethash object spines) t)
@@ -1146,6 +1154,7 @@
       (%untrace-one name)
       (if (eq original (%%generic-info original))
           (let ((wrapper (%trace-wrapper name original)))
+            (miricl-debugger::%inherit-definition original wrapper)
             (setf (fdefinition name) wrapper)
             (push (list name original wrapper) %traced-functions))
           (progn
@@ -1314,7 +1323,9 @@
       (let ((assignment (list 'setf (list 'symbol-value quoted) (second args))))
         (setq forms (append forms
           (list (if parameterp assignment (list 'unless (list 'boundp quoted) assignment)))))))
-    (cons 'progn (append forms (list quoted)))))
+    (cons 'progn (append forms (list
+      (if (and (boundp 'miricl-debugger::*origin*) miricl-debugger::*origin*)
+          (miricl-debugger::%object-form quoted) quoted))))))
 
 (setf (macro-function 'defvar)
   (%%builtin-macro 'defvar (lambda (form environment) (declare (ignore environment)) (%variable-definition-form form nil)))
@@ -1335,18 +1346,21 @@
     (lambda (form environment) (declare (ignore environment))
       (destructuring-bind (name params &rest body) (cdr form)
         (%%function-name-symbol name)
-        (list 'progn
-          (list 'setf (list 'fdefinition (list 'quote name))
-            (list 'function (list* 'lambda params (apply '%function-body name body))))
-          (list 'quote name)))))
+        (let ((fn (list 'function (list* 'lambda params (apply '%function-body name body)))))
+          (if (fboundp '%definition-form)
+              (%definition-form '%install-defun fn name params body)
+              (list 'progn (list 'setf (list 'fdefinition (list 'quote name)) fn)
+                (list 'quote name)))))))
       (macro-function 'defmacro)
   (lambda (form environment) (declare (ignore environment))
     (destructuring-bind (name params &rest body) (cdr form)
       (unless (symbolp name) (error 'type-error :datum name :expected-type 'symbol))
-      (list 'eval-when '(:compile-toplevel :load-toplevel :execute)
-        (list 'progn
-          (list 'setf (list 'macro-function (list 'quote name)) (apply '%macro-lambda name params body))
-          (list 'quote name))))))
+      (let ((fn (apply '%macro-lambda name params body)))
+        (list 'eval-when '(:compile-toplevel :load-toplevel :execute)
+          (if (fboundp '%definition-form)
+              (%definition-form '%install-macro fn name params body)
+              (list 'progn (list 'setf (list 'macro-function (list 'quote name)) fn)
+                (list 'quote name))))))))
 
 (setf (macro-function 'multiple-value-bind)
   (%%builtin-macro 'multiple-value-bind
@@ -1391,7 +1405,9 @@
           (append
             (when documentedp
               (list (list 'setf (list 'documentation (list 'quote name) (list 'quote 'variable)) documentation)))
-            (list (list '%%define-constant (list 'quote name) value))))))))
+            (let ((define (list '%%define-constant (list 'quote name) value)))
+              (list (if (and (boundp 'miricl-debugger::*origin*) miricl-debugger::*origin*)
+                        (miricl-debugger::%object-form define) define)))))))))
 
 ;; The interpreter's native condition frame is also the expansion target.
 ;; Capturing NAME keeps a copied expander independent of its new macro name.

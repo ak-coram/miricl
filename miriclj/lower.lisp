@@ -345,6 +345,26 @@
   (let ((namespace (gethash *current-namespace* *namespaces*)))
     (region-option form (and namespace (clj-namespace-meta namespace)) key inherited)))
 
+(defun effective-debug-region (form)
+  ;; Apply the compiler default before local overrides. A nested false
+  ;; must still suppress lexical inspection and excerpts at DEBUG 3.
+  (if (member *debug-region* '(:namespace :step))
+      (namespace-option form "miriclj/debug"
+        (cond ((eql 3 (miricl-compiler::compiler-primitive 33 nil)) t)
+              ((eq *debug-region* :step) :step)))
+      *debug-region*))
+
+(defun source-debug-level ()
+  ;; :STEP is the HIR worksheet's execution mode. It enables lexical
+  ;; inspection without changing the amount of source kept with a closure.
+  (max miriclj.hir::*ordinary-debug-level*
+       (cond ((eq *debug-region* t) 3) ((eq *native-disassembly* t) 2) (t 0))))
+
+(defun anonymous-name (name form)
+  (if (plusp (source-debug-level))
+      (format nil "~A@~D:~D" name (form-line form) (form-column form))
+      name))
+
 (defun token-is (form kind spelling)
   (and form (eq (form-kind form) kind) (equal (form-value form) spelling)))
 
@@ -686,11 +706,10 @@
          (*diagnostic-name*
            (if (or self *definition-name*)
                (qualified-name *current-namespace* (symbol-name name))
-               (format nil "~A/<fn>@~D:~D" (diagnostic-text (or *diagnostic-name* *current-namespace*) 128)
-                       (form-line form) (form-column form))))
+               (qualified-name (diagnostic-text (or *diagnostic-name* *current-namespace*) 128)
+                               (anonymous-name "<fn>" form))))
          ;; A native worker gets this name when DISPATCH-FUNCTION installs
-         ;; it. HIR frames use the entry's own symbol, even after eviction
-         ;; or restore has removed a session-only location.
+         ;; it. HIR frames use the entry's own symbol even without a site.
          (entry-name (make-symbol *diagnostic-name*))
          (debug-name (constant-hir entry-name))
          (*definition-name* nil)
@@ -939,10 +958,31 @@
       (values body (assoc-pair meta (keyword-value "arglists")
                                (make-data :list (mapcar #'quoted-value params)))))))
 
+(defun definition-source-metadata (meta)
+  ;; A DEFN has one written anchor even when each of several arities has
+  ;; its own worker. Keep the coordinates on the Var, independently of
+  ;; optimizer decisions about which operations survive in each worker.
+  (let* ((form (written-form)) (reader *diagnostic-reader*))
+    (when (and reader form (plusp (source-debug-level))
+               (eq (source-reader-stamp reader) (form-stamp form))
+               (form-start form) (form-end form)
+               (<= (length (source-reader-file reader)) 1024))
+      (setf meta (value-assoc meta
+                   (keyword-value "file") (source-reader-file reader)
+                   (keyword-value "line") (form-line form)
+                   (keyword-value "column") (form-column form)
+                   (keyword-value "miriclj/start") (form-start form)
+                   (keyword-value "miriclj/end") (form-end form)))
+      (when (source-reader-revision reader)
+        (setf meta (assoc-pair meta (keyword-value "miriclj/revision")
+                               (source-reader-revision reader)))))
+    meta))
+
 (defun lower-definition-metadata (form meta environment functionp)
   ;; DEF evaluates metadata expressions in the defining lexical environment.
   ;; DEFN and DEFMACRO supply their parameter lists as quoted data.
-  (let ((arglists (keyword-value "arglists")))
+  (let ((arglists (keyword-value "arglists"))
+        (meta (definition-source-metadata meta)))
     (flet ((expression-p (value)
              (or (collection-p value) (binding-symbol-p value) (js-literal-code-p value))))
       (if (loop for entry in (data-items meta)
@@ -1342,13 +1382,12 @@
              ;; The top-level initializer is created before a definition's
              ;; own overrides are applied. Its body supplies its positions.
              (not (and (eq kind :definition) (eq *diagnostic-role* :toplevel))))
-    (let ((level (cond ((eq *debug-region* t) 3)
-                       ((eq *native-disassembly* t) 2)
-                       ((not *building-core-library*) 1))))
-      (when level
+    (let ((level (source-debug-level)) (temporary (eq *diagnostic-role* :toplevel)))
+      (when (or temporary (plusp level))
         (let* ((form (written-form)) (reader *diagnostic-reader*)
                (same (and reader (eq (source-reader-stamp reader) (form-stamp form))))
-               (marked (and same (eq form *diagnostic-form*) (= level 3) (eq kind :operation)
+               (marked (and (not temporary) same (eq form *diagnostic-form*)
+                            (eq *debug-region* t) (eq kind :operation)
                             (plusp *diagnostic-excerpt-budget*)
                             (form-start form) (form-end form) (marked-source-p form)
                             (source-excerpt (source-reader-text reader) (source-reader-base reader)
@@ -1359,7 +1398,7 @@
             (decf *diagnostic-excerpt-budget* (length (getf marked :excerpt)))
             (when (minusp *diagnostic-excerpt-budget*) (setq marked nil)))
           (miricl-compiler::make-hir-location
-            level :clojure (if helper :helper *diagnostic-role*) kind
+            (if temporary 0 level) :clojure (if helper :helper *diagnostic-role*) kind
             (and same (form-file form)) (and same (source-reader-revision reader))
             (form-start form) (form-end form) (form-line form) (form-column form)
             (or *diagnostic-name* "top level") *diagnostic-arity*
@@ -1377,7 +1416,8 @@
 
 (defun at-expression (form expanded environment emitter)
   (let* ((*diagnostic-form* (if (and (form-start expanded) (not (form-generated-p expanded))) expanded form))
-         (description (when *debug-region*
+         (description (when (or (eq *debug-region* t)
+                                (and (eq *debug-region* :step) (plusp miriclj.hir::*ordinary-debug-level*)))
                         (setf *debug-requested* t)
                         (debug-site-description *diagnostic-form* expanded))))
     (miriclj.hir::at-origin description environment emitter *native-disassembly*)))
@@ -1471,10 +1511,7 @@
 (defun eval-expanded-form (form expanded)
   (multiple-value-bind (function declarations)
       (multiple-value-bind (wire declarations debug)
-          (form-payload form expanded (if (member *debug-region* '(:namespace :step))
-                                          (namespace-option form "miriclj/debug"
-                                            (when (eq *debug-region* :step) :step))
-                                          *debug-region*))
+          (form-payload form expanded (effective-debug-region form))
         (let ((*diagnostic-phase* :compilation)
               ;; The initializer has operation sites but no definition of
               ;; its own. Preserve those transient sites at ordinary DEBUG.
@@ -1535,7 +1572,8 @@
 (defcore-forward "eval" (1 1) eval-code-value)
 
 (defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>")
-                                revision (start 0) (line 1) (column 1) print-result)
+                                revision (start 0) (line 1) (column 1) print-result
+                                consume (read-cond :allow))
   (unless (and (stringp source) (stringp file))
     (raise-clj :reader "eval-source requires source text and a file name string"))
   (unless (and (typep start '(unsigned-byte 30)) (typep (+ start (length source)) '(unsigned-byte 30))
@@ -1544,7 +1582,8 @@
                    (and (stringp revision) (<= (length revision) 128))))
     (raise-clj :reader "Invalid Clojure source position or revision"))
   (unless (member mode '(:hir :native)) (raise-clj :compile "Unknown evaluation mode"))
-  (let* ((reader (make-source-reader source file)) (result nil)
+  (unless (member read-cond '(:allow :preserve)) (raise-clj :reader "Unknown reader conditional mode"))
+  (let* ((reader (make-source-reader source (copy-seq file))) (result nil)
          ;; A submission, like clojure.main, binds the compiler switch around
          ;; reading and evaluating successive forms. Nested eval sees its cell.
          (ns-var (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
@@ -1554,10 +1593,18 @@
          (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
                              (acons (mark-var-bound assert-var) (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
     (setf (source-reader-base reader) start (source-reader-line reader) line
-          (source-reader-column reader) column (source-reader-revision reader) revision)
+          (source-reader-column reader) column
+          (source-reader-revision reader) (if (stringp revision) (copy-seq revision) revision))
     (with-clojure-diagnostics (reader :eval)
-      (loop for form = (read-form reader) while form do
-        (setf *diagnostic-form* form result (eval-form form mode)))
+      ;; A consumer can report each result or recover from an evaluation
+      ;; error. Reading stays here so changes of namespace, macros and Vars
+      ;; are visible when the next form is read.
+      (loop for form = (read-form reader read-cond) while form do
+        (setf *diagnostic-form* form
+              result (if consume
+                         (let ((current form))
+                           (funcall consume current (lambda () (eval-form current mode))))
+                         (eval-form form mode))))
       (if print-result
           (let ((*diagnostic-phase* :print-eval-result)) (pr-value result))
           result))))

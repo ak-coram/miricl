@@ -51,7 +51,9 @@ function browserChecks(expected) {
   try {
     check(!globalThis.injected, 'Metadata executed as HTML or JavaScript');
     for (const artifact of expected) {
-      const row = document.querySelector(`[data-artifact="${artifact.file}"]`);
+      const rows = document.querySelectorAll(`[data-artifact="${artifact.file}"]`);
+      check(rows.length === 1, artifact.file + ': expected one measurement row');
+      const row = rows[0];
       check(row?.closest('tbody')?.querySelector('.group'), artifact.file + ': missing report group');
       for (const key of ['rawBytes', 'gzipBytes', 'brotliBytes']) {
         const cell = row.querySelector(`[data-size="${key}"]`);
@@ -146,7 +148,9 @@ try {
   }
   const miricljSite = path.join(directory, 'build/miriclj/site');
   fs.mkdirSync(miricljSite, {recursive: true});
-  const languageAssets = ['index.html', 'examples/dispatch.clj', 'miriclj-image.wasm.gz'];
+  const helpers = ['dev-status.mjs', 'repl-development.mjs'];
+  const languageAssets = ['index.html', ...helpers, 'examples/dispatch.clj', 'miriclj-image.wasm.gz'];
+  for (const helper of helpers) fs.writeFileSync(path.join(miricljSite, helper), 'export {}');
   fs.mkdirSync(path.join(miricljSite, 'examples'));
   fs.writeFileSync(path.join(miricljSite, 'examples/dispatch.clj'), '(inc 41)');
   fs.writeFileSync(path.join(miricljSite, 'index.html'), '<p>miriclj</p>');
@@ -155,10 +159,19 @@ try {
   const wasiCommand = path.join(directory, wasiArtifact);
   fs.writeFileSync(wasiCommand, Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
   fs.writeFileSync(path.join(miricljSite, 'build.json'), JSON.stringify({assets: languageAssets}));
+  const base = collectImageSizes(directory);
+  assert.doesNotThrow(() => renderImageSizes(base));
+  const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miriclj-nrepl.wasm'];
+  for (const file of editorLibraries)
+    fs.writeFileSync(path.join(directory, file), Buffer.concat([header, Buffer.from([0, file.length + 1, file.length]), Buffer.from(file)]));
   const hostile = '</dd><script>globalThis.injected=true</script><img src=x onerror="globalThis.injected=true"> & λ🙂';
   const report = collectImageSizes(directory, {generatedAt: '2026-11-05T12:00:00.000Z',
     commit: hostile, runURL: 'https://example.com/run?a=1&b=2'});
   checkMeasurements(report, directory);
+  for (const file of editorLibraries)
+    assert.equal(report.artifacts.find(artifact => artifact.file === file)?.kind, 'wasm', file);
+  const applications = report => report.artifacts.filter(artifact => artifact.kind === 'application');
+  assert.deepEqual(applications(report), applications(base), 'Optional editor servers must not affect application totals');
   const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
   assert.deepEqual(new Set(miriclj.files.map(file => path.relative('build/miriclj/site', file.file))),
     new Set([...languageAssets, 'build.json']));
@@ -213,6 +226,15 @@ try {
   }
   const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
   assert.deepEqual(collectImageSizes(directory, publishedOptions), restoredCoalton);
+  for (const file of editorLibraries) {
+    const missing = path.join(directory, file);
+    fs.renameSync(missing, missing + '.saved');
+    assert.throws(() => collectImageSizes(directory, publishedOptions), error => error.message.includes(file));
+    const partial = collectImageSizes(directory);
+    for (const name of editorLibraries)
+      assert.equal(partial.artifacts.some(row => row.file === name), name !== file, name);
+    fs.renameSync(missing + '.saved', missing);
+  }
   const publishedRuntime = path.join(directory, 'miricl.wasm');
   const gzipVariant = publishedRuntime + '.gz', brotliVariant = publishedRuntime + '.br';
   const alternateGzip = gzipSync(repeatedSections, {level: 0});
@@ -286,6 +308,11 @@ try {
   const siteBuild = spawnSync(process.execPath, [builder, '--published-payloads', '--site-layout', directory, siteReport, 'index.html'], {encoding: 'utf8'});
   assert.equal(siteBuild.status, 0, siteBuild.stderr);
   const siteHtml = fs.readFileSync(siteReport, 'utf8');
+  const siteJson = JSON.parse(fs.readFileSync(path.join(publicDir, 'image-sizes.json'), 'utf8'));
+  for (const file of editorLibraries) {
+    assert.deepEqual(siteJson.artifacts.find(row => row.file === file), report.artifacts.find(row => row.file === file));
+    for (const suffix of ['', '.gz', '.br']) assert.ok(siteHtml.includes(`href="./${file}${suffix}" download`), file + suffix);
+  }
   for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
     'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz'])
     assert.ok(siteHtml.includes(`href="./${target}" download`), target);

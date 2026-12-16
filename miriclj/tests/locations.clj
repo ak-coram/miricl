@@ -3,6 +3,9 @@
 (defmacro discard-input [_] 42)
 (defn redacted [] (discard-input "discarded-source-marker"))
 
+;; Count positions in decoded characters, including the supplementary one.
+(def label "😀") (defn multi "Pick the first value." ([x] x) ([x y] x))
+
 (defn ordinary []
   (throw (ex-info "Ordinary" {}))) ; ordinary-source-marker
 

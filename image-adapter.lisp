@@ -7,7 +7,8 @@
   ;; Content identity, rather than timestamps, also catches rapid edits and
   ;; replacement of source files while a persistent host compiler remains live.
   (let* ((names '("scripts/build-adapter.mjs" "scripts/miricl.mjs"
-                  "scripts/dev-repl.mjs" "scripts/dev-filesystem.mjs"))
+                  "scripts/dev-repl.mjs" "scripts/dev-filesystem.mjs"
+                  "scripts/dev-status.mjs" "scripts/loopback.mjs"))
          (sources (mapcar (lambda (name)
                             (uiop:read-file-string (asdf:system-relative-pathname :miricl name)
                                                   :external-format :utf-8)) names)))

@@ -374,6 +374,7 @@ export async function prepareLemSources({workspace = root, inspect = inspectChec
     ['environments/miricl-environment.asd', '/deps/miricl-environment/miricl-environment.asd'],
     ['environments/environments.lisp', '/deps/miricl-environment/environments.lisp'],
     ['ide-services/miricl-ide-services.asd', '/deps/miricl-ide-services/miricl-ide-services.asd'],
+    ['ide-services/reference-index.lisp', '/deps/miricl-ide-services/reference-index.lisp'],
     ['ide-services/services.lisp', '/deps/miricl-ide-services/services.lisp']
   ]) {
     const filename = await checkedPath(workspace, `compatibility/${owned}`), stat = await fs.lstat(filename);
@@ -398,7 +399,7 @@ export async function prepareLemSources({workspace = root, inspect = inspectChec
   }
   for (const [owned, guest] of [
     ['lisp-mode-system.asd', 'lem-browser-lisp-mode.asd'],
-    ...['connection', 'implementation', 'local-ui'].map(name => [`lisp/${name}.lisp`, `${name}.lisp`])
+    ...['connection', 'implementation', 'local-ui', 'tools', 'debugger'].map(name => [`lisp/${name}.lisp`, `${name}.lisp`])
   ]) {
     const filename = await checkedPath(workspace, `lem/${owned}`), stat = await fs.lstat(filename);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES || (total += stat.size) > MAX_BYTES || files.size >= MAX_FILES)

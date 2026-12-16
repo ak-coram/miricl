@@ -37,8 +37,8 @@ adapters for target macro expansion and LOAD-TIME-VALUE.
 Native evaluation compiles executable forms and processes top-level PROGN,
 EVAL-WHEN, definitions and environment changes in order. =:interpreted= and
 DEBUG 3 use checked HIR execution. NIL selects source evaluation for
-bootstrap and lexical adapters. Top-level DEFUNs requesting DEBUG 2 or 3
-still use portable HIR so they can retain [[*Source locations][source locations]].
+bootstrap and lexical adapters. Definitions at positive DEBUG still use
+portable HIR to retain [[*Source locations][source locations]] when native evaluation is disabled.
 Expansion and load-time evaluation use target objects and dynamic bindings.
 
 When native evaluation is enabled, =CL:COMPILE= can compile an explicit
@@ -152,9 +152,9 @@ their lexical scopes through deferred work and inlining.
 | COMPILATION-SPEED | Independently bounds analysis effort. |
 | SAFETY 0 | Permits unchecked use of declarations after boundary validation. |
 | Positive SAFETY | Specialization needs executable evidence for its assumptions. |
-| DEBUG 0 | Permits eligible frame omission. Definitions carry no location table. |
-| DEBUG 1 | Allows bounded inlining, owned tail-frame reuse and audited leaf omission. Locations are transient. |
-| DEBUG 2 | Retains source coordinates, macro ancestry and available native listings. |
+| DEBUG 0 | Permits eligible frame omission. Definitions omit source locations and written lambda lists. |
+| DEBUG 1 | Retains source coordinates, expansion ancestry and written lambda lists. Allows bounded inlining, owned tail-frame reuse and audited leaf omission. |
+| DEBUG 2 | Retains available native listings and preserves frames. |
 | DEBUG 3 | Selects interactive HIR and retains excerpts from marked leaf expressions. |
 | Visibility and STRIP | Explicitly control external access and retention. |
 
@@ -1802,32 +1802,49 @@ condition, frame handle or lexical environment.
 
 *** Source locations
 
-HIR assigns sites under the effective DEBUG policy before discarding
-source forms. A transient listener expression can have sites at any
-level. This does not opt its definitions into retention. DEBUG 3 copies
-at most 200 characters on the first line of a known marked leaf. Composite
-origins retain only coordinates so that a nested opt-out cannot expose
-its text. Saved excerpts can contain comments and literals. Existing
-code literals, debugger forms, files and REPL history have separate
-lifetimes.
+HIR assigns sites under the lexical [[*Compilation policy][DEBUG policy]] before discarding
+source forms. At positive DEBUG, definitions and nested closures retain
+locations independently of the listener expression that created them.
+Only DEBUG 3 copies text, up to 200 characters on the first line of a
+known marked leaf. Composite origins retain only coordinates so that a
+nested opt-out cannot expose its text. Saved excerpts can contain comments
+and literals. Code literals, debugger forms, files and REPL history have
+separate lifetimes.
 
 An executable marker selects a location in the current activation.
 The portable interpreter reads the marker in its block. Native code calls
 the site import, and the final module decoder finds surviving markers
-after rewriting and relocation. The same records annotate disassembly
-and the per-thread backtrace ring. An omitted frame stays absent.
-The tables share strings and coalesce adjacent equal sites. Exhausting
-the tracking budget drops detail without changing execution.
+after rewriting and relocation. The per-thread backtrace ring records
+the current marker. Error backtraces show the active expression in the
+innermost frame and the call site in each caller when those locations
+are available. Frames without coordinates show only their names.
+An omitted frame stays absent. Exhausting the tracking budget drops
+detail without changing execution.
 
-Retained tables travel with the owning code through FASLs, bundles
-and saved images. Readers check field bounds, marker references and
-ownership before installation. Source metadata grants no execution
-permissions. Transient registrations use fresh identities, so a reused
-slot or redefined function cannot relabel a previous activation. A source
-name alone never requests a file read. Editor overlays require a matching
-revision.
+Each function owns a packed map from markers to source locations.
+Local numbers select shared descriptions containing the source name,
+revision and optional expansion or inlining steps. Adjacent equal sites
+coalesce. Short independent runs of coordinate deltas bound the work to
+recover one site on inspection. Definition locations use the same encoding
+independently of executable markers.
+
+Maps travel with the owning code through FASLs, bundles and saved images.
+Readers check field bounds, marker references and ownership before
+installation. Source metadata grants no execution permissions. The current
+listener expression can report locations at any DEBUG level. A bounded
+session table keyed by map identity holds these sites and request identities
+outside saved images. A source name alone never requests a file read.
+Editor overlays require a matching revision.
 
 *** Inspection
+
+=miricl-debugger:definition-source= returns the installed definition's
+coordinates. =miricl-debugger:function-signature= returns a detached
+lambda list and an availability flag. Functions and macros capture
+parameters before argument lowering. Bounded copies replace unsupported
+default objects with an ellipsis and never evaluate defaults. The MOP
+supplies generic and method lambda lists independently of DEBUG.
+Docstrings follow DOCUMENTATION independently of location retention.
 
 DISASSEMBLE handles retained HIR. =disassemble-native= accepts the emitted
 bytes and actual function index without changing policy. HIR debugging

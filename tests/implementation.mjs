@@ -6,7 +6,7 @@
 const [image = 'miricl.wasm', wasi, ...extra] = process.argv.slice(2);
 if (extra.length) throw new Error('Expected [IMAGE.wasm] [WASI-REPL.wasm]');
 for (const name of ['transport', 'filesystem-archive', 'mounted-filesystem', 'dev-filesystem',
-                    'hir-debugger', 'diagnostics', 'diagnostic-view', 'source-locations',
+                    'hir-debugger', 'diagnostics', 'diagnostic-view', 'source-locations', 'definition-metadata',
                     'argument-diagnostics', 'threads',
                     'package-local-nicknames', 'hash-placement', 'hash-custom', 'hash-growth',
                     'adapter-source', 'image-loader']) {

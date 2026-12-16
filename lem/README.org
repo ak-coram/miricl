@@ -54,8 +54,8 @@ keys. Printable Shift input uses the character supplied by the browser. It
 explicitly rejects composition, dead keys, AltGraph and browser paste; clipboard
 and font/fullscreen operations report useful editor errors. IME, mobile text entry,
 accessibility, mouse selection, full window/prompt support and persistence remain
-incomplete. The local provider supplies listener evaluation and region/definition
-compilation below; navigation, completion and the debugger UI remain unavailable.
+incomplete. The local provider supports evaluation, compilation, completion,
+source navigation, inspection and interactive debugging as described below.
 Browser reload/address/tab/window shortcuts remain with the browser.
 
 DOM callbacks copy bounded scalar records into an atomic inbox and return;
@@ -182,14 +182,14 @@ Micros' checked ASDF graph loads its adapter after backend definitions and
 before reading the Gray file's package imports. Slynk's standalone route loads
 its genuine =slynk-backend.lisp=, the =MIRICL-GRAY= and =MIRICL-IDE-MOP= systems,
 the adapter, then =slynk-gray.lisp=. Both shared packages must exist when the
-adapter is read. Micros
-and Slynk support ordinary Gray stream I/O and recursive locking through their
-real backend interfaces. The Swank mapping requires backend definitions from
-its genuine loader and =packages.lisp=; its loader currently lacks a MIRICL
-implementation selection and fails at =*SYSDEP-FILES*= initialization. Swank
-Gray loading remains unsupported. The reference Swank/Slynk sources are absent
-from the LEM application map. Server initialization, transports and background
-autoflush threads need separate implementation support.
+adapter is read. Micros and Slynk support ordinary Gray stream I/O and
+recursive locking through their real backend interfaces.
+
+The [[file:../editor.org][optional Swank and Slynk libraries]] have separate build manifests.
+The Swank build supplies the package loader for =packages.lisp= and selects
+the miricl backend before loading Gray streams. Both libraries include
+server initialization, loopback transport and background output flushing.
+Neither server is part of the LEM application map.
 
 =compatibility/ide-backends/miricl-ide-mop.asd= supplies a shared checked MOP
 adapter. It imports canonical Common Lisp and native MOP symbols into the real
@@ -225,9 +225,25 @@ Its local connection uses Lisp request objects and continuations in the same
 Wasm heap. It does not open sockets or run a Micros server. Checked overlays
 replace the actual desktop connection/process entry points before Lisp reads
 their sources; upstream checkouts remain unchanged. Desktop commands report
-their unavailable operation. Completion, navigation, inspector and debugger
-services remain separate capabilities; their context-menu and automatic
-completion entry points are disabled in this initial provider.
+their unavailable operation.
+
+Lisp mode uses the session package for symbol completion and =C-c C-d d=
+for signatures and documentation. Definition searches use retained source
+locations. Compile a region or definition to index its references.
+Editing a buffer invalidates its locations until the next evaluation or
+compilation.
+=C-c I= inspects an expression. In the inspector use Return to descend,
+=l= to go back, =.= for source and =q= to quit.
+
+Use =M-x lisp-toggle-debugger= to stop on errors during evaluation.
+=lisp-debug-region= and =lisp-debug-defun= enable debugging and evaluate
+the selection or definition. Use =lisp-debug-break= and =lisp-debug-unbreak=
+for session-local function breakpoints in the current package. In =*Lisp Debugger*=,
+=f= selects a numbered frame, =v= visits its source and =e= evaluates an
+expression in a live lexical frame. Use =r= to select a restart and enter
+an expression yielding its argument list, =c= to continue or =a= to abort.
+When stepping is available, =s= steps into, =x= over and =o= out.
+Compiled frames may only have a name and a source location.
 
 The Lisp buffer uses =C-c C-z= for the real listener REPL, =C-x C-e= or =C-c C-e=
 for expression/selected-region evaluation, and =lisp-eval-buffer= for the buffer.
@@ -295,8 +311,8 @@ package/readtable bindings.
 
 Actual Gray streams capture ordered standard/error/trace output. Real two-way
 terminal/query/debug streams use that sink and signal a useful condition when
-interactive input is requested. The live debugger UI is unavailable and reports
-the original diagnostic. Limits are 1,048,576 source characters, 65,536 retained
+interactive input is requested. With the debugger off, errors return directly
+to the transcript. Limits are 1,048,576 source characters, 65,536 retained
 output characters per request, 32 pending requests and 128 retained results.
 Truncation is marked, printing uses circle/depth/length controls, and printer
 errors do not strand the queue. These controls do not bound custom printer time.

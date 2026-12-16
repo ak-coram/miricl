@@ -75,6 +75,7 @@
     (setf (local-request-finalizer request) nil)
     (when finalizer (funcall finalizer))))
 (defun release-ui-request (request)
+  (close-debug-view request)
   (unwind-protect (finalize-request request)
     (when (and (macroexpand-request-p request) (local-request-destination request)
                (eq request (lem:buffer-value (local-request-destination request) 'macroexpand-owner)))
@@ -145,7 +146,7 @@
     (:compile (miricl-ide-services:request-compilation result))
     (:package (let ((name (package-name (miricl-ide-services:request-package result))))
                 (list name name)))
-    (:packages (first (miricl-ide-services:request-values result)))
+    ((:packages :query) (first (miricl-ide-services:request-values result)))
     (otherwise (miricl-ide-services:request-printed-values result))))
 (defun deliver-result (request result)
   (let ((connection (local-request-connection request)))
@@ -157,12 +158,13 @@
                   (output (miricl-ide-services:request-output result))
                   (region (local-request-region request))
                   (listener (eq :listener (local-request-kind request))))
-             (when name (setf (connection-package connection) name
+             (when (and name (not (eq (local-request-kind request) :query)))
+               (setf (connection-package connection) name
                               (connection-prompt-string connection) name))
              (if (macroexpand-request-p request)
                  (render-macroexpand-result request result)
                  (when (or listener (plusp (length output))
-                       (not (member (local-request-kind request) '(:packages :package))))
+                       (not (member (local-request-kind request) '(:packages :package :query))))
                (lem-lisp-mode/internal:write-string-to-repl
                 (format nil "~&; Request ~D (~A)~A~%~A~A~%"
                         (local-request-id request) (local-request-kind request)
@@ -199,7 +201,7 @@
                       (connection-live-p (local-request-connection request)))
              (release-ui-request request))))))))
 (defun submit-local-source (connection operation source
-                            &key continuation package request-id (kind :eval) finalizer destination region
+                            &key continuation package request-id (kind :eval) finalizer destination region query
                               (source-buffer (lem:current-buffer))
                               (source-tick (lem:buffer-modified-tick source-buffer)))
   (check-type connection connection)
@@ -240,6 +242,9 @@
                  :line (if region (local-region-line region) 1)
                  :column (if region (local-region-column region) 1)
                  :history-p (eq kind :listener)
+                 :query query
+                 :debugger (when (and (eq operation :eval) (connection-value connection :debugger))
+                             (lambda (service stop) (enqueue-debug-stop request service stop)))
                  :callback (lambda (result) (enqueue-result request result))))
           (local-request-id request))
       (error (condition)
@@ -301,7 +306,7 @@
          (lem:editor-error "Malformed local result identifier."))
        (miricl-ide-services:forget-result (connection-session connection) (first arguments))
        (when continuation (funcall continuation '(:ok nil))))
-      (t (unsupported-operation (format nil "~S" operator))))))
+      (t (submit-tool-query connection operator arguments package request-id continuation)))))
 
 (in-package #:lem-lisp-mode/internal)
 (defun local-submit-region (start end operation &optional (source (points-to-string start end)))

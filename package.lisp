@@ -10,10 +10,11 @@
 (defpackage #:miricl-debugger
   (:use #:cl)
   (:export #:frames #:frame-name #:frame-form #:frame-locals #:eval-in-frame
+           #:definition-source #:function-signature
            #:condition-diagnostic #:complete-diagnostic #:format-diagnostic #:copy-diagnostic
            #:with-diagnostic-input #:*diagnostic-context* #:*diagnostic-observer*
            #:*diagnostic-provider* #:*diagnostic-excerpts* #:*diagnostic-values* #:*compiler-notes*
-           #:*step-hook* #:set-breakpoint #:remove-breakpoint #:clear-breakpoints))
+           #:*invoke-debugger-hook* #:*step-hook* #:set-breakpoint #:remove-breakpoint #:clear-breakpoints))
 
 ;; The host lowers forms without a guest reader or a live source request.
 (defvar miricl-debugger::*origin* nil)
@@ -21,6 +22,7 @@
 (defvar miricl-debugger::*related-binding* nil)
 (defvar miricl-debugger::*rejected-cell* nil)
 (defvar miricl-debugger::*analysis* nil)
+(defvar miricl-debugger::*reference-observer* nil)
 (defun miricl-debugger::%analyze (&rest arguments)
   (declare (ignore arguments)) nil)
 (defvar miricl-debugger:*diagnostic-values* t)
@@ -57,6 +59,11 @@
            #:atomic-integer #:atomic-integer-p #:make-atomic-integer
            #:atomic-integer-value #:atomic-integer-compare-and-swap
            #:atomic-integer-incf #:atomic-integer-decf #:timeout #:with-timeout))
+
+(defpackage #:miricl-net
+  (:use #:cl)
+  (:export #:listen-loopback #:local-port #:accept #:read-octets #:write-octets
+           #:ready-p #:close-socket #:socket-error))
 
 (defpackage #:miricl-bundle
   (:use #:cl)

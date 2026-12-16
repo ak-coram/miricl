@@ -1,0 +1,55 @@
+From: miricl contributors
+Subject: [PATCH] Validate editor envelopes before READ and write each packet atomically
+
+--- a/swank/rpc.lisp
++++ b/swank/rpc.lisp
+@@ -29,11 +29,7 @@
+ (defun read-packet (stream)
+   (let* ((length (parse-header stream))
+          (octets (read-chunk stream length)))
+-    (handler-case (swank/backend:utf8-to-string octets)
+-      (error (c) 
+-        (error 'swank-reader-error 
+-               :packet (asciify octets)
+-               :cause c)))))
++    (swank/backend:utf8-to-string octets)))
+ 
+ (defun asciify (packet)
+   (with-output-to-string (*standard-output*)
+@@ -44,8 +40,7 @@
+                    (t (format t "\\x~x" code))))))
+ 
+ (defun parse-header (stream)
+-  (parse-integer (map 'string #'code-char (read-chunk stream 6))
+-                 :radix 16))
++  (miricl-editor:packet-length (read-chunk stream 6)))
+ 
+ (defun read-chunk (stream length)
+   (let* ((buffer (make-array length :element-type '(unsigned-byte 8)))
+@@ -61,11 +56,7 @@
+   "Set to true to require input that more strictly conforms to the protocol")
+ 
+ (defun read-form (string package)
+-  (with-standard-io-syntax
+-    (let ((*package* package))
+-      (if *validate-input*
+-          (validating-read string)
+-          (read-from-string string)))))
++  (miricl-editor:read-envelope string package nil))
+ 
+ (defun validating-read (string)
+   (with-input-from-string (*standard-input* string)
+@@ -100,11 +91,8 @@
+ (defun write-message (message package stream)
+   (let* ((string (prin1-to-string-for-emacs message package))
+          (octets (handler-case (swank/backend:string-to-utf8 string)
+-                   (error (c) (encoding-error c string))))
+-         (length (length octets)))
+-    (write-header stream length)
+-    (write-sequence octets stream)
+-    (finish-output stream)))
++                   (error (c) (encoding-error c string)))))
++    (miricl-editor:write-packet stream octets)))
+ 
+ ;; FIXME: for now just tell emacs that we and an encoding problem.
+ (defun encoding-error (condition string)

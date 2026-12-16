@@ -5,7 +5,11 @@
      t)
 
 ;;; portable
+(defparameter *prior-evaluations* miricl-compiler:*compile-evaluations*)
 (setq miricl-compiler:*compile-evaluations* :interpreted)
+
+;;; restore-mode
+(setq miricl-compiler:*compile-evaluations* *prior-evaluations*)
 
 ;;; invoice
 (defmacro double-count (x) (list '+ x x))
@@ -36,13 +40,17 @@
 ;;; replace
 (defun invoice (qty)
   (declare (optimize (debug 2)))
-  (+ 5 qty))
+  #|🧾 é|# (+ 5 qty))
 
 ;;; old-error
 (funcall *old-invoice* "five")
 
 ;;; unrelated
 (car 7)
+
+;;; current
+(locally (declare (optimize (debug 0)))
+  (car #|available-now|# 7))
 
 ;;; mixed
 (defun marked-price (qty hide)
@@ -105,9 +113,105 @@
 (defun no-price (qty)
   (declare (optimize (debug 0)))
   (+ #|zero-N26z|# qty 1))
+
+;;; default
 (defun ordinary-price (qty)
-  (+ #|ordinary-U88c|# qty 1))
+  (1- (+ #|ordinary-U88c|# qty 2)))
 (ordinary-price (no-price 4))
+
+;;; inline
+(defun inline-tax (qty)
+  (flet ((cost (n) (+ n 5)))
+    (declare (inline cost))
+    (1+ (cost qty))))
+
+;;; inline-error
+(inline-tax "bad")
+
+;;; lexical
+(defun discount ()
+  (declare (optimize (debug 0)))
+  (lambda (price)
+    (declare (optimize (debug 1)))
+    (1+ (+ price 5))))
+(defparameter *discount* (discount))
+
+;;; lexical-error
+(funcall *discount* "bad")
+
+;;; predicates
+(defun empty-charge (items)
+  (if (endp items) 0 1))
+(defun small-charge (price)
+  (if (< price 8) 1 2))
+(defun nonempty-charge (lines)
+  (if (not (endp lines)) 1 0))
+(defun charge-option (orders &optional (fee 5))
+  (if (endp orders) fee 0))
+(defun charge-reader (fee)
+  (lambda (rows &optional (amount fee))
+    (if (endp rows) amount 0)))
+(defparameter *read-charge* (charge-reader 7))
+(defun hidden-charge (entries)
+  (if (locally (declare (optimize (debug 0))) (endp entries)) 0 1))
+(defun shown-charge (queue)
+  (declare (optimize (debug 0)))
+  (if (locally (declare (optimize (debug 1))) (endp queue)) 0 1))
+(defun shown-items (items)
+  (declare (optimize (debug 0)))
+  (mapc (lambda (price)
+          (declare (optimize (debug 1)))
+          (1+ price)) items))
+(defun hidden-items (items)
+  (mapc (lambda (cost)
+          (declare (optimize (debug 0)))
+          (1+ cost)) items))
+
+;;; empty
+(empty-charge 7)
+;;; small
+(small-charge "bad")
+;;; negated
+(nonempty-charge 7)
+;;; optional
+(charge-option 7)
+;;; captured
+(funcall *read-charge* 7)
+;;; hidden-charge
+(hidden-charge 7)
+;;; shown-charge
+(shown-charge 7)
+;;; shown-items
+(shown-items '(1 "bad"))
+;;; hidden-items
+(hidden-items '(1 "bad"))
+;;; correct-charges
+(list (empty-charge nil) (small-charge 9) (nonempty-charge '(a))
+      (charge-option nil) (charge-option nil 6)
+      (funcall *read-charge* nil) (funcall *read-charge* nil 8)
+      (hidden-charge nil) (shown-charge nil))
+
+;;; refresh
+(1+ 7)
+
+;;; mixed-session
+;; A transient expression and a retained Clojure site share one map.
+;; Only the transient overlay can carry the current request's identity.
+(defvar *session-locations*)
+(let* ((key (vector))
+       (current (vector 0 "tmp.lisp" 1 1 4 1 2 "abc" 1 nil nil nil))
+       (retained (vector 5 "tmp.clj" 2 0 1 1 1 nil nil "var" nil nil key))
+       (sites (vector current retained)))
+  (setq *session-locations*
+        (miricl-compiler::copy-location-map
+          (miricl-compiler::pack-location-map 0 sites 2 nil nil) 0 t))
+  (and (equalp current (miricl-compiler::location-entry *session-locations* 1 t))
+       (eq key (svref (miricl-compiler::location-entry *session-locations* 2 t) 12))))
+
+;;; expired-session
+(and (null (miricl-compiler::location-entry *session-locations* 1 t))
+     (equalp (miricl-compiler::location-entry *session-locations* 2 t)
+             (vector 5 "tmp.clj" 2 0 1 1 1 nil nil "var" nil nil)))
 
 ;;; coordinates
 (defun label-price (qty)
@@ -121,13 +225,82 @@
 (defparameter *initialized* 0)
 (defun located-initializer ()
   (declare (optimize (debug 3)))
-  (incf *initialized*))
+  (incf *initialized*)
+  (if (minusp *initialized*) (- *initialized*) *initialized*))
+
+;;; packed-locations
+(let ((sites (make-array 65)) (limit 1073741823))
+  (flet ((point (start width line column)
+           (vector 1 "packed.lisp" 7 start (+ start width) line column nil nil nil nil nil))
+         (reject (bytes count)
+           (handler-case
+               (progn
+                 (miricl-compiler::copy-location-map
+                   (vector 0 (map 'string #'code-char bytes) (vector (vector 1 "packed.lisp" 7)) count) 0)
+                 nil)
+             (program-error (c) (plusp (length (princ-to-string c)))))))
+    ;; Cross two run boundaries, including exact positions, skipped lines,
+    ;; backwards jumps and estimates outside the range of source offsets.
+    (dotimes (i (length sites))
+      (setf (svref sites i)
+            (case (mod i 8)
+              (0 (point 0 limit 1 1))
+              (1 (point 37 0 2 2))
+              (2 (point 117 3 4 2))
+              (3 (point 123 0 4 8))
+              (4 nil)
+              (5 (vector 5 nil nil nil nil nil nil nil nil "var" nil nil))
+              (6 (point limit 0 limit limit))
+              (7 (point 0 0 1 2)))))
+    (let* ((table (miricl-compiler::pack-location-map 0 sites (length sites) nil nil))
+           (copy (miricl-compiler::copy-location-map table 0))
+           (bad (copy-seq (svref table 1))))
+      (setf (char bad 0) (code-char (logxor 1 (char-code (char bad 0)))))
+      (and ;; No implicit line is available after a leading hole.
+           (reject '(0 6 0 0 1) 2)
+           (reject '(0 7 0 0 1) 2)
+           ;; A backwards same-line column change cannot produce a negative start.
+           (reject '(4 83 2 0 2 5 0 1) 2)
+           (handler-case
+               (progn (miricl-compiler::copy-location-map
+                        (vector 0 bad (svref table 2) (svref table 3)) 0)
+                      nil)
+             (program-error () t))
+           (equalp (miricl-compiler::unpack-location-map copy) sites)
+           (loop for i below (length sites) always
+             (equalp (miricl-compiler::location-entry copy (1+ i)) (svref sites i)))))))
+
+;;; detached-locations
+;; A callback can emit mutable code or request a listing during file load.
+(let* ((wire (miricl-compiler::compiler-primitive 43 #'located-initializer))
+       (unit (miricl-compiler::hir-code-to-unit wire))
+       (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal))
+       (loaded (miricl-compiler:load-hir-code wire)))
+  (flet ((table (wire) (svref (svref (svref (svref wire 1) 0) 6) 3))
+         (alter (table)
+           (let ((pool (svref table 2)))
+             (assert (plusp (length pool)))
+             (loop for entry across pool do (setf (svref entry 0) -1)))))
+    (alter (table (miricl-compiler:emit-hir-code unit)))
+    (let* ((root (first (miricl-compiler:hir-unit-functions unit)))
+           (debug (nth-value 2 (miricl-compiler:emit-native-module unit :entries (list root)))))
+      (alter (svref (svref debug 3) (svref (svref debug 2) 0))))
+    (equalp (table wire) (table (miricl-compiler::compiler-primitive 43 loaded)))))
+
+;;; detached-listing
+(let ((miricl-compiler::*location-dictionary* (make-hash-table :test 'equal)))
+  (flet ((descriptions () (svref (cddr (miricl-compiler::compiler-primitive 32 #'invoice)) 2)))
+    (let ((pool (descriptions)))
+      (assert (plusp (length pool)))
+      (loop for entry across pool do (setf (svref entry 0) -1))
+      (loop for entry across (descriptions) always (plusp (svref entry 0))))))
 
 ;;; hir-validation
 (let* ((wire (miricl-compiler::compiler-primitive 43 #'located-initializer))
        (info (svref (svref (svref wire 1) 0) 6))
        (table (svref info 3))
-       (records (svref table 1))
+       (data (svref table 1))
+       (records (svref table 2))
        (first (svref records 0))
        (loaded (miricl-compiler:load-hir-code wire)))
   (flet ((reject (container i bad)
@@ -139,14 +312,29 @@
                      (program-error (c) (plusp (length (princ-to-string c))))))
                (setf (svref container i) old)))))
     (and (reject table 0 42)
-         (reject table 1 (subseq records 1))
-         (reject first 4 -1)
-         (reject first 7 (make-string 241 :initial-element #\x))
-         (reject first 11 table)
+         (reject table 1 (subseq data 1))
+         ;; A hole cannot carry a position mode. Same-line positions
+         ;; require a preceding source in the current run.
+         (reject table 1 (concatenate 'string (string (code-char 1)) (subseq data 1)))
+         (reject table 1 (concatenate 'string (string (code-char 5)) (subseq data 1)))
+         (reject table 1 (concatenate 'string (map 'string #'code-char '(255 255 255 255 8)) data))
+         (reject table 1 (concatenate 'string data (string (code-char 0))))
+         (reject table 2 (vector))
+         (reject table 3 65536)
+         (reject first 0 -1)
+         (reject first 1 (make-string 1025 :initial-element #\x))
+         (reject first 2 table)
+         (reject records 0 (vector 5 "source" nil nil nil "name" nil nil (vector)))
+         (reject records 0 (vector 9 "source" nil "text" 0 nil nil nil nil))
          (reject records 0 records)
+         ;; A current request cannot replace retained operation data.
+         (let ((other (copy-seq table)))
+           (miricl-compiler::compiler-primitive
+             57 other (make-array (svref table 3) :initial-element #()))
+           (reject info 3 other))
          (zerop *initialized*)
          ;; The exported program and both installations own distinct data.
-         (progn (setf (svref first 4) -1) t)
+         (progn (setf (svref first 0) -1) t)
          (= (funcall loaded) 1) (= (located-initializer) 2))))
 
 ;;; native-validation
@@ -160,7 +348,9 @@
     (let* ((code (map 'string #'code-char bytes))
            (id (svref (svref debug 2) 0))
            (table (svref (svref debug 3) id))
-           (first (svref (svref table 1) 0))
+           (first (svref (svref table 2) 0))
+           (site (vector 1 "short.lisp" 1 0 1 1 1 nil nil nil nil nil))
+           (short (miricl-compiler::pack-location-map (svref table 0) (vector site) 1 nil nil))
            (initializer (vector :native (cons code 0) (first literals) debug id)))
       (setf (svref debug 0) code)
       (flet ((reject (container i bad)
@@ -174,15 +364,93 @@
         (and (reject initializer 4 (1+ id))
              (reject debug 0 (copy-seq code))
              (reject debug 3 (vector))
+             ;; This map is valid in isolation. The executable references
+             ;; later sites, including a branch after the increment.
+             (> (svref table 3) 1)
+             (reject (svref debug 3) id short)
+             (reject (svref debug 3) id nil)
+             (reject debug 3 nil)
+             (reject initializer 3 nil)
              (reject (svref debug 1) id (length code))
              (reject table 0 (1+ (svref table 0)))
              (reject table 1 (subseq (svref table 1) 1))
-             (reject first 3 (1+ (svref first 4)))
+             (reject first 0 -1)
              (= *initialized* 2) (= (funcall execute initializer) 3)
              ;; A second submission of the same, now mutated, descriptor
              ;; must be checked afresh without running its initializer.
-             (reject first 3 (1+ (svref first 4)))
+             (reject first 0 -1)
              (= *initialized* 3) (= (funcall execute initializer) 4))))))
+
+;;; native-owner
+(defparameter *factory-calls* 0)
+(defun fresh-factory ()
+  (declare (optimize (debug 2)))
+  (incf *factory-calls*)
+  (lambda (n)
+    (declare (optimize (debug 1)))
+    (if (minusp n) (1- n) (1+ n))))
+
+;;; native-owner-validation
+;; A child is still unopened when its parent is installed. Its optimized
+;; worker must have a complete map owned by the child's actual entry.
+(let* ((wire (miricl-compiler::compiler-primitive 43 #'fresh-factory))
+       (unit (miricl-compiler::hir-code-to-unit wire))
+       (root (first (miricl-compiler:hir-unit-functions unit)))
+       (execute (symbol-function
+                  (miricl-compiler::compiler-primitive 10 1 "%EXECUTE-FASL-INITIALIZER"))))
+  (multiple-value-bind (bytes literals debug)
+      (miricl-compiler:emit-native-module unit :entries (list root))
+    (let* ((code (map 'string #'code-char bytes))
+           (id (svref (svref debug 2) 0))
+           (maps (svref debug 3))
+           (owner (svref (svref maps id) 0))
+           (child (position-if (lambda (map) (and map (/= owner (svref map 0)))) maps))
+           (table (svref maps child))
+           (forged (copy-seq table))
+           (initializer (vector :native (cons code 0) (first literals) debug id)))
+      (setf (svref debug 0) code (svref forged 0) owner)
+      (flet ((reject (map)
+               (unwind-protect
+                   (progn
+                     (setf (svref maps child) map)
+                     (handler-case (progn (funcall execute initializer) nil)
+                       (program-error (c) (plusp (length (princ-to-string c))))))
+                 (setf (svref maps child) table))))
+        (and (null (svref (svref debug 1) child))
+             (reject forged)
+             (reject nil)
+             (zerop *factory-calls*)
+             (= 6 (funcall (funcall execute initializer) 5))
+             (= 1 *factory-calls*))))))
+
+;;; loop-closures
+;; Loop value-count bookkeeping can run between closure construction,
+;; worker attachment and location registration. A child still needs its
+;; own map. Compile the saved form outside its original input context.
+(defparameter *loop-source*
+  '(lambda ()
+     (loop for x in '(1 nil 3)
+           collect (ignore-errors (if x (1+ x) (error "Missing value"))))))
+(multiple-value-bind (bytes literals debug)
+    (miricl-compiler:emit-native-module (miricl-compiler:compile-to-hir *loop-source*))
+  (declare (ignore bytes literals))
+  (let* ((maps (svref debug 3))
+         (child (position-if #'identity maps :start 1))
+         (table (svref maps child)))
+    (unwind-protect
+         (progn
+           (setf (svref maps child) nil)
+           (assert (handler-case (progn (miricl-compiler::copy-native-debug-info debug) nil)
+                     (program-error (c) (plusp (length (princ-to-string c)))))))
+      (setf (svref maps child) table))
+    (miricl-compiler::copy-native-debug-info debug)
+    (funcall (miricl-compiler:compile-native *loop-source*))))
+
+;;; capture-factory
+(progn (js:callback #'fresh-factory) (values))
+
+;;; factory-ok
+(funcall (fresh-factory) 5)
 
 ;;; app
 (defvar *entry-result* nil)
@@ -199,6 +467,14 @@
 
 ;;; capture
 (progn (js:callback #'invoice) (values))
+
+;;; capture-stack
+(defun invoice-site-present (ignored)
+  (declare (ignore ignored))
+  (let ((frame (assoc 'invoice (miricl-debugger::%active-stack))))
+    (assert frame)
+    (not (null (cdr frame)))))
+(progn (js:callback #'invoice-site-present) (values))
 
 ;;; file
 (defmacro pair-cost (x) (list '+ x x))

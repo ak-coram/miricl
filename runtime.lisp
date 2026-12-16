@@ -256,6 +256,7 @@
       ,(time-runtime-wat)
       ,(javascript-runtime-wat)
       ,(thread-runtime-wat)
+      ,(loopback-runtime-wat)
       ,@(when wasi (list (wasi-repl-wat)))
       ,($evaluate)
       ,@(when wasi (list (thread-native-wat)))

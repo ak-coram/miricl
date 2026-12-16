@@ -90,10 +90,10 @@ wasmtime run -W stack-switching=y -S p3=y miricl-repl.wasm
 
 Try =(+ 20 22)=. You should see =42=. Enter =:quit= to exit.
 
-At DEBUG 0 and the default DEBUG 1, error reports can show the current
-input. Add =(declare (optimize (debug 2)))= to a function to keep source
-locations for later failures and disassembly. DEBUG 3 adds stepping, access
-to local variables and short source excerpts that can travel with saved code.
+The default DEBUG 1 keeps source locations and function signatures.
+DEBUG 0 omits both but can still report errors in the current input.
+DEBUG 2 adds native listings. DEBUG 3 adds stepping, access to local
+variables and short source excerpts that can travel with saved code.
 
 For all the examples below, you can get the complete =miricl-runtime=
 archive from a successful [[https://github.com/ak-coram/miricl/actions/workflows/CI.yml][CI run]].
@@ -138,16 +138,33 @@ JavaScript adapter, which the same loader reads in browsers and Node.
 
 *** Develop in the browser
 
-Keep the server running. In =index.html=, change the line that loads
-the image and reload the page. Browser file access requires JavaScript
-Promise Integration (JSPI).
+Keep the server running. Replace the script in =index.html= with the
+following. Browser file access requires JavaScript Promise Integration
+(JSPI).
 
-#+begin_src javascript
-const lisp = await loadMiricl("./miricl.wasm", {dev: true});
+#+begin_src html
+<script type="text/x-lisp" id="swank">
+  (load "/miricl-swank.wasm")
+  (swank:create-server :port 4010 :style :spawn :dont-close t)
+</script>
+<script type="text/x-lisp" id="slynk">
+  (load "/miricl-slynk.wasm")
+  (slynk:create-server :port 4011 :style :spawn :dont-close t)
+</script>
+<script type="module">
+  import {loadMiricl} from "./miricl-loader.mjs";
+
+  const query = new URLSearchParams(location.search);
+  const dev = location.hostname === "127.0.0.1" && query.has("dev");
+  const lisp = await loadMiricl("./miricl.wasm", {dev});
+  for (const id of ["swank", "slynk"]) {
+    if (dev && query.has(id)) await lisp.evaluateAsync(document.getElementById(id).textContent);
+  }
+</script>
 #+end_src
 
-The terminal now evaluates Lisp in the page. Save this as =hello.lisp=
-beside =index.html=.
+Open [[http://127.0.0.1:8000/index.html?dev][the development page]]. The terminal now evaluates Lisp in the page.
+Save this as =hello.lisp= beside =index.html=.
 
 #+begin_src lisp
 (defpackage #:hello (:use #:cl) (:export #:start))
@@ -179,10 +196,10 @@ in the same REPL.
 (asdf:load-system "app")
 #+end_src
 
-**** Emacs
+**** Emacs with inferior Lisp
 
 Restart the development server with =--repl-bridge= to enable the TCP
-REPL, then reload the page with ={dev: true}=.
+REPL, then reload the [[http://127.0.0.1:8000/index.html?dev][development page]].
 
 #+begin_src sh
 # Node.js
@@ -207,6 +224,18 @@ In the =*miricl*= buffer, run =(load "/hello.lisp")= and then
 =(in-package #:hello)=. Edit the greeting in =hello.lisp= and press
 =C-M-x= inside =start= to send the new definition to the browser.
 Run =(start)= in =*miricl*= to update the heading.
+
+**** Emacs with SLIME or SLY
+
+Put the library beside =index.html= and add the flag to the bridge command
+above. The linked page starts the server on each load. Connect to =127.0.0.1=.
+
+| Library | Bridge flag | Page | Emacs |
+|---------+-------------+------+-------|
+| [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | =--editor-port 4010= | [[http://127.0.0.1:8000/index.html?dev&swank][SLIME]] | =M-x slime-connect= |
+| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | =--editor-port 4011= | [[http://127.0.0.1:8000/index.html?dev&slynk][SLY]] | =M-x sly-connect= |
+
+Use both flags and [[http://127.0.0.1:8000/index.html?dev&swank&slynk][both servers]] together. See [[file:editor.org][editor setup]] for automatic reconnection.
 
 *** Build an application
 

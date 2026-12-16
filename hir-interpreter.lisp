@@ -219,7 +219,8 @@
   (verify-hir unit)
   ;; Retain scoped reads of caller-owned cells. The compiler-free frontend
   ;; does not carry the native dominance verifier for arbitrary HIR graphs.
-  (emit-hir-code-checked unit nil nil nil))
+  (let ((*location-dictionary* nil))
+    (emit-hir-code-checked unit nil nil nil)))
 
 (defun emit-hir-code-checked (unit &optional executable-p file-references (scoped-copies-p t))
   ;; UNIT is exclusively compiler-owned or has just crossed a checked public
@@ -232,7 +233,7 @@
            (and (eq (first spec) :call-primary) (eql (second spec) (third spec))))
            *hir-code-operations*))
          (debug-sites (make-hash-table :test 'eq))
-         (locations nil) (dictionary nil) (location-code (position :location *hir-code-operations* :key #'first))
+         (locations nil) (dictionary *location-dictionary*) (location-code (position :location *hir-code-operations* :key #'first))
          (plans (make-hash-table :test 'eq)) (captured (make-hash-table :test 'eq)))
     (loop for function in functions for i from 0 do (setf (gethash function indices) i))
     (dolist (function functions)

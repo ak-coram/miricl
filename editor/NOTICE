@@ -1,0 +1,79 @@
+Optional Common Lisp editor libraries for miricl
+
+The SELECT-MATCH source in swank/match.lisp and slynk/slynk-match.lisp
+is used unchanged from the respective upstream projects.
+
+Copyright 1990   Stephen Adams
+
+You are free to copy, distribute and make derivative works of this
+source provided that this copyright notice is displayed near the
+beginning of the file.  No liability is accepted for the
+correctness or performance of the code.  If you modify the code
+please indicate this fact both at the place of modification and in
+this copyright message.
+
+  Stephen Adams
+  Department of Electronics and Computer Science
+  University of Southampton
+  SO9 5NH, UK
+
+sra@ecs.soton.ac.uk
+
+miricl-swank.wasm contains the Swank sources from SLIME 2.32.git
+https://github.com/slime/slime/tree/6234c9d378f41ca074b273d45351a26b544a1435
+
+miricl-slynk.wasm contains the Slynk sources from SLY 1.0.43
+https://github.com/joaotavora/sly/tree/70350623eecd1f41837c9e57cbb6d5c06678a60d
+
+The upstream projects place the other Common Lisp files in the public domain.
+The miricl build applies the patches in patches/swank and patches/slynk.
+
+Both optional libraries contain documentation rendered from the Common
+Lisp MetaSpec 1.0.17, a mechanical conversion of the draft Common Lisp
+standard revision 15.17R (X3J13/94-101R). The text is provided for
+reference only. It predates the final published ANSI standard.
+
+https://metaspec.dev/about.html
+https://metaspec.dev/metaspec-1.0.17.sdoc
+SHA-256 b0538237ba0fd228186383424c2f14c3389fe2073a0b53ec02b3ae1607a0eba7
+
+Upstream notice from https://codeberg.org/dlowe/metaspectre/src/branch/main/LICENSE
+
+Copyright (c) 2026 by Daniel Lowe
+
+The cl-spec code is licensed under the MIT license:
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+======================================================================
+
+The cl-spec.sdoc file and the rendered HTML in html/ are mechanical
+conversions of the TeX sources of the draft proposed ANSI Common Lisp
+standard (dpANS3/dpANS3R), produced by X3J13 and made publicly
+available for unrestricted distribution. The draft text is not subject
+to ANSI's copyright on the final published standard and is widely
+treated as public domain.
+
+To the extent the conversion to sdoc and HTML creates any separate
+copyrightable interest, that interest is dedicated to the public
+domain under CC0 1.0 Universal
+(https://creativecommons.org/publicdomain/zero/1.0/). You may use,
+copy, modify, and distribute these files for any purpose without
+restriction or attribution.

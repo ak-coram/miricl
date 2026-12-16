@@ -1,6 +1,6 @@
 (in-package :miricl-compiler)
 
-;; A portable site can claim a plausible earlier setter even when the caller
+;; A portable site can claim a plausible earlier definition even when the caller
 ;; came from a separate input file. Give the bundler that claim and change
 ;; the prevailing definition after installing its generated entries.
 (let* ((provider 'file-claim-provider) (caller 'file-claim-caller)
@@ -12,8 +12,7 @@
                     (lambda (value called)
                       (when (and claim (eq called provider))
                         (setf (gethash value (cdr references)) claim))))
-                  (unit (compile-to-hir
-                          `(lambda () (funcall #'(setf fdefinition) (function ,body) ',name))))
+                  (unit (compile-to-hir `(lambda () (defun ,name ,@(cdr body)))))
                   (wire (emit-hir-code-checked unit nil references))
                   (descriptor (vector :hir wire id (coerce (car references) 'simple-vector)))
                   (decoded (initializer-hir-unit descriptor)))

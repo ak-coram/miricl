@@ -33,7 +33,7 @@
     (runtime-function-definition '$native-thread-start
       (wat-fragment #@(func $native-thread-start (export "_start")
         (local $continuation (ref $native-thread-cont)) (local $candidate (ref null $native-thread-cont))
-        (local $id i32) (local $delay f64)
+        (local $id i32) (local $delay f64) (local $sockets i32)
         (table.set $thread-services (i32.const 0) (ref.func $native-thread-yield))
         (local.set $continuation (cont.new $native-thread-cont (ref.func $terminal-start)))
         (loop $dispatch
@@ -49,15 +49,22 @@
           (global.set $cursor (i32.const 0)) (call $flush-output) (call $terminal-write)
           (block $ready
             (loop $wait
-              (if (global.get $terminal-waiting) (then (drop (call $terminal-poll (f64.const 0)))))
+              ;; Give host sockets a turn even when runnable workers keep
+              ;; yielding. Empty queues wait on the same set and deadline.
+              (local.set $sockets (call $loopback-active))
+              (if (i32.and (global.get $terminal-eof) (i32.eqz (local.get $sockets))) (then (return)))
+              (if (i32.or (global.get $terminal-waiting) (local.get $sockets))
+                (then (drop (call $terminal-poll (f64.const 0)))))
               (local.set $id (call $thread-next))
               (br_if $ready (i32.ge_s (local.get $id) (i32.const 0)))
               (local.set $delay (call $thread-delay))
-              (if (global.get $terminal-waiting)
+              (if (i32.or (global.get $terminal-waiting) (local.get $sockets))
                 (then (drop (call $terminal-poll (local.get $delay))))
                 (else
                   (if (f64.lt (local.get $delay) (f64.const 0)) (then (return)))
                   (drop (call $wasi-host-service (i32.const 3) (local.get $delay))))) (br $wait)))
+          ;; An interrupt may have resumed the prompt before input arrived.
+          (if (i32.eqz (local.get $id)) (then (global.set $terminal-waiting (i32.const 0))))
           (call $thread-enter (local.get $id))
           (if (i32.lt_u (local.get $id) (array.len (global.get $native-thread-continuations)))
             (then

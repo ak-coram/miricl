@@ -1,13 +1,24 @@
 // Live HIR debugger contracts, including public evaluation and minimal COMPILE.
 // node tests/implementation/hir-debugger.mjs [matching-image.wasm]
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {Miricl} from '../../scripts/miricl.mjs';
+import {loadMiricl} from '../../scripts/miricl-loader.mjs';
+const image = process.argv[2] ?? 'miricl.wasm';
+const entry = await fs.readFile(new URL('./debugger-entry.lisp', import.meta.url), 'utf8');
+for (const file of [image, path.join(path.dirname(image), 'miricl-interpreter.wasm')]) {
+  const guest = await loadMiricl(file);
+  try {
+    const {output} = await guest.evaluateAsync(entry, {eof: true});
+    assert.match(output, /:ENTRY-OK\n$/u);
+  } finally {guest.close();}
+}
 const stops = [];
 let pendingStop;
 const nextStop = () => stops.length ? Promise.resolve(stops.shift())
   : new Promise(resolve => {pendingStop = resolve;});
-const vm = await Miricl.instantiate(await fs.readFile(process.argv[2] ?? 'miricl.wasm'), {
+const vm = await Miricl.instantiate(await fs.readFile(image), {
   onDebugger(event) {
     if (event.type !== 'stopped') return;
     if (pendingStop) {const resolve = pendingStop; pendingStop = null; resolve(event.stop);}
@@ -309,23 +320,11 @@ try {
 
   // File compilation must preserve lexical names and macro environments in
   // executable HIR, including the actual expander functions in its metadata.
-  vm.mountFile('/hir-debugger.lisp', `(in-package :cl-user)
-    (defun file-hir-debugger-helper () :done)
-    (defun file-hir-debugger (x)
-      (declare (type fixnum x) (optimize (debug 3)))
-      (symbol-macrolet ((alias x))
-        (macrolet ((bump (&environment environment)
-                     (list 'incf (macroexpand 'alias environment))))
-          (values alias (file-hir-debugger-helper)))))
-    (symbol-macrolet ((alias x))
-      (macrolet ((bump (&environment environment)
-                   (list 'incf (macroexpand 'alias environment))))
-        (defun file-inherited-hir-debugger (x)
-          (declare (type fixnum x) (optimize (debug 3)))
-          (values alias :done))))`);
+  vm.mountFile('/hir-debugger.lisp', await fs.readFile(new URL('./debugger-file.lisp', import.meta.url)));
   for (const blockCompile of ['nil', 't']) {
   assert.equal(evaluate(`(and (pathnamep (compile-file "/hir-debugger.lisp" :verbose nil :block-compile ${blockCompile}))
     (load "/hir-debugger.wasm")
+    (verify-file-breakpoint)
     (every (lambda (function) (let ((edited nil) (rejected nil))
       (let ((miricl-debugger:*step-hook*
               (lambda (frame)

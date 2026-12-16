@@ -86,7 +86,7 @@
       (local.set $n (i32.shr_u (local.get $r) (i32.const 4)))
       (if (local.get $n)
         (then (if (global.get $browser)
-          (then (call $frame (global.get $browser) (i32.const 2) (call $input (i32.const 5120)) (local.get $n)))
+          (then (call $terminal-frame (call $input (i32.const 5120)) (local.get $n)))
           (else (call $offline-input (i32.const 5120) (local.get $r))
             (if (i32.eqz (global.get $quitting))
               (then (call $queue (i32.const 5120) (i32.const 18200) (i32.const 40))))))))

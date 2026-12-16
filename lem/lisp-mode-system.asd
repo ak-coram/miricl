@@ -18,4 +18,6 @@
                           (:file "ext/sldb") (:file "ext/paren-coloring")
                           (:file "ext/macroexpand")
                           (:file "package")))
-   (:file "local-ui")))
+   (:file "local-ui")
+   (:file "tools")
+   (:file "debugger")))

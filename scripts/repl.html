@@ -92,6 +92,8 @@ self.onmessage = async ({data}) => {
   try {
     if (data.type === 'initialize') {
       interpreter = await loadMiricl(data.bytes, {
+        dev: data.development && {...data.development,
+          onStatus: state => self.postMessage({type: 'development', state})},
         onOutput: output => self.postMessage({type: 'output', output}),
         onThreadError: error => self.postMessage({type: 'thread-error', ...reportFields(error)}),
         onDebugger: event => {
@@ -130,6 +132,8 @@ self.onmessage = async ({data}) => {
 @@MIRICL_REPL_EXAMPLES@@
 @@MIRICL_REPL_DIAGNOSTICS@@
 @@MIRICL_REPL_DEBUGGER@@
+@@MIRICL_DEV_STATUS@@
+@@MIRICL_REPL_DEVELOPMENT@@
 @@MIRICL_REPL_CLIENT@@
 @@MIRICL_SESSION_APP@@
 </script>

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {openNodeSession} from '../node.mjs';
-import {checkLocations, checkRetainedText, definitions} from './locations.mjs';
+import {checkLocations, checkOmitted, checkRetainedText, definitions} from './locations.mjs';
 
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
   : new URL('../../build/miriclj/site/', import.meta.url);
@@ -66,9 +66,17 @@ try {
   assert.equal(change(4), 6);
   for (const mode of ['hir', 'native']) {
     const owner = 'saved.' + mode, file = mode + '.clj';
-    await first.evaluateClojure(definitions.replaceAll('saved.locations', owner), {mode, file, revision: 1});
-    await checkLocations(first.evaluateClojure, mode, owner, file, false);
+    const revision = mode === 'hir' ? 1 : 'rev-β';
+    await first.evaluateClojure(definitions.replaceAll('saved.locations', owner), {mode, file, revision});
+    await checkLocations(first.evaluateClojure, mode, owner, file, revision);
   }
+  const quiet = await source('locations-quiet.clj');
+  await first.evaluateAsync("(proclaim '(optimize (debug 0)))");
+  for (const mode of ['hir', 'native']) {
+    const owner = 'quiet.' + mode;
+    await first.evaluateClojure(quiet.replace('saved.quiet', owner), {mode, file: 'quiet.clj'});
+  }
+  await first.evaluateAsync("(proclaim '(optimize (debug 1)))");
   await first.evaluateClojure('(ns snapshot-isolation) ; private-source-marker');
   await first.terminal.start();
   const failure = await first.terminal.readLine('(throw (ex-info "Terminal example" {})) ; failed-source-marker');
@@ -90,7 +98,8 @@ try {
   for (const mode of ['hir', 'native']) {
     const result = await edited.evaluateClojure('session-only', {mode});
     assert.equal(result.value, '42');
-    await checkLocations(edited.evaluateClojure, mode, 'saved.' + mode, mode + '.clj', true);
+    await checkLocations(edited.evaluateClojure, mode, 'saved.' + mode, mode + '.clj', mode === 'hir' ? 1 : 'rev-β');
+    await checkOmitted(edited.evaluateClojure, mode, 'quiet.' + mode, 'quiet.clj');
   }
 } finally {edited.close();}
 const next = await openNodeSession({site});

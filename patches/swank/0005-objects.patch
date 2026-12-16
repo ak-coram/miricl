@@ -1,0 +1,378 @@
+From: miricl contributors
+Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per connection
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -150,6 +150,13 @@
+              (:print-function print-connection))
+   ;; The listening socket. (usually closed)
+   (thread-group     swank/backend::*thread-group*)
++  (saved-objects nil)
++  (features nil)
++  (channels nil)
++  (istate nil)
++  (inspector-history #())
++  (presentations (miricl-editor::new-presentations))
++  (presentation-menu nil)
+   (socket           (missing-arg) :type t :read-only t)
+   ;; Character I/O stream of socket connection.  Read-only to avoid
+   ;; race conditions during initialization.
+@@ -1205,9 +1212,7 @@
+ 
+ ;;; Channels
+ 
+-;; FIXME: should be per connection not global.
+-(defvar *channels* '())
+-(defvar *channel-counter* 0)
++(define-symbol-macro *channels* (connection.channels *emacs-connection*))
+ 
+ (defclass channel ()
+   ((id :reader channel-id)
+@@ -1216,7 +1221,7 @@
+ 
+ (defmethod initialize-instance :after ((ch channel) &key)
+   (with-slots (id) ch
+-    (setf id (incf *channel-counter*))
++    (setf id (miricl-editor::next-id))
+     (push (cons id ch) *channels*)))
+ 
+ (defmethod print-object ((c channel) stream)
+@@ -1239,8 +1244,7 @@
+ 
+ 
+ 
+-(defvar *slime-features* nil
+-  "The feature list that has been sent to Emacs.")
++(define-symbol-macro *slime-features* (connection.features *emacs-connection*))
+ 
+ (defun send-oob-to-emacs (object)
+   (send-to-emacs object))
+@@ -1255,11 +1259,8 @@
+ (defun clear-user-input  ()
+   (clear-input (connection.user-input *emacs-connection*)))
+ 
+-;; FIXME: not thread save.
+-(defvar *tag-counter* 0)
+-
+ (defun make-tag ()
+-  (setq *tag-counter* (mod (1+ *tag-counter*) (expt 2 22))))
++  (miricl-editor::next-id))
+ 
+ (defun y-or-n-p-in-emacs (format-string &rest arguments)
+   "Like y-or-n-p, but ask in the Emacs minibuffer."
+@@ -1373,7 +1374,7 @@
+ PACKAGE: a list (&key NAME PROMPT)
+ VERSION: the protocol version"
+   (let ((c *emacs-connection*))
+-    (setq *slime-features* (augment-features))
++    (setf *slime-features* (augment-features))
+     `(:pid ,(getpid) :style ,(connection.communication-style c)
+       :encoding (:coding-systems
+                  ,(loop for cs in '("utf-8-unix" "iso-latin-1-unix")
+@@ -3141,18 +3142,17 @@
+ (defstruct (istate (:conc-name istate.) (:include inspector-state))
+   object
+   (verbose *inspector-verbose*)
+-  (parts (make-array 10 :adjustable t :fill-pointer 0))
+-  (actions (make-array 10 :adjustable t :fill-pointer 0))
++  (parts (miricl-editor::make-handles))
++  (actions (miricl-editor::make-handles))
+   metadata-plist
+   content
+   next previous)
+ 
+-(defvar *istate* nil)
+-(defvar *inspector-history*)
++(define-symbol-macro *istate* (connection.istate *emacs-connection*))
++(define-symbol-macro *inspector-history* (connection.inspector-history *emacs-connection*))
+ 
+ (defun reset-inspector ()
+-  (setq *istate* nil
+-        *inspector-history* (make-array 10 :adjustable t :fill-pointer 0)))
++  (setf *istate* nil *inspector-history* #()))
+ 
+ (defun find-definition (string)
+   (let ((sexp (read-from-string string)))
+@@ -3199,10 +3199,9 @@
+          (istate (make-istate :object o :previous prev
+                               :verbose (cond (prev (istate.verbose prev))
+                                              (t *inspector-verbose*)))))
+-    (setq *istate* istate)
++    (setf *istate* istate)
+     (setf (istate.content istate) (emacs-inspect/istate istate))
+-    (unless (find o *inspector-history*)
+-      (vector-push-extend o *inspector-history*))
++    (remember-inspection istate)
+     (let ((previous (istate.previous istate)))
+       (if previous (setf (istate.next previous) istate)))
+     (istate>elisp istate)))
+@@ -3214,6 +3213,8 @@
+     (emacs-inspect (istate.object istate))))
+ 
+ (defun istate>elisp (istate)
++  (miricl-editor::clear-handles (istate.parts istate))
++  (miricl-editor::clear-handles (istate.actions istate))
+   (list :title (prepare-title istate)
+         :id (assign-index (istate.object istate) (istate.parts istate))
+         :content (prepare-range istate 0 500)))
+@@ -3221,18 +3222,21 @@
+ (defun prepare-title (istate)
+   (if (istate.verbose istate)
+       (with-bindings *inspector-verbose-printer-bindings*
+-        (to-string (istate.object istate)))
++        (inspector-part-text (istate.object istate)))
+       (with-string-stream (stream :length 200
+                                   :bindings *inspector-printer-bindings*)
+         (print-unreadable-object
+             ((istate.object istate) stream :type t :identity t)))))
+ 
+ (defun prepare-range (istate start end)
+-  (let* ((range (content-range (istate.content istate) start end))
++  (unless (and (integerp start) (integerp end) (<= 0 start end) (<= start 1048576))
++    (error "Invalid inspector range ~S to ~S." start end))
++  (let* ((end (min end (+ start 500)))
++         (range (content-range (istate.content istate) start end))
+          (ps (loop for part in range append (prepare-part part istate))))
+     (list ps
+-          (if (< (length ps) (- end start))
+-              (+ start (length ps))
++          (if (< (length range) (- end start))
++              (+ start (length range))
+               (+ end 1000))
+           start end)))
+ 
+@@ -3262,14 +3266,12 @@
+ (defun action-part (label lambda refreshp actions)
+   (list :action label (assign-index (list lambda refreshp) actions)))
+ 
+-(defun assign-index (object vector)
+-  (let ((index (fill-pointer vector)))
+-    (vector-push-extend object vector)
+-    index))
++(defun assign-index (object store)
++  (miricl-editor::remember store object))
+ 
+ (defun print-part-to-string (value)
+   (let* ((*print-readably* nil)
+-         (string (to-line value))
++         (string (inspector-part-text value))
+          (pos (position value *inspector-history*)))
+     (if pos
+         (format nil "@~D=~A" pos string)
+@@ -3278,26 +3280,24 @@
+ (defun content-range (list start end)
+   (typecase list
+     (list (let ((len (length list)))
+-            (subseq list start (min len end))))
++            (subseq list (min len start) (min len end))))
+     (lcons (llist-range list start end))))
+ 
+ (defslimefun inspector-nth-part (index)
+   "Return the current inspector's INDEXth part.
+ The second value indicates if that part exists at all."
+-  (let* ((parts (istate.parts *istate*))
+-         (foundp (< index (length parts))))
+-    (values (and foundp (aref parts index))
+-            foundp)))
++  (let ((state *istate*))
++    (miricl-editor::recall (and state (istate.parts state)) index)))
+ 
+ (defslimefun inspect-nth-part (index)
+   (with-buffer-syntax ()
+-    (inspect-object (inspector-nth-part index))))
++    (inspect-object (inspector-nth-part-or-lose index))))
+ 
+ (defslimefun inspector-range (from to)
+   (prepare-range *istate* from to))
+ 
+ (defslimefun inspector-call-nth-action (index &rest args)
+-  (destructuring-bind (fun refreshp) (aref (istate.actions *istate*) index)
++  (destructuring-bind (fun refreshp) (miricl-editor::require-handle (istate.actions *istate*) index)
+     (apply fun args)
+     (if refreshp
+         (inspector-reinspect)
+@@ -3309,7 +3309,7 @@
+ Return nil if there's no previous object."
+   (with-buffer-syntax ()
+     (cond ((istate.previous *istate*)
+-           (setq *istate* (istate.previous *istate*))
++           (setf *istate* (istate.previous *istate*))
+            (istate>elisp *istate*))
+           (t nil))))
+ 
+@@ -3317,7 +3317,7 @@
+   "Inspect the next element in the history of inspected objects.."
+   (with-buffer-syntax ()
+     (cond ((istate.next *istate*)
+-           (setq *istate* (istate.next *istate*))
++           (setf *istate* (istate.next *istate*))
+            (istate>elisp *istate*))
+           (t nil))))
+ 
+@@ -3373,7 +3373,7 @@
+ (defslimefun pprint-inspector-part (index)
+   "Pretty-print the currently inspected object."
+   (with-buffer-syntax ()
+-    (swank-pprint (list (inspector-nth-part index)))))
++    (swank-pprint (list (inspector-nth-part-or-lose index)))))
+ 
+ (defslimefun inspect-in-frame (string index)
+   (with-buffer-syntax ()
+@@ -3440,7 +3440,7 @@
+                    (frob (format nil "A list containing a cycle, starting from ~
+                                       element ~D:"
+                                  distance)
+-                         (append (subseq list 0 distance)
++                         (append (ldiff list cycle)
+                                  (cons (car cycle)
+                                        (ldiff (cdr cycle) cycle)))))))
+             ((not tail)
+@@ -3674,10 +3674,9 @@
+ 
+ (defun sync-features-to-emacs ()
+   "Update Emacs if any relevant Lisp state has changed."
+-  ;; FIXME: *slime-features* should be connection-local
+   (let ((features (augment-features)))
+     (unless (equal *slime-features* features)
+-      (setq *slime-features* features)
++      (setf *slime-features* features)
+       (send-to-emacs (list :new-features (features-for-emacs))))))
+ 
+ (defun features-for-emacs ()
+--- a/contrib/swank-trace-dialog.lisp
++++ b/contrib/swank-trace-dialog.lisp
+@@ -247,13 +247,6 @@
+    #'(lambda () (setf (fill-pointer *traces*) 0)))
+   nil)
+ 
+-;; HACK: `swank::*inspector-history*' is unbound by default and needs
+-;; a reset in that case so that it won't error `swank::inspect-object'
+-;; before any other object is inspected in the slime session.
+-;;
+-(unless (boundp 'swank::*inspector-history*)
+-  (swank::reset-inspector))
+-
+ (defslimefun inspect-trace-part (trace-id part-id type)
+   (multiple-value-bind (obj found)
+       (find-trace-part trace-id part-id type)
+--- a/contrib/swank-repl.lisp
++++ b/contrib/swank-repl.lisp
+@@ -238,13 +238,13 @@
+ 
+ (defvar *listener-eval-function* 'repl-eval)
+ 
+-(defvar *listener-saved-value* nil)
++(define-symbol-macro *listener-saved-value* (swank::connection.saved-objects swank::*emacs-connection*))
+ 
+ (defslimefun listener-save-value (slimefun &rest args)
+   "Apply SLIMEFUN to ARGS and save the value.
+ The saved value should be visible to all threads and retrieved via
+ LISTENER-GET-VALUE."
+-  (setq *listener-saved-value* (apply slimefun args))
++  (setf *listener-saved-value* (apply slimefun args))
+   t)
+ 
+ (defslimefun listener-get-value ()
+--- a/contrib/swank-presentations.lisp
++++ b/contrib/swank-presentations.lisp
+@@ -19,58 +19,26 @@
+ (defvar *record-repl-results* t
+   "Non-nil means that REPL results are saved for later lookup.")
+ 
+-(defvar *object-to-presentation-id*
+-  (make-weak-key-hash-table :test 'eq)
+-  "Store the mapping of objects to numeric identifiers")
+-
+-(defvar *presentation-id-to-object*
+-  (make-weak-value-hash-table :test 'eql)
+-  "Store the mapping of numeric identifiers to objects")
++(define-symbol-macro *presentation-active-menu* (connection.presentation-menu *emacs-connection*))
+ 
+ (defun clear-presentation-tables ()
+-  (clrhash *object-to-presentation-id*)
+-  (clrhash *presentation-id-to-object*))
++  (setf *presentation-active-menu* nil)
++  (miricl-editor::clear-handles (connection.presentations *emacs-connection*)))
+ 
+-(defvar *presentation-counter* 0 "identifier counter")
+-
+-(defvar *nil-surrogate* (make-symbol "nil-surrogate"))
+-
+-;; XXX thread safety? [2006-09-13] mb: not in the slightest (fwiw the
+-;; rest of slime isn't thread safe either), do we really care?
+ (defun save-presented-object (object)
+-  "Save OBJECT and return the assigned id.
+-If OBJECT was saved previously return the old id."
+-  (let ((object (if (null object) *nil-surrogate* object)))
+-    ;; We store *nil-surrogate* instead of nil, to distinguish it from
+-    ;; an object that was garbage collected.
+-    (or (gethash object *object-to-presentation-id*)
+-        (let ((id (incf *presentation-counter*)))
+-          (setf (gethash id *presentation-id-to-object*) object)
+-          (setf (gethash object *object-to-presentation-id*) id)
+-          id))))
++  (miricl-editor::remember (connection.presentations *emacs-connection*) object))
+ 
+ (defslimefun lookup-presented-object (id)
+   "Retrieve the object corresponding to ID.
+ The secondary value indicates the absence of an entry."
+   (etypecase id
+     (integer
+-     ;;
+-     (multiple-value-bind (object foundp)
+-         (gethash id *presentation-id-to-object*)
+-       (cond
+-         ((eql object *nil-surrogate*)
+-          ;; A stored nil object
+-          (values nil t))
+-         ((null object)
+-          ;; Object that was replaced by nil in the weak hash table
+-          ;; when the object was garbage collected.
+-          (values nil nil))
+-         (t
+-          (values object foundp)))))
++     (miricl-editor::recall (connection.presentations *emacs-connection*) id))
+     (cons
+      (dcase id
+        ((:frame-var thread-id frame index)
+-        (declare (ignore thread-id)) ; later
++        (unless (eql thread-id (current-thread-id))
++          (return-from lookup-presented-object (values nil nil)))
+         (handler-case
+             (frame-var-value frame index)
+           (t (condition)
+@@ -104,7 +72,8 @@
+            (let ((id (and *record-repl-results*
+                           (save-presented-object value))))
+ 	     (send-to-emacs `(:presentation-start ,id :repl-result))
+-             (let ((string (prin1-to-string value)))
++             (let ((string (without-printing-errors (:object value)
++                             (let ((*print-circle* t)) (prin1-to-string value)))))
+                (if (> (length string) 10000)
+                    (loop for i below (length string) by 10000
+                          do (send-to-emacs `(:write-string ,(subseq string i (min (length string)
+@@ -140,14 +109,12 @@
+ ;; pick up the Menu actions of superclasses.
+ ;;
+ 
+-(defvar *presentation-active-menu* nil)
+-
+ (defun menu-choices-for-presentation-id (id)
+   (multiple-value-bind (ob presentp) (lookup-presented-object id)
+     (cond ((not presentp) 'not-present)
+ 	  (t
+ 	   (let ((menu-and-actions (menu-choices-for-presentation ob)))
+-	     (setq *presentation-active-menu* (cons id menu-and-actions))
++	     (setf *presentation-active-menu* (cons id menu-and-actions))
+ 	     (mapcar 'car menu-and-actions))))))
+ 
+ (defun swank-ioify (thing)
+@@ -159,7 +126,7 @@
+ 	(t thing)))
+ 
+ (defun execute-menu-choice-for-presentation-id (id count item)
+-  (let ((ob (lookup-presented-object id)))
++  (let ((ob (lookup-presented-object-or-lose id)))
+     (assert (equal id (car *presentation-active-menu*)) ()
+ 	    "Bug: Execute menu call for id ~a  but menu has id ~a"
+ 	    id (car *presentation-active-menu*))

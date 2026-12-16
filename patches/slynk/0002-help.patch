@@ -1,0 +1,85 @@
+From: miricl contributors
+Subject: [PATCH] Use live definitions and bundled reference text for help
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -894,23 +894,20 @@
+ keywords: :BOUNDP, :FBOUNDP, :CONSTANT, :GENERIC-FUNCTION,
+ :TYPESPEC, :CLASS, :MACRO, :SPECIAL-OPERATOR, and/or :PACKAGE"
+   (check-type symbol symbol)
+-  (flet ((type-specifier-p (s)
+-           (or (documentation s 'type)
+-               (not (eq (type-specifier-arglist s) :not-available)))))
+-    (let (result)
+-      (when (boundp symbol)             (push (if (constantp symbol)
+-                                                  :constant :boundp) result))
+-      (when (fboundp symbol)            (push :fboundp result))
+-      (when (type-specifier-p symbol)   (push :typespec result))
+-      (when (find-class symbol nil)     (push :class result))
+-      (when (macro-function symbol)     (push :macro result))
+-      (when (special-operator-p symbol) (push :special-operator result))
+-      (when (find-package symbol)       (push :package result))
+-      (when (and (fboundp symbol)
+-                 (typep (ignore-errors (fdefinition symbol))
+-                        'generic-function))
+-        (push :generic-function result))
+-      result)))
++  (let (result)
++    (when (boundp symbol)             (push (if (constantp symbol)
++                                                :constant :boundp) result))
++    (when (fboundp symbol)            (push :fboundp result))
++    (when (type-specifier-p symbol)   (push :typespec result))
++    (when (find-class symbol nil)     (push :class result))
++    (when (macro-function symbol)     (push :macro result))
++    (when (special-operator-p symbol) (push :special-operator result))
++    (when (find-package symbol)       (push :package result))
++    (when (and (fboundp symbol)
++               (typep (ignore-errors (fdefinition symbol))
++                      'generic-function))
++      (push :generic-function result))
++    result))
+ 
+ 
+ ;;;; TCP Server
+@@ -3106,18 +3103,16 @@
+ 
+ (defun describe-to-string (object)
+   (with-describe-settings ()
+-    (with-output-to-string (*standard-output*)
+-      (describe object))))
++    (miricl-editor-docs:describe-name object)))
+ 
+ (defslyfun describe-symbol (symbol-name)
+   (with-buffer-syntax ()
+     (describe-to-string (parse-symbol-or-lose symbol-name))))
+ 
+ (defslyfun describe-function (name)
+   (with-buffer-syntax ()
+-    (let ((symbol (parse-symbol-or-lose name)))
+-      (describe-to-string (or (macro-function symbol)
+-                              (symbol-function symbol))))))
++    (with-describe-settings ()
++      (miricl-editor-docs:describe-name (parse-symbol-or-lose name) t))))
+ 
+ (defslyfun describe-definition-for-emacs (name kind)
+   (with-buffer-syntax ()
+@@ -3130,7 +3125,7 @@
+     (multiple-value-bind (sym foundp) (parse-symbol symbol-name)
+       (if foundp
+           (let ((vdoc (documentation sym 'variable))
+-                (fdoc (documentation sym 'function)))
++                (fdoc (miricl-editor-docs:lookup sym 'function)))
+             (with-output-to-string (string)
+               (format string "Documentation for the symbol ~a:~2%" sym)
+               (unless (or vdoc fdoc)
+--- a/contrib/slynk-fancy-inspector.lisp
++++ b/contrib/slynk-fancy-inspector.lisp
+@@ -132,7 +132,7 @@
+ 
+ (defun docstring-ispec (label object kind)
+   "Return a inspector spec if OBJECT has a docstring of kind KIND."
+-  (let ((docstring (documentation object kind)))
++  (let ((docstring (miricl-editor-docs:lookup object kind)))
+     (cond ((not docstring) nil)
+           ((< (+ (length label) (length docstring))
+               75)

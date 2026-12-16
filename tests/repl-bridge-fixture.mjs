@@ -20,14 +20,16 @@ export async function waitFor(predicate, description, timeout = 10000) {
 }
 
 export async function startHost(runtime, binary, mode, directory = '.', ports = {}) {
-  ports = {...testPorts, ...ports};
+  const local = mode === 'local';
+  ports = {...(local ? {} : testPorts), ...ports};
   const modes = mode.split('+');
-  const flags = modes.filter(mode => mode !== 'default').map(mode => `--${mode}`);
-  for (const [name, port] of Object.entries(ports)) flags.push(`--${name}-port=${port}`);
+  const flags = modes.filter(mode => mode !== 'default' && mode !== 'local').map(mode => `--${mode}`);
+  for (const [name, value] of Object.entries(ports))
+    for (const port of [value].flat()) flags.push(`--${name}-port=${port}`);
   const args = runtime === 'node'
-    ? ['scripts/repl.mjs', binary, ...flags, `--directory=${directory}`]
+    ? [process.env.MIRICL_TEST_LAUNCHER ?? 'scripts/repl.mjs', binary, ...flags, `--directory=${directory}`]
     : ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'inherit-network=y',
-      ...(modes.includes('dev-server') ? ['--dir', `${directory}::.`] : []), binary, ...flags];
+      ...(local || modes.includes('dev-server') ? ['--dir', `${directory}::.`] : []), binary, ...flags];
   const child = spawn(runtime === 'node' ? process.execPath : process.env.WASMTIME ?? 'wasmtime', args,
     {stdio: ['pipe', 'pipe', 'pipe']});
   let output = '', diagnostics = '', ended = false;
@@ -58,7 +60,9 @@ export async function startHost(runtime, binary, mode, directory = '.', ports = 
     const startupTimeout = runtime === 'node' ? 10_000 : 60_000;
     await waitFor(() => {
       if (ended) throw new Error(`${runtime} exited: ${diagnostics}`);
-      return output.includes('Waiting for the browser interpreter.');
+      // The local Node terminal suppresses prompts when stdin is piped.
+      if (local && runtime === 'node') return Boolean(child.pid);
+      return local ? /(?:miricl>|user=>) /u.test(output) : output.includes('Waiting for the browser interpreter.');
     }, `${runtime} ${mode} startup`, startupTimeout);
     return host;
   } catch (error) {
@@ -98,17 +102,20 @@ export async function createWebapp(binary) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-webapp-'));
   await fs.mkdir(path.join(directory, 'scripts'));
   await fs.copyFile(binary, path.join(directory, 'miricl.wasm'));
-  for (const file of ['miricl.mjs', 'dev-repl.mjs', 'dev-filesystem.mjs'])
-    await fs.copyFile(path.join('scripts', file), path.join(directory, 'scripts', file));
+  await fs.copyFile('scripts/miricl-loader.mjs', path.join(directory, 'scripts/miricl-loader.mjs'));
   await fs.writeFile(path.join(directory, 'index.html'), `<!doctype html><meta charset="utf-8">
 <title>User webapp</title><button id="counter">Increment</button><output id="value">41</output>
 <script type="module">
-import {Miricl} from './scripts/miricl.mjs';
+import {loadMiricl} from './scripts/miricl-loader.mjs';
 globalThis.webapp = {count: 41};
-globalThis.app = await Miricl.instantiate(await (await fetch('./miricl.wasm')).arrayBuffer(), {
-  imports: {webapp}, dev: new URL(location).searchParams.has('dev')
+const query = new URL(location).searchParams;
+globalThis.statuses = [];
+globalThis.app = await loadMiricl('./miricl.wasm', {
+  imports: {webapp}, dev: query.has('dev')
     ? {url: ${JSON.stringify(`ws://127.0.0.1:${testPorts.websocket}/repl`)},
-       filesystem: !new URL(location).searchParams.has('no-filesystem')} : false
+       onStatus: state => statuses.push(state),
+       indicator: query.get('indicator') === 'off' ? false : query.get('indicator') ?? true,
+       filesystem: !query.has('no-filesystem')} : false
 });
 await app.evaluateAsync('(defparameter *app-count* 41)');
 document.getElementById('counter').onclick = async () => {

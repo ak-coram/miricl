@@ -1,0 +1,256 @@
+From: miricl contributors
+Subject: [PATCH] Acknowledge listener changes and scope MREPL workers to the connection
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -209,6 +209,7 @@
+              (:print-function print-connection))
+   ;; The listening socket. (usually closed)
+   ;;
++  (thread-group     slynk-backend::*thread-group*)
+   (socket           (missing-arg) :type t :read-only t)
+   ;; Character I/O stream of socket connection.  Read-only to avoid
+   ;; race conditions during initialization.
+@@ -393,7 +394,7 @@
+ (defvar *event-history* (make-array 40 :initial-element nil)
+   "A ring buffer to record events for better error messages.")
+ (defvar *event-history-index* 0)
+-(defvar *enable-event-history* t)
++(defvar *enable-event-history* nil)
+ 
+ (defun log-event (format-string &rest args)
+   "Write a message to *terminal-io* when *log-events* is non-nil.
+@@ -744,27 +745,18 @@
+     (let ((thread (spawn #'sentinel :name "Slynk Sentinel")))
+       (register-thread 'sentinel thread))))
+ 
+-(defun sentinel ()
+-  (catch 'exit-sentinel
+-    (loop (sentinel-serve (receive)))))
+-
+-(defun send-to-sentinel (msg)
+-  (let ((sentinel (find-registered 'sentinel)))
+-    (cond (sentinel (send sentinel msg))
+-          (t (sentinel-serve msg)))))
+-
+ (defun sentinel-serve (msg)
+   (destructure-case msg
+     ((:add-connection conn)
+      (push conn *connections*))
+     ((:close-connection connection condition backtrace)
+-     (close-connection% connection condition backtrace)
+-     (sentinel-maybe-exit))
++     (when (member connection *connections*)
++       (setf *connections* (delete connection *connections*))
++       (close-connection% connection condition backtrace)))
+     ((:add-server socket port thread)
+      (push (list socket port thread) *servers*))
+     ((:stop-server key port)
+-     (sentinel-stop-server key port)
+-     (sentinel-maybe-exit))))
++     (sentinel-stop-server key port))))
+ 
+ (defun sentinel-stop-server (key value)
+   (let ((probe (find value *servers* :test #'equal
+@@ -783,15 +775,6 @@
+           (t
+            (warn "No server for ~s: ~s" key value)))))
+ 
+-(defun sentinel-maybe-exit ()
+-  (when (and (null *connections*)
+-             (null *servers*)
+-             (and (current-thread)
+-                  (eq (find-registered 'sentinel)
+-                      (current-thread))))
+-    (register-thread 'sentinel nil)
+-    (throw 'exit-sentinel nil)))
+-
+ 
+ ;;;;; Misc
+ 
+@@ -989,21 +972,11 @@
+   "Serve SLYNK on listening SOCKET in STYLE.
+ PORT, a port number or a pathname, is what STOP-SERVER knows it by."
+   (init-log-output)
+-  (funcall announce-fn port)
+-  (labels ((serve () (accept-connections socket style dont-close))
+-           (note () (send-to-sentinel `(:add-server ,socket ,port
+-                                                    ,(current-thread))))
+-           (serve-loop () (note) (loop do (serve) while dont-close)))
+-    (ecase style
+-      (:spawn (initialize-multiprocessing
+-               (lambda ()
+-                 (start-sentinel)
+-                 (spawn #'serve-loop :name (format nil "Slynk ~s" port)))))
+-      ((:fd-handler :sigio)
+-       (note)
+-       (add-fd-handler socket #'serve))
+-      ((nil) (serve-loop))))
+-  port)
++  (slynk-backend::start-listener
++   socket port style dont-close announce-fn
++   (lambda (s p thread) (send-to-sentinel (list :add-server s p thread)))
++   (lambda (s) (send-to-sentinel (list :stop-server :socket s)))
++   #'authenticate-client (lambda (client) (start-client socket client style))))
+ 
+ (defun stop-server (port)
+   "Stop server running on PORT.
+@@ -1022,14 +995,10 @@
+   (sleep 5)
+   (create-server :port port :style style :dont-close dont-close))
+ 
+-(defun accept-connections (socket style dont-close)
+-  (unwind-protect
+-       (let ((client (accept-connection socket :external-format nil
+-                                               :buffering t)))
+-         (authenticate-client client)
+-         (serve-requests (make-connection socket client style)))
+-    (unless dont-close
+-      (send-to-sentinel `(:stop-server :socket ,socket)))))
++(defun start-client (socket client style)
++  (let ((connection (make-connection socket client style)))
++    (handler-case (serve-requests connection)
++      (error (c) (close-connection connection c nil) (error c)))))
+ 
+ (defun authenticate-client (stream)
+   (let ((secret (sly-secret)))
+@@ -1167,7 +1136,7 @@
+                    (when (eq (process-requests nil)
+                              'listener-teardown)
+                      (return))))))
+-         (close-channel channel))))
++         (when (find-channel (channel-id channel)) (close-channel channel)))))
+    :name (with-slots (id name) channel
+            (format nil "sly-channel-~a-~a" id name))))
+ 
+@@ -1179,40 +1148,16 @@
+   (send-to-sentinel `(:close-connection ,connection ,condition ,backtrace)))
+ 
+ (defun close-connection% (c condition backtrace)
+-  (let ((*debugger-hook* nil))
+-    (log-event "close-connection: ~a ...~%" condition)
+-    (format *log-output* "~&;; slynk:close-connection: ~A~%"
+-            (escape-non-ascii (safe-condition-message condition)))
+-    (let ((*emacs-connection* c))
+-      (format *log-output* "~&;; closing ~a channels~%" (length (connection-channels c)))
+-      (mapc (lambda (c) (close-channel c :force t)) (connection-channels c))
+-      (format *log-output* "~&;; closing ~a listeners~%" (length (connection-listeners c)))
+-      (ignore-errors
+-       (mapc #'close-listener (connection-listeners c))))
+-    (stop-serving-requests c)
+-    (close (connection-socket-io c))
+-    (setf *connections* (remove c *connections*))
+-    (run-hook *connection-closed-hook* c)
+-    (when (and condition (not (typep condition 'end-of-file)))
+-      (finish-output *log-output*)
+-      (format *log-output* "~&;; Event history start:~%")
+-      (dump-event-history *log-output*)
+-      (format *log-output* "~
+-;; Event history end.~%~
+-;; Backtrace:~%~{~A~%~}~
+-;; Connection to Emacs lost. [~%~
+-;;  condition: ~A~%~
+-;;  type: ~S~%~
+-;;  style: ~S]~%"
+-              (loop for (i f) in backtrace
+-                    collect
+-                    (ignore-errors
+-                     (format nil "~d: ~a" i (escape-non-ascii f))))
+-              (escape-non-ascii (safe-condition-message condition) )
+-              (type-of condition)
+-              (connection-communication-style c)))
+-    (finish-output *log-output*)
+-    (log-event "close-connection ~a ... done.~%" condition)))
++  (declare (ignore backtrace))
++  (let ((*debugger-hook* nil) (*emacs-connection* c))
++    (unwind-protect (stop-serving-requests c)
++      (close (connection-socket-io c) :abort t))
++    (dolist (channel (copy-list (connection-channels c)))
++      (ignore-errors (close-channel channel :force t)))
++    (dolist (listener (copy-list (connection-listeners c)))
++      (ignore-errors (close-listener listener)))
++    (log-event "close-connection: ~a~%" condition)
++    (run-hook *connection-closed-hook* c)))
+ 
+ ;;;;;; Thread based communication
+ 
+@@ -1220,7 +1165,8 @@
+   (let ((input-stream (connection-socket-io connection))
+         (control-thread (mconn.control-thread connection)))
+     (with-slynk-error-handler (connection)
+-      (loop (send control-thread (decode-message input-stream))))))
++      (handler-case (loop (send control-thread (decode-message input-stream)))
++        (error (condition) (close-connection connection condition nil))))))
+ 
+ (defun dispatch-loop (connection)
+   (let ((*emacs-connection* connection))
+@@ -1447,6 +1393,7 @@
+    (spawn
+     (lambda ()
+       "Spawns a reader and indentation threads, then calls DISPATCH-LOOP."
++      (setf (mconn.control-thread connection) (current-thread))
+       (setf (mconn.reader-thread connection) (spawn (lambda () (read-loop connection))
+                                                     :name "reader-thread"))
+       (setf (mconn.indentation-cache-thread connection)
+@@ -1457,16 +1404,7 @@
+   connection)
+ 
+ (defun cleanup-connection-threads (connection)
+-  (let* ((c connection)
+-         (threads (list (mconn.reader-thread c)
+-                        (mconn.control-thread c)
+-                        (mconn.auto-flush-thread c)
+-                        (mconn.indentation-cache-thread c))))
+-    (dolist (thread threads)
+-      (when (and thread
+-                 (thread-alive-p thread)
+-                 (not (equal (current-thread) thread)))
+-        (ignore-errors (kill-thread thread))))))
++  (slynk-backend::stop-thread-group (connection-thread-group connection)))
+ 
+ ;;;;;; Signal driven IO
+ 
+@@ -3800,10 +3738,8 @@
+ 
+ ;;;; Thread listing
+ 
+-(defvar *thread-list* ()
+-  "List of threads displayed in Emacs.  We don't care a about
+-synchronization issues (yet).  There can only be one thread listing at
+-a time.")
++(define-symbol-macro *thread-list*
++  (slynk-backend::thread-group-browser slynk-backend::*thread-group*))
+ 
+ (defslyfun list-threads ()
+   "Return a list (LABELS (ID NAME STATUS ATTRS ...) ...).
+@@ -3817,7 +3753,7 @@
+    (2 \"Slynk Sentinel\" \"Semaphore timed wait\" 0)
+    (1 \"listener\" \"Active\" 0)
+    (0 \"Initial\" \"Sleep\" 0))"
+-  (setq *thread-list* (all-threads))
++  (setf *thread-list* (all-threads))
+   (when (and *emacs-connection*
+              (use-threads-p)
+              ;; FIXME: hardcoded thread name
+@@ -3837,7 +3773,7 @@
+                                    collect (getf attributes label)))))))
+ 
+ (defslyfun quit-thread-browser ()
+-  (setq *thread-list* nil))
++  (setf *thread-list* nil))
+ 
+ (defun nth-thread (index)
+   (nth index *thread-list*))
+--- a/contrib/slynk-mrepl.lisp
++++ b/contrib/slynk-mrepl.lisp
+@@ -176,8 +176,8 @@
+         (error-prompt-sent))
+     (setf (mrepl-mode repl) :busy)
+     (unwind-protect
+-         (let* ((previous-hook *debugger-hook*)
+-                (*debugger-hook*
++         (let* ((previous-hook miricl-debugger:*invoke-debugger-hook*)
++                (miricl-debugger:*invoke-debugger-hook*
+                   ;; Here's how this debugger hook handles "debugger
+                   ;; levels".
+                   ;;

@@ -1,13 +1,16 @@
 ;;;; Optional same-heap services shared by editor and IDE protocol adapters.
 (defpackage #:miricl-ide-services
   (:use #:cl)
-  (:export #:make-session #:session-package #:session-readtable #:session-live-p
+  (:export #:*call-with-references* #:make-session #:session-package #:session-readtable #:session-live-p
            #:session-worker-alive-p #:close-session #:submit #:cancel #:result
            #:forget-result #:request-id #:request-state #:request-values
            #:request-output #:request-printed-values #:request-condition #:request-diagnostics
            #:request-package #:request-start-package #:request-compilation #:request-operation
+           #:session-breakpoint #:debug-command #:request-stop #:request-debugger
            #:request-cancelled #:input-unavailable #:debugger-unavailable))
 (in-package #:miricl-ide-services)
+
+(defvar *call-with-references* #'funcall)
 
 (defconstant +source-limit+ 1048576)
 (defconstant +output-limit+ 65536)
@@ -63,9 +66,10 @@
 
 (defstruct (session (:constructor %make-session))
   package readtable (live-p t) worker current (queue nil) (next-id 0)
-  (results nil) (history (make-list 9)) compile-evaluations notification-error)
+  (results nil) (history (make-list 9)) compile-evaluations notification-error breakpoints)
 (defstruct (request (:constructor %make-request))
   session id operation source context package start-package callback observer history-p
+  query debugger stop command wakeup
   (state :queued) (values nil) (output "") (printed-values "") condition
   compilation diagnostics compiler-notes (cancel-p nil))
 (defun make-session (&key (package "CL-USER") (readtable *readtable*))
@@ -112,17 +116,130 @@
                 (serious-condition () nil))))
           copy)))))
 
-(defun escaping-condition (function &optional phase)
+(defun session-breakpoint (session name enabled)
+  "Enable or disable a function breakpoint for subsequent debug evaluations."
+  (check-type session session)
+  (check-type name symbol)
+  (miricl-threads:without-interrupts
+    (unless (session-live-p session) (error "The local Lisp session is closed."))
+    (if enabled
+        (pushnew name (session-breakpoints session))
+        (setf (session-breakpoints session) (remove name (session-breakpoints session)))))
+  name)
+
+(defun debug-command (request stop operation &optional argument source)
+  "Answer a live debugger stop once. Run the command on the suspended worker."
+  (check-type request request)
+  (unless (member operation '(:abort :continue :select :eval :restart :into :over :out))
+    (error "Unknown debugger action."))
+  (when (member operation '(:select :restart)) (check-type argument (integer 0 *)))
+  (when (or source (eq operation :eval))
+    (check-type source string)
+    (when (> (length source) +source-limit+) (error "Debugger input too long.")))
+  (let ((command (list operation argument (and source (copy-seq source)))))
+    (miricl-threads:without-interrupts
+      (unless (and stop (eq stop (request-stop request)) (not (request-cancel-p request)))
+        (error "This debugger stop has expired."))
+      (setf (request-stop request) nil (request-command request) command)
+      (miricl-threads:signal-semaphore (request-wakeup request)))))
+
+(defun evaluate-in-stop (frame source)
+  (unless frame (error "This frame has no live lexical environment."))
+  (let* ((out (make-instance 'capture-stream :limit 4096))
+         (*standard-output* out) (*error-output* out) (*trace-output* out)
+         (values (miricl-debugger::%frame-input frame source :eval)))
+    (fresh-line out)
+    (format out "~{~A~^, ~}" (or values '("; No value")))
+    (captured-string out)))
+
+(defun pause-request (request condition)
+  ;; Do not send live frames, conditions or restart objects to the editor.
+  ;; The same saved depth maps lexical environments and native call sites.
+  (let* ((stack miricl-debugger::*stopped-stack*)
+         (frames (miricl-debugger:frames))
+         (sites (miricl-debugger::%frames t))
+         (live (loop for index below (length sites)
+                     collect (find (- (car stack) index) frames
+                                   :key (lambda (frame) (svref frame 5)))))
+         (index (or (position-if #'identity live) 0))
+         (restarts (compute-restarts condition))
+         (step-p (typep condition 'miricl-debugger::step-condition))
+         (message (describe-safely condition))
+         (choices (mapcar (lambda (r) (describe-safely r 256)) restarts))
+         (reply nil)
+         ;; A BREAK in a frame expression must not hand the session worker
+         ;; to the host's default debugger or replace the suspended stop.
+         (miricl-debugger:*invoke-debugger-hook*
+           (lambda (nested hook)
+             (declare (ignore hook))
+             (error "Nested debugger: ~A" (describe-safely nested)))))
+    (setf (request-wakeup request) (miricl-threads:make-semaphore))
+    (unwind-protect
+         (loop
+           (when (request-cancel-p request) (error 'request-cancelled))
+           (let* ((frame (nth index live))
+                  (stop (list :message message :frames sites :index index :restarts choices
+                              :step step-p :reply reply
+                              :form (and frame (describe-safely (miricl-debugger:frame-form frame)))
+                              :locals (when frame
+                                        (loop for pair in (miricl-debugger:frame-locals frame)
+                                              repeat 64 collect
+                                              (cons (describe-safely (car pair) 128)
+                                                    (describe-safely (cdr pair) 512)))))))
+             (setf (request-stop request) stop)
+             (funcall (request-debugger request) request stop)
+             (miricl-threads:wait-on-semaphore (request-wakeup request))
+             (destructuring-bind (op number source) (request-command request)
+               (setf reply nil)
+               (handler-case
+                   (case op
+                     (:abort (return))
+                     (:select
+                      (unless (< number (length sites)) (error "Unknown frame."))
+                      (setf index number))
+                     (:eval (setf reply (evaluate-in-stop frame source)))
+                     (:restart
+                      (unless (< number (length restarts)) (error "Unknown restart."))
+                      (apply #'invoke-restart (nth number restarts)
+                             (when source (miricl-debugger::%frame-input frame source :restart))))
+                     (:continue (invoke-restart 'continue))
+                     ((:into :over :out)
+                      (unless (and frame step-p) (error "Select a live frame at a step or breakpoint."))
+                      (miricl-debugger::%step op frame)
+                      (invoke-restart 'continue)))
+                 (request-cancelled (c) (error c))
+                 (error (c) (setf reply (describe-safely c)))))))
+      (setf (request-stop request) nil (request-command request) nil (request-wakeup request) nil))))
+
+(defun stopped-diagnostic (condition phase)
+  ;; For an interpreted atomic form or a nested load, the first mapped
+  ;; operation may belong to the service outside the evaluation boundary.
+  ;; Use the saved reader occurrence in that case, keeping the full trace.
+  (let* ((report (miricl-debugger:condition-diagnostic condition
+                   :phase phase :provisional t :saved t))
+         (site (car (getf report :related))))
+    (when (and (eq (getf report :phase) :eval) (getf site :start)
+               (equal "called from" (getf site :label))
+               (loop for pair in (cdr miricl-debugger::*stopped-stack*)
+                     until (cdr pair) thereis (member (car pair) '(eval load compile-file))))
+      (remf site :label)
+      (setf (getf report :primary) site
+            (getf report :related) (cdr (getf report :related))))
+    report))
+
+(defun escaping-condition (function &optional phase request)
   ;; A HANDLER-CASE for SERIOUS-CONDITION would also intercept a returning
   ;; (SIGNAL 'ERROR). Decline every notification and leave only on debugger
   ;; entry. Preserve the active site there, but defer the report until the
   ;; transfer has survived user cleanup forms. A successful call returns NIL.
   (let ((tag (list nil)) (notified nil))
     (catch tag
-      (let ((*debugger-hook*
+      (let ((miricl-debugger:*invoke-debugger-hook*
               (lambda (condition hook)
                 (declare (ignore hook))
-                (unless (or (null phase) (eq condition notified))
+                (when (and request (request-debugger request) (not (request-cancel-p request)))
+                  (pause-request request condition))
+                (unless (or (null phase) (and request (request-debugger request)) (eq condition notified))
                   ;; INVOKE-DEBUGGER without a preceding notification.
                   (setf condition (make-condition 'debugger-unavailable
                                     :description (describe-safely condition))))
@@ -130,8 +247,7 @@
                   (values condition
                           (when phase
                             (handler-case
-                                (miricl-debugger:condition-diagnostic condition
-                                 :phase (funcall phase) :provisional t)
+                                (stopped-diagnostic condition (funcall phase))
                               (request-cancelled (c) (error c))
                               (serious-condition () nil))))))))
         (handler-bind ((condition (lambda (c) (setf notified c))))
@@ -285,8 +401,18 @@
                               (print-expansion (first values))
                               (print-values values request)))))
              (ecase (request-operation request)
-               (:eval (evaluate-source request #'finish))
-               (:compile-and-load (finish (compile-source request)))
+               (:query (setf (request-values request) (list (funcall (request-query request)))))
+               (:eval
+                ;; Editor breakpoints belong to this session. Keep ordinary
+                ;; evaluations and the rest of the image free of these stops.
+                (progv (when (request-debugger request)
+                         (list (miricl-compiler::compiler-primitive 10 1 "%DEBUG-DEFAULT-LEVEL")
+                               'miricl-debugger::%breakpoints))
+                       (when (request-debugger request)
+                         (list 3 (append (session-breakpoints (request-session request))
+                                         miricl-debugger::%breakpoints)))
+                  (funcall *call-with-references* (lambda () (evaluate-source request #'finish)))))
+               (:compile-and-load (finish (funcall *call-with-references* (lambda () (compile-source request)))))
                (:macroexpand-1
                 (with-request-input (stream request)
                   (setf phase :read)
@@ -298,7 +424,7 @@
                       (check-query-form-spine form)
                       (setf phase :expand)
                       (finish (multiple-value-list (macroexpand-1 form nil))))))))))
-         (lambda () phase))
+         (lambda () phase) request)
       (if (null condition)
           (values :ok nil)
           (handler-case
@@ -342,11 +468,12 @@
              (setf state :cancelled failure "The Lisp request was cancelled.")))
       (miricl-threads:without-interrupts
         (setf (request-output request) (captured-string sink)
-              (request-package request) *package*
-              (session-package session) *package*
-              (session-readtable session) *readtable*
+              (request-package request) (if (request-query request) (session-package session) *package*)
+              (session-package session) (request-package request))
+        (unless (request-query request)
+          (setf (session-readtable session) *readtable*
               (session-compile-evaluations session) miricl-compiler:*compile-evaluations*
-              (session-history session) (list * ** *** + ++ +++ / // ///))))
+              (session-history session) (list * ** *** + ++ +++ / // ///)))))
     (values state failure))))
 
 (defun notify-request (session request callback)
@@ -365,6 +492,7 @@
                     when (eq (getf report :severity) :warning) collect (getf report :message))))
       (setf (request-state request) state (request-condition request) condition
             (request-callback request) nil (request-source request) nil
+            (request-debugger request) nil (request-query request) nil
             (request-observer request) nil (request-context request) nil
             (session-current session) nil)
       (retain-result session request)
@@ -420,16 +548,25 @@
         :source (copy-seq source-name)
         :revision (if (stringp revision) (copy-seq revision) revision)
         :start start :line line :column column))
-(defun submit (session operation source &key package callback history-p observer
+(defun submit (session operation source &key package callback history-p observer query debugger
                                             (compiler-notes miricl-debugger:*compiler-notes*)
                                             (source-name "<request>") revision
                                             (start 0) (line 1) (column 1))
   "Queue a source region at a zero-based character offset and one-based line
 and column. OBSERVER receives each detached report and live condition on the
 worker, or NIL for an opt-in compiler note. CALLBACK receives the settled
-request, including REQUEST-DIAGNOSTICS."
+request, including REQUEST-DIAGNOSTICS. A :QUERY calls QUERY on the worker
+and returns its primary value without printing. An :EVAL with DEBUGGER uses
+DEBUG 3 by default and calls DEBUGGER with request and stop on the worker.
+The editor responds with DEBUG-COMMAND or cancels the request."
   (check-type session session)
-  (unless (member operation '(:eval :compile-and-load :macroexpand-1)) (error "Unknown Lisp service operation ~S." operation))
+  (if (eq operation :query)
+      (check-type query function)
+      (when query (error "A query callback requires a query request.")))
+  (when debugger
+    (unless (eq operation :eval) (error "A live debugger requires an evaluation request."))
+    (check-type debugger function))
+  (unless (member operation '(:eval :compile-and-load :macroexpand-1 :query)) (error "Unknown Lisp service operation ~S." operation))
   (check-type source string)
   (unless (<= (length source) +source-limit+) (error "Lisp source exceeds the 1,048,576 character request limit."))
   (when callback (check-type callback function))
@@ -442,7 +579,7 @@ request, including REQUEST-DIAGNOSTICS."
         (error "The local Lisp request queue is full."))
       (let ((request (%make-request :session session :id (incf (session-next-id session))
                        :operation operation :source (copy-seq source) :package package
-                       :context context :observer observer :callback callback :history-p history-p
+                       :context context :observer observer :query query :debugger debugger :callback callback :history-p history-p
                        :compiler-notes (not (null compiler-notes)))))
         (setf (session-queue session) (nconc (session-queue session) (list request)))
         (unless (session-worker-alive-p session)
@@ -453,6 +590,7 @@ request, including REQUEST-DIAGNOSTICS."
               ;; A rejected submission cannot execute on some later submit.
               (setf (session-queue session) (delete request (session-queue session))
                     (request-callback request) nil (request-source request) nil
+                    (request-debugger request) nil (request-query request) nil
                     (request-observer request) nil (request-context request) nil
                     (request-state request) :rejected)
               (error condition))))
@@ -474,7 +612,7 @@ request, including REQUEST-DIAGNOSTICS."
   (values))
 (defun close-session (session)
   (check-type session session)
-  (setf (session-live-p session) nil)
+  (setf (session-live-p session) nil (session-breakpoints session) nil)
   (when (session-current session) (cancel session (session-current session)))
   (dolist (request (session-queue session)) (cancel session request))
   (values))

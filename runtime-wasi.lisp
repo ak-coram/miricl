@@ -55,17 +55,23 @@
   #@(local.set $p (i32.and (i32.add (global.get $cursor) (i32.const 7)) (i32.const -8)))
   #@(call $reserve (i32.const 176))
   #@(memory.fill (local.get $p) (i32.const 0) (i32.const 176))
-  ;; Preview1 subscriptions: stdin readability plus an optional monotonic timer.
+  ;; Subscribe to stdin only while the prompt needs a byte. A ready stdin
+  ;; must not spin the scheduler while the foreground thread waits on a
+  ;; socket. Nonzero userdata identifies scheduler polls to the component
+  ;; facade, which can also wake for sockets alone (no subscriptions).
   #@(i64.store (local.get $p) (i64.const 1))
   #@(i32.store offset=8 (local.get $p) (i32.const 1))
-  #@(local.set $count (i32.const 1))
+  #@(local.set $count (global.get $terminal-waiting))
   #@(if (f64.ge (local.get $delay) (f64.const 0))
     (then
-      (local.set $count (i32.const 2))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (i64.store offset=48 (local.get $p) (i64.const 2))
       (i32.store offset=64 (local.get $p) (i32.const 1))
       (i64.store offset=72 (local.get $p) (i64.trunc_sat_f64_u (f64.mul (local.get $delay) (f64.const 1000000))))
       (i64.store offset=80 (local.get $p) (i64.const 1000000))))
-  (wat-fail-when #@(call $poll-oneoff (local.get $p) (i32.add (local.get $p) (i32.const 96))
+  (wat-fail-when #@(call $poll-oneoff
+    (select (local.get $p) (i32.add (local.get $p) (i32.const 48)) (global.get $terminal-waiting))
+    (i32.add (local.get $p) (i32.const 96))
     (local.get $count) (i32.add (local.get $p) (i32.const 160))) :terminal-io)
   #@(block $done (loop $events
     (br_if $done (i32.ge_u (local.get $i) (i32.load offset=160 (local.get $p))))
@@ -83,8 +89,8 @@
     (i32)
   #@(if (global.get $thread-active)
     (then (block $ready (loop $wait
-      (br_if $ready (call $terminal-poll (f64.const 0)))
       (global.set $terminal-waiting (i32.const 1))
+      (br_if $ready (call $terminal-poll (f64.const 0)))
       (call $thread-park (f64.const -1)) (br $wait)))))
   #@(i32.store (i32.const 0) (i32.const 16))
   #@(i32.store (i32.const 4) (i32.const 1))
@@ -193,7 +199,7 @@
   #@(if (i32.eqz (ref.is_null (global.get $terminal-bundle-system)))
     (then (call $terminal-bundle) (return)))
   #@(local.set $bytes (array.new_default $digits (i32.const 256)))
-  #@(loop $prompt
+  #@(block $eof (loop $prompt
     (global.set $cursor (i32.const 0))
     (if (local.get $status) (then ,(emit-text "...> ")) (else ,(emit-text "miricl> ")))
     (call $terminal-write)
@@ -206,7 +212,7 @@
       (array.set $digits (local.get $bytes) (local.get $length) (local.get $c))
       (local.set $length (i32.add (local.get $length) (i32.const 1)))
       (br_if $read (i32.ne (local.get $c) (i32.const 10)))))
-    (if (i32.and (i32.eq (local.get $c) (i32.const -1)) (i32.eqz (local.get $length))) (then (return)))
+    (br_if $eof (i32.and (i32.eq (local.get $c) (i32.const -1)) (i32.eqz (local.get $length))))
     (block $handled
       (block $failed
         (try_table (catch $guest-error $failed) (catch $transfer $failed)
@@ -218,8 +224,14 @@
       (global.set $source-end (i32.const 0))
       (global.set $cursor (global.get $text-output-length)) (call $terminal-error)
       (call $terminal-write) (local.set $status (i32.const 0)))
-    (if (i32.or (i32.eq (local.get $c) (i32.const -1)) (i32.eq (local.get $status) (i32.const 2))) (then (return)))
-    (if (i32.eqz (local.get $status)) (then (local.set $length (i32.const 0)))) (br $prompt)))
+    (if (i32.eq (local.get $status) (i32.const 2)) (then (return)))
+    (if (i32.eqz (local.get $status)) (then (local.set $length (i32.const 0))))
+    (br_if $prompt (i32.ne (local.get $c) (i32.const -1)))))
+  ;; A startup script may leave a running server. Unlike an explicit
+  ;; :QUIT, EOF stops terminal input while the guest owns live sockets.
+  #@(global.set $terminal-eof (i32.const 1))
+  #@(loop $listeners
+    (if (call $loopback-active) (then (call $thread-park (f64.const -1)) (br $listeners)))))
 
 (define-runtime-section wasi-imports-wat ()
   #@(func $fd-read (import "wasi_snapshot_preview1" "fd_read")
@@ -239,6 +251,7 @@
   ($wasi-host-service)
   ($terminal-write)
   #@(global $terminal-waiting (mut i32) (i32.const 0))
+  #@(global $terminal-eof (mut i32) (i32.const 0))
   ($terminal-poll) ($terminal-read)
   #@(global $terminal-bundle-system (mut (ref null eq)) (ref.null eq))
   #@(global $terminal-bundle-output (mut (ref null eq)) (ref.null eq))

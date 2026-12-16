@@ -19,7 +19,9 @@
   (fn [] [(faulty-worker arg)]))
 (def old-callback (nested :callback))
 (defn descend [n]
-  (if (zero? n) (throw original) [(descend (dec n))]))
+  (if (zero? n)
+    (throw original)
+    [(descend (dec n))]))
 (def pending (lazy-seq (throw original)))
 (defprotocol Diagnose (diagnose [this]))
 (deftype Broken [] Diagnose

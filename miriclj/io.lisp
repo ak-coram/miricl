@@ -1,4 +1,4 @@
-;;;; Clojure character output and guest filesystem I/O.
+;;;; Clojure character streams and guest filesystem I/O.
 (in-package #:miriclj)
 
 (defvar *output-captures* nil)
@@ -6,8 +6,18 @@
 (defun clj-output-stream ()
   (let ((out (read-var-key 'miriclj.user::|clojure.core/*out*|)))
     (cond ((eq out :standard-output) *standard-output*)
+          ((eq out :error-output) *error-output*)
           ((and (streamp out) (open-stream-p out) (output-stream-p out)) out)
           (t (raise-clj :io "*out* requires an open character output stream")))))
+
+(defcore "read-line" (0 0) ()
+  (let* ((in (read-var-key 'miriclj.user::|clojure.core/*in*|))
+         (stream (if (eq in :standard-input) *standard-input* in)))
+    (unless (and (streamp stream) (open-stream-p stream) (input-stream-p stream))
+      (raise-clj :io "*in* requires an open character input stream"))
+    (handler-case (values (read-line stream nil nil))
+      (clj-error (condition) (error condition))
+      (error (condition) (raise-clj :io "Cannot read line: ~A" condition)))))
 
 (defcore "disassemble" (1 2) (value &optional (argument-count nil supplied))
   (when (and supplied (not (and (clj-integer-p argument-count)
@@ -216,5 +226,20 @@
         (t (raise-clj :type "Resource has no close method"))))
 
 (install-var "miriclj.internal" "capture-output" #'captured-output)
+(install-var "miriclj.internal" "standard-input" :standard-input)
 (install-var "miriclj.internal" "standard-output" :standard-output)
+(install-var "miriclj.internal" "error-output" :error-output)
 (install-var "miriclj.internal" "close-resource" #'close-resource)
+
+;; LOAD uses the same guest filesystem, portable FASL validation and
+;; initialization order as Common Lisp. Resolve new Vars on subsequent forms.
+(install-var "miriclj" "load-library"
+  (lambda (&rest args)
+    (unless (= (length args) 1) (raise-clj :arity "load-library takes one filename"))
+    (let ((path (first args)))
+      (unless (and (stringp path) (plusp (length path)) (not (find (code-char 0) path)))
+        (raise-clj :argument "load-library expects a nonempty guest filename"))
+      (handler-case
+          (progn (load path) t)
+        (clj-error (condition) (error condition))
+        (error (condition) (raise-clj :io "Cannot load ~A: ~A" path condition))))))

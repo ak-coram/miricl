@@ -73,6 +73,7 @@
 (defvar *hir-location* nil)
 (defvar *hir-location-budget* 65536)
 (defvar *hir-transient-locations* nil)
+(defvar *hir-omit-entry-locations* nil)
 (defvar *hir-specials*)
 (defvar *hir-types* nil)
 (defvar *hir-inline-policy* nil)
@@ -131,7 +132,7 @@
 (defun make-hir-location (level language role kind source revision start end line column
                            name arity excerpt base expansion)
   (declare (optimize (safety 3)))
-  (when (and (member level '(1 2 3)) (plusp *hir-location-budget*))
+  (when (and (member level '(0 1 2 3)) (plusp *hir-location-budget*))
     (flet ((text (value limit)
                (and (stringp value) (<= (length value) limit) (coerce value 'simple-string)))
              (position-p (n) (typep n '(unsigned-byte 30))))
@@ -141,7 +142,7 @@
                           (text source 1024)))
              (revision (and source revision))
              ;; Only an explicit miriclj/debug region may supply text.
-             (excerpt (and source (or (= level 3) (and (= level 1) (not (eq language :clojure))))
+             (excerpt (and source (or (= level 3) (and (zerop level) (not (eq language :clojure))))
                            (position-p base) (<= base start)
                            (text excerpt 240)))
              (flags (+ level (if (eq language :clojure) 4 0)
@@ -179,21 +180,23 @@
 (defun hir-source-location (form &optional definition)
   ;; A one-use evaluation may carry its own sites through execution. A
   ;; closure escaping from it obeys its own lexical retention policy.
-  (when (and miricl-debugger::*origin* (plusp *hir-location-budget*)
-             (or (>= *hir-debug-level* 2)
-                 (and *hir-transient-locations* (null (hir-function-parent *hir-function*)))))
-    (let* ((origin miricl-debugger::*origin*) (source (svref origin 1))
-           (steps (svref origin 6)) (level (max 1 *hir-debug-level*))
-           (definition (or definition
-                           (and (not steps) (not (eq form source))
-                                (consp source) (member (first source) '(lambda defun)))))
-           ;; An enclosing form could span a nested declaration opting out
-           ;; of retention. Only copy text for known leaf expressions.
-           (leaf (and (= level 3) (not definition)
-                      (if steps
-                          (hir-leaf-expression-p (svref (car (last steps)) 1))
-                          (and (eq form source) (hir-leaf-expression-p form))))))
-      (miricl-debugger::%location origin level definition leaf))))
+  (let* ((root (null (hir-function-parent *hir-function*)))
+         (transient (and root *hir-transient-locations*)))
+    (when (and miricl-debugger::*origin* (plusp *hir-location-budget*)
+               (not (and root *hir-omit-entry-locations*))
+               (or transient (plusp *hir-debug-level*)))
+      (let* ((origin miricl-debugger::*origin*) (source (svref origin 1))
+             (steps (svref origin 6)) (level (if transient 0 *hir-debug-level*))
+             (definition (or definition
+                             (and (not steps) (not (eq form source))
+                                  (consp source) (member (first source) '(lambda defun)))))
+             ;; An enclosing form could span a nested declaration opting out
+             ;; of retention. Only copy text for known leaf expressions.
+             (leaf (and (= level 3) (not definition)
+                        (if steps
+                            (hir-leaf-expression-p (svref (car (last steps)) 1))
+                            (and (eq form source) (hir-leaf-expression-p form))))))
+        (miricl-debugger::%location origin level definition leaf)))))
 
 (defun adjacent-location-p (left right)
   ;; Repeated synthetic operands can have different construction identities
@@ -224,22 +227,8 @@
     (let* ((entries (cdr builder))
            ;; Derive the highest referenced marker from the final worker.
            ;; A rewrite can leave unused entries at the end of the builder.
-           (count (if live (1+ (position t live :from-end t)) (length entries)))
-           (saved (make-array count :initial-element nil))
-           (dictionary (or dictionary (make-hash-table :test 'equal)))
-           (temporary nil))
-      (dotimes (i count)
-        (let* ((entry (aref entries i))
-               (transient (and (plusp (length entry)) (integerp (svref entry 0))
-                               (= (logand 3 (svref entry 0)) 1))))
-          (when (or (null live) (svref live i))
-            (when (and transient (null temporary))
-              (setq temporary (make-array count :initial-element nil)))
-            (setf (svref (if transient temporary saved) i)
-                  (copy-location-entry entry transient dictionary)))))
-      (vector owner saved
-              (when temporary (compiler-primitive 57 nil temporary))
-              count))))
+           (count (if live (1+ (position t live :from-end t)) (length entries))))
+      (pack-location-map owner entries count live dictionary))))
 
 (defun hir-debug-origin (form variables functions targets)
   (unless (and *hir-debug-info-enabled* (= *hir-debug-level* 3))
@@ -1469,7 +1458,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                   (setq miricl-debugger::*origin*
                         (miricl-debugger::%origin expansion miricl-debugger::*origin*)))
                 (setq result (hir-single (hir-form (list 'setf expansion value-form) variables functions targets))))
-              (let ((miricl-debugger::*origin* parent))
+              (progn
+                (when (and miricl-debugger::*reference-observer*
+                           (let ((binding (cdr (assoc name variables))))
+                             (or (not binding) (hir-binding-special-p binding))))
+                  (funcall miricl-debugger::*reference-observer* :set name miricl-debugger::*origin*))
+                (setq miricl-debugger::*origin* parent)
                 (setq result (hir-write-variable name
                                (hir-single (hir-form value-form variables functions targets nil (cdr cell)))
                                variables)))))))
@@ -1926,9 +1920,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                             (hir-emit :debug-resume nil nil (list (hir-debug-site-parent site)) :debug)))))
                (defer
                  (lambda ()
-                   (when (>= *hir-debug-level* 2)
-                     (setf (hir-function-debug-level *hir-function*)
-                           (max *hir-debug-level* (hir-function-debug-level *hir-function*))))
+                   (when (> *hir-debug-level* (hir-function-debug-level *hir-function*))
+                     (setf (hir-function-debug-level *hir-function*) *hir-debug-level*))
                    (cond
                      ;; The file frontend marks resolved calls so subsequent
                      ;; macro definitions cannot re-expand already prepared code.
@@ -2077,9 +2070,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (let ((*hir-origin* (if (and *hir-debug-sites* (gethash *hir-origin* *hir-debug-sites*))
                           *hir-origin* form)))
     (hir-note-optimization-policy form)
-    (when (>= *hir-debug-level* 2)
-      (setf (hir-function-debug-level *hir-function*)
-            (max *hir-debug-level* (hir-function-debug-level *hir-function*))))
+    (when (> *hir-debug-level* (hir-function-debug-level *hir-function*))
+      (setf (hir-function-debug-level *hir-function*) *hir-debug-level*))
     (cond
       ((atom form) (hir-form form variables functions targets))
       (t
@@ -2692,8 +2684,8 @@ global definitions. Internal calls refer to this group's lexical definitions."
                  (let* ((entry (cddr origin))
                         (flags (and (plusp (length entry)) (svref entry 0)))
                         (level (and (integerp flags) (logand flags 3))))
-                   (copy-location-entry entry (eql level 1))
-                   (when (and (> level 1) (> level (hir-function-debug-level function)))
+                   (copy-location-entry entry (eql level 0))
+                   (when (> level (hir-function-debug-level function))
                      (compiler-input-fail "HIR source location" origin "exceeds function debug level"))
                    (setf (gethash origin locations) t)))))
            (let* ((opcode (hir-instruction-opcode object))

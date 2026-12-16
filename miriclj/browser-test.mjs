@@ -10,6 +10,8 @@ import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-brid
 import {examples} from './examples.mjs';
 
 const target = process.argv[2] ?? 'build/miriclj/site';
+const library = process.argv[3];
+const editor = library ? await import('./tests/nrepl/application.mjs') : null;
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'miriclj-chromium-'));
 const prefix = '/miricl/miriclj/', failedAssets = [], exceptions = [];
 let server, url = target;
@@ -132,6 +134,7 @@ try {
   await run('Page.navigate', {url});
   await until('document.querySelector("#evaluate")?.disabled === false');
   const startupMilliseconds = Math.round(performance.now() - start);
+  if (server) assert.equal(await js('document.querySelector("[data-miricl-status]") === null'), true);
   assert.equal(await js("document.querySelector('header .intro').textContent"), 'Miss learning how to think today!');
   const download = await js("document.querySelector('header a[download]').href");
   assert.equal(new URL(download).pathname, new URL('miriclj-repl.wasm', url).pathname);
@@ -312,11 +315,14 @@ try {
   if (server) for (const runtime of ['wasmtime', 'node']) {
     // Separate origins keep one worksheet's saved session out of the other.
     const http = testPorts.http + (runtime === 'node' ? 1 : 0);
-    const host = await startHost(runtime, path.resolve(target, 'miriclj-repl.wasm'), 'dev-server+repl-bridge', path.resolve(target), {http});
-    let terminal;
+    const root = editor ? await editor.editorDirectory(library, target) : path.resolve(target);
+    let terminal, host;
     try {
+      host = await startHost(runtime, path.resolve(root, 'miriclj-repl.wasm'), 'dev-server+repl-bridge',
+        root, editor ? {http, editor: [editor.editorPort]} : {http});
       await run('Page.navigate', {url: `http://127.0.0.1:${http}/index.html?dev=${testPorts.websocket}`});
       await until('document.querySelector("#evaluate")?.disabled === false');
+      await until('document.querySelector("[data-miricl-status=live]") && document.title.startsWith("●")');
       terminal = await connectTerminal();
       await waitFor(() => terminal.output.endsWith('user=> '), 'Clojure bridge prompt');
       assert.match(await terminal.send('(def n (atom 0)) (swap! n inc) (mapv', '... '), /1\r?\n/u);
@@ -330,7 +336,28 @@ try {
       await submit('(def labels ["ice" "fog"])');
       assert.match(await terminal.send('{:labels labels}', 'bridge-demo=> '), /\{:labels \["ice" "fog"\]\}/u);
       console.log(runtime + ' Clojure bridge passed shared Vars, namespace, multiline forms, printing and recovery.');
-    } finally {terminal?.socket.destroy(); await host.close();}
+      if (editor) {
+        async function reload() {
+          const before = terminal.output.length;
+          await run('Page.reload', {ignoreCache: true});
+          await waitFor(() => terminal.output.length > before && terminal.output.endsWith('user=> '),
+            'fresh worksheet prompt on the same plain socket', 60000);
+          // A saved worksheet opens as a transcript. Leave it unplayed so
+          // the fresh worker must have lost all old editor sessions and Vars.
+          await until('document.querySelector("#resume")?.disabled === false');
+          await until('document.querySelector("[data-miricl-status=live]")');
+        }
+        await editor.exercise({runtime: runtime + ' browser relay', host, plain: terminal, submit, reload});
+      }
+    } catch (error) {
+      if (host) console.error(runtime, host.output.slice(-1500), host.diagnostics.slice(-1500));
+      if (terminal) console.error(terminal.output.slice(-1500));
+      throw error;
+    } finally {
+      terminal?.socket.destroy();
+      await host?.close();
+      if (editor) await fs.rm(root, {recursive: true, force: true});
+    }
   }
   assert.deepEqual(failedAssets, []); assert.deepEqual(exceptions, []);
   console.log('Native worksheet, editable examples, live Vars, debugger recovery, session replay and mobile layout passed.');

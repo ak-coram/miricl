@@ -1,5 +1,6 @@
 // Basic behavior of the packaged real LEM command loop and Lisp Canvas frontend.
 // node lem/tests/browser.mjs [build/lem/site]
+import {testDebugger} from './debugger.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
@@ -388,9 +389,9 @@ try {
   await listener('(progn (write-string (concatenate (quote string) "browser-" "output")) (values 42))', ':ok', '(42)', 'browser-output');
   await listener('(in-package :cl-user) (error (concatenate (quote string) "browser-" "error"))', ':error', undefined, 'browser-error');
   await listener('(+ 40 2)', ':ok', '(42)');
-  await queue(`(lem:switch-to-buffer (lem:make-buffer "*browser-compile-check.lisp*" :temporary t))
+  await queue(`(lem:switch-to-buffer (lem:make-buffer "*browser-compile-check.lisp*"))
     (lem:change-buffer-mode (lem:current-buffer) 'lem-lisp-mode/internal::lisp-mode)
-    (lem:insert-string (lem:current-point) "(in-package :cl-user) (defun browser-compiled-check (x) (+ x 2))")
+    (lem:insert-string (lem:current-point) "(in-package :cl-user) (defun browser-compiled-check (x) \\"Sample function\\" (+ x 2)) (defun browser-tool-caller (x) (browser-compiled-check x))")
     (lem-lisp-mode/internal::lisp-compile-region (lem:buffer-start-point (lem:current-buffer))
                                                (lem:buffer-end-point (lem:current-buffer)))`);
   await wait(async () => await providerIdle() === 'T\n' && await lisp('(and (fboundp \'cl-user::browser-compiled-check) (= 42 (cl-user::browser-compiled-check 40)) t)') === 'T\n', 'Real compile-region did not compile, load and install its function');
@@ -398,6 +399,34 @@ try {
       (result (miricl-ide-services:result session (miricl-ide-services::session-next-id session))))
     (and (eq :compile-and-load (miricl-ide-services:request-operation result))
       (getf (miricl-ide-services:request-compilation result) :loaded) t))`), 'T\n');
+  stage='local-editor-tools';
+  await lisp(await fs.readFile(new URL('ide-tools.lisp', import.meta.url), 'utf8'));
+  // An unchanged recompile must not list the same call site twice.
+  await queue(`(lem-lisp-mode/internal::lisp-compile-region (lem:buffer-start-point (lem:current-buffer))
+                                                         (lem:buffer-end-point (lem:current-buffer)))`);
+  await wait(async () => await providerIdle() === 'T\n', 'Recompilation did not settle');
+  await queue('(check-editor-tools)');
+  assert.equal(await lisp('*tool-observation*'), '(1 1 T T)\n');
+  await queue('(check-stale-definition)');
+  assert.equal(await lisp('*tool-observation*'), 'T\n');
+  await queue('(lem-lisp-mode/inspector:lisp-inspect "(list 12345 6789)")');
+  await wait(async () => await providerIdle() === 'T\n' &&
+    await lisp('(let ((b (lem:get-buffer "*lisp-inspector*"))) (and b (search "12345" (lem:buffer-text b)) t))') === 'T\n',
+    'The inspector did not render the evaluated list');
+  await queue('(check-inspector-recovery)');
+  await wait(async () => await providerIdle() === 'T\n', 'Inspector navigation did not settle');
+  assert.equal(await lisp(`(and *tool-observation*
+    (not (search "6789" (lem:buffer-text (lem:get-buffer "*lisp-inspector*")))))`), 'T\n');
+  await key('l');
+  await wait(async () => await providerIdle() === 'T\n' &&
+    await lisp('(and (search "6789" (lem:buffer-text (lem:get-buffer "*lisp-inspector*"))) t)') === 'T\n',
+    'Inspector did not return to the original list');
+  await queue('(lem-lisp-mode/inspector:lisp-inspector-quit)');
+  await wait(async () => await providerIdle() === 'T\n', 'Inspector did not close');
+  observations.push({definitions:true,references:true,documentation:true,completion:true,inspector:true});
+  stage='local-debugger';
+  await testDebugger({lisp,queue,wait,key,providerIdle});
+  observations.push({liveDebugger:true});
   stage='local-lisp-diagnostics';
   await lisp(await fs.readFile(new URL('ide-navigation.lisp', import.meta.url), 'utf8'));
   await queue('(browser-compile-bad-region)');

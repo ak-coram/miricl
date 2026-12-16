@@ -743,7 +743,7 @@
         ;; Markers authenticate the actual callable, including a symbol
         ;; designator that has been rebound since the frame was entered.
         (if (global.get $backtrace-depth)
-          (then (if (i32.or (ref.test (ref $native-debug-function) (local.get $name))
+          (then (if (i32.or (i32.eqz (ref.is_null (call $native-location-code (local.get $name))))
                             (i32.eq (call $value-n (local.get $name)) (i32.const 2147483641)))
             (then (array.set $objects (global.get $backtrace-frames)
               (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))

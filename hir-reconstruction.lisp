@@ -57,7 +57,7 @@
              (locations (hir-code-location-map (svref d 6)))
              (origins (when locations
                         (map 'vector (lambda (entry) (when entry (list* 'hir-location f entry)))
-                             (svref locations 1))))
+                             (unpack-location-map locations t))))
              (vs (svref values fi)) (bs (svref blocks fi)) (next-group (svref d 1)))
         (dotimes (bi (length bs))
           (let* ((block (svref bs bi)) (code (svref (svref (svref d 5) bi) 2))
@@ -81,12 +81,7 @@
                   ;; A marker refers to the following instructions in this
                   ;; block. It is not a step or an operation in semantic HIR.
                   (when (eq opcode :location)
-                    (setq origin
-                      (when (plusp a)
-                        (or (svref origins (1- a))
-                            (let ((entry (location-entry locations a t)))
-                              (when entry
-                                (setf (svref origins (1- a)) (list* 'hir-location f entry))))))))
+                    (setq origin (when (plusp a) (svref origins (1- a)))))
                   (when (eq opcode :call-primary)
                     ;; Reconstruct ordinary semantic HIR. The shared native
                     ;; liveness pass can scalarize this pair again; consumers

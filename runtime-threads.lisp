@@ -17,7 +17,8 @@
                        $transfer-values $transfer-function $last-condition $undefined-name
                        $debug-frames $derived-type-environment $format-stream $format-list-stream
                        $format-list-state $source-labels $reader-stream $reader-readtable $warnings
-                       $diagnostic-event $diagnostic-warnings $diagnostic-expansion $diagnostic-eval)
+                       $diagnostic-event $diagnostic-warnings $diagnostic-expansion $diagnostic-eval
+                       $backtrace-locations)
           collect (list name '(ref null eq) '(ref.null eq)))
     (loop for name in '($error $unbound-symbol $backtrace-depth $backtrace-saved-depth
                        $debug-evaluating $debug-internal $debug-depth $cursor $limit $loop-expansion-slot $source-generic $source-end $source-position
@@ -65,7 +66,8 @@
     (local.get $id) (f64.const -1) (ref.null $digits)
     (local.get $function) (ref.null eq) (ref.null eq)
     (i32.const 0) ,(thread-context-constructor t) (i32.const 0) (i32.const 0)
-    (i32.const 0) (ref.null eq) (ref.null eq) (f64.const -1) (i32.const 0)))
+    (i32.const 0) (ref.null eq) (ref.null eq) (f64.const -1) (i32.const 0)
+    (i32.const 0) (i32.const 0)))
   #@(global.set $threads (call $cons (local.get $thread) (global.get $threads)))
   #@(local.get $thread))
 
@@ -308,6 +310,8 @@
     (if (result f64) (f64.lt (local.get $milliseconds) (f64.const 0)) (then (f64.const -1))
       (else (f64.add (call $host-service (i32.const 1) (f64.const 0)) (local.get $milliseconds)))))
   #@(call $thread-switch)
+  ;; A pending interrupt can park this same thread in a different wait.
+  #@(struct.set $green-thread $waiting-loopback (local.get $thread) (i32.const 0))
   ;; Internal critical sections allow delivery after a wait, before rechecking
   ;; its predicate. Explicit WITHOUT-INTERRUPTS scopes continue to defer it.
   #@(local.set $mask (global.get $thread-mask))
@@ -508,7 +512,8 @@
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq)))
     (field $state (mut i32)) (field $context (mut (ref null $thread-context)))
     (field $memory-offset (mut i32)) (field $capacity (mut i32)) (field $memory-bytes (mut i32))
-    (field $public (mut (ref null eq))) (field $interrupts (mut (ref null eq))) (field $deadline (mut f64)) (field $started (mut i32)))))
+    (field $public (mut (ref null eq))) (field $interrupts (mut (ref null eq))) (field $deadline (mut f64)) (field $started (mut i32))
+    (field $waiting-loopback (mut i32)) (field $waiting-events (mut i32)))))
   #@(type $thread-scratch-block (struct (field $offset i32) (field $capacity i32)
     (field $next (mut (ref null $thread-scratch-block)))))
   #@(global $thread-free-blocks (mut (ref null $thread-scratch-block)) (ref.null $thread-scratch-block))

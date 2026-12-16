@@ -9,6 +9,26 @@
              (unless (handler-case (progn (evaluate text) nil) (clj-error () t))
                (error "~A should signal a miriclj condition" text))))
     (evaluate "(def b (->Box 42)) (def holder b)")
+    (check "[(type 42) (type 3.14) (type 42N) (type 1/2) (type 1.25M)]"
+           "[java.lang.Long java.lang.Double clojure.lang.BigInt clojure.lang.Ratio java.math.BigDecimal]")
+    (check "(let [n 9223372036854775807] [(type n) (type (inc n))])"
+           "[java.lang.Long clojure.lang.BigInt]")
+    (check "[(type \"hello\") (type \\a) (type false) (type nil) (type :k) (type 'sym)]"
+           "[java.lang.String java.lang.Character java.lang.Boolean nil clojure.lang.Keyword clojure.lang.Symbol]")
+    (check "[(type (subs \"😀\" 0 1)) (type (first \"😀\"))]"
+           "[java.lang.String java.lang.Character]")
+    (check "[(type []) (class {}) (type #{}) (type (atom 1)) (type inc)]"
+           "[clojure.lang.PersistentVector clojure.lang.PersistentArrayMap clojure.lang.PersistentHashSet clojure.lang.Atom miriclj.Function]")
+    (check "[(type (hash-map :a 1)) (type (sorted-map)) (type (sorted-set))]"
+           "[clojure.lang.PersistentHashMap clojure.lang.PersistentTreeMap clojure.lang.PersistentTreeSet]")
+    (check "[(type (subvec [1 2] 1)) (type (find {:k 1} :k))]"
+           "[clojure.lang.APersistentVector$SubVector clojure.lang.MapEntry]")
+    (check "[(type '(1)) (type (lazy-seq (throw (ex-info \"forced\" {}))))]"
+           "[clojure.lang.PersistentList clojure.lang.LazySeq]")
+    (check "(let [v (with-meta [] {:type :coordinates})]
+              [(type v) (class v) (= (type 42) Long) (str String)])"
+           "[:coordinates clojure.lang.PersistentVector true \"java.lang.String\"]")
+    (check "[(type b) Box user.Labelled]" "[user.Box user.Box user.Labelled]")
     (check "(let [cmp (reify java.util.Comparator (compare [_ a b] (compare b a)))
                   s (sorted-set-by cmp 1 4 2)]
               [(instance? java.util.Comparator cmp) (vec s) (vec (sort cmp [1 2 4]))])"
@@ -58,6 +78,7 @@
               [(inspect-item a) (inspect-item b) (inspect-item (with-meta a {:copy true}))])"
            "[:a :b :a]")
     (evaluate "(defrecord Parcel [x])")
+    (check "[(type saved-parcel) Parcel saved-parcel]" "[user.Parcel user.Parcel #user.Parcel{:x nil}]")
     (check "[(instance? Parcel saved-parcel) (= saved-parcel (->Parcel nil)) (inspect-item saved-parcel)]"
            "[false false :new]")
     (evaluate "(defprotocol Probe :extend-via-metadata true (probe-value [x] [x k]))

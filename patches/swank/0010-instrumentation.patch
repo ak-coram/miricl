@@ -1,0 +1,211 @@
+From: miricl contributors
+Subject: [PATCH] Scope trace and profiling wrappers and bound trace history
+
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -2868,29 +2868,14 @@
+ 
+ ;;;; Tracing
+ 
+-;; Use eval for the sake of portability...
+-(defun tracedp (fspec)
+-  (member fspec (eval '(trace))))
+-
+ (defvar *after-toggle-trace-hook* nil
+   "Hook called whenever a SPEC is traced or untraced.
+ 
+ If non-nil, called with two arguments SPEC and TRACED-P." )
+ (defslimefun swank-toggle-trace (spec-string)
+   (let* ((spec (from-string spec-string))
+-         (retval (cond ((consp spec) ; handle complicated cases in the backend
+-                        (toggle-trace spec))
+-                       ((tracedp spec)
+-                        (eval `(untrace ,spec))
+-                        (format nil "~S is now untraced." spec))
+-                       (t
+-                        (eval `(trace ,spec))
+-                        (format nil "~S is now traced." spec))))
+-         (traced-p (let* ((tosearch "is now traced.")
+-                          (start (- (length retval)
+-                                    (length tosearch)))
+-                          (end (+ start (length tosearch))))
+-                     (search tosearch (subseq retval start end))))
++         (retval (toggle-trace spec))
++         (traced-p (wrapped-p spec 'swank/backend::ordinary-trace))
+          (hook-msg (when *after-toggle-trace-hook*
+                      (funcall *after-toggle-trace-hook*
+                               spec
+@@ -2900,7 +2885,7 @@
+         retval)))
+ 
+ (defslimefun untrace-all ()
+-  (untrace))
++  (swank/backend::end-tracing))
+ 
+ 
+ ;;;; Undefing
+@@ -2930,7 +2915,7 @@
+ ;;;; Profiling
+ 
+ (defun profiledp (fspec)
+-  (member fspec (profiled-functions)))
++  (member fspec (profiled-functions) :test #'equal))
+ 
+ (defslimefun toggle-profile-fdefinition (fname-string)
+   (let ((fname (from-string fname-string)))
+@@ -2944,7 +2929,7 @@
+ (defslimefun profile-by-substring (substring package)
+   (let ((count 0))
+     (flet ((maybe-profile (symbol)
+-             (when (and (fboundp symbol)
++             (when (and (miricl-editor::instrumentable-p symbol)
+                         (not (profiledp symbol))
+                         (search substring (symbol-name symbol) :test #'equalp))
+                (handler-case (progn
+--- a/contrib/swank-trace-dialog.lisp
++++ b/contrib/swank-trace-dialog.lisp
+@@ -36,12 +36,11 @@
+ 
+ ;;;; `trace-entry' model
+ ;;;;
+-(defvar *traces* (make-array 1000 :fill-pointer 0
+-                                  :adjustable t))
++(define-symbol-macro *traces* (swank/backend::instruments-traces (swank/backend::instrumentation)))
+ 
+ (defvar *trace-lock* (swank/backend:make-lock :name "swank-trace-dialog lock"))
+ 
+-(defvar *current-trace-by-thread* (make-hash-table))
++(define-symbol-macro *current-trace-by-thread* (swank/backend::instruments-active (swank/backend::instrumentation)))
+ 
+ (defclass trace-entry ()
+   ((id         :reader   id-of)
+@@ -60,13 +59,13 @@
+ 
+ (defmethod initialize-instance :after ((entry trace-entry) &rest initargs)
+   (declare (ignore initargs))
+-  (if (parent-of entry)
+-      (nconc (children-of (parent-of entry)) (list entry)))
+   (swank/backend:call-with-lock-held
+    *trace-lock*
+    #'(lambda ()
+-       (setf (slot-value entry 'id) (fill-pointer *traces*))
+-       (vector-push-extend entry *traces*))))
++       (setf (slot-value entry 'id) (miricl-editor::next-id))
++       (when (< (length *traces*) 512)
++         (when (parent-of entry) (push entry (children-of (parent-of entry))))
++         (vector-push-extend entry *traces*)))))
+ 
+ (defmethod print-object ((entry trace-entry) stream)
+   (print-unreadable-object (entry stream)
+@@ -75,8 +74,7 @@
+ (defun completed-p (trace) (not (eq (retlist-of trace) 'still-inside)))
+ 
+ (defun find-trace (id)
+-  (when (<= 0 id (1- (length *traces*)))
+-    (aref *traces* id)))
++  (find id *traces* :key #'id-of))
+ 
+ (defun find-trace-part (id part-id type)
+   (let* ((trace (find-trace id))
+@@ -95,16 +93,17 @@
+              collect (list i (swank::frame-to-string frame))))))
+ 
+ (defun current-trace ()
+-  (gethash (swank/backend:current-thread) *current-trace-by-thread*))
++  (gethash (miricl-threads:current-thread) *current-trace-by-thread*))
+ 
+ (defun (setf current-trace) (trace)
+-  (setf (gethash (swank/backend:current-thread) *current-trace-by-thread*)
+-        trace))
++  (let ((thread (miricl-threads:current-thread)))
++    (if trace (setf (gethash thread *current-trace-by-thread*) trace)
++        (remhash thread *current-trace-by-thread*))))
+ 
+ 
+ ;;;; Control of traced specs
+ ;;;
+-(defvar *traced-specs* '())
++(define-symbol-macro *traced-specs* (mapcar #'car (swank/backend::subscriptions 'trace-dialog)))
+ 
+ (defslimefun dialog-trace (spec)
+   (flet ((before-hook (args)
+@@ -127,12 +126,10 @@
+     (swank/backend:wrap spec 'trace-dialog
+                         :before #'before-hook
+                         :after #'after-hook)
+-    (pushnew spec *traced-specs*)
+     (format nil "~a is now traced for trace dialog" spec)))
+ 
+ (defslimefun dialog-untrace (spec)
+   (swank/backend:unwrap spec 'trace-dialog)
+-  (setq *traced-specs* (remove spec *traced-specs* :test #'equal))
+   (format nil "~a is now untraced for trace dialog" spec))
+ 
+ (defslimefun dialog-toggle-trace (spec)
+@@ -144,7 +141,7 @@
+   (find spec *traced-specs* :test #'equal))
+ 
+ (defslimefun dialog-untrace-all ()
+-  (untrace)
++  (swank/backend::end-tracing)
+   (mapcar #'dialog-untrace *traced-specs*))
+ 
+ (defparameter *dialog-trace-follows-trace* nil)
+@@ -173,11 +170,11 @@
+ 
+ ;;;; Reporting to emacs
+ ;;;
+-(defparameter *visitor-idx* 0)
++(define-symbol-macro *visitor-idx* (swank/backend::instruments-cursor (swank/backend::instrumentation)))
+ 
+-(defparameter *visitor-key* nil)
++(define-symbol-macro *visitor-key* (swank/backend::instruments-visitor (swank/backend::instrumentation)))
+ 
+-(defvar *unfinished-traces* '())
++(define-symbol-macro *unfinished-traces* (swank/backend::instruments-unfinished (swank/backend::instrumentation)))
+ 
+ (defun describe-trace-for-emacs (trace)
+   `(,(id-of trace)
+@@ -185,14 +182,14 @@
+     ,(spec-of trace)
+     ,(loop for arg in (args-of trace)
+            for i from 0
+-           collect (list i (swank::to-line arg)))
++           collect (list i (swank::inspector-part-text arg)))
+     ,(loop for retval in (swank::ensure-list (retlist-of trace))
+            for i from 0
+-           collect (list i (swank::to-line retval)))))
++           collect (list i (swank::inspector-part-text retval)))))
+ 
+ (defslimefun report-partial-tree (key)
+   (unless (equal key *visitor-key*)
+-    (setq *visitor-idx* 0
++    (setf *visitor-idx* 0 *unfinished-traces* nil
+           *visitor-key* key))
+   (let* ((recently-finished
+            (loop with i = 0
+@@ -202,7 +199,7 @@
+                    collect trace
+                    and do
+                      (incf i)
+-                     (setq *unfinished-traces*
++                     (setf *unfinished-traces*
+                            (remove trace *unfinished-traces*))))
+          (new (loop for i
+                       from (length recently-finished)
+@@ -239,12 +236,13 @@
+   (length *traces*))
+ 
+ (defslimefun clear-trace-tree ()
+-  (setf *current-trace-by-thread* (clrhash *current-trace-by-thread*)
++  (clrhash *current-trace-by-thread*)
++  (setf *visitor-idx* 0
+         *visitor-key* nil
+         *unfinished-traces* nil)
+   (swank/backend:call-with-lock-held
+    *trace-lock*
+-   #'(lambda () (setf (fill-pointer *traces*) 0)))
++   #'(lambda () (setf *traces* (make-array 16 :adjustable t :fill-pointer 0))))
+   nil)
+ 
+ (defslimefun inspect-trace-part (trace-id part-id type)

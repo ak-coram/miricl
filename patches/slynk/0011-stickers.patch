@@ -1,0 +1,168 @@
+From: miricl contributors
+Subject: [PATCH] Keep bounded sticker recordings with the compiling client
+
+--- a/contrib/slynk-stickers.lisp
++++ b/contrib/slynk-stickers.lisp
+@@ -16,18 +16,27 @@
+            #:*break-on-stickers*))
+ (in-package :slynk-stickers)
+ 
+-(defvar *next-recording-id* 0)
++(defvar *recording-owner* nil)
++
++(defun recording-owner ()
++  (or *recording-owner* (slynk-backend::instrumentation)))
++
++(define-symbol-macro *stickers* (slynk-backend::instruments-stickers (recording-owner)))
++(define-symbol-macro *recordings* (slynk-backend::instruments-recordings (recording-owner)))
++(define-symbol-macro *visitor* (slynk-backend::instruments-playhead (recording-owner)))
+ 
+ (defclass recording ()
+-  ((id :initform (incf *next-recording-id*) :accessor id-of)
++  ((id :initform (miricl-editor::next-id) :accessor id-of)
+    (ctime :initform (common-lisp:get-universal-time) :accessor ctime-of)
+    (sticker :initform (error "required") :initarg :sticker :accessor sticker-of)
+    (values :initform (error "required") :initarg :values :accessor values-of)
+    (condition :initarg :condition :accessor condition-of)))
+ 
+ (defmethod initialize-instance :after ((x recording) &key sticker)
+-  (push x (recordings-of sticker))
+-  (vector-push-extend x *recordings*))
++  (miricl-threads:without-interrupts
++    (when (>= (length *recordings*) 512) (forget nil 256))
++    (push x (recordings-of sticker))
++    (vector-push-extend x *recordings*)))
+ 
+ (defun recording-description-string (recording
+                                      &optional stream print-first-value)
+@@ -66,13 +75,6 @@
+     t))
+ 
+ 
+-;; FIXME: This won't work for multiple connected SLY clients. A
+-;; channel, or some connection specific structure, is needed for that.
+-;;
+-(defvar *stickers* (make-hash-table))
+-(defvar *recordings* (make-array 0 :fill-pointer 0 :adjustable t))
+-(defvar *visitor* nil)
+-
+ (defslyfun compile-for-stickers (new-stickers
+                                  dead-stickers
+                                  instrumented-string
+@@ -100,6 +102,9 @@
+   ;; Dead stickers are unconditionally removed from *stickers*
+   ;;
+   (kill-stickers dead-stickers)
++  (when (> (+ (hash-table-count *stickers*)
++              (count-if-not (lambda (id) (gethash id *stickers*)) new-stickers)) 512)
++    (error "Remove old stickers before installing more."))
+   (let ((probe
+           (handler-case
+               (compile-string-for-emacs instrumented-string
+@@ -155,7 +160,9 @@
+ 
+ (defslyfun toggle-break-on-stickers ()
+   "Toggle the value of *BREAK-ON-STICKERS*"
+-  (setq *break-on-stickers* (not *break-on-stickers*)))
++  (let ((state (recording-owner)))
++    (setf (slynk-backend::instruments-breaks state)
++          (not (slynk-backend::instruments-breaks state)))))
+ 
+ (defun invoke-debugger-for-sticker (sticker condition)
+   (restart-case
+@@ -185,12 +192,16 @@
+                 (member when *break-on-stickers*)))
+        (not (member when (ignore-spec-of sticker)))))
+ 
+-(defun call-with-sticker-recording (id fn)
+-  (let* ((sticker (gethash id *stickers*))
++(defun call-with-sticker-recording (token id fn)
++  (let* ((*recording-owner* (slynk-backend::sticker-session token))
++         (sticker (and *recording-owner* (gethash id *stickers*)))
++         (*break-on-stickers* (or *break-on-stickers*
++                                  (and sticker (slynk-backend::instruments-breaks *recording-owner*))))
+          (mark (gensym))
+          (retval mark)
+          (last-condition)
+          (recording))
++    (unless sticker (return-from call-with-sticker-recording (funcall fn)))
+     (handler-bind ((condition (lambda (condition)
+                                 (setq last-condition condition))))
+       ;; Maybe break before
+@@ -206,7 +217,7 @@
+       ;; Run actual code under the sticker
+       ;;
+       (unwind-protect
+-           (values-list (setq retval (multiple-value-list (funcall fn))))
++           (values-list (setq retval (multiple-value-list (let ((*recording-owner* nil)) (funcall fn)))))
+         (when sticker
+           ;; Always make a recording...
+           ;;
+@@ -231,7 +242,8 @@
+                                   sticker recording)))))))))))
+ 
+ (defmacro record (id &rest body)
+-  `(call-with-sticker-recording ,id (lambda () ,@body)))
++  `(call-with-sticker-recording ,(slynk-backend::instruments-token (recording-owner))
++                                ,id (lambda () ,@body)))
+ 
+ (define-setf-expander record (x &environment env)
+   (declare (ignore x env))
+@@ -244,6 +256,8 @@
+ Start searching from position FROM, an index in *RECORDINGS* which is
+ successively increased by INCREMENT before using that to index
+ *RECORDINGS*."
++  (check-type increment integer)
++  (when (zerop increment) (setf from (max -1 (1- from)) increment 1))
+   (loop for starting-position in `(,from ,(if (plusp increment)
+                                               -1
+                                               (length *recordings*)))
+@@ -273,7 +287,7 @@
+    (ctime-of recording)
+    (and (listp (values-of recording))
+         (loop for value in (values-of recording)
+-              collect (slynk-api:present-for-emacs value)))
++              collect (slynk::inspector-part-text value)))
+    (exited-non-locally-p recording)))
+ 
+ (defun describe-sticker-for-emacs (sticker &optional recording)
+@@ -358,27 +372,21 @@
+   "Forget HOWMANY sticker recordings.
+ Return number of remaining recordings"
+   (kill-stickers dead-stickers)
+-  (maphash (lambda (id sticker)
+-             (declare (ignore id))
+-             (setf (recordings-of sticker) nil))
+-           *stickers*)
+-  (cond ((null howmany)
+-         (setf *recordings* (make-array 0 :fill-pointer 0 :adjustable t)))
+-        (t
+-         (check-type howmany number)
+-         (let ((remaining (- (length *recordings*)
+-                             howmany)))
+-           (assert (not (minusp remaining)))
+-           (setf *recordings*
+-                 (make-array remaining
+-                             :adjustable t
+-                             :fill-pointer t
+-                             :initial-contents (subseq *recordings*
+-                                                       howmany))))))
+-  (length *recordings*))
++  (let ((count (or howmany (length *recordings*))))
++    (unless (and (integerp count) (<= 0 count (length *recordings*)))
++      (error "Invalid number of sticker recordings ~S." count))
++    (loop for record across *recordings* do (setf (recordings-of (sticker-of record)) nil))
++    (let ((keep (subseq *recordings* count)))
++      (setf *visitor* nil
++            *recordings* (make-array (length keep) :adjustable t :fill-pointer t
++                                                   :initial-contents keep))
++      (loop for record across keep do (push record (recordings-of (sticker-of record))))
++      (length keep))))
++
+ 
+ (defslyfun find-recording-or-lose (recording-id vindex)
+   (let ((recording (find recording-id *recordings* :key #'id-of)))
++    (unless recording (error "Sticker recording ~S is unknown or expired." recording-id))
+     (if vindex
+         (elt (values-of recording) vindex)
+         (values-list (values-of recording)))))

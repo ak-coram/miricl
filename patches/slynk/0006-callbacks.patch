@@ -1,0 +1,75 @@
+From: miricl contributors
+Subject: [PATCH] Dispatch nested editor requests and bound response traversal
+
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -1206,11 +1206,8 @@
+   (spawn (lambda ()
+            (with-bindings *default-worker-thread-bindings*
+              (with-top-level-restart (connection nil)
+-               (let ((thread (current-thread)))
+-                 (unwind-protect
+-                      (apply #'eval-for-emacs
+-                             (cdr (wait-for-event `(:emacs-rex . _))))
+-                   (remove-active-thread connection thread))))))
++               (apply #'eval-for-emacs
++                      (cdr (wait-for-event `(:emacs-rex . _)))))))
+          :name "slynk-worker"))
+ 
+ (defun add-active-thread (connection thread)
+@@ -1241,7 +1238,7 @@
+                      (format nil "Thread not found: ~s" thread-id))
+                (current-socket-io))))))
+     ((:return thread &rest args)
+-     (declare (ignore thread))
++     (remove-active-thread connection thread)
+      (encode-message `(:return ,@args) (current-socket-io)))
+     ((:emacs-interrupt thread-id)
+      (interrupt-worker-thread connection thread-id))
+@@ -1339,7 +1336,7 @@
+     (let ((c *emacs-connection*))
+       (etypecase c
+         (multithreaded-connection
+-         (receive-if (lambda (e) (event-match-p e pattern)) timeout))
++         (receive-editor-event pattern timeout))
+         (singlethreaded-connection
+          (wait-for-event/event-loop c pattern timeout))))))
+ 
+@@ -1619,7 +1616,7 @@
+                             :version ,(lisp-implementation-version)
+                             :program ,(lisp-implementation-program))
+       :machine (:instance ,(machine-instance)
+-               :type ,(machine-type)
++               :type ,(or (machine-type) "WebAssembly")
+                :version ,(machine-version))
+       :features ,(features-for-emacs)
+       :modules ,*bundled-modules*
+--- a/slynk/slynk-rpc.lisp
++++ b/slynk/slynk-rpc.lisp
+@@ -160,17 +160,6 @@
+   (loop for c across (format nil "~6,'0x" length)
+         do (write-byte (char-code c) stream)))
+ 
+-(defun switch-to-double-floats (x)
+-  (typecase x
+-    (double-float x)
+-    (float (coerce x 'double-float))
+-    (null x)
+-    (list (loop for (x . cdr) on x
+-                collect (switch-to-double-floats x) into result
+-                until (atom cdr)
+-                finally (return (append result (switch-to-double-floats cdr)))))
+-    (t x)))
+-
+ (defun prin1-to-string-for-emacs (object package)
+   (with-standard-io-syntax
+     (let ((*print-case* :downcase)
+@@ -179,7 +168,7 @@
+           (*package* package)
+           ;; Emacs has only double floats.
+           (*read-default-float-format* 'double-float))
+-      (prin1-to-string (switch-to-double-floats object)))))
++      (prin1-to-string (miricl-editor:wire-form object)))))
+ 
+ 
+ #| TEST/DEMO:

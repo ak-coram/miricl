@@ -131,7 +131,12 @@
   (change-watch ref key callback nil))
 (defcore "remove-watch" (2 2) (ref key) (change-watch ref key nil t))
 
-(defun publish-var-root (var value &optional (macro nil supplied))
+(defun install-definition-metadata (var meta)
+  (setf (reference-state-meta (clj-var-state var)) meta
+        (clj-var-inline-arities var) nil
+        (clj-var-dynamic-p var) (and meta (truthy-p (value-get meta (keyword-value "dynamic"))))))
+
+(defun publish-var-root (var value &optional (macro nil supplied) (meta nil defining))
   ;; The caller holds this Var's recursive lock. A validator or watch may
   ;; redefine the same Var synchronously, as with Clojure's Var.bindRoot.
   (let ((state (clj-var-state var)))
@@ -139,6 +144,9 @@
     (let ((old (clj-var-root var)))
       (setf (clj-var-root var) value)
       (when supplied (setf (clj-var-macro-p var) macro))
+      ;; Publish the source and signature with this root before notifying
+      ;; watches. A watch can install a newer definition on the same Var.
+      (when defining (install-definition-metadata var meta))
       (notify-watches (reference-state-watches state) var old value)
       value)))
 
@@ -154,10 +162,8 @@
 (defun define-var (qualified meta &optional (value nil supplied) macro)
   (let* ((var (intern-var qualified)) (state (clj-var-state var)))
     (with-reference-lock (state)
-      (when supplied (publish-var-root var value macro))
-      (setf (reference-state-meta state) meta
-            (clj-var-inline-arities var) nil
-            (clj-var-dynamic-p var) (and meta (truthy-p (value-get meta (keyword-value "dynamic"))))))
+      (if supplied (publish-var-root var value macro meta)
+          (install-definition-metadata var meta)))
     var))
 
 (defcore-forward "volatile!" (1 1) make-volatile)

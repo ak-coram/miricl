@@ -1,6 +1,7 @@
 import {config, examples} from './examples.mjs';
 import {createReplDebugger} from './repl-debugger.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
+import {worksheetDevelopment} from './repl-development.mjs';
 
 const namespace = document.getElementById('namespace');
 config.diagnosticUI = diagnosticUI;
@@ -23,20 +24,13 @@ document.getElementById('debug-expression').onkeydown = event => {
 config.createWorker = () => {
   namespace.textContent = '…';
   const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'});
+  const development = worksheetDevelopment(worker);
   worker.addEventListener('message', ({data}) => {
     if (data.namespace !== undefined) namespace.textContent = data.namespace;
   });
   const post = worker.postMessage.bind(worker);
   worker.postMessage = data => {
-    if (data.type === 'start') {
-      const port = new URLSearchParams(location.search).get('dev');
-      if (port !== null && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-        const websocketPort = port || '4006';
-        if (!/^\d{1,5}$/u.test(websocketPort) || Number(websocketPort) < 1 || Number(websocketPort) > 65535)
-          throw new Error('Expected a local WebSocket port for dev.');
-        return post({...data, development: {url: `ws://127.0.0.1:${websocketPort}/repl`}});
-      }
-    }
+    if (data.type === 'start') return post({...data, development});
     // Recorded evaluations take precedence over a requested session mode.
     const mode = new URLSearchParams(location.search).get('mode');
     post(data.type === 'evaluate' && !data.mode && config.modes.includes(mode) ? {...data, mode} : data);

@@ -10,6 +10,13 @@
 (defun language-class-p (value)
   (or (builtin-class-entry value) (protocol-interface-p value) (typep value 'class)))
 
+(defun language-class-name (value)
+  (let ((entry (builtin-class-entry value)))
+    (cond (entry (or (second entry) (first entry)))
+          ((protocol-interface-p value) (protocol-interface-name value))
+          ((gethash value *concrete-types*)
+           (generated-class-name (symbol-name (class-name value)))))))
+
 (defun language-class (value)
   (cond ((clj-nil-p value) nil)
         ((clj-object-p value) :object-class)

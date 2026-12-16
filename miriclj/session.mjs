@@ -35,7 +35,7 @@
     });
     const vm = await instantiate(image, {...options, onDebugger, imports: {...imports, miriclj}});
     const evaluate = source => vm.evaluateAsync(source, {eof: true});
-    async function submit(text, wrapper, terminal = false) {
+    async function submit(text, wrapper, terminal = false, enqueue) {
       // CL history stores the wrapper. Pass the original input once through
       // this instance's adapter, so a saved image cannot retain it there.
       if (busy) throw new Error('An evaluation is already in progress.');
@@ -44,7 +44,7 @@
       pendingInput = text;
       value = lastStop = undefined;
       try {
-        const result = await evaluate(wrapper);
+        const result = await (enqueue ? enqueue(wrapper, {eof: true}) : evaluate(wrapper));
         if (terminal) return result;
         const aborted = value === undefined;
         return {...result, ...(aborted && lastStop), value, namespace, aborted};
@@ -84,8 +84,8 @@
       };
       vm.terminal = {
         start: () => submit('', '(miriclj::submit-repl-line :start)', true),
-        readLine: (line, first = false) => submit(line, first ? '(miriclj::submit-repl-line :first)' :
-          '(miriclj::submit-repl-line :line)', true),
+        readLine: (line, first = false, enqueue) => submit(line, first ? '(miriclj::submit-repl-line :first)' :
+          '(miriclj::submit-repl-line :line)', true, enqueue),
         end: () => submit('', '(miriclj::submit-repl-line :end)', true)
       };
       if (dev) await vm.connectDevelopment({...dev, readLine: vm.terminal.readLine});

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {openNodeSession} from '../node.mjs';
-import {checkLocations, checkRetainedText, definitions} from './locations.mjs';
+import {checkLocations, checkOmitted, checkRetainedText, definitions} from './locations.mjs';
 
 const site = process.env.MIRICLJ_TEST_SITE;
 const fixture = file => fs.readFile(new URL(file, import.meta.url), 'utf8');
@@ -62,17 +62,23 @@ try {
       bundles.push({mode, kind, expected, bytes: await compiler.vm.readFile(`/batch-${kind}.wasm`)});
     }
   }
+  compiler.vm.mountFile('/quiet.clj', await fixture('locations-quiet.clj'));
+  await compiler.vm.evaluateAsync("(proclaim '(optimize (debug 0)))");
+  await compiler.vm.evaluateAsync('(miriclj:compile-library "/quiet.clj" "/quiet-hir.wasm" :native "/quiet-native.wasm")');
+  for (const kind of ['hir', 'native'])
+    bundles.push({kind, quiet: true, bytes: await compiler.vm.readFile(`/quiet-${kind}.wasm`)});
 } finally {compiler.close();}
 
-for (const {mode, kind, expected, bytes} of bundles) {
+for (const {mode, kind, expected, bytes, quiet} of bundles) {
   const consumer = await openNodeSession({site});
   try {
     consumer.vm.mountFile('/batch.wasm', bytes);
     await consumer.vm.evaluateAsync('(load "/batch.wasm")');
-    if (expected) assert.equal((await consumer.evaluate(check, {mode: kind})).value, expected, `${kind} ${mode || 'default'}`);
+    if (quiet) await checkOmitted(consumer.evaluate, kind, 'saved.quiet', '/quiet.clj');
+    else if (expected) assert.equal((await consumer.evaluate(check, {mode: kind})).value, expected, `${kind} ${mode || 'default'}`);
     else {
       checkRetainedText(consumer.vm);
-      await checkLocations(consumer.evaluate, kind, 'saved.locations', '/locations.clj', true);
+      await checkLocations(consumer.evaluate, kind, 'saved.locations', '/locations.clj');
     }
   } finally {consumer.close();}
 }

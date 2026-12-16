@@ -118,13 +118,14 @@
           blocks)))))
 
 (defvar *hir-request-key* nil)
+(defvar *location-dictionary* nil)
 
 ;; A site is data, never a form to print or evaluate. A flat, bounded vector
 ;; can be saved on a trace without keeping the owner, code or lexical scope.
-;; The low bits are the local DEBUG quality (1 is transient), followed by
+;; The low bits are the retained DEBUG quality (zero is transient), followed by
 ;; language, definition and role. Ancestry is a short outer-to-inner sequence
 ;; of names. No parent pointers, symbol lookups or printer calls are needed.
-(defun copy-location-entry (entry &optional transient dictionary (request t))
+(defun copy-location-entry (entry &optional transient dictionary)
   (declare (optimize (safety 3)))
   (unless (and (simple-vector-p entry) (<= 12 (length entry) 13))
     (hir-code-error entry "invalid source location record"))
@@ -147,8 +148,8 @@
                (map 'vector (lambda (name)
                               (or (text name 128) (hir-code-error name "missing source operator")))
                     names)))
-      (unless (and (typep flags '(integer 1 95))
-                   (if transient (= (logand flags 3) 1) (>= (logand flags 3) 2))
+      (unless (and (typep flags '(integer 0 95))
+                   (if transient (zerop (logand flags 3)) (plusp (logand flags 3)))
                    (or (= (length copy) 12) (not (logbitp 2 flags))
                        (and (simple-vector-p (svref copy 12))
                             (zerop (length (svref copy 12)))))
@@ -170,17 +171,253 @@
             (svref copy 9) (text (svref copy 9) 256)
             (svref copy 10) (text (svref copy 10) 32)
             (svref copy 11) (when expansion (operators expansion)))
-      (cond ((= (length copy) 12) copy)
-            ((logbitp 2 flags) (if request copy (subseq copy 0 12)))
-            (t (setf (svref copy 12) (operators (svref copy 12))) copy)))))
+      (when (and (= (length copy) 13) (not (logbitp 2 flags)))
+        (setf (svref copy 12) (operators (svref copy 12))))
+      copy)))
+
+;; One immutable dictionary of source descriptions per unit. A function
+;; indexes just its own subset. The low two bits of each unsigned LEB tag
+;; select explicit zigzag deltas (0), an exact same-line position (1), or
+;; a start residual with a line increment of one or two (2, 3). Width
+;; and column are absolute. Only sites with source update the predictor.
+;; Every run of 32 sites starts with an explicit position at its first source.
+;; A three-byte offset to each additional run bounds random lookup without
+;; charging short functions a directory. Zero denotes an unmarked site.
+(defun location-description (site dictionary)
+  (let* ((expansion (svref site 11))
+         (inline (and (= (length site) 13) (not (logbitp 2 (svref site 0))) (svref site 12)))
+         (full (or expansion inline (svref site 7) (svref site 9) (svref site 10)))
+         (key (list* (svref site 0) (svref site 1) (svref site 2)
+                (when full (list (svref site 7) (svref site 8) (svref site 9) (svref site 10)
+                                 (coerce expansion 'list) (coerce inline 'list))))))
+    (or (gethash key dictionary)
+        (setf (gethash key dictionary)
+              (if full
+                  (vector (svref site 0) (svref site 1) (svref site 2)
+                          (svref site 7) (svref site 8) (svref site 9) (svref site 10)
+                          expansion inline)
+                  (vector (svref site 0) (svref site 1) (svref site 2)))))))
+
+(defun expand-location (description start end line column &optional request)
+  (let* ((full (= (length description) 9))
+         (last (or request (and full (svref description 8))))
+         (site (make-array (if last 13 12) :initial-element nil)))
+    (replace site description :end2 3)
+    (when (svref description 1)
+      (setf (svref site 3) start (svref site 4) end (svref site 5) line (svref site 6) column))
+    (when full (replace site description :start1 7 :start2 3 :end2 8))
+    (when last (setf (svref site 12) last))
+    site))
+
+(defun predict-location-start (start lines columns)
+  ;; Estimate the number of characters skipped across lines. Both endpoints
+  ;; must fit 30 bits for the signed residual to fit a 31-bit zigzag word.
+  (let ((estimate (+ start (* 40 lines) columns)))
+    (if (typep estimate '(unsigned-byte 30)) estimate start)))
+
+(defun pack-location-map (owner entries count live dictionary)
+  (declare (optimize (safety 3)))
+  (let* ((dictionary (or dictionary *location-dictionary* (make-hash-table :test 'equal)))
+         (ids (make-hash-table :test 'eq))
+         (descriptions (make-array 4 :adjustable t :fill-pointer 0))
+         (header (* 3 (ash (1- count) -5)))
+         (bytes (make-array (+ header (* count 5)) :element-type 'character
+                            :adjustable t :fill-pointer header))
+         (start 0) (line 0) (column 0) (temporary nil))
+    (labels ((word (number)
+               (loop
+                 (vector-push-extend (code-char (logior (logand number 127) (if (> number 127) 128 0))) bytes)
+                 (setq number (ash number -7)) (when (zerop number) (return))))
+             (delta (value) (word (if (minusp value) (1- (* -2 value)) (* 2 value)))))
+      (dotimes (i count)
+        (when (and (plusp i) (zerop (logand i 31)))
+          (let ((at (* 3 (1- (ash i -5)))))
+            (dotimes (b 3)
+              (setf (char bytes (+ at b)) (code-char (ldb (byte 8 (* 8 b)) (length bytes))))))
+          (setq start 0 line 0 column 0))
+        (let* ((site (and (or (not live) (svref live i)) (aref entries i)))
+               (transient (and site (zerop (logand 3 (svref site 0)))))
+               (entry (and site (copy-location-entry site transient dictionary)))
+               (request (and entry (= (length entry) 13) (logbitp 2 (svref entry 0)) (svref entry 12))))
+          ;; Neither the source of a one-shot expression nor Clojure's
+          ;; current-request identity is reachable from the code or image.
+          (when (or transient request)
+            (unless temporary (setq temporary (make-array count :initial-element nil)))
+            (setf (svref temporary i) (if transient entry request)))
+          (if (or (null entry) transient)
+              (word 0)
+              (let* ((description (location-description entry dictionary))
+                     (id (or (gethash description ids)
+                             (setf (gethash description ids)
+                                   (1+ (vector-push-extend description descriptions)))))
+                     (source (svref entry 1))
+                     (lines (and source (- (svref entry 5) line)))
+                     (columns (and source (- (svref entry 6) column)))
+                     (mode (cond ((or (not source) (zerop line)) 0)
+                                 ((and (zerop lines) (= (- (svref entry 3) start) columns)) 1)
+                                 ((<= 1 lines 2) (1+ lines))
+                                 (t 0))))
+                (word (+ (* 4 id) mode))
+                (when source
+                  (unless (= mode 1)
+                    (delta (- (svref entry 3) (predict-location-start start lines columns)))
+                    (when (zerop mode) (delta lines)))
+                  (word (- (svref entry 4) (svref entry 3)))
+                  (word (svref entry 6))
+                  (setq start (svref entry 3) line (svref entry 5) column (svref entry 6)))))))
+      (let ((map (vector owner (coerce bytes 'simple-string) (coerce descriptions 'simple-vector) count)))
+        (when temporary (compiler-primitive 57 map temporary))
+        map))))
+
+(defun decode-location-map (map destination temporary)
+  ;; NIL validates a whole stream, a vector requests all sites for HIR
+  ;; reconstruction, and a one-based index decodes at most a single run.
+  (declare (optimize (safety 3)))
+  (let* ((bytes (svref map 1)) (descriptions (svref map 2)) (count (svref map 3))
+         (single (integerp destination))
+         (first (if single (logandc2 (1- destination) 31) 0))
+         (header (* 3 (ash (1- count) -5)))
+         (pc header) (start 0) (line 0) (column 0))
+    (labels ((invalid () (hir-code-error map "invalid packed source location"))
+             (octet (i)
+               (unless (< i (length bytes)) (invalid))
+               (let ((n (char-code (char bytes i)))) (when (> n 255) (invalid)) n))
+             (word ()
+               (loop with n = 0 for shift from 0 to 28 by 7 for b = (octet pc) do
+                 (incf pc)
+                 (when (or (and (= shift 28) (>= b 8)) (and (plusp shift) (zerop b))) (invalid))
+                 (setq n (logior n (ash (logand b 127) shift)))
+                 (when (< b 128) (return n))
+                 finally (invalid)))
+             (delta ()
+               (let ((n (word))) (if (oddp n) (lognot (ash n -1)) (ash n -1)))))
+      (loop for i from first below (if single destination count) do
+        (when (and (plusp i) (zerop (logand i 31)))
+          (let* ((at (* 3 (1- (ash i -5))))
+                 (offset (+ (octet at) (ash (octet (1+ at)) 8) (ash (octet (+ at 2)) 16))))
+            (unless (or single (= pc offset)) (invalid))
+            (setq pc offset start 0 line 0 column 0)))
+        (let* ((tag (word)) (id (ash tag -2)) (mode (logand tag 3))
+               (description (and (plusp id) (if (<= id (length descriptions))
+                                                (svref descriptions (1- id)) (invalid))))
+               (source (and description (svref description 1)))
+               (end nil))
+          (when (and (plusp mode) (or (not source) (zerop line))) (invalid))
+          (when source
+            (let* ((residual (unless (= mode 1) (delta)))
+                   (lines (if (zerop mode) (delta) (1- mode)))
+                   (width (word)) (next (word)) (columns (- next column)))
+              (setq start (if residual (+ (predict-location-start start lines columns) residual)
+                              (+ start columns)))
+              (incf line lines)
+              (setq end (+ start width) column next))
+            (unless (and (<= 0 start end 1073741823) (<= 1 line 1073741823) (<= 1 column 1073741823)
+                         (or (= (length description) 3) (not (svref description 3))
+                             (<= (svref description 4) start
+                                 (+ (svref description 4) (length (svref description 3))))))
+              (invalid)))
+          (when (and (or destination temporary) (or (not single) (= i (1- destination))))
+            (let ((extra (and temporary (svref temporary i))))
+              ;; Only a retained Clojure site can carry a request token.
+              ;; A complete temporary location needs an empty stream slot.
+              (when (and extra
+                         (not (and (simple-vector-p extra)
+                                   (if description
+                                       (and (logbitp 2 (svref description 0)) (zerop (length extra)))
+                                       (<= 12 (length extra) 13)))))
+                (invalid))
+              (when destination
+                (let ((site (if description (expand-location description start end line column extra) extra)))
+                  (if single (return-from decode-location-map site)
+                      (setf (svref destination i) site))))))))
+      (unless (= pc (length bytes)) (invalid))
+      destination)))
+
+(defun copy-location-map (map owner &optional session pool (level 3))
+  ;; Slot zero binds the local marker namespace to its owning function.
+  ;; The runtime only associates temporary data with this map's identity.
+  (declare (optimize (safety 3)))
+  (when map
+    (unless (and (simple-vector-p map) (= (length map) 4) (eql (svref map 0) owner)
+                 (typep (svref map 3) '(integer 1 4096))
+                 (typep (svref map 1) 'simple-string)
+                 (<= (svref map 3) (length (svref map 1)) (* 23 (svref map 3)))
+                 (simple-vector-p (svref map 2)) (<= (length (svref map 2)) (svref map 3)))
+      (hir-code-error map "invalid source location map or owner"))
+    (when (and pool (minusp (decf (car pool) (svref map 3))))
+      (hir-code-error map "too many source locations in one unit"))
+    (let* ((dictionary (or (cdr pool) *location-dictionary* (make-hash-table :test 'equal)))
+           (descriptions (copy-seq (svref map 2))) (count (svref map 3))
+           (copy (vector owner (copy-seq (svref map 1)) descriptions count))
+           (temporary (and session (compiler-primitive 57 map nil))))
+      (when pool (setf (cdr pool) dictionary))
+      (dotimes (i (length descriptions))
+        (let* ((description (svref descriptions i))
+               (full (and (simple-vector-p description) (= (length description) 9)))
+               (base (or (and full (svref description 4)) 0)))
+          (unless (or full (and (simple-vector-p description) (= (length description) 3)))
+            (hir-code-error description "invalid source location description"))
+          (let* ((site (copy-location-entry (expand-location description base base 1 1) nil dictionary))
+                 (flags (svref site 0)))
+            (when (or (> (logand flags 3) level) (and (logbitp 2 flags) (= (length site) 13)))
+              (hir-code-error description "invalid retention policy or request token"))
+            (setf (svref descriptions i) (location-description site dictionary)))))
+      (when temporary
+        (unless (and (simple-vector-p temporary) (= count (length temporary)))
+          (hir-code-error map "source location session size mismatch"))
+        (let ((next (make-array count :initial-element nil)))
+          (dotimes (i count)
+            (let ((extra (svref temporary i)))
+              (when extra
+                (setf (svref next i)
+                      (if (and (simple-vector-p extra) (zerop (length extra))) extra
+                          (copy-location-entry extra t dictionary))))))
+          (setq temporary next)))
+      (decode-location-map copy nil temporary)
+      (when temporary (compiler-primitive 57 copy temporary))
+      copy)))
+
+(defun export-location-map (map owner)
+  ;; DISASSEMBLE can be called reentrantly while a unit is being loaded.
+  (let ((*location-dictionary* nil))
+    (copy-location-map map owner)))
+
+(defun location-entry (map index &optional session)
+  (when (and map (plusp index))
+    (unless (<= index (svref map 3)) (hir-code-error index "source location outside its map"))
+    (decode-location-map map index (and session (compiler-primitive 57 map nil)))))
+
+(defun unpack-location-map (map &optional session)
+  (decode-location-map map (make-array (svref map 3)) (and session (compiler-primitive 57 map nil))))
+
+;; A definition owns one location independently of its first operation.
+;; Reuse the codec and interned descriptor, dropping the unused function
+;; owner, cardinality and single-element descriptor vector on storage.
+(defun location-anchor (entry)
+  (when entry
+    (let ((map (pack-location-map 0 (vector entry) 1 nil nil)))
+      (cons (svref map 1) (svref (svref map 2) 0)))))
+
+(defun copy-location-anchor (anchor)
+  (declare (optimize (safety 3)))
+  (when anchor
+    (unless (consp anchor) (hir-code-error anchor "invalid definition source anchor"))
+    (let* ((map (copy-location-map (vector 0 (car anchor) (vector (cdr anchor)) 1) 0 nil nil 1))
+           (description (svref (svref map 2) 0)))
+      (unless (and (logbitp 3 (svref description 0))
+                   (= (char-code (char (svref map 1) 0)) 4))
+        (hir-code-error anchor "expected a definition source anchor"))
+      (cons (svref map 1) description))))
 
 (defun frame-location-plist (entry)
   ;; Expose copies, including the strings. A debugger client may edit its
   ;; report without changing a suspended frame or a later listing.
   (declare (optimize (safety 3)))
+  (when (consp entry)
+    (setq entry (location-entry (cdr entry) (car entry) t)))
   (when entry
     (let* ((site (copy-location-entry entry (and (simple-vector-p entry) (plusp (length entry))
-                                                (integerp (svref entry 0)) (= (logand (svref entry 0) 3) 1))))
+                                                (integerp (svref entry 0)) (zerop (logand (svref entry 0) 3)))))
            (flags (svref site 0)))
       (append
         (list :language (if (logbitp 2 flags) :clojure :common-lisp)
@@ -202,6 +439,11 @@
           (list :expansion (loop for name across (svref site 11)
                                  collect (list :operator name :status :expanded))))))))
 
+(defun location-anchor-plist (anchor)
+  (when anchor
+    (let ((copy (copy-location-anchor anchor)))
+      (frame-location-plist (location-entry (vector 0 (car copy) (vector (cdr copy)) 1) 1)))))
+
 (defun print-location-comment (site)
   (flet ((safe (text)
            (map 'string (lambda (ch)
@@ -217,55 +459,10 @@
         (format t "  (inlined ~{~A~^ -> ~})" (map 'list #'safe (svref site 12))))
       (terpri))))
 
-(defun copy-location-map (map owner &optional session pool (level 3))
-  ;; The same table format is used at HIR block markers and native site
-  ;; imports. Slot zero is the final function index, never a printed name.
-  ;; A session key has identity only, with no path to a source or a closure.
-  (declare (optimize (safety 3)))
-  (when map
-    (unless (and (simple-vector-p map) (= (length map) 4) (eql (svref map 0) owner)
-                 (simple-vector-p (svref map 1)) (<= 1 (length (svref map 1)) 4096)
-                 (eql (svref map 3) (length (svref map 1)))
-                 (or (null (svref map 2))
-                     (and (simple-vector-p (svref map 2)) (= (length (svref map 2)) 1)
-                          (typep (svref (svref map 2) 0) '(unsigned-byte 9)))))
-      (hir-code-error map "invalid source location map or owner"))
-    ;; Share paths, revisions, names and excerpt strings across the unit.
-    ;; Charge repeated references as well as physically distinct records.
-    (when (and pool (minusp (decf (car pool) (length (svref map 1)))))
-      (hir-code-error map "too many source locations in one unit"))
-    (let* ((entries (svref map 1)) (key (and session (svref map 2)))
-           (temporary (and key (compiler-primitive 57 key nil)))
-           (dictionary (or (cdr pool) (make-hash-table :test 'equal)))
-           (saved (make-array (length entries))) (next nil))
-      (when pool (setf (cdr pool) dictionary))
-      (when temporary
-        (unless (and (simple-vector-p temporary) (= (length entries) (length temporary)))
-          (hir-code-error map "source location session size mismatch"))
-        (setq next (make-array (length entries) :initial-element nil)))
-      (dotimes (i (length entries))
-        (let ((entry (svref entries i)))
-          (setf (svref saved i) (when entry (copy-location-entry entry nil dictionary session)))
-          (when (and entry (> (logand 3 (svref (svref saved i) 0)) level))
-            (hir-code-error entry "source location exceeds function debug level"))
-          (when (and temporary (null entry) (svref temporary i))
-            (setf (svref next i) (copy-location-entry (svref temporary i) t dictionary)))))
-      (vector owner saved (when next (compiler-primitive 57 nil next))
-              (length saved)))))
-
-(defun location-entry (map index &optional session)
-  (when (and map (plusp index))
-    (let ((saved (svref map 1)))
-      (unless (<= index (length saved)) (hir-code-error index "source location outside its map"))
-      (or (svref saved (1- index))
-          (when (and session (svref map 2))
-            (let ((temporary (compiler-primitive 57 (svref map 2) nil)))
-              (when temporary (svref temporary (1- index)))))))))
-
-(defun native-debug-bounds (code indices entries)
-  ;; A compiler-free load also has to reject references to imports, missing
-  ;; bodies and fictitious owners. Only read the directory of our current
-  ;; native module format. The host validates executable Wasm separately.
+(defun native-debug-bounds (code indices entries maps)
+  ;; Check the current module directory even on hosts without a native
+  ;; loader. Hosts that execute modules also check the actual instructions
+  ;; and closure attachments against the private copy below.
   (declare (optimize (safety 3)))
   (unless (vectorp code) (hir-code-error code "expected native listing bytes"))
   (let ((pc 0) (end (length code)) (imports 0)
@@ -280,15 +477,18 @@
                  b))
              (word ()
                (loop with n = 0 for shift from 0 to 28 by 7 for b = (byte-at) do
+                 (when (and (= shift 28) (> b 15)) (invalid))
                  (setq n (logior n (ash (logand b 127) shift)))
                  (when (< b 128) (return n))
                  finally (invalid)))
              (skip (n) (incf pc n) (when (> pc end) (invalid)))
              (entry (ordinal index)
                (let* ((id (if (zerop (length entries)) 0 (svref entries ordinal)))
-                      (owner (svref indices id)))
+                      (map (and maps (svref maps id)))
+                      (owner (or (svref indices id)
+                                 (and (simple-vector-p map) (= (length map) 4) (svref map 0)))))
                  (when (and owner (not (eql owner index)))
-                   (hir-code-error owner "native listing belongs to a different exported function")))))
+                   (hir-code-error owner "native source metadata belongs to a different exported function")))))
       (dolist (byte '(0 97 115 109 1 0 0 0)) (unless (= byte (byte-at)) (invalid)))
       (loop while (< pc (length code)) do
         (let* ((kind (byte-at)) (size (word)))
@@ -315,6 +515,7 @@
                     (setq exports t))
                  (1 (unless (zerop (word)) (invalid)) (setq exports :table))
                  (otherwise (invalid))))
+            (8 (invalid))
             (9 (when (eq exports :table)
                  (when (zerop (word)) (invalid))
                  (dolist (byte '(0 65 0 11)) (unless (= byte (byte-at)) (invalid)))
@@ -329,36 +530,52 @@
           (setq pc end end (length code))))
       (invalid))))
 
+(defun check-native-locations (code entries info)
+  ;; The same host service checks executable markers during image restore.
+  ;; No native module can execute on a host without this service.
+  (let ((reason (compiler-primitive 58 code entries info)))
+    (when reason (hir-code-error code reason))))
+
 (defun copy-native-debug-info (descriptor)
   (declare (optimize (safety 3)))
   (unless (and (simple-vector-p descriptor) (= (length descriptor) 4))
     (hir-code-error descriptor "invalid native debug descriptor"))
   (let ((code (svref descriptor 0)) (indices (svref descriptor 1))
         (entries (svref descriptor 2)) (maps (svref descriptor 3)))
-    (unless (and (simple-vector-p indices) (<= 1 (length indices) 1048576)
+    (unless (and (vectorp code) (simple-vector-p indices) (<= 1 (length indices) 1048576)
                  (simple-vector-p entries) (<= (length entries) (length indices))
                  (or (null maps) (and (simple-vector-p maps) (= (length maps) (length indices)))))
       (hir-code-error descriptor "invalid native debug table sizes"))
+    ;; Do not reread caller-owned code or indices after validating them.
+    (setq code (copy-seq code) indices (copy-seq indices) entries (copy-seq entries))
     (loop for id across entries do
       (unless (and (typep id '(unsigned-byte 30)) (< id (length indices)))
         (hir-code-error id "native debug entry outside function table")))
-    (multiple-value-bind (first end) (when code (native-debug-bounds code indices entries))
-      (let ((indices (copy-seq indices)) (copies (and maps (make-array (length maps))))
-            (pool (and maps (cons 65536 nil))))
+    (multiple-value-bind (first end) (native-debug-bounds code indices entries maps)
+      (let ((copies (and maps (make-array (length maps))))
+            (pool (and maps (cons 65536 nil))) (roots nil))
         (dotimes (i (length indices))
           (let ((index (svref indices i)) (map (and maps (svref maps i))))
-            (when (and index (not (and code (typep index '(unsigned-byte 30)) (<= first index) (< index end))))
+            (when (and index (not (and (typep index '(unsigned-byte 30)) (<= first index) (< index end))))
               (hir-code-error index "native listing index does not name a body"))
             (when map
               (unless (and (simple-vector-p map) (= (length map) 4)
-                           (typep (svref map 0) '(unsigned-byte 30)) (simple-vector-p (svref map 1))
-                           (or index (not (stringp code)))
-                           (not (and (stringp code) (svref map 2))))
+                           (typep (svref map 0) '(unsigned-byte 30))
+                           (<= first (svref map 0)) (< (svref map 0) end))
                 (hir-code-error map "invalid native location owner or retention"))
               (setf (svref copies i)
-                    (copy-location-map map (or index (svref map 0)) t pool (if index 3 0))))
+                    (copy-location-map map (or index (svref map 0)) (not (stringp code))
+                                       pool (if index 3 1))))
             (when (and copies (null map)) (setf (svref copies i) nil))))
-        (cons indices copies)))))
+        ;; The common factory has implicit ordinal zero. Of a bundle's
+        ;; many explicit roots only keep (entry ordinal) pairs with data.
+        ;; Nested ordinals are already encoded by DEBUG-CLOSE.
+        (loop for id across entries for i from 0
+              when (or (svref indices id) (and copies (svref copies id)))
+                do (push i roots) (push id roots))
+        (let ((info (vector indices copies (and roots (coerce (nreverse roots) 'simple-vector)) code)))
+          (check-native-locations code entries info)
+          info)))))
 
 (defun hir-code-location-map (debug)
   (when (= (length debug) 4) (svref debug 3)))
@@ -585,7 +802,7 @@
                          (when (member (first spec) '(:global-read :global-write :dynamic-bind))
                            (unless (symbolp (svref literals a)) (hir-code-error a "expected symbol literal"))))
                         (:location
-                         (unless (and locations (<= a (length (svref locations 1))))
+                         (unless (and locations (<= a (svref locations 3)))
                            (hir-code-error a "source location outside its map")))
                         ((:debug-step :debug-resume)
                          (unless (<= a (length (svref debug 2)))
@@ -680,7 +897,7 @@
              (debug (copy-hir-debug-info (svref function 6) (svref function 1) (svref function 4) owner nil
                                          pool (svref function 12)))
              (map (hir-code-location-map debug))
-             (strip (and map (not (some #'identity (svref map 1)))))
+             (strip (and map (zerop (length (svref map 2)))))
              (blocks (if strip (copy-seq (svref function 5)) (svref function 5))))
         ;; A session-only function needs neither a map nor its markers in a
         ;; library. Branch targets name blocks, so byte deletion is local.
@@ -709,6 +926,12 @@
                 (copy-seq (svref function 9)) (copy-hir-parameters (svref function 10))
                 (+ (svref function 12) (* 4 (svref function 13)))))))
     (vector literals copy)))
+
+(defun export-hir-code (payload)
+  ;; A callback while compiling or loading a file can request a mutable
+  ;; copy. Keep its descriptors separate from the private unit dictionary.
+  (let ((*location-dictionary* nil))
+    (copy-hir-code payload)))
 
 (defun strip-transient-locations (wire)
   (copy-hir-code (validate-hir-code wire)))

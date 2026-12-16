@@ -5240,6 +5240,17 @@ An inverted endpoint pair denotes an empty intersection."
       (wasm-call "native-site")
       (setq *wasm-active-location* number))))
 
+(defun native-location-local-p (value)
+  ;; WASM-GET normally reads an ordinary local. Materializing a packet,
+  ;; unboxing a checked copy or loading an inline literal can instead
+  ;; reach a helper. Keep the site for all such paths.
+  (not (or (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* value))
+           (and *wasm-tiered-values* (native-value-slot *wasm-tiered-values* value))
+           (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))
+           (and *wasm-captured-result-locals* (native-value-slot *wasm-captured-result-locals* value))
+           (and *wasm-multiple-result-locals* (native-value-slot *wasm-multiple-result-locals* value))
+           (and *wasm-inline-constants* (native-value-slot *wasm-inline-constants* value)))))
+
 (defun emit-native-instruction (instruction &optional end)
   (declare (type simple-vector instruction) (type (or null simple-vector) end))
   ;; Suppress only exact calls consumed by the active branch plan. In
@@ -5299,16 +5310,21 @@ An inverted endpoint pair denotes an empty intersection."
         (return-from emit-native-instruction nil)))
     (when (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* output))
       (return-from emit-native-instruction nil))
-    (let ((raw (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* output))))
-      )
     (when (and (member (hir-instruction-opcode instruction) '(:block-enter :block-environment))
                (not (hir-target-captured-p (first attributes))))
       ;; Uncaptured blocks introduce no runtime scope or value copy.
       (return-from emit-native-instruction nil))
-    (when (and *wasm-location-builder*
-               (not (member (hir-instruction-opcode instruction)
-                            '(:constant :copy :primary :truth :values :value-ref))))
-      (emit-native-location instruction))
+    (when *wasm-location-builder*
+      (let ((op (hir-instruction-opcode instruction)))
+        ;; Checked copies already emitted their own marker. A lexical cell
+        ;; represented by plain locals needs no site between observations.
+        (unless (or (member op '(:constant :copy :primary :truth :values :value-ref))
+                    (and (member op '(:cell-new :cell-read :cell-write))
+                         (< (hir-function-debug-level *wasm-current-function*) 2)
+                         (native-value-slot *wasm-local-cells* (if (eq op :cell-new) output (first inputs)))
+                         (native-location-local-p output)
+                         (every #'native-location-local-p inputs)))
+          (emit-native-location instruction))))
     (when (emit-native-tiered-instruction instruction) (return-from emit-native-instruction nil))
     (case (hir-instruction-opcode instruction)
       (:constant (wasm-literal (first attributes)))
@@ -5934,14 +5950,32 @@ An inverted endpoint pair denotes an empty intersection."
       (otherwise (error "Native lowering is not implemented for ~S." (hir-instruction-opcode instruction))))
     (when output (wasm-set output))))
 
-(defun emit-native-block-operations (block)
+(defun native-transfer-location-p (block end regions)
+  ;; Keep each listing, transfer, checked operand and scheduling point.
+  ;; A forward branch with a consumed call must leave the call's site
+  ;; selected for any checks moved into EMIT-NATIVE-CONDITION.
+  (let ((op (hir-instruction-opcode end)) (value (first (hir-instruction-inputs end))))
+    (cond ((member op '(:block-return :throw)) t)
+          ((not (member op '(:branch :jump))) nil)
+          ((or (>= (hir-function-debug-level *wasm-current-function*) 2)
+               (native-branch-polls-p block end regions)) t)
+          ((second (native-active-branch-test end)) nil)
+          (*wasm-dynamic-bindings* t)
+          ((not value) nil)
+          ((not (native-location-local-p value)) t)
+          ((eq op :jump)
+           (let ((parameter (first (hir-block-parameters (first (hir-instruction-attributes end))))))
+             (or (not (native-location-local-p parameter))
+                 (and (native-value-slot *wasm-scalar-groups* value)
+                      (not (native-value-slot *wasm-scalar-groups* parameter)))))))))
+
+(defun emit-native-block-operations (block regions)
   (let ((end (hir-block-terminator block)))
     (when *wasm-location-builder* (setq *wasm-active-location* nil))
     (dolist (instruction (hir-block-instructions block))
       (emit-native-instruction instruction end))
     (let ((terminator (native-emitted-terminator block)))
-      (when (and *wasm-location-builder*
-                 (member (hir-instruction-opcode terminator) '(:branch :jump :block-return :throw)))
+      (when (and *wasm-location-builder* (native-transfer-location-p block terminator regions))
         (emit-native-location terminator))
       terminator)))
 
@@ -6232,7 +6266,7 @@ An inverted endpoint pair denotes an empty intersection."
         (unless (= current depth) (wasm-byte #x0b) (setq depth current)))
       (when (and *wasm-dynamic-bindings* (not (zerop position)))
         (emit-native-restore (hir-block-environment block)))
-      (let* ((terminator (emit-native-block-operations block)) (inputs (hir-instruction-inputs terminator))
+      (let* ((terminator (emit-native-block-operations block :forward)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)) (target (first successors)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))
@@ -6535,7 +6569,7 @@ An inverted endpoint pair denotes an empty intersection."
         (progn
           (when *wasm-dynamic-bindings*
             (emit-native-restore (hir-block-environment block)))
-          (let* ((end (emit-native-block-operations block)) (inputs (hir-instruction-inputs end))
+          (let* ((end (emit-native-block-operations block *wasm-loop-regions*)) (inputs (hir-instruction-inputs end))
                  (successors (hir-instruction-attributes end)) (target (first successors)))
             (ecase (hir-instruction-opcode end)
               (:unreachable (wasm-byte #x00))
@@ -9885,7 +9919,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (wasm-byte #x0b) (decf *wasm-dispatch-depth*) (setq depth current)))
       (when *wasm-dynamic-bindings*
         (emit-native-restore (hir-block-environment block)))
-      (let* ((terminator (emit-native-block-operations block)) (inputs (hir-instruction-inputs terminator))
+      (let* ((terminator (emit-native-block-operations block nil)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))
@@ -10230,7 +10264,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   ;; Projections and bounded expressions read at most two fixed operands. Neither
   ;; can observe the closure context, restore dynamic state or invoke Lisp.
   (when (and body (<= (length body) 128))
-    (let* ((arity (native-fixed-arity source)) (fixed (native-direct-worker-body source body))
+    (let* ((*wasm-current-function* source)
+           (arity (native-fixed-arity source)) (fixed (native-direct-worker-body source body))
            (*wasm-function-relocations* nil)
            (ops (and fixed (native-read-ops
                             (native-optimize-typed-body fixed (1+ (native-worker-width arity))))))
@@ -12405,7 +12440,9 @@ the named-entry format for hosts that translate individual Wasm workers."
     ;; must be constructed by a checked :CLOSURE with its complete operands.
     (when (hir-function-captures entry)
       (compiler-input-fail "native entry point" entry "entry requires a closure environment")))
-  (emit-native-module-checked unit entries entry-tables))
+  ;; A callback during file compilation can request a mutable module.
+  (let ((*location-dictionary* nil))
+    (emit-native-module-checked unit entries entry-tables)))
 
 (defun native-entry-sections (entries direct-exports argument-usages entry-tables imported-globals)
   ;; Physical entry layout never changes the definitions or their order.
@@ -12581,7 +12618,8 @@ the named-entry format for hosts that translate individual Wasm workers."
           (push (list body (native-read-ops body) (coerce types 'vector) nil) records)))
       (multiple-value-bind (replacements helpers)
           (native-outline-code (coerce (nreverse records) 'vector)
-            (map 'vector #'signature (append (mapcar #'cdr *native-imports*) (coerce body-signatures 'list))) eligible)
+            (map 'vector #'signature (append (mapcar #'cdr *native-imports*) (coerce body-signatures 'list))) eligible
+            *native-outlining-budget* (and *wasm-location-builders* (native-import-position "native-site")))
         (when helpers
           (compiler-statistic :optimization/outlined-region nil (length helpers)))
         (let ((output (append replacements (mapcar #'first helpers))))
@@ -12736,13 +12774,13 @@ the named-entry format for hosts that translate individual Wasm workers."
       (native-named-worker-protocol-p (nth index bodies) (+ imports index) sites))))
 
 (defun native-location-builders (functions)
-  ;; A request-only site does not change DEBUG or any lowering policy.
+  ;; A site does not change DEBUG or any lowering policy.
   ;; In particular, keep the same tail decisions, workers and frame elision.
   (let ((table nil))
     (dolist (function functions table)
       (let ((check (first (hir-block-instructions (hir-function-entry function)))))
         (when (or (and check (hir-location-p (hir-instruction-origin check)))
-                  (and (or *hir-transient-locations* (>= (hir-function-debug-level function) 2))
+                  (and (or *hir-transient-locations* (plusp (hir-function-debug-level function)))
                        (some (lambda (block)
                                (some (lambda (op) (hir-location-p (hir-instruction-origin op)))
                                      (hir-block-instructions block)))
@@ -12751,10 +12789,12 @@ the named-entry format for hosts that translate individual Wasm workers."
           (setf (gethash function table) t))))))
 
 (defun native-location-immediate (ops i site)
-  ;; Always resolve the actual relocated import. An unrelated constant or
-  ;; a call in the same position of a different generation proves nothing.
-  (when (and site (plusp i) (= (native-op-code (aref ops i)) #x10)
+  ;; Check the actual relocated import and both operands. Every marked
+  ;; packet and worker takes its owning closure in local zero.
+  (when (and site (>= i 2) (= (native-op-code (aref ops i)) #x10)
              (eql (native-op-argument (aref ops i)) site)
+             (= (native-op-code (aref ops (- i 2))) #x20)
+             (eql (native-op-argument (aref ops (- i 2))) 0)
              (= (native-op-code (aref ops (1- i))) #x41))
     (native-op-argument (aref ops (1- i)))))
 
@@ -12770,11 +12810,21 @@ the named-entry format for hosts that translate individual Wasm workers."
           (let* ((ops (native-read-ops (aref bodies index)))
                  (live (make-array (length (cdr builder)) :initial-element nil)))
             (dotimes (i (length ops))
-              (let ((number (native-location-immediate ops i site)))
-                (when (and number (<= 1 number (length live)))
-                  (setf (svref live (1- number)) t))))
+              (let ((number (native-location-immediate ops i site)) (op (aref ops i)))
+                (when (and (not number) (member (native-op-code op) '(#x10 #x12))
+                           (eql (native-op-argument op) site))
+                  (hir-code-error i "native site lacks its owner or a constant marker"))
+                (when number
+                  (unless (<= 0 number (length live))
+                    (hir-code-error number "native site outside final location map"))
+                  (when (plusp number) (setf (svref live (1- number)) t)))))
             (when (find t live)
-              (return (finish-location-map builder (+ (native-import-count) index) dictionary live)))))))))
+              ;; A worker receives the packet's closure as its first
+              ;; operand. The installed entry owns the map, even when
+              ;; its markers execute in that worker.
+              (return (finish-location-map builder
+                        (+ (native-import-count) (or (gethash function *native-function-indices*) index))
+                        dictionary live)))))))))
 
 (defun native-debug-descriptor (bytes entries bodies)
   (when (or *wasm-debug* *wasm-location-builders*)
@@ -12782,7 +12832,7 @@ the named-entry format for hosts that translate individual Wasm workers."
            (indices (make-array count :initial-element nil))
            (site (and *wasm-location-builders* (native-import-position "native-site")))
            (maps (and site (make-array count :initial-element nil)))
-           (dictionary (and site (make-hash-table :test 'equal)))
+           (dictionary (and site (or *location-dictionary* (make-hash-table :test 'equal))))
            (bodies (and site (coerce bodies 'vector)))
            (ordinals (map 'vector (lambda (entry) (position entry *native-functions* :test #'eq)) entries)))
       (loop for function in *native-functions* for i from 0
@@ -12793,9 +12843,10 @@ the named-entry format for hosts that translate individual Wasm workers."
           (setf (svref maps i)
                 (native-final-location-map function (gethash function *wasm-location-builders*)
                                            bodies site dictionary))))
-      ;; A transient-only table has no listing and no retained source.
+      ;; Authenticate every map against executable bytes. Only a non-NIL
+      ;; listing index permits DISASSEMBLE, independently of this check.
       (cond ((and maps (some #'identity maps))
-             (vector (when *wasm-debug* bytes) indices ordinals maps))
+             (vector bytes indices ordinals maps))
             (*wasm-debug* (vector bytes indices ordinals nil))))))
 
 (defun emit-native-module-with-results (unit entries entry-tables named-recursion sealed-unit epoch-polling)

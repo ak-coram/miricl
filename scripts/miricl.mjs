@@ -1,4 +1,4 @@
-const coreImageVersion = 27;
+const coreImageVersion = 28;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}
   async evaluate(source, options = {}, restart = false) {
     if (this.closed) throw new Error("The interpreter has been closed.");
@@ -1010,17 +1010,21 @@ function coreNameLookup(tables) {
   let dictionary;
   return () => {
     if (dictionary) return dictionary;
-    const names = [], indices = new Map();
+    const names = [], indices = new Map(), markers = [];
     for (const table of tables) {
-      let previous = '';
+      let previous = '', slot = 0;
       for (let offset = 0; offset < table.length;) {
-        const prefix = table[offset + 1], size = table[offset + 2];
+        const kind = table[offset], prefix = table[offset + 1], size = table[offset + 2];
         offset += 3;
         if (size === undefined || prefix > previous.length || prefix + size > 255 ||
             offset + size > table.length) throw new Error('Invalid bootstrap name record.');
         const suffix = table.subarray(offset, offset + size);
         if (suffix.some(byte => byte >= 128)) throw new Error('Invalid bootstrap name character.');
         previous = previous.slice(0, prefix) + String.fromCharCode(...suffix);
+        //~ Keep bank positions, since unrelated symbols can share these names.
+        if (table === tables[0] && !(kind & 3) && previous.startsWith('&')) markers.push([0, slot, previous]);
+        if (table === tables[2] && kind === 1 && previous === 'UNKNOWN') markers.push([1, slot, previous]);
+        slot++;
         if (!indices.has(previous)) {
           indices.set(previous, names.length);
           names.push(previous);
@@ -1028,7 +1032,7 @@ function coreNameLookup(tables) {
         offset += size;
       }
     }
-    return dictionary = {names, indices};
+    return dictionary = {names, indices, markers};
   };
 }
 
@@ -1341,6 +1345,7 @@ function compactNativeEntries(module, bytes, imports, exports) {
   const exported = exports.some(entry => entry.name === 'entries' && entry.kind === 'table');
   if (!sections.length) {
     if (exported) fail('missing section for entries table');
+    for (const {kind} of q(bytes)) if (kind === 8) fail('start function is not permitted');
     return null;
   }
   if (sections.length !== 1) fail('duplicate section');
@@ -1382,6 +1387,260 @@ function compactNativeEntries(module, bytes, imports, exports) {
   if (!table || imports.some(entry => entry.kind === 'table')) fail('entry table must be defined by the module');
   if (!exported) fail('missing entries table export');
   return {count, size, descriptors};
+}
+
+//~ Check executable sites once per module, even when the image contains
+//~ only a factory. A private worker can hold every site of its otherwise
+//~ empty packet. Equal packets can have different attached workers.
+function nativeLocationBounds(module, bytes) {
+  const imports = WebAssembly.Module.imports(module), exports = WebAssembly.Module.exports(module);
+  if (!exports.length) throw new Error('A native module has no export section with entries.');
+  const names = imports.filter(row => row.kind === 'function').map(row => row.module === 'm' && row.name);
+  const compact = compactNativeEntries(module, bytes, imports, exports);
+  const first = names.length, named = new Map(), children = [], roots = [], sites = [], boxed = new Map();
+  const fail = () => { throw new Error('Invalid native source instruction or owner.'); };
+  const closures = names.includes('debug-close');
+  let table;
+  function scan(reader, index) {
+    //~ The Wasm engine has already validated types, stacks and instruction
+    //~ encodings. Consume immediates of the emitter's subset only. A byte
+    //~ inside a constant, branch table or SIMD shuffle is never an opcode.
+    for (let groups = reader.word(); groups--; ) {
+      reader.word();
+      if ([99,100].includes(reader.byte())) reader.word();
+    }
+    const refs = [];
+    let max = 0, prefix = 0, n = 0, previous, owner, immediate, child, after, reset;
+    while (reader.position < reader.bytes.length) {
+      const op = reader.byte();
+      let arg;
+      if ([2,3,4,8,12,13,16,18,32,33,34,35,208,210].includes(op)) arg = reader.word();
+      else if (op === 65 || op === 66) {
+        let b, shift = 0;
+        arg = 0;
+        do {
+          b = reader.byte();
+          arg += (b & 127) * 2 ** shift;
+          shift += 7;
+        } while (b >= 128);
+        if (b & 64) arg -= 2 ** shift;
+      } else if (op === 14) {
+        for (let k = reader.word() + 1; k--; ) reader.word();
+      } else if (op === 31) {
+        reader.word();
+        for (let k = reader.word(); k--; ) {
+          if (reader.byte() < 2) reader.word();
+          reader.word();
+        }
+      } else if (op === 251) {
+        const gc = reader.word();
+        if (gc === 2 || gc === 5) reader.word();
+        if ([2,5,11,14,20,21,22,23].includes(gc)) reader.word();
+        else if (![15,26,27,28,29].includes(gc)) fail();
+      } else if (op === 253) {
+        const sub = reader.word();
+        if (sub === 13) reader.take(16);
+        else if (sub === 27 || sub === 28) reader.byte();
+        else if (![14,17,80,81,171,173,174].includes(sub)) fail();
+      } else if (!(op >= 69 && op <= 196 || [0,1,5,11,15,26,209,211].includes(op))) fail();
+
+      if (op === 32 && arg === n) prefix++;
+      //~ NATIVE-ELIDE-LOOP-VALUE-CLEARS can invalidate its clean flag
+      //~ after a closure constructor or worker attachment. Only this
+      //~ adjacent pair consumes its own i32 and leaves both the closure
+      //~ and its externref owner untouched (Wasm checks the local type).
+      if (child && !reset && n === after + 2 && previous === 65 && immediate === 0 && op === 33) {
+        after = n;
+        reset = true;
+      }
+      if (op === 210) {
+        if (arg < first || refs.length === 2) fail();
+        if (closures) refs.push(arg);
+      }
+      if (op === 16 || op === 18) {
+        const name = names[arg];
+        if (name === 'site' || name === 'debug-close') {
+          if (op !== 16 || !owner || previous !== 65 || immediate < 0) fail();
+          if (name === 'site') max = Math.max(max, immediate);
+          else {
+            if (!child || n !== after + 3) fail();
+            children.push([immediate, child]);
+            child = null;
+          }
+        } else if (closures && name === 'same-entry') {
+          if (refs.length !== 1 || previous !== 210) fail();
+          refs.pop();
+        } else if (closures && ['close','close-fixed','close-cached','close-scalar'].includes(name)) {
+          if (child || refs.length !== (name === 'close-scalar' ? 2 : 1)) fail();
+          child = refs.splice(0);
+          after = n;
+          reset = false;
+        } else if (closures && (name === 'attach-direct' || name === 'attach-direct-usage')) {
+          if (!child || child.length !== 1 || refs.length !== 1 || previous !== (name === 'attach-direct' ? 210 : 65) ||
+              n !== after + (name === 'attach-direct' ? 2 : 3)) fail();
+          child.push(refs.pop());
+          after = n;
+          reset = false;
+        } else if (op === 16 && arg >= first && n === prefix && (n === 5 || n === 17)) {
+          //~ A multiple-value adapter forwards all padded parameters to
+          //~ the private worker before boxing its results.
+          boxed.set(index, arg);
+        }
+      }
+      owner = previous === 32 && immediate === 0;
+      previous = op;
+      immediate = arg;
+      n++;
+    }
+    if (child || (closures && refs.length)) fail();
+    sites[index] = max;
+  }
+  for (const {kind, payload} of q(bytes)) {
+    const reader = new $(payload);
+    if (kind === 7) {
+      for (let j = 0, n = reader.word(); j < n; j++) {
+        reader.take(reader.word());
+        const tag = reader.byte(), index = reader.word();
+        if (!tag) named.set(exports[j].name, index);
+      }
+    } else if (kind === 8) fail();
+    else if (kind === 9 && compact) {
+      for (let n = reader.word(); n--; ) {
+        const flags = reader.word();
+        if (!flags && !table) {
+          if (reader.byte() !== 65 || reader.byte() || reader.byte() !== 11 ||
+              reader.word() !== compact.size) fail();
+          table = Array.from({length: compact.size}, () => reader.word());
+        } else if (flags === 3 && !reader.byte()) {
+          for (let k = reader.word(); k--; ) reader.word();
+        } else fail();
+      }
+    } else if (kind === 10) {
+      for (let j = first, end = first + reader.word(); j < end; j++) scan(new $(reader.take(reader.word())), j);
+    }
+  }
+  const single = named.has('entry');
+  if (compact && !table) fail();
+  let direct = compact?.count;
+  for (let j = 0; ; j++) {
+    const name = single ? 'entry' : 'entry' + j;
+    const packet = compact ? j < compact.count ? table[j] : undefined : named.get(name);
+    if (packet === undefined) break;
+    let worker = named.get('scalar-' + name);
+    if (compact) {
+      if (compact.descriptors[j]) worker = table[direct++];
+    } else {
+      for (let k = 0; k <= 16; k++) {
+        const target = named.get('direct-' + name + '-' + k);
+        if (target !== undefined) {worker = target; break;}
+      }
+    }
+    roots.push([packet, worker]);
+    if (single) break;
+  }
+  if (!roots.length) fail();
+  const unclaimed = new Set();
+  for (let i = first; i < sites.length; i++) if (sites[i]) unclaimed.add(i);
+  const role = ([packet, worker]) => {
+    if (sites[packet] === undefined || worker !== undefined && sites[worker] === undefined) fail();
+    const target = boxed.get(worker);
+    for (const body of [packet, worker, target]) unclaimed.delete(body);
+    return [packet, worker, Math.max(sites[packet], sites[worker] || 0, sites[target] || 0)];
+  };
+  for (const item of children) item[1] = role(item[1]);
+  const entries = roots.map(role);
+  if (unclaimed.size) fail();
+  return [first, sites.length, bytes.length, (indices, maps, ids, vectors, saved) => {
+    if (indices === null) {
+      if (sites.some(Boolean)) throw new Error('Missing native source descriptor.');
+      return;
+    }
+    const at = vectors.read, count = vectors.length(indices);
+    const length = ids === null ? 0 : vectors.length(ids);
+    if (!saved && length !== (single ? 0 : entries.length)) fail();
+    const owners = new Map(), unlisted = new Set();
+    function check(id, [packet, worker, max]) {
+      if (!Number.isInteger(id) || id < 0 || id >= count) fail();
+      const index = at(indices, id), map = maps === null ? null : at(maps, id);
+      const old = owners.get(id);
+      if (old && (old[0] !== packet || old[1] !== worker) ||
+          index !== null && index !== packet || map !== null && at(map, 0) !== packet) fail();
+      if ((map === null ? 0 : at(map, 3)) !== max)
+        throw new Error('Invalid native source marker range at ordinal ' + id + '.');
+      owners.set(id, [packet, worker]);
+    }
+    for (const [id, child] of children) check(id, child);
+    let next = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (single) check(0, entries[i]);
+      else if (!saved) check(at(ids, i), entries[i]);
+      else if (next < length && at(ids, next) === i) {
+        if (next + 1 >= length) fail();
+        check(at(ids, next + 1), entries[i]);
+        next += 2;
+      } else if (entries[i][2]) fail();
+      else unlisted.add(entries[i][0]);
+    }
+    if (saved && next !== length) fail();
+    for (let id = 0; id < count; id++)
+      if (!owners.has(id) && (at(indices, id) !== null || maps !== null && at(maps, id) !== null)) fail();
+    return (id, packet, worker) => {
+      const expected = owners.get(id);
+      if (expected ? expected[0] !== packet || worker !== undefined && worker !== expected[1]
+                   : !unlisted.has(packet)) fail();
+    };
+  }, children.length + entries.length];
+}
+
+//~ Preflighting a bundle without a descriptor must inspect the module
+//~ that will actually supply its entries. A mutable Lisp byte string is
+//~ the cache key, not the authority for an existing instance.
+function cachedNativeModule(owner, imports, code, unmarked) {
+  const vm = owner.vm, key = vm['native-code-storage'](code);
+  let loaded = owner.nativeModules.get(key);
+  if (!loaded) {
+    const [address, size] = vm['native-code-bytes'](key);
+    const bytes = new Uint8Array(vm.memory.buffer, address, size).slice();
+    const module = new WebAssembly.Module(bytes);
+    const check = WebAssembly.Module.imports(module).some(row => row.module === 'm' && row.name === 'site')
+      ? () => nativeLocationBounds(module, bytes)[3](null) : null;
+    if (unmarked && check) check();
+    const storage = vm['core-native-code']?.(null, address, size) ?? null;
+    loaded = loadNativeInstance(module, bytes, vm, imports);
+    loaded.length = size;
+    loaded.code = storage;
+    if (!unmarked) loaded.checkUnmarked = check;
+    owner.nativeModules.set(key, loaded);
+  } else if (unmarked && loaded.checkUnmarked) {
+    loaded.checkUnmarked();
+    loaded.checkUnmarked = null;
+  }
+  return loaded;
+}
+
+function bindNativeLocations(owner, imports) {
+  const vm = owner.vm, table = vm['native-services'];
+  if (!table) return;
+  const type = vm['core-vector-type'].value;
+  const vectors = {read: vm['core-read:' + type], length: vm['core-array:' + type + ':r']};
+  table.set(1, new WebAssembly.Instance(X, {host:{service(code, ids, info) {
+    try {
+      if (info === null) {
+        cachedNativeModule(owner, imports, code, true);
+        return null;
+      }
+      //~ This private snapshot must match the installed module byte
+      //~ for byte before the runtime can attach any of its maps.
+      const [address, size] = vm['native-code-bytes'](code);
+      const bytes = new Uint8Array(vm.memory.buffer, address, size);
+      const bounds = nativeLocationBounds(new WebAssembly.Module(bytes), bytes);
+      bounds[3](vectors.read(info, 0), vectors.read(info, 1), ids, vectors, false);
+      return null;
+    } catch (error) {
+      if (error instanceof WebAssembly.Exception) throw error;
+      return owner.javascript.makeText(String(error.message).slice(0, 256));
+    }
+  }}}).exports.service);
 }
 
 function nativeDirectProofs(bytes, compact, imports, exports, saved) {
@@ -2217,9 +2476,7 @@ function le(w,t,e,tables){
         throw new Error('Invalid native code size in Miricl image.');
       if (module.debug) {
         const executable = new WebAssembly.Module(bytes);
-        const first = WebAssembly.Module.imports(executable).filter(row => row.kind === 'function').length;
-        for (const {kind, payload} of q(bytes)) if (kind === 10)
-          listingBounds.set(A[code >>> 1], [first, first + new $(payload).word(), bytes.length]);
+        listingBounds.set(A[code >>> 1], nativeLocationBounds(executable, bytes));
         E.set(code, loadNativeInstance(executable, bytes, w, e, module.entries).bindings);
       } else E.set(code, he(w, bytes, module.entries, e));
     } else {
@@ -2338,9 +2595,12 @@ function le(w,t,e,tables){
     const layout = x[g[index]];
     if (layout.entry >= 0 && layout.signature[layout.entry + 2] === "R")
       w["core-intern-restored-arity"](A[index]);
-    if ((layout.entry >= 0 && layout.signature.endsWith('ri')) ||
-        ((R(layout.prefix ?? 0) & 63) === 8 && layout.signature === 'iIlrRRR' &&
-         layout.read(A[index])[1] === 2147483641)) locationOwners.push(index);
+    if (layout.entry >= 0 && layout.signature.endsWith('ri')) locationOwners.push(index);
+    else if (layout.signature === 'iIlrRRR') {
+      const kind = R(layout.prefix ?? 0) & 63;
+      if ((kind === 8 && layout.read(A[index])[1] === 2147483641) ||
+          (kind === 9 && layout.read(A[index])[1] === -1)) locationOwners.push(index);
+    }
     if (layout.type === arrayType || ((R(layout.prefix ?? 0) & 63) === 35 &&
       layout.signature.startsWith("iIlrRRR"))) {
       try {
@@ -2434,72 +2694,245 @@ function le(w,t,e,tables){
     function operators(names) {
       for (let j = length(names, 1, 12); j; ) text(at(names, --j), 128);
     }
-    function locationMap(table, expected, level, bounds) {
-      if (table === null) return 0;
-      length(table, 4);
-      const owner = at(table, 0), entries = at(table, 1), key = at(table, 2);
-      require(natural(owner) && (expected === null || expected === owner) &&
-        (!bounds || (owner >= bounds[0] && owner < bounds[1])), 'Invalid source location owner.');
-      if (key !== null) {
-        length(key, 1);
-        const slot = at(key, 0);
-        require(natural(slot) && slot < 512, 'Invalid session location key.');
-      }
-      const count = length(entries, 1, 4096);
-      require(at(table, 3) === count, 'Truncated source location table.');
-      for (let i = 0; i < count; i++) {
-        const entry = at(entries, i);
-        if (entry === null) continue;
-        const width = length(entry, 12, 13);
-        const [flags, source, revision, start, end, line, column, excerpt, base, name, arity, parents, request] =
-          Array.from({length: width}, (_, field) => at(entry, field));
+    //~ The packed site stream is shared by HIR, native code and detached
+    //~ definition anchors. Check complete runs before publishing any roots.
+    function validateLocationData(data, descriptions, count, level, anchor = false) {
+      require(natural(count) && count > 0 && count <= 4096 && descriptions.length <= count,
+        'Invalid source location count.');
+      const size = text(data, count * 23);
+      require(size >= count && (work -= size) >= 0, 'Invalid source location data size.');
+      const records = descriptions.map(description => {
+        const width = length(description, 3, 9);
+        require(width === 3 || width === 9, 'Invalid source description.');
+        const [flags, source, revision, excerpt = null, base = null, name = null,
+          arity = null, parents = null, inline = null] =
+          Array.from({length: width}, (_, field) => at(description, field));
         const quality = flags & 3;
-        require(natural(flags) && flags < 96 && quality >= 2 && quality <= level, 'Invalid source location kind.');
+        require(natural(flags) && flags < 96 && quality && quality <= level && (!anchor || (flags & 8)),
+          'Invalid source location kind.');
         if (source !== null) {
           text(source, 1024);
           if (revision !== null && !natural(revision)) text(revision, 128);
-          require(natural(start) && natural(end) && start <= end && natural(line) && line &&
-            natural(column) && column, 'Invalid source location extent.');
-        } else require(name !== null && [revision, start, end, line, column, excerpt].every(x => x === null),
+        } else require(name !== null && revision === null && excerpt === null,
           'Missing source location identity.');
         if (name !== null) text(name, 256);
         if (arity !== null) text(arity, 32);
-        require(excerpt === null ? base === null :
-          quality === 3 && natural(base) && base <= start && start <= base + text(excerpt, 240),
+        require(excerpt === null ? base === null : quality === 3 && natural(base),
           'Invalid source excerpt.');
         if (parents !== null) operators(parents);
-        if (width === 13) {
-          if (flags & 4) length(request, 0);
-          else operators(request);
+        if (inline !== null) {
+          require(!(flags & 4), 'Unexpected source request token.');
+          operators(inline);
+        }
+        return {source, base, span: excerpt === null ? 0 : text(excerpt, 240)};
+      });
+      const [address, lengthInWords] = w['javascript-data'](data);
+      require(size === lengthInWords, 'Invalid source storage.');
+      const stream = new DataView(w.memory.buffer, address, size * 4);
+      const octet = i => {
+        const b = i < size ? stream.getUint32(i * 4, true) : 256;
+        require(b < 256, 'Invalid or truncated source data.');
+        return b;
+      };
+      let pc = 3 * ((count - 1) >> 5), start = 0, line = 0, column = 0;
+      const word = () => {
+        let n = 0;
+        for (let shift = 0; ; shift += 7) {
+          const b = octet(pc++);
+          require((shift < 28 || b < 8) && (!shift || b), 'Invalid source data integer.');
+          n |= (b & 127) << shift;
+          if (b < 128) return n;
+        }
+      };
+      for (let i = 0; i < count; i++) {
+        if (i && !(i & 31)) {
+          const at = 3 * ((i >> 5) - 1);
+          require(pc === (octet(at) | octet(at + 1) << 8 | octet(at + 2) << 16),
+            'Invalid source data run.');
+          start = line = column = 0;
+        }
+        const tag = word(), id = tag >> 2, mode = tag & 3;
+        require(id <= records.length && (!anchor || tag === 4), 'Invalid source description ID.');
+        require(!mode || line, 'Missing previous source position.');
+        if (!id || records[id - 1].source === null) {
+          require(!mode, 'Missing source coordinates.');
+          continue;
+        }
+        const {base, span} = records[id - 1];
+        const residual = mode === 1 ? 0 : R(word()), lines = mode ? mode - 1 : R(word());
+        const width = word(), next = word();
+        //~ The estimate can exceed 32 bits. Only explicit residuals permit
+        //~ fallback to the previous start when the estimate is out of range.
+        const estimate = start + 40 * lines + next - column;
+        start = mode === 1 ? estimate : residual + (estimate >= 0 && estimate < 1073741824 ? estimate : start);
+        line += lines;
+        const end = start + width;
+        column = next;
+        require(start >= 0 && end < 1073741824 && line > 0 && line < 1073741824 &&
+          column && column < 1073741824 && (base === null || (base <= start && start <= base + span)),
+          'Invalid source location extent.');
+      }
+      require(pc === size, 'Trailing source data.');
+    }
+    function locationMap(table, expected, level, bounds) {
+      if (table === null) return 0;
+      length(table, 4);
+      const owner = at(table, 0), data = at(table, 1), pool = at(table, 2), count = at(table, 3);
+      require(natural(owner) && (expected === null || expected === owner) &&
+        (!bounds || (owner >= bounds[0] && owner < bounds[1])), 'Invalid source location owner.');
+      validateLocationData(data, Array.from({length: length(pool, 0, 4096)}, (_, i) => at(pool, i)), count, level);
+      return count;
+    }
+    let markers, keyword;
+    function definition(attributes) {
+      const pairs = r[w['core-cons-type'].value];
+      function pair(item) {
+        require(type(item) === pairs.type, 'Invalid definition metadata.');
+        return pairs.read(item);
+      }
+      const [, parameters, anchor] = pair(attributes);
+      if (anchor !== null) {
+        const [, data, description] = pair(anchor);
+        validateLocationData(data, [description], 1, 1, true);
+      }
+      const invalid = 'Invalid function signature.';
+      if (!markers) {
+        markers = new Map();
+        for (const [bank, slot, name] of preset().markers) {
+          const symbols = slotSymbols[bank], array = r[slotsType];
+          require(isSlots(type(symbols)) && slot < array.length(symbols), invalid);
+          const symbol = array.read(symbols, slot), header = r[type(symbol)];
+          require(header?.signature === 'iIlrRRR' && (header.read(symbol)[0] & 63) === 6, invalid);
+          if (name === 'UNKNOWN') keyword = header.read(symbol)[5];
+          markers.set(symbol, name);
+        }
+        require(keyword, invalid);
+      }
+      if (markers.get(parameters) === 'UNKNOWN') return;
+      //~ Bound the entire tree as in %COPY-SIGNATURE, including dotted tails.
+      //~ Keep symbol identities and list structure. Other literals are opaque.
+      let remaining = 4096, characters = 4096;
+      function signature(value, depth) {
+        require(depth <= 32 && --remaining >= 0, 'Invalid function signature depth or size.');
+        if (value === null) return null;
+        if (Number.isInteger(value)) return false;
+        const header = r[type(value)];
+        if (header === pairs) {
+          const items = [];
+          do {
+            require(--remaining >= 0 && --work >= 0, 'Circular or oversized function signature.');
+            const [, head, rest] = pairs.read(value);
+            items.push(signature(head, depth + 1));
+            value = rest;
+          } while (value !== null && type(value) === pairs.type);
+          if (value !== null) items.tail = signature(value, depth + 1);
+          return items;
+        }
+        if (header?.type === packedType) characters -= text(value, characters);
+        else {
+          require(header?.signature === 'iIlrRRR' || header?.signature === 'iIlrRRRl', invalid);
+          const [tag, n, , digits, , , , scalar] = header.read(value), kind = tag & 63;
+          if (scalar !== undefined)
+            require(kind === 1 && digits === null && n === Math.sign(Number(scalar)), invalid);
+          else if (kind === 1) {
+            //~ At most 256 bits, including the negative endpoint -2^256.
+            const limbs = r[type(digits)];
+            require(limbs?.array && limbs.signature === 'i' && Math.abs(n) === 1, invalid);
+            let size = limbs.length(digits), magnitude = 0n;
+            require(size > 0 && size <= 18 && limbs.read(digits, size - 1), invalid);
+            while (size) {
+              const digit = limbs.read(digits, --size);
+              require(natural(digit) && digit < 32768, invalid);
+              magnitude = (magnitude << 15n) + BigInt(digit);
+            }
+            require(magnitude < (1n << 256n) + BigInt(n < 0), invalid);
+          } else if (kind === 6) return value;
+          else require(kind === 3 || kind === 4 || (kind === 16 && natural(n) && n < 1114112), invalid);
+        }
+        return false;
+      }
+      //~ Follow COMPILER-MACRO-PARAMETERS without entering Lisp before root
+      //~ publication. Defaults and keyword names introduce no bindings.
+      const seen = new Set(), list = Array.isArray;
+      const parts = ['', '&OPTIONAL', '&REST', '&KEY', '&ALLOW-OTHER-KEYS', '&AUX'];
+      function bindings(items, outer) {
+        let mode = '';
+        function bind(name, pattern) {
+          if (pattern && (name === null || list(name))) return bindings(name);
+          require(name && !list(name) && !markers.has(name), invalid);
+          const [, id, , , , home] = r[type(name)].read(name);
+          require(id > 1 && home !== keyword, invalid);
+          if (mode !== '&AUX') {
+            require(!seen.has(name), 'Duplicate function parameter.');
+            seen.add(name);
+          }
+        }
+        if (items === null) return;
+        if (!list(items)) return bind(items);
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i], marker = markers.get(item);
+          if (marker === '&WHOLE' || marker === '&ENVIRONMENT') {
+            if (marker === '&WHOLE') require(!i, invalid);
+            else {require(outer, invalid); outer = false;}
+            bind(items[++i], marker === '&WHOLE');
+          } else if (marker) {
+            const next = marker === '&BODY' ? '&REST' : marker;
+            require(parts.indexOf(next) > parts.indexOf(mode) &&
+              (next !== '&ALLOW-OTHER-KEYS' || mode === '&KEY'), invalid);
+            mode = next;
+            if (mode === '&REST') bind(items[++i], true);
+          } else {
+            require(mode !== '&REST' && mode !== '&ALLOW-OTHER-KEYS', invalid);
+            if (!mode || !list(item)) bind(item, !mode);
+            else {
+              require(item.tail === undefined && item.length <= (mode === '&AUX' ? 2 : 3), invalid);
+              const name = item[0];
+              if (mode === '&KEY' && list(name)) {
+                require(name.tail === undefined && name.length === 2 && !list(name[0]) && name[0] !== false, invalid);
+                bind(name[1], true);
+              } else bind(name, mode !== '&KEY');
+              if (item.length === 3) bind(item[2]);
+            }
+          }
+        }
+        if (items.tail !== undefined) {
+          require(!mode || mode === '&OPTIONAL', invalid);
+          bind(items.tail);
         }
       }
-      return count;
+      bindings(signature(parameters, 0), true);
     }
     for (const index of locationOwners) {
       const layout = x[g[index]], fields = layout.read(A[index]), slot = layout.entry;
       try {
-        if (slot >= 0) {
+        if (slot < 0 && fields[1] === -1) {
+          if (fields[5] !== null) definition(fields[5]);
+        } else if (slot >= 0) {
           const module = fields[slot - 1], code = fields[slot + 3], id = fields[slot + 4];
           const bounds = listingBounds.get(module), header = r[type(code)];
           require(bounds && header?.signature === 'iIlrRRR', 'Invalid native listing descriptor.');
           const [tag, size, , , indices, maps, extra] = header.read(code);
-          require((tag & 63) === 9 && extra === null && (!size || size === bounds[2]),
-            'Invalid native listing storage.');
+          require((tag & 63) === 9 && size === bounds[2], 'Invalid native listing storage.');
           if (!visited.has(code)) {
-            visited.set(code, module);
             const count = length(indices, 1, 1048576);
             if (maps !== null) length(maps, count);
+            if (extra !== null) length(extra, 2, count * 2);
             for (let i = 0; i < count; i++) {
               const body = at(indices, i);
               require(body === null || (size && natural(body) && body >= bounds[0] && body < bounds[1]),
                 'Invalid native listing index.');
-              if (maps !== null) locationMap(at(maps, i), body, body === null ? 0 : 3, bounds);
+              if (maps !== null) locationMap(at(maps, i), body, body === null ? 1 : 3, bounds);
             }
+            require((work -= bounds[4]) >= 0, 'Excessive native source references.');
+            visited.set(code, {module, check: bounds[3](indices, maps, extra, vectors, true)});
           }
-          require(visited.get(code) === module && natural(id) && id < vectors.length(indices),
+          const record = visited.get(code);
+          require(record?.module === module && natural(id) && id < vectors.length(indices),
             'Invalid native listing generation.');
-          const body = at(indices, id);
-          require(body === null || body === F(fields[slot]), 'Native listing names another function.');
+          const direct = fields[slot + 2];
+          const worker = direct === null ? null : r[type(direct)].read(direct);
+          require(!worker || worker[slot - 1] === module, 'Invalid native source worker.');
+          record.check(id, F(fields[slot]), worker ? F(worker[slot]) : undefined);
         } else {
           const payload = fields[4];
           length(payload, 2);
@@ -2614,7 +3047,7 @@ if (imageBase && this.vm["core-object-type"]) {
   this.imageBase = imageBase;
   this.#nameRecords = nameRecords;
 }
-this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const E=this.vm["native-code-storage"](l);let T=this.nativeModules.get(E);if(!T){const[c,p]=this.vm["native-code-bytes"](l),u=new Uint8Array(this.vm.memory.buffer,c,p).slice(),v=new WebAssembly.Module(u);T=loadNativeInstance(v,u,this.vm,o);T.length=p;T.code=this.vm["core-native-code"]?.(null,c,p)??null,this.nativeModules.set(E,T)}const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
+this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);bindNativeLocations(this,o);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const T=cachedNativeModule(this,o,l);const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
 if(e?.dev)try{await a.connectDevelopment(e.dev)}catch(error){a.close();throw error}
 if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}async connectDevelopment(options = true) {
   if (this.dev && !this.dev.closed) throw new Error("Development REPL already connected.");
@@ -2629,13 +3062,14 @@ if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate
     this.dev.filesystem = filesystem;
   } catch (error) { filesystem?.close(); throw error; }
 }
-saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}
+saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires the original Wasm bytes.");if(!this.vm["core-checkpoint-safe"]())throw new Error("Saving a Miricl image requires a single Lisp thread and no live sockets.");return ae(this.vm,this.imageBase,this.javascript?.weakHashTables,this.#nameRecords,this.#coldSize)}
   prepareInput(source, {source: name, revision, line = 1, column = 1, start = 0, eof = false}) {
     const bridge = this.javascript;
     const valid = (value, min) => Number.isSafeInteger(value) && value >= min && value <= 0x3fffffff;
     if (!valid(line, 1) || !valid(column, 1) || !valid(start, 0) ||
         (name != null && typeof name !== "string") ||
-        (revision != null && typeof revision !== "string" && !(Number.isSafeInteger(revision) && revision >= 0)))
+        (revision != null && (typeof revision === "string"
+          ? revision.length > 256 || [...revision].length > 128 : !valid(revision, 0))))
       throw new TypeError("Invalid source name, revision or starting position.");
     this.vm["diagnostic-request"](name == null ? null : bridge.makeText(name),
       revision == null ? null : typeof revision === "string" ? bridge.makeText(revision) : bridge.makeInteger(BigInt(revision)),

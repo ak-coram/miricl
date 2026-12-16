@@ -1,0 +1,61 @@
+From: miricl contributors
+Subject: [PATCH] Respect installed binding names and lexical macroexpansion context
+
+--- a/contrib/slynk-package-fu.lisp
++++ b/contrib/slynk-package-fu.lisp
+@@ -47,21 +47,10 @@
+            (ccl::sd-refnames definition))))
+ 
+ (defun list-class-symbols (name)
+-  (let* ((class (find-class name))
+-         (slots (slynk-mop:class-direct-slots class)))
+-    (labels ((extract-symbol (name)
+-               (if (and (consp name) (eql (car name) 'setf))
+-                   (cadr name)
+-                   name))
+-             (slot-accessors (slot)
+-               (nintersection (copy-list (slynk-mop:slot-definition-readers slot))
+-                              (copy-list (slynk-mop:slot-definition-readers slot))
+-                              :key #'extract-symbol)))
+-      (list* (class-name class)
+-             (mapcan #'slot-accessors slots)))))
++  (slynk-backend::miricl-class-symbols name *package*))
+ 
+ (defslyfun export-structure (name package)
+-  (let ((*package* (guess-package package)))
++  (let* ((*package* (guess-package package)) (*buffer-package* *package*))
+     (when *package*
+       (let* ((name (from-string name))
+              (symbols (cond #+(or sbcl ccl)
+--- a/slynk/slynk.lisp
++++ b/slynk/slynk.lisp
+@@ -2938,7 +2938,7 @@
+ ;;;; Macroexpansion
+ 
+ (defvar *macroexpand-printer-bindings*
+-  '((*print-circle* . nil)
++  '((*print-circle* . t)
+     (*print-pretty* . t)
+     (*print-escape* . t)
+     (*print-lines* . nil)
+@@ -3915,7 +3915,7 @@
+   (let ((alist '()))
+     (flet ((consider (symbol)
+              (let ((indent (symbol-indentation symbol)))
+-               (when indent
++               (when (or indent (gethash symbol cache))
+                  (unless (equal (gethash symbol cache) indent)
+                    (setf (gethash symbol cache) indent)
+                    (let ((pkgs (mapcar #'package-name
+--- a/contrib/slynk-mrepl.lisp
++++ b/contrib/slynk-mrepl.lisp
+@@ -231,6 +231,9 @@
+                  (send-to-remote-channel
+                   (mrepl-remote-id repl)
+                   `(:write-values ,(make-results results)))))
++          ;; Channel input does not run the RPC pre-reply hooks.
++          (let ((slynk::*buffer-package* *package*))
++            (slynk::sync-indentation-to-emacs))
+           (send-prompt repl))))))
+ 
+ (defun prompt-arguments (repl condition)

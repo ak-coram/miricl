@@ -36,6 +36,9 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
           (initializer-for (file-symbol "%FASL-HIR-INITIALIZER"))
           (*default-direct-linking* direct-linking)
           (*library-direct-links* (make-hash-table :test 'eq))
+          ;; Each top-level form lowers separately. Intern equal source
+          ;; descriptions across the whole library, just as COMPILE-FILE does.
+          (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal))
           (roots nil))
       (progv (mapcar #'file-symbol '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-COLLECT-OBJECT-REFERENCES"))
              (list records (make-hash-table :test 'eq) nil)
@@ -45,17 +48,16 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
                  ;; macro definitions exactly as they do during an interactive LOAD.
                  (funcall execute initializer))
                  (compile-source-form (original expanded)
-                   (let ((debug (if (eq *debug-region* :namespace)
-                                    (namespace-option original "miriclj/debug") *debug-region*)))
+                   (let ((debug (effective-debug-region original)))
                      (multiple-value-bind (wire declarations) (form-payload original expanded debug)
                        (when declarations
                          (emit (funcall initializer-for `(mapc #'intern-var ',declarations))))
-                       ;; Execute the annotated wire while each reader
-                       ;; is live. Only explicit retention goes on disk.
+                       ;; Execute while this reader is live. Strip one-shot
+                       ;; sites and request tokens from every serialized
+                       ;; unit, including the packaged core.
                        (let ((*diagnostic-phase* :execution))
                          (emit (vector :hir wire)
-                               (unless *building-core-library*
-                                 (vector :hir (miricl-compiler::strip-transient-locations wire)))))))))
+                               (vector :hir (miricl-compiler::strip-transient-locations wire))))))))
           ;; Lowering normally installs primitive Vars on first name resolution.
           ;; A runtime loading precompiled code goes straight to the Var reads.
           (when *building-core-library*

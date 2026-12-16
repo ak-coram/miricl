@@ -308,7 +308,13 @@
   ;; The snapshot's presence and discovery masks each occupy one u32.
   (when (> (length fields) 32)
     (error "Cannot save ~S with ~D fields. Snapshot masks support at most 32." name (length fields)))
-  (let* ((types (mapcar (lambda (field) (car (last field))) fields))
+  (let* ((native (member name '($native-function $native-located-function $native-debug-function)
+                         :test #'string-equal))
+         ;; A descriptor is installed at construction. Only the runtime
+         ;; can detach it, so it remains read-only in the image interface.
+         (types (loop for field in fields for type = (car (last field))
+                      collect (if (and native (string-equal (second field) '$debug-code))
+                                  (core-unmut type) type)))
          ;; Executable proof hints are process-local. Immutable fields are
          ;; constructor arguments, so merely omitting CORE-SET is insufficient.
          (transient (loop for field in fields collect
@@ -343,10 +349,13 @@
       (func (export ,(format nil "core-set:~D" id)) (param $object externref)
         ,@(loop for field in types for index from 0 when (core-mut-p field)
                 collect `(param ,(core-field-variable index) ,(core-external-type (core-unmut field))))
-        ,@(loop for field in types for hidden in transient for index from 0 when (core-mut-p field)
-                collect `(struct.set ,name ,index ,value
-                            ,(if hidden (core-field-default (core-unmut field))
-                                 (core-field-write (core-unmut field) `(local.get ,(core-field-variable index))))))))))
+        ,@(loop for field in types for spec in fields for hidden in transient for index from 0
+                when (core-mut-p field)
+                collect (let ((new (if hidden (core-field-default (core-unmut field))
+                                       (core-field-write (core-unmut field) `(local.get ,(core-field-variable index))))))
+                          (if (and native (string-equal (second spec) '$direct))
+                              `(call $core-set-direct ,value ,new)
+                              `(struct.set ,name ,index ,value ,new))))))))
 
 (defun core-hir-location-check ()
   ;; Restoring the graph precedes publication of any Lisp roots. Walk only
@@ -411,8 +420,22 @@
       (append
         (core-root-functions types)
         `(,(core-hir-location-check)
+          ;; Restore fills an empty slot. Replacing a live worker instead
+          ;; invalidates its marker ordinals, even for the same module.
+          ;; Never clear the descriptor shared by sibling functions.
+          (func $core-set-direct (param $fn (ref $native-function)) (param $new (ref null $native-direct-code))
+            (local $old (ref null $native-direct-code))
+            (local.set $old (struct.get $native-function $direct (local.get $fn)))
+            (if (ref.eq (local.get $old) (local.get $new)) (then (return)))
+            (if (i32.and (i32.eqz (ref.is_null (local.get $old)))
+                         (ref.test (ref $native-located-function) (local.get $fn)))
+              (then (struct.set $native-located-function $debug-code
+                (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))))
+            (struct.set $native-function $direct (local.get $fn) (local.get $new)))
           (global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
           (export "core-vector-type" (global $core-vector-type))
+          (global $core-cons-type i32 (i32.const ,(position '$cons types :key #'car :test #'string-equal)))
+          (export "core-cons-type" (global $core-cons-type))
           (func (export "core-vector-word") (param $data externref) (result i32)
             (local $vector (ref $vector)) (local $word (ref null eq))
             (local.set $vector (call $vector-data (any.convert_extern (local.get $data))))
@@ -514,10 +537,18 @@
             (local.set $value (any.convert_extern (local.get $object)))
             ,@(loop for (name) in types for id from 0 collect
                 `(if (ref.test (ref ,name) (local.get $value))
-                   (then (return (i32.const ,(if (member name excluded :test #'string-equal) -1 id))))))
+                   (then
+                     ;; Scalar worker grants are transient. Save just the
+                     ;; packet entry, including its locations when present.
+                     ,@(when (member name '($native-located-function $native-debug-function) :test #'string-equal)
+                         `((if (ref.is_null (struct.get $native-located-function $debug-code
+                                  (ref.cast (ref $native-located-function) (local.get $value))))
+                             (then (return (i32.const ,(position '$native-function types
+                                                           :key #'car :test #'string-equal)))))))
+                     (return (i32.const ,(if (member name excluded :test #'string-equal) -1 id))))))
             (i32.const -1))
           (func (export "core-checkpoint-safe") (result i32)
-            (ref.is_null (call $cdr (global.get $threads))))
+            (i32.and (ref.is_null (call $cdr (global.get $threads))) (i32.eqz (call $loopback-active))))
           ,@(loop for (array global type-export copy-export) in
                   '(($native-bytes $core-native-bytes-type "core-native-bytes-type" "core-native-code")
                     ($digits $core-digits-type "core-digits-type" "core-digits-from-bytes"))

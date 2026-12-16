@@ -31,6 +31,10 @@
 
 (defun payload (name parameters emitter &optional debug)
   (let* ((*ordinary-debug-level* (or (miricl-compiler::compiler-primitive 33 nil) 1))
+         ;; A file can contain many independent payloads. Charge each
+         ;; lowering unit as the CL frontend does, so a large early form
+         ;; cannot strip positions from every later definition.
+         (miricl-compiler::*hir-location-budget* 65536)
          (*hir-unit* (miricl-compiler::make-hir-unit-record)) (*hir-specials* nil)
          (*hir-debug-sites* nil) (*hir-debug-info-enabled* debug)
          (*hir-debug-level* (if debug 3 *ordinary-debug-level*))

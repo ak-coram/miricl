@@ -18,7 +18,9 @@ for (const statement of ["const {DevRepl} = await import('./dev-repl.mjs');",
   if (adapter.split(statement).length !== 2) throw new Error('Expected one adapter dependency: '+statement);
   adapter = adapter.replace(statement, '');
 }
-const browser = await localModule('dev-repl.mjs', 'DevRepl') + await localModule('dev-filesystem.mjs', 'DevFilesystem');
+const browser = await localModule('dev-status.mjs', 'devStatusIndicator') +
+  await localModule('loopback.mjs', 'Loopback') +
+  await localModule('dev-repl.mjs', 'DevRepl') + await localModule('dev-filesystem.mjs', 'DevFilesystem');
 const core = browser + adapter;
 // The embedded adapter has the complete runtime/development API. Terminal
 // argument parsing and host filesystem mounting belong to the external launcher.
@@ -37,6 +39,7 @@ let cli = (await read('repl.mjs')).replace(/^#!.*\n/, '').replace(/^import .*;\n
   .replace("const {TerminalDebugger} = await import('./terminal-debugger.mjs');", '')
   .replace('node scripts/repl.mjs', 'node miricl.js');
 const terminalSupport = await localModule('host-filesystem.mjs', 'HostFilesystem') +
+  await localModule('host-loopback.mjs', 'HostLoopback, checkPorts') +
   await localModule('repl-diagnostics.mjs', 'diagnosticUI') +
   await localModule('terminal-debugger.mjs', 'TerminalDebugger') +
   await localModule('miricl-loader.mjs', 'loadMiricl, getMiriclAdapter, extractComponentCore') +

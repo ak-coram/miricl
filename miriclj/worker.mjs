@@ -32,7 +32,9 @@ onmessage = async ({data}) => {
   try {
     if (data.type === 'start') {
       postMessage({type: 'status', message: 'Loading miriclj'});
-      session = await loadMiricl(new URL('miriclj-image.wasm.gz', import.meta.url), {onDebugger, dev: data.development,
+      session = await loadMiricl(new URL('miriclj-image.wasm.gz', import.meta.url), {onDebugger,
+        dev: data.development && {...data.development,
+          onStatus: state => postMessage({type: 'development', state})},
         onNamespace: namespace => postMessage({type: 'namespace', namespace}),
         onThreadError: ({message, output, diagnostic, warnings, backtrace}) =>
           postMessage({type: 'thread-error', message, output, diagnostic, warnings, backtrace}),

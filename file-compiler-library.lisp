@@ -97,12 +97,11 @@
                  (fboundp 'miricl-compiler::compile-minimal-function))
         (setq recipe (%%compile 49 (miricl-compiler::compile-minimal-function object nil)))))
     (unless recipe (error "Cannot preserve function identity in a compiled file: ~S." object))
-    (case (svref recipe 0)
-      (0 (list 12 0 (svref recipe 2) (%fasl-reference (svref recipe 1))
-               (%fasl-reference (svref recipe 3)) (%fasl-reference (svref recipe 4))))
-      (1 (list 12 1 (svref recipe 2) (%fasl-reference (svref recipe 1))
-               -1 (%fasl-reference (svref recipe 3))))
-      (otherwise (error "Invalid function externalization recipe.")))))
+    (let* ((kind (svref recipe 0)) (doc (svref recipe (- 4 kind)))
+           (data (%%debugger 28 object)))
+      (list 12 kind (svref recipe 2) (%fasl-reference (svref recipe 1))
+            (if (zerop kind) (%fasl-reference (svref recipe 3)) -1)
+            (%fasl-reference (when (or doc data) (cons doc data)))))))
 
 (defun %fasl-load-function (index record)
   (unless (and (= (miricl-compiler::compiler-list-length record "function record") 6)
@@ -113,11 +112,16 @@
     ;; Reserve the function before descending into captures. The shell rejects
     ;; calls until validated code, captures and documentation have been installed.
     (setf (aref %fasl-values index) function (aref %fasl-states index) 3)
-    (%%compile 50 1 function
-      (if (zerop (second record))
-          (vector 0 (%fasl-object (fourth record)) (third record)
-                  (%fasl-object (fifth record)) (%fasl-object (sixth record)))
-          (vector 1 (%fasl-object (fourth record)) (third record) (%fasl-object (sixth record)))))
+    (let* ((code (%fasl-object (fourth record)))
+           (captures (when (zerop (second record)) (%fasl-object (fifth record))))
+           (attributes (%fasl-object (sixth record))))
+      (unless (listp attributes) (error "Invalid compiled function attributes."))
+      (let ((data (miricl-debugger::%copy-definition (cdr attributes))))
+        (%%compile 50 1 function
+          (if (zerop (second record))
+              (vector 0 code (third record) captures (car attributes))
+              (vector 1 code (third record) (car attributes))))
+        (when data (%%debugger 29 function data))))
     function))
 
 (defun %fasl-hir-initializer (form &optional environment source-p)
@@ -130,6 +134,7 @@
                    (unless (cdr references) (setf (cdr references) (make-hash-table :test 'eq)))
                    (setf (gethash value (cdr references)) target))))))
          (miricl-compiler::*compiling-evaluation* t)
+        (miricl-compiler::*hir-omit-entry-locations* t)
         (miricl-compiler::*hir-debug-info-enabled* t)
         (miricl-compiler::*hir-debug-write-types* t)
         (miricl-compiler::*hir-load-time-evaluator*
@@ -143,8 +148,7 @@
                      (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment nil t)
                      (miricl-compiler::compile-source-hir (list 'lambda nil form) nil nil nil t)))
            (wire (miricl-compiler::emit-hir-code-checked unit nil (and (cdr references) references))))
-      ;; The name-returning root following the DEFUN setter has no child.
-      ;; Bundle preparation independently checks the executable setter.
+      ;; Bundle preparation independently checks the executable installer.
       (if (and references (= (length (svref wire 1)) 2))
           (progn
             (setf (gethash (car %file-defun) %file-earlier-defuns) (cdr %file-defun))
@@ -204,7 +208,8 @@
                  private)
                (progn (miricl-compiler::copy-native-debug-info debug) debug)))
           ((not (eql id 0))
-           (miricl-compiler::hir-code-error initializer "native debug entry lacks a descriptor")))))
+           (miricl-compiler::hir-code-error initializer "native debug entry lacks a descriptor"))
+          (t (miricl-compiler::check-native-locations (car pair) nil nil)))))
 
 (defun %execute-fasl-initializer (initializer)
   (let ((miricl-debugger::*phase* :validate))
@@ -541,8 +546,8 @@
   (when (and %file-block-active (null environment) (eq (car form) 'defun))
     (let* ((name (second form)) (body (cdddr form))
            (parameters (%file-policy-parameters (third form)))
-           (doc nil) (declarations nil))
-      (multiple-value-setq (body doc) (miricl-compiler::compiler-declaration-body body))
+           (declarations nil))
+      (setq body (miricl-compiler::compiler-declaration-body body))
       (when (assoc name %file-block-definitions :test #'equal)
         (miricl-compiler::compiler-input-fail "block definition" form "duplicate function name"))
       (when (and (symbolp name) (macro-function name))
@@ -577,11 +582,9 @@
                 miricl-debugger::*origin*) %file-block-definitions)
         (setq %file-block-complete (and %file-block-complete %compilation-complete)))
       (when (or (null %file-block-entries) (member name %file-block-entries :test #'equal))
-        (push (%compile-form (list 'setf (list 'fdefinition (list 'quote name))
-                                   (list 'function name)) environment) %file-block-forms)
-        (when doc
-          (push (%compile-form (list 'setf (list 'documentation (list 'quote name) ''function) doc)
-                               environment) %file-block-forms)))
+        (push (%compile-form
+                (%definition-form '%install-defun (list 'function name) name (third form) (cdddr form))
+                environment) %file-block-forms))
       t)))
 
 (defun %compile-top-body (body environment compile-time-too)
@@ -720,6 +723,7 @@
 (defun %load-compiled-unit (stream end print)
   ;; Bind these afresh for each unit, as if loading its original FASL separately.
   (let* ((*package* *package*) (*readtable* *readtable*)
+         (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal))
          (%fasl-readtable (copy-readtable nil))
          (payload (miricl-compiler::read-unit-payload stream end))
          (%fasl-records (coerce (second payload) 'vector))
@@ -781,6 +785,7 @@
          (target (if outputp (compile-file-pathname first :output-file output-file) (compile-file-pathname first)))
          (%file-compiling t) (%file-hir-parameters t) (%file-load-values (make-hash-table :test 'eq))
          (%file-lexical-names (make-array 16 :adjustable t :fill-pointer 0))
+         (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal))
          (%fasl-records (make-array 32 :adjustable t :fill-pointer 0))
          (%fasl-seen (make-hash-table :test 'eq)) (%fasl-roots nil) (%file-top-declarations nil)
          (%file-definition nil) (%file-definition-id 0) (%file-ir (when compact :compact))

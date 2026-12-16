@@ -1620,6 +1620,16 @@
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $c (call $car (call $cdr (call $cdr (local.get $args)))))
+  ;; A host that loads executable native modules also checks their source
+  ;; markers. WASI rejects the native install itself as usual.
+  #@(if (i32.eq (local.get $mode) (i32.const 58))
+    (then
+      (if (ref.is_null (table.get $native-services (i32.const 0))) (then (return (ref.null eq))))
+      ,(wat-fail-when #@(ref.is_null (table.get $native-services (i32.const 1))) :unsupported)
+      (return (ref.cast (ref null eq) (any.convert_extern
+        (call_indirect $native-services (type $native-service)
+          (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+          (extern.convert_any (local.get $c)) (i32.const 1)))))))
   #@(if (i32.eq (local.get $mode) (i32.const 57))
     (then (return_call $transient-locations (local.get $a) (local.get $b))))
   #@(if (i32.eq (local.get $mode) (i32.const 56))
@@ -1698,7 +1708,7 @@
         (then (if (i32.and (i32.eq (call $value-n (local.get $a)) (i32.const 2147483641))
                     (i32.or (i32.eq (local.get $mode) (i32.const 44))
                       (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $a))) (f64.const 0))))
-          (then (local.set $compiled (call $apply ,(clos-library-reference 'miricl-compiler::copy-hir-code)
+          (then (local.set $compiled (call $apply ,(clos-library-reference 'miricl-compiler::export-hir-code)
                   (call $cons (struct.get $obj $a (ref.cast (ref $obj) (local.get $a))) (ref.null eq))))
             (if (i32.eq (local.get $mode) (i32.const 44))
               (then (return (call $cons (local.get $compiled) (call $int

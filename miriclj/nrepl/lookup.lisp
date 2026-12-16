@@ -1,0 +1,223 @@
+;;;; Resolve names against the application's current registry on every call.
+(in-package #:miriclj.nrepl)
+
+(session-option "nrepl.middleware.lookup/*lookup-fn*")
+(session-option "nrepl.middleware.completion/*complete-fn*")
+
+(defparameter *special-forms*
+  '(("if" "Evaluate one branch according to the test." "test" "then" "else?")
+    ("let*" "Bind local names sequentially." "bindings" "exprs*")
+    ("letfn*" "Bind mutually recursive functions." "bindings" "exprs*")
+    ("loop*" "Establish a recur target with initial bindings." "bindings" "exprs*")
+    ("fn*" "Create a function." "name?" "params" "body*")
+    ("recur" "Repeat the nearest loop or function with new arguments." "exprs*")
+    ("do" "Evaluate expressions in order, returning the last result." "exprs*")
+    ("quote" "Return a form as data." "form")
+    ("var" "Return the Var for a symbol." "symbol")
+    ("def" "Intern a Var in the current namespace." "symbol" "doc?" "init?")
+    ("throw" "Raise an exception." "exception")
+    ("try" "Run a body with exception handling and cleanup." "exprs*" "clauses*")
+    ("catch" "Handle matching exceptions inside try." "type" "name" "exprs*")
+    ("handle" "Install a condition handler inside try." "type" "name" "exprs*")
+    ("restart" "Offer a named restart inside try." "name" "params" "exprs*")
+    ("finally" "Run cleanup on exit from try." "exprs*")
+    ("&" "Introduce a rest parameter.")
+    ("new" "Construct an instance." "class" "args*")
+    ("set!" "Change a thread binding or mutable field." "target" "value")
+    ("." "Access a member." "target" "member" "args*")
+    ("case*" "Dispatch on a value.")
+    ("deftype*" "Define a type.")
+    ("reify*" "Construct an implementation of interfaces.")
+    ("monitor-enter" "Acquire a monitor." "object")
+    ("monitor-exit" "Release a monitor." "object")
+    ("clojure.core/import*" "Import a class." "name")))
+
+(defun meta-field (meta key)
+  (miriclj::value-get meta (miriclj::keyword-value key)))
+
+(defun add-hints (info meta docs arglists)
+  (let ((doc (and docs (meta-field meta "doc")))
+        (args (and arglists (meta-field meta "arglists"))))
+    (when (stringp doc) (setf (gethash "doc" info) doc))
+    (when (and args (or (miriclj::kindp args :list) (miriclj::kindp args :vector)))
+      (setf (gethash "arglists" info) (miriclj:pr-value args))))
+  info)
+
+(defun lookup-info (ns name)
+  (unless (gethash ns miriclj::*namespaces*) (error "No such namespace: ~A" ns))
+  (when (miriclj::special-form-name-p name)
+    (let ((entry (assoc name *special-forms* :test #'equal)))
+      (return-from lookup-info
+        (dict "name" name "ns" "clojure.core" "special-form" "true"
+              "forms" (list (cons name (cddr entry))) "doc" (second entry)))))
+  (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name))))
+    (when var
+      (let* ((meta (miriclj::var-metadata var))
+             (info (dict "name" (wire-name (meta-field meta "name"))
+                         "ns" (miriclj::namespace-binding-name (meta-field meta "ns")))))
+        ;; Expose only nREPL's display metadata. No reader identities,
+        ;; executable annotations, Var roots or compiler internals.
+        (dolist (key '("file" "added" "resource"))
+          (let ((text (meta-field meta key)))
+            (when (stringp text) (setf (gethash key info) text))))
+        (dolist (key '("line" "column"))
+          (let ((n (meta-field meta key)))
+            (when (typep n '(integer 1 2147483647)) (setf (gethash key info) n))))
+        (dolist (key '("macro" "deprecated" "special-form" "protocol"))
+          (let ((v (meta-field meta key)))
+            (cond ((stringp v) (setf (gethash key info) v))
+                  ((or (eq v t) (miriclj::clj-var-p v) (miriclj::named-value-p v))
+                   (setf (gethash key info) (miriclj:pr-value v))))))
+        (add-hints info meta t t)
+        (setf (gethash "arglists-str" info) (gethash "arglists" info ""))
+        info))))
+
+(defun starts-with (text prefix)
+  (and (<= (length prefix) (length text)) (string= prefix text :end2 (length prefix))))
+
+(defun matches-name (text prefix &optional (separator #\-))
+  ;; Match initial segments of dash-separated words as well as a plain
+  ;; prefix. For instance, map-i and mapi both match map-indexed.
+  (when (zerop (length prefix)) (return-from matches-name t))
+  (when (and (plusp (length text)) (char= (char text 0) (char prefix 0)))
+    (let ((index 1) (skip nil))
+      (loop for i from 1 below (length text) while (< index (length prefix)) do
+        (let ((c (char text i)))
+          (cond ((char= c separator)
+                 (setf skip nil)
+                 (when (char= c (char prefix index)) (incf index)))
+                ((and (not skip) (char= c (char prefix index))) (incf index))
+                (t (setf skip t)))))
+      (= index (length prefix)))))
+
+(defun local-aliases (ns)
+  (miricl-threads:without-interrupts
+    (loop with base = (concatenate 'string ns "/")
+          for alias being the hash-keys of miriclj::*namespace-aliases*
+          when (starts-with alias base) collect (subseq alias (length base)))))
+
+(defun keyword-candidates (prefix ns)
+  ;; For ::alias/k search the live alias target but retain the caller's
+  ;; spelling in the completion. Bare ::k searches the current namespace.
+  (let* ((auto (starts-with prefix "::"))
+         (slash (and auto (position #\/ prefix)))
+         (scope (if slash (gethash (miriclj::qualified-name ns (subseq prefix 2 slash))
+                                   miriclj::*namespace-aliases*)
+                    ns))
+         (head (if slash (subseq prefix 0 (1+ slash)) (if auto "::" ":")))
+         (tail (subseq prefix (length head)))
+         (owner (and auto scope (concatenate 'string scope "/")))
+         (results nil))
+    (flet ((offer (name)
+             (when (starts-with name tail)
+               (push (dict "candidate" (concatenate 'string head name) "type" "keyword") results))))
+      (when scope
+        (dolist (name (miricl-threads:without-interrupts
+                        (loop for k being the hash-keys of miriclj::*keywords*
+                              when (stringp k) collect k)))
+          (cond ((not auto) (offer name))
+                ((starts-with name owner) (offer (subseq name (length owner)))))))
+      (when (and auto (not slash))
+        (dolist (alias (local-aliases ns)) (offer (concatenate 'string alias "/")))))
+    results))
+
+(defun visible-var (var name scope ns literal)
+  (let* ((qualified (miriclj::clj-var-qualified-name var))
+         (owner (subseq qualified 0 (position #\/ qualified))))
+    (when (if scope (equal scope owner) (equal (miriclj::resolve-qualified name ns) qualified))
+      (let ((meta (miriclj::var-metadata var)))
+        (unless (or (miriclj::truthy-p (meta-field meta "completion/hidden"))
+                    (and (not (or (equal ns owner) (find #\# literal)))
+                         (miriclj::truthy-p (meta-field meta "private"))))
+          (values meta owner))))))
+
+(defun var-candidates (prefix ns extras)
+  (when (starts-with prefix ":") (return-from var-candidates (keyword-candidates prefix ns)))
+  (let* ((literal (or (find-if (lambda (s) (starts-with prefix s)) '("@@#'" "@#'" "#'" "'" "@")) ""))
+         (body (subseq prefix (length literal)))
+         (slash (miriclj::namespace-separator body))
+         (qualifier (when slash (subseq body 0 slash)))
+         (scope (and qualifier
+                     (or (gethash (miriclj::qualified-name ns qualifier) miriclj::*namespace-aliases*)
+                         qualifier)))
+         (tail (if slash (subseq body (1+ slash)) body))
+         (head (if slash (subseq prefix 0 (- (length prefix) (length tail))) literal))
+         (docs (member "docs" extras :test #'equal))
+         (args (member "arglists" extras :test #'equal))
+         (vars (miricl-threads:without-interrupts
+                 (loop for v being the hash-values of miriclj::*vars*
+                       when (miriclj::clj-var-p v) collect v)))
+         (results nil))
+    (dolist (var vars)
+      (let* ((qualified (miriclj::clj-var-qualified-name var))
+             (name (subseq qualified (1+ (position #\/ qualified)))))
+        (when (matches-name name tail)
+          (multiple-value-bind (meta owner) (visible-var var name scope ns literal)
+            (when meta
+              (let* ((root (miriclj::clj-var-root var))
+                     (kind (cond ((miriclj::clj-var-macro-p var) "macro")
+                                 ((or (meta-field meta "arglists") (functionp root)
+                                      (miriclj::clj-function-p root)) "function")
+                                 (t "var")))
+                     (candidate (dict "candidate" (concatenate 'string head name)
+                                      "type" kind "ns" owner)))
+                (push (add-hints candidate meta docs args) results)))))))
+    (unless (or slash (plusp (length literal)))
+      (dolist (entry *special-forms*)
+        (when (and (miriclj::special-form-name-p (car entry)) (matches-name (car entry) tail))
+          (push (dict "candidate" (car entry) "type" "special-form") results)))
+      (dolist (value '("nil" "true" "false"))
+        (when (starts-with value tail)
+          (push (dict "candidate" value "type" "special-form") results)))
+      (miricl-threads:without-interrupts
+        (loop for name being the hash-keys of miriclj::*namespaces* do
+          (when (matches-name name tail #\.) (push (dict "candidate" name "type" "namespace") results))))
+      (dolist (alias (local-aliases ns))
+        (when (matches-name alias tail #\.)
+          (push (dict "candidate" (concatenate 'string alias "/") "type" "namespace") results))))
+    results))
+
+(defun completion-options (options extras)
+  (let ((set (miriclj::make-data :set nil)))
+    (dolist (key extras)
+      (setf set (miriclj::conj-one set (miriclj::keyword-value key))))
+    (miriclj::assoc-pair (option-value options) (miriclj::keyword-value "extra-metadata") set)))
+
+(defun service-result (job)
+  (let* ((lookup (equal (field job "op") "lookup"))
+         (ns (field job "ns" (session-name (request-session job))))
+         (name (field job (if lookup "sym" "prefix")))
+         (custom (or (qualified-var (field job (if lookup "lookup-fn" "complete-fn")))
+                     (miriclj::read-var
+                       (if lookup "nrepl.middleware.lookup/*lookup-fn*"
+                           "nrepl.middleware.completion/*complete-fn*")))))
+    (unless (and (stringp ns) (stringp name))
+      (error "A namespace and ~A must be strings." (if lookup "symbol" "prefix")))
+    (if lookup
+        (dict "info"
+              (if custom
+                  (wire-value (miriclj::invoke-value-2 custom (miriclj::%name :symbol ns)
+                                                        (miriclj::%name :symbol name)))
+                  (lookup-info ns name)))
+        (let* ((options (field job "options" (dict)))
+               (extra (gethash "extra-metadata" options)))
+          (unless (and (listp extra) (every #'stringp extra)) (error "Invalid extra-metadata."))
+          (dict "completions"
+                (if custom
+                    (wire-value (miriclj::invoke-value-3 custom name (miriclj::%name :symbol ns)
+                                                          (completion-options options extra)))
+                    (sort (var-candidates name (if (gethash ns miriclj::*namespaces*) ns "user") extra)
+                          #'string< :key (lambda (v) (gethash "candidate" v)))))))))
+
+(defun queue-query (request)
+  (queue-job request (lambda (job) (with-session job (lambda () (service-result job))))))
+
+(register "lookup" 'queue-query "Resolve a symbol and return its public metadata."
+          (dict "sym" "Symbol name.")
+          (dict "ns" "Resolution namespace." "lookup-fn" "Qualified function of namespace and symbol.")
+          (dict "info" "Symbol metadata."))
+(register "completions" 'queue-query "Complete names in a live namespace."
+          (dict "prefix" "Prefix to complete.")
+          (dict "ns" "Resolution namespace." "complete-fn" "Qualified completion function."
+                "options" "Use extra-metadata for docs and arglists.")
+          (dict "completions" "Candidates with type and namespace."))

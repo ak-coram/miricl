@@ -12,13 +12,22 @@ const programs = new Map();
 for (let i = 1; i < sections.length; i += 2) programs.set(sections[i], sections[i + 1].trimEnd());
 const compiler = process.argv[2] ?? 'miricl.wasm';
 const interpreter = join(dirname(compiler), 'miricl-interpreter.wasm');
-const submit = (vm, name, source = 'request.lisp', level = 2) =>
+const submit = (vm, name, source = 'request.lisp', level = 2, revision = 7) =>
   vm.evaluate(programs.get(name).replace('(debug 2)', '(debug ' + level + ')'),
-    {eof: true, source, revision: 7}).output;
+    {eof: true, source, revision}).output;
 function failure(vm, name) {
   try {submit(vm, name);}
   catch (error) {
     assert.equal(error.diagnostic?.kind, 'type-error', error.message);
+    const stack = error.backtrace.split('\n');
+    for (const {id, site} of error.diagnostic.frames) {
+      if (!site?.source || !site.line) continue;
+      const line = stack[id + 1];
+      assert.ok(line?.trimStart().startsWith(id + ': ') &&
+        line.endsWith(site.source + ':' + site.line + ':' + site.column), error.backtrace);
+    }
+    if (name === 'unrelated') assert.doesNotMatch(error.backtrace, /caller\.lisp/u);
+    if (name === 'hidden-charge') assert.doesNotMatch(error.backtrace, /tests\.lisp/u);
     return error.diagnostic;
   }
   assert.fail('Expected a type error in ' + name);
@@ -40,7 +49,9 @@ function checkPrice(vm, level, call = 'invoice-error') {
   assert.ok(diagnostic.frames.every((row, i) => row.id === undefined || row.id === i));
   if (call === 'invoice-error') {
     const listing = submit(vm, 'list-invoice');
-    assert.match(listing, /cost\.lisp:4:7[^\n]*DOUBLE-COUNT/u);
+    if (level >= 2 || submit(vm, 'native') === 'NIL\n')
+      assert.match(listing, /cost\.lisp:4:7[^\n]*DOUBLE-COUNT/u);
+    else assert.doesNotMatch(listing, /cost\.lisp/u);
     assert.equal(listing.includes(expression), level === 3);
     assert.equal(submit(vm, 'invoice-ok'), '9\n');
   }
@@ -48,15 +59,20 @@ function checkPrice(vm, level, call = 'invoice-error') {
 
 // Work with the saved graph, after the compiler and lexical debug checks
 // have finished. Neither graph mutation nor the JS closure enters history.
-function invoiceTable(vm) {
+function capturedFunction(vm, capture) {
   let fn;
   const callback = vm.javascript.callback;
   vm.javascript.callback = function (value) {
     fn = value;
     return callback.call(this, value);
   };
-  try {submit(vm, 'capture');} finally {vm.javascript.callback = callback;}
+  try {submit(vm, capture);} finally {vm.javascript.callback = callback;}
   assert.ok(fn);
+  return fn;
+}
+
+function locationTable(vm, capture = 'capture') {
+  const fn = capturedFunction(vm, capture);
   const core = vm.vm;
   const fields = object => {
     const prefix = 'core-read:' + core['core-object-type'](object) + ':';
@@ -65,15 +81,39 @@ function invoiceTable(vm) {
   const id = core['core-vector-type'].value, at = core['core-read:' + id];
   const header = fields(fn);
   const info = header.length === 7 && at(at(at(header[4], 1), 0), 6);
-  const table = info ? at(info, 3) : at(fields(header[11])[5], header[12]);
-  return {table, info, at, set: core['core-set:' + id], make: core['core-new:' + id]};
+  const [, , , , indices, maps] = info ? [] : fields(header[11]);
+  const ordinal = header[12];
+  const table = info ? at(info, 3) : at(maps, ordinal);
+  const marker = fields(header[6])[1];
+  const metadata = fields(marker)[5];
+  const [, data, anchor] = fields(fields(metadata)[2]);
+  return {fn, table, info, anchor, data, maps, indices, ordinal, at, set: core['core-set:' + id],
+    make: core['core-new:' + id], length: core['core-array:' + id + ':r']};
 }
 
-async function checkImage(vm, native) {
-  const {table, info, at, set, make} = invoiceTable(vm);
-  const first = at(at(table, 1), 0);
-  const invalid = [[table, 0, 100000], [first, 4, -1], [table, 1, make(at(table, 3) - 1)]];
-  if (!native) invalid.push([info, 3, null]);
+// A later marker must consult the live owner even in a previously
+// marked frame. A different function cannot clear its caller's site.
+function checkLiveMap(vm) {
+  const {fn, maps, ordinal, table, set} = locationTable(vm);
+  const observer = capturedFunction(vm, 'capture-stack');
+  const core = vm.vm;
+  const marked = () => core['native-call1'](observer, null) !== null;
+  const [depth, saved] = core['native-frame-enter-ready'](fn);
+  try {
+    core['native-site'](fn, 1);
+    core['native-site'](observer, 0);
+    assert.ok(marked());
+    set(maps, ordinal, null);
+    core['native-site'](fn, 1);
+    assert.ok(!marked());
+  } finally {
+    set(maps, ordinal, table);
+    core['native-frame-leave'](null, depth, saved, 0);
+  }
+  checkPrice(vm, 1);
+}
+
+async function rejectImages(vm, {at, set}, invalid) {
   for (const [object, slot, poison] of invalid) {
     const old = at(object, slot);
     let bytes;
@@ -84,6 +124,39 @@ async function checkImage(vm, native) {
     await assert.rejects(loadMiricl(bytes), /Invalid source locations at object/u);
     assert.equal(submit(vm, 'invoice-ok'), '9\n');
   }
+}
+
+async function checkImage(vm, native) {
+  const graph = locationTable(vm);
+  const {table, info, anchor, data, maps, ordinal, at, set, make} = graph;
+  const first = at(at(table, 2), 0);
+  // A valid operation descriptor cannot serve as a definition anchor.
+  const invalid = [[table, 0, at(table, 0) + 1], [first, 0, -1], [table, 2, make(0)],
+    [table, 1, at(first, 1)], [table, 3, at(table, 3) - 1], [anchor, 0, at(anchor, 0) & ~8]];
+  // The anchor is an independently valid single-site stream. Changing
+  // just the count would only exercise the trailing-byte check.
+  const short = make(4), pool = make(1);
+  set(pool, 0, anchor);
+  [at(table, 0), data, pool, 1].forEach((value, i) => set(short, i, value));
+  assert.ok(at(table, 3) > 1);
+  for (const poison of [null, short]) {
+    invalid.push(native ? [maps, ordinal, poison] : [info, 3, poison]);
+  }
+  await rejectImages(vm, graph, invalid);
+}
+
+async function checkUnopenedChild(vm) {
+  submit(vm, 'native-owner', 'factory.lisp');
+  const graph = locationTable(vm, 'capture-factory');
+  const {table, maps, indices, ordinal, at, length} = graph;
+  const id = Array.from({length: length(maps)}, (_, i) => i)
+    .find(i => i !== ordinal && at(maps, i) && at(indices, i) === null);
+  assert.ok(id !== undefined);
+  const child = at(maps, id);
+  assert.notEqual(at(child, 0), at(table, 0));
+  await rejectImages(vm, graph, [[child, 0, at(table, 0)], [maps, id, null]]);
+  const restored = await loadMiricl(vm.saveImage());
+  try {assert.equal(submit(restored, 'factory-ok'), '6\n');} finally {restored.close();}
 }
 
 function checkMixed(vm) {
@@ -125,9 +198,45 @@ function checkClosure(vm) {
 }
 
 function checkRetainedText(vm) {
-  const markers = ['visible-T2v3', 'labelled.lisp', 'private-Q8b2', 'zero-N26z', 'ordinary-U88c',
-    'label-A44v', 'failed-B77w', 'omitted-ZZ25.lisp'];
-  assert.deepEqual(restoredMarkers(vm, markers), new Set(['visible-T2v3', 'labelled.lisp']));
+  const markers = ['visible-T2v3', 'labelled.lisp', 'ordinary.lisp', 'private-Q8b2', 'zero-N26z', 'ordinary-U88c',
+    'label-A44v', 'failed-B77w', 'omitted-ZZ25.lisp', 'available-now'];
+  assert.deepEqual(restoredMarkers(vm, markers), new Set(['visible-T2v3', 'labelled.lisp', 'ordinary.lisp']));
+}
+
+function checkDefault(vm) {
+  for (const [call, program, path, spelling] of [
+    ['failed-price', 'default', 'ordinary.lisp', '(+ #|ordinary-U88c|# qty 2)'],
+    ['lexical-error', 'lexical', 'discount.lisp', '(+ price 5)'],
+    ['inline-error', 'inline', 'inline-tax.lisp', '(+ n 5)'],
+  ]) {
+    const report = failure(vm, call);
+    const site = report.frames.find(row => row.site?.source === path)?.site;
+    assert.ok(site, report.text);
+    assert.equal(programs.get(program).slice(site.start, site.end), spelling, report.text);
+    assert.equal(site.excerpt, undefined);
+  }
+}
+
+function checkPredicates(vm) {
+  const source = programs.get('predicates');
+  for (const [call, expression] of [
+    ['empty', '(endp items)'], ['small', '(< price 8)'], ['negated', '(endp lines)'],
+    ['optional', '(endp orders)'], ['captured', '(endp rows)'],
+    ['shown-charge', '(endp queue)'], ['shown-items', '(1+ price)'],
+  ]) {
+    const report = failure(vm, call);
+    const site = report.frames.find(row => row.site?.source === 'tests.lisp')?.site;
+    assert.ok(site, report.text);
+    assert.equal(source.slice(site.start, site.end), expression, report.text);
+    assert.equal(site.excerpt, undefined);
+  }
+  const hidden = failure(vm, 'hidden-charge');
+  assert.ok(!hidden.frames.some(row => row.site?.source === 'tests.lisp'), hidden.text);
+  // An out-of-line callback may still have the enclosing MAPC as its caller.
+  const walk = failure(vm, 'hidden-items');
+  assert.ok(!walk.frames.some(({site}) => site?.source === 'tests.lisp' &&
+    source.slice(site.start, site.end) === '(1+ cost)'), walk.text);
+  assert.equal(submit(vm, 'correct-charges'), '(0 2 1 5 6 7 8 0 0)\n');
 }
 
 async function checkSession(image, native) {
@@ -136,6 +245,7 @@ async function checkSession(image, native) {
     assert.equal(submit(vm, 'native'), native ? 'T\n' : 'NIL\n');
     submit(vm, 'invoice', 'cost.lisp');
     checkPrice(vm, 2);
+    if (native) assert.equal(submit(vm, 'detached-listing'), 'T\n');
     checkProvenance(vm);
     submit(vm, 'closure', 'subtotal.lisp');
     checkClosure(vm);
@@ -146,13 +256,21 @@ async function checkSession(image, native) {
     assert.equal(callers[0].site.line, 5);
     assert.ok(callers.slice(1).every(frame => frame.site.line === 6));
     assert.ok(!failure(vm, 'unrelated').frames.some(row => row.name.endsWith('::TOTAL')));
+    const current = failure(vm, 'current').primary;
+    assert.equal(current.source, 'request.lisp');
+    assert.match(current.excerpt, /available-now/u);
     await checkImage(vm, native);
 
     submit(vm, 'mixed', 'mixed.lisp');
     checkMixed(vm);
-    assert.equal(submit(vm, 'unretained', 'omitted-ZZ25.lisp').split('\n').at(-2), '6');
+    submit(vm, 'unretained', 'omitted-ZZ25.lisp');
+    assert.equal(submit(vm, 'default', 'ordinary.lisp').split('\n').at(-2), '6');
+    submit(vm, 'lexical', 'discount.lisp');
+    submit(vm, 'inline', 'inline-tax.lisp');
     submit(vm, 'coordinates', 'labelled.lisp');
-    failure(vm, 'failed-price');
+    submit(vm, 'predicates', 'tests.lisp');
+    checkPredicates(vm);
+    checkDefault(vm);
     submit(vm, 'histories');
     submit(vm, 'app', 'application.lisp');
     const app = await loadMiricl(await vm.readFile('/price.wasm'));
@@ -160,47 +278,84 @@ async function checkSession(image, native) {
       checkRetainedText(app);
       assert.equal(submit(app, 'result'), '9\n');
       checkPrice(app, 2);
+      checkPredicates(app);
+      checkDefault(app);
       checkClosure(app);
       checkMixed(app);
       submit(app, 'replace', 'replacement.lisp');
       assert.equal(failure(app, 'invoice-error').primary.source, 'replacement.lisp');
       checkPrice(app, 2, 'old-error');
+      submit(app, 'replace', 'cost.lisp', 1, 'saved-v2');
+      const updated = failure(app, 'invoice-error').primary;
+      assert.equal(updated.source, 'cost.lisp');
+      assert.equal(updated.revision, 'saved-v2');
+      assert.equal(Array.from(programs.get('replace')).slice(updated.start, updated.end).join(''), '(+ 5 qty)');
+      checkPrice(app, 2, 'old-error');
     } finally {app.close();}
 
     submit(vm, 'invoice', 'cost.lisp', 3);
     checkPrice(vm, 3);
+    assert.equal(submit(vm, 'mixed-session').trimEnd().split('\n').at(-1), 'T');
     submit(vm, 'histories');
     const reopened = await loadMiricl(vm.saveImage());
-    try {checkPrice(reopened, 3);} finally {reopened.close();}
+    try {
+      checkPrice(reopened, 3);
+      assert.equal(submit(reopened, 'expired-session'), 'T\n');
+    } finally {reopened.close();}
     submit(vm, 'invoice', 'cost.lisp', 1);
+    checkPrice(vm, 1);
+    if (native) checkLiveMap(vm);
+    await checkImage(vm, native);
+    // Churn the bounded ring used only for one-shot input.
+    submit(vm, 'portable');
+    try {for (let i = 0; i < 520; i++) submit(vm, 'refresh');}
+    finally {submit(vm, 'restore-mode');}
+    assert.equal(submit(vm, 'expired-session'), 'T\n');
+    checkDefault(vm);
+    checkPrice(vm, 1);
+    submit(vm, 'invoice', 'cost.lisp', 0);
     assert.doesNotMatch(submit(vm, 'list-invoice'), /cost\.lisp/u);
     assert.ok(!failure(vm, 'invoice-error').frames.some(row => row.site?.source === 'cost.lisp'));
 
     submit(vm, 'initializer', 'initializer.lisp');
+    assert.equal(submit(vm, 'packed-locations'), 'T\n');
+    if (native) assert.equal(submit(vm, 'detached-locations'), 'T\n');
     assert.equal(submit(vm, 'hir-validation'), 'T\n');
-    if (native) assert.equal(submit(vm, 'native-validation'), 'T\n');
+    if (native) {
+      assert.equal(submit(vm, 'native-validation'), 'T\n');
+      submit(vm, 'portable');
+      try {submit(vm, 'native-owner', 'factory.lisp');} finally {submit(vm, 'restore-mode');}
+      assert.equal(submit(vm, 'native-owner-validation'), 'T\n');
+      await checkUnopenedChild(vm);
+      assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
+    }
   } finally {vm.close();}
 }
 
 // Delete the source, then load each artifact separately. Only the records
 // that actually cross the compilation boundary can appear in the report.
-async function checkFiles() {
+async function checkFiles(defaultPolicy = false) {
   const vm = await loadMiricl(compiler);
   try {
-    vm.mountFile('/price.lisp', programs.get('file'));
+    const text = defaultPolicy ? programs.get('file').replace('(declare (optimize (debug 2)))', '') : programs.get('file');
+    vm.mountFile('/price.lisp', text);
     for (const task of ['compile', 'compact', 'block', 'bundle']) submit(vm, task);
     submit(vm, 'discard');
-    for (const format of ['hir', 'compact', 'block', 'native']) {
+    const readers = [['hir', interpreter], ['compact', interpreter], ['block', interpreter], ['native', compiler]];
+    if (defaultPolicy) readers.push(['native', interpreter]);
+    for (const [format, image] of readers) {
       const artifact = await vm.readFile('/price-' + format + '.wasm');
-      const reader = await loadMiricl(format === 'native' ? compiler : interpreter);
+      const reader = await loadMiricl(image);
       try {
         reader.mountFile('/input.wasm', artifact);
         submit(reader, 'load-file');
         const site = failure(reader, 'file-error').primary;
         assert.match(site.source, /price\.lisp$/u);
-        assert.equal(programs.get('file').slice(site.start, site.end), '(pair-cost x)');
+        assert.equal(text.slice(site.start, site.end), '(pair-cost x)');
         assert.equal(site.expansion[0].operator, 'PAIR-COST');
-        assert.match(submit(reader, 'list-file'), /price\.lisp:4:7[^\n]*PAIR-COST/u);
+        const listing = submit(reader, 'list-file');
+        if (defaultPolicy && format === 'native') assert.doesNotMatch(listing, /price\.lisp/u);
+        else assert.match(listing, /price\.lisp:4:7[^\n]*PAIR-COST/u);
         assert.equal(submit(reader, 'file-ok'), '9\n');
       } finally {reader.close();}
     }
@@ -210,4 +365,5 @@ async function checkFiles() {
 await checkSession(compiler, true);
 await checkSession(interpreter, false);
 await checkFiles();
+await checkFiles(true);
 console.log('Retained locations agree in HIR and native listings, traces, FASLs, and restored applications.');
