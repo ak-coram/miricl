@@ -8,6 +8,7 @@ const image = process.argv[2] ?? 'build/lem/miricl-lem.wasm';
 const vm = await loadMiricl(await fs.readFile(image), {onOutput: text => process.stdout.write(text)});
 try {
   await vm.evaluateAsync(applicationCheck, {eof: true});
+  await vm.evaluateAsync(await fs.readFile(new URL('checkpoint.lisp', import.meta.url), 'utf8'), {eof: true});
   await vm.evaluateAsync(await fs.readFile(new URL('ide-services.lisp', import.meta.url), 'utf8'), {eof: true});
   assert.equal((await vm.evaluateAsync('(lem-browser-ide-service-tests:check-macroexpansion)', {eof:true})).output, 'T\n');
   assert.equal((await vm.evaluateAsync('(lem-browser-ide-service-tests:check-diagnostics)', {eof:true})).output, 'T\n');

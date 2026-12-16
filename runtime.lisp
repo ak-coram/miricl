@@ -2,14 +2,14 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-(defun compact-bootstrap-package-forms (forms)
+(defun compact-bootstrap-package-forms (forms imports)
   ;; READ-CLOS-LIBRARY establishes every file's private identities before its
   ;; macros run. Subsequent files often repeat those same imports and exports.
   ;; Keep each symbol's first installation, including generated record names;
   ;; neither the private symbol table nor its identities change. Match only
   ;; the generated preamble, not package operations in library source bodies.
-  (let ((imports (make-hash-table :test 'equal))
-        (exports (make-hash-table :test 'equal)))
+  ;; Keep its exact imports for the compiler literal graph at the end.
+  (let ((exports (make-hash-table :test 'equal)))
     (mapcar
       (lambda (form)
         (let* ((binding (and (consp form) (eq (car form) 'let)
@@ -31,8 +31,12 @@
                         (export ',exported package))))
               (let* ((old-imports (gethash name imports))
                      (old-exports (gethash name exports))
-                     (new-imports (remove-if (lambda (symbol) (member symbol old-imports)) imported))
+                     (new-imports (loop for symbol in imported
+                                        unless (member symbol old-imports) collect symbol))
                      (new-exports (remove-if (lambda (symbol) (member symbol old-exports)) exported)))
+                ;; Home-package names are distinct. Follow the symbol bank's
+                ;; name order for packing, sorting only the fresh list spine.
+                (setf new-imports (stable-sort new-imports #'string< :key #'symbol-name))
                 (setf (gethash name imports) (union imported old-imports)
                       (gethash name exports) (union exported old-exports))
                 `(let ,(second form)
@@ -62,7 +66,7 @@
                 (i32.const ,size)))))
     (runtime-wat-forms
       (list (accessor 0 '$bootstrap-name-data (bootstrap-public-symbol-bytes))
-            (accessor 1 '$loop-name-data (bootstrap-private-symbol-bytes *loop-library-symbols*))
+            (accessor 1 '$loop-name-data (bootstrap-loop-symbol-bytes))
             (accessor 2 '$clos-name-data
                       (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*))))))
 
@@ -137,20 +141,19 @@
 (defun interpreter-wat (&key wasi (compiler t))
   (let* ((*include-compiler* compiler) (*source-bootstrap-p* t)
          (*native-compiler-image* (and compiler *native-compiler-image*))
-         (library (cond ((not compiler) *interpreter-library*)
-                        (*native-compiler-image* (compact-bootstrap-package-forms *clos-library*))
-                        (t *clos-library*)))
-         (*clos-library* (append library
-                           (list `(defun lisp-implementation-version ()
-                                    ,(build-revision (asdf:system-source-directory :miricl))))))
-         (*clos-library-symbols* (if compiler *clos-library-symbols* (clos-library-symbols *clos-library*)))
-         ;; Keep the original symbol inventory, including compiler seeds.
+         (imports (make-hash-table :test 'equal))
+         (library (append (if compiler *clos-library* *interpreter-library*)
+                          (list `(defun lisp-implementation-version ()
+                                   ,(build-revision (asdf:system-source-directory :miricl))))))
+         ;; Assign the original symbol IDs before reordering any imports.
+         (*clos-library-symbols* (if compiler *clos-library-symbols* (clos-library-symbols library)))
+         (*clos-library* (compact-bootstrap-package-forms library imports))
          ;; Pack the three protocol programs once, outside the cold tail.
          (programs (standard-dispatch-programs *clos-library*))
          (*clos-library* (remove-if #'standard-dispatch-definition-p *clos-library*))
          (*compile-evaluations-default* (and *native-compiler-image* (not wasi) t))
          (libraries (list (list *loop-library* *loop-library-symbols* 25 *loop-library-symbols*)
-                          (list (compiler-image-library-forms) *clos-library-symbols* 24 *loop-library-symbols*)))
+                          (list (compiler-image-library-forms imports) *clos-library-symbols* 24 *loop-library-symbols*)))
          (*runtime-library-prefixes* (if *runtime-library-optimize-prefixes*
                                         (runtime-library-prefixes libraries) *runtime-library-prefixes*))
          (*runtime-library-symbol-codes*
@@ -160,7 +163,8 @@
            (runtime-library-bytes programs *clos-library-symbols* 24 *loop-library-symbols*))
          (*packed-standard-dispatch* (compress-runtime-library-bytes *standard-dispatch-bytes*))
          (*packed-loop-library* (compress-runtime-library-bytes (loop-library-bytes)))
-         (*packed-clos-library* (compress-runtime-library-bytes (clos-library-bytes)))
+         (*clos-library-bytes* (apply #'runtime-library-bytes (second libraries)))
+         (*packed-clos-library* (compress-runtime-library-bytes *clos-library-bytes*))
          (*core-types* nil)
          (*core-roots* nil)
          (*wat-declaration-hook* (unless wasi #'core-wat-declaration))

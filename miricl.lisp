@@ -126,7 +126,7 @@
 (defparameter *interpreter-wasm-compact* nil)
 (defparameter *interpreter-native-compiler-wasm* nil)
 (defparameter *interpreter-only-wasm* nil)
-(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p policies
+(defun compact-runtime-code (engine bytes first-helper &key compact-storage-p policies runtime-environment-p
                              &aux (eligible-p
                                     (when policies
                                       (lambda (index &optional size)
@@ -161,6 +161,8 @@
       (admit (miricl-compiler::module-pool-constants bytes eligible-p))
       (outline)
       (outline policies)
+      (when runtime-environment-p
+        (admit (miricl-compiler::module-remove-redundant-restores bytes policies)))
       ;; Capture joins before fallthrough simplification removes explicit exits.
       (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
     ;; New conditionals and shorter local lifetimes expose further matches.
@@ -170,6 +172,9 @@
       (control)
       (when compact-storage-p
         (retain)
+        ;; Recompute liveness and interference after moving local reads.
+        (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+                 #'miricl-compiler::module-reorder-local-operands))
         (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
                  #'miricl-compiler::module-remove-dead-tees)))
       (when (eq before bytes) (return)))
@@ -183,38 +188,47 @@
       (rewrite #'miricl-compiler::module-compact-locals)
       ;; Newly adjacent operands can share another call suffix. The original
       ;; policy vector excludes appended helpers as both callers and targets.
-      (when policies (outline policies))))
+      (when policies
+        (outline policies)
+        ;; Leave two-arm joins and terminal branches to the earlier rounds.
+        (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies :single-arm-p t))
+        (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+                 #'miricl-compiler::module-move-terminal-tails)))))
   (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
                    :layout-globals compact-storage-p)))
     (unless (eq bytes compact) (native-link-validate engine compact))
     compact))
 
-(defun compact-packaged-runtime-code (engine raw first-helper &key (space 3))
+(defun compact-packaged-runtime-code (engine raw first-helper &key (space 3) runtime-environment-p)
   (let ((storage-p (= space 3)))
     (compact-runtime-code engine (wasm-without-debug-names raw) first-helper
                           :compact-storage-p storage-p
+                          :runtime-environment-p runtime-environment-p
                           :policies (when storage-p
                                       (miricl-compiler::linked-module-function-policies raw)))))
 
-(defun compact-outlined-runtime-code (engine outlined first-helper)
-  (let ((compact (compact-packaged-runtime-code engine outlined first-helper)))
-    ;; Outlining changes local uses and exposes new simplifications. Keep the
-    ;; existing helper indices until compact-runtime-code can relocate them.
-    (or (handler-case
-            (let ((optimized (let ((miricl-compiler::*native-outlining-budget* 0))
-                               (miricl-compiler::optimize-wasm-module outlined
-                                 :default-outline-policy 25))))
-              (unless (eq optimized outlined)
-                (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
-                  (native-link-validate engine raw)
-                  (let ((candidate (compact-packaged-runtime-code engine raw first-helper)))
-                    (when (< (length candidate) (length compact))
-                      (native-link-validate engine candidate)
-                      candidate)))))
-          (miricl-compiler::compiler-input-error () nil))
-        compact)))
+(defun compact-outlined-runtime-code (engine outlined first-helper &optional runtime-environment-p)
+  (flet ((package-code (raw)
+           (compact-packaged-runtime-code engine raw first-helper
+                                         :runtime-environment-p runtime-environment-p)))
+    (let ((compact (package-code outlined)))
+      ;; Outlining changes local uses and exposes new simplifications. Keep the
+      ;; existing helper indices until compact-runtime-code can relocate them.
+      (or (handler-case
+              (let ((optimized (let ((miricl-compiler::*native-outlining-budget* 0))
+                                 (miricl-compiler::optimize-wasm-module outlined
+                                   :default-outline-policy 25))))
+                (unless (eq optimized outlined)
+                  (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
+                    (native-link-validate engine raw)
+                    (let ((candidate (package-code raw)))
+                      (when (< (length candidate) (length compact))
+                        (native-link-validate engine candidate)
+                        candidate)))))
+            (miricl-compiler::compiler-input-error () nil))
+          compact))))
 
-(defun optimize-runtime-wat (wat &key layout-functions runtime-call-pairs)
+(defun optimize-runtime-wat (wat &key layout-functions runtime-call-pairs runtime-environment-p)
   (let ((bytes (wt:wat-to-wasm (runtime-prune-wat wat :layout-functions layout-functions))))
     (if runtime-call-pairs
         (wt:with-engine (engine)
@@ -228,14 +242,15 @@
             (let ((raw (coerce optimized '(simple-array (unsigned-byte 8) (*)))))
               (native-link-validate engine raw)
               (if layout-functions
-                  (values raw (compact-outlined-runtime-code engine raw first-helper))
+                  (values raw (compact-outlined-runtime-code engine raw first-helper runtime-environment-p))
                   raw))))
         (miricl-compiler::optimize-wasm-module bytes :default-outline-policy 25))))
 
 (defun package-import-free-runtime (wat)
   (let ((miricl-compiler::*native-outlining-minimum-saving* 16)
         (miricl-compiler::*native-outlining-helper-limit* 192))
-    (optimize-runtime-wat wat :layout-functions t :runtime-call-pairs t)))
+    ;; Only INTERPRETER-WAT supplies the runtime's actual context helpers.
+    (optimize-runtime-wat wat :layout-functions t :runtime-call-pairs t :runtime-environment-p t)))
 
 (defun interpreter-wasm (&key wasi native-compiler debug-names (compiler t))
   "Return the interpreter binary. NATIVE-COMPILER includes the bootstrapped

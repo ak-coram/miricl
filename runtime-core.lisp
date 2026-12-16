@@ -305,6 +305,9 @@
         (array.set ,name ,value (local.get $index) ,(core-field-write type '(local.get $element)))))))
 
 (defun core-struct-functions (name id fields)
+  ;; The snapshot's presence and discovery masks each occupy one u32.
+  (when (> (length fields) 32)
+    (error "Cannot save ~S with ~D fields. Snapshot masks support at most 32." name (length fields)))
   (let* ((types (mapcar (lambda (field) (car (last field))) fields))
          ;; Executable proof hints are process-local. Immutable fields are
          ;; constructor arguments, so merely omitting CORE-SET is insufficient.

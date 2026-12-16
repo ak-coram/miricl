@@ -105,12 +105,28 @@
            ;; evaluation points, even when they mention an already seen symbol.
            (ordinary `(shadowing-import ',(list shared) (find-package ,first-name)))
            (forms (list initial ordinary subsequent other-package))
-           (compacted (miricl::compact-bootstrap-package-forms forms)))
-      (assert (equal (first compacted) initial))
+           (source (copy-tree forms))
+           (imports (make-hash-table :test 'equal))
+           (compacted (miricl::compact-bootstrap-package-forms forms imports)))
+      (assert (equal forms source))
+      (assert (equal (first compacted) (preamble first-name (list earlier shared) (list shared))))
       (assert (eq (second compacted) ordinary))
       (assert (equal (third compacted)
                      (preamble first-name (list later) (list earlier later))))
       (assert (equal (fourth compacted) other-package))
+      ;; The compiler can reuse earlier and later imports in the same graph.
+      ;; Equal names in a different package or private namespace are separate.
+      (let* ((records `((4 "EARLIER" ,first-name 0) (4 "LATER" ,first-name 0)
+                        (4 "SHARED" ,second-name 0) (4 "T" "COMMON-LISP" 0) (4 "NAME" "KEYWORD" 0)
+                        (4 "LATER" ,second-name 0) (4 "SHARED" nil 0)
+                        (4 "SHARED" nil 1) (4 "SHARED" nil 2) (4 "SHARED" ,first-name 1)
+                        (3 "SHARED") (5 0 1 0)))
+             (original (copy-tree records))
+             (seeds (miricl::compiler-image-symbol-seeds records imports)))
+        (assert (equal seeds (list earlier later shared t :name nil nil nil nil nil nil nil)))
+        (miricl::compiler-image-records-string records seeds)
+        (assert (equal records original))
+        (assert (null (miricl::compiler-image-symbol-seeds (cons '(10 1) records) imports))))
       ;; Compare EQ symbol objects as well as package contents: replacing a
       ;; private symbol with a freshly interned namesake breaks native linkage.
       (unwind-protect
@@ -151,7 +167,14 @@
                     '("marker" "marker") '("marker" "marker") '("marker" "marker")
                     '(7 . 8) '(7 . 8) (make-list 32 :initial-element 9)
                     (make-list 40 :initial-element 10)
-                    '((1 2 3) (4 5 6)) '((1 2 3) (4 5 6)))))
+                    '((1 2 3) (4 5 6)) '((1 2 3) (4 5 6))
+                    (make-list 8 :initial-element 11) (make-list 9 :initial-element 11))))
+  ;; Exercise the last two-byte CLOS reference and the first ULEB fallback
+  ;; even when the interpreter's actual symbol bank fits entirely below it.
+  (let* ((last (make-symbol "PRIVATE")) (next (make-symbol "PRIVATE"))
+         (bank (append (make-list (1- (* 23 256))) (list last next))))
+    (assert (equalp (miricl::runtime-library-bytes (list last next) bank 24)
+                    #(62 255 24 128 46))))
   ;; Cross the first ULEB ID-width boundary and then replay every input.
   (let ((boundary (loop for index below (+ 128 16)
                         collect (list (+ 1000 index) (+ 2000 index) (+ 3000 index)))))
@@ -273,6 +296,9 @@
  (global.set $cursor (i32.const 0)) (global.set $limit (local.get $length))
  (call $prepare-library-reader))
 (func (export ~S) (result externref) (extern.convert_any (call $read-library-literal)))
+(func (export ~S) (result i32) (array.len (global.get $clos-library-symbols)))
+(func (export ~S) (param $index i32) (result externref)
+ (extern.convert_any (array.get $objects (global.get $clos-library-symbols) (local.get $index))))
 (func (export ~S) (param $value externref)
  (drop (call $set-symbol-value (call $symbol (i32.const ~D))
    (ref.cast (ref null eq) (any.convert_extern (local.get $value))))))
@@ -307,7 +333,8 @@
   (call $emit-guest-error (local.get $code))
   (global.get $cursor))
 ~A
-" "test-library-prepare" "test-library-read" "test-library-bind"
+" "test-library-prepare" "test-library-read" "test-library-clos-count" "test-library-clos-symbol"
+                    "test-library-bind"
                     (miricl::runtime-symbol-id '*) "test-library-same" "test-library-car"
                     "test-library-cdr" "test-library-exhaust" "test-library-unpack"
                     "test-bootstrap-names-unpack" "test-bootstrap-names-byte"

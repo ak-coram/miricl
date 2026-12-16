@@ -174,12 +174,8 @@
                     (push step %steps)))))
            ((%word kind "ACROSS")
             (let* ((seq (%bind (gensym) (%take)))
-                   (size (%bind (gensym)
-                           (list 'progn
-                             (list 'unless (list 'vectorp seq)
-                               (list 'error (list 'quote 'type-error)
-                                 :datum seq :expected-type (list 'quote 'vector)))
-                             (list 'length (list 'the 'vector seq)))))
+                   ;; Check and save the active length during initialization.
+                   (size (%bind (gensym) (list '%%vector-length seq)))
                    (index (%bind (gensym) 0)))
               (%pattern var nil t)
               (push (%stop (list '>= index size)) %body)
@@ -187,7 +183,7 @@
               (push (list 'setq index (list '1+ index)) %steps)))
            ((%word kind "BEING") (%iterator-driver var type))
            ((%word kind "=")
-            (let* ((init (%take)) (next (if (%accept "THEN") (%take) init)))
+            (let* ((init (%take)) (step (%accept "THEN")) (next (if step (%take) init)))
               (when type (setq init (list 'the type init) next (list 'the type next)))
               (if %parallel
                   (progn
@@ -198,10 +194,10 @@
                       (push (cons 'progn (reverse %body)) %steps)))
                   ;; Earlier sequential drivers must test termination before
                   ;; evaluating this assignment, including the first iteration.
-                  (let ((first (%bind (gensym) t)))
+                  (let ((first (and step (%bind (gensym) t))))
                     (%pattern var nil t)
-                    (%pattern var (list 'if first init next) nil)
-                    (push (list 'setq first nil) %body)))))
+                    (%pattern var (if first (list 'if first init next) init) nil)
+                    (when first (push (list 'setq first nil) %body))))))
            ((or (%word kind "FROM") (%word kind "UPFROM") (%word kind "DOWNFROM")
                 (%word kind "TO") (%word kind "UPTO") (%word kind "BELOW")
                 (%word kind "DOWNTO") (%word kind "ABOVE") (%word kind "BY"))
@@ -396,10 +392,12 @@
                    ((%accept "WITH")
                     (%driver-group '%with-driver))
                    ((%accept "REPEAT")
-                    (let* ((value (gensym))
+                    (let* ((expr (%take))
                            (n (%bind (gensym)
-                              (list 'let (list (list value (%take)))
-                                (list 'the 'integer (list 'if (list 'plusp value) value 0))))))
+                              (if (integerp expr) expr
+                                  (let ((value (gensym)))
+                                    (list 'let (list (list value expr))
+                                      (list 'the 'integer (list 'if (list 'plusp value) value 0))))))))
                       (push (%stop (list '<= n 0)) %body)
                       (push (list 'setq n (list '1- n)) %steps)))
                    ((%accept "INITIALLY") (push (%forms) %initial))
@@ -427,6 +425,12 @@
   (stable-sort (append '(%%list-test %%list-accumulate %%case-form %%numeric-collect %%arithmetic-step)
                       (runtime-library-symbols *loop-library*)) #'string< :key #'symbol-name))
 
+(defparameter *loop-primitives* '(%%vector-length))
+(defvar *clos-primitives*) ; runtime-clos.lisp
+
+(defun bootstrap-loop-symbol-bytes ()
+  (bootstrap-private-symbol-bytes *loop-library-symbols* *clos-primitives* *loop-primitives*))
+
 ;; The private libraries normally have distinct uninterned names. Keywords
 ;; are interned instead. A second allocation of the same keyword would reuse
 ;; its first ID and shift every subsequent ID in the image's dense banks.
@@ -435,10 +439,14 @@
 (defparameter *shared-loop-symbols*
   (append '(%%while %%arithmetic-step %%case-form %%list-test %%list-accumulate
             %%numeric-collect %%parallel-place-form %iterator-operations)
+          *loop-primitives*
           (remove-if-not #'keywordp *loop-library-symbols*)))
 
 (defun loop-library-keyword-p (symbol)
   (and (keywordp symbol) (member symbol *shared-loop-symbols*)))
+
+(defun loop-library-binding-p (symbol)
+  (or (loop-library-keyword-p symbol) (member symbol *loop-primitives*)))
 
 (defun loop-library-reference (symbol)
   `(array.get $objects (global.get $loop-library-symbols)
@@ -457,9 +465,8 @@
   #@(if (array.len (global.get $loop-library-symbols)) (then (return)))
   #@(local.set $names (call $unpack-bytes
     (array.new_data $bootstrap-bytes $loop-name-data (i32.const 0)
-      (i32.const ,(length (compress-runtime-library-bytes
-        (bootstrap-private-symbol-bytes *loop-library-symbols*)))))
-    (i32.const ,(length (bootstrap-private-symbol-bytes *loop-library-symbols*)))))
+      (i32.const ,(length (compress-runtime-library-bytes (bootstrap-loop-symbol-bytes)))))
+    (i32.const ,(length (bootstrap-loop-symbol-bytes)))))
   #@(data.drop $loop-name-data)
   #@(global.set $loop-library-symbols (call $bootstrap-private-symbols
     (local.get $names) (i32.const ,(length *loop-library-symbols*)))))
@@ -803,7 +810,7 @@
 
 (define-runtime-section loop-runtime-wat ()
   #@(data $loop-name-data ,(runtime-library-data (compress-runtime-library-bytes
-    (bootstrap-private-symbol-bytes *loop-library-symbols*))))
+    (bootstrap-loop-symbol-bytes))))
   #@(global $loop-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
   #@(global $loop-expansions (ref $objects) (array.new_default $objects (i32.const 32)))
   #@(global $loop-expansion-slot (mut i32) (i32.const 0))

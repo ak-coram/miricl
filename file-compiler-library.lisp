@@ -228,7 +228,10 @@
 (defun %fasl-dump (object)
   ;; Reserve graph references before encoding their contents. A worklist keeps
   ;; large constants independent of the host's control-stack depth.
-  (let* ((%fasl-work nil) (root (%fasl-reference object)))
+  (let* ((%fasl-work nil) (root (%fasl-reference object))
+         ;; Ordinary files and compiler manifests seed NIL at zero and
+         ;; retain discovery order. Compact files lay out their own runs.
+         (group-conses (eql (gethash nil %fasl-seen) 0)))
     (loop while %fasl-work do
       (let* ((index (pop %fasl-work)) (object (aref %fasl-records index))
              (function-record (and (functionp object)
@@ -255,7 +258,33 @@
             ((null object) '(0))
             ;; Most compiler objects are conses. Handle them before the
             ;; less common numeric, character and string type checks.
-            ((consp object) (list 5 (%fasl-reference (car object)) (%fasl-reference (cdr object)) (%%compile 8 object)))
+            ((consp object)
+             (let ((item (car object)) (tail (cdr object)))
+               (if (or (not group-conses) (atom tail))
+                   (list 5 (%fasl-reference item) (%fasl-reference tail) (%%compile 8 object))
+                   ;; Fresh ordinary CDRs would pop immediately, ahead of
+                   ;; the CARs. Reserve them together up to the largest
+                   ;; short run, stopping at any CAR already due on the stack.
+                   (let* ((head (list 5 item nil (%%compile 8 object)))
+                          (last head) (pending nil))
+                     (loop repeat (1- 16)
+                           while (and (consp tail) (not (gethash tail %fasl-seen))
+                                      (not (and %file-load-values (gethash tail %file-load-values))))
+                           do (when (consp item) (push item pending))
+                              (when (and pending (member tail pending :test #'eq)) (return))
+                              (setq item (car tail))
+                              (let* ((next (list 5 item nil (%%compile 8 tail)))
+                                     (id (vector-push-extend next %fasl-records)))
+                                (setf (gethash tail %fasl-seen) id)
+                                (rplaca (cddr last) id)
+                                (setq last next tail (cdr tail))))
+                     ;; Schedule captured CARs in order, then the final CDR.
+                     ;; Only follow private links, never the possibly cyclic tail.
+                     (loop for record = head then (aref %fasl-records (third record))
+                           do (rplaca (cdr record) (%fasl-reference (second record)))
+                           until (eq record last))
+                     (rplaca (cddr last) (%fasl-reference tail))
+                     head))))
             ((and (floatp object)
                   (= (logand (float-bits object)
                        (if (typep object 'single-float) #x7f800000 #x7ff0000000000000))
@@ -767,6 +796,9 @@
          (miricl-debugger::*block-origins* (and block-compile (make-hash-table :test 'eq)))
          (miricl-debugger::*operation* :compile-file)
          (warnings nil) (failure nil))
+    ;; List runs can omit a final CDR of zero. Compact output already
+    ;; places NIL first when it assigns the live records their ordinals.
+    (unless compact (%fasl-dump nil))
     (when verbose (format t "~&; Compiling ~A~%" *compile-file-truename*))
     (handler-bind ((warning (lambda (condition) (setq warnings t) (unless (typep condition 'style-warning) (setq failure t))))
                    (error (lambda (condition) (declare (ignore condition)) (setq warnings t failure t))))
@@ -785,13 +817,14 @@
                   (%compile-top-level form nil nil)))))))
       (%file-block-flush)
       (let ((miricl-debugger::*artifact* (namestring target)) (miricl-debugger::*section-start* nil)
-            (miricl-debugger::*phase* :encode))
+            (miricl-debugger::*phase* :encode)
+            (roots (nreverse %fasl-roots)))
         (if compact
             (let ((records (coerce %fasl-records 'simple-vector)))
               (setq %fasl-records nil %fasl-seen nil %file-load-values nil
                     %file-lexical-names nil miricl-compiler::*hir-source-environments* nil)
-              (miricl-compiler::write-compact-file target (nreverse %fasl-roots) records))
-            (%fasl-write target (nreverse %fasl-roots) %fasl-records
+              (miricl-compiler::write-compact-file target roots records))
+            (%fasl-write target roots (if roots %fasl-records (vector))
               (when (fboundp 'miricl-compiler::definition-info)
                 (list :miricl-ir (namestring *compile-file-truename*) (nreverse %file-ir)))))))
     (values (truename target) warnings failure)))))

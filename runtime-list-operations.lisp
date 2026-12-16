@@ -1353,6 +1353,7 @@
         (%%list-butlast 3 $butlast-native (0 1 (:truth 2)))
         (%%tail-difference 3 $tail-difference (0 1 (:truth 2)))
         (%%list-length 1 $public-list-length (0))
+        (%%vector-length 1 $checked-vector-length (0))
         (%%reverse-onto 3 $reverse-onto (0 1 (:truth 2)))
         (%%reverse-sequence 2 $reverse-sequence (0 (:truth 1)))
         (%%count-sequence 9 $count-sequence-native ((:index 0) 1 2 3 4 5 6 7 8 (:truth 5)))

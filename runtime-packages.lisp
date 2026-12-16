@@ -730,11 +730,13 @@
                    (t 0))
         (if (or (member symbol *runtime-special-operators*) (member symbol *runtime-macros*)) 4 0)))))
 
-(defun bootstrap-private-symbol-bytes (symbols &optional primitives)
+(defun bootstrap-private-symbol-bytes (symbols &optional primitives (bindings primitives))
+  ;; Each bank selects its bindings from the same dispatch ordinals.
   (bootstrap-symbol-name-bytes symbols
     (lambda (symbol)
-      (let ((primitive (position symbol primitives)))
-        (cond (primitive (+ primitive 2)) ((keywordp symbol) 1) (t 0))))))
+      (cond ((member symbol bindings) (+ 2 (position symbol primitives)))
+            ((keywordp symbol) 1)
+            (t 0)))))
 
 (define-runtime-function $bootstrap-symbol-name
     (($bytes (ref $bootstrap-names)) ($position i32) ($previous :nullable-object)) (:object i32)

@@ -4,6 +4,7 @@ set shell := ['bash', '-euo', 'pipefail', '-c']
 
 # Override these with environment variables or `just name=value <recipe>`.
 sbcl := env('SBCL', 'sbcl')
+host_sbcl := quote(sbcl) + ' --dynamic-space-size ' + quote(env('MIRICL_SBCL_DYNAMIC_SPACE_SIZE', '8192'))
 node := env('NODE', 'node')
 wasmtime := env('WASMTIME', 'wasmtime')
 quicklisp := env('QUICKLISP_SETUP', home_directory() / 'quicklisp/setup.lisp')
@@ -24,10 +25,10 @@ build-miriclj *options: setup-miriclj && build-miriclj-wasi
     {{ quote(node) }} scripts/build-miriclj.mjs "$@"
 
 setup-miriclj: build asdf-init build-asdf
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("miriclj")) }} miriclj {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("miriclj")) }} miriclj {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
 
 build-miriclj-wasi:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script miriclj/build-wasi.lisp {{ quote(wasi_repl) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script miriclj/build-wasi.lisp {{ quote(wasi_repl) }}
 
 miriclj-wasi:
     {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y build/miriclj/miriclj-repl.wasm
@@ -54,7 +55,7 @@ update-submodules:
 
 # Build the runtime, compiler-free interpreter, precompiled compiler and WASI REPL.
 build:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-wasm.lisp {{ quote(build_dir) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-wasm.lisp {{ quote(build_dir) }}
 
 # Report raw, gzip, Brotli, and per-section sizes for all runtime images.
 size: build
@@ -62,15 +63,15 @@ size: build
 
 # Inventory migrated CL kernels and remaining runtime WAT source definitions.
 runtime-rewrite-progress output='build/runtime-rewrite-progress.json':
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/runtime-rewrite-progress.lisp {{ quote(output) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/runtime-rewrite-progress.lisp {{ quote(output) }}
 
 # Build a self-contained browser REPL (miricl.html), including the interpreter.
 build-html:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-html.lisp {{ quote(build_dir) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-html.lisp {{ quote(build_dir) }}
 
 # Build the standalone CLOS TODO application (todo.html).
 build-todo:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-todo.lisp {{ quote(build_dir) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-todo.lisp {{ quote(build_dir) }}
 
 # Package Clysm sources; opening the standalone page bootstraps its REPL in MIRICL.
 build-clysm:
@@ -91,7 +92,7 @@ test-clysm:
 
 # Prepare an independent application directory with runtime and library symlinks.
 setup-game-of-life: build asdf-init build-asdf
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("game-of-life")) }} game-of-life {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("game-of-life")) }} game-of-life {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
 
 # Build Game of Life with separate HTML, adapter, runtime and application files.
 build-game-of-life: setup-game-of-life
@@ -135,7 +136,7 @@ test: test-soundness test-implementation test-optimizations
 
 # Compile and load the bootstrap host system afresh with SBCL.
 test-host:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --script scripts/check-host-compilation.lisp
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/check-host-compilation.lisp
 
 # Check compiler boundaries, serialization recovery and optimization soundness.
 test-soundness:
@@ -193,7 +194,7 @@ dev-server-repl-bridge-wasi directory='.' : build
 
 # Start the Common Lisp host REPL backed by Wasmtime.
 repl-host:
-    {{ quote(sbcl) }} --noinform --load {{ quote(quicklisp) }} --eval '(require :asdf)' --eval '(asdf:load-asd (truename "miricl.asd"))' --eval '(ql:quickload :miricl)' --eval '(miricl:repl)' --quit
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --eval '(require :asdf)' --eval '(asdf:load-asd (truename "miricl.asd"))' --eval '(ql:quickload :miricl)' --eval '(miricl:repl)' --quit
 
 # Check TODO interactions, persistence, offline startup, and mobile layout.
 test-todo: build-todo

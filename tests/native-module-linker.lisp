@@ -206,9 +206,35 @@
       (uiop:run-program (list "node" (namestring script) (format nil "verify-~A" fixture)
                               (namestring plain) (namestring shared))
                         :output *standard-output* :error-output *error-output*)))
-  (dolist (fixture '("linked-control" "rejected-control" "linked-storage"
+  ;; A module can use the runtime export names with unrelated observable
+  ;; behavior. Generic packaging must preserve both calls even with sharing.
+  (let* ((wat "(module
+                 (global $n (mut i32) (i32.const 0))
+                 (func $capture (export \"native-environment\") (result externref) ref.null extern)
+                 (func $restore (export \"native-restore-environment\") (param externref)
+                   global.get $n i32.const 1 i32.add global.set $n)
+                 (func (export \"count\") (result i32) (local externref)
+                   call $capture local.set 0 local.get 0 call $restore
+                   local.get 0 call $restore global.get $n))")
+         (named (wasmtime:wat-to-wasm wat))
+         (bytes (miricl::wasm-without-debug-names named)))
+    (wasmtime:with-engine (engine)
+      (miricl::native-link-validate engine bytes)
+      (dolist (candidate
+               (list (miricl::compact-runtime-code engine bytes nil :compact-storage-p t
+                       :policies (miricl-compiler::linked-module-function-policies named))
+                     (miricl::compact-packaged-runtime-code engine named nil)
+                     (nth-value 1 (miricl::optimize-runtime-wat wat :layout-functions t :runtime-call-pairs t))))
+        (wasmtime:with-store ((store context) engine)
+          (let ((module (wasmtime:compile-module engine candidate)))
+            (unwind-protect
+                 (wasmtime:with-instance (instance context module)
+                   (assert (= 2 (wasmtime:instance-call context instance "count"))))
+              (wasmtime::wasmtime-module-delete module)))))))
+  (dolist (fixture '("linked-control" "rejected-control" "linked-storage" "linked-restores"
                      "linked-constants" "linked-gc-reads" "linked-gc-conversions"
-                     "linked-call-suffixes" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"))
+                     "linked-call-suffixes" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
+                     "linked-tails" "linked-operands"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
           (optimized (merge-pathnames (format nil "~A-optimized.wasm" fixture) directory)))
@@ -217,13 +243,16 @@
                         :output *standard-output* :error-output *error-output*)
       (let* ((named (wasmtime:wat-to-wasm (uiop:read-file-string source)))
              (bytes (miricl::wasm-without-debug-names named))
+             (control-pass (cond ((string= fixture "linked-loops") #'miricl-compiler::module-loop-stores)
+                                 ((string= fixture "linked-dispatch") #'miricl-compiler::module-thread-states)
+                                 ((string= fixture "linked-tails") #'miricl-compiler::module-move-terminal-tails)
+                                 ((string= fixture "linked-operands") #'miricl-compiler::module-reorder-local-operands)))
              (packaged nil)
              (result (wasmtime:with-engine (engine)
                        (miricl::native-link-validate engine bytes)
                        ;; Exercise repeated cleanup after a rejected fallthrough
-                       ;; and in combination with the isolated loop rewrites.
-                       (when (member fixture '("rejected-control" "linked-loops" "linked-dispatch")
-                                     :test #'string=)
+                       ;; and in combination with the isolated control rewrites.
+                       (when (or control-pass (string= fixture "rejected-control"))
                          (setf packaged (miricl::compact-packaged-runtime-code engine named nil)))
                        (when (string= fixture "linked-control")
                          (dolist (pass (list #'miricl-compiler::module-untargeted-scopes
@@ -233,39 +262,99 @@
                            (let ((candidate (miricl-compiler::rewrite-linked-wasm-control bytes pass)))
                              (miricl::native-link-validate engine candidate)
                              (assert (< (length candidate) (length bytes))))))
-                       (when (string= fixture "linked-storage")
-                         (dolist (candidate
-                                  (list (miricl-compiler::compact-linked-wasm-code bytes nil :layout-globals t)
-                                        (miricl-compiler::rewrite-linked-wasm-control
-                                          bytes #'miricl-compiler::module-remove-dead-tees)
-                                        (miricl-compiler::rewrite-linked-wasm-control
-                                          bytes #'miricl-compiler::module-merge-local-sets)
-                                        (miricl-compiler::rewrite-linked-wasm-control
-                                          bytes #'miricl-compiler::module-retain-local-values)))
-                           (miricl::native-link-validate engine candidate)
-                           (assert (< (length candidate) (length bytes)))))
+                       ;; Each selected case must save space on its own. LANDING
+                       ;; needs its write but can reuse a dead parameter slot.
+                       (when (member fixture '("linked-restores" "linked-storage" "linked-tails" "linked-operands")
+                                     :test #'string=)
+                         (let ((restores (string= fixture "linked-restores"))
+                               (exports (cdr (assoc 7 (miricl-compiler::module-linked-code-sections bytes))))
+                               (only (miricl-compiler::linked-module-function-policies named)))
+                           (dolist (names (cond (restores '(("native-restore-environment" "trySafe")
+                                                            ("native-restore-environment" "native-environment" "capture")
+                                                            ("native-restore-environment" "divide")))
+                                                ((string= fixture "linked-operands") '(("live") ("dead") ("transfer")))
+                                                (control-pass '(("direct") ("conditional")))
+                                                (t '(("deadSet") ("deadTee") ("landing")
+                                                     ("saveResult") ("clear")))))
+                             (fill only 0)
+                             (miricl-compiler::module-map-function-exports exports
+                               (lambda (name index)
+                                 (when (member name names :test #'string=) (setf (aref only index) nil))))
+                             (let ((candidate
+                                     (if restores
+                                         (miricl-compiler::module-remove-redundant-restores bytes only)
+                                         (miricl-compiler::module-rewrite-policy-bodies
+                                           bytes only (or control-pass #'miricl-compiler::module-remove-dead-tees)))))
+                               (miricl::native-link-validate engine candidate)
+                               (assert (< (length candidate) (length bytes)) ()
+                                       "No saving with only ~S enabled." names)))))
                        (cond
-                         ((member fixture '("linked-loops" "linked-dispatch") :test #'string=)
-                          (let* ((pass (if (string= fixture "linked-loops")
-                                           #'miricl-compiler::module-loop-stores
-                                           #'miricl-compiler::module-thread-states))
-                                 (candidate (miricl-compiler::rewrite-linked-wasm-control bytes pass)))
+                         ((string= fixture "linked-storage")
+                          (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
+                          (setf packaged (miricl::compact-packaged-runtime-code engine bytes nil :space 3))
+                          (let ((result (miricl-compiler::rewrite-linked-wasm-control
+                                          bytes #'miricl-compiler::module-remove-dead-tees)))
+                            (dolist (candidate
+                                     (list result
+                                           (miricl-compiler::compact-linked-wasm-code bytes nil :layout-globals t)
+                                           (miricl-compiler::rewrite-linked-wasm-control
+                                             bytes #'miricl-compiler::module-merge-local-sets)
+                                           (miricl-compiler::rewrite-linked-wasm-control
+                                             bytes #'miricl-compiler::module-retain-local-values)))
+                              (miricl::native-link-validate engine candidate)
+                              (assert (< (length candidate) (length bytes))))
+                            result))
+                         ((string= fixture "linked-restores")
+                          (let* ((policies (miricl-compiler::linked-module-function-policies named))
+                                 (result (miricl-compiler::module-remove-redundant-restores bytes policies)))
+                            (miricl::native-link-validate engine result)
+                            (assert (< (length result) (length bytes)))
+                            (setf packaged (miricl::compact-packaged-runtime-code
+                                            engine named nil :runtime-environment-p t))
+                            (assert (equalp bytes (miricl-compiler::module-remove-redundant-restores
+                                                   bytes policies 1)))
+                            ;; The fixture puts the restore helper at index zero.
+                            (setf (aref policies 0) 0)
+                            (assert (equalp bytes (miricl-compiler::module-remove-redundant-restores
+                                                   bytes policies)))
+                            (dolist (policy '(0 31))
+                              (assert (equalp bytes (miricl-compiler::module-remove-redundant-restores
+                                                     bytes (fill policies policy)))))
+                            result))
+                         (control-pass
+                          (let ((candidate (miricl-compiler::rewrite-linked-wasm-control bytes control-pass)))
                             (miricl::native-link-validate engine candidate)
                             (assert (< (length candidate) (length bytes)))
+                            ;; Packaging can discard the newly dead assignments.
+                            (when (string= fixture "linked-operands")
+                              (assert (< (length packaged) (length candidate))))
                             candidate))
                          ((string= fixture "linked-ifs")
-                          (let ((policies (miricl-compiler::linked-module-function-policies named)))
-                            ;; Check inversion independently of reconstruction.
+                          (let* ((policies (miricl-compiler::linked-module-function-policies named))
+                                 (single (miricl-compiler::module-reconstruct-linked-ifs
+                                           bytes policies :single-arm-p t)))
+                            ;; Check inversion and each reconstruction pass independently.
                             (dolist (candidate
-                                     (list (miricl-compiler::rewrite-linked-wasm-control
+                                     (list single
+                                           (miricl-compiler::rewrite-linked-wasm-control
                                              bytes #'miricl-compiler::module-invert-ifs)
                                            (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
                               (miricl::native-link-validate engine candidate)
                               (assert (< (length candidate) (length bytes))))
+                            (assert (equalp bytes (miricl-compiler::module-reconstruct-linked-ifs
+                                                   bytes policies :single-arm-p t :budget 1)))
+                            ;; Enable only oneArm, whose later exit still targets the new IF.
+                            (fill policies 0 :start 1)
+                            (assert (< (length (miricl-compiler::module-reconstruct-linked-ifs
+                                                 bytes policies :single-arm-p t))
+                                       (length bytes)))
                             (dolist (policy '(0 25 26 27 31))
-                              (assert (eq bytes (miricl-compiler::module-reconstruct-linked-ifs
-                                                  bytes (make-array (length policies) :initial-element policy)))))
-                            (miricl::compact-packaged-runtime-code engine named nil)))
+                              (fill policies policy)
+                              (dolist (single-arm-p '(nil t))
+                                (assert (eq bytes (miricl-compiler::module-reconstruct-linked-ifs
+                                                    bytes policies :single-arm-p single-arm-p)))))
+                            (setf packaged (miricl::compact-packaged-runtime-code engine named nil))
+                            single))
                          ((string= fixture "linked-call-suffixes")
                           (let ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal)))
                             (labels ((pack () (miricl::compact-packaged-runtime-code engine named nil))
@@ -277,7 +366,7 @@
                                 (setf (gethash "loop" miricl-compiler::*wasm-outline-policies*) 0)
                                 (assert (equalp (disabled) (pack)))
                                 enabled))))
-                         ((member fixture '("linked-storage" "linked-constants" "linked-gc-reads"
+                         ((member fixture '("linked-constants" "linked-gc-reads"
                                             "linked-gc-conversions" "linked-table")
                                   :test #'string=)
                           (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
@@ -311,20 +400,31 @@
                      (assert (equalp candidate stripped)))))))
   (let* ((original (merge-pathnames "helper-layout-original.wasm" directory))
          (compact (merge-pathnames "helper-layout-compact.wasm" directory))
+         (combined (merge-pathnames "helper-layout-combined.wasm" directory))
          (first-helper 128)
-         (padding (loop for i below (- first-helper 5) collect (format nil "$pad~D" i)))
+         ;; Only $cold can give up a short index. The other functions are
+         ;; held in the tables or referenced as values by a global or a body.
+         (padding (loop for i below (- first-helper 6) collect (format nil "$pad~D" i)))
+         (explicit-entries (list* "$table-entry" "$call" "$tail" (rest padding)))
          (wat (with-output-to-string (out)
                 (format out "(module
-                  (table 0 funcref)
+                  (table (export \"implicit\") 1 funcref)
                   (table $table (export \"table\") ~D funcref)
-                  (elem (table $table) (i32.const 0) func $table-entry ~{~A~^ ~})
+                  (elem (i32.const 0) func ~A)
+                  (elem (table $table) (i32.const 0) func ~{~A~^ ~})
                   (global (export \"held\") funcref (ref.func $held))
-                  (global (export \"minimum\") i64 (i64.const -9223372036854775808))
+                  ~{(global i32 (i32.const ~D))~%~}
+                  (global $minimum (export \"minimum\") i64 (i64.const -9223372036854775808))
                   (func $table-entry (result i32) i32.const 77)
                   (func $held (result i32) i32.const 88)
-                  (func $cold (result i32) i32.const 17)
-                  (func (export \"call\") (param i32) (result i32)"
-                  (1+ (length padding)) padding)
+                  (func $taken (export \"taken\") (result i32) i32.const 99)
+                  (func $cold (export \"cold\") (result i32) i32.const 17)
+                  (export \"minimumAlias\" (global $minimum))
+                  (export \"coldAlias\" (func $cold))
+                  (func $call (export \"call\") (param i32) (result i32)"
+                  (length explicit-entries) (first padding) explicit-entries
+                  ;; The aliases alone justify moving $minimum to a short slot.
+                  (loop for i below (1- first-helper) collect i))
                 (dotimes (i 8) (write-string " local.get 0 call $helper drop" out))
                 ;; Both vectors carry opcode-looking bytes. Their shuffled
                 ;; first lane contributes to the input of the relocated call.
@@ -334,10 +434,11 @@
                    i8x16.shuffle 16 13 12 11 10 9 8 7 6 5 4 3 2 1 0 31
                    i8x16.extract_lane_u 0 i32.add
                    call $helper call $cold i32.add)
-                   (func (export \"tail\") (param i32) (result i32) local.get 0 return_call $helper)" out)
+                   (func $tail (export \"tail\") (param i32) (result i32) local.get 0 return_call $helper)" out)
                 (dolist (name padding) (format out " (func ~A)" name))
                 (write-string "
                   (func $helper (param i32) (result i32) local.get 0 i32.const 3 i32.add)
+                  (func (export \"reference\") (result funcref) ref.func $taken)
                   (func $keep (param externref) (result externref) local.get 0)
                   (func (export \"nullGet\") (param $ref externref) (result i32 externref)
                     (local $kept externref)
@@ -393,19 +494,20 @@
          (bytes (miricl::wasm-without-debug-names (wasmtime:wat-to-wasm wat))))
     (wasmtime:with-engine (engine)
       (miricl::native-link-validate engine bytes)
-      (let* ((result (miricl::compact-runtime-code engine bytes first-helper))
+      (let* ((result (miricl::compact-runtime-code engine bytes first-helper :compact-storage-p t))
              (branches (miricl-compiler::compact-linked-wasm-code bytes nil))
+             (layout (miricl-compiler::compact-linked-wasm-code bytes first-helper))
              (custom (coerce (miricl::wasm-with-custom-section bytes "unknown.fixture" #(0))
                              '(simple-array (unsigned-byte 8) (*)))))
         (miricl::native-link-validate engine result)
         (miricl::native-link-validate engine branches)
-        (assert (< (length result) (length bytes)))
-        (assert (< (length branches) (length bytes)))
+        (miricl::native-link-validate engine layout)
+        (assert (< (length result) (length layout) (length branches) (length bytes)))
         (miricl::native-link-validate engine custom)
         (assert (equalp custom (miricl::compact-runtime-code engine custom first-helper)))
-        (loop for file in (list original compact) for contents in (list bytes result) do
+        (loop for file in (list original compact combined) for contents in (list bytes layout result) do
           (with-open-file (output file :direction :output :element-type '(unsigned-byte 8))
             (write-sequence contents output)))))
     (uiop:run-program (list "node" (namestring script)
-                            "verify-helper-layout" (namestring original) (namestring compact))
+                            "verify-helper-layout" (namestring original) (namestring compact) (namestring combined))
                       :output *standard-output* :error-output *error-output*)))

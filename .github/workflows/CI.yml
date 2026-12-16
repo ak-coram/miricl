@@ -13,6 +13,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MIRICL_SBCL_DYNAMIC_SPACE_SIZE: '8192'
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -70,7 +73,7 @@ jobs:
         run: |
           # A clean build can exhaust SBCL's default 1 GiB heap on macOS.
           if [[ "$LISP" == sbcl-bin ]]; then
-            ros -L "$LISP" run -- --dynamic-space-size 2048 --disable-debugger --load scripts/check-host-compilation.lisp
+            ros -L "$LISP" run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/check-host-compilation.lisp
           else
             ros -L "$LISP" --load scripts/check-host-compilation.lisp
           fi
@@ -96,7 +99,7 @@ jobs:
         id: runtime-inputs
         run: |
           node --test tests/runtime-image-cache.mjs
-          ros -L sbcl-bin run -- --disable-debugger --load scripts/runtime-cache-host-inputs.lisp --quit
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/runtime-cache-host-inputs.lisp --quit
           node scripts/runtime-image-cache.mjs key
       - name: Cache complete matching runtime distribution
         uses: actions/cache@v6
@@ -121,14 +124,14 @@ jobs:
         if: steps.runtime-images.outputs.cache-hit != 'true'
         run: |
           # Preserve the interpreted guest bootstrap and native compiler stages.
-          ros -L sbcl-bin run -- --disable-debugger --load scripts/build-wasm.lisp --quit
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-wasm.lisp --quit
           node tests/build-identity.mjs "$GITHUB_SHA" miricl-interpreter.wasm miricl.wasm
           node scripts/build-asdf.mjs build/asdf miricl.wasm miricl-asdf.wasm
           node scripts/runtime-image-cache.mjs record
       - name: Validate cached artifacts and regenerate current standalone pages
         run: |
           node scripts/runtime-image-cache.mjs verify
-          ros -L sbcl-bin run -- --disable-debugger --load scripts/build-runtime-pages.lisp --quit
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-runtime-pages.lisp --quit
       - name: Record reused compiler bootstrap
         if: steps.runtime-images.outputs.cache-hit == 'true'
         run: node scripts/write-compilation-coverage.mjs compiler-bootstrap true 'runtime image cache'
@@ -305,9 +308,9 @@ jobs:
       - name: Package and test miriclj
         if: matrix.app == 'miriclj'
         run: |
-          ros -L sbcl-bin run -- --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
           node scripts/build-miriclj.mjs
-          ros -L sbcl-bin run -- --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
           just test-miriclj
       - name: Save miriclj suite accounting
         if: always() && matrix.app == 'miriclj'
@@ -321,7 +324,7 @@ jobs:
       - name: Build and test Game of Life
         if: matrix.app == 'game-of-life'
         run: |
-          ros -L sbcl-bin run -- --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/game-of-life" game-of-life "$PWD" node
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/game-of-life" game-of-life "$PWD" node
           just --justfile game-of-life/justfile build
           node tests/application-setup.mjs
           node tests/browser-game-of-life.mjs game-of-life/build/index.html

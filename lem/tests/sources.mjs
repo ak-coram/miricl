@@ -3,10 +3,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {root, prepareLemSources, lemFiles, inspectCheckout, relativeName, guestName, replaceChecked} from '../files.mjs';
+import {root, prepareLemSources, lemFiles, imageSources, inspectCheckout, relativeName, guestName, replaceChecked} from '../files.mjs';
 
 test('browser source preparation preserves real sources and rejects unsafe inputs', async () => {
   const live = await prepareLemSources();
+  const image = imageSources(live.files);
+  for (const [name, bytes] of live.files) {
+    if (name.startsWith('/lem/resources/') || /\.(?:lisp|asd)$/iu.test(name) ||
+        /\/(?:authors|contributors|copying|copyright|licen[cs]e|notice)(?:\.|$)/iu.test(name))
+      assert.deepEqual(image.get(name), bytes, name);
+  }
+  for (const name of ['quri/data/effective_tld_names.dat', 'bordeaux-threads/version.sexp'])
+    assert.deepEqual(image.get('/deps/' + name), await fs.readFile(path.join(root, 'lem/deps', name)));
+  for (const name of ['cl-unicode/build/data/UnicodeData.txt', 'inquisitor/t/data/unicode/utf-8.txt',
+                      'log4cl/tests/log4j.jar', 'iterate/test.fas', 'iterate/doc/tex/iterate-manual.pdf']) {
+    assert(live.files.has('/deps/' + name), name);
+    assert(!image.has('/deps/' + name), name);
+  }
+  const notice = image.get('/deps/cl-unicode/build/data/NOTICE').toString();
+  for (const data of ['Scripts.txt', 'auxiliary/WordBreakProperty.txt']) {
+    const header = live.files.get('/deps/cl-unicode/build/data/' + data).toString().split('\n');
+    for (const line of header.filter(line => /©|trademark|terms of use/iu.test(line))) assert(notice.includes(line), line);
+  }
   const asd = live.files.get('/lem/lem-browser.asd').toString();
   for (const system of ['core', 'lisp-syntax', 'buffer']) assert(asd.includes(`(defsystem "lem-browser/${system}"`));
   assert(asd.includes('               "quri"\n'));
@@ -152,6 +170,7 @@ test('browser source preparation preserves real sources and rejects unsafe input
       }
       const nested = await prepare();
       assert.deepEqual(nested.files.get('/deps/bordeaux-threads/docs/themes/ci-source-fixture/theme.css'), themeSource);
+      assert(!imageSources(nested.files).has('/deps/bordeaux-threads/docs/themes/ci-source-fixture/theme.css'));
       assert([...nested.files.keys()].every(name => !name.split('/').includes('.git')));
       await fs.rm(git, {recursive: true});
     }

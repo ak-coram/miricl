@@ -358,9 +358,12 @@ completed image digest and guest build mode. Generated data lives in a sibling
 The final image cache requires the exact selected mounted names and bytes,
 runtime/compiler and ASDF, adapter, graph/overlay, generator and build/page tools.
 Both source authentication and a fresh image restore run on a cache hit.
-The image retains development sources and system-loading support; this route
-does not produce a minimal application payload. A corrupt
-cache fails usefully. Only successfully built and restored images are published.
+The image omits the ASDF installer, the Bordeaux Threads documentation site,
+upstream screenshots, large test fixtures and the host Unicode generator's
+raw tables. It retains the Unicode notices, generated Lisp sources and ASDF's
+guest compilation cache.
+ASDF checks these outputs when loading extensions and recompiling edited systems.
+A corrupt cache fails usefully. Only successfully built and restored images are published.
 The browser page loads =miricl-lem.wasm.gz= through =miricl-loader.mjs=. The saved
 image contains its matching JavaScript adapter; the site does not ship a separate
 full adapter file.

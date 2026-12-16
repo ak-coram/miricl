@@ -126,6 +126,7 @@
 
 (setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
 (setf *clos-primitives* (append *clos-primitives* '(%%argument-box %%pattern-arguments)))
+(setf *clos-primitives* (append *clos-primitives* *loop-primitives*))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 
@@ -222,12 +223,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (nreverse ranges)))
 
 (defun read-clos-library (&optional (compiler t))
-  ;; Record-macro expansion creates fresh lexical symbols. Keep their names
-  ;; compact and independent of how much ASDF compiled before loading us.
-  ;; GENSYM still creates distinct symbols throughout this library read.
+  ;; Share one uninterned symbol per library for closed HIR macro bodies.
+  ;; Keep other symbols fresh and their names independent of ASDF activity.
   ;; The shared HIR frontend also serves the compiler-free image, where
   ;; diagnostic forms must lower away with their omitted statistics library.
   (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
+        (miricl-compiler::*hir-library-temporary* (make-symbol "%HIR-LOCAL"))
         (compiler-names nil) (private-names nil) (groups nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
                                   "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "diagnostics-library.lisp" "compiler-notes.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
@@ -385,7 +386,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defparameter *interpreter-library* (read-clos-library nil))
 (defun clos-library-symbols (forms)
   ;; UNION may share its tail with the primitive list, whose order defines IDs.
-  (stable-sort (copy-list (remove-if #'loop-library-keyword-p
+  (stable-sort (copy-list (remove-if #'loop-library-binding-p
                             (union *native-clos-symbols*
                               (union *clos-primitives* (runtime-library-symbols forms)))))
                #'string< :key #'symbol-name))
@@ -399,13 +400,12 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defun clos-library-reference (symbol)
   (let ((id (position symbol *runtime-symbols*)))
     (cond (id `(call $symbol-object (i32.const ,id)))
-          ((loop-library-keyword-p symbol) (loop-library-reference symbol))
+          ((loop-library-binding-p symbol) (loop-library-reference symbol))
           (t `(array.get $objects (global.get $clos-library-symbols)
                       (i32.const ,(or (position symbol *clos-library-symbols*)
                                      (error "Unknown object library symbol ~S" symbol))))))))
 
-(defun clos-library-bytes ()
-  (runtime-library-bytes (compiler-image-library-forms) *clos-library-symbols* 24 *loop-library-symbols*))
+(defvar *clos-library-bytes*)
 
 (named-readtables:in-readtable :miricl-wat)
 
@@ -2047,9 +2047,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global.set $cursor (local.get $position))
   #@(local.get $value))
 
+(define-runtime-function $library-private-symbol (($symbols (ref $objects)) ($index i32)) (:nullable-object)
+  (wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $symbols))) :malformed-form)
+  #@(array.get $objects (local.get $symbols) (local.get $index)))
+
 (define-runtime-function $library-symbol (($code i32)) (:nullable-object)
   #@(if (result (ref null eq)) (i32.and (local.get $code) (i32.const 3221225472))
-    (then (array.get $objects
+    (then (call $library-private-symbol
       (if (result (ref $objects)) (i32.and (local.get $code) (i32.const 1073741824))
         (then (global.get $clos-library-symbols)) (else (global.get $loop-library-symbols)))
       (i32.shr_u (i32.and (local.get $code) (i32.const 1073741823)) (i32.const 3))))
@@ -2138,6 +2142,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.ge_u (local.get $tag) (i32.const 128))
     (then (return (call $library-symbol
       (array.get $digits (global.get $library-prefixes) (local.get $tag))))))
+  #@(if (i32.lt_u (local.tee $n (i32.sub (local.get $tag) (i32.const ,+library-clos-first-tag+)))
+                  (i32.const ,+library-clos-tag-count+))
+    (then (return_call $library-private-symbol (global.get $clos-library-symbols)
+      (i32.or (i32.shl (local.get $n) (i32.const 8)) (call $read-library-byte)))))
   #@(if (i32.eq (local.get $tag) (i32.const 1))
     (then (return (call $read-library-integer))))
   #@(if (i32.or (i32.eq (local.get $tag) (i32.const 3)) (i32.eq (local.get $tag) (i32.const 4)))
@@ -2147,9 +2155,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then (return (call $node (i32.const 16) (call $read-library-unsigned) (ref.null eq) (ref.null eq) (ref.null eq)))))
   #@(if (i32.eq (local.get $tag) (i32.const 6)) (then (return (call $symbol-object (call $read-library-unsigned)))))
   #@(if (i32.eq (local.get $tag) (i32.const 24))
-    (then (return (array.get $objects (global.get $clos-library-symbols) (call $read-library-unsigned)))))
+    (then (return_call $library-private-symbol (global.get $clos-library-symbols) (call $read-library-unsigned))))
   #@(if (i32.eq (local.get $tag) (i32.const 25))
-    (then (return (array.get $objects (global.get $loop-library-symbols) (call $read-library-unsigned)))))
+    (then (return_call $library-private-symbol (global.get $loop-library-symbols) (call $read-library-unsigned))))
   #@(if (i32.or (i32.lt_u (local.get $tag) (i32.const 32)) (i32.ge_u (local.get $tag) (i32.const 64)))
     (then (local.set $prefix (array.get $digits (global.get $library-prefixes)
       (local.get $tag)))))
@@ -2267,7 +2275,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (ref.null eq) (ref.null eq) (ref.null eq))))))
   #@(call $reset-library-reader)
   #@(global.set $cursor (i32.const 0))
-  #@(global.set $limit (i32.const ,(length (clos-library-bytes))))
+  #@(global.set $limit (i32.const ,(length *clos-library-bytes*)))
   #@(call $unpack-library-bytes
     (array.new_data $bootstrap-bytes $cold-library-data (i32.const ,(1+ (length *packed-loop-library*)))
       (i32.const ,(length *packed-clos-library*)))
@@ -2316,4 +2324,5 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($instance-property-value) ($materialize-instance-slots)
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
-  ($read-library-byte) ($read-library-code) ($unpack-bytes) ($copy-to-cursor) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))
+  ($read-library-byte) ($read-library-code) ($unpack-bytes) ($copy-to-cursor) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string)
+  ($library-private-symbol) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))

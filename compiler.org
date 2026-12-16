@@ -178,9 +178,11 @@ can still have an observable checkpoint.
 ** File and whole-program compilation
 
 By default, COMPILE-FILE records =:miricl-ir= definitions, references, effects and
-reflection barriers. =analyze-file= reconstructs definition IR without
-loading the application. Explicit entries and retention directives root
-reachability. Dependency edges include calls, designators, globals,
+reflection barriers. =analyze-file= reconstructs definition IR directly
+from these records without loading the application. With
+=:index-definitions t=, =shake-file= writes a separate definition directory.
+Explicit entries and retention directives root reachability.
+Dependency edges include calls, designators, globals,
 classes, methods and load-time recipes. Observable initialization stays
 ordered. Missing metadata, unknown effects or unbounded reflection retain
 the affected definitions. =shake-file= and =optimize-system= combine
@@ -342,9 +344,13 @@ widths. Other indices and lexical macro expansions follow ordinary rules.
 
 The LOOP expander puts a leading generated termination test in the loop
 header. It preserves the order of subsequent driver tests, user forms,
-parallel steps and FINALLY clauses. Bounded arithmetic drivers also test
-the successor before assigning it to the typed variable. ACROSS validates
-its input and saves the vector's active length during initialization.
+parallel steps and FINALLY clauses. A sequential ~FOR var = form~ emits
+one assignment after earlier driver tests. Only an explicit THEN needs
+a first-iteration flag. Bounded arithmetic drivers also test the
+successor before assigning it to the typed variable. ACROSS uses one
+private operation to check the vector and save its active length during
+initialization. Native code recognizes the operation by symbol identity
+and retains the check even when the length is unused.
 LOOP IN tests each cursor with ENDP and binds its element. LOOP ON tests
 with ATOM and binds the tail itself. A non-NIL atom at the end of a
 dotted spine terminates ON before any further destructuring. Both drivers
@@ -590,8 +596,10 @@ runtime workers use ordinary returns.
 Structured control handles acyclic regions and reducible natural loops.
 Irreducible control, captured landings or incomplete analysis use dense
 dispatch. Both preserve block arguments, dynamic environments and backedge
-checkpoints. Uncaptured BLOCK exits can avoid runtime targets. Adjacent
-restores to one environment can share the checked restoration.
+checkpoints. Uncaptured BLOCK exits can avoid runtime targets. Native
+emission shares adjacent checked restores of the same environment. When
+packaging the linked runtime, the host also omits a restore if every
+incoming path proves that the captured or restored context is still active.
 
 Ordinary workers validate the primary result with the callee frame visible
 and restore dynamic scope on return or transfer. Call frames, interpreter
@@ -1121,7 +1129,9 @@ The linker pools literals, shares equal bodies with identical signatures,
 prunes unreachable functions and imports and relocates surviving references.
 Closures and literal identities remain distinct. Factories, tables and
 frequently referenced functions compete for short encodings. Small import
-sets retain ABI order. Final checks resolve compacted imports.
+sets retain ABI order. Declarative element segments list distinct final
+function indices in order. Active segments preserve entry slots and aliases.
+Final checks resolve compacted imports.
 
 Fusion can combine literal loads with live binding access, captures with
 cell reads or integer materialization with a consumer. Owner, extent,
@@ -1179,12 +1189,22 @@ tail behavior. Existing matching signatures can serve private helpers
 without changing recursive type groups.
 
 Control cleanup removes unused scopes, reconstructs typed conditionals
-and shares exits, stores and loop continuations. It preserves stack
-heights, branch and catch destinations, polls and exceptional visibility.
+and shares exits, stores and loop continuations. A terminal sequence can
+move to its sole incoming branch when it supplies its own operands and
+keeps the same handlers. Rewrites preserve stack operands at joins,
+branch and catch destinations, polls and exceptional visibility.
 Exchanging arms requires an exact complement. Ordered float comparisons
-lack one in the presence of NaNs. Local reuse retains required reference
-clears and initialization. Unknown stack effects preclude dependent
-rewrites even when structural scanning can continue.
+lack one in the presence of NaNs.
+
+Moving literals or unchanged local reads before a self-contained
+expression can keep its result on the stack. The linker recomputes
+liveness before removing stores or sharing local slots. It preserves
+required reference clears and initialization. In bodies with handlers,
+liveness connects each call and throw to every local handler destination.
+If that exceeds the edge budget, these sites keep all locals live and
+slots stay distinct.
+Unknown stack effects preclude dependent rewrites even when structural
+scanning can continue.
 
 Packaging evaluates savings on complete encoded modules and keeps the
 last accepted module on validation failure. Final [[*Executable permissions][executable checks]]
@@ -1536,10 +1556,16 @@ formats. Each boundary validates its own representation.
 The host and runtime share descriptions and codecs, including bootstrap
 compiler records. Validation covers directories, extents, counts, tags
 and references. Unit graphs preserve sharing, cycles, mutable and quoted
-objects, uninterned symbols and private namespaces. Compact ranges and
-repeated descriptions must stay in bounds. Explicit elements bound copied
-elements. Repeated vector descriptions create distinct arrays with the
-same element type and edges.
+objects, uninterned symbols and private namespaces. A run of consecutive
+cons records can omit its internal CDR edges and a final edge to record
+zero. Ordinary file compilation and compiler bootstrap reserve that
+ordinal for NIL. The dumper groups up to sixteen fresh conses along a
+CDR chain. It stops before an assigned reference, a pending CAR or a
+load-time recipe and schedules the CARs in order before the final CDR.
+Compact units place NIL first when live and arrange their own runs.
+Compact ranges and repeated descriptions must stay in bounds. Explicit
+elements bound copied elements. Repeated vector descriptions create
+distinct arrays with the same element type and edges.
 
 =compile-native-bundle= emits initializer closures. Creation and
 initializer entries can share a module with separate function instances
@@ -1557,6 +1583,8 @@ names use bounded LZ and adaptive range coding. Each stream has independent
 models. Decoding validates extents, backward distances, output length and
 code termination before publication. Source encoding can replay complete
 forms or strings while creating fresh objects where the reader would.
+Short CLOS symbol references carry the high byte of the symbol index
+in the tag. Lists longer than eight elements use a counted spine.
 Short ASCII literals can travel as integer operands. Shared UTF-8 data
 serves static output and fresh string construction.
 
@@ -1565,6 +1593,11 @@ private GC storage before creating packages. Per-instance decode caches
 stay outside the saved graph. Cold startup evaluates LOOP and CLOS.
 Keywords shared by the two libraries use a single LOOP symbol slot so
 that the dense startup IDs match those checked at image restoration.
+For passive literal graphs from the validated local compiler bootstrap,
+startup reuses standard CL symbols, keywords and package imports whose
+bindings remain fixed during installation. References retain their graph
+indices. Private namespaces, fresh symbols and graphs with initializers
+use ordinary FASL resolution.
 The adapter preserves base symbol-name data before passive segments drop.
 A saved image can omit cold library bodies and then requires a saved graph.
 
@@ -1608,16 +1641,28 @@ confers no [[*Executable permissions][execution permission]].
 *** Image restoration
 
 1. The writer gives each reachable object an ID on first discovery.
-   Roots name absolute IDs. Headers describe layouts and present fields.
-   Columns group fields and array elements by layout. Repeated references
-   preserve sharing. Compressed numeric data retains exact bits.
+   Roots name absolute IDs. Struct headers mark present fields and
+   indicate which references introduce new objects. Structs with the
+   same fields and scalar prefix share columns across discovery patterns.
+   Array elements retain individual reference tags. Packed vectors store
+   an unsigned dimension and discover their private storage immediately
+   after the owner. For character storage the dimension determines the
+   block count, with four lanes per block. The payload retains padding
+   and spare lanes independently of the visible string length. Narrow
+   character data shares a byte column. Preset name IDs use a separate
+   column.
+   Short native bodies are grouped by length. The original lengths
+   determine their order on restore. Repeated references preserve
+   sharing. Compressed numeric data retains exact bits.
 2. The loader checks layouts against exported descriptors, directory
    sizes, unique ordinals, payload bounds and exact consumption of every
    column and substream. Sparse data, bitmaps and copies share a limit
    of twice the stored group payload. Compressed byte streams have a
    separate fourfold limit. Checks precede expansion and cover padding,
    lengths, backward distances, selectors, name indices, dictionary
-   bounds and references to previously discovered objects.
+   bounds and references to previously discovered objects. Only present
+   reference fields can introduce a child. Byte frames require minimal
+   lengths while embedded Wasm retains its original encodings.
 3. The loader indexes records by ID and validates typed edges, including
    symbol indices and page directories. Arrays and structs without
    immutable dependencies can be allocated early. Numeric arrays fill

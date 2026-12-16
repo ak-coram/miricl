@@ -50,6 +50,8 @@
             (native-size-policy '((declare (optimize (space 3)))) (compiler-primitive 52 nil)))
       (let ((names nil) (codes nil) (roots nil)
             (dump (symbol-function (compiler-primitive 10 1 "%FASL-DUMP"))))
+        ;; Reserve the implicit CDR ordinal before dumping any module literals.
+        (funcall dump nil)
         ;; This second compilation uses the already self-compiled frontend and emitter.
         ;; The compiler owns its sealed internal bindings. Runtime entries stay
         ;; in separate singleton modules; private runtime calls retain their live

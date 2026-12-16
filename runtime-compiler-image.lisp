@@ -1,19 +1,53 @@
 ;;;; Build the compiler with itself, then link its code into the runtime.
 (in-package #:miricl)
 
-(defun compiler-image-records-string (records)
+(defun passive-compiler-image-p (records)
+  (every (lambda (record) (<= 0 (first record) 6)) records))
+
+(defun compiler-image-symbol-seeds (records imports)
+  ;; Active records can change package contents during reconstruction. For
+  ;; passive graphs reuse only the exact symbols installed before the factory.
+  ;; Private namespaces and fresh symbols still need the ordinary FASL reader.
+  (when (passive-compiler-image-p records)
+    (let ((symbols (make-hash-table :test 'equal)))
+      (flet ((record (package symbol)
+               (setf (gethash (cons package (symbol-name symbol)) symbols) symbol)))
+        ;; RUNTIME-BOOTSTRAP installs every standard CL symbol. Other public
+        ;; entries can have different host and target home packages.
+        (dolist (symbol *standard-common-lisp-symbols*) (record "COMMON-LISP" symbol))
+        (dolist (symbol *runtime-symbols*)
+          (when (keywordp symbol) (record "KEYWORD" symbol)))
+        (dolist (symbol *loop-library-symbols*)
+          (when (loop-library-keyword-p symbol) (record "KEYWORD" symbol)))
+        (dolist (symbol *clos-library-symbols*)
+          (when (and (keywordp symbol) (not (member symbol *clos-primitives*)))
+            (record "KEYWORD" symbol)))
+        ;; These symbols already occur quoted in the same library stream.
+        (maphash (lambda (package imported)
+                   (dolist (symbol imported) (record package symbol)))
+                 imports))
+      (let ((seeds (loop for record in records collect
+                     (and (= 4 (first record)) (zerop (fourth record)) (third record)
+                          (gethash (cons (third record) (second record)) symbols)))))
+        (when (some #'identity seeds) seeds)))))
+
+(defun compiler-image-records-string (records seeds)
   ;; Reuse the current FASL record codec. Only the descriptions are packed;
   ;; their IDs still reconstruct the same literal graph during startup.
   (uiop:with-temporary-file (:stream out :pathname file :type "fasl"
                                    :element-type '(unsigned-byte 8))
-    (miricl-compiler::write-binary-chunk (coerce records 'vector) out 0)
+    ;; Preserve every ordinal in a fresh vector, leaving the validated graph
+    ;; intact. Completed slots never consult their one-byte NIL descriptions.
+    (let ((graph (coerce records 'vector)))
+      (loop for symbol in seeds for i from 0 when symbol do (setf (aref graph i) '(0)))
+      (miricl-compiler::write-binary-chunk graph out 0))
     (finish-output out)
     (with-open-file (in file :element-type '(unsigned-byte 8))
       (let ((bytes (make-array (file-length in) :element-type '(unsigned-byte 8))))
         (read-sequence bytes in)
         (map 'string #'code-char bytes)))))
 
-(defun compiler-image-library-forms ()
+(defun compiler-image-library-forms (imports)
   (if (null *native-compiler-image*)
       (append *clos-library*
         (when *include-compiler*
@@ -24,10 +58,13 @@
         ;; available without making every definition pay frontend costs.
         (list (lower-runtime-library
                 `(setq miricl-compiler:*compile-evaluations* ,(when *include-compiler* :interpreted)))))
-      (destructuring-bind (wat names roots records policies) *native-compiler-image*
+      (destructuring-bind (wat names roots records policies bootstrap-ownership-p) *native-compiler-image*
         (declare (ignore wat policies))
-        (let ((packed (compiler-image-records-string records))
-              (compiler-package (find-package :miricl-compiler)))
+        ;; Factories run between roots. An unrelated factory could change
+        ;; package bindings even when the literal records are all passive.
+        (let* ((seeds (and bootstrap-ownership-p roots (compiler-image-symbol-seeds records imports)))
+               (packed (compiler-image-records-string records seeds))
+               (compiler-package (find-package :miricl-compiler)))
           (labels ((defun-name (form)
                      (when (and (consp form) (eq (car form) 'defun)) (second form)))
                    (filter-form (form &optional top-level)
@@ -47,8 +84,12 @@
                           when retained collect retained)
               (list (lower-runtime-library
                 `(let ((%fasl-records (%%compile 16 ,packed 0 ,(length packed)))
-                       (%fasl-values (make-array ,(length records)))
-                       (%fasl-states (make-array ,(length records) :initial-element 0))
+                       ;; COERCE copies both quoted spines into fresh vectors.
+                       ;; State 4 denotes a fully reconstructed object.
+                       (%fasl-values ,(if seeds `(coerce ',seeds 'vector) `(make-array ,(length records))))
+                       (%fasl-states ,(if seeds
+                                         `(coerce ',(mapcar (lambda (symbol) (if symbol 4 0)) seeds) 'vector)
+                                         `(make-array ,(length records) :initial-element 0)))
                        (%fasl-readtable (copy-readtable nil)) (%fasl-pending nil))
                    ,@(loop for root in roots for index from 0 collect
                      `(let ((%fasl-work (%fasl-object ,root)))
@@ -131,10 +172,9 @@
                     ;; Only the local producer has checked its instantiated
                     ;; factory entries. Graphs with active records may run
                     ;; code before the factory has installed those entries.
-                    (when (and bootstrap-ownership-p roots
-                               (every (lambda (record) (<= 0 (first record) 6)) records))
+                    (when (and bootstrap-ownership-p roots (passive-compiler-image-p records))
                       (compiler-image-private-functions names)))
-            roots records policies))))
+            roots records policies bootstrap-ownership-p))))
 
 (defun ensure-native-compiler-image ()
   (unless *native-compiler-image*

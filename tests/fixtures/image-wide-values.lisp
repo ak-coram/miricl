@@ -50,21 +50,36 @@
            (setf (aref first 0) 11)))))
 
 (defparameter *image-short-strings*
-  (let ((first (copy-seq "MULTIPLE-VALUE-BIND")))
+  (let ((first (copy-seq "MULTIPLE-VALUE-BIND"))
+        (buffer (make-array 13 :element-type 'character :initial-contents "ABCDEFGHIJKLM"
+                              :adjustable t :fill-pointer 2)))
+    ;; The view reaches past the fill pointer. Shrinking leaves spare storage.
+    (adjust-array buffer 5)
     (vector first (copy-seq first) first (copy-seq "MULTIPLE-VALUE-BIN!")
-            (concatenate 'string "CAR" (string (code-char 0))))))
+            (concatenate 'string "CAR" (string (code-char 0)))
+            (make-string 0) (map 'string #'code-char '(256 955 128512 0 65536))
+            buffer (make-array 2 :element-type 'character :displaced-to buffer
+                                 :displaced-index-offset 3))))
 
 (defun check-image-short-strings ()
-  (let* ((strings *image-short-strings*) (first (svref strings 0)))
+  (let* ((strings *image-short-strings*) (first (svref strings 0))
+         (buffer (svref strings 7)) (view (svref strings 8)))
     (and (string= first "MULTIPLE-VALUE-BIND")
          (string= (svref strings 1) first)
          (string= (svref strings 3) "MULTIPLE-VALUE-BIN!")
          (equal '(67 65 82 0) (map 'list #'char-code (svref strings 4)))
+         (string= (svref strings 5) "")
+         (equal '(256 955 128512 0 65536) (map 'list #'char-code (svref strings 6)))
+         (adjustable-array-p buffer) (= (array-dimension buffer 0) 5)
+         (string= buffer "AB") (string= view "DE")
          (unwind-protect
-              (progn (setf (char first 0) #\!)
-                     (and (char= (char (svref strings 1) 0) #\M)
+              (progn (setf (char first 0) #\! (char view 1) #\!)
+                     (and (char= (aref buffer 4) #\!)
+                          (char= (char (svref strings 1) 0) #\M)
                           (char= (char (svref strings 2) 0) #\!)))
-           (setf (char first 0) #\M)))))
+           (setf (char first 0) #\M (char view 1) #\E)))))
+
+(assert (check-image-short-strings))
 
 ;; Readable random states expose each physical 32-bit word, including its
 ;; high bit. Keep byte-sized, slowly varying and high-entropy states together.

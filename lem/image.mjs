@@ -5,13 +5,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
-import {prepareLemSources, root} from './files.mjs';
+import {prepareLemSources, imageSources, root} from './files.mjs';
 import {unicodeData, digest, lispString, atomicWrite} from './unicode.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from '../scripts/compilation-statistics.mjs';
 
 export async function prepareBuild(runtime, asdf, output, options = {}) {
   // Always authenticate source checkouts, including on final-image cache hits.
-  const {files, checkouts} = await prepareLemSources(options);
+  const {files: sources, checkouts} = await prepareLemSources(options);
+  const files = imageSources(sources);
   const unicode = await unicodeData(path.join(path.dirname(output), 'unicode-data'), options);
   for (const [name, bytes] of unicode.files) files.set(name, bytes);
   const runtimeBytes = await fs.readFile(runtime), asdfBytes = await fs.readFile(asdf);
@@ -73,7 +74,9 @@ export async function buildImage(runtime, asdf, output, options = {}) {
       for (const [name, bytes] of files) vm.mountFile(name, bytes);
       vm.mountFile('/miricl-asdf.wasm', asdfBytes);
       const evaluate = async source => {const result = await vm.evaluateAsync(source, {eof: true}); if (result.output) onOutput(result.output);};
-      await evaluate('(load "/miricl-asdf.wasm") (setq miricl-compiler:*compile-evaluations* nil) (values)');
+      // Only the ASDF installer is transient. ASDF checks its own /cache/
+      // outputs for freshness when loading extensions or recompiling edits.
+      await evaluate('(load "/miricl-asdf.wasm") (delete-file "/miricl-asdf.wasm") (setq miricl-compiler:*compile-evaluations* nil) (values)');
       await evaluate(`(asdf:initialize-source-registry '(:source-registry (:tree "/deps/") (:tree "/lem/")
         (:tree "/lem-browser-frontend/") (:tree "/lem-browser-lisp-mode/") :ignore-inherited-configuration))
         (asdf:initialize-output-translations '(:output-translations (t "/cache/") :ignore-inherited-configuration))

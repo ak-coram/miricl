@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 
 const suffixCallCount = 32;
+const storageHandlerCount = 24;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -966,6 +967,269 @@ if (mode === 'prepare') {
   console.log(mode.endsWith('-unary')
     ? 'Native module optimizer: shared calls and unary tests preserve operands and private locals.'
     : 'Native module optimizer: shared calls preserve operands, traps, effects, and handler continuations.');
+} else if (mode === 'prepare-linked-restores') {
+  const restore = 'local.get $a call $restore';
+  const check = (name, body) => `(func (export "${name}")
+    (param $a externref) (param $b externref) (param $flag i32) (result i32)
+    ${body} global.get $root)`;
+  const clobber = (name, body) => check(name, `${restore} ${body} ${restore}`);
+  // Model an immutable context, its active root and the identity of the
+  // cached object. A bad context must trap on its first use.
+  await fs.writeFile(pathname, `(module
+    (type $context (struct (field i32)))
+    (type $effect (func))
+    (global $root (export "root") (mut i32) (i32.const 0))
+    (global $cache (export "cache") (mut externref) (ref.null extern))
+    (global $retry (mut i32) (i32.const 0))
+    (tag $stop)
+    (table 1 funcref) (elem (i32.const 0) $mutate)
+    (func $restore (export "native-restore-environment") (param externref)
+      local.get 0 any.convert_extern ref.cast (ref $context) struct.get $context 0 global.set $root
+      local.get 0 global.set $cache)
+    (func $capture (export "native-environment") (result externref)
+      global.get $root struct.new $context extern.convert_any global.set $cache global.get $cache)
+    (func $mutate i32.const -1 global.set $root)
+    (func $tail return_call $mutate)
+    (func $cycle (param i32)
+      local.get 0 if local.get 0 i32.const 1 i32.sub call $next else call $mutate end)
+    (func $next (param i32) local.get 0 call $cycle)
+    (func $divide (param i32) i32.const 1 local.get 0 i32.div_s drop)
+    ${check('join', `local.get $flag if local.get $b local.tee $a call $restore
+                     else ${restore} end i32.const 0 local.set $flag ${restore}`)}
+    ${check('capture', `local.get $flag if call $capture local.set $a
+                        else call $capture local.tee $a drop end ${restore}`)}
+    ${clobber('divide', 'local.get $flag call $divide')}
+    ${clobber('set', 'local.get $b local.set $a')}
+    ${clobber('tee', 'local.get $b local.tee $a drop')}
+    ${clobber('write', 'i32.const -1 global.set $root')}
+    ${clobber('replaceCache', 'local.get $b global.set $cache')}
+    ${clobber('direct', 'call $mutate')}
+    ${clobber('tail', 'call $tail')}
+    ${clobber('cycle', 'i32.const 2 call $next')}
+    ${clobber('indirect', 'i32.const 0 call_indirect (type $effect)')}
+    ${clobber('reference', 'ref.func $mutate call_ref $effect')}
+    ${clobber('other', 'local.get $flag if local.get $b call $restore end')}
+    ${clobber('unknown', 'local.get $b local.get $a local.get $flag select (result externref) call $restore')}
+    ${clobber('branch', `block $join local.get $flag if call $mutate br $join end
+                         call $mutate ${restore} end`)}
+    ${clobber('handler', `block $caught try_table (catch $stop $caught)
+                           local.get $flag if call $mutate throw $stop end end end`)}
+    ${check('trySafe', `block $caught try_table (catch $stop $caught)
+                        ${restore} ${restore} local.get $flag if throw $stop end end end`)}
+    ;; Only a throw reaches $caught. Its outgoing branch must invalidate
+    ;; the ordinary edge's known context at $join.
+    ${clobber('catchJoin', `block $join
+      local.get $flag i32.eqz br_if $join
+      block $caught
+        try_table (catch $stop $caught) call $mutate throw $stop end
+        unreachable
+      end
+      local.get $b local.set $a br $join
+    end`)}
+    ${check('nestedHandler', `${restore} block $caught
+      try_table $outer (catch $stop $caught)
+        try_table (catch_all $outer)
+          local.get $flag if local.get $b local.set $a call $mutate throw $stop end
+        end
+      end
+      ${restore}
+    end`)}
+    ${check('retry', `local.get $flag global.set $retry ${restore}
+      loop $again
+        ${restore}
+        try_table (catch $stop $again)
+          global.get $retry if
+            i32.const 0 global.set $retry local.get $b local.set $a call $mutate throw $stop
+          end
+        end
+      end`)}
+    ${check('loop', `${restore} loop $again ${restore}
+      local.get $flag if call $mutate i32.const 0 local.set $flag br $again end end`)})`);
+} else if (mode === 'verify-linked-restores') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance: {exports: entries}} = await WebAssembly.instantiate(await fs.readFile(file));
+    const {root, cache} = entries;
+    root.value = 13;
+    const a = entries['native-environment']();
+    root.value = 29;
+    const b = entries['native-environment']();
+    // Replacing the slot with a valid context must not hide an earlier trap.
+    assert.throws(() => entries.set({}, b, 0), WebAssembly.RuntimeError);
+    assert.throws(() => entries.tee(a, null, 0), WebAssembly.RuntimeError);
+    assert.throws(() => entries.divide(a, b, 0), WebAssembly.RuntimeError);
+    assert.throws(() => entries.trySafe(null, b, 1), WebAssembly.RuntimeError);
+    assert.equal(entries.divide(a, b, 1), 13);
+    for (const flag of [0, 1]) {
+      assert.equal(entries.join(a, b, flag), flag ? 29 : 13);
+      assert.equal(cache.value, flag ? b : a);
+      root.value = 41;
+      assert.equal(entries.capture(a, b, flag), 41);
+      root.value = 0;
+      entries['native-restore-environment'](cache.value);
+      assert.equal(root.value, 41);
+      for (const name of ['catchJoin', 'nestedHandler', 'retry']) {
+        assert.equal(entries[name](a, b, flag), flag ? 29 : 13, name);
+        assert.equal(cache.value, flag ? b : a, name);
+      }
+      for (const name of ['set', 'tee', 'write', 'replaceCache', 'direct', 'tail', 'cycle',
+                          'indirect', 'reference', 'other', 'unknown', 'branch', 'handler', 'trySafe', 'loop']) {
+        const replaced = name === 'set' || name === 'tee';
+        assert.equal(entries[name](a, b, flag), replaced ? 29 : 13, name);
+        assert.equal(cache.value, replaced ? b : a, name);
+      }
+    }
+  }
+} else if (mode === 'prepare-linked-operands') {
+  await fs.writeFile(pathname, `(module
+    (tag $stop)
+    (global $ticks (export "ticks") (mut i32) (i32.const 0))
+    (func $produce (param i32) (result i32)
+      global.get $ticks i32.const 1 i32.add global.set $ticks
+      local.get 0 i32.const 1 i32.eq if throw $stop end
+      i32.const 84 local.get 0 i32.div_s)
+    (func $consume (param i32 i32 i32) (result i32)
+      local.get 0 i32.const 2 i32.eq if throw $stop end
+      local.get 1 local.get 2 i32.sub)
+    ;; Only the handler needs the assignment. A throw in $produce still sees the old value.
+    (func (export "transfer") (param $which i32) (param i32) (result i32) (local $x i32)
+      local.get 1 local.set $x
+      block $caught
+        try_table (catch $stop $caught)
+          local.get $which call $produce local.set $x
+          local.get $which i32.const 100 local.get $x call $consume return
+        end unreachable
+      end local.get $x)
+    (func (export "live") (param $x i32) (param $y i32) (result i32 i32 externref i32 i32)
+      i32.const 91
+      local.get $x local.get $y i32.const 2 i32.mul i32.sub local.set $x
+      local.get $y ref.null extern i32.const 80 local.get $x i32.sub local.get $x)
+    ;; The first reload also supplies the next assignment.
+    (func (export "dead") (param i32 i32) (result i32 i32) (local $x i32)
+      local.get 0 local.set $x local.get 1 local.get $x
+      local.set 0 i32.const 21 local.get 0 i32.sub)
+    ;; Moving any of these reads too early changes its value.
+    (func (export "mutate") (param i32 i32) (result i32 i32 i32 i32 i32 i32)
+      i32.const 13 local.tee 0 i32.const 3 i32.add local.set 1 local.get 0 local.get 1
+      i32.const 33 i32.const 45 local.set 0 local.set 1 local.get 0 local.get 1
+      i32.const 4 call $produce local.set 1 global.get $ticks local.get 1)
+    (func (export "inherited") (param i32 i32 i32) (result i32 i32)
+      local.get 0 block (param i32) (result i32 i32)
+        i32.const 5 i32.sub local.set 0 local.get 1 local.get 0
+        local.get 2 br_if 0
+        local.set 1 i32.const 17 local.get 1 i32.sub
+      end)
+    (func (export "refs") (param externref) (result externref externref externref externref)
+      (local $x (ref extern))
+      local.get 0 ref.as_non_null local.set $x ref.null extern local.get $x
+      ref.null extern local.set 0 local.get $x local.get 0)
+    (func $pair (result i32 i32) i32.const 17 i32.const 19)
+    (func (export "multiple") (result i32 i32 i32) (local i32)
+      call $pair local.set 0 i32.const 23 local.get 0))`);
+} else if (mode === 'verify-linked-operands') {
+  for (const path of [pathname, optimizedPath]) {
+    const entries = new WebAssembly.Instance(new WebAssembly.Module(await fs.readFile(path))).exports;
+    assert.deepEqual(entries.live(31, 7), [91, 7, null, 63, 17]);
+    assert.deepEqual(entries.dead(12, 35), [35, 9]);
+    assert.deepEqual(entries.inherited(31, 7, 1), [7, 26]);
+    assert.deepEqual(entries.inherited(31, 7, 0), [7, -9]);
+    assert.throws(() => entries.refs(null), WebAssembly.RuntimeError);
+    const ref = {};
+    assert.deepEqual(entries.refs(ref), [null, ref, ref, null]);
+    assert.deepEqual(entries.multiple(), [17, 23, 19]);
+    assert.deepEqual(entries.mutate(5, 6), [13, 16, 45, 33, 1, 21]);
+    assert.throws(() => entries.transfer(0, 37), WebAssembly.RuntimeError);
+    assert.equal(entries.ticks.value, 2);
+    for (const [which, result] of [[1, 37], [2, 42], [3, 72]]) {
+      const before = entries.ticks.value;
+      assert.equal(entries.transfer(which, 37), result);
+      assert.equal(entries.ticks.value - before, 1);
+    }
+  }
+} else if (mode === 'prepare-linked-tails') {
+  const sample = (name, body, tail = 'i32.const 41 return') => `(func (export "${name}") (param i32) (result i32)
+    block $out block $next ${body} end ${tail} end i32.const 42)`;
+  await fs.writeFile(pathname, `(module
+    (tag $stop)
+    (global $ticks (export "ticks") (mut i32) (i32.const 0))
+    (func $tick (param i32)
+      global.get $ticks i32.const 1 i32.add global.set $ticks
+      local.get 0 if throw $stop end)
+    ;; Moving the last branch across the nested scopes widens its depth operand.
+    (func (export "direct") (param i32) (result i32)
+      block $result (result i32)
+        block block $next
+          ${'block '.repeat(127)} i32.const 19 local.get 0 br_if $result br $next
+          ${'end '.repeat(127)} unreachable
+        end i32.const 23 br $result
+        end unreachable
+      end)
+    (func (export "conditional") (param i32 i32) (result i32) (local $i i32)
+      block $caught
+        try_table (catch $stop $caught)
+          block $result (result i32)
+            block block $next
+              loop $again
+                local.get $i i32.const 1 i32.add local.tee $i i32.const 2 i32.lt_u br_if $again
+                i32.const 17 local.get 0 br_if $next br $result
+              end unreachable
+            end local.get 1 call $tick i32.const 40 local.get $i i32.add br $result
+            end unreachable
+          end return
+        end unreachable
+      end i32.const 99)
+    ;; Removing both nested scopes changes the owner of the inner branch.
+    (func (export "nested") (param i32) (result i32)
+      block $result (result i32)
+        block $caught block $next block $early
+          try_table (catch $stop $caught)
+            local.get 0 i32.eqz if throw $stop end
+          end
+          local.get 0 i32.const 1 i32.eq br_if $next br $early
+        end i32.const 77 br $result
+        end i32.const 88 br $result
+        end i32.const 65
+      end i32.const 9 i32.add)
+    ;; Both incorrect moves would validate, but change the return value or handler.
+    (func (export "prefix") (result i32)
+      block i32.const 51 block $next i32.const 52 br $next end return end unreachable)
+    (func (export "handler") (result i32)
+      block $caught
+        try_table (catch $stop $caught)
+          block $inner block $next
+            try_table (catch $stop $inner) br $next end unreachable
+          end i32.const 1 call $tick i32.const 71 return
+          end i32.const 72 return
+        end unreachable
+      end i32.const 73)
+    ${sample('table', 'local.get 0 i32.const 1 i32.eq br_if $next local.get 0 br_table $next $out')}
+    ${sample('caught', `try_table (catch $stop $next) local.get 0 i32.eqz if throw $stop end end
+                       local.get 0 i32.const 1 i32.eq br_if $next br $out`)}
+    ${sample('fallIn', 'local.get 0 br_if $next nop')}
+    ${sample('fallOut', 'local.get 0 br_if $next i32.const 43 return', 'nop')}
+    ${sample('interior', 'block br $next end i32.const 43 return', 'local.get 0 br_if $out i32.const 41 return')}
+    ${sample('chain', 'block block $first local.get 0 br_if $first i32.const 43 return end br $next end unreachable')})`);
+} else if (mode === 'verify-linked-tails') {
+  for (const path of [pathname, optimizedPath]) {
+    const entries = new WebAssembly.Instance(new WebAssembly.Module(await fs.readFile(path))).exports;
+    assert.equal(entries.prefix(), 51);
+    assert.equal(entries.handler(), 73);
+    assert.equal(entries.ticks.value, 1);
+    for (const x of [0, 1, 7, -3]) {
+      assert.equal(entries.direct(x), x ? 19 : 23);
+      assert.equal(entries.nested(x), x === 0 ? 74 : x === 1 ? 97 : 86);
+      for (const fail of [0, 1]) {
+        const before = entries.ticks.value;
+        assert.equal(entries.conditional(x, fail), x ? (fail ? 99 : 42) : 17);
+        assert.equal(entries.ticks.value - before, x ? 1 : 0);
+      }
+      assert.equal(entries.table(x), x === 0 || x === 1 ? 41 : 42);
+      assert.equal(entries.caught(x), x === 0 || x === 1 ? 41 : 42);
+      assert.equal(entries.fallIn(x), 41);
+      assert.equal(entries.fallOut(x), x ? 42 : 43);
+      assert.equal(entries.interior(x), x ? 42 : 41);
+      assert.equal(entries.chain(x), x ? 41 : 43);
+    }
+  }
 } else if (mode === 'prepare-linked-dispatch') {
   const jump = id => `i32.const ${id} local.set $pc br $again`;
   const tick = 'local.get $n i32.const 1 i32.add local.set $n';
@@ -1096,6 +1360,17 @@ if (mode === 'prepare') {
     assert.equal(entries.mixed(0), 8);
   }
 } else if (mode === 'prepare-linked-storage') {
+  const discardStore = (name, write) => `(func (export "${name}") (param i32) (result i32)
+    (local $unused i32)
+    block $caught
+      try_table (catch $fail $caught)
+        call $increment ${write}
+        local.get 0 call $maybe-throw
+        i32.const 17 return
+      end
+      unreachable
+    end
+    i32.const 31)`;
   // Every short index has at least four uses. Moving the counter pays
   // only when both export aliases count alongside its three instructions.
   const slots = Array.from({length: 127}, (_, i) => `$slot${i}`);
@@ -1110,9 +1385,11 @@ if (mode === 'prepare') {
       global.get $counter i32.const 1 i32.add global.set $counter
       global.get $counter global.get $host i32.add)
     (tag $fail)
+    (tag $stop)
     (type $thrower (func (param i32)))
     (func $maybe-throw (export "maybe-throw") (type $thrower)
       local.get 0 if throw $fail end)
+    (table 1 funcref) (elem (i32.const 0) $maybe-throw)
     (func (export "retain") (param i32 externref) (result externref externref)
       (local $saved externref) (local $first externref)
       block $caught
@@ -1149,6 +1426,8 @@ if (mode === 'prepare') {
       local.get $saved)
     (func $increment (result i32)
       global.get $host i32.const 1 i32.add global.set $host global.get $host)
+    ${discardStore('deadSet', 'local.set $unused')}
+    ${discardStore('deadTee', 'local.tee $unused i32.const 3 i32.add global.set $host')}
     (func (export "discard") (param i32) (result i32)
       local.get 0 local.tee 0 drop
       ref.null extern drop i64.const 77 drop
@@ -1174,6 +1453,78 @@ if (mode === 'prepare') {
         end
       end
       local.get $saved)
+    ;; No extra locals to coalesce. Only the handler sees the assignment.
+    (func (export "saveResult") (param i32 i32) (result i32)
+      block $caught
+        try_table (catch $fail $caught)
+          call $increment local.tee 0 drop
+          local.get 1 call $maybe-throw
+          i32.const 7 return
+        end
+      end
+      local.get 0)
+    ;; Only exceptional exits read these locals. The second call can
+    ;; still expose $saved after $other receives a different value.
+    (func (export "handlerWrites") (param $which i32) (result i32)
+      (local $saved i32) (local $other i32)
+      block $outer
+        try_table (catch $stop $outer)
+          block $inner
+            try_table (catch $fail $inner)
+              i32.const 11 local.set $saved
+              local.get $which i32.const 1 i32.eq call $maybe-throw
+              i32.const 12 local.tee $saved i32.const 10 i32.add local.set $other
+              local.get $which i32.const 2 i32.eq i32.const 0 call_indirect (type $thrower)
+              local.get $which i32.const 3 i32.eq if throw $stop end
+              i32.const -1 return
+            end
+            unreachable
+          end
+          local.get $saved return
+        end
+        unreachable
+      end
+      local.get $other)
+    ;; The write occurs after the first throw. Only the rethrow can expose it.
+    (func (export "rethrow") (param i32) (result i32)
+      (local $saved i32)
+      block $outer (result exnref)
+        try_table (catch_ref $fail $outer)
+          block $inner (result exnref)
+            try_table (catch_all_ref $inner) throw $fail end unreachable
+          end
+          local.get 0 i32.const 1 i32.add local.set $saved
+          throw_ref
+        end unreachable
+      end
+      drop local.get $saved)
+    ;; Many distinct landings exercise conservative liveness when the
+    ;; optimizer cannot afford edges from every call to every handler.
+    (func (export "manyHandlers") (param $which i32) (result i32)
+      (local $saved i32)
+      ${Array.from({length: storageHandlerCount}, (_, i) => `
+        block $next
+          block $caught
+            try_table (catch $fail $caught)
+              i32.const ${100 + i} local.set $saved
+              local.get $which i32.const ${i} i32.eq call $maybe-throw
+            end
+            br $next
+          end
+          local.get $saved return
+        end`).join('')}
+      i32.const -1)
+    (func (export "handlerLoop") (param i32) (result i32)
+      (local $staged i32) (local $saved i32)
+      local.get 0 local.set $staged
+      loop $again
+        global.get $host i32.eqz if local.get $saved return end
+        try_table (catch $fail $again)
+          i32.const 0 global.set $host
+          local.get $staged local.tee $saved call $maybe-throw
+        end
+      end
+      i32.const -1)
     (func (export "branch-read") (param i32 externref) (result i32)
       (local $saved i32)
       block $read (result externref)
@@ -1182,8 +1533,10 @@ if (mode === 'prepare') {
         i32.const 7 return
       end
       drop local.get $saved)
-    (func (export "clear") (param externref externref) (result externref)
-      ref.null extern local.tee 0 local.tee 1 drop local.get 1)
+    (func (export "clear") (param externref externref externref) (result externref externref)
+      ref.null extern local.tee 0 local.tee 1 drop
+      ref.null extern local.tee 2 local.tee 2 local.set 2
+      local.get 1 local.get 2)
     (func (export "initialize") (param externref) (result externref)
       (local $saved (ref extern))
       local.get 0 ref.as_non_null local.tee $saved return
@@ -1268,9 +1621,31 @@ if (mode === 'prepare') {
     assert.equal(entries.backedge(5), 5);
     assert.equal(entries.landing(91, 0), 7);
     assert.equal(entries.landing(91, 1), 91);
+    entries.host.value = 11;
+    assert.equal(entries.saveResult(91, 0), 7);
+    assert.equal(entries.saveResult(91, 1), 13);
+    assert.equal(entries.host.value, 13);
+    for (const flag of [0, 1]) {
+      entries.host.value = 7;
+      assert.equal(entries.deadSet(flag), flag ? 31 : 17);
+      assert.equal(entries.host.value, 8);
+      assert.equal(entries.deadTee(flag), flag ? 31 : 17);
+      assert.equal(entries.host.value, 12);
+    }
+    for (const [which, result] of [[0, -1], [1, 11], [2, 12], [3, 22]]) {
+      assert.equal(entries.handlerWrites(which), result);
+    }
+    assert.equal(entries.rethrow(41), 42);
+    for (let i = 0; i < storageHandlerCount; i++) assert.equal(entries.manyHandlers(i), 100 + i);
+    assert.equal(entries.manyHandlers(-1), -1);
+    entries.host.value = 1;
+    assert.equal(entries.handlerLoop(37), 37);
+    assert.equal(entries.handlerLoop(37), 0);
+    entries.host.value = 1;
+    assert.equal(entries.handlerLoop(0), -1);
     assert.equal(entries['branch-read'](91, null), 7);
     assert.equal(entries['branch-read'](91, value), 91);
-    assert.equal(entries.clear(value, value), null);
+    assert.deepEqual(entries.clear(value, value, value), [null, null]);
     assert.equal(entries.initialize(value), value);
     assert.equal(entries.crossing(19, 91), 91);
     assert.equal(entries.host.value, 19);
@@ -1499,6 +1874,20 @@ if (mode === 'prepare') {
     (elem $elements funcref (ref.null func))
     (tag $exception (param i32))
     (global $calls (export "calls") (mut i32) (i32.const 0))
+    (func (export "oneArm") (param i32 i32 i32) (result i32)
+      block $done (result i32)
+        block $skip
+          try_table (catch $exception $done) local.get 1 call $maybe end
+          local.get 0 br_if $skip
+          i32.const 0 call $maybe
+          local.get 2 br_if $skip
+          i32.const 17 return
+        end i32.const 29
+      end)
+    ;; Replacing this block with IF could validate yet return the discarded 5.
+    (func (export "oneArmSurplus") (param i32) (result i32)
+      i32.const 77
+      block i32.const 5 local.get 0 br_if 0 unreachable end return)
     (func $maybe (param i32)
       global.get $calls i32.const 1 i32.add global.set $calls
       local.get 0 if i32.const 43 throw $exception end)
@@ -1564,10 +1953,17 @@ if (mode === 'prepare') {
     }
     assert.equal(entries.calls.value - before, 3);
     for (const test of [0, 1, -3]) {
+      if (test) assert.equal(entries.oneArmSurplus(test), 77);
+      else assert.throws(() => entries.oneArmSurplus(test), WebAssembly.RuntimeError);
       for (const other of [0, -2]) {
         const calls = entries.calls.value;
         assert.deepEqual(entries.nested(test, other), test ? [test, other] : other ? [19, 23] : [13, 17]);
         assert.equal(entries.calls.value - calls, test ? 0 : 1);
+        const start = entries.calls.value;
+        assert.equal(entries.oneArm(test, 0, other), test || other ? 29 : 17);
+        assert.equal(entries.calls.value - start, test ? 1 : 2);
+        assert.equal(entries.oneArm(test, 1, other), 43);
+        assert.equal(entries.calls.value - start, test ? 2 : 3);
       }
       for (const value of [-1, 0, NaN]) {
         assert.equal(entries.empty(test, value), (test ? 1 : 8) | (test < 0 ? 0 : 2) | (value < 0 ? 0 : 4));
@@ -1644,17 +2040,26 @@ if (mode === 'prepare') {
   console.log('Native module optimizer: linked control-flow compaction preserves values, effects, and branch targets.');
 } else if (mode === 'verify-helper-layout') {
   const original = new WebAssembly.Module(await fs.readFile(pathname));
-  const compact = new WebAssembly.Module(await fs.readFile(optimizedPath));
-  assert.deepEqual(WebAssembly.Module.exports(compact), WebAssembly.Module.exports(original));
-  for (const module of [original, compact]) {
+  const expected = WebAssembly.Module.exports(original);
+  for (const file of [pathname, optimizedPath, sharedPath]) {
+    const module = file === pathname ? original : new WebAssembly.Module(await fs.readFile(file));
+    assert.deepEqual(WebAssembly.Module.exports(module), expected);
     const entries = new WebAssembly.Instance(module).exports;
     for (const input of [-7, 0, 19, 2147483647]) {
       assert.equal(entries.call(input), (input + 11 + 3 + 17) | 0);
       assert.equal(entries.tail(input), (input + 3) | 0);
     }
+    assert.equal(entries.implicit.get(0)(), undefined);
     assert.equal(entries.table.get(0)(), 77);
+    assert.equal(entries.table.get(1), entries.call);
+    assert.equal(entries.table.get(2), entries.tail);
     assert.equal(entries.held.value(), 88);
+    assert.equal(entries.reference(), entries.taken);
+    assert.equal(entries.taken(), 99);
+    assert.equal(entries.coldAlias, entries.cold);
+    assert.equal(entries.cold(), 17);
     assert.equal(entries.minimum.value, -(1n << 63n));
+    assert.equal(entries.minimumAlias.value, entries.minimum.value);
     const subject = { subject: true }, other = { other: true };
     const [taken, absent] = entries.nullGet(null);
     assert.equal(taken, 37);

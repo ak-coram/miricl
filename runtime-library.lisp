@@ -92,7 +92,7 @@
     (18 if 3) (19 list 4) (20 let 4) (21 and 3) (22 let 3)
     (23 error 2) (26 not 2) (27 or 3) (28 list 2) (29 gensym 1)
     (30 defparameter 3) (31 progn 3)
-    ;; Only the common 1..32 element lists need dedicated length tags.
+    ;; Tags 32..63 are reserved for short lists, CLOS symbols and replay.
     (64 name 2 :clos) (65 dolist 3) (66 declare 2) (67 nreverse 2)
     (68 or 4) (69 %accept 2 :loop) (70 write-string 3) (71 aref 3)
     (72 get-setf-expansion 3) (73 pathname 2) (74 caar 2) (75 %peek 2 :loop)
@@ -113,6 +113,17 @@
     (124 %%while 3 :loop) (125 %get 3 :clos) (126 %popped 2 :clos)))
 
 (defvar *runtime-library-optimize-prefixes* t)
+
+;; The high byte of a CLOS index occupies a tag between the last short
+;; list and the replay tag. Keep the same ordinal in every representation.
+(defconstant +library-clos-first-tag+ 40)
+(defconstant +library-clos-tag-count+ (- 63 +library-clos-first-tag+))
+(defconstant +library-clos-index-limit+ (ash +library-clos-tag-count+ 8))
+
+(defun library-symbol-payload-size (namespace index)
+  (if (and (eq namespace :clos) (< index +library-clos-index-limit+))
+      1
+      (max 1 (ceiling (integer-length index) 7))))
 
 (defun runtime-library-prefixes (libraries)
   "Choose profitable list prefixes and integer constants, retaining existing tags."
@@ -151,7 +162,8 @@
                                   (entry (list symbol size namespace))
                                   (compact (find-if (lambda (item) (and (eq symbol (first item)) (eq namespace (third item)))) *runtime-library-symbol-codes*))
                                   (index (or id (position symbol (if (eq namespace :loop) loop-symbols symbols)))))
-                             (record entry (if (or (null symbol) compact) 1 (if (< index 128) 2 3))))))
+                             (record entry (if (or (null symbol) compact) 1
+                                               (1+ (library-symbol-payload-size namespace index)))))))
                        (loop while (consp form) do (walk (car form)) (setq form (cdr form)))
                        (walk form)))))
             (mapc #'walk forms))))
@@ -219,7 +231,7 @@ Entries retain symbol and namespace identities, rather than table offsets."
                              (index (or id (position form (if (eq namespace :loop)
                                                             (symbol-value '*loop-library-symbols*) symbols)))))
                         (unless (gethash entry counts) (push entry order))
-                        (incf (gethash entry counts 0) (if (< index 128) 1 2)))))))
+                        (incf (gethash entry counts 0) (library-symbol-payload-size namespace index)))))))
           (mapc #'walk forms))))
     ;; Retain the existing namespace/index order inside the selected bank.
     (let ((selected (subseq (stable-sort (nreverse order) #'> :key (lambda (entry) (gethash entry counts)))
@@ -229,8 +241,10 @@ Entries retain symbol and namespace identities, rather than table offsets."
 
 (defun runtime-library-bytes (forms symbols private-tag &optional loop-symbols)
   "Pack library literals using byte tags, LEB128 payloads, and ZigZag integers.
-Tags 32..62 encode proper lists of 1..31 elements; 128..255 encode common
-symbols from the public and private tables. Tag 7 carries a counted spine and a dotted-tail flag.
+Tags 32..39 encode proper lists of 1..8 elements. Tag 7 carries a counted
+spine and a dotted-tail flag. Tags 40..62 carry the high byte of a CLOS
+index followed by its low byte. Larger indices use tag 24 and ULEB128.
+Tags 128..255 encode common symbols from the public and private tables.
 Tag 63 replays an earlier complete subform into fresh objects.
 Tag 127 references earlier string contents; decoding still creates a fresh string.
 String headers use bit 31 for a raw-byte body; other bodies contain ULEB character codes.
@@ -274,7 +288,8 @@ from *RUNTIME-LIBRARY-PREFIXES*."
                                                        (runtime-library-prefix-namespace-p entry symbols private-tag loop-symbols)))
                                                 *runtime-library-prefixes*))))
                           (cond (prefix (emit-byte (first prefix)) (setf form (cdr form)))
-                                ((and (null tail) (<= length 31)) (emit-byte (+ 31 length)))
+                                ((and (null tail) (< (+ 31 length) +library-clos-first-tag+))
+                                 (emit-byte (+ 31 length)))
                                 (t (emit-byte 7) (uleb (+ (* 2 length) (if tail 1 0))))))
                         (loop while (consp form) do (emit (car form)) (setf form (cdr form)))
                         (when tail (emit tail))))
@@ -285,10 +300,14 @@ from *RUNTIME-LIBRARY-PREFIXES*."
                                  (runtime-library-prefix-namespace-p (cons 0 entry) symbols private-tag loop-symbols)))
                                *runtime-library-symbol-codes*)))
                         (if compact (emit-byte (+ 128 compact))
-                            (let ((cross (and (= private-tag 24) (member form *shared-loop-symbols*))))
-                              (emit-byte (if id 6 (if cross 25 private-tag)))
-                              (uleb (or id (position form (if cross loop-symbols symbols))
-                                        (error "Unknown library symbol ~S" form)))))))
+                            (let* ((cross (and (= private-tag 24) (member form *shared-loop-symbols*)))
+                                   (tag (if id 6 (if cross 25 private-tag)))
+                                   (index (or id (position form (if cross loop-symbols symbols))
+                                              (error "Unknown library symbol ~S" form))))
+                              (if (and (= tag 24) (< index +library-clos-index-limit+))
+                                  (progn (emit-byte (+ +library-clos-first-tag+ (ash index -8)))
+                                         (emit-byte (logand index 255)))
+                                  (progn (emit-byte tag) (uleb index)))))))
                      ((integerp form)
                       (assert (typep form '(signed-byte 64)))
                       (let ((constant (find-if (lambda (entry)

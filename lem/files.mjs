@@ -413,3 +413,41 @@ export async function prepareLemSources({workspace = root, inspect = inspectChec
 export async function lemFiles(options) {
   return (await prepareLemSources(options)).files;
 }
+
+// Keep the full checked source map available to development tools. The browser
+// image needs neither upstream documentation sites nor binary test fixtures.
+// CL-UNICODE's host generator reads its own pristine copy of the input tables.
+const unicodeDataDirectory = '/deps/cl-unicode/build/data/';
+const auxiliaryTrees = [
+  '/deps/babel/tests/', '/deps/bordeaux-threads/docs/', unicodeDataDirectory,
+  '/deps/flexi-streams/test/', '/deps/inquisitor/t/data/', '/deps/iterate/doc/',
+  '/deps/log4cl/images/'
+];
+// Checked-in CLISP compilation products and the Java logging test library.
+const auxiliaryFiles = new Set([
+  '/deps/iterate/test.fas', '/deps/iterate/test.lib', '/deps/iterate/test.lis',
+  '/deps/log4cl/tests/log4j.jar'
+]);
+export function imageSources(sources) {
+  const files = new Map(), notices = new Set();
+  for (const [name, bytes] of sources) {
+    if (auxiliaryFiles.has(name)) continue;
+    if (auxiliaryTrees.some(tree => name.startsWith(tree)) &&
+        !/\.(?:lisp|asd)$|\/(?:authors|contributors|copying|copyright|licen[cs]e|notice|readme)(?:\.|$)/iu.test(name)) {
+      // Retain the data files' copyright, trademark and terms of use notices
+      // alongside the generated tables, even when the data stays on the host.
+      if (name.startsWith(unicodeDataDirectory)) {
+        const lines = bytes.toString('utf8').match(/^# (?:© |Unicode and the Unicode Logo |For terms of use, ).+$/gmu);
+        for (const line of lines ?? []) notices.add(line);
+      }
+      continue;
+    }
+    files.set(name, bytes);
+  }
+  if (notices.size) {
+    const name = unicodeDataDirectory + 'NOTICE';
+    if (files.has(name)) fail(`duplicate guest path: ${name}`);
+    files.set(name, Buffer.from([...notices].join('\n') + '\n'));
+  }
+  return files;
+}

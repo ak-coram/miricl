@@ -207,9 +207,11 @@ builds and compiler bootstraps. Keep persistent REPLs and reuse compiled
 payloads for fast iteration. Idle REPLs are not active workloads; do not
 close them or reload reusable state merely to reduce process counts.
 
-Do not impose explicit process memory or heap limits in CI workflows or build tools
-invoked by CI. Use the CI runner and runtime defaults. Keep local shared-machine
-resource checks and optional caps separate from CI configuration.
+Default miricl's SBCL host builds, checks and persistent host REPLs to an
+8 GiB dynamic space (--dynamic-space-size 8192), including in CI. Set
+MIRICL_SBCL_DYNAMIC_SPACE_SIZE in MiB to override it locally. Continue to
+size concurrent work against available memory. Use the runner and runtime
+defaults for other CI process and heap limits.
 
 Keep the complete default precompiled browser image within 1,474,560 raw bytes,
 the capacity of a 3.5-inch high-density floppy disk. Count the embedded adapter

@@ -3311,10 +3311,9 @@
   (:export-raw "native-list-length-inline")
   #@(extern.convert_any (call $public-list-length ,(native-object '(local.get $value)))))
 
-(define-runtime-function $native-vector-length-inline (($vector externref)) (externref)
-  (:export-raw "native-vector-length-inline")
+(define-runtime-function $checked-vector-length (($vector (ref null any))) (:nullable-object)
   (:locals ($data :nullable-object) ($size i32) ($header (ref $array)))
-  #@(local.set $data (call $native-checked-value (local.get $vector)))
+  #@(local.set $data (call $checked-vector-value (local.get $vector)))
   #@(if (ref.test (ref $array) (local.get $data))
     (then
       (local.set $header (ref.cast (ref $array) (local.get $data)))
@@ -3331,7 +3330,11 @@
           (if (i32.eqz (ref.test (ref $vector) (local.get $data)))
             (then (call $list-type-error (local.get $data) (i32.const ,(runtime-symbol-id 'vector)))))
           (local.set $size (call $vector-length (ref.cast (ref $vector) (local.get $data))))))))
-  #@(extern.convert_any (ref.i31 (local.get $size))))
+  #@(ref.i31 (local.get $size)))
+
+(define-runtime-function $native-vector-length-inline (($vector externref)) (externref)
+  (:export-raw "native-vector-length-inline")
+  #@(extern.convert_any (call $checked-vector-length (any.convert_extern (local.get $vector)))))
 
 (define-runtime-function $native-gethash-inline
     (($key externref) ($table externref) ($default externref) ($full i32)) (externref)
@@ -8190,7 +8193,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-svref64) ($native-set-svref64) ($native-vector-ref64) ($native-vector-set64)
   ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked) ($native-packed-index-layout)
   ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
-  ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline) ($native-vector-length-inline)
+  ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline)
+  ($checked-vector-length) ($native-vector-length-inline)
   ($native-gethash-inline) ($checked-gethash-primary) ($native-gethash-primary-inline) ($native-puthash-inline)
   ($native-consp-inline) ($native-consp-test) ($native-simple-vector-p-inline) ($native-vector-p-inline)
   ($native-string-p-inline) ($native-integer-p-inline) ($native-character-p-inline)

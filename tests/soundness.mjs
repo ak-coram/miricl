@@ -7410,15 +7410,8 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
                                (list 'speed (logand saved-policy 3))
                                (list 'debug saved-debug))))))`);
 
-  vm.mountFile('/soundness.lisp', `(in-package :cl-user)
-    (defparameter *soundness-graph* '#1=("λ𝄞" #2=(:shared) #2# . #1#))
-    (defparameter *soundness-functions*
-      '#.(funcall (miricl-compiler:compile-hir
-          '(lambda (initial)
-            (let ((n initial) (object (list :kept)))
-              (labels ((sum (x) (if (zerop x) n (+ x (sum (1- x))))))
-                (vector #'sum #'sum (lambda (delta) (incf n delta))
-                        object (constantly object)))))) 40))`);
+  vm.mountFile('/soundness.lisp',
+    await fs.readFile(new URL('./soundness-fasl-graph.lisp', import.meta.url), 'utf8'));
   check('(pathnamep (compile-file "/soundness.lisp" :verbose nil))');
   const bytes = await vm.readFile('/soundness.wasm');
   assert.ok(WebAssembly.validate(bytes), 'Current FASLs are valid Wasm containers.');
@@ -7506,6 +7499,7 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
     ['magic', copy => {copy[payloadStart] ^= 255;}],
     ['missing required grammar feature', copy => {copy[payloadStart + 4] ^= 64;}],
     ['unknown grammar feature', copy => {copy[payloadStart + 4] |= 128;}],
+    ['record block width', copy => {copy[payloadStart + 16] ^= 1;}],
     ['directory offset', copy => {
       // The current FASL header is five u32s, then four-u32 directory entries:
       // kind, key, payload-relative offset and size. Corrupt the first offset.

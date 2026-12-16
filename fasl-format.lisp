@@ -3,7 +3,9 @@
 ;;;; unit-local IDs; moving a chunk never changes literal identity.
 (in-package :miricl-compiler)
 
-(defconstant +fasl-block-size+ 256)
+;; Share the string table across nearby definitions while bounding the
+;; transient record vector and keeping each chunk independently readable.
+(defconstant +fasl-block-size+ 1024)
 (defvar *binary-strings* nil)
 (defvar *binary-last-string* nil)
 (defvar *binary-prefixes* nil)
@@ -360,18 +362,6 @@
     (let ((value (decode-sequence-value stream)))
       (unless (= (file-position stream) end) (error "Trailing binary FASL chunk data.")) value)))
 
-(defun definition-directory (metadata)
-  (when metadata
-    (let ((groups (make-hash-table)) (result nil))
-      (dolist (entry (third metadata))
-        (let* ((descriptor (second entry)) (group (first descriptor)) (node (gethash group groups)))
-          (unless node
-            (setq node (list (second descriptor) (third descriptor) (fourth descriptor) nil))
-            (setf (gethash group groups) node) (push node result))
-          (when (fourth descriptor) (setf (third node) t))
-          (push (first entry) (fourth node))))
-      (list (second metadata) (nreverse result)))))
-
 (defun validate-fasl-graph (roots records)
   ;; Check the public record graph before native decoders follow integer edges.
   ;; Binary descriptions have no cycles; callers of WRITE-INDEXED-UNIT can.
@@ -434,7 +424,7 @@
 (defun write-indexed-unit (stream roots records &key metadata definitions)
   (validate-fasl-graph roots records)
   (let* ((blocks (ceiling (length records) +fasl-block-size+))
-         (chunks (+ 1 blocks (if metadata 1 0) (if (or definitions metadata) 1 0)))
+         (chunks (+ 1 blocks (if metadata 1 0) (if definitions 1 0)))
          (section (file-position stream)) (payload (+ section 18))
          (directory (+ payload 20)) (entries nil) (end 0))
     ;; A fixed-width, legal Wasm ULEB reserves the section length for patching.
@@ -453,7 +443,9 @@
                (push (list kind key (- start payload) (- (file-position stream) start)) entries))))
       (chunk 1 0 roots)
       (when metadata (chunk 2 0 metadata))
-      (when (or definitions metadata) (chunk 4 0 (or definitions (definition-directory metadata))))
+      ;; ANALYZE-FILE groups definitions from the metadata above. Only
+      ;; :INDEX-DEFINITIONS requests a separate directory for compacted units.
+      (when definitions (chunk 4 0 definitions))
       (dotimes (block blocks)
         (let ((start (* block +fasl-block-size+)))
           (chunk 3 block (subseq records start (min (length records) (+ start +fasl-block-size+))) start))))

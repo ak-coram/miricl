@@ -9,6 +9,13 @@
 (defvar *hir-load-time-evaluator* nil)
 (defvar *hir-source-environments* nil)
 
+;; Share the layout check across the private predicates. Longer records are
+;; valid. Guard slot zero even on a direct call with an invalid minimum.
+(defun hir-record-p (object tag minimum)
+  (and (simple-vector-p object) (integerp minimum) (plusp minimum)
+       (>= (length object) minimum)
+       (eq (svref (the simple-vector object) 0) tag)))
+
 ;; Internal records have fixed, named vector layouts on both hosts. Keep the
 ;; ordinary constructor, copier and predicate functions available, while hot
 ;; field references (including SETF places) expand to a single indexed access.
@@ -38,12 +45,8 @@
     (setf (get (intern (concatenate 'string "%" (symbol-name predicate)) package)
                'miricl::runtime-inline-macro) t)
     (push (list 'defmacro (intern (concatenate 'string "%" (symbol-name predicate)) package) '(object)
-            (list 'let '((record (gensym "HIR-RECORD")))
-              (list 'list ''let (list 'list (list 'list 'record 'object))
-                (list 'list ''and (list 'list ''simple-vector-p 'record)
-                  (list 'list ''>= (list 'list ''length 'record) (1+ (length slots)))
-                  (list 'list ''eq (list 'list ''svref (list 'list ''the ''simple-vector 'record) 0)
-                    (list 'list ''quote (list 'quote name))))))) forms)
+            (list 'list ''hir-record-p 'object
+              (list 'list ''quote (list 'quote name)) (1+ (length slots)))) forms)
     ;; Macroexpansion side effects alone disappear when loading a cached host
     ;; FASL. Register the same metadata when the generated definitions load.
     (push (list 'eval-when '(:load-toplevel :execute)

@@ -1,7 +1,36 @@
 ;;;; Exercise the same record grammar through the host and guest chunk codecs.
 (in-package :miricl-compiler)
 
+(defun check-indexed-fasl-records (path)
+  ;; A cons run crosses into a partial final block and links back to its start.
+  (let* ((tail (1+ +fasl-block-size+))
+         (records (make-array (1+ tail))))
+    (setf (aref records 0) '(0))
+    (loop for i from 1 to tail do
+      (setf (aref records i) (list 5 tail (if (= i tail) 1 (1+ i)) 0)))
+    (call-with-program-output path
+      (lambda (out) (write-indexed-unit out '(1) records :definitions '("fixture.lisp" nil))))
+    (let* ((unit (first (read-units path :records nil)))
+           (start (ir-unit-payload-start unit))
+           (entries (with-open-file (in path :element-type '(unsigned-byte 8))
+                      (nth-value 1 (read-indexed-directory in start (ir-unit-payload-end unit)))))
+           (index (position 4 entries :key #'first)))
+      (assert (equalp records (read-unit-records unit)))
+      ;; Locate the explicit definition directory by kind. Only its key changes.
+      (assert index)
+      (flet ((write-key (key)
+               (with-open-file (out path :element-type '(unsigned-byte 8)
+                                         :direction :output :if-exists :overwrite)
+                 (file-position out (+ start 20 (* 16 index) 4))
+                 (write-u32 key out))))
+        (write-key 1)
+        (assert (handler-case (progn (read-units path :records nil) nil)
+                  (error (condition) (plusp (length (princ-to-string condition))))))
+        (write-key 0)
+        (assert (equalp records (ir-unit-records (first (read-units path)))))))))
+
 (defun check-fasl-vector-records (path)
+  (check-indexed-fasl-records path)
   (labels ((read-chunk ()
              (with-open-file (in path :element-type '(unsigned-byte 8))
                (read-binary-chunk in 0 (file-length in))))

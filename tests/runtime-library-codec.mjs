@@ -19,7 +19,8 @@ const content = (value, source) => {
 const rejection = operation => {
   assert.throws(() => {
     try {operation();} catch (cause) {throw vm.failure(cause);}
-  }, error => error instanceof MiriclError && /Malformed form/i.test(error.message));
+  }, error => error instanceof MiriclError && !(error.cause instanceof WebAssembly.RuntimeError)
+    && /Malformed form/i.test(error.message));
   // A new decode resets completed-form IDs, replay state and the work budget.
   prepare(Uint8Array.of(34, 1, 2, 1, 4, 1, 6, 63, 0));
   const first = read(), second = read();
@@ -82,6 +83,7 @@ try {
     `(${Array(32).fill('9').join(' ')})`,
     `(${Array(40).fill('10').join(' ')})`,
     '((1 2 3) (4 5 6))', '((1 2 3) (4 5 6))',
+    ...[8, 9].map(n => `(${Array(n).fill('11').join(' ')})`),
   ];
   const boundaryStart = sources.length;
   const boundary = Array.from({length: 128 + 16}, (_, index) =>
@@ -133,6 +135,17 @@ try {
     } while (value);
     return bytes;
   };
+  // Replaying a singleton creates fresh conses around the original private symbol.
+  const closCount = vm.vm['test-library-clos-count']();
+  const closId = index => index < 23 * 256
+    ? [40 + (index >>> 8), index & 255] : [24, ...uleb(index)];
+  for (const index of [0, 127, 128, 255, 256, closCount - 1]) {
+    if (index >= closCount) continue;
+    prepare(Uint8Array.from([32, ...closId(index), 63, 0]));
+    const first = read(), second = read(), symbol = vm.vm['test-library-clos-symbol'](index);
+    assert.ok(!same(first, second) && same(car(first), symbol) && same(car(second), symbol));
+  }
+
   // Both bodies use the current string header. Raw strings can include every
   // byte, including zero; ordinary bodies retain full character codes.
   for (const [header, body, codes] of [
@@ -148,6 +161,9 @@ try {
   }
 
   for (const [valid, bytes] of [
+    [0, [40]], // Missing low byte.
+    [0, closId(closCount)], // First missing CLOS symbol.
+    [0, [24, ...uleb(0xffffffff)]], [0, [25, ...uleb(0xffffffff)]], // Outside either private bank.
     [0, [63, 0]], // No completed form; ID zero must not mean an unfinished ancestor.
     [0, [33, 63, 0]],
     [1, [34, 1, 2, 1, 4, 1, 6, 63, 1]], // Out-of-range completed ID.

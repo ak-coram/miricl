@@ -42,7 +42,9 @@ if (action === 'submit') {
   const project = path.resolve(process.env.MIRICL_PROJECT_DIRECTORY ?? '.');
   try {
     if (kind === 'host') {
-      host = spawn(process.env.SBCL ?? 'sbcl', ['--noinform', '--disable-debugger',
+      const heap = process.env.MIRICL_SBCL_DYNAMIC_SPACE_SIZE ?? '8192';
+      if (!/^[1-9][0-9]*$/.test(heap)) throw Error('MIRICL_SBCL_DYNAMIC_SPACE_SIZE must be a positive number of MiB.');
+      host = spawn(process.env.SBCL ?? 'sbcl', ['--dynamic-space-size', heap, '--noinform', '--disable-debugger',
         '--load', process.env.QUICKLISP_SETUP ?? '/home/ak/quicklisp/setup.lisp',
         '--eval', '(require :asdf)',
         ...(process.env.MIRICL_PROJECT_DIRECTORY ? ['--eval',

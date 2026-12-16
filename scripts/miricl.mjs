@@ -1,4 +1,4 @@
-const coreImageVersion = 26;
+const coreImageVersion = 27;
 var _=Object.defineProperty;var S=(w,t)=>_(w,"name",{value:t,configurable:!0});const U=[7,...new TextEncoder().encode("service")],Y=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,124,1,124,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Q=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,10,1,96,4,127,111,111,111,2,111,127,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),X=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,111,111,111,1,111,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0])),Z=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,16,1,4,104,111,115,116,...U,0,0,7,11,1,...U,0,0]));class ee{static{S(this,"GreenThreads")}constructor(t){this.owner=t,this.vm=t.vm,this.waiting=new Map,this.running=!1,this.initialized=!1;const e=S(()=>{this.scheduled=!1,this.closed||this.pump()},"dispatch");typeof globalThis.setImmediate=="function"?this.postTask=()=>globalThis.setImmediate(e):typeof MessageChannel=="function"?(this.channel=new MessageChannel,this.channel.port1.onmessage=e,this.postTask=()=>this.channel.port2.postMessage(null)):this.postTask=()=>setTimeout(e,0);const s=new WebAssembly.Instance(Z,{host:{service:new WebAssembly.Suspending(()=>this.suspend())}});this.vm["thread-services"].set(0,s.exports.service),this.run=WebAssembly.promising(this.vm["thread-run"]),this.evaluateSource=WebAssembly.promising(this.vm["evaluate-source"])}startSegment(){this.segment=(this.segment??0)+1,this.running=!0,this.owner.activeStart=performance.now(),this.owner.sleepTime=0}endSegment(){this.owner.activeStart!==null&&(this.owner.runTime+=performance.now()-this.owner.activeStart-this.owner.sleepTime),this.owner.activeStart=null,this.running=!1,this.vm["thread-active"].value=0}flushOutput(){if(!this.owner.onOutput||!this.owner.javascript)return;const t=this.owner.javascript.link(8);t!==null&&this.owner.onOutput(this.owner.javascript.text(t))}suspend(){const t=this.vm["thread-current-id"]();return this.endSegment(),this.flushOutput(),new Promise(e=>{this.waiting.set(t,e),this.schedule()})}close(){this.closed=!0,clearTimeout(this.timer),this.waiting.clear(),this.channel?.port1.close(),this.channel?.port2.close()}schedule(t=0){this.closed||(this.timer!==void 0&&clearTimeout(this.timer),t<=0?this.scheduled||(this.scheduled=!0,this.postTask()):this.timer=setTimeout(()=>{this.timer=void 0,this.closed||this.pump()},Math.min(t,2147483647)))}pump(){if(this.running)return;const t=this.vm["thread-next"]();if(t<0){const s=this.vm["thread-delay"]();s>=0&&this.schedule(s);return}this.vm["thread-enter"](t),this.vm["thread-active"].value=1,this.startSegment();const e=this.waiting.get(t);e?(this.waiting.delete(t),e()):this.run(t).then(()=>{this.endSegment(),this.flushOutput(),this.vm["thread-retire"](t),this.schedule()},s=>{this.endSegment(),this.vm["thread-active"].value=0;const r=this.owner.failure(s);this.vm["thread-failed"](t),this.flushOutput(),this.vm["thread-retire"](t),this.schedule(),this.owner.onThreadError?.(r)})}
   async evaluate(source, options = {}, restart = false) {
     if (this.closed) throw new Error("The interpreter has been closed.");
@@ -54,6 +54,11 @@ class C {
   static { S(this, "CoreWriter"); }
   bytes = new Uint8Array(32);
   position = 0;
+  //~ Keep writer field offsets stable across column predictors.
+  trends; highLane; previousWord;
+  immediate; delta; targets;
+  planes; wideBytes; flags; patch; history; previousLength;
+  opaqueBytes; modules;
 
   reserve(length) {
     const end = this.position + length;
@@ -185,7 +190,7 @@ function coreRankContains(ids, id, start, end) {
 class RestoreColumn extends $ {
   trends; highLane; previousWord;
   immediate; delta; ranked; side; previousMiss; recent;
-  planes; flags; patch; ids; history; previousLength;
+  planes; flags; patch; history; previousLength;
 }
 
 function readCoreRanks(column, delta, objectCount, streams) {
@@ -221,6 +226,36 @@ function coreIdDelta(id, previous) {
 //~ Logical column ordinals follow graph traversal, independent of physical order.
 function coreColumn(columns, slot, open) {
   return columns[slot] ??= open();
+}
+
+function corePackedDimension(value) {
+  if (value < 0 || value > 536870910) throw new Error('Invalid packed vector dimension in Miricl image.');
+  return value;
+}
+
+//~ A packed vector's only edge discovers its private blocks next. Four
+//~ characters fill a v128, exposed as two i64 words. Other kinds keep
+//~ an explicit length (-1). No expected child is represented by undefined.
+function coreBlockWords(dimension, kind) {
+  if (kind < 1 || kind > 38 || (kind === 3 && dimension))
+    throw new Error('Invalid packed vector layout in Miricl image.');
+  return kind === 1 ? 2 * Math.ceil(dimension / 4) : -1;
+}
+
+function invalidPackedStorage(index) {
+  throw new Error(`Invalid packed vector storage ownership at object ${index} in Miricl image.`);
+}
+
+//~ Descriptors differing only in which fields discover new objects
+//~ share every field column and its predictor in traversal order.
+function coreFieldColumns(types) {
+  const dictionaries = types.map(() => new Map());
+  return ({type}, mask = 0, prefix = 0) => {
+    const key = mask * 128 + prefix, entries = dictionaries[type];
+    let columns = entries.get(key);
+    if (!columns) entries.set(key, columns = []);
+    return columns;
+  };
 }
 
 //~ Each split scalar uses the previous high word in graph traversal order.
@@ -280,16 +315,19 @@ function writeCoreFrame(output, bytes) {
   output.append(bytes);
 }
 
+//~ Byte frame lengths are minimal. The embedded Wasm retains its own LEBs.
+function coreFrameWord(reader) {
+  return coreImageWord(reader, 'byte frame');
+}
+
+function readCoreFrame(reader) {
+  return reader.take(coreFrameWord(reader));
+}
+
 const coreColumnGroup = 1024;
 
 function coreColumnBytes(stream) {
   const bytes = stream.result();
-  if (stream.ids) {
-    const framed = new C();
-    writeCoreFrame(framed, stream.ids.result());
-    framed.append(bytes);
-    return framed.result();
-  }
   if (!stream.opaqueBytes) return bytes;
   if (useCoreOperandLanes(bytes)) {
     const native = stream.modules && splitCoreModules(bytes, stream.modules);
@@ -303,12 +341,15 @@ function coreColumnBytes(stream) {
   return raw;
 }
 
-//~ Only the native storage layout supplies module lengths. Keep short
-//~ wrappers near each other without storing a permutation.
+//~ Only native storage supplies module lengths. Group short wrappers by
+//~ exact byte length and keep encounter order within each group. The
+//~ original body sizes select the groups without a separate permutation.
 const coreShortBodyLimit = 64;
+const coreBodyGroup = size => Math.min(size - 1, coreShortBodyLimit);
 
 function splitCoreModules(bytes, modules) {
-  const gaps = new C(), metadata = new C(), short = new C(), long = new C();
+  const gaps = new C(), metadata = new C();
+  const groups = Array.from({length: coreShortBodyLimit + 1}, () => new C());
   let base = 0, start = 0;
   try {
     for (const length of modules) {
@@ -323,7 +364,7 @@ function splitCoreModules(bytes, modules) {
           const size = section.word();
           if (!size) return;
           metadata.append(bytes.subarray(start, offset + section.position));
-          (size <= coreShortBodyLimit ? short : long).append(section.take(size));
+          groups[coreBodyGroup(size)].append(section.take(size));
           start = offset + section.position;
         }
         if (section.position !== payload.length) return;
@@ -335,22 +376,27 @@ function splitCoreModules(bytes, modules) {
     return;
   }
   if (base !== bytes.length || !gaps.position ||
-      bytes.length + gaps.position + 5 * (3 + coreOperandLanes) > 0xffffffff) return;
+      bytes.length + gaps.position + 5 * (2 + coreShortBodyLimit + coreOperandLanes) > 0xffffffff) return;
   metadata.append(bytes.subarray(start));
   const output = new C();
   writeCoreFrame(output, gaps.result());
   writeCoreFrame(output, metadata.result());
-  output.word(short.position);
-  short.append(long.result());
-  output.append(splitCoreOperands(short.result()));
+  const bodies = new C();
+  bodies.reserve(bytes.length - metadata.position);
+  for (const [i, group] of groups.entries()) {
+    if (i < coreShortBodyLimit) output.word(group.position);
+    bodies.append(group.result());
+  }
+  output.append(splitCoreOperands(bodies.result()));
   return output.result();
 }
 
 function joinCoreModules(frame, fail) {
-  const gaps = new $(frame.take(frame.word())), metadata = new $(frame.take(frame.word()));
-  const pivot = frame.word();
+  const gaps = new $(readCoreFrame(frame)), metadata = new $(readCoreFrame(frame));
+  const extents = Array.from({length: coreShortBodyLimit}, () => coreImageWord(frame, 'native body extent'));
   const long = new $(joinCoreOperands(frame.bytes.subarray(frame.position)));
-  const short = new $(long.take(pivot));
+  const groups = extents.map(size => new $(long.take(size)));
+  groups.push(long);
   const output = new Uint8Array(metadata.bytes.length + long.bytes.length);
   let at = 0;
   function copy(bytes) {
@@ -365,13 +411,13 @@ function joinCoreModules(frame, fail) {
     return n;
   }
   do {
-    copy(metadata.take(gaps.word()));
+    copy(metadata.take(coreFrameWord(gaps)));
     for (let i = copyWord(); i; i--) {
       const length = copyWord();
-      copy((length <= coreShortBodyLimit ? short : long).take(length));
+      copy(groups[coreBodyGroup(length)].take(length));
     }
   } while (gaps.position < gaps.bytes.length);
-  if (short.position !== pivot || long.position !== long.bytes.length) fail();
+  if (groups.some(group => group.position !== group.bytes.length)) fail();
   copy(metadata.bytes.subarray(metadata.position));
   return output;
 }
@@ -425,7 +471,7 @@ function splitCoreOperands(bytes) {
 
 function joinCoreOperands(bytes) {
   const frame = new $(bytes);
-  const lanes = Array.from({length: coreOperandLanes}, () => frame.take(frame.word()));
+  const lanes = Array.from({length: coreOperandLanes}, () => readCoreFrame(frame));
   if (frame.position !== bytes.length) throw new Error('Invalid byte filter extent in Miricl image.');
   const size = lanes.reduce((total, lane) => total + lane.length, 0);
   const main = lanes[0], positions = new Uint32Array(coreOperandLanes);
@@ -830,7 +876,7 @@ function packCoreBytes(bytes, filtered = false, columnBudget = 0) {
 }
 
 function unpackCoreBytes(frame, group) {
-  let size = frame.word();
+  let size = coreFrameWord(frame);
   const fail = () => { throw new Error('Invalid byte array compression in Miricl image.'); };
   if (group) {
     const expansion = size - frame.bytes.length - 4;
@@ -840,10 +886,10 @@ function unpackCoreBytes(frame, group) {
   if (!size) return frame.take(frame.bytes.length - frame.position);
   const filtered = size <= 2 ? size : 0;
   if (filtered) {
-    size = frame.word();
+    size = coreFrameWord(frame);
     if (size < coreOperandLanes) fail();
   }
-  const columns = Array.from({length: 8}, () => frame.take(frame.word()));
+  const columns = Array.from({length: 8}, () => readCoreFrame(frame));
   if (frame.position !== frame.bytes.length || (!group && size > 4 * columns.reduce((n, c) => n + c.length, 0))) fail();
   //~ Validate exact coverage and each backward reference before allocating the output.
   const minimum = coreMatchMinimum(filtered);
@@ -856,7 +902,7 @@ function unpackCoreBytes(frame, group) {
       const last = index === tokens.length;
       const token = last ? 0 : tokens[index];
       let run = token & 7;
-      if (last || run === 7) run += extras.word();
+      if (last || run === 7) run += coreFrameWord(extras);
       if (run > size - out || run > literals.length - pos) fail();
       if (bytes) {
         if (run >= 64) bytes.set(literals.subarray(pos, pos + run), out);
@@ -866,7 +912,7 @@ function unpackCoreBytes(frame, group) {
       out += run;
       if (last) break;
       const length = token >> 3;
-      const count = minimum + length + (length === 31 ? extras.word() : 0);
+      const count = minimum + length + (length === 31 ? coreFrameWord(extras) : 0);
       let code = 0;
       for (let i = 0; ; i++) {
         const b = distances[i][positions[i]++];
@@ -929,10 +975,6 @@ function writeCoreIntegerArray(layout, object, length, columns, open, native) {
   }
   flags.byte(0);
   return false;
-}
-
-function narrowCoreColumn(columns, length, open) {
-  return coreColumn(columns, length >= coreLongNarrowLength ? 7 : 6, open);
 }
 
 //~ Bootstrap initialization consumes and drops the original passive segments.
@@ -1013,8 +1055,10 @@ function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
     if (value) occupied = 2 * index + (value > 255n ? 2 : 1);
   }
   const padding = Math.min(3, 2 * length - occupied);
-  const data = narrowCoreColumn(columns, length, open), count = 2 * length - padding;
-  if (length >= coreLongNarrowLength) data.opaqueBytes = true;
+  //~ Short suffixes and long literals share a byte column. Only short
+  //~ arrays update the prefix history or use the separate name ID column.
+  const data = coreColumn(columns, 6, open), count = 2 * length - padding;
+  data.opaqueBytes = true;
   data.reserve(count);
   const start = data.position;
   for (let j = 0; j < count; j += 2) {
@@ -1023,17 +1067,16 @@ function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
     if (j + 1 < count) data.bytes[data.position++] = value / 0x100000000;
   }
   let prefix = 0;
-  if (!data.opaqueBytes) {
+  if (length < coreLongNarrowLength) {
     const previous = shortNarrowHistory(data), limit = Math.min(count, data.previousLength ?? 0);
     while (prefix < limit && previous[prefix] === data.bytes[start + prefix]) prefix++;
     previous.set(data.bytes.subarray(start, data.position));
     data.previousLength = count;
-    data.ids ??= new C();
     if (count - prefix >= 3 && preset) {
       const id = preset().indices.get(String.fromCharCode(...previous.subarray(0, count)));
       if (id !== undefined) {
         data.position = start;
-        data.ids.word(id);
+        coreColumn(columns, 7, open).word(id);
         flags.byte(245 + padding);
         return true;
       }
@@ -1047,29 +1090,22 @@ function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
   return true;
 }
 
-function readNarrowCoreArray(mode, columns, length, open, preset, streams) {
+function readNarrowCoreArray(mode, columns, length, open, openBytes, preset) {
   const named = mode >= 245 && mode <= 248;
   const prefix = named ? 0 : (mode - 1) >>> 2, count = 2 * length - ((mode - 1) & 3);
   const short = length < coreLongNarrowLength;
   if ((named && !short) || prefix > count || prefix > (short ? columns[6]?.previousLength ?? 0 : 0))
     throw new Error('Invalid wide array encoding in Miricl image.');
-  const data = narrowCoreColumn(columns, length, open);
-  if (short && !data.ids) {
-    data.ids = new $(data.take(coreImageWord(data, 'bootstrap name')));
-    streams.push(data.ids);
-  }
-  let bytes;
-  if (short) {
-    const previous = shortNarrowHistory(data);
-    if (named) {
-      const id = coreImageWord(data.ids, 'bootstrap name'), name = preset?.().names[id];
-      if (name === undefined || name.length !== count) throw new Error('Invalid bootstrap name reference.');
-      for (let j = 0; j < count; j++) previous[j] = name.charCodeAt(j);
-    } else previous.set(data.take(count - prefix), prefix);
-    data.previousLength = count;
-    bytes = previous.subarray(0, count);
-  } else bytes = data.take(count);
-  return bytes;
+  const data = coreColumn(columns, 6, openBytes);
+  if (!short) return data.take(count);
+  const previous = shortNarrowHistory(data);
+  if (named) {
+    const id = coreImageWord(coreColumn(columns, 7, open), 'bootstrap name'), name = preset?.().names[id];
+    if (name === undefined || name.length !== count) throw new Error('Invalid bootstrap name reference.');
+    for (let j = 0; j < count; j++) previous[j] = name.charCodeAt(j);
+  } else previous.set(data.take(count - prefix), prefix);
+  data.previousLength = count;
+  return previous.subarray(0, count);
 }
 
 //~ Visit fresh children in element order. Queue long arrays' children
@@ -1136,8 +1172,9 @@ function savedCoreBase(base, coldSize) {
 function ae(vm, base, weakTables, tables, coldSize) {
   const preset = coreNameLookup(tables);
   const layouts = P(vm), weak = oe(vm, layouts, weakTables);
+  const packedType = vm['core-packed-type'].value, blocksType = vm['core-blocks-type'].value;
   const roots = new C(), headers = new C(), streams = [headers], pending = [], deferred = [], ids = new Map();
-  const dictionaries = layouts.types.map(() => new Map());
+  const columns = coreFieldColumns(layouts.types);
   const rows = [], changed = new Uint8Array(coreRowLimit / 8);
   const highWord = coreHighWords();
   let descriptors = 0;
@@ -1146,10 +1183,10 @@ function ae(vm, base, weakTables, tables, coldSize) {
     streams.push(column);
     return column;
   }
-  function writeReference(column, value, owner, origin = 0) {
+  function writeReference(column, value, layout, slot) {
     if (value === null) return column.byte(0);
     if (typeof value === 'number') {
-      if (!owner) return column.word(D(value) * 2 + 1);
+      if (column === roots) return column.word(D(value) * 2 + 1);
       column.byte(2);
       return (column.immediate ??= open()).word(D(value));
     }
@@ -1157,12 +1194,14 @@ function ae(vm, base, weakTables, tables, coldSize) {
     if (id === undefined) {
       id = ids.size + 1;
       if (id > maxCoreId) throw new Error('Too many objects in Miricl image.');
+      const origin = layout ? coreFieldOrigin(layout.type, slot) : 0;
       //~ The largest packed ID is below 2^35, exactly representable in JS.
       ids.set(value, id * coreOriginCount + origin);
       pending.push(value);
-      if (owner) return column.byte(1);
+      if (layout) return true;
+      if (column !== roots) return column.byte(1);
     } else id = Math.floor(id / coreOriginCount);
-    if (!owner) return column.word(2 * id);
+    if (column === roots) return column.word(2 * id);
     //~ Reserve the logical lane on first use, before ranks are known.
     if (!column.targets) {
       column.delta = open();
@@ -1175,49 +1214,54 @@ function ae(vm, base, weakTables, tables, coldSize) {
     column.word(D(word - (column.previousWord ?? 0)));
     column.previousWord = word;
   }
-  function field(column, kind, value, owner, origin) {
-    if (O(kind)) writeReference(column, value, owner, origin);
+  function field(column, kind, value, layout, slot) {
+    if (O(kind)) return writeReference(column, value, layout, slot);
     else if (kind.toLowerCase() === 'l') writeCoreWide(column, value, open);
+    else if (slot === 1 && layout.type === packedType) column.word(corePackedDimension(value));
     else scalar(column, kind === 'e' ? F(value) : D(value));
   }
-  function columns(layout, mask, prefix) {
-    const key = mask * 128 + prefix, entries = dictionaries[layout.type];
-    let descriptor = entries.get(key);
-    if (descriptor) headers.word(descriptor.id);
-    else {
-      descriptor = {id: ++descriptors, columns: []};
-      entries.set(key, descriptor);
-      headers.word(0);
-      headers.word(layout.type);
-      if (!layout.array) headers.word(mask);
-      if (mask & 1 && layout.signature[0].toLowerCase() === 'i') headers.word(prefix);
+  function header(layout, cols, mask, fresh = 0, prefix) {
+    const variants = cols.variants ??= new Map(), id = variants.get(fresh);
+    if (id) return headers.word(id);
+    variants.set(fresh, ++descriptors);
+    headers.word(0);
+    headers.word(layout.type);
+    if (!layout.array) {
+      headers.word(mask);
+      headers.word(fresh);
+      if (prefix !== undefined) headers.word(prefix);
     }
-    return descriptor.columns;
   }
   roots.word(coreImageVersion);
   layouts.roots.read().forEach((value, slot) => {
     const kind = layouts.roots.signature[slot];
-    if (O(kind)) writeReference(roots, value, 0);
+    if (O(kind)) writeReference(roots, value);
     else if (kind.toLowerCase() === 'l') roots.wide(value);
     else roots.word(D(value));
   });
-  let head = 0;
+  let head = 0, blockWords;
   while (pending.length || head < deferred.length) {
-    const object = pending.length ? pending.pop() : deferred[head++], packed = ids.get(object);
-    const owner = Math.floor(packed / coreOriginCount);
+    const object = pending.length ? pending.pop() : deferred[head++];
     const layout = layouts.types[vm['core-object-type'](object)];
     if (!layout) throw new Error('The image contains a thread or a host object that cannot be restored.');
+    if (blockWords !== undefined && layout.type !== blocksType)
+      invalidPackedStorage(Math.floor(ids.get(object) / coreOriginCount));
     const signature = layout.signature;
     if (layout.array) {
-      const cols = columns(layout, 0, 0), length = layout.length(object);
-      coreColumn(cols, 0, open).word(length);
+      const cols = columns(layout), length = layout.length(object);
+      header(layout, cols);
+      const lengths = coreColumn(cols, 0, open);
+      if (blockWords >= 0) {
+        if (length !== blockWords) invalidPackedStorage(Math.floor(ids.get(object) / coreOriginCount));
+      } else lengths.word(length);
+      blockWords = undefined;
       if (layout.type === vm['core-vector-type'].value)
         coreColumn(cols, 1, open).word(vm['core-vector-word'](object));
       if (signature === 'i' && writeCoreIntegerArray(layout, object, length, cols, open,
           layout.type === vm['core-native-bytes-type'].value)) continue;
       if (signature === 'l' && writeNarrowCoreArray(layout, object, length, cols, open, preset)) continue;
       const positional = O(signature) && length <= coreShortReferenceLength;
-      const origin = packed % coreOriginCount;
+      const origin = ids.get(object) % coreOriginCount;
       const payload = coreArrayColumns(cols, origin, signature, length);
       const data = positional ? null : coreColumn(payload, 4, open);
       const row = coreReferenceRow(rows, data, signature, length, origin);
@@ -1244,7 +1288,7 @@ function ae(vm, base, weakTables, tables, coldSize) {
         const value = row?.aligned ? row.values[j] : layout.read(object, j);
         if (row && !row.aligned) row.values[j] = value;
         const column = patch ? (data.patch ??= open()) : data ?? coreColumn(payload, 5 + j, open);
-        field(column, signature, value, owner);
+        field(column, signature, value);
       }
       scheduleCoreChildren(pending, start, positional ? null : deferred);
     } else {
@@ -1254,14 +1298,24 @@ function ae(vm, base, weakTables, tables, coldSize) {
       for (let slot = 0; slot < signature.length; slot++) {
         const value = values[slot], kind = signature[slot];
         if (O(kind) ? value !== null : kind === 'e' || (value !== 0 && value !== 0n))
-          mask += 2 ** slot;
+          mask |= 1 << slot;
       }
+      //~ Slot 31 sets the sign bit. The header needs an unsigned word.
+      mask >>>= 0;
       const split = (mask & 1) && signature[0].toLowerCase() === 'i';
-      const first = split ? D(values[0]) : 0, cols = columns(layout, mask, first & 127);
+      const first = split ? D(values[0]) : 0, prefix = split ? first & 127 : undefined;
+      const cols = columns(layout, mask, prefix);
       if (split) highWord(coreColumn(cols, 0, open), first >>> 7);
-      for (let slot = split ? 1 : 0; slot < signature.length; slot++)
-        if (mask & 1 << slot)
-          field(coreColumn(cols, slot, open), signature[slot], values[slot], owner, coreFieldOrigin(layout.type, slot));
+      //~ Record discovery as IDs are assigned. Two fields can name the
+      //~ same new child, and only the first omits its reference tag.
+      let fresh = 0;
+      for (let slot = split ? 1 : 0; slot < signature.length; slot++) {
+        if (!(mask & 1 << slot)) continue;
+        const column = coreColumn(cols, slot, open);
+        if (field(column, signature[slot], values[slot], layout, slot)) fresh |= 1 << slot;
+      }
+      header(layout, cols, mask, fresh >>> 0, prefix);
+      if (layout.type === packedType && (fresh & 8)) blockWords = coreBlockWords(values[1], values[2]);
     }
   }
   for (const column of streams) if (column.targets) finishCoreReferences(column);
@@ -1769,16 +1823,20 @@ function le(w,t,e,tables){
   const indexType = type(liveIndex), slotsType = type(liveSlots), pagesType = type(livePages);
   const isSlots = id => id === slotsType || id === functionSlotsType;
   const isPages = id => id === pagesType || id === functionPagesType;
-  //~ Only binding indices and page directories have typed edges to prevalidate.
+  //~ Packed storage is checked during discovery. Binding indices and
+  //~ page directories need a later pass over their target layouts.
   const typedObjects = [];
   const wide = kind => kind === 'l' || kind === 'L';
-  function descriptor(layout, mask, prefix) {
+  const columns = coreFieldColumns(r);
+  function descriptor(layout, mask, fresh, prefix) {
     const {signature, entry} = layout;
     if (entry >= 0 && !(mask & 1 << entry)) throw new Error("Missing native entry in Miricl image.");
     const slots = [], immutable = [], mutable = [], references = [];
     let width = 0;
     for (let slot = 0; slot < signature.length; slot++) {
       const field = signature[slot];
+      if (fresh & 1 << slot && (!(mask & 1 << slot) || !O(field)))
+        throw new Error('Invalid discovery mask in Miricl image.');
       if (mask & 1 << slot) {
         slots.push(slot);
         width += wide(field) ? 2 : 1;
@@ -1787,7 +1845,8 @@ function le(w,t,e,tables){
       else mutable.push(slot);
       if (field === "r") references.push(slot);
     }
-    return {...layout, prefix, slots, width, immutable, mutable, references,
+    return {...layout, prefix, fresh, columns: columns(layout, mask, prefix),
+      slots, width, immutable, mutable, references,
       typedStorage: layout.type === indexType || layout.type === functionIndexType || isPages(layout.type),
       rowWidth: !layout.array && /^IR+$/.test(signature) ? signature.length : 0,
       values: Array.from(signature, field => wide(field) ? 0n : 0),
@@ -1828,7 +1887,7 @@ function le(w,t,e,tables){
   }
   const streams = [], headers = open();
   function openBytes() {
-    const data = new $(unpackCoreBytes(open()));
+    const data = new RestoreColumn(unpackCoreBytes(open()));
     streams.push(data);
     return data;
   }
@@ -1875,16 +1934,16 @@ function le(w,t,e,tables){
       const column = coreColumn(layout.columns, slot, open);
       words[start + slot] = slot === 0 && layout.prefix !== undefined ?
         highWord(column) * 128 + layout.prefix :
-        unpack(column, layout.signature[slot], coreFieldOrigin(layout.type, slot));
+        unpack(column, layout.signature[slot], layout, slot);
     }
     A[id] = layout.create();
   }
   const nativeBytes = new Map(), nativeBytesType = w['core-native-bytes-type'].value;
   const listingBounds = new Map(), locationOwners = [];
-  let packedBytes = 0;
+  let packedBytes = 0, blockWords;
   const digitsType = w['core-digits-type'].value;
   const scratch = w['javascript-buffer'];
-  const blocksType = w['core-blocks-type'].value;
+  const packedType = w['core-packed-type'].value, blocksType = w['core-blocks-type'].value;
   const maxScratchBytes = 1024 * 1024;
   let scratchView;
   function stageBytes(bytes) {
@@ -1901,14 +1960,16 @@ function le(w,t,e,tables){
   function scalar(column) {
     return column.previousWord = ((column.previousWord ?? 0) + R(column.word())) >>> 0;
   }
-  function unpack(column, kind, origin = 0) {
+  function unpack(column, kind, layout, slot) {
     if (O(kind)) {
-      const tag = column.byte();
+      const fresh = layout && (layout.fresh & 1 << slot);
+      const tag = fresh ? 1 : column.byte();
       if (tag === 0) return 0;
       if (tag === 1) {
+        if (layout && !fresh) throw new Error('Invalid discovery mask in Miricl image.');
         const id = ++discovered;
         if (id > m) throw new Error('Invalid object reference in Miricl image.');
-        g[id] = origin;
+        g[id] = layout ? coreFieldOrigin(layout.type, slot) : 0;
         pending.push(id);
         return 2 * id;
       }
@@ -1946,6 +2007,7 @@ function le(w,t,e,tables){
       if (!(id >= 1 && id <= discovered)) throw new Error('Missing or undiscovered object reference in Miricl image.');
       return 2 * id;
     }
+    if (slot === 1 && layout.type === packedType) return D(corePackedDimension(column.word()));
     return scalar(column);
   }
   function numericArray(id, layout, length) {
@@ -1989,7 +2051,7 @@ function le(w,t,e,tables){
     } else {
       const mode = coreColumn(cols, 5, open).byte();
       if (mode) {
-        const data = readNarrowCoreArray(mode, cols, length, length >= coreLongNarrowLength ? openBytes : open, preset, streams);
+        const data = readNarrowCoreArray(mode, cols, length, open, openBytes, preset);
         if (layout.type === blocksType && scratch && data.length >= 8 && data.length <= maxScratchBytes)
           return w['core-blocks-from-narrow'](stageBytes(data), data.length);
         const array = layout.create(length);
@@ -2026,19 +2088,24 @@ function le(w,t,e,tables){
       const layout = r[headers.word()];
       if (!layout) throw new Error("Invalid object type in Miricl image.");
       const mask = layout.array ? 0 : headers.fieldMask(layout.signature.length);
+      const fresh = layout.array ? 0 : headers.fieldMask(layout.signature.length);
       const prefix = mask & 1 && layout.signature[0].toLowerCase() === "i" ? headers.word() : undefined;
       if (prefix > 127) throw new Error("Invalid scalar prefix in Miricl image.");
-      header = x.push({...descriptor(layout, mask, prefix), columns: []}) - 1;
+      header = x.push(descriptor(layout, mask, fresh, prefix)) - 1;
     }
     const layout = x[header];
     if (!layout) throw new Error("Invalid object header in Miricl image.");
+    if ((blockWords !== undefined && layout.type !== blocksType) ||
+        (layout.type === packedType && !(layout.fresh & 8))) invalidPackedStorage(id);
     const cols = layout.columns;
     //~ Undecoded entries hold the first-discovery group (zero for roots).
     const origin = g[id];
     g[id] = header;
     if (layout.typedStorage) typedObjects.push(id);
     if (layout.array) {
-      const length = coreColumn(cols, 0, open).word();
+      const lengths = coreColumn(cols, 0, open);
+      const length = blockWords >= 0 ? blockWords : lengths.word();
+      blockWords = undefined;
       if (length > 0x7fffffff || (layout.type === blocksType && (length & 1)))
         throw new Error('Invalid array length in Miricl image.');
       if (layout.type === blocksType) packedBytes += 8 * length;
@@ -2095,10 +2162,12 @@ function le(w,t,e,tables){
         } else {
           words[pos++] = layout.values[slot] = slot === 0 && layout.prefix !== undefined ?
             highWord(column) * 128 + layout.prefix :
-            unpack(column, kind, coreFieldOrigin(layout.type, slot));
+            unpack(column, kind, layout, slot);
         }
       }
-      if (layout.entry >= 0) {
+      if (layout.type === packedType) {
+        blockWords = coreBlockWords(R(layout.values[1]), R(layout.values[2]));
+      } else if (layout.entry >= 0) {
         const entry = layout.entry, code = layout.values[entry - 1];
         if (layout.values[3] || (code & 1)) throw new Error('Invalid native code reference in Miricl image.');
         let module = E.get(code);
@@ -2257,7 +2326,6 @@ function le(w,t,e,tables){
   const roots = d.map((value, index) => T(s.signature[index], value));
   const slotSymbols = w["core-slot-symbol-roots"]().map(index => roots[index]);
   const instanceStorage = new Map();
-  const packedType = w["core-packed-type"].value;
   const owners = new Set();
   const backing = new Set();
   const targets = new Map();
@@ -2500,7 +2568,7 @@ function le(w,t,e,tables){
   for (let index = 1; index <= m; index++) {
     if ((x[g[index]].type === blocksType && (!owners.has(A[index]) || incoming[index] !== 1)) ||
         (incoming[index] !== 1 && backing.has(A[index]))) {
-      throw new Error(`Invalid packed vector storage ownership at object ${index} in Miricl image.`);
+      invalidPackedStorage(index);
     }
     const instance = instanceStorage.get(A[index]);
     if (instance && (overflow.get(index) ?? incoming[index]) !== instance.edges)
