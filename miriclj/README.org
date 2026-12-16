@@ -134,6 +134,27 @@ replays the initializers when loaded onto a matching miriclj image.
 MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
 is currently unsupported.
 
+* Built-in type names
+
+Miriclj prints built-in language types with =clojure.lang= names.
+These include miriclj extensions such as =clojure.lang.Instant= and
+=clojure.lang.UUID=. Implementation-specific types such as
+=miriclj.Function= keep their own names.
+
+Existing short names and supported Java class names remain aliases for
+the same types. This also applies to interfaces in =reify= and =deftype=,
+exception classes in =catch= and primitive types such as =Long/TYPE=.
+The aliases do not provide Java APIs.
+
+#+begin_src clojure
+[(type 42) (class "text") (type #inst "1970-01-01")]
+;; => [clojure.lang.Long clojure.lang.String clojure.lang.Instant]
+
+[(= Long java.lang.Long clojure.lang.Long)
+ (instance? java.util.Date #inst "1970-01-01")]
+;; => [true true]
+#+end_src
+
 * Direct linking
 
 In miriclj, direct linking defaults to enabled for code compiled in
@@ -303,6 +324,8 @@ array or object first. Convert keyword values explicitly with =name=.
 | =nil=, =js/undefined=                  | =null=, =undefined=          |
 | =true=, =false=                        | Boolean                      |
 | String or character                    | String                       |
+| UUID                                   | Lowercase UUID string        |
+| Instant (=#inst=)                      | =Temporal.Instant=           |
 | Regular integer from −(2⁵³−1) to 2⁵³−1 | Number                       |
 | Integer outside that range             | BigInt                       |
 | Clojure BigInt, including =42N=        | BigInt                       |
@@ -322,7 +345,32 @@ Property reads, return values and callback arguments convert automatically.
 | Safe integer Number, except −0    | Integer                                 |
 | All other Numbers                | Double                                  |
 | BigInt                            | BigInt, even for small values           |
+| =Temporal.Instant=                | =clojure.lang.Instant=                  |
 | Object, array, function or symbol | JavaScript reference                    |
+
+UUID strings stay strings when JavaScript returns them. Use =parse-uuid=
+to recover a UUID. The =random-uuid= function returns a Clojure UUID and
+uses =crypto.randomUUID()= when available. Its portable fallback uses
+the Lisp pseudorandom generator and offers no cryptographic guarantee.
+
+On hosts with Temporal, you can call JavaScript methods directly on an
+instant. Conversion in both directions preserves epoch nanoseconds.
+Incoming instants must be instances of the current JavaScript realm's
+=Temporal.Instant= constructor.
+Other Temporal objects, including =Temporal.ZonedDateTime=, remain
+JavaScript references. On hosts without Temporal, =#inst= and =inst-ms=
+still work, but passing an instant to JavaScript raises an error.
+
+The =#inst= reader and printer use the proleptic Gregorian calendar,
+accept up to nine fractional digits and support signed six-digit years
+across Temporal's range. The =inst-ms= function rounds down to the
+preceding whole millisecond, including before 1970.
+
+#+begin_src clojure
+(let [instant #inst "1970-01-01T00:00:00Z"]
+  (.toString (.toZonedDateTimeISO instant "UTC")))
+;; => "1970-01-01T00:00:00+00:00[UTC]"
+#+end_src
 
 Whole Numbers from −(2⁵³−1) to 2⁵³−1 become integers, even if you
 passed a double such as =7.0=. This keeps integer map keys usable after

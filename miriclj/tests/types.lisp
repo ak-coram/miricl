@@ -10,13 +10,13 @@
                (error "~A should signal a miriclj condition" text))))
     (evaluate "(def b (->Box 42)) (def holder b)")
     (check "[(type 42) (type 3.14) (type 42N) (type 1/2) (type 1.25M)]"
-           "[java.lang.Long java.lang.Double clojure.lang.BigInt clojure.lang.Ratio java.math.BigDecimal]")
+           "[clojure.lang.Long clojure.lang.Double clojure.lang.BigInt clojure.lang.Ratio clojure.lang.BigDecimal]")
     (check "(let [n 9223372036854775807] [(type n) (type (inc n))])"
-           "[java.lang.Long clojure.lang.BigInt]")
+           "[clojure.lang.Long clojure.lang.BigInt]")
     (check "[(type \"hello\") (type \\a) (type false) (type nil) (type :k) (type 'sym)]"
-           "[java.lang.String java.lang.Character java.lang.Boolean nil clojure.lang.Keyword clojure.lang.Symbol]")
+           "[clojure.lang.String clojure.lang.Character clojure.lang.Boolean nil clojure.lang.Keyword clojure.lang.Symbol]")
     (check "[(type (subs \"😀\" 0 1)) (type (first \"😀\"))]"
-           "[java.lang.String java.lang.Character]")
+           "[clojure.lang.String clojure.lang.Character]")
     (check "[(type []) (class {}) (type #{}) (type (atom 1)) (type inc)]"
            "[clojure.lang.PersistentVector clojure.lang.PersistentArrayMap clojure.lang.PersistentHashSet clojure.lang.Atom miriclj.Function]")
     (check "[(type (hash-map :a 1)) (type (sorted-map)) (type (sorted-set))]"
@@ -27,11 +27,34 @@
            "[clojure.lang.PersistentList clojure.lang.LazySeq]")
     (check "(let [v (with-meta [] {:type :coordinates})]
               [(type v) (class v) (= (type 42) Long) (str String)])"
-           "[:coordinates clojure.lang.PersistentVector true \"java.lang.String\"]")
+           "[:coordinates clojure.lang.PersistentVector true \"clojure.lang.String\"]")
     (check "[(type b) Box user.Labelled]" "[user.Box user.Box user.Labelled]")
+    (check "[(type #inst \"1970-01-01\") (class #uuid \"abcdef01-2345-4678-9abc-def012345678\")
+             java.util.Date java.util.UUID java.lang.Long/TYPE]"
+           "[clojure.lang.Instant clojure.lang.UUID clojure.lang.Instant clojure.lang.UUID clojure.lang.Long/TYPE]")
+    (reject "#inst \"+275760-09-13T00:00:00.000000001Z\"")
+    (reject "#inst \"1970-01-01T00:00:00.1234567891Z\"")
+    (check "(pr-str #inst \"1970-01-01T00:00:00.000000001Z\")"
+           "\"#inst \\\"1970-01-01T00:00:00.000000001-00:00\\\"\"")
+    (check "[(identical? Long java.lang.Long) (= clojure.lang.Long (class 42))
+             (= java.math.BigDecimal clojure.lang.BigDecimal (type 1M))
+             (= java.lang.Long/TYPE Long/TYPE clojure.lang.Long/TYPE)
+             (instance? java.lang.Number 1) (instance? clojure.lang.Number 1)
+             (isa? java.lang.String clojure.lang.Comparable)]"
+           "[true true true true true true true]")
+    (check "[(try (throw (java.lang.Exception. \"old\")) (catch clojure.lang.Throwable e (class e)))
+             (try (throw (clojure.lang.RuntimeException. \"new\")) (catch java.lang.Exception e (class e)))]"
+           "[clojure.lang.Exception clojure.lang.RuntimeException]")
+    (check "(deftype Tagged [^clojure.lang.String name ^java.lang.Object data]
+              java.lang.Object (toString [_] name))
+            (str (->Tagged \"ok\" nil))" "\"ok\"")
+    (check "(let [seen (atom false)
+                  r (reify clojure.lang.Closeable (close [_] (reset! seen true)))]
+              (.close r) [(instance? java.io.Closeable r) @seen])" "[true true]")
+    (reject "(reify java.io.Closeable clojure.lang.Closeable (close [_] nil))")
     (check "(let [cmp (reify java.util.Comparator (compare [_ a b] (compare b a)))
                   s (sorted-set-by cmp 1 4 2)]
-              [(instance? java.util.Comparator cmp) (vec s) (vec (sort cmp [1 2 4]))])"
+              [(instance? clojure.lang.Comparator cmp) (vec s) (vec (sort cmp [1 2 4]))])"
            "[true [4 2 1] [4 2 1]]")
     (evaluate "(deftype Ranked [n] Comparable (compareTo [_ other] (compare n (.-n other))))")
     (check "(let [a (->Ranked 1) b (->Ranked 2)]

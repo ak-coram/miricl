@@ -29,6 +29,25 @@
            (if (= integer value) integer value)))
         (t value)))
 
+(defun temporal-instant-constructor ()
+  (let* ((temporal (js:from-js (js:global "Temporal")))
+         (instant (and (foreign-value-p temporal) (js:property temporal "Instant"))))
+    (and (foreign-function-p instant) instant)))
+
+(defun from-foreign-object (value)
+  (handler-case
+      (let ((instant (temporal-instant-constructor)))
+        ;; Use the current realm's instanceof hook. A matching prototype
+        ;; alone can be forged, so use Temporal's own getter for the value.
+        (when (and instant (js:from-js (js:invoke instant (js:property (js:global "Symbol") "hasInstance")
+                                                  value)))
+          (let ((nanos (js:from-js (js:invoke (js:global "Reflect") "get"
+                                              (js:property instant "prototype")
+                                              "epochNanoseconds" value))))
+            (when (instant-nanos-p nanos) (return-from from-foreign-object (make-clj-instant nanos)))))
+        value)
+    (js:javascript-error () value)))
+
 (defun from-foreign (wrapped)
   (let ((value (js:from-js wrapped)))
     (cond ((null value) :false)
@@ -44,6 +63,8 @@
              (dotimes (i size)
                (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
              (text-from-units units)))
+          ((and (foreign-value-p value) (string= "object" (js:typeof value)))
+           (from-foreign-object value))
           (t value))))
 
 (defvar *foreign-callbacks* nil)
@@ -70,7 +91,19 @@
                (coerce (subseq units start (min (+ start 256) (length units))) 'list))))
     (js:invoke parts "join" "")))
 
-(defun to-foreign (value)
+(defgeneric to-foreign (value))
+
+(defmethod to-foreign ((value clj-uuid))
+  (clj-uuid-text value))
+
+(defmethod to-foreign ((value clj-instant))
+  (let ((instant (temporal-instant-constructor)))
+    (unless instant
+      (raise-clj :javascript-unavailable "This host does not provide Temporal.Instant"))
+    (js:invoke instant "fromEpochNanoseconds"
+               (js:call (js:global "BigInt") (clj-instant-nanos value)))))
+
+(defmethod to-foreign (value)
   (cond ((null value) js:+null+)
         ((eq value :false) nil)
         ((eq value :js-undefined) js:+undefined+)
@@ -145,7 +178,21 @@
                (js:invoke constructor "defineProperty" object (to-foreign key) descriptor)))))
     object))
 
-(defcore "js-available?" (0 0) () (clj-bool (and (fboundp 'js:available-p) (js:available-p))))
+(defun javascript-available-p ()
+  (and (fboundp 'js:available-p) (js:available-p)))
+
+(defcore "js-available?" (0 0) () (clj-bool (javascript-available-p)))
+
+(defun foreign-random-uuid ()
+  (when (javascript-available-p)
+    (with-foreign-errors
+      (let* ((crypto (js:from-js (js:global "crypto")))
+             (generator (and (foreign-value-p crypto) (js:property crypto "randomUUID"))))
+        (when (foreign-function-p generator)
+          (let ((text (js:from-js (js:call-with-this generator crypto))))
+            (or (and (stringp text) (parse-uuid-value text))
+                (raise-clj :javascript "crypto.randomUUID() returned an invalid UUID"))))))))
+
 (defcore "undefined?" (1 1) (value) (clj-bool (eq value :js-undefined)))
 
 (defun js-name-p (name)
@@ -200,9 +247,14 @@
       (return-from lower-dot (named-hir 'interop-get-time (lower-expression target environment nil))))
     (when (and (not field) (null args) (equal key "close"))
       (return-from lower-dot (named-hir 'close-resource (lower-expression target environment nil))))
-    (let* ((receiver (lower-expression target environment nil))
+    (let* ((object (lower-expression target environment nil))
+           (receiver (if field object (named-hir 'foreign-method-receiver object)))
            (value (named-hir 'interop-member receiver (constant-hir key) (constant-hir field))))
       (if field value (lower-foreign-invocation value receiver args environment)))))
+
+(defun foreign-method-receiver (object)
+  ;; Look up the method and bind its this value on the same JS object.
+  (with-foreign-errors (js:to-js (to-foreign object))))
 
 (defun interop-get-time (receiver)
   (if (clj-instant-p receiver) (clj-instant-millis receiver)

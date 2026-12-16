@@ -80,8 +80,8 @@
         (let ((tag (and meta (value-get meta (keyword-value "tag")))))
           (when tag
             (unless (and (named-value-p tag)
-                         (member (named-value-text tag)
-                                 '("long" "double" "String" "java.lang.String" "Object" "java.lang.Object") :test #'equal))
+                         (or (member (named-value-text tag) '("long" "double") :test #'equal)
+                             (member (builtin-class-key (named-value-text tag)) '(:string-class :object-class))))
               (syntax-error-at :type-declaration field "Unsupported field type hint"))
             (push (cons name (named-value-text tag)) hints)))
         (push name fields)))
@@ -91,8 +91,10 @@
   (let* ((name (form-value form))
          (qualified (resolve-qualified name)))
     (cond ((or (assoc qualified *pending-protocols* :test #'equal) (protocol-owner-p qualified)) qualified)
-          ((protocol-owner-p name) name)
-          (t (syntax-error-at :type-declaration form "Unknown protocol or interface ~A" name)))))
+          (t (let ((canonical (or (first (builtin-type-entry name)) name)))
+               (unless (protocol-owner-p canonical)
+                 (syntax-error-at :type-declaration form "Unknown protocol or interface ~A" name))
+               canonical)))))
 
 ;; Key by binding identity so an argument or nested let of the same name shadows the field.
 (defvar *mutable-field-bindings* nil)

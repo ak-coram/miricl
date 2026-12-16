@@ -12,7 +12,7 @@
 
 (defun language-class-name (value)
   (let ((entry (builtin-class-entry value)))
-    (cond (entry (or (second entry) (first entry)))
+    (cond (entry (first entry))
           ((protocol-interface-p value) (protocol-interface-name value))
           ((gethash value *concrete-types*)
            (generated-class-name (symbol-name (class-name value)))))))

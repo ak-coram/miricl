@@ -23,7 +23,7 @@
 
 (defcore-forward "parse-uuid" (1 1) parse-uuid-value)
 (defcore "uuid?" (1 1) (x) (clj-bool (clj-uuid-p x)))
-(defcore "random-uuid" (0 0) ()
+(defun portable-random-uuid ()
   (let ((text (make-string 36)))
     (dotimes (i 36)
       (setf (char text i)
@@ -33,6 +33,9 @@
                   (t (char "0123456789abcdef" (random 16))))))
     (make-clj-uuid text)))
 
+(defcore "random-uuid" (0 0) ()
+  (or (foreign-random-uuid) (portable-random-uuid)))
+
 (defun month-length (year month)
   (case month
     (2 (if (and (zerop (mod year 4)) (or (plusp (mod year 100)) (zerop (mod year 400)))) 29 28))
@@ -41,12 +44,11 @@
 
 (defun instant-day (year month day)
   ;; Number the days from March so February ends each leap-year cycle.
-  ;; java.util.Date's reader uses the Julian calendar before 1582-10-15.
+  ;; Temporal uses the proleptic Gregorian calendar throughout its range.
   (let ((y (if (< month 3) (1- year) year))
         (m (mod (- month 3) 12)))
     (+ (* 365 y) (floor y 4) (floor (+ (* 153 m) 2) 5) (1- day) -719468
-       (if (or (< year 1582) (and (= year 1582) (or (< month 10) (and (= month 10) (< day 15)))))
-           -2 (- (floor y 400) (floor y 100))))))
+       (- (floor y 400) (floor y 100)))))
 
 (defun parse-instant-value (r text)
   (unless (stringp text) (reader-issue r :reader "#inst requires a timestamp string"))
@@ -60,7 +62,9 @@
                  (unless digit (invalid)) (incf pos) (setf n (+ (* n 10) digit))
                  finally (return n)))
              (take (c) (when (and (< pos end) (char= (char text pos) c)) (incf pos))))
-      (let ((year (digits 4)))
+      (let ((year (cond ((take #\+) (digits 6))
+                        ((take #\-) (let ((n (digits 6))) (when (zerop n) (invalid)) (- n)))
+                        (t (digits 4)))))
         (when (take #\-)
           (setf month (digits 2))
           (when (take #\-)
@@ -73,8 +77,9 @@
                   (setf second (digits 2))
                   (when (take #\.)
                     (unless (digit-at) (invalid))
-                    (loop for factor = 100 then (floor factor 10) for d = (digit-at) while d
-                          do (incf fraction (* factor d)) (incf pos))))))))
+                    (loop for factor = 100000000 then (floor factor 10) for d = (digit-at) while d
+                          do (when (zerop factor) (invalid))
+                             (incf fraction (* factor d)) (incf pos))))))))
         (unless (take #\Z)
           (let ((sign (cond ((take #\+) 1) ((take #\-) -1))))
             (when sign
@@ -86,8 +91,11 @@
         (unless (and (= pos end) (<= 1 month 12) (<= 1 day (month-length year month))
                      (< hour 24) (< minute 60) (<= second (if (= minute 59) 60 59)))
           (invalid))
-        (make-clj-instant (+ (* (instant-day year month day) 86400000)
-                             (* (+ (* hour 60) minute (- offset)) 60000) (* second 1000) fraction))))))
+        (let* ((seconds (+ (* (instant-day year month day) 86400)
+                           (* (+ (* hour 60) minute (- offset)) 60) second))
+               (nanos (+ (* seconds 1000000000) fraction)))
+          (unless (instant-nanos-p nanos) (invalid))
+          (make-clj-instant nanos))))))
 
 (defun write-instant (value stream tagged)
   (multiple-value-bind (days time) (floor (clj-instant-millis value) 86400000)
@@ -100,11 +108,18 @@
       (let ((day (1+ (- days (instant-day year month 1))))
             (hour (floor time 3600000)) (minute (mod (floor time 60000) 60))
             (second (mod (floor time 1000) 60)))
-        (when (and (= year 1582) (= month 10) (>= day 5)) (incf day 10))
-        (when (<= year 0) (setf year (- 1 year)))
         (if tagged
-            (format stream "#inst \"~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0D.~3,'0D-00:00\""
-                    year month day hour minute second (mod time 1000))
+            (let ((fraction (mod (clj-instant-nanos value) 1000000000)))
+              (write-string "#inst \"" stream)
+              (if (<= 0 year 9999)
+                  (format stream "~4,'0D" year)
+                  (format stream "~C~6,'0D" (if (minusp year) #\- #\+) (abs year)))
+              (format stream "-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0D."
+                      month day hour minute second)
+              (if (zerop (mod fraction 1000000))
+                  (format stream "~3,'0D" (mod time 1000))
+                  (format stream "~9,'0D" fraction))
+              (write-string "-00:00\"" stream))
             (format stream "~A ~A ~2,'0D ~2,'0D:~2,'0D:~2,'0D UTC ~D"
                     (nth (mod (+ days 4) 7) '("Sun" "Mon" "Tue" "Wed" "Thu" "Fri" "Sat"))
                     (nth (1- month) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))

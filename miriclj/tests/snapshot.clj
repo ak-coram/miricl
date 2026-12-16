@@ -2,6 +2,7 @@
 (def basket {[:pear] ^{:source "market"} #{:ripe}})
 (def held-var #'basket)
 (def held-key :pear)
+(def held-instant (js/Temporal.Instant.fromEpochNanoseconds 1700000000123456789N))
 (def held-error (ex-info "market" {:fruit :pear}))
 (def ticket-matcher (re-matcher #"([A-Z]+)-([0-9]+)" "AX-1 BZ-22"))
 (defn saved-lookup [key] (get basket key))

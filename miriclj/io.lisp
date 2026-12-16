@@ -219,8 +219,8 @@
 
 (defun close-resource (resource)
   (cond ((streamp resource) (close resource) nil)
-        ((implements-owner-p resource "java.io.Closeable")
-         (call-interface "java.io.Closeable" "close" resource)
+        ((implements-owner-p resource "clojure.lang.Closeable")
+         (call-interface "clojure.lang.Closeable" "close" resource)
          nil)
         ((foreign-value-p resource) (foreign-call (foreign-get resource "close") resource))
         (t (raise-clj :type "Resource has no close method"))))

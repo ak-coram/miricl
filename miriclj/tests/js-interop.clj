@@ -11,6 +11,39 @@
    (= 3 (aget data "items" 1))
    (= 42 (.callWithForty obj callback))
    (.callWithForty obj integer?)
+   (let [id #uuid "ABCDEF01-2345-4678-9ABC-DEF012345678"
+         text (.echo obj id)]
+     (and (string? text) (= "abcdef01-2345-4678-9abc-def012345678" text)
+          (= id (parse-uuid text))
+          (= text (.callWithForty obj (fn [_] id)))))
+   (uuid? (random-uuid))
+   (let [instant #inst "1970-01-01T01:00:00.123+01:00"
+         echoed (.echo obj instant)]
+     (and (inst? echoed) (= instant echoed)
+          (= 123 (inst-ms echoed) (.getTime instant) (.-epochMilliseconds instant))
+          (.equals instant echoed)
+          (= "1970-01-01T00:00:00.123Z" (.toString echoed))
+          (= "UTC" (.-timeZoneId (.toZonedDateTimeISO instant "UTC")))))
+   (let [before (js/Temporal.Instant.fromEpochNanoseconds -1N)
+         next (.add before #js {:nanoseconds 1})
+         after (.add next #js {:nanoseconds 1})
+         echoed (.echo obj #inst "1969-12-31T23:59:59.999999999Z")]
+     (and (= before echoed) (= -1 (inst-ms before) (.getTime before))
+          (= -1N (.-epochNanoseconds echoed))
+          (= 0 (inst-ms next) (inst-ms after))
+          (neg? (compare next after))
+          (= :ok (get {before :ok} echoed))
+          (= 2 (count #{next after}))
+          (= after (clojure.edn/read-string (pr-str after)))
+          (= after (.shadowedInstant obj))
+          (not (inst? (.toZonedDateTimeISO next "UTC")))
+          (not (inst? (js/Object.create js/Temporal.Instant.prototype)))
+          (not (inst? (.echo obj #js {:epochNanoseconds 1N})))))
+   (every? (fn [n]
+             (let [x (js/Temporal.Instant.fromEpochNanoseconds n)
+                   y (clojure.edn/read-string (pr-str x))]
+               (and (inst? x) (= x y) (= n (.-epochNanoseconds y)))))
+           [-8640000000000000000000N 8640000000000000000000N 1700000000123456789N])
    (let [n (.echo obj 7)]
      (and (= 7 n) (= :hit (get {7 :hit} n)) (contains? #{7} n)
           (not (= n 7.0)) (= 7.0 (double n)) (= 7/2 (/ n 2))))

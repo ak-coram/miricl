@@ -32,7 +32,7 @@
 
 (defun exception-matches-p (condition catch-name)
   (and (typep condition 'clj-error)
-       (or (member catch-name '("default" ":default" "Throwable" "java.lang.Throwable") :test #'string=)
+       (or (member catch-name '("default" ":default") :test #'string=)
            (let ((class (builtin-class-key catch-name)))
              (and class (nominal-subclass-p (language-class condition) class)))
            (and (not (member (clj-error-category condition) '(:assertion :transient-access)))
@@ -56,14 +56,20 @@
 (defstruct (clj-bigint (:constructor make-bigint (integer))) integer)
 (defstruct (clj-decimal (:constructor make-decimal (unscaled scale))) unscaled scale)
 (defstruct (clj-uuid (:constructor make-clj-uuid (text))) text)
-(defstruct (clj-instant (:constructor make-clj-instant (millis))) millis)
+(defstruct (clj-instant (:constructor make-clj-instant (nanos))) nanos)
+
+(defun instant-nanos-p (n)
+  (typep n '(integer -8640000000000000000000 8640000000000000000000)))
+
+(defun clj-instant-millis (instant)
+  (values (floor (clj-instant-nanos instant) 1000000)))
 
 (defmethod make-load-form ((value clj-uuid) &optional environment)
   (declare (ignore environment))
   `(make-clj-uuid ,(clj-uuid-text value)))
 (defmethod make-load-form ((value clj-instant) &optional environment)
   (declare (ignore environment))
-  `(make-clj-instant ,(clj-instant-millis value)))
+  `(make-clj-instant ,(clj-instant-nanos value)))
 
 (defmethod make-load-form ((value clj-bigint) &optional environment)
   (declare (ignore environment))
@@ -689,7 +695,7 @@
         ((and (clj-nil-p left) (clj-nil-p right)) t)
         ((and (stringp left) (stringp right)) (string= left right))
         ((clj-uuid-p left) (and (clj-uuid-p right) (string= (clj-uuid-text left) (clj-uuid-text right))))
-        ((clj-instant-p left) (and (clj-instant-p right) (= (clj-instant-millis left) (clj-instant-millis right))))
+        ((clj-instant-p left) (and (clj-instant-p right) (= (clj-instant-nanos left) (clj-instant-nanos right))))
         ((and (unit-string-p left) (unit-string-p right))
          (equalp (unit-string-units left) (unit-string-units right)))
         ((and (surrogate-p left) (surrogate-p right)) (= (surrogate-code left) (surrogate-code right)))
@@ -722,7 +728,7 @@
         ((unit-string-p value) (reduce #'hash-mix (unit-string-units value) :initial-value 0))
         ((surrogate-p value) (surrogate-code value))
         ((clj-uuid-p value) (value-hash (clj-uuid-text value)))
-        ((clj-instant-p value) (value-hash (clj-instant-millis value)))
+        ((clj-instant-p value) (value-hash (clj-instant-nanos value)))
         ((named-value-p value) (hash-mix (if (eq (named-value-kind value) :keyword) 2 3)
                                          (value-hash (named-value-text value))))
         ((seq-value-p value)
@@ -790,7 +796,7 @@
         ((and (clj-number-p a) (clj-number-p b))
          (case (number-order a b) (-1 :less) (1 :greater) (t :equal)))
         ((and (stringp a) (stringp b)) (string-order a b))
-        ((and (clj-instant-p a) (clj-instant-p b)) (numeric-order (clj-instant-millis a) (clj-instant-millis b)))
+        ((and (clj-instant-p a) (clj-instant-p b)) (numeric-order (clj-instant-nanos a) (clj-instant-nanos b)))
         ((and (clj-uuid-p a) (clj-uuid-p b)) (uuid-order (clj-uuid-text a) (clj-uuid-text b)))
         ((and (clj-string-p a) (clj-string-p b))
          (let ((a (text-units a)) (b (text-units b)))
@@ -812,15 +818,15 @@
                      for order = (sorted-key-order (seq-first x) (seq-first y))
                      unless (eq order :equal) return order finally (return :equal))
                size-order)))
-        ((implements-owner-p a "java.lang.Comparable")
-         (numeric-order (checked-int-argument (call-interface "java.lang.Comparable" "compareTo" a b)) 0))
+        ((implements-owner-p a "clojure.lang.Comparable")
+         (numeric-order (checked-int-argument (call-interface "clojure.lang.Comparable" "compareTo" a b)) 0))
         (t (raise-clj :comparison "Values cannot be ordered by the default comparator"))))
 
 (defun check-sorted-key (key)
   ;; An empty tree can insert its first key without calling the comparator.
   (unless (or (clj-nil-p key) (clj-number-p key) (clj-string-p key) (clj-character-p key)
               (named-value-p key) (kindp key :vector) (eq key t) (eq key :false)
-              (clj-instant-p key) (clj-uuid-p key) (implements-owner-p key "java.lang.Comparable"))
+              (clj-instant-p key) (clj-uuid-p key) (implements-owner-p key "clojure.lang.Comparable"))
     (raise-clj :comparison "Sorted collection requires a comparable key")))
 
 (defun comparator-function-p (value)
@@ -828,7 +834,7 @@
       (and (functionp value) (not (implements-owner-p value "clojure.lang.IFn")))))
 
 (defun require-comparator (value)
-  (unless (or (null value) (comparator-function-p value) (implements-owner-p value "java.util.Comparator"))
+  (unless (or (null value) (comparator-function-p value) (implements-owner-p value "clojure.lang.Comparator"))
     (raise-clj :comparison "Expected a comparator"))
   value)
 
@@ -839,8 +845,8 @@
               ((eq result :false) (if (truthy-p (invoke-value-2 comparator b a)) 1 0))
               ((clj-number-p result) (number-int-value result))
               (t (raise-clj (if (null result) :type :comparison) "Comparator must return a number or a boolean"))))
-      (if (implements-owner-p comparator "java.util.Comparator")
-          (checked-int-argument (call-interface "java.util.Comparator" "compare" comparator a b))
+      (if (implements-owner-p comparator "clojure.lang.Comparator")
+          (checked-int-argument (call-interface "clojure.lang.Comparator" "compare" comparator a b))
           (raise-clj (if (null comparator) :type :comparison) "Expected a comparator"))))
 
 (defun custom-tree-order (a b)

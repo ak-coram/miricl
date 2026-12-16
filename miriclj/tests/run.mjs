@@ -29,6 +29,9 @@ async function checkJavaScript(session, mode) {
     callWithForty(f) {return f(40);},
     inspectInteger(n) {return typeof n + ':' + String(n);},
     echo(x) {return x;},
+    shadowedInstant() {
+      return Object.defineProperty(Temporal.Instant.fromEpochNanoseconds(1n), 'epochNanoseconds', {value: 2n});
+    },
     fail() {throw new TypeError('interop test exception');},
   };
   globalThis.miricljInteropTest = host;
@@ -37,6 +40,19 @@ async function checkJavaScript(session, mode) {
     const result = await session.evaluate((await fixture(file)).toString('utf8'), {file, mode});
     assert.match(result.value, /^\[true(?: true)*\]$/u, mode + ' JavaScript interop');
     assert.deepEqual(calls, ['get', 'argument', 'call']);
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const uuid = 'abcdef01-2345-4678-9abc-def012345678';
+    const crypto = {randomUUID() {assert.equal(this, crypto); return uuid;}};
+    try {
+      Object.defineProperty(globalThis, 'crypto', {value: crypto, configurable: true});
+      const generate = async () => (await session.evaluate('(random-uuid)', {mode})).value;
+      assert.equal(await generate(), `#uuid "${uuid}"`);
+      delete crypto.randomUUID;
+      assert.match(await generate(), /^#uuid "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"$/u);
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'crypto', original);
+      else delete globalThis.crypto;
+    }
   } finally {delete globalThis.miricljInteropTest;}
 }
 

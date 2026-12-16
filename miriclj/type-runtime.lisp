@@ -45,16 +45,16 @@
   (make-clj-protocol :name "clojure.lang.IKVReduce"
     :methods (list (make-protocol-method :name "kvreduce" :arities '(3)))))
 (defvar *comparator-interface*
-  (make-clj-protocol :name "java.util.Comparator"
+  (make-clj-protocol :name "clojure.lang.Comparator"
     :methods (list (make-protocol-method :name "compare" :arities '(3)))))
 (defvar *closeable-interface*
-  (make-clj-protocol :name "java.io.Closeable"
+  (make-clj-protocol :name "clojure.lang.Closeable"
     :methods (list (make-protocol-method :name "close" :arities '(1)))))
 (defvar *comparable-interface*
-  (make-clj-protocol :name "java.lang.Comparable"
+  (make-clj-protocol :name "clojure.lang.Comparable"
     :methods (list (make-protocol-method :name "compareTo" :arities '(2)))))
 (defvar *object-methods*
-  (make-clj-protocol :name "java.lang.Object"
+  (make-clj-protocol :name "clojure.lang.Object"
     :methods (list (make-protocol-method :name "toString" :arities '(1)))))
 
 (defun protocol-owner (owner)
@@ -66,10 +66,10 @@
         ((equal owner "clojure.lang.Seqable") *seqable-interface*)
         ((equal owner "clojure.lang.Reversible") *reversible-interface*)
         ((equal owner "clojure.lang.IKVReduce") *kv-reduce-interface*)
-        ((equal owner "java.util.Comparator") *comparator-interface*)
-        ((equal owner "java.io.Closeable") *closeable-interface*)
-        ((member owner '("Comparable" "java.lang.Comparable") :test #'equal) *comparable-interface*)
-        ((member owner '("Object" "java.lang.Object") :test #'equal) *object-methods*)
+        ((equal owner "clojure.lang.Comparator") *comparator-interface*)
+        ((equal owner "clojure.lang.Closeable") *closeable-interface*)
+        ((equal owner "clojure.lang.Comparable") *comparable-interface*)
+        ((equal owner "clojure.lang.Object") *object-methods*)
         (t (let* ((var (find-var owner)) (root (and var (clj-var-root var))))
              (when (clj-protocol-p root) root)))))
 
@@ -420,41 +420,41 @@
 
 (defparameter *builtin-type-names*
   ;; Only the nominal relationships represented in this guest appear here.
-  ;; The names resolve to class values, never to Clojure keywords or Vars.
-  '(("Object" "java.lang.Object" :object-class)
-    ("Throwable" "java.lang.Throwable" :throwable-class :object-class)
-    ("Exception" "java.lang.Exception" :exception-class :throwable-class)
-    ("RuntimeException" "java.lang.RuntimeException" :runtime-exception-class :exception-class)
-    ("java.util.concurrent.ExecutionException" nil :execution-class :exception-class)
-    ("java.util.concurrent.CancellationException" nil :cancellation-class :runtime-exception-class)
-    ("InterruptedException" "java.lang.InterruptedException" :interrupted-class :exception-class)
+  ;; Each entry lists the printed name, source aliases, class key and direct bases.
+  '(("clojure.lang.Object" ("Object" "java.lang.Object") :object-class)
+    ("clojure.lang.Throwable" ("Throwable" "java.lang.Throwable") :throwable-class :object-class)
+    ("clojure.lang.Exception" ("Exception" "java.lang.Exception") :exception-class :throwable-class)
+    ("clojure.lang.RuntimeException" ("RuntimeException" "java.lang.RuntimeException") :runtime-exception-class :exception-class)
+    ("clojure.lang.ExecutionException" ("java.util.concurrent.ExecutionException") :execution-class :exception-class)
+    ("clojure.lang.CancellationException" ("java.util.concurrent.CancellationException") :cancellation-class :runtime-exception-class)
+    ("clojure.lang.InterruptedException" ("InterruptedException" "java.lang.InterruptedException") :interrupted-class :exception-class)
     ("clojure.lang.ExceptionInfo" nil :ex-info-class :runtime-exception-class)
-    ("Error" "java.lang.Error" :error-class :throwable-class)
-    ("AssertionError" "java.lang.AssertionError" :assertion-class :error-class)
-    ("LinkageError" "java.lang.LinkageError" :linkage-error-class :error-class)
-    ("IncompatibleClassChangeError" "java.lang.IncompatibleClassChangeError" :class-change-error-class :linkage-error-class)
-    ("IllegalAccessError" "java.lang.IllegalAccessError" :illegal-access-error-class :class-change-error-class)
-    ("Class" "java.lang.Class" :class-class :object-class)
-    ("Boolean/TYPE" "java.lang.Boolean/TYPE" :primitive-boolean)
-    ("Character/TYPE" "java.lang.Character/TYPE" :primitive-char)
-    ("Byte/TYPE" "java.lang.Byte/TYPE" :primitive-byte)
-    ("Short/TYPE" "java.lang.Short/TYPE" :primitive-short)
-    ("Integer/TYPE" "java.lang.Integer/TYPE" :primitive-int)
-    ("Long/TYPE" "java.lang.Long/TYPE" :primitive-long)
-    ("Float/TYPE" "java.lang.Float/TYPE" :primitive-float)
-    ("Double/TYPE" "java.lang.Double/TYPE" :primitive-double)
-    ("java.util.Comparator" nil :comparator-interface)
-    ("java.io.Closeable" nil :closeable-interface)
-    ("Comparable" "java.lang.Comparable" :comparable-interface)
-    ("String" "java.lang.String" :string-class :object-class :comparable-interface)
-    ("Boolean" "java.lang.Boolean" :boolean-class :object-class :comparable-interface)
-    ("Character" "java.lang.Character" :character-class :object-class :comparable-interface)
-    ("Number" "java.lang.Number" :number-class :object-class)
-    ("Long" "java.lang.Long" :long-class :number-class :comparable-interface)
-    ("Double" "java.lang.Double" :double-class :number-class :comparable-interface)
-    ("java.math.BigDecimal" nil :decimal-class :number-class :comparable-interface)
-    ("java.util.UUID" nil :uuid-class :object-class :comparable-interface)
-    ("java.util.Date" nil :instant-class :object-class :comparable-interface)
+    ("clojure.lang.Error" ("Error" "java.lang.Error") :error-class :throwable-class)
+    ("clojure.lang.AssertionError" ("AssertionError" "java.lang.AssertionError") :assertion-class :error-class)
+    ("clojure.lang.LinkageError" ("LinkageError" "java.lang.LinkageError") :linkage-error-class :error-class)
+    ("clojure.lang.IncompatibleClassChangeError" ("IncompatibleClassChangeError" "java.lang.IncompatibleClassChangeError") :class-change-error-class :linkage-error-class)
+    ("clojure.lang.IllegalAccessError" ("IllegalAccessError" "java.lang.IllegalAccessError") :illegal-access-error-class :class-change-error-class)
+    ("clojure.lang.Class" ("Class" "java.lang.Class") :class-class :object-class)
+    ("clojure.lang.Boolean/TYPE" ("Boolean/TYPE" "java.lang.Boolean/TYPE") :primitive-boolean)
+    ("clojure.lang.Character/TYPE" ("Character/TYPE" "java.lang.Character/TYPE") :primitive-char)
+    ("clojure.lang.Byte/TYPE" ("Byte/TYPE" "java.lang.Byte/TYPE") :primitive-byte)
+    ("clojure.lang.Short/TYPE" ("Short/TYPE" "java.lang.Short/TYPE") :primitive-short)
+    ("clojure.lang.Integer/TYPE" ("Integer/TYPE" "java.lang.Integer/TYPE") :primitive-int)
+    ("clojure.lang.Long/TYPE" ("Long/TYPE" "java.lang.Long/TYPE") :primitive-long)
+    ("clojure.lang.Float/TYPE" ("Float/TYPE" "java.lang.Float/TYPE") :primitive-float)
+    ("clojure.lang.Double/TYPE" ("Double/TYPE" "java.lang.Double/TYPE") :primitive-double)
+    ("clojure.lang.Comparator" ("java.util.Comparator") :comparator-interface)
+    ("clojure.lang.Closeable" ("java.io.Closeable") :closeable-interface)
+    ("clojure.lang.Comparable" ("Comparable" "java.lang.Comparable") :comparable-interface)
+    ("clojure.lang.String" ("String" "java.lang.String") :string-class :object-class :comparable-interface)
+    ("clojure.lang.Boolean" ("Boolean" "java.lang.Boolean") :boolean-class :object-class :comparable-interface)
+    ("clojure.lang.Character" ("Character" "java.lang.Character") :character-class :object-class :comparable-interface)
+    ("clojure.lang.Number" ("Number" "java.lang.Number") :number-class :object-class)
+    ("clojure.lang.Long" ("Long" "java.lang.Long") :long-class :number-class :comparable-interface)
+    ("clojure.lang.Double" ("Double" "java.lang.Double") :double-class :number-class :comparable-interface)
+    ("clojure.lang.BigDecimal" ("java.math.BigDecimal") :decimal-class :number-class :comparable-interface)
+    ("clojure.lang.UUID" ("java.util.UUID") :uuid-class :object-class :comparable-interface)
+    ("clojure.lang.Instant" ("java.util.Date") :instant-class :object-class :comparable-interface)
     ("clojure.lang.BigInt" nil :bigint-class :number-class)
     ("clojure.lang.Ratio" nil :ratio-class :number-class :comparable-interface)
     ("clojure.lang.IFn" nil :ifn-interface)
@@ -469,7 +469,7 @@
     ("clojure.lang.IDeref" nil :deref-interface)
     ("clojure.lang.IBlockingDeref" nil :blocking-deref-interface)
     ("clojure.lang.IPending" nil :pending-interface)
-    ("java.util.concurrent.Future" nil :future-interface)
+    ("clojure.lang.Future" ("java.util.concurrent.Future") :future-interface)
     ("clojure.lang.Seqable" nil :seqable-interface)
     ("clojure.lang.Reversible" nil :reversible-interface)
     ("clojure.lang.IKVReduce" nil :kv-reduce-interface)
@@ -508,9 +508,13 @@
     ("miriclj.Future" nil :future-class :object-class :deref-interface :blocking-deref-interface :pending-interface :future-interface)
     ("clojure.lang.Atom" nil :atom-class :object-class :deref-interface)))
 
+(defun builtin-type-entry (name)
+  (find-if (lambda (entry)
+             (or (equal name (first entry)) (member name (second entry) :test #'equal)))
+           *builtin-type-names*))
+
 (defun builtin-class-key (name)
-  (third (find-if (lambda (entry) (or (equal name (first entry)) (equal name (second entry))))
-                  *builtin-type-names*)))
+  (third (builtin-type-entry name)))
 
 (defun builtin-instance-p (class value)
   (and (not (clj-nil-p value)) (nominal-subclass-p (language-class value) class)))
