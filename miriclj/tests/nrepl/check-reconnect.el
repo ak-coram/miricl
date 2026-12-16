@@ -1,0 +1,47 @@
+;;; check-reconnect.el --- Optional CIDER reload check -*- lexical-binding: t; -*-
+(require 'package)
+(package-initialize)
+(load-file (expand-file-name "miriclj/miriclj-cider.el"))
+
+(let* ((port (string-to-number (or (getenv "MIRICLJ_NREPL_PORT") "7888")))
+       (cider-redirect-server-output-to-repl t)
+       (nrepl-sync-request-timeout 10)
+       (subscribed nil)
+       (nrepl-response-handler-functions
+        (list (lambda (response)
+                (when (nrepl-dict-get response "out-subscribe")
+                  (push (current-buffer) subscribed)))))
+       (repl (miriclj-cider-connect port)))
+  (unwind-protect
+      (progn
+        (with-current-buffer repl
+          (miriclj-cider-follow)
+          (miriclj-cider-follow))
+        (dotimes (i 2)
+          (cl-assert (= 1 (length miriclj-cider--followers)))
+          (let ((old (get-buffer-process repl)) (deadline (+ (float-time) 35)))
+            (message "Reload the miriclj page now (%d)" (1+ i))
+            (while (and (eq old (caar miriclj-cider--followers))
+                        (< (float-time) deadline))
+              (accept-process-output nil 0.1))
+            (let ((new (caar miriclj-cider--followers)))
+              (cl-assert (and (not (process-live-p old)) (process-live-p new)))
+              (cl-assert (not (eq repl (process-buffer new))))
+              (setq repl (process-buffer new)))
+            (while (and (not (memq repl subscribed)) (< (float-time) deadline))
+              (accept-process-output nil 0.1))
+            (cl-assert (memq repl subscribed))
+            (with-current-buffer repl
+              (cl-assert nrepl-session)
+              (cl-assert (equal default-directory (process-get old 'miriclj-project)))
+              (cl-assert (equal "42" (nrepl-dict-get
+                                      (nrepl-sync-request '("op" "eval" "code" "(+ 19 23)") repl)
+                                      "value"))))))
+        (miriclj-cider-cancel-reconnect)
+        (cl-assert (null miriclj-cider--followers))
+        (with-current-buffer repl (miriclj-cider-follow))
+        (cider--close-connection repl)
+        (cl-assert (null miriclj-cider--followers))
+        (message "CIDER reload and manual disconnect passed."))
+    (miriclj-cider-cancel-reconnect)
+    (when (buffer-live-p repl) (cider--close-connection repl))))

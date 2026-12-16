@@ -170,7 +170,10 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       const editor = authorized.has(resource.port);
       const stream = {kind: 'accept', queue: [], binding: editor};
       stream.handle = allocate(stream);
-      const server = net.createServer({allowHalfOpen: editor, highWaterMark: 16384}, socket => {
+      // Small mux control records can otherwise hold the next RPC behind a delayed ACK.
+      const server = net.createServer({
+        allowHalfOpen: editor, noDelay: editor || resource.port === websocketPort, highWaterMark: 16384,
+      }, socket => {
         if (closed || !handles.has(stream.handle) || stream.queue.length >= (editor ? 16 : 8) ||
             (editor && editorClients >= 16)) {
           socket.destroy(); return;

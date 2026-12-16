@@ -140,6 +140,13 @@ uses the normal client handshake and REPL setup. Authentication and version
 failures end the attempt. Disconnect manually or run
 =M-x miricl-cancel-reconnect= to stop following.
 
+For miriclj, run =M-x miriclj-cider-follow= in a REPL opened with
+=miriclj-cider-connect=. When the browser reloads, CIDER opens a fresh
+session for the same project and restores the output subscription if
+enabled. It does not replay submitted forms. Disconnect manually to stop
+following that REPL or run =M-x miriclj-cider-cancel-reconnect= to stop
+following all miriclj connections.
+
 If the connection is refused, check the selected tab, the authorized port
 and the server's return value. Use distinct ports for the terminal bridge,
 HTTP, WebSocket and each editor. A missing file usually means the library

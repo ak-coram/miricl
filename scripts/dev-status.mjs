@@ -26,14 +26,14 @@ export function devStatusIndicator(mode = true) {
     if (event.type === 'pointerout' && event.relatedTarget) return;
     const near = event.type !== 'pointerout' && event.clientX < 44 &&
       event.clientY > innerHeight - 44;
-    const opacity = near ? '0' : '0.72';
+    const opacity = near ? '0' : '1';
     if (label.style.opacity !== opacity) label.style.opacity = opacity;
   }
   if (label) {
     label.setAttribute('role', 'status');
     label.style.cssText = 'all:initial;position:fixed;left:10px;bottom:10px;z-index:2147483646;' +
-      'width:18px;border-radius:50%;background:#17212b;text-align:center;font:14px/18px system-ui;' +
-      'pointer-events:none!important;user-select:none;opacity:.72';
+      'width:18px;height:18px;border-radius:50%;text-align:center;font:14px/18px system-ui;' +
+      'box-shadow:0 0 0 1px #17212b;pointer-events:none!important;user-select:none';
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
       label.style.transition = 'opacity 100ms';
     (document.body || document.documentElement).append(label);
@@ -60,7 +60,8 @@ export function devStatusIndicator(mode = true) {
     } else if (label) {
       label.dataset.miriclStatus = live ? 'live' : 'waiting';
       label.setAttribute('aria-label', live ? 'Live Lisp REPL' : 'Waiting for Lisp REPL');
-      label.style.color = live ? '#98edbd' : '#f1dda5';
+      label.style.color = live ? '#00ff00' : '#f1dda5';
+      label.style.backgroundColor = live ? 'currentColor' : '#17212b';
       label.textContent = next;
     }
     const current = document.title;

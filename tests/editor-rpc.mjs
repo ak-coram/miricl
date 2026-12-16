@@ -40,6 +40,14 @@ async function dialogue(client, server) {
   client.socket.write(Buffer.concat([a, b]));
   assert.equal(await client.read(/ 11\)$/u), `(:return (:ok "${text}") 11)`);
   assert.equal(await client.read(/ 12\)$/u), '(:return (:ok "later") 12)');
+  // Eldoc requests can overlap each other and ordinary evaluations. Check
+  // both literal calls and a computed argument using the live connection.
+  for (const [id, name] of [[15, 'mapcar'], [16, 'list']])
+    client.send(`(:emacs-rex (${server}:autodoc '("${name}" "" ${server}::%cursor-marker%) :print-right-margin 80) "CL-USER" t ${id})`);
+  client.send(`(:emacs-rex (${server}:ping (cl:if cl:t (cl:+ 19 23) 0)) "CL-USER" t 17)`);
+  assert.equal(await client.read(/ 17\)$/u), '(:return (:ok 42) 17)');
+  assert.match(await client.read(/ 15\)$/u), /:ok .*mapcar .*function/iu);
+  assert.match(await client.read(/ 16\)$/u), /:ok .*list .*objects/iu);
   // The envelope reader cannot execute macros, but explicitly submitted
   // source strings keep the guest Lisp reader's ordinary settings.
   client.send(`(:emacs-rex (${server}:eval-and-grab-output "#.(+ 19 23)") nil t 13)`);

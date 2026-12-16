@@ -53,9 +53,24 @@
     (cl-assert (null (car (funcall complete part))))
     (funcall (if miricl-slime #'slime-export-symbol #'sly-export-symbol) "active-cart" package)
     (cl-assert (member (concat alias ":active-cart") (car (funcall complete part))))
+    (unless miricl-slime
+      ;; Match across the nickname boundary, with and without a typed
+      ;; colon. The matched chunks must refer to the displayed candidate.
+      (let ((qualified (concat alias ":active-cart")))
+        (dolist (pattern (list (concat alias ":actcrt") (concat alias "actcrt")))
+          (let* ((choices (car (sly-flex-completions pattern)))
+                 (item (car (member qualified choices))))
+            (cl-assert item)
+            (cl-assert
+             (equal pattern
+                    (mapconcat (lambda (range) (substring item (car range) (cdr range)))
+                               (get-text-property 0 'sly-completion-chunks item) "")))))))
     (miricl-check-output (miricl-submit (format "(%s:active-cart)" alias)) "42")
     (funcall (if miricl-slime #'slime-unexport-symbol #'sly-unexport-symbol) "active-cart" alias)
     (cl-assert (null (car (funcall complete part))))
+    (unless miricl-slime
+      (cl-assert (member (concat alias "::active-cart")
+                         (car (sly-flex-completions (concat alias "::actcrt"))))))
     (miricl-check-output (miricl-submit (format "(%s::active-cart)" package)) "42")))
 
 (defun miricl-contrib-indent (name count)

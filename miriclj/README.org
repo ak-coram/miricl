@@ -91,7 +91,11 @@ Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. Whe
 your nREPL client to =127.0.0.1:7888=. Evaluate =(user/greet "Ada")= in
 the editor or terminal to change the heading without a reload.
 Open [[http://127.0.0.1:8000/index.html][the same page without ?dev]] to run without the REPL connection.
-See [[file:../editor.org][editor setup]] for standalone use.
+For CIDER, load [[file:miriclj-cider.el][miriclj-cider.el]] and run =M-x miriclj-cider-connect=.
+Run =M-x miriclj-cider-follow= in that REPL to open a fresh session
+automatically after each page reload. Disconnect manually to stop
+following that REPL. =M-x miriclj-cider-cancel-reconnect= stops all
+miriclj retries. See [[file:../editor.org][editor setup]] for standalone use.
 
 * Build and package Clojure code
 
