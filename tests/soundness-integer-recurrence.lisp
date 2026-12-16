@@ -151,6 +151,81 @@
           (assert (equal (multiple-value-list (funcall worker limit seed))
                          (list exit (- seed sum)))))))))
 
+;; Overlapping assignments must reach the next iteration even across
+;; scheduling grants and in inactive slots of a displaced vector.
+(let ((worker (compile-native
+               '(lambda (a step seed)
+                  (do ((i 1 (+ i step)) (n (array-total-size a)))
+                      ((>= i n) (values i seed))
+                    (let ((x (aref a (1- i))))
+                      (setf (aref a i) x)
+                      (incf seed (aref a i))))))))
+  (dolist (kind '(bit (unsigned-byte 8)))
+    (let* ((n 4097) (old (make-array (+ n 6) :element-type kind :initial-element 0))
+           (view (make-array n :element-type kind :displaced-to old :displaced-index-offset 3
+                             :fill-pointer (floor n 2))))
+      (setf (aref view 0) 1)
+      (assert (equal (multiple-value-list (funcall worker view 1 11)) (list n (+ n 10))))
+      (assert (loop for i below (length old) always
+                (= (aref old i) (if (<= 3 i (+ n 2)) 1 0)))))))
+
+;; A body can stop at its second test before updating its private
+;; index. The earlier saved value and the final stores remain visible.
+(let ((worker (compile-native
+               '(lambda (a seed)
+                  (let ((i 1) (n (array-total-size a)))
+                    (block work
+                      (tagbody again
+                        (unless (< i n) (return-from work nil))
+                        (let ((x (aref a i)) (y (aref a (1- i))))
+                          (setf (aref a (1- i)) x)
+                          (incf seed x)
+                          (let ((next (+ i 2)))
+                            (unless (< next n) (return-from work nil))
+                            (setf (aref a i) y)
+                            (setq i next)))
+                        (go again)))
+                    (values seed i))))))
+  (let ((a (make-array 7 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3 4 5 6 7))))
+    (assert (equal (multiple-value-list (funcall worker a most-positive-fixnum))
+                   (list (+ most-positive-fixnum 12) 5)))
+    (assert (equalp a #(2 1 4 3 6 6 7)))
+    (assert (equal (multiple-value-list (funcall worker a 0)) '(10 5)))
+    (assert (equalp a #(1 2 3 4 6 6 7))))
+  (assert (equal (multiple-value-list (funcall worker #* :empty)) '(:empty 1))))
+
+;; A descending column uses a physical stride different from the loop
+;; step. A mixed element after an immediate prefix must use the
+;; accumulator at that point, including its sign for reversed subtraction.
+(let ((worker (compile-native
+               '(lambda (a column step total)
+                  (do ((i (1- (array-dimension a 0)) (+ i step)))
+                      ((< i 0) (values total i))
+                    (setq total (- (1+ (aref a i column)) total)))))))
+  (dolist (kind '((signed-byte 8) t))
+    (let ((a (make-array '(7 2) :element-type kind :initial-element 0)))
+      (dolist (middle (if (eq kind t) (list 1/2 (ash 1 80) 1) '(1)))
+        (let ((items (list 4 8 -11 1 middle 7 2)))
+          (loop for i downfrom 6 for x in items do (setf (aref a i 1) x))
+          (dolist (step '(-1 -2 -3))
+            (let ((total 13) (i 6))
+              (do ((tail items (nthcdr (- step) tail))) ((null tail))
+                (setq total (- (1+ (car tail)) total) i (+ i step)))
+              (assert (equal (multiple-value-list (funcall worker a 1 step 13))
+                             (list total i))))))))))
+
+;; A live runtime stride can be immediate or require ordinary arithmetic.
+;; DO subtracts the old counter and DO* its successor.
+(dolist (op '(do do*))
+  (let ((worker (compile-native
+                 `(lambda (limit step seed)
+                    (,op ((i 0 (+ i step)) (total seed (- total i)))
+                         ((>= i limit) (values i total)))))))
+    (dolist (step (list 1/2 3 (ash 1 70)))
+      (let* ((n 2049) (trips (ceiling n step)) (exit (* trips step))
+             (sum (/ (* exit (if (eq op 'do) (1- trips) (1+ trips))) 2)))
+        (assert (equal (multiple-value-list (funcall worker n step 13)) (list exit (- 13 sum))))))))
+
 ;; With no array or declared bound, each entry must check its own limit.
 ;; A fractional limit needs the real comparison. Parallel steps still see
 ;; the old index when control returns to a small integer limit.

@@ -640,6 +640,7 @@
 (define-runtime-function $strong-hash-snapshot (($table (ref $hash-table))) ((ref null $strong-hash-scan))
   #@(if (i32.eqz (struct.get $obj $n (local.get $table)))
     (then (return (ref.null $strong-hash-scan))))
+  (wat-fail-when #@(ref.is_null (struct.get $obj $c (local.get $table))) :malformed-form)
   #@(struct.new $strong-hash-scan (local.get $table)
     (ref.as_non_null (struct.get $obj $c (local.get $table)))
     (struct.get $hash-table $hash-source (local.get $table))
@@ -672,6 +673,9 @@
       (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
       (local.set $slot (local.get $next))
       (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $storage (local.get $scan))))
+      ;; A cursor's canonical GC shape alone does not establish a valid
+      ;; descriptor, control mask or physical pair offset.
+      ,(wat-fail-when #@(i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)) :malformed-form)
       (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
       (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
       (if (i32.ge_u (local.get $slot) (local.get $capacity))
@@ -679,6 +683,7 @@
           (br_if $done (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
           (local.set $slot (i32.sub (local.get $slot) (local.get $capacity)))
           (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $prior (local.get $scan))))
+          ,(wat-fail-when #@(i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)) :malformed-form)
           (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
           (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
           (br_if $done (i32.ge_u (local.get $slot) (local.get $capacity)))))
@@ -696,11 +701,19 @@
         (local.set $controls (array.get $vector (local.get $descriptor) (i32.const 0)))
         (local.set $live
           (if (result i32) (ref.test (ref $packed-vector) (local.get $controls))
-            (then (i8x16.bitmask (i8x16.gt_u
-              (array.get $array-blocks (call $packed-blocks (local.get $controls))
-                (i32.shr_u (local.get $slot) (i32.const 4)))
-              (i8x16.splat (i32.const 1)))))
-            (else (i32.wrap_i64 (call $scalar-integer-value (local.get $controls))))))
+            (then
+              ,(wat-fail-when #@(i32.or (i32.ne (i32.and (local.get $capacity) (i32.const 15)) (i32.const 0))
+                (i32.ne (call $array-numeric-capacity (i32.const 6) (local.get $controls))
+                  (local.get $capacity))) :malformed-form)
+              (i8x16.bitmask (i8x16.gt_u
+                (array.get $array-blocks (call $packed-blocks (local.get $controls))
+                  (i32.shr_u (local.get $slot) (i32.const 4)))
+                (i8x16.splat (i32.const 1)))))
+            (else
+              (local.set $live (call $vector-index-in-range (local.get $controls) (i32.const 256)))
+              ,(wat-fail-when #@(i32.or (i32.ne (local.get $capacity) (i32.const 8))
+                (i32.lt_s (local.get $live) (i32.const 0))) :malformed-form)
+              (local.get $live))))
         (local.set $live (i32.shr_u (local.get $live) (i32.and (local.get $slot) (i32.const 15))))
         (if (i32.eqz (local.get $live))
           (then

@@ -44,6 +44,21 @@
             (type-error () t)))
   (assert (eql (soundness-write-child-checked object) 17)))
 
+;; When DEFSTRUCT provides a writer function, APPLY supplies both arguments
+;; before the child's type predicate can change the source list.
+(when (fboundp '(setf soundness-write-parent-checked))
+  (let* ((object (make-soundness-write-child))
+         (other (make-soundness-write-child))
+         (args (list 42 object))
+         (writer (fdefinition '(setf soundness-write-parent-checked)))
+         (call (miricl-compiler:compile-native
+                 '(lambda (fn args) (multiple-value-list (apply fn args))))))
+    (let ((*structure-write-hook* (lambda () (setf (car args) 7 (cadr args) other))))
+      (assert (equal (funcall call writer args) '(42))))
+    (assert (eq (cadr args) other))
+    (assert (eql (soundness-write-child-checked object) 42))
+    (assert (zerop (soundness-write-child-checked other)))))
+
 (let ((calls 0))
   (defstruct (soundness-boa-finalization (:constructor soundness-refinalizing-boa (value)))
     (value 0 :type integer)
@@ -175,6 +190,15 @@
          (valid (soundness-full :x 42))
          (cycle (list 'x 42)))
     (setf (cddr cycle) cycle)
+    ;; Borrowed property lists can contain private values or have a
+    ;; malformed suffix even when the requested slot comes first.
+    (dolist (broken (list (cons 'x (cdr foreign-element))
+                          (list* 'x 7 foreign-tail)
+                          cycle))
+      (let ((object (funcall allocate class broken)))
+        (assert (handler-case (progn (soundness-sparse-x object) nil) (error () t)))
+        (assert (handler-case (progn (setf (soundness-sparse-x object) 11) nil) (error () t)))
+        (assert (eql (soundness-sparse-x valid) 42))))
     (dolist (invalid (list cycle (list 'x) foreign-tail foreign-element) t)
       (let ((object (funcall allocate class invalid)))
         (assert (eq (class-of object) class))
@@ -183,10 +207,13 @@
           (assert (handler-case (progn (funcall copy object) nil) (error () t)))
           (assert (eql (soundness-sparse-x (funcall copy valid)) 42)))))))
 
-(defstruct (soundness-marker (:type list) :named))
+(defstruct (soundness-marker (:type list) :named) item)
 
 (defun soundness-check-structure-marker (foreign-marker-list)
   (and (handler-case (progn (soundness-marker-p foreign-marker-list) nil)
          (error () t))
        (not (soundness-marker-p '(:different)))
-       (soundness-marker-p (make-soundness-marker))))
+       (soundness-marker-p (make-soundness-marker))
+       (handler-case (progn (soundness-marker-item (cons 'soundness-marker foreign-marker-list)) nil)
+         (error () t))
+       (eql (soundness-marker-item (make-soundness-marker :item 42)) 42)))

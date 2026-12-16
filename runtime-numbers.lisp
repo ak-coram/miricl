@@ -1036,6 +1036,24 @@
                             (i64.const 2147483647)))
     #@(local.set ,term (i32.wrap_i64 (local.get $extreme)))))
 
+;; Shared checked range ingress. SHIFT includes the comparison adjustment.
+;; Signed 30-bit endpoints leave room for both the bound displacement and
+;; the bias. N counts complete steps in the requested direction.
+(define-runtime-section progression-inputs-wat ()
+  #@(br_if $miss (i32.eqz (local.get $step)))
+  #@(br_if $miss (i32.gt_u (i32.add (local.get $step) (i32.const 65536)) (i32.const 131072)))
+  #@(br_if $miss (i32.gt_u (i32.add (local.get $shift) (i32.const 131072)) (i32.const 262144)))
+  #@(br_if $miss (i32.gt_u (i32.add (local.get $bias) (i32.const 65536)) (i32.const 131072)))
+  (wat-progression-integer '$ib '$it '$io '$index)
+  #@(br_if $miss (i32.ge_u (i32.add (local.get $index) (i32.const 536870912)) (i32.const 1073741824)))
+  #@(br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $bound)))))
+  #@(local.set $end (i32.add (local.get $shift)
+    (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $bound))))))
+  #@(br_if $miss (i32.ge_u (i32.add (local.get $end) (i32.const 536870912)) (i32.const 1073741824)))
+  #@(local.set $n (i32.div_s (i32.sub (local.get $end) (local.get $index)) (local.get $step)))
+  #@(br_if $miss (i32.le_s (local.get $n) (i32.const 0)))
+  (wat-progression-integer '$sb '$st '$so '$sum))
+
 (define-runtime-function $native-i31-range
     (($ib i64) ($it i32) ($io externref) ($sb i64) ($st i32) ($so externref)
      ($bound externref) ($step i32) ($shift i32) ($bias i32) ($mode i32))
@@ -1043,23 +1061,8 @@
   (:export-raw "native-i31-range")
   (:locals ($index i32) ($sum i32) ($end i32) ($n i32) ($cost i32)
            ($first i32) ($last i32) ($factor i64) ($extreme i64))
-  ;; Shift includes the comparison adjustment. Both endpoints fit signed
-  ;; 30 bits, leaving room for the original bound displacement and the bias.
-  ;; The signed quotient counts complete steps in the requested direction.
   #@(block $miss
-    (br_if $miss (i32.eqz (local.get $step)))
-    (br_if $miss (i32.gt_u (i32.add (local.get $step) (i32.const 65536)) (i32.const 131072)))
-    (br_if $miss (i32.gt_u (i32.add (local.get $shift) (i32.const 131072)) (i32.const 262144)))
-    (br_if $miss (i32.gt_u (i32.add (local.get $bias) (i32.const 65536)) (i32.const 131072)))
-    ,(wat-progression-integer '$ib '$it '$io '$index)
-    (br_if $miss (i32.ge_u (i32.add (local.get $index) (i32.const 536870912)) (i32.const 1073741824)))
-    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $bound)))))
-    (local.set $end (i32.add (local.get $shift)
-      (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $bound))))))
-    (br_if $miss (i32.ge_u (i32.add (local.get $end) (i32.const 536870912)) (i32.const 1073741824)))
-    (local.set $n (i32.div_s (i32.sub (local.get $end) (local.get $index)) (local.get $step)))
-    (br_if $miss (i32.le_s (local.get $n) (i32.const 0)))
-    ,(wat-progression-integer '$sb '$st '$so '$sum)
+    ,(progression-inputs-wat)
     (local.set $cost (i32.shr_u (local.get $mode) (i32.const 3)))
     (local.set $n (call $native-loop-limit (local.get $n) (local.get $cost)))
     (if (i32.eqz (local.get $n))

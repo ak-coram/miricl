@@ -352,7 +352,6 @@
   (declare (type list environment))
   (let ((declarations nil))
     (multiple-value-setq (environment body) (%body-declaration-environment body environment))
-    (when (and (stringp (car body)) (cdr body)) (push (pop body) declarations))
     (loop while (and (consp (car body)) (eq (caar body) 'declare)) do
       (let ((form (pop body)))
         (dolist (spec (cdr form))
@@ -361,11 +360,14 @@
         ;; Preparation owns these callbacks; HIR must not execute them again.
         (push (cons 'declare (remove-if (lambda (spec) (and (symbolp (car spec)) (get (car spec) '%declaration-handler))) (cdr form))) declarations)))
     (append (nreverse declarations) (%compile-forms body environment))))
-(defun %compile-lambda-parts (params body environment)
+(defun %compile-lambda-parts (params body environment &optional (documented t))
   (declare (type list environment))
   (when (fboundp 'miricl-compiler::compiler-lambda-list)
     (miricl-compiler::compiler-lambda-list params)
-    (miricl-compiler::compiler-body body))
+    (miricl-compiler::compiler-body body documented)
+    (when documented
+      (multiple-value-bind (forms documentation) (miricl-compiler::compiler-declaration-body body)
+        (when documentation (setq body (cons documentation forms))))))
   ;; Portable lambda compilation already normalizes before closure capture.
   ;; Preserve that path's ordinary DEBUG contour for prepared source binders.
   (when (equal (car body) '(declare (%prepared-destructure)))
@@ -390,12 +392,12 @@
       (unless (eq name '&rest)
         (setq environment (%%compile 3 environment name))
         (when (%%compile 18 name) (pushnew name specials))))
-    (when specials
-      (let ((declaration (list 'declare (cons 'special specials))))
-        (setq body (if (and (stringp (car body)) (cdr body))
-                       (list* (car body) declaration (cdr body))
-                       (cons declaration body)))))
-    (cons params (%compile-body body environment))))
+    ;; Keep function documentation outside the ordinary body seen by
+    ;; declaration handlers. A final string is the result expression.
+    (let ((doc (and documented (cdr body) (stringp (car body)) (pop body))))
+      (when specials (push (list 'declare (cons 'special specials)) body))
+      (let ((forms (%compile-body body environment)))
+        (cons params (if doc (cons doc forms) forms))))))
 (defun %compile-lambda-form (params body environment)
   (declare (type list environment))
   (let ((parts (%compile-lambda-parts params body environment)))
@@ -528,7 +530,8 @@
                    (push key options)
                    (push (if (and (eq key :report) (stringp value)) value
                              (%compile-option-function value environment)) options))))
-             (let* ((parts (%compile-lambda-parts (cadr clause) body environment))
+             ;; Handler and restart clauses bind parameters but take no documentation.
+             (let* ((parts (%compile-lambda-parts (cadr clause) body environment nil))
                     (tail (cons (car parts) (append (nreverse options) (cdr parts)))))
                (push (if %compilation-complete (%%compile 2 (car clause) tail)
                          (cons (car clause) tail)) compiled))))
@@ -592,7 +595,6 @@
          (body (items environment)
            (let ((declarations nil))
              (multiple-value-setq (environment items) (%body-declaration-environment items environment))
-             (when (and (stringp (car items)) (cdr items)) (push (pop items) declarations))
              (loop while (and (consp (car items)) (eq (caar items) 'declare)) do
                (let ((declaration (pop items)))
                  (dolist (spec (cdr declaration))

@@ -286,6 +286,10 @@
         (return (ref.cast (ref null eq) (any.convert_extern
           (call $native-ordinary-apply (local.get $body) (local.get $code) (ref.null $native-direct-entry)
             ,@(native-masked-local-slots-wat) (i32.const 0))))))
+      ;; The checked arguments are the packet snapshot. A fixed structure
+      ;; call can use them directly when the callee checkpoint cannot
+      ;; service work. The framed writer rechecks storage after callbacks.
+      ,(fixed-structure-call-wat '(local.get $name) '(local.get $index) 1)
       (br $packet (call $generic-recent-small-packet (local.get $index)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
     ;; Only prefix positions 1..PREFIX are read. They remain untouched

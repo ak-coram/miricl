@@ -95,6 +95,9 @@ with uninterned names. Only executable parts of special forms undergo this
 processing. Native bundles can reconstruct HIR from resolved forms without
 repeating normalization.
 
+Function bodies allow a documentation string among the leading declarations.
+A final string is an expression. Validation and policy selection inspect
+declarations on both sides of the documentation before lowering the body.
 Lambda normalization preserves arity, declaration scope, external keyword
 names and the order of defaults and supplied-p bindings. In file functions
 the HIR packet binder can handle OPTIONAL, KEY and AUX directly when all
@@ -306,6 +309,17 @@ or a sole rest parameter can expand even for single-list APPLY or
 single-group MULTIPLE-VALUE-CALL. List validation, arity and permitted
 rest sharing still apply.
 
+Direct native compilation from source can move a single-use anonymous
+callback into a [[*Mapping and quantifiers][checked traversal]]. The standard operator and the closure
+must each serve only their respective operand of that call. The compiler
+checks ownership and uses on the completed graph and charges the caller
+for all selected sites together. The callback must have one to four
+required parameters, a single returning block and no nested closures. Each visit
+binds fresh parameters and observes the original captured locations.
+DEBUG 2 or 3, NOTINLINE and insufficient budgets retain the call.
+Only private native units receive these loops. Public HIR, file compilation
+and sealed modules keep their ordinary lowering.
+
 *** Value groups
 
 VALUES builds a group directly. MULTIPLE-VALUE-CALL can expose arguments
@@ -380,18 +394,35 @@ test selects a separate small loop so the scalar path needs no further
 representation tests. Larger loops share a body with guarded operations.
 A miss keeps the ordinary comparison and step on the original operands.
 
-For a single continuing path, the compiler can also prove that a private
-counter advances by a constant signed stride. A second private cell may
-add or subtract a constant or the counter plus a constant. The proof
-tracks which value each read observes across parallel and sequential
-updates. It excludes other effects and accounts for the checkpoints
-of the selected operations.
+On a single continuing path the compiler can group iterations of a
+private counter with an invariant stride. It checks a runtime stride's
+representation, sign and magnitude. The proof tracks the values read by
+parallel and sequential updates and accounts for the checkpoints of
+the selected operations. An early final exit can join the group only
+when the normal exit gives the same values and no intervening effect,
+checkpoint or live counter update would be lost.
 
 The runtime can advance a group of iterations within the current
-[[*Scheduling and resumption][work allowance]]. For an integer progression it checks the live
-operands and bounds every partial sum by considering the first and last
-terms repeated for the entire group. Their two projected totals must fit
-i31. Their mean gives the exact result.
+[[*Scheduling and resumption][work allowance]]. A second private cell can add or subtract a
+constant or the counter with an offset. For this progression the runtime
+bounds every partial sum by considering the first and last terms repeated
+for the entire group. Their two projected totals must fit i31. Their mean
+gives the exact result.
+
+An integer accumulator can also add or subtract elements along one
+array axis or in row-major order. Each group checks the live shape,
+displacement and backing storage. The original loop bound can depend
+on the active length even though indexing uses the physical dimensions.
+Contiguous packed reads can share the integer sum used by REDUCE.
+For mixed vectors the group stops before the first unsupported element
+or update and leaves it to ordinary arithmetic.
+
+Within one packed array the compiler can also group stores and sums
+of selected reads. It derives each store and summand from the values
+at the start of that iteration, distinguishing saved reads from reads
+after a store. The runtime checks held setters and arithmetic headroom
+before writing. Overlapping windows advance in loop order. Independent
+windows can share a block operation.
 
 A floating-point accumulator can instead consume successive indices or
 elements of a packed numeric vector. The proof covers the complete path
@@ -399,8 +430,9 @@ from the induction test through the update and latch. The runtime checks
 the current index, accumulator and any backing storage for the group.
 It performs every [[*Floating point][floating-point operation]] in order, rounding an integer
 operand to the selected precision before combining it with a float.
-The final iteration runs normally to establish the live exit values.
-Both forms resume the ordinary loop for service or a failed check.
+The final floating-point iteration runs normally to establish live exit
+values. All grouped paths resume the ordinary loop for service or a
+failed check.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
@@ -959,6 +991,14 @@ Mapping and ordinary reduction share checked element access, following live
 displacement and storage on each read. List cursors advance after
 callbacks, collection and aliased output writes.
 
+[[*Inlining][Inlined callbacks]] use private cursors for MAPC, MAPL, MAPCAR, MAPLIST,
+MAP to NIL or LIST, the four quantifiers and [[*Growth and traversal][MAPHASH]]. Sequence
+cursors retain the shortest bound without narrowing list lengths.
+After the operation checkpoint, each iteration snapshots the callback
+arguments before its entry checkpoint. List collectors append one primary
+value per visit. Quantifiers stop at the decisive predicate and SOME
+preserves its actual successful value.
+
 REDUCE with canonical addition or subtraction can combine an exact
 integer prefix of a vector. Each strip rechecks the live region and any
 element restriction of a canonical key. Immediate integers and packed
@@ -1202,13 +1242,17 @@ slots invoke SLOT-UNBOUND. =:INCLUDE= overrides retain the inherited
 location and most specific type and default. Parent writers check the
 child's effective type and resolve storage again after predicates that
 can change layout. Typed accessors operate on the original sequence.
-Named sequence predicates read the live marker and ordinary predicates
-check ancestry.
+Named sequence predicates read the live marker. On vectors, a slot uses
+physical bounds and a marker must lie within the active length. Ordinary
+predicates check ancestry.
 
-Fixed calls can omit the application frame for exact-class predicates
-and bound dense reads when the slot hint matches the current layout.
-The runtime still observes the call checkpoint. Calls that need a name
-search, ancestry check or unbound-slot handler keep the ordinary frame.
+Fixed calls can omit the application frame for exact-class predicates,
+bound dense reads with a matching slot hint and bounded sequence reads
+and predicates. The runtime checks the result and requires enough work
+budget for all pending checkpoints, traversal and numeric conversion
+without service. When service is due, ordinary dispatch keeps the selected
+function and observes the receiver again after service. Name searches,
+ancestry checks and unbound-slot handlers keep their ordinary call path.
 
 Positional BOA constructors can share a worker for ordinary lexical
 parameters with required arguments and trailing optionals. Omitted

@@ -61,7 +61,6 @@
   (check-spine body "declaration body")
   (miricl-compiler::compiler-body body)
   (let* ((prepared (copy-list body)) (tail prepared) (specifiers nil))
-    (when (and (stringp (car tail)) (cdr tail)) (setq tail (cdr tail)))
     (loop while (and (consp (car tail)) (eq (caar tail) 'declare)) do
       (let ((specs (mapcar #'snapshot-body-specifier (cdar tail))))
         (setf (car tail) (cons 'declare specs))

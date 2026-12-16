@@ -223,10 +223,21 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
              (when (= size 3) (variable (third parameter))))))))
   t))
 
-(defun compiler-body (body)
+(defun compiler-declaration-body (body)
+  ;; In a function body one string can separate leading declarations.
+  ;; A final string is an expression. The caller has checked the spine.
+  ;; Preserve the source and inspect only the head of each DECLARE here.
+  (let ((tail body))
+    (loop while (and (consp (car tail)) (eq (caar tail) 'declare)) do (pop tail))
+    (if (and (cdr tail) (stringp (car tail)))
+        (values (if (eq body tail) (cdr tail) (nconc (ldiff body tail) (cdr tail)))
+                (car tail))
+        body)))
+
+(defun compiler-body (body &optional documented)
   (declare (optimize (safety 3)))
   (compiler-list-length body "body")
-  (when (and (stringp (first body)) (cdr body)) (setq body (cdr body)))
+  (when documented (setq body (compiler-declaration-body body)))
   (loop while (and (consp (first body)) (eq (caar body) 'declare)) do
     (compiler-list-length (first body) "DECLARE form")
     (dolist (declaration (cdar body))
@@ -273,6 +284,10 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                            (symbolp (first quality)) (typep (second quality) '(integer 0 3))))
             (compiler-input-fail "optimization quality" quality "expected a quality name or (name level), with level from 0 through 3")))))
     (setq body (cdr body)))
+  ;; Any remaining string is executable, including a second string in
+  ;; a function body. Reject a misplaced DECLARE before running callbacks.
+  (when (and (stringp (car body)) (consp (cadr body)) (eq (caadr body) 'declare))
+    (compiler-input-fail "body" (cadr body) "declaration after an executable string"))
   t)
 
 (defun compiler-macro-parameters (parameters)
@@ -338,11 +353,11 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
            (compiler-input-fail "LOAD-TIME-VALUE form" form "expected a form and optional boolean read-only flag")))
         (lambda
          (unless (>= size 2) (compiler-input-fail "lambda expression" form "missing lambda list"))
-         (compiler-lambda-list (second form)) (compiler-body (cddr form)))
+         (compiler-lambda-list (second form)) (compiler-body (cddr form) t))
         (defun
          (unless (>= size 3) (compiler-input-fail "DEFUN form" form "expected a name, lambda list and body"))
          (compiler-function-name (second form) "function name")
-         (compiler-lambda-list (third form)) (compiler-body (cdddr form)))
+         (compiler-lambda-list (third form)) (compiler-body (cdddr form) t))
         ((let let*)
          (unless (>= size 2) (compiler-input-fail "binding form" form "missing binding list"))
          (compiler-list-length (second form) "binding list")
@@ -380,7 +395,7 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
              (when (member (first definition) names :test #'equal)
                (compiler-input-fail "local function definition" definition "duplicate function name"))
              (push (first definition) names)
-             (compiler-lambda-list (second definition)) (compiler-body (cddr definition))))
+             (compiler-lambda-list (second definition)) (compiler-body (cddr definition) t)))
          (compiler-body (cddr form)))
         ((macrolet symbol-macrolet)
          (unless (>= size 2) (compiler-input-fail "local macro form" form "missing bindings"))
@@ -391,7 +406,7 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                           (symbolp (first definition)))
                (compiler-input-fail "local macro definition" definition "invalid definition")))
            (when (eq operator 'macrolet)
-             (compiler-macro-parameters (second definition)) (compiler-body (cddr definition))))
+             (compiler-macro-parameters (second definition)) (compiler-body (cddr definition) t)))
          (compiler-body (cddr form)))
         (locally (compiler-body (cdr form)))
         (setq

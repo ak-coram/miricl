@@ -1452,6 +1452,30 @@ try {
   rejectPacketOperation(() => call2(mapAdd, null, privateTail));
   const mappedSum = call2(mapAdd, singleton, singleton);
   assert.equal(vm.javascript.integer(call1(packetFunction("#'car"), mappedSum)), 2n);
+  // Cursor state is private. Reject other GC values and recheck the selected
+  // element even when it came through an ordinary Lisp cons.
+  {
+    const open = vm.vm['native-walk-open'], next = vm.vm['native-walk-next'];
+    const item = vm.vm['native-walk-item'], push = vm.vm['native-walk-push'];
+    for (const invalid of [foreign, privateArray]) {
+      rejectPacketOperation(() => open(invalid, 2, null));
+      rejectPacketOperation(() => open(singleton, 0, invalid));
+      rejectPacketOperation(() => next(invalid));
+    }
+    rejectPacketOperation(() => open(privateTail, 0, open(null, 0, null)));
+    rejectPacketOperation(() => {
+      const bad = open(malformedSingleton, 0, null);
+      next(bad);
+      item(bad, 0);
+    });
+    const cursor = open(singleton, 0, null);
+    assert.notEqual(next(cursor), null);
+    rejectPacketOperation(() => item(cursor, 1));
+    rejectPacketOperation(() => push(cursor, privateArray));
+    const result = push(cursor, item(cursor, 0));
+    assert.equal(vm.javascript.integer(vm.javascript.link(0, result)), 1n);
+    assert.equal(next(cursor), null);
+  }
   // Checked writers reject private values in either operand before they
   // can corrupt a caller-owned cons reached through an alias.
   for (const [name, field, other] of [['rplaca', 2, 3], ['rplacd', 3, 2]]) {
@@ -7514,6 +7538,19 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
     (defmacro soundness-free-value (&environment environment)
       (list 'quote (miricl-environment:declaration-information 'soundness-free-key environment)))
     (proclaim '(soundness-free :global)) (values)`);
+  // A file lambda can retain its optional parameters through preparation.
+  // Only its documentation may precede the declarations seen by the service.
+  await vm.mountFile('/soundness-declaration-bodies.lisp',
+    await fs.readFile(new URL('./soundness-declaration-bodies.lisp', import.meta.url), 'utf8'));
+  reject(`(compile-native '(lambda () "Doc" "Form" (declare (soundness-free :invalid)) nil))`,
+    /declaration after an executable string/);
+  reject(`(compile-native '(lambda () (locally "Form" (declare (soundness-free :invalid)) nil)))`,
+    /declaration after an executable string/);
+  check(`(and (load (compile-file "/soundness-declaration-bodies.lisp" :verbose nil :block-compile nil))
+              (eq :local (soundness-documented 'x))
+              (equal '(:inner 42) (soundness-documented-local 42))
+              (equal "Result" (soundness-string-result))
+              (eq :global (miricl-environment:declaration-information 'soundness-free-key)))`);
   check(`(let* ((source '(lambda ()
                   (locally (declare (soundness-free :outer))
                     (list (soundness-free-value)

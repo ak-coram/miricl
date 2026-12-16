@@ -85,6 +85,8 @@
 (defvar *hir-inline-budget* 0)
 (defvar *hir-inline-work* 0)
 (defvar *hir-inline-growth-policy* nil)
+(defvar *hir-native-walks* nil)
+(defvar *hir-owner-walks* nil)
 (defvar *hir-debug-level* 1)
 (defvar *hir-safety-level* 1)
 (defvar *hir-default-size-policy* 25)
@@ -135,7 +137,6 @@
 
 (defun native-optimization-level (body quality-name inherited)
   (declare (type list body) (type symbol quality-name) (type (integer 0 3) inherited))
-  (when (and (stringp (car body)) (cdr body)) (setq body (cdr body)))
   (loop while (and (consp (car body)) (eq (caar body) 'declare)) do
     (dolist (spec (cdar body))
       (when (eq (car spec) 'optimize)
@@ -688,7 +689,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (*hir-macro-context* (hir-local-macro-context info))
          (*hir-debug-level* (hir-local-debug-level info))
          (*hir-safety-level* (hir-local-safety-level info))
-         (*hir-size-policy* (native-size-policy (cddr definition) (hir-local-size-policy info)))
+         (*hir-size-policy* (native-size-policy (compiler-declaration-body (cddr definition))
+                             (hir-local-size-policy info)))
          (*hir-inlining* (cons binding *hir-inlining*))
          (*hir-dynamic* *hir-dynamic*) (entry *hir-dynamic*))
     (when (and *compilation-statistics* (hir-inline-forwarding-call (cddr definition)))
@@ -925,10 +927,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   ;; parameter may share that list (CLHS APPLY). Bound required-parameter growth
   ;; and leave optional/keyword and mixed required/rest lists alone.
   (when (and (= (length form) 3) (not (hir-lexical-function-entry 'apply functions)))
+    ;; This expansion runs before the designator's own lowering task.
+    ;; Validate its wrapper, parameter list and body before scanning them.
     (let* ((designator (second form))
-           (lambda-form (if (and (consp designator) (eq (car designator) 'function)
-                                 (= (length designator) 2)) (second designator) designator))
-           (parameters (and (consp lambda-form) (second lambda-form)))
+           (lambda-form (if (and (consp designator) (eq (car designator) 'function))
+                            (second (compiler-source-form designator)) designator))
+           (parameters (when (and (consp lambda-form) (eq (car lambda-form) 'lambda))
+                         (second (compiler-source-form lambda-form))))
            (rest-name (and (consp parameters) (eq (car parameters) '&rest)
                            (= (length parameters) 2) (second parameters)))
            (names (if rest-name (list rest-name) parameters)))
@@ -938,8 +943,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                            (not (keywordp name)) (not (member name lambda-list-keywords))))
                         names)
                  (= (length (remove-duplicates names)) (length names)))
-        (let ((arguments (gensym)) (body (cddr lambda-form)) (bindings nil) (index 0))
-          (when (and (stringp (car body)) (cdr body)) (setq body (cdr body)))
+        (let ((arguments (gensym)) (body (compiler-declaration-body (cddr lambda-form)))
+              (bindings nil) (index 0))
           (if rest-name (push (list rest-name arguments) bindings)
               (dolist (name names)
                 (push (list name (list 'miricl::%%checked-argument arguments index)) bindings)
@@ -1327,12 +1332,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (push (cons (first definition) binding) local)))
     (setq bindings (nreverse bindings))
     (loop for definition in definitions for binding in bindings do
-      (setf (hir-binding-local binding)
-        (make-hir-local-record definition variables
-          (if (eq (car form) 'labels) local functions) targets
-          *hir-types* *hir-inline-policy*
-          (native-debug-level (cddr definition) *hir-debug-level*) nil nil
-          (native-safety-level (cddr definition) *hir-safety-level*) *hir-macro-context* *hir-size-policy*)))
+      (let ((body (compiler-declaration-body (cddr definition))))
+        (setf (hir-binding-local binding)
+          (make-hir-local-record definition variables
+            (if (eq (car form) 'labels) local functions) targets
+            *hir-types* *hir-inline-policy*
+            (native-debug-level body *hir-debug-level*) nil nil
+            (native-safety-level body *hir-safety-level*) *hir-macro-context* *hir-size-policy*))))
     (multiple-value-bind (body specials types policy) (hir-declarations (cddr form))
       (let* ((*hir-macro-context* (hir-body-declaration-base body variables local))
              (variables (hir-shadow-specials variables specials))
@@ -1633,7 +1639,11 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         ;; Argument evaluation can terminate this path before
                         ;; either an inlined body or an out-of-line call exists.
                         (when inline-decision (compiler-statistic :decision/lexical-inline inline-decision))
-                        (hir-emit :call (list* *hir-dynamic* function (nreverse values)) :multiple call-policy :call))))
+                        (let ((call (hir-emit :call (list* *hir-dynamic* function (nreverse values))
+                                      :multiple call-policy :call)))
+                          (when (eq *hir-unit* (car *hir-native-walks*))
+                            (hir-note-native-walk (hir-value-producer call)))
+                          call))))
                (progn
                  (defer (lambda ()
                           (arguments (cdr forms) (cons (hir-single result) values)
@@ -2029,12 +2039,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (setq name (hir-code-name name))
   (unless (and (consp form) (eq (first form) 'lambda))
     (compiler-input-fail "lambda expression" form "expected (LAMBDA lambda-list body...)"))
-  (let* ((*hir-debug-level* (native-debug-level (cddr form) *hir-debug-level*))
-         (*hir-safety-level* (native-safety-level (cddr form) *hir-safety-level*))
+  (let* ((declarations (compiler-declaration-body (cddr form)))
+         (*hir-debug-level* (native-debug-level declarations *hir-debug-level*))
+         (*hir-safety-level* (native-safety-level declarations *hir-safety-level*))
          (*hir-types* *hir-types*) (*hir-macro-context* *hir-macro-context*)
          (*hir-function* (make-hir-function-record name parent (second form)
                            nil nil nil nil nil nil 0 0 *hir-debug-level*
-                           (native-size-policy (cddr form) *hir-size-policy*)))
+                           (native-size-policy declarations *hir-size-policy*)))
          ;; A nested lambda cannot inherit its caller's recursive authority.
          ;; Only a LABELS body supplies a binding alongside its implicit block.
          (*hir-named-definition*
@@ -2043,14 +2054,14 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                     (list (hir-binding-name (second implicit-block))))
                *hir-named-definition*))
          (*hir-origin* form) (*hir-block* (hir-new-block)) (*hir-inline-budget* 0)
-         (*hir-inline-work* 0) (*hir-inline-growth-policy* nil)
+         (*hir-inline-work* 0) (*hir-inline-growth-policy* nil) (*hir-owner-walks* nil)
          (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
     (setf (hir-function-entry *hir-function*) *hir-block*)
     (setf (hir-block-environment *hir-block*) *hir-dynamic*)
     (setf (hir-function-environment *hir-function*) *hir-dynamic*)
     (push *hir-function* (hir-unit-functions *hir-unit*))
     (multiple-value-bind (body specials types policy extent)
-        (hir-declarations (cddr form) t)
+        (hir-declarations declarations)
       (let* ((local variables) (index 0) (parameters (second form)) (mode :required)
              (required (or (position-if (lambda (p) (member p lambda-list-keywords)) parameters) (length parameters)))
              (end (or (position-if (lambda (p) (member p '(&rest &key &aux))) parameters) (length parameters)))
@@ -2155,7 +2166,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (setq local (hir-shadow-specials local specials))
         (let* ((*hir-types* (hir-type-environment local types))
                (*hir-inline-policy* (hir-inline-environment functions policy))
-               (*hir-size-policy* (native-size-policy (cddr form) *hir-size-policy*))
+               (*hir-size-policy* (native-size-policy declarations *hir-size-policy*))
                (value (progn (hir-declared-argument-types *hir-function* local *hir-types*)
                              (hir-body body local functions targets))))
           (unless (hir-block-terminator *hir-block*)
@@ -2170,6 +2181,9 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       (when (and tails (eq *hir-unit* *hir-named-unit*))
         (push (list *hir-function* (second implicit-block) *hir-named-definition* tails)
               *hir-self-calls*)))
+    (when *hir-owner-walks*
+      (push (list *hir-function* *hir-inline-budget* *hir-inline-work* *hir-owner-walks*)
+            (cdr *hir-native-walks*)))
     (setf (hir-function-blocks *hir-function*) (nreverse (hir-function-blocks *hir-function*))
           (hir-function-values *hir-function*) (nreverse (hir-function-values *hir-function*)))
     *hir-function*))
@@ -2279,6 +2293,12 @@ Unsupported special operators and parameter syntax signal an error."
   ;; Internal lowering stage for validated source. The full compiler follows
   ;; it with optimization; the small image emits executable HIR directly.
   (let* ((*hir-unit* (make-hir-unit-record)) (*hir-specials* global-specials)
+        ;; Portable, externally visible and reconstructed units never carry
+        ;; the private cursor opcode. Reentrant lowering owns its own sites.
+        (*hir-native-walks*
+          (when (and (eq tail-mode :native) (not file-source-p)
+                     *hir-inline-small-functions* (not *hir-debug-info-enabled*))
+            (list *hir-unit*)))
         (*hir-debug-level* (or (compiler-primitive 33 nil) 1)) (*hir-types* nil)
         (*hir-safety-level* (or (compiler-primitive 36 nil) 1))
         (*hir-size-policy* (or (compiler-primitive 52 nil) *hir-default-size-policy*))
@@ -2299,6 +2319,7 @@ Unsupported special operators and parameter syntax signal an error."
     (dolist (function (hir-unit-functions *hir-unit*))
       (hir-refresh-predecessors function))
     (when (and tail-mode *hir-self-calls*) (hir-self-tail-loops *hir-unit* *hir-self-calls* tail-mode))
+    (when (cdr *hir-native-walks*) (hir-native-walks *hir-unit* (cdr *hir-native-walks*)))
     (compiler-statistic :decision-coverage/lexical-inline :measured)
     *hir-unit*))
 
@@ -2314,7 +2335,7 @@ global definitions. Internal calls refer to this group's lexical definitions."
       (unless (>= (compiler-list-length definition "module definition") 3)
         (compiler-input-fail "module definition" definition "expected (DEFUN name lambda-list body...)"))
       (compiler-function-name (second definition) "module function name")
-      (compiler-lambda-list (third definition)) (compiler-body (cdddr definition))
+      (compiler-lambda-list (third definition)) (compiler-body (cdddr definition) t)
       (unless (and (eq (first definition) 'defun) (not (member (second definition) names :test #'equal)))
         (compiler-input-fail "module definition" definition "expected distinct DEFUN definitions"))
       (push (second definition) names) (push (cdr definition) local))

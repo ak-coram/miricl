@@ -78,14 +78,35 @@
 (define-runtime-function $cell-p (($cell (ref null any))) (i32)
   #@(i32.eqz (call $cell-record-state (local.get $cell))))
 
+;; Keep the full cell-state validator for restored headers and assigned
+;; hash words. Bound cells have a single writable state. Test live slots
+;; in one observation, including the previous value before a store.
 (define-runtime-function $require-cell (($cell (ref null any))) ((ref $vector))
+  (:locals ($data (ref $vector)) ($value :nullable-object))
+  #@(block $ordinary (result (ref null any))
+    (local.set $data (br_on_cast_fail $ordinary (ref null any) (ref $vector) (local.get $cell)))
+    (drop (br_if $ordinary (local.get $cell) (i32.ne (array.len (local.get $data)) (i32.const 3))))
+    (if (i32.and (ref.is_null (array.get $vector (local.get $data) (i32.const 2)))
+          (ref.eq (array.get $vector (local.get $data) (i32.const 0)) (ref.i31 (i32.const ,+cell-header+))))
+      (then
+        (local.set $value (array.get $vector (local.get $data) (i32.const 1)))
+        (if (i32.eqz (ref.test (ref null i31) (local.get $value)))
+          (then (drop (call $checked-vector-value (local.get $value)))))
+        (return (local.get $data))))
+    (ref.null any))
+  #@(drop)
   (wat-fail-when #@(i32.eqz (call $cell-p (local.get $cell))) :malformed-form)
   #@(ref.cast (ref $vector) (local.get $cell)))
 
+;; Admit the value before replacing the old cell contents. Narrowing here
+;; avoids a call to the general validator on NIL or immediate integers.
 (define-runtime-function $write-bound-cell (($cell (ref $vector)) ($value (ref null any))) (:nullable-object)
-  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $value))) :malformed-form)
-  #@(array.set $vector (local.get $cell) (i32.const 1) (ref.cast (ref null eq) (local.get $value)))
-  #@(ref.cast (ref null eq) (local.get $value)))
+  (:locals ($checked :nullable-object))
+  #@(local.set $checked (block $admitted (result (ref null eq))
+    (br_on_cast $admitted (ref null any) (ref null i31) (local.get $value))
+    (call $checked-vector-value)))
+  #@(array.set $vector (local.get $cell) (i32.const 1) (local.get $checked))
+  #@(local.get $checked))
 
 (define-runtime-function $cell-value (($cell :nullable-object)) (:nullable-object)
   #@(array.get $vector (call $vector-data (local.get $cell)) (i32.const 1)))

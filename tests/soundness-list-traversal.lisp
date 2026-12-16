@@ -1,6 +1,6 @@
 ;; Owned LIST construction preserves operand order. The predicate sees only
 ;; elements and stops at its first primary success. Caller-owned and multiple
-;; spines continue through the validated runtime mapper.
+;; spines require checked traversal even for an inlined callback.
 (let ((search
         (compile-native '(lambda (record)
           (some (lambda (x) (funcall record x) (values (and x :found) :extra))
@@ -11,6 +11,24 @@
         (compile-native '(lambda (function xs) (mapcar function xs))))
       (pairing
         (compile-native '(lambda (xs ys) (mapcar #'list xs ys))))
+      (select
+        (compile-native '(lambda (xs)
+          (let ((item :outer) (seen nil))
+            (declare (special item))
+            (values (multiple-value-list
+                      (some (lambda (item)
+                              (declare (optimize (safety 3)))
+                              "Observe the dynamic binding."
+                              (declare (special item))
+                              (push (symbol-value 'item) seen)
+                              (values item :ignored))
+                            xs))
+                    (symbol-value 'item) seen)))))
+      (shared
+        (compile-native '(lambda (xs observe)
+          (let ((seen nil))
+            (funcall observe (lambda () seen))
+            (mapc (lambda (x) (push x seen) (funcall observe nil)) xs)))))
       (first-external
         (compile-native '(lambda (packages)
           (with-package-iterator (next packages :external) (next)))))
@@ -56,6 +74,29 @@
        armed
        (equal (funcall pairing xs '(a)) '((1 a)))
        (null (funcall pairing nil xs))
+       ;; A documented callback still validates its complete declaration prefix.
+       (handler-case
+           (progn (compile-native '(lambda (xs)
+                    (mapcar (lambda (x) (declare (ignorable x)) "Doc"
+                              (declare (optimize (safety 4))) x) xs)))
+                  nil)
+         (compiler-input-error (c) (plusp (length (compiler-error-reason c)))))
+       ;; The literal APPLY expansion converts the callback to LET bindings.
+       (eq :bound (funcall (compile-native '(lambda (args)
+                             (apply (lambda (item) (declare (ignorable item)) "Doc"
+                                      (declare (special item)) (symbol-value 'item))
+                                    args)))
+                           '(:bound)))
+       (equal (multiple-value-list (funcall select #(nil :hit :untouched)))
+              '((:hit) :outer (:hit nil)))
+       (equal (multiple-value-list (funcall select nil)) '((nil) :outer nil))
+       ;; The sibling reads the very location updated by the one-use closure.
+       (let ((reader nil) (history nil))
+         (and (eq xs (funcall shared xs
+                       (lambda (getter)
+                         (if getter (setq reader getter) (push (funcall reader) history)))))
+              (equal history '((2 1) (1)))
+              (equal (funcall reader) '(2 1))))
        ;; A constructor can share the entire input or just its tail.
        (equal (funcall pieces xs) '(1 2 :fixed 1 2 :done))
        (equal xs '(1 2))

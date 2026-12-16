@@ -743,7 +743,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (if (i32.ne (call $tag (local.get $object)) (i32.const 7))
             (then (call $list-type-error (local.get $object) (i32.const ,(runtime-symbol-id 'cons)))))
           (struct.set $cons $car (ref.cast (ref $cons) (local.get $object)) (local.get $value)) (return (local.get $value))))
-      (return (call $car (local.get $object)))))
+      (return (call $checked-vector-value (call $car (local.get $object))))))
   #@(if (i32.eqz (call $vectorp-native (local.get $object)))
     (then (call $list-type-error (local.get $object) (i32.const ,(runtime-symbol-id 'vector)))))
   #@(call $array-element (local.get $object) (local.get $index) (local.get $value) (local.get $write)))
@@ -955,7 +955,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (then (array.set $objects (local.get $values) (local.get $index) (call $checked-vector-value (local.get $value)))
               (call $clear-values) (return (local.get $value))))
           (drop (call $materialize-instance-slots (local.get $instance)))))
-      (local.set $cell (call $property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
+      ;; Borrowed plist storage can change during the type check. Validate
+      ;; the live spine, including the cell being replaced, before storing.
+      (local.set $cell (call $checked-property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
       ;; A BOA &AUX variable without an initializer leaves its slot unbound.
       ;; Its first assignment creates the cell, just as SLOT-VALUE does.
       (if (ref.is_null (local.get $cell))
@@ -973,7 +975,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (local.set $actual-class (struct.get $obj $a (local.get $instance)))))
   #@(local.set $values (call $dense-values (local.get $instance)))
   #@(if (ref.is_null (local.get $values))
-    (then (local.set $cell (call $property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
+    (then (local.set $cell (call $checked-property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
       (if (ref.is_null (local.get $cell))
         (then (local.set $value ,(clos-library-reference '%slot-unbound-marker)))
         (else (local.set $value (call $car (local.get $cell))))))
