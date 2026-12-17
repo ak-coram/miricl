@@ -138,7 +138,7 @@
     (assert (value-equal s (with-value-meta s (make-data :map (list :tag 1)))))
     (assert (eq a (seq-first (seq-value s))))
     (assert (= 2 (value-count both)))
-    (assert (eq b (value-lookup (without-keys both (list a) :set) b)))
+    (assert (eq b (value-lookup (without-key both a :set) b)))
     (assert (not (nth-value 1 (value-lookup array a))))
     (assert (eq :found (transient-lookup (make-transient-value array) a)))
     (assert (eq :found (value-lookup hash a)))

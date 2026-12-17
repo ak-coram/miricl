@@ -290,7 +290,7 @@
 (defcore "remove-method" (2 2) (multi dispatch)
   (require-multifn multi)
   (with-reference-lock ((clj-multifn-state multi))
-    (setf (clj-multifn-methods multi) (without-keys (clj-multifn-methods multi) (list dispatch) :map)))
+    (setf (clj-multifn-methods multi) (without-key (clj-multifn-methods multi) dispatch :map)))
   multi)
 
 (defcore "remove-all-methods" (1 1) (multi)

@@ -605,9 +605,10 @@
     (return (local.get $bank) (local.get $length)))
   #@(ref.null $vector-base) #@(i32.const 0))
 
-;; Each byte in SLOTS gives a one-based literal bank index. Validate
-;; every name at each grant, along with the live canonical setter.
-(define-runtime-function $native-transfer-target-p (($owner externref) ($slots i32) ($id i32)) (i32)
+;; Each byte in SLOTS gives a one-based index in the live literal bank.
+;; ID zero selects scalar TYPEP literals. For setters, also check every
+;; name and the canonical binding of the supplied accessor ID.
+(define-runtime-function $native-loop-literals-p (($owner externref) ($slots i32) ($id i32)) (i32)
   (:locals ($bank (ref null $vector-base)) ($name :nullable-object) ($pair (ref $cons))
            ($symbol (ref $obj)) ($length i32) ($index i32) ($fn :nullable-object))
   #@(block $miss
@@ -616,21 +617,27 @@
       (local.set $index (i32.sub (i32.and (local.get $slots) (i32.const 255)) (i32.const 1)))
       (br_if $miss (i32.ge_u (local.get $index) (local.get $length)))
       (local.set $name (array.get $vector-base (local.get $bank) (local.get $index)))
-      ;; ID and SYMBOLP can signal on corrupt headers. Check both cells
-      ;; without invoking either, even for an impossible later reference.
-      ,@(loop for id in (list `(i32.const ,(runtime-symbol-id 'setf)) '(local.get $id))
-              append `((br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $name))))
-                       (local.set $pair (ref.cast (ref $cons) (local.get $name)))
-                       (local.set $name (struct.get $cons $car (local.get $pair)))
-                       (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
-                       (local.set $symbol (ref.cast (ref $obj) (local.get $name)))
-                       (br_if $miss (i32.ne ,(wat-header-kind '(local.get $symbol)) (i32.const 6)))
-                       (br_if $miss (i32.ne (struct.get $obj $n (local.get $symbol)) ,id))
-                       (br_if $miss (i32.eqz (ref.eq (local.get $symbol) (call $symbol ,id))))
-                       (local.set $name (struct.get $cons $cdr (local.get $pair)))))
-      (br_if $miss (i32.eqz (ref.is_null (local.get $name))))
+      ;; A physical cons passes both NATIVE-LITERAL and NATIVE-CHECKED-VALUE.
+      ;; Scalar TYPEP then compares immediate bounds without reading the list.
+      (if (i32.eqz (local.get $id))
+        (then (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $name)))))
+        (else
+          ;; ID and SYMBOLP can signal on corrupt headers. Check both cells
+          ;; without invoking either, even for an impossible later reference.
+          ,@(loop for id in (list `(i32.const ,(runtime-symbol-id 'setf)) '(local.get $id))
+                  append `((br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $name))))
+                           (local.set $pair (ref.cast (ref $cons) (local.get $name)))
+                           (local.set $name (struct.get $cons $car (local.get $pair)))
+                           (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
+                           (local.set $symbol (ref.cast (ref $obj) (local.get $name)))
+                           (br_if $miss (i32.ne ,(wat-header-kind '(local.get $symbol)) (i32.const 6)))
+                           (br_if $miss (i32.ne (struct.get $obj $n (local.get $symbol)) ,id))
+                           (br_if $miss (i32.eqz (ref.eq (local.get $symbol) (call $symbol ,id))))
+                           (local.set $name (struct.get $cons $cdr (local.get $pair)))))
+          (br_if $miss (i32.eqz (ref.is_null (local.get $name))))))
       (local.set $slots (i32.shr_u (local.get $slots) (i32.const 8)))
       (br_if $next (local.get $slots)))
+    (if (i32.eqz (local.get $id)) (then (return (i32.const 1))))
     (local.set $fn (call $symbol-index-get (global.get $setf-bindings) (local.get $id)))
     (br_if $miss (i32.ne (call $native-function-header-code (local.get $fn))
       (i32.sub (i32.const -1) (local.get $id))))
@@ -897,10 +904,10 @@
 
 ;; Read-only admission. A zero count leaves every ordinary observation to
 ;; the original loop. The low byte of MODE counts actual observations per
-;; iteration, including the latch. Bits 8..12 select descending order,
-;; an inclusive bound, subtracting STRIDE, keeping the final iteration
-;; ordinary, and one or more captured writes. SLOTS uses the same one-based
-;; literal indices as $native-transfer-target-p. HIGHEST is -1 only for
+;; iteration, including the latch. Bits 8..11 select descending order,
+;; an inclusive bound, subtracting STRIDE and keeping the final iteration
+;; ordinary. Bits 12 and 13 are mutually exclusive. SLOTS holds one-based
+;; indices for AREF setters or scalar TYPEP literals. HIGHEST is -1 only for
 ;; bodies without a location builder. Zero still denotes an explicit clear.
 (define-runtime-function $native-packed-loop-limit
     (($ib i64) ($it i32) ($io externref) ($bound externref) ($stride externref)
@@ -909,7 +916,7 @@
   (:locals ($index i32) ($step i32) ($distance i32) ($magnitude i32)
            ($n i32) ($allowance i32) ($after i64))
   #@(block $miss
-    (br_if $miss (i32.gt_u (local.get $mode) (i32.const 8191)))
+    (br_if $miss (i32.ge_u (local.get $mode) (i32.const 12288)))
     ;; The scheduler bounds even a maximum signed count to its work limit.
     (local.set $allowance (call $native-loop-limit (i32.const 2147483647)
       (i32.and (local.get $mode) (i32.const 255))))
@@ -951,11 +958,11 @@
       (then
         (br_if $miss (i32.gt_u (local.get $highest) (i32.const 4096)))
         (br_if $miss (i32.eqz (call $native-sites-valid (local.get $owner) (local.get $highest))))))
-    (br_if $miss (i32.ne (i32.eqz (local.get $slots))
-      (i32.eqz (i32.and (local.get $mode) (i32.const 4096)))))
+    (br_if $miss (i32.ne (i32.eqz (local.get $slots)) (i32.lt_u (local.get $mode) (i32.const 4096))))
     (if (local.get $slots)
-      (then (br_if $miss (i32.eqz (call $native-transfer-target-p
-        (local.get $owner) (local.get $slots) (i32.const ,(runtime-symbol-id 'aref)))))))
+      (then (br_if $miss (i32.eqz (call $native-loop-literals-p
+        (local.get $owner) (local.get $slots)
+        (select (i32.const ,(runtime-symbol-id 'aref)) (i32.const 0) (i32.and (local.get $mode) (i32.const 4096))))))))
     ;; Test the finite admitted operation family against live bindings.
     ;; No name lookup, allocation, application or poll occurs during a probe.
     ,@(loop for name in '(aref + - * / abs) collect
@@ -1328,7 +1335,7 @@
         (br_if $miss (i32.gt_u (local.get $rank) (i32.const 2)))
         (br_if $miss (i32.ne (i32.eqz (local.get $rank)) (i32.eqz (local.get $slots))))
         (if (local.get $rank)
-          (then (br_if $miss (i32.eqz (call $native-transfer-target-p
+          (then (br_if $miss (i32.eqz (call $native-loop-literals-p
             (local.get $owner) (local.get $slots) (local.get $id)))))))
       (else
         (if (i32.eqz (local.get $tests))
@@ -8831,13 +8838,22 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(select (f64.const 0) (f64.copysign (f64.const 0) (local.get $x)) (i32.eq (local.get $kind) (i32.const 1)))
   #@(local.get $kind) #@(i32.const 0))
 
-;; A zero status leaves the original operand for full dispatch. Bit 3
-;; permits immediate conversion and exact widening only with an actual
-;; witness of the selected precision. No call can service or signal.
+;; A zero status leaves the original operand for full dispatch. Mode 1
+;; preserves the physical integer tier, including a small boxed result.
+;; In float modes bit 3 permits immediate conversion and exact widening
+;; only with an actual witness of the selected precision. No call can
+;; service or signal.
 (define-runtime-function $native-float-source (($input externref) ($mode i32)) (i64 i32)
   (:export-raw "native-float-source")
-  (:locals ($x f64) ($kind i32) ($precision i32))
+  (:locals ($x f64) ($kind i32) ($precision i32) ($object (ref eq)))
   #@(block $miss
+    (if (i32.eq (local.get $mode) (i32.const 1))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref eq) (any.convert_extern (local.get $input)))))
+        (local.set $object (ref.cast (ref eq) (any.convert_extern (local.get $input))))
+        (call $decode-scalar-integer (local.get $object))
+        (br_if $miss)
+        (return (select (i32.const 1) (i32.const 2) (ref.test (ref i31) (local.get $object))))))
     (local.set $precision (i32.and (local.get $mode) (i32.const -9)))
     (br_if $miss (i32.gt_u (i32.sub (local.get $precision) (i32.const 3)) (i32.const 1)))
     (call $native-real-scalar (any.convert_extern (local.get $input)))
@@ -9282,7 +9298,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-block-enter) ($native-block-environment) ($native-block-return) ($native-block-match) ($native-block-values)
   ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-literal-symbol-read) ($native-literal-symbol-write)
-  ($native-transfer-bank) ($native-transfer-target-p) ($packed-transfer-scalar) ($packed-transfer)
+  ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
   ($native-projection-safe-p) ($native-reduction-prefix) ($native-transfer-reader-p)
   ($native-packed-predicate) ($native-predicate-prefix) ($native-transfer-range)
   ($native-packed-loop-limit) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)

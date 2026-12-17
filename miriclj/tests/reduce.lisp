@@ -1,19 +1,19 @@
 (in-package :miriclj)
 
-(defun read-reduce-definition (source)
+(defun read-sequence-definition (source name)
   (let ((reader (make-source-reader source "core.clj")))
     (loop for form = (read-form reader) while form
           when (and (equal (operator-name form) "defn")
-                    (token-is (second (form-value form)) :symbol "reduce"))
+                    (token-is (second (form-value form)) :symbol name))
             return form
-          finally (error "Missing clojure.core/reduce in core.clj"))))
+          finally (error "Missing clojure.core/~A in core.clj" name))))
 
 (defun check-reduce-linking (mode)
   (let* ((*current-namespace* "clojure.core")
          (source (with-open-file (stream "/test-core.clj")
                    (let ((text (make-string (file-length stream))))
                      (subseq text 0 (read-sequence text stream)))))
-         (form (read-reduce-definition source))
+         (form (read-sequence-definition source "reduce"))
          (public (var-at "clojure.core/reduce"))
          (original (var-value public))
          (metadata (reference-state-meta (clj-var-state public)))
@@ -83,4 +83,16 @@
                                    0 xs)))
                    (assert (plusp calls))))))
         (define-var "clojure.core/reduce" metadata original)))
+    ;; Recompile MAP with live linking. Replacing REST after constructing
+    ;; the mapped value must affect the still-pending traversal.
+    (let* ((definition (read-sequence-definition source "map"))
+           (*current-namespace* (symbol-name (gensym "map.shadow.")))
+           (*default-direct-linking* nil)
+           (var (define-var (qualified-name *current-namespace* "rest") nil (core-function "rest")))
+           (mapper (var-value (eval-form definition mode nil)))
+           (mapped (invoke-value mapper #'identity xs))
+           (called nil))
+      (bind-var-root var (lambda (x) (declare (ignore x)) (setf called t) nil) nil)
+      (assert (equal '(4) (data-items mapped)))
+      (assert called))
     :reduce-linking-passed))

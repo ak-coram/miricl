@@ -41,6 +41,41 @@
   (dolist (worker (list (compile-native source) (compile-native-hir wire)))
     (assert (equal (multiple-value-list (funcall worker)) '(10000000007 28629151 5)))))
 
+;; A failed integer guard sees the last complete pair and the exact
+;; candidate, even when later terms would bring the sum back into range.
+(let ((worker (compile-native
+               '(lambda (start seed end)
+                  (let ((i start) (total seed))
+                    (block done
+                      (tagbody again
+                        (unless (< i end) (go finish))
+                        (unless (integerp total) (return-from done (values :other i total)))
+                        (let ((next (+ total i)))
+                          (if (typep next '(signed-byte 64))
+                              (psetq i (1+ i) total next)
+                              (return-from done (values :overflow i total next))))
+                        (go again)
+                       finish)
+                      (values i total)))))))
+  (assert (equal (multiple-value-list (funcall worker 1 (- most-positive-fixnum 5) 6))
+                 (list :overflow 3 (- most-positive-fixnum 2) (1+ most-positive-fixnum))))
+  (assert (equal (multiple-value-list (funcall worker -3 (+ most-negative-fixnum 4) 4))
+                 (list :overflow -2 (1+ most-negative-fixnum) (1- most-negative-fixnum))))
+  (assert (equal (multiple-value-list (funcall worker 0 3/2 4)) '(:other 0 3/2)))
+  (assert (equal (multiple-value-list (funcall worker 0 0 65537)) '(65537 2147516416))))
+
+;; The product can promote before the addition. Retry that iteration
+;; exactly once and keep the original argument check on a nonnumeric step.
+(let ((worker (compile-native
+               '(lambda (seed factor limit)
+                  (do ((i 0 (1+ i)) (x seed (+ (* x factor) i)))
+                      ((>= i limit) (values i x)))))))
+  (assert (equal (multiple-value-list (funcall worker (ash 1 61) 2 2)) '(2 9223372036854775809)))
+  (assert (equal (multiple-value-list (funcall worker most-negative-fixnum -1 1)) '(1 9223372036854775808)))
+  (assert (equal (multiple-value-list (funcall worker 3 :bad 0)) '(0 3)))
+  (assert (handler-case (progn (funcall worker 3 :bad 1) nil) (type-error () t)))
+  (assert (equal (multiple-value-list (funcall worker most-negative-fixnum 0 3)) '(3 2))))
+
 ;; Check the optimized graph before wire emission can elide the BLOCK.
 ;; Its landing cannot assume a definition from inside the body dominates
 ;; it. Only one nested arm changes SAVED before the parallel steps.

@@ -345,7 +345,7 @@
                      do (when (or (and (equal hint "long") (not (typep value '(signed-byte 64))))
                                   (and (equal hint "double") (not (typep value 'double-float))))
                           (raise-clj :type "Map factory requires a ~A value for field ~A" hint name))
-                        (setf map (without-keys map (list key) :map))
+                        (setf map (without-key map key :map))
                      collect value)))
     (construct-type class type (append args (list nil (and (plusp (value-count map)) map))))))
 
@@ -367,7 +367,7 @@
 
 (defun record-dissoc (value key)
   (if (record-key-slot value key)
-      (with-value-meta (without-keys (record-map value) (list key) :map) (object-meta value))
+      (with-value-meta (without-key (record-map value) key :map) (object-meta value))
       (let ((copy (copy-object-with-meta value (object-meta value)))
             (extensions (dissoc-key (record-extensions value) key)))
         (setf (record-extensions copy) (and (plusp (value-count extensions)) extensions))

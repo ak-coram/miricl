@@ -379,6 +379,16 @@
        ([result] (rf result))
        ([result input] (rf result (f input)))
        ([result input & inputs] (rf result (apply f input inputs))))))
+  ;; Keep the two-argument call direct. Evaluate REST before the callback,
+  ;; just as when constructing one row for several input collections.
+  ([f coll]
+   (miriclj.internal/mapped-sequence-or f coll
+     (let [step (fn step [input]
+                  (lazy-seq
+                    (when-let [s (seq input)]
+                      (let [x (first s) more (rest s)]
+                        (cons (f x) (step more))))))]
+       (step coll))))
   ([f coll & colls]
    (let [step (fn step [inputs]
                 (lazy-seq

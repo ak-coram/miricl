@@ -418,13 +418,19 @@ for the entire group. Their two projected totals must fit i31. Their mean
 gives the exact result.
 
 For other integer recurrences the compiler can hold private cells in
-scalar locals for a group. It evaluates arithmetic and bit operations
-in source order, preserving the old values used by parallel updates.
-Bounds on an update can justify narrower arithmetic in the next
-iteration when entry checks establish the same bounds. If an operation
-might promote, the worker checks its result before committing that
-iteration. It publishes only completed iterations and lets ordinary
-code handle the first wider result.
+scalar locals for a group. It follows one checked path through the loop,
+including integer predicates and scalar joins. Each group checks its
+inputs and any live type literals. Bounds on an update can justify
+narrower arithmetic in the next iteration when entry checks establish
+the same bounds.
+
+The worker evaluates arithmetic in source order and preserves the old
+values used by parallel updates. Addition, subtraction and multiplication
+can carry signed 64-bit results. The worker tracks the representation
+separately because a boxed result can remain boxed after cancellation.
+When promotion is possible it checks for overflow before committing
+the iteration. It publishes only completed iterations and leaves the
+first failing step to ordinary code.
 
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
@@ -1815,19 +1821,33 @@ callable. Missing or ambiguous workers use the captured public function
 with ordinary arity checks. A fixed worker distinguishes a supplied
 =nil= default in three-argument =get= from two-argument lookup.
 
-*** Reductions
+=recur= evaluates all new values before updating private loop cells.
+Each iteration binds the source names anew, so closures retain the
+values visible when they were created. An immediate predicate in a
+branch can supply Common Lisp truth directly. A predicate whose result
+escapes still produces a Clojure Boolean.
 
-Three-argument =clojure.core/reduce= traverses persistent FSet vectors,
-subvectors, maps and sets directly when its sequence and Reduced operations
-link to the original primitives. It visits sequence order, constructs map
-entries as needed and unwraps the first Reduced result. Live dependencies,
-source debugging and other storage use the Clojure loop.
+*** Collections and traversal
 
-The fold can select a two-argument reducer once. Built-in =reduce-kv=
-uses three arguments and =IKVReduce= receives the original callback.
-A matching fixed clause or registered worker needs exact identity. Held
-Vars read the current binding each step. Other callbacks retain public
-invocation when a step runs.
+Short persistent vectors use a simple vector. Larger vectors share a
+32-way tree of full blocks and keep the last block in a separate tail.
+An edit copies the tail or the affected path. A vector over an object
+array keeps the live array until an edit or conversion to a transient
+detaches it. Subvectors retain their base and bounds.
+
+Three-argument =clojure.core/reduce= can traverse vector blocks, FSet
+maps and sets, and sequence cursors directly. It visits sequence order,
+constructs map entries as needed and unwraps the first Reduced result.
+Single-input =map= can defer one callback per position and share each
+successfully realized result. Both paths require direct links to the
+original operations they replace. Live dependencies and source debugging
+keep the Clojure implementation.
+
+The traversal can select a fixed callback once. =map= supplies one
+argument, =reduce= two and built-in =reduce-kv= three. A registered
+worker requires exact callable identity. Held Vars read the current
+binding each step. Other callbacks retain public invocation, and
+=IKVReduce= receives the original callback.
 
 *** Debugging and conditions
 

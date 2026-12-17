@@ -192,7 +192,20 @@
                   [(price 4) (live-price 4) (linking.off/price 4) (linking.off/linked-price 4)
                    (later-price 4) (recursive-price 2)]))"
              "[[6 5 [4] 3] [[4] 5] [[4] 5] [6 5] 6 17]")
+      ;; Linked edits and captured callbacks keep their entry. An explicit
+      ;; Var reads its replacement even when passed to a reduction.
+      (check "(defn append-one [x] (conj [] x))
+              (let [held conj]
+                (with-redefs [clojure.core/conj (fn [_ x] [:other x])]
+                  [(append-one nil) (reduce held [] [false]) (reduce #'clojure.core/conj [] [1])]))"
+             "[[nil] [false] [:other 1]]")
       (reject "(ns ^{:miriclj/direct-linking :invalid} linking.invalid)"))
+    (check "(let [xs [false nil] m (apply assoc [nil 0 false 1 nil]) s #{0 1} ks [0 1]]
+              (and (= xs (persistent! (reduce conj! (transient []) xs)))
+                   (= m (reduce-kv assoc {} xs) (persistent! (reduce-kv assoc! (transient {}) xs)))
+                   (= {} (reduce dissoc m ks) (persistent! (reduce dissoc! (transient m) ks)))
+                   (= #{} (reduce disj s ks) (persistent! (reduce disj! (transient s) ks)))))"
+           "true")
     (check "(def current-op inc)
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
@@ -217,6 +230,7 @@
                     (recur (inc i) (conj out v))))))"
            "[0 1 :other :map 4]")
     (dolist (source '("(loop [] (first))" "(loop [] (assoc {} :key))"
+                      "(loop [] (assoc {} :a 1 :b))" "(loop [] (conj! (transient []) 1 2))"
                       "(:price)" "(:price {} :default :extra)"))
       (assert (handler-case (progn (evaluate source) nil)
                 (clj-error (c) (eq :arity (clj-error-category c))))))

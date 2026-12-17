@@ -367,6 +367,17 @@
 (defun lazy-sequence (thunk)
   (%collection :seq (make-deferred-sequence thunk)))
 
+(defun sequence-cons (head tail)
+  ;; A supplied head and raw tail need no getter closures or cache.
+  ;; NEXT must still normalize the tail anew on every observation.
+  (%collection :seq
+               (lambda (request)
+                 (ecase request
+                   ((:reducer :count) nil)
+                   (:first head)
+                   (:rest tail)
+                   (:next (seq-value tail))))))
+
 (defun sequence-node (first-function next-function &optional remaining)
   ;; FIRST may view a live array. Retain the successor once reached, including
   ;; the empty tail, so traversals sharing a seq also share its realization.
@@ -378,9 +389,8 @@
                      (:count remaining)
                      (:first (funcall first-function))
                      ((:rest :next)
-                      ;; CONS can supply an unforced tail. Cache that raw tail
-                      ;; even if the subsequent SEQ-VALUE fails, and retry
-                      ;; the conversion on every NEXT.
+                      ;; Keep the raw tail even if its SEQ-VALUE fails.
+                      ;; Retry the conversion on every NEXT.
                       (when next-function
                         (setf next (funcall next-function) next-function nil))
                       (if (eq request :next) (seq-value next) next)))))))
@@ -1045,7 +1055,7 @@
   (cond ((or (null value) (kindp value :list))
          (%collection :list (list-link item (and value (seq-value value)) (1+ (value-count value)))
                       (value-meta value)))
-        ((kindp value :seq) (sequence-node (lambda () item) (lambda () value)))
+        ((kindp value :seq) (sequence-cons item value))
         ((kindp value :set)
          (when (and (sorted-collection-p value) (not (ordered-collection-p value))) (check-sorted-key item))
          (let* ((old (collection-storage value)) (key (storage-object item))
@@ -1334,7 +1344,7 @@
 (defun cons-value (head tail)
   (if (null tail) (%collection :list (list head))
       (let ((seq (if (or (kindp tail :seq) (kindp tail :list)) tail (seq-value tail))))
-        (sequence-node (lambda () head) (lambda () seq)))))
+        (sequence-cons head seq))))
 
 (defun apply-values (function &rest arguments)
   (let* ((prefix (butlast arguments)) (seq (car (last arguments)))
@@ -1444,27 +1454,32 @@
                   (lambda ,parameters (,invoke (var-value callable) ,@parameters)))
                  (t (lambda ,parameters (invoke-other-value callable (list ,@parameters)))))))))
 
+(define-callback-selector unary-callable invoke-value-1 x)
 (define-callback-selector binary-callable invoke-value-2 a b)
 (define-callback-selector ternary-callable invoke-value-3 a b c)
 
 (defmacro defcore-forward (name (minimum maximum) first &rest more)
   ;; Each worker receives the original operands in order. A single worker
   ;; can serve an entire interval, including optional and variadic entries.
+  ;; For an unbounded interval FIRST handles the public entry and overflow,
+  ;; with optional exact workers starting at MINIMUM.
   (let* ((args (gensym "ARGS"))
          (fixed (and maximum (= minimum maximum)))
          (parameters (loop repeat minimum collect (gensym "ARG")))
-         (workers (if more (cons first more)
-                      (when maximum (make-list (1+ (- maximum minimum)) :initial-element first)))))
-    (when (and more (or (not maximum) (/= (length workers) (1+ (- maximum minimum)))))
+         (workers (cond ((null maximum) more)
+                        (more (cons first more))
+                        (t (make-list (1+ (- maximum minimum)) :initial-element first)))))
+    (when (and more maximum (/= (length workers) (1+ (- maximum minimum))))
       (error "Wrong number of positional workers for ~A" name))
     `(register-core-workers
       ,name
       (lambda (&rest ,args)
         ,(cond (fixed `(with-fixed-core-arguments (,name ,args) ,parameters (,first ,@parameters)))
-               (more `(case (length ,args)
-                        ,@(loop for worker in workers for n from minimum
-                                collect `(,n (apply #',worker ,args)))
-                        (otherwise (core-arity-error ,name ,args))))
+               ((and maximum more)
+                `(case (length ,args)
+                   ,@(loop for worker in workers for n from minimum
+                           collect `(,n (apply #',worker ,args)))
+                   (otherwise (core-arity-error ,name ,args))))
                (t `(if (<= ,minimum (length ,args) ,@(when maximum (list maximum)))
                        (apply #',first ,args)
                        (core-arity-error ,name ,args)))))
@@ -1477,7 +1492,7 @@
       (setf v (if supplied (lookup-three v (seq-first s) sentinel) (lookup-two v (seq-first s))))
       (when (eq v sentinel) (return default))
       finally (return v))))
-(defcore-forward "assoc" (3 nil) value-assoc)
+(defcore-forward "assoc" (3 nil) value-assoc assoc-pair)
 (defcore "contains?" (2 2) (v k)
   (setf v (array-elements v))
   (unless (or (null v) (vectorp v) (unit-string-p v) (map-value-p v) (kindp v :set) (kindp v :vector)
@@ -1488,6 +1503,7 @@
   (clj-bool (nth-value 1 (value-lookup v k))))
 (defcore "conj" (0 nil) (&optional (v (vector-value nil)) &rest items)
   (reduce #'conj-one items :initial-value v))
+(register-core-workers "conj" (core-function "conj") nil nil '(nil nil conj-one))
 (defcore-forward "count" (1 1) value-count)
 (defcore-forward "seq" (1 1) seq-value)
 (defcore "seq?" (1 1) (v) (clj-bool (or (kindp v :list) (kindp v :seq))))
@@ -1536,6 +1552,26 @@
 (defcore-forward "first" (1 1) clj-first)
 (defcore-forward "rest" (1 1) clj-rest)
 (defcore-forward "next" (1 1) clj-next)
+
+(defun mapped-sequence (f input)
+  ;; Select a positional entry once, but read held Vars at each invocation.
+  ;; Each result position uses normal lazy memoization. A failure before
+  ;; returning SEQUENCE-CONS leaves this position pending with its input.
+  (let ((step (unary-callable f)))
+    (labels ((walk (source)
+               (lazy-sequence
+                (lambda ()
+                  (let ((s (seq-value source)))
+                    (when (truthy-p s)
+                      ;; SEQ can return another deferred seq. FIRST and REST
+                      ;; must then project it independently, in that order.
+                      (let* ((state (and (kindp s :seq) (collection-storage s)))
+                             (concrete (functionp state))
+                             (x (if concrete (funcall state :first) (clj-first s)))
+                             (tail (if concrete (funcall state :rest) (clj-rest s))))
+                        (sequence-cons (funcall step x) (walk tail)))))))))
+      (walk input))))
+
 (defcore-forward "nth" (2 3) checked-nth)
 (defcore-forward "apply" (2 nil) apply-values)
 (defcore "list*" (1 nil) (&rest xs)
@@ -1586,24 +1622,29 @@
         (:list (with-value-meta *empty-list* meta))
         (:seq *empty-list*)))))
 
-(defun without-keys (v keys kind)
-  (when (and keys v)
+(defun without-key (v k kind)
+  (when v
     (unless (kindp v kind) (raise-clj :type "Expected a ~A" kind))
-    (dolist (k keys)
-      (let* ((data (collection-storage v))
-             (new (if (simple-vector-p data)
-                      (let ((i (array-map-index data k)))
-                        (if i (concatenate 'vector (subseq data 0 i) (subseq data (+ i 2))) data))
-                      (with-tree-order v (fset2:less data (storage-object k))))))
-        (unless (eq data new) (setf v (map-or-set-with-storage v kind new (value-meta v)))))))
-  v)
+    (let* ((data (collection-storage v))
+           (new (if (simple-vector-p data)
+                    (let ((i (array-map-index data k)))
+                      (if i (concatenate 'vector (subseq data 0 i) (subseq data (+ i 2))) data))
+                    (with-tree-order v (fset2:less data (storage-object k))))))
+      (if (eq data new) v (map-or-set-with-storage v kind new (value-meta v))))))
+
+(defun without-keys (v keys kind)
+  (dolist (k keys v) (setf v (without-key v k kind))))
 
 (defun dissoc-key (value key)
-  (if (record-value-p value) (record-dissoc value key) (without-keys value (list key) :map)))
+  (if (record-value-p value) (record-dissoc value key) (without-key value key :map)))
+
+(defun disj-key (value key) (without-key value key :set))
 
 (defcore "dissoc" (1 nil) (v &rest keys)
   (if (record-value-p v) (reduce #'dissoc-key keys :initial-value v) (without-keys v keys :map)))
 (defcore "disj" (1 nil) (v &rest keys) (without-keys v keys :set))
+(register-core-workers "dissoc" (core-function "dissoc") nil nil '(nil nil dissoc-key))
+(register-core-workers "disj" (core-function "disj") nil nil '(nil nil disj-key))
 
 (defun entry-part (entry i)
   (unless (map-entry-p entry) (raise-clj :type "Expected a map entry"))

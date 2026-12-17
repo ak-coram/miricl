@@ -186,7 +186,10 @@
       outer (reify clojure.lang.Seqable
               (seq [_] (lazy-seq inner)))]
   (assert (= [4 8] (reduce conj [] (lazy-seq outer))))
-  (assert (= 2 @calls)))
+  (assert (= 2 @calls))
+  ;; MAP must project FIRST and REST independently before calling its mapper.
+  (reset! calls 0)
+  (assert (= [[4 2] [8 2]] (reduce conj [] (map (fn [x] [x @calls]) outer)))))
 
 (let [events (atom [])
       xs (reify clojure.lang.Seqable

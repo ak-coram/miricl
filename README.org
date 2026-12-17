@@ -400,6 +400,10 @@ for a JavaScript host.
 
 Use =(js:global)= for =globalThis= or pass a name to look up a global.
 =js:property= reads a field or array index and works with =setf=.
+Use =(js:define-data-property object key value)= to define an own property
+without calling an inherited setter. The property is writable, enumerable
+and configurable. The function returns =object= and signals
+=js:javascript-error= if JavaScript refuses the definition.
 =js:new= calls a constructor. =js:invoke= calls a method with its object
 as ~this~. For a function you already have, use =(js:call fn arg)= or
 =(js:call-with-this fn receiver arg)=.

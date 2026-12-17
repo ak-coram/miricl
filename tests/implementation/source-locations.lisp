@@ -131,9 +131,11 @@
 ;;; lexical
 (defun discount ()
   (declare (optimize (debug 0)))
-  (lambda (price)
-    (declare (optimize (debug 1)))
-    (1+ (+ price 5))))
+  ;; The discarded closure can share code with the surviving one.
+  ;; Only the surviving closure owns a source map.
+  (if nil
+      (lambda (unused) (declare (optimize (debug 1))) (1+ (+ unused 5)))
+      (lambda (price) (declare (optimize (debug 1))) (1+ (+ price 5)))))
 (defparameter *discount* (discount))
 
 ;;; lexical-error

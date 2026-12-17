@@ -1360,12 +1360,13 @@
                (lower-loop-call callable arguments #'ordinary))
               (t (ordinary)))))))
 
-(defun lower-storage-reduce (form args environment tail)
-  (check-arity form args 4)
-  (destructuring-bind (f init coll fallback) args
+(defun lower-storage-call (form args environment tail mapping)
+  (check-arity form args (if mapping 3 4))
+  (let ((f (first args)) (init (unless mapping (second args)))
+        (coll (if mapping (second args) (third args))) (fallback (car (last args))))
     (flet ((original-call-p (name)
              (multiple-value-bind (slot index direct worker canonical)
-                 (named-call-target name environment 1)
+                 (named-call-target name environment (if (equal name "cons") 2 1))
                (declare (ignore index direct worker))
                (and slot (eq slot canonical)
                     (eq slot (existing-symbol-key (qualified-name "clojure.core" name)))
@@ -1378,24 +1379,34 @@
                  (or (form-meta node)
                      (and (consp (form-value node)) (not (eq (form-kind node) :literal))
                           (some #'annotated-p (form-value node)))))
-               (source-loop () (lower-expression fallback environment tail)))
-        ;; The private form takes lexical operands so either branch uses the
-        ;; same already evaluated arguments. The ordinary loop keeps its sites.
-        (dolist (operand (list f init coll))
+               (source-body () (lower-expression fallback environment tail)))
+        ;; Both paths use the same already evaluated lexical arguments.
+        ;; Keep the source body and its sites when its calls can change.
+        (dolist (operand (butlast args))
           (unless (and (eq (form-kind operand) :symbol)
                        (lexical-binding (form-value operand) environment))
-            (compile-error-at operand "Storage reduction requires a local binding")))
+            (compile-error-at operand "Storage operation requires a local binding")))
         (if (and *direct-linking* (not *debug-region*) (not *expand-hook*)
                  (not (some #'annotated-p args))
-                 (bootstrap-macro-p "loop" "loop*") (bootstrap-macro-p "let" "let*")
-                 (every #'original-call-p '("seq" "first" "reduced?" "deref" "next")))
-            (let* ((receiver (lower-expression coll environment nil))
-                   (storage (named-hir 'reducible-storage receiver)))
-              (miriclj.hir::conditional storage
-                (lambda () (named-hir 'reduce-storage (lower-expression f environment nil)
-                                      (lower-expression init environment nil) receiver storage))
-                #'source-loop))
-            (source-loop))))))
+                 (bootstrap-macro-p "let" "let*")
+                 (if mapping
+                     ;; The packaged source owns the lazy-seq and when-let
+                     ;; macros. Interactive redefinitions retain their body.
+                     (and *building-core-library* (equal *current-namespace* "clojure.core")
+                          (bootstrap-macro-p "fn" "fn*")
+                          (every #'original-call-p '("seq" "first" "rest" "cons")))
+                     (and (bootstrap-macro-p "loop" "loop*")
+                          (every #'original-call-p '("seq" "first" "reduced?" "deref" "next")))))
+            (if mapping
+                (named-hir 'mapped-sequence (lower-expression f environment nil)
+                           (lower-expression coll environment nil))
+                (let* ((receiver (lower-expression coll environment nil))
+                       (storage (named-hir 'reducible-storage receiver)))
+                  (miriclj.hir::conditional storage
+                    (lambda () (named-hir 'reduce-storage (lower-expression f environment nil)
+                                          (lower-expression init environment nil) receiver storage))
+                    #'source-body)))
+            (source-body))))))
 
 (defun lower-test (value)
   ;; A HIR branch already treats NIL as false. Normalize the other two
@@ -1454,7 +1465,8 @@
       ((equal op "miriclj.internal/reify") (lower-reify form args environment))
       ((equal op "miriclj.internal/extend-type") (lower-extend-type form args environment))
       ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
-      ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-reduce form args environment tail))
+      ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-call form args environment tail nil))
+      ((equal op "miriclj.internal/mapped-sequence-or") (lower-storage-call form args environment tail t))
       ((equal op "var") (check-arity form args 1) (lower-var-object (first args) t))
       ((equal op "miriclj.internal/ns") (lower-ns form args))
       ((equal op "throw")
