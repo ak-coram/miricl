@@ -176,6 +176,13 @@
 (defmacro with-out-str [& body]
   `(miriclj.internal/capture-output (fn [] ~@body)))
 
+(defmacro time [expr]
+  `(let [start# (miriclj.internal/clock-millis)
+         result# ~expr
+         elapsed# (- (miriclj.internal/clock-millis) start#)]
+     (prn (str "Elapsed time: " elapsed# " msecs"))
+     result#))
+
 (defmacro with-open [bindings & body]
   (if (vector? bindings)
     (if (seq bindings)

@@ -16,8 +16,8 @@
                       (ignore-errors (miricl-debugger:complete-diagnostic report condition))))))))
 
 (defun exception-name (condition)
-  (let ((type (miriclj::builtin-class-entry (miriclj::language-class condition))))
-    (or (second type) (first type) (princ-to-string (type-of condition)))))
+  (or (miriclj::language-class-name (miriclj::language-class condition))
+      (princ-to-string (type-of condition))))
 
 (defun root-cause (condition)
   (loop repeat 32

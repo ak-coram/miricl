@@ -1,4 +1,4 @@
-// Run the development HTML from the READMEs, including automatic startup
+// Run the documented browser examples, including automatic startup
 // after reload. Only the test port numbers differ from the examples.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -12,21 +12,40 @@ import {connect as connectNrepl} from '../miriclj/tests/nrepl/wire.mjs';
 const [name, images = '.', runtime = 'node', site = 'build/miriclj/site'] = process.argv.slice(2);
 assert.ok(['miricl', 'miriclj'].includes(name));
 const clojure = name === 'miriclj';
-const source = await fs.readFile(clojure ? 'miriclj/README.org' : 'README.org', 'utf8');
-const blocks = [...source.matchAll(/^#\+begin_src html\n([\s\S]*?)^#\+end_src/gmu)].map(m => m[1]);
-const startup = blocks.find(block => block.includes(clojure ? 'id="nrepl"' : 'id="swank"'));
-assert.ok(startup);
-const base = blocks.find(block => block.includes('loadMiricl("./miricl.wasm"'));
-let html = clojure ? startup : base.replace(/<script type="module">[\s\S]*?<\/script>/u, startup);
+async function example(file, language, marker) {
+  const source = await fs.readFile(file, 'utf8');
+  for (const [, type, block] of source.matchAll(/^#\+begin_src (\w+)\n([\s\S]*?)^#\+end_src/gmu))
+    if (type === language && block.includes(marker)) return block;
+  assert.fail(`Missing ${language} example containing ${marker} in ${file}`);
+}
+
 const offset = testPorts.tcp - 4005;
 const ports = clojure ? {nrepl: 7888} : {swank: 4010, slynk: 4011};
-if (offset) {
-  html = html.replace('{dev}', '{dev: dev && {url:"ws://127.0.0.1:' + testPorts.websocket + '/repl"}}');
-  for (const [server, port] of Object.entries(ports)) {
-    html = html.replace(':port ' + port, ':port ' + (port + offset));
-    ports[server] += offset;
+function testPort(source, server) {
+  const port = ports[server];
+  assert.ok(source.includes(':port ' + port), `Expected ${server} port ${port}`);
+  ports[server] += offset;
+  return source.replace(':port ' + port, ':port ' + ports[server]);
+}
+let html;
+const forms = {};
+if (clojure) {
+  html = testPort(await example('miriclj/README.org', 'html', 'id="nrepl"'), 'nrepl');
+} else {
+  const base = await example('README.org', 'html', 'loadMiricl("./miricl.wasm", {dev})');
+  const startup = await example('editor.org', 'html', '/editor.lisp');
+  html = base.replace(/<script type="module">[\s\S]*?<\/script>/u, startup);
+  // The guide gives one load/create-server pair per editor, separated by a blank line.
+  const lisp = await example('editor.org', 'lisp', '(swank:create-server');
+  const pairs = lisp.trim().split(/\n\s*\n/u);
+  for (const server of Object.keys(ports)) {
+    const pair = pairs.find(block => block.includes(`(${server}:create-server`));
+    assert.ok(pair, `Missing ${server} startup forms in editor.org`);
+    forms[server] = testPort(pair, server);
   }
 }
+if (offset)
+  html = html.replace('{dev}', '{dev: dev && {url:"ws://127.0.0.1:' + testPorts.websocket + '/repl"}}');
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-readme-'));
 let host, browser;
 
@@ -70,19 +89,24 @@ try {
   assert.equal(await ordinary.evaluate('!!document.querySelector("[data-miricl-status]")'), false);
   for (const server of Object.keys(ports)) await check(server, false);
   await ordinary.close();
-  for (const query of clojure ? ['?dev'] : ['?dev', '?dev&swank', '?dev&slynk', '?dev&swank&slynk']) {
-    const page = await browser.open(url + query);
-    for (let i = 0; i < (clojure || query.includes('&swank&slynk') ? 2 : 1); ++i) {
+  const all = Object.keys(ports);
+  for (const enabled of clojure ? [all] : [[], ['swank'], ['slynk'], all]) {
+    if (!clojure) {
+      const startup = enabled.map(server => forms[server]);
+      await fs.writeFile(path.join(directory, 'editor.lisp'), startup.join('\n') + '\n');
+    }
+    const page = await browser.open(url + '?dev');
+    for (let i = 0; i < (enabled === all ? 2 : 1); ++i) {
       if (i) await page.reload();
       await page.wait('document.querySelector("[data-miricl-status]")?.dataset.miriclStatus === "live"');
       if (clojure) await page.wait('document.querySelector("button")?.disabled === false');
-      for (const server of Object.keys(ports)) await check(server, clojure || query.includes(server));
+      for (const server of Object.keys(ports)) await check(server, enabled.includes(server));
       if (clojure) await page.wait('document.querySelector("h1").textContent === "Hello, Ada!"');
     }
     await page.close();
   }
   assert.deepEqual(browser.errors, []);
-  console.log(name, runtime, 'README development HTML, editor startup and reload passed.');
+  console.log(name, runtime, 'Documented development HTML, editor startup and reload passed.');
 } catch (error) {
   console.error(host?.output.slice(-1024), host?.diagnostics.slice(-1024), browser?.errors);
   throw error;

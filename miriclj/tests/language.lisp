@@ -489,4 +489,16 @@
     (reject "(format \"%2$d\" 7)")
     (check "(let [s (with-out-str (print \"a\") (print (with-out-str (print \"b\"))))]
               (= s \"ab\"))" "true")
+    (check "(let [calls (atom 0) answer (atom nil)
+                  text (with-out-str
+                         (reset! answer (time (swap! calls inc))))]
+              [@calls @answer
+               (clojure.string/starts-with? text \"\\\"Elapsed time: \")
+               (clojure.string/ends-with? text \" msecs\\\"\\n\")])"
+           "[1 1 true true]")
+    (check "(with-out-str
+              (try (clojure.core/time (throw err))
+                   (catch Exception e (print (identical? err e)))))" "\"true\"")
+    (reject "(time)")
+    (reject "(time 1 2)")
     :language-passed))
