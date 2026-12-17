@@ -89,8 +89,8 @@ jobs:
       MIRICL_STATISTICS_JOB: runtime
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout ASDF
-        run: git submodule update --init --depth 1 -- vendor/asdf
+      - name: Checkout ASDF and Quicklisp
+        run: git submodule update --init --depth 1 -- vendor/asdf vendor/quicklisp-client
       - uses: ./.github/actions/setup-miricl
         with:
           lisp: 'true'
@@ -241,6 +241,8 @@ jobs:
         run: node tests/compiler-decisions.mjs miricl.wasm
       - name: Check Node and WASI implementation behavior
         run: node tests/implementation.mjs miricl.wasm miricl-repl.wasm
+      - name: Check Quicklisp installation and offline reuse
+        run: node tests/quicklisp.mjs
       - uses: actions/upload-artifact@v7
         if: always()
         with:

@@ -35,12 +35,12 @@ build-miriclj-wasi:
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script miriclj/build-wasi.lisp {{ quote(wasi_repl) }}
 
 miriclj-wasi:
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y build/miriclj/miriclj-repl.wasm
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y build/miriclj/miriclj-repl.wasm
 
 # Serve the worksheet and relay Clojure terminal and TCP input to its browser VM.
 miriclj-dev:
     @echo 'Open http://127.0.0.1:8000/index.html?dev to connect the Clojure worksheet.'
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y --dir build/miriclj/site::. build/miriclj/miriclj-repl.wasm --dev-server --repl-bridge
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y --dir build/miriclj/site::. build/miriclj/miriclj-repl.wasm --dev-server --repl-bridge
 
 test-miriclj:
     {{ quote(node) }} miriclj/tests/run.mjs
@@ -210,16 +210,16 @@ test-implementation-wasi:
 repl: build
     {{ quote(node) }} scripts/repl.mjs {{ quote(interpreter) }}
 
-# Start the local WASI terminal REPL without network access.
+# Start the WASI terminal with the working directory mounted read-write.
 repl-wasi: build
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y {{ quote(wasi_repl) }}
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y --dir .::. {{ quote(wasi_repl) }}
 
 # Connect the terminal to an interpreter in a webapp, without HTTP or TCP REPL.
 browser-repl: build
     {{ quote(node) }} scripts/repl.mjs {{ quote(wasi_repl) }} --browser-repl
 
 browser-repl-wasi: build
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y {{ quote(wasi_repl) }} --browser-repl
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y {{ quote(wasi_repl) }} --browser-repl
 
 # Relay a TCP REPL to an interpreter inside a webapp (Node's built-in sockets).
 repl-bridge: build
@@ -227,7 +227,7 @@ repl-bridge: build
 
 # The same relay using WASI 0.3 sockets, with no Node dependency.
 repl-bridge-wasi: build
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y {{ quote(wasi_repl) }} --repl-bridge
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y {{ quote(wasi_repl) }} --repl-bridge
 
 # Connect the terminal and serve a local webapp at http://127.0.0.1:8000/.
 dev-server directory='.' : build
@@ -235,14 +235,14 @@ dev-server directory='.' : build
 
 # Serve a directory with WASI 0.3 filesystem and socket capabilities.
 dev-server-wasi directory='.' : build
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y --dir {{ quote(directory + '::.') }} {{ quote(wasi_repl) }} --dev-server
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y --dir {{ quote(directory + '::.') }} {{ quote(wasi_repl) }} --dev-server
 
 # Serve local files and enable the TCP REPL listener together.
 dev-server-repl-bridge directory='.' : build
     {{ quote(node) }} scripts/repl.mjs {{ quote(wasi_repl) }} --dev-server --repl-bridge --directory={{ quote(directory) }}
 
 dev-server-repl-bridge-wasi directory='.' : build
-    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S inherit-network=y --dir {{ quote(directory + '::.') }} {{ quote(wasi_repl) }} --dev-server --repl-bridge
+    {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y --dir {{ quote(directory + '::.') }} {{ quote(wasi_repl) }} --dev-server --repl-bridge
 
 # Start the Common Lisp host REPL backed by Wasmtime.
 repl-host:
@@ -266,9 +266,9 @@ test-ansi-runner: build
 ansi-init:
     git submodule update --init tests/ansi-test
 
-# Initialize the pinned upstream ASDF/UIOP sources.
+# Initialize the pinned ASDF/UIOP and Quicklisp client sources.
 asdf-init:
-    git submodule update --init vendor/asdf
+    git submodule update --init vendor/asdf vendor/quicklisp-client
 
 # Probe ACL2 bootstrap in the guest; port mode uses the MIRICL host adaptations.
 # Requires vendor/acl2 to be present locally.

@@ -95,3 +95,10 @@
                (when (zerop (%call 8 (cdr entry) 1)) (%fail "Loopback write timed out.")))
           (miricl::%%loopback 7 (cdr entry) nil 0 0 nil)))))
   t)
+
+(defun https-get (url file)
+  "Download an HTTPS response to FILE. Signal FILE-ERROR on failure."
+  (check-type url string)
+  (when (wild-pathname-p file) (error 'file-error :pathname file))
+  (miricl::%%filesystem 8 (miricl::%source-path file) url)
+  (probe-file file))

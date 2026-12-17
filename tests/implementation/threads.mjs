@@ -421,7 +421,7 @@ console.log('PASS host exceptions terminate the worker and wake joiners');
 vm.close();
 
 if (process.argv[3]) {
-  const command = ['run', '-W', 'stack-switching=y', '-S', 'p3=y', process.argv[3]];
+  const command = ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', process.argv[3]];
   const session = threadCases.map(([name, source]) =>
     `(assert ${source} () ${JSON.stringify(name)})`).join('\n') + '\n(format t "GREEN-THREADS-PASSED~%")\n:quit\n';
   const wasi = spawnSync(process.env.WASMTIME ?? 'wasmtime',

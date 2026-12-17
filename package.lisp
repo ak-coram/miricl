@@ -63,7 +63,7 @@
 (defpackage #:miricl-net
   (:use #:cl)
   (:export #:listen-loopback #:local-port #:accept #:read-octets #:write-octets
-           #:ready-p #:close-socket #:socket-error))
+           #:ready-p #:close-socket #:socket-error #:https-get))
 
 (defpackage #:miricl-bundle
   (:use #:cl)

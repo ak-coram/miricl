@@ -32,7 +32,7 @@ const input = [
 ].join('\n');
 async function runTerminal(stdin, text) {
   const child = spawn(process.env.WASMTIME || 'wasmtime',
-    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', image],
+    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', image],
     {stdio: [stdin, 'pipe', 'inherit'], timeout: 180000});
   const closed = once(child, 'close');
   let output = '';

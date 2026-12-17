@@ -163,3 +163,6 @@
 [submodule "miriclj/benchmarks/test.benchmark"]
 	path = miriclj/benchmarks/test.benchmark
 	url = https://github.com/clojure/test.benchmark.git
+[submodule "vendor/quicklisp-client"]
+	path = vendor/quicklisp-client
+	url = https://github.com/quicklisp/quicklisp-client

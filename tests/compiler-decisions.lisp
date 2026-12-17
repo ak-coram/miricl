@@ -109,19 +109,28 @@
                        (increment value))))))
   (assert (= (funcall inline 41) (funcall retained 41) 42)))
 
-;; Both small inputs must take an out-of-line call under NOTINLINE. Check
-;; the decision at the loop rewrite, after selecting the fixed binary entry.
+;; The uninterrupted recurrence can use a packed loop with ordinary fallback
+;; calls. A callback keeps the scalar loop rewrite observable. NOTINLINE
+;; must veto arithmetic expansion in either case.
 (dolist (policy '(inline notinline))
-  (miricl-compiler:with-compilation-statistics (statistics)
-    (let ((worker (miricl-compiler:compile-native
-                    `(lambda (n seed)
-                       (declare (,policy +))
-                       (do ((i 0 (1+ i)) (a seed b) (b 1 (logand #xffff (+ a b))))
-                           ((= i n) a))))))
-      (assert (= (funcall worker 5 7) 26))
-      (assert (eq (eq policy 'notinline)
-                  (null (assoc :optimization/loop-arithmetic
-                               (miricl-compiler:compilation-statistics-report statistics))))))))
+  (dolist (callback '(nil t))
+    (miricl-compiler:with-compilation-statistics (statistics)
+      (let* ((worker (miricl-compiler:compile-native
+                       `(lambda (n seed ,@(when callback '(visit)))
+                          (declare (,policy +))
+                          (do ((i 0 (1+ i)) (a seed b) (b 1 (logand #xffff (+ a b))))
+                              ((= i n) a)
+                            ,@(when callback '((funcall visit a)))))))
+             (rewrite (assoc :optimization/loop-arithmetic
+                             (miricl-compiler:compilation-statistics-report statistics)))
+             (visits nil))
+        (assert (= (if callback
+                       (funcall worker 5 7 (lambda (a) (push a visits)))
+                       (funcall worker 5 7))
+                   26))
+        (when callback (assert (equal (reverse visits) '(7 1 8 9 17))))
+        (cond ((eq policy 'notinline) (assert (null rewrite)))
+              (callback (assert rewrite)))))))
 
 ;; An argument that exits the caller's contour prevents the call from reaching
 ;; its continuation, independently of whether expansion would be allowed.

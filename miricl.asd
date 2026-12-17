@@ -173,6 +173,7 @@
                (:file "scripts/repl-http")
                (:file "scripts/repl-console")
                (:file "scripts/repl-bridge")
+               (:file "scripts/repl-https")
                (:file "scripts/repl-host-filesystem")
                (:file "scripts/repl-terminal")
                (:file "scripts/repl-command")

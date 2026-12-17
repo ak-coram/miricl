@@ -1,0 +1,5 @@
+(ensure-directories-exist "writes/sample")
+(with-open-file (out "writes/sample" :direction :output) (write-string "saved" out))
+(rename-file "writes/sample" "result")
+(open "writes/empty" :direction :probe :if-does-not-exist :create)
+(delete-file "writes/empty")

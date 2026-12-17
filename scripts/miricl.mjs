@@ -3048,15 +3048,20 @@ if (imageBase && this.vm["core-object-type"]) {
   this.#nameRecords = nameRecords;
 }
 this.vm.initialize(n ? 1 : 0);bindProjectionAuthority(this.vm);bindScalarOwners(this.vm);bindArityDescriptors(this.vm);bindNativeLocations(this,o);const d=n?le(this.vm,new Uint8Array(n),o,nameRecords):[];if(this.vm["native-services"]){this.nativeModules=new WeakMap;const m=new WebAssembly.Instance(X,{host:{service:S((l,g,x)=>{const A=this.vm["javascript-depth"].value;this.vm["javascript-depth"].value=A+1;try{const T=cachedNativeModule(this,o,l);const y=this.vm["native-code-entry"](l),I=y<0?"entry":`entry${y}`;if(T.entries&&(!Number.isInteger(y)||y<0||y>=T.entries.functions.length))throw new Error(`Invalid native entry metadata: requested entry ${y} is outside the table.`);const f=T.entries?T.entries.functions[y]:T.instance.exports[I];if(typeof f!="function")throw new Error(`Missing native entry ${I}.`);let h=this.vm["core-native-function"](f,g,x,T.length,T.code);if(T.entries){const c=T.entries.direct[y];if(c)h=attachRoot(this.vm,h,c.entry,c.arity,c.usage,c.certified);return attachScalarRoot(this.vm,h,T,I)}for(let c=0;c<=16;c++){const p=`direct-${I}-${c}`,u=T.instance.exports[p];if(u){h=attachRoot(this.vm,h,u,c,T.instance.exports[`argument-usage-${I}`]?.value,T.proofs?.named.has(p));break}}return attachScalarRoot(this.vm,h,T,I)}catch(E){if(E instanceof WebAssembly.Exception)throw E;if(this.javascript)return this.vm["native-module-error"](this.javascript.makeText(String(E.message).slice(0,1024)));throw E}finally{this.vm["javascript-depth"].value=A}},"service")}});this.vm["native-services"].set(0,m.exports.service)}if(i!==void 0&&typeof i!="function")throw new TypeError("onDebugger must be a function.");const k=i?{miriclDebugger:{stop:S((m,l)=>this.debugStopped(m,l),"stop"),close:S(m=>this.debugClosed(m),"close")}}:{};this.vm["javascript-services"]&&(this.javascript=new se(this,{...e,...k,miriclCore:{saveImage:S(m=>{try{return this.mountFile(m,this.saveImage()),""}catch(l){return l.message}},"saveImage")}}));for(const{table:m,entries:l}of d)this.javascript.weakHashTables.restore(m,l);if(this.vm["thread-services"]&&typeof WebAssembly.Suspending=="function"&&(this.threads=new ee(this)),i&&this.threads&&this.vm["debugger-connected"]&&(this.vm["debugger-connected"].value=1),this.vm["seed-random"]){const m=globalThis.crypto.getRandomValues(new Uint32Array(4));this.vm["seed-random"](...m)}}static async decompress(t){const e=ArrayBuffer.isView(t)?new Uint8Array(t.buffer,t.byteOffset,t.byteLength):new Uint8Array(t);return e[0]!==31||e[1]!==139?e:new Uint8Array(await new Response(new Blob([e]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer())}static async instantiate(t,e){const s=Object.prototype.toString.call(t)==="[object WebAssembly.Module]",r=s?WebAssembly.Module.customSections(t,"miricl.core"):[];if(r.length>1)throw new Error("Duplicate Miricl image sections.");const{base:i,payload:n}=s?{base:t,payload:r[0]}:ie(await Miricl.decompress(t)),o=await WebAssembly.instantiate(i),a=new Miricl(o.instance??o,e,n,s?undefined:i);
+if (a.vm['filesystem-services'] && a.threads) a.downloads = await a.openFilesystem(true, 1);
 if(e?.dev)try{await a.connectDevelopment(e.dev)}catch(error){a.close();throw error}
-if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}async connectDevelopment(options = true) {
+if(n)try{const{output:d}=a.vm["core-restart"]?a.threads?await a.threads.evaluate("",{},!0):a.evaluate("",{},!0):await a.evaluateAsync("(miricl-core::%restart-image)",{eof:!0});d&&a.onOutput?.(d)}catch(d){throw a.close(),d}return a}
+async openFilesystem(url, slot) {
+  const {DevFilesystem} = await import('./dev-filesystem.mjs');
+  return new DevFilesystem(this, url, slot);
+}
+async connectDevelopment(options = true) {
   if (this.dev && !this.dev.closed) throw new Error("Development REPL already connected.");
   const {DevRepl} = await import('./dev-repl.mjs');
   let filesystem;
   try {
     if (options === true || options.filesystem !== false) {
-      const {DevFilesystem} = await import('./dev-filesystem.mjs');
-      filesystem = new DevFilesystem(this, options.filesystem ?? true);
+      filesystem = await this.openFilesystem(options.filesystem ?? true);
     }
     this.dev = new DevRepl(this, options);
     this.dev.filesystem = filesystem;
@@ -3188,7 +3193,7 @@ saveImage(){if(!this.imageBase)throw new Error("Saving a Miricl image requires t
       if (!i.indices.has(frameId)) throw new Error("Choose an inspectable frame for restart arguments.");
       selected = " " + i.indices.get(frameId);
     }
-    const n=i.reply,o=`"${r.replace(/["\\]/g,"\\$&")}"`,a=new Promise((d,k)=>{i.pending={resolve:d,reject:k,op:e}});i.reply=null;try{n(`(:${e} ${s} ${o}${selected})`),this.threads.schedule()}catch(d){i.pending.reject(d)}return a}close(){for(const t of this.debugSessions.values())t.pending?.reject(new Error("The interpreter was closed."));this.debugSessions.clear(),this.dev?.close(),this.threads?.close()}evaluateAsync(t,e){return this.threads?this.threads.evaluate(t,e):Promise.resolve(this.evaluate(t,e))}
+    const n=i.reply,o=`"${r.replace(/["\\]/g,"\\$&")}"`,a=new Promise((d,k)=>{i.pending={resolve:d,reject:k,op:e}});i.reply=null;try{n(`(:${e} ${s} ${o}${selected})`),this.threads.schedule()}catch(d){i.pending.reject(d)}return a}close(){for(const t of this.debugSessions.values())t.pending?.reject(new Error("The interpreter was closed."));this.debugSessions.clear(),this.dev?.close(),this.downloads?.close(),this.threads?.close()}evaluateAsync(t,e){return this.threads?this.threads.evaluate(t,e):Promise.resolve(this.evaluate(t,e))}
   evaluate(source, options = {}, restart = false) {
     if (this.javascript?.depth > 0) throw new Error("Use a Lisp callback to reenter an active interpreter.");
     if (this.threads?.main) throw new Error("An asynchronous evaluation is already running.");

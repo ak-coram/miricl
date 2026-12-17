@@ -8,6 +8,30 @@ import {execFileSync} from 'node:child_process';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const upstream = path.join(root, 'vendor/asdf');
 const patches = path.join(root, 'patches/asdf');
+const client = path.join(root, 'vendor/quicklisp-client');
+
+function quicklispSource(work) {
+  if (!fs.existsSync(path.join(client, '.git')))
+    throw new Error('Quicklisp client submodule is not initialized. Run just asdf-init.');
+  execFileSync('git', ['-C', client, 'diff', '--quiet', 'HEAD', '--']);
+  const directory = path.join(work, 'quicklisp');
+  fs.mkdirSync(directory);
+  const files = ['package', 'utils', 'config', 'deflate', 'minitar', 'cdb', 'dist', 'setup',
+    'client', 'dist-update', 'misc', 'local-projects'];
+  for (const file of files)
+    fs.copyFileSync(path.join(client, 'quicklisp', file + '.lisp'), path.join(directory, file + '.lisp'));
+  execFileSync('git', ['apply', '--whitespace=error-all', path.join(root, 'patches/quicklisp.patch')],
+    {cwd: work, stdio: 'inherit'});
+  const read = file => fs.readFileSync(file, 'utf8');
+  // Keep the copyright notices in the compact FASL as well as the source.
+  const notices = [read(path.join(client, 'LICENSE.txt')),
+    read(path.join(directory, 'deflate.lisp')).split('(cl:in-package')[0]].join('\n');
+  return [read(path.join(directory, 'package.lisp')),
+    read(path.join(root, 'compatibility/quicklisp-host.lisp'))
+      .replace('@CLIENT-NOTICES@', () => notices.replace(/["\\]/g, '\\$&')),
+    ...files.slice(1).map(file => read(path.join(directory, file + '.lisp'))),
+    read(path.join(root, 'compatibility/quicklisp.lisp'))].join('\n');
+}
 
 export function buildAsdf(output = path.join(root, 'build/asdf')) {
   if (!fs.existsSync(path.join(upstream, '.git')))
@@ -15,8 +39,9 @@ export function buildAsdf(output = path.join(root, 'build/asdf')) {
   output = path.resolve(output);
   // Never allow a destination inside the submodule, even through a symlink.
   const checkOutput = directory => {
-    if (directory === upstream || directory.startsWith(upstream + path.sep))
-      throw new Error('ASDF output must be outside vendor/asdf.');
+    for (const source of [upstream, client])
+      if (directory === source || directory.startsWith(source + path.sep))
+        throw new Error('ASDF output must be outside ' + path.relative(root, source) + '.');
   };
   checkOutput(output);
   let parent = output;
@@ -55,6 +80,7 @@ export function buildAsdf(output = path.join(root, 'build/asdf')) {
     fs.writeFileSync(path.join(work, 'miricl-build.json'),
       JSON.stringify({revision, patches: series}, null, 2) + '\n');
     // Publish only a complete, successfully patched source tree and library.
+    const quicklisp = quicklispSource(work);
     const source = path.join(output, 'source');
     fs.rmSync(source, {recursive: true, force: true});
     fs.renameSync(work, source);
@@ -63,7 +89,7 @@ export function buildAsdf(output = path.join(root, 'build/asdf')) {
     // UIOP's feature-dependent package imports and nickname installers.
     fs.writeFileSync(temporary,
       fs.readFileSync(path.join(root, 'compatibility/package-local-nicknames.lisp'), 'utf8') + '\n' +
-      fs.readFileSync(path.join(source, 'build/asdf.lisp'), 'utf8'));
+      fs.readFileSync(path.join(source, 'build/asdf.lisp'), 'utf8') + '\n' + quicklisp);
     fs.renameSync(temporary, path.join(output, 'asdf.lisp'));
     return path.join(output, 'asdf.lisp');
   } finally {

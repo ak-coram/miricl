@@ -142,8 +142,7 @@
         (return)))
     (local.set $previous (local.get $scan)) (local.set $scan (call $cdr (local.get $scan))) (br $next))))
 
-;; Deleted read-through files stay hidden in the overlay. A later local write
-;; takes precedence; no deletion or rename mutates the host source tree.
+;; Deleted read-through files stay hidden when the provider is read-only.
 (define-runtime-function $source-deleted-p (($path :nullable-object)) (i32)
   (:locals ($scan :nullable-object))
   #@(local.set $scan (global.get $source-deleted))
@@ -210,12 +209,39 @@
           (else (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $previous)) (call $cdr (local.get $scan)))))
         (return)))
     (local.set $previous (local.get $scan)) (local.set $scan (call $cdr (local.get $scan))) (br $next)))
-  #@(call $file-error (local.get $path)))
+  #@(if (ref.is_null (call $host-file (i32.const 8) (local.get $path)))
+    (then (call $file-error (local.get $path)))))
+
+;; A writable terminal accepts completed files. Other providers keep the
+;; private overlay, including a WASI instance without a matching preopen.
+(define-runtime-function $commit-file (($entry :nullable-object)) ()
+  (:locals ($path :nullable-object))
+  #@(local.set $path (call $car (local.get $entry)))
+  #@(if (ref.eq (local.get $entry) (call $local-source-file (local.get $path)))
+    (then
+      (if (i32.eqz (ref.is_null (call $host-file (i32.const 5) (local.get $path))))
+        (then (call $file-unlink (local.get $entry)))))))
 
 (define-runtime-function $filesystem-native (($mode i32) ($path :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($entry :nullable-object) ($date f64))
+  ;; Install the completed HTTPS response in the overlay only on success.
+  #@(if (i32.eq (local.get $mode) (i32.const 8))
+    (then
+      (if (i32.eqz (i32.and (call $stringp-native (local.get $path)) (call $stringp-native (local.get $value))))
+        (then (call $file-error (local.get $path))))
+      (local.set $entry (call $host-file (i32.const 4) (local.get $value)))
+      (if (ref.is_null (local.get $entry)) (then (call $file-error (local.get $value))))
+      (call $file-unlink (call $local-source-file (local.get $path)))
+      (struct.set $cons $car (ref.cast (ref $cons) (local.get $entry)) (local.get $path))
+      (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))
+      (call $commit-file (local.get $entry))
+      (return (local.get $path))))
   #@(if (i32.eq (local.get $mode) (i32.const 7))
-    (then (return (call $host-file (i32.const 3) (local.get $path)))))
+    (then
+      ;; Writable terminals already committed this output at close.
+      (if (ref.is_null (call $local-source-file (local.get $path)))
+        (then (return (ref.null eq))))
+      (return (call $host-file (i32.const 3) (local.get $path)))))
   #@(if (i32.eq (local.get $mode) (i32.const 6))
     (then
       (local.set $entry (call $local-source-file (local.get $path)))
@@ -241,7 +267,8 @@
         (then (return (call $bool (i32.eq (local.get $mode) (i32.const 4))))))
       (if (i32.eq (local.get $mode) (i32.const 4)) (then (return (ref.null eq))))
       (if (i32.eqz (ref.is_null (call $source-file (local.get $path)))) (then (call $file-error (local.get $path))))
-      (global.set $source-directories (call $cons (local.get $path) (global.get $source-directories)))
+      (if (ref.is_null (call $host-file (i32.const 7) (local.get $path)))
+        (then (global.set $source-directories (call $cons (local.get $path) (global.get $source-directories)))))
       (return (call $symbol (i32.const 1)))))
   #@(if (i32.eqz (local.get $mode)) (then (return (call $source-file (local.get $path)))))
   #@(local.set $entry (call $source-file (local.get $path)))
@@ -251,9 +278,14 @@
         (then (call $source-directory-delete (local.get $path)) (return (call $symbol (i32.const 1)))))
       (call $file-error (local.get $path))))
   #@(if (i32.eq (local.get $mode) (i32.const 1))
-    (then (call $file-unlink (local.get $entry)))
+    (then
+      (if (i32.eqz (ref.is_null (call $host-file (i32.const 6) (local.get $path))))
+        (then (call $file-unlink (local.get $entry)) (return (call $symbol (i32.const 1)))))
+      (call $file-unlink (local.get $entry)))
     (else
       (if (i32.eqz (ref.is_null (call $source-file (local.get $value)))) (then (call $file-error (local.get $value))))
+      (if (i32.eqz (ref.is_null (call $host-file (i32.const 9) (call $cons (local.get $path) (local.get $value)))))
+        (then (call $file-unlink (local.get $entry)) (return (call $symbol (i32.const 1)))))
       (call $file-unlink (local.get $entry))
       (struct.set $cons $car (ref.cast (ref $cons) (local.get $entry)) (local.get $value))
       (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))))
@@ -306,6 +338,7 @@
     :b #@(local.get $type)))
   #@(if (i32.and (i32.ne (i32.and (local.get $direction) (i32.const 2)) (i32.const 0)) (i32.eq (local.get $exists) (i32.const 3)))
     (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (struct.get $text-stream $length (call $file-buffer (local.get $entry))))))
+  #@(if (i32.eq (local.get $flags) (i32.const 4)) (then (call $commit-file (local.get $entry))))
   #@(if (i32.eqz (local.get $direction)) (then (struct.set $obj $c (ref.cast (ref $obj) (local.get $stream)) (call $symbol (i32.const 1)))))
   #@(local.get $stream))
 
@@ -327,6 +360,12 @@
               (struct.set $cons $car (ref.cast (ref $cons) (local.get $old)) (struct.get $cons $car (ref.cast (ref $cons) (local.get $entry))))
               (global.set $source-files (call $cons (local.get $old) (global.get $source-files)))))))))
   #@(call $flush-source-file (local.get $entry))
+  #@(if (i32.and (i32.eqz (local.get $abort))
+        (i32.ne (i32.and (array.get $digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $stream))) (i32.const 0)) (i32.const 6)) (i32.const 0)))
+    (then
+      (local.set $old (struct.get $obj $c (ref.cast (ref $obj) (local.get $descriptor))))
+      (if (i32.eqz (ref.is_null (local.get $old))) (then (call $commit-file (local.get $old))))
+      (call $commit-file (local.get $entry))))
   #@(struct.set $obj $c (ref.cast (ref $obj) (local.get $stream)) (call $symbol (i32.const 1))))
 
 (define-runtime-function $file-write-text (($stream :nullable-object) ($text :nullable-object)) ()
@@ -577,5 +616,5 @@
   ($make-logical-path) ($print-pathname) ($pathname-metadata) ($pathname-parts) ($pathname-match-native)
   ($file-time) ($new-source-file) ($touch-source-file) ($flush-source-file)
   ($file-type-error) ($file-error) ($file-action-error) ($file-buffer) ($compiled-file-p-cl) ($compiled-file-p) ($compiled-source) ($file-source) ($file-grow) ($file-unlink)
-  ($filesystem-native) ($open-file-native) ($close-file-native)
+  ($commit-file) ($filesystem-native) ($open-file-native) ($close-file-native)
   ($file-column-cl) ($file-column) ($file-write-text) ($file-byte) ($file-decode-scalar) ($file-character) ($file-query))

@@ -30,7 +30,7 @@ try {
   let currentTest;
   let reported = 0;
   const child = spawn(process.env.WASMTIME ?? 'wasmtime',
-    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '--dir', `${directory}::/ansi`, binary],
+    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', '--dir', `${directory}::/ansi`, binary],
     {stdio: ['pipe', 'pipe', 'inherit']});
   child.stdin.on('error', error => {
     if (error.code !== 'EPIPE') child.emit('error', error);

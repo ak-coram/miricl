@@ -12,7 +12,8 @@ test('runtime cache follows compiler and host dependencies independently of appl
     const tracked = ['miricl.asd', 'compiler.lisp', 'lem/provider.lisp', 'patches/asdf/series', 'scripts/ports/runtime.lisp',
       'scripts/repl-loopback.lisp', 'editor/transport.lisp', 'miriclj/nrepl/jobs.lisp'];
     const files = [...tracked, '.github/actions/setup-miricl/action.yml',
-      'compatibility/package-local-nicknames.lisp', 'libwasmtime.so', 'vendor/asdf/asdf.lisp'];
+      'compatibility/package-local-nicknames.lisp', 'compatibility/quicklisp.lisp', 'compatibility/quicklisp-host.lisp',
+      'patches/quicklisp.patch', 'vendor/quicklisp-client/asdf.lisp', 'libwasmtime.so', 'vendor/asdf/asdf.lisp'];
     for (const file of files) {
       const destination = path.join(workspace, file);
       await fs.mkdir(path.dirname(destination), {recursive: true}); await fs.writeFile(destination, file);
@@ -24,7 +25,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
       implementation: 'fixture host', asdf: 'fixture ASDF', systems: [{name: 'library', version: '1', files: [dependency]}]}));
     let revision = 'a'.repeat(40);
     const execute = async (_command, args, options) => {
-      if (args[0] === 'ls-files') return {stdout: args.includes('--stage') ? `160000 ${revision} 0\tvendor/asdf\n` : tracked.join('\0') + '\0'};
+      if (args[0] === 'ls-files') return {stdout: args.includes('--stage') ? `160000 ${revision} 0\t${args.at(-1)}\n` : tracked.join('\0') + '\0'};
       assert.equal(options?.cwd, undefined);
       assert.equal(args[0], '-C');
       if (args[2] === 'rev-parse') return {stdout: revision};
@@ -45,7 +46,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
     let previous = await key(); assert.notEqual(previous, compilerChanged, 'Host dependency bytes invalidate the distribution');
     for (const file of ['scripts/miricl.mjs', 'scripts/repl-diagnostics.mjs', 'scripts/compiler-image-bootstrap.lisp',
       'scripts/loopback.mjs', 'scripts/host-loopback.mjs', 'scripts/dev-status.mjs', 'scripts/repl-loopback.lisp',
-      'vendor/asdf/asdf.lisp', 'libwasmtime.so']) {
+      'vendor/asdf/asdf.lisp', 'compatibility/quicklisp.lisp', 'vendor/quicklisp-client/asdf.lisp', 'libwasmtime.so']) {
       await fs.appendFile(path.join(workspace, file), '\nchanged input');
       const changed = await key(); assert.notEqual(changed, previous, file); previous = changed;
     }

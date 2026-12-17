@@ -28,7 +28,7 @@ export async function startHost(runtime, binary, mode, directory = '.', ports = 
     for (const port of [value].flat()) flags.push(`--${name}-port=${port}`);
   const args = runtime === 'node'
     ? [process.env.MIRICL_TEST_LAUNCHER ?? 'scripts/repl.mjs', binary, ...flags, `--directory=${directory}`]
-    : ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'inherit-network=y',
+    : ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', '-S', 'inherit-network=y',
       ...(local || modes.includes('dev-server') ? ['--dir', `${directory}::.`] : []), binary, ...flags];
   const child = spawn(runtime === 'node' ? process.execPath : process.env.WASMTIME ?? 'wasmtime', args,
     {stdio: ['pipe', 'pipe', 'pipe']});

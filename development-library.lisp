@@ -792,7 +792,22 @@
     (let ((pattern (make-pathname :defaults merged
         :name (or (pathname-name merged) (pathname-name *default-pathname-defaults*))
         :type (or (pathname-type merged) (pathname-type *default-pathname-defaults*)))))
-      (%%directory (%canonical-path pattern) (string= (file-namestring pattern) "")))))
+      ;; A WASI directory stream lists one directory. Resolve ordinary
+      ;; wildcard directory components one level at a time, keeping each
+      ;; provider request relative to a concrete parent.
+      (let* ((parts (pathname-directory pattern))
+             (wild (and (consp parts) (position-if #'%wild-path-component-p parts))))
+        (if (and wild (not (member :wild-inferiors parts)))
+            (let* ((parent (make-pathname :directory (subseq parts 0 wild)
+                                          :name (nth wild parts)))
+                   (entries (%%directory (%canonical-path parent) nil)))
+              (loop for entry in entries
+                    when (string= (file-namestring entry) "")
+                      append (directory
+                               (make-pathname :defaults pattern
+                                 :directory (append (pathname-directory entry)
+                                                    (nthcdr (1+ wild) parts))))))
+            (%%directory (%canonical-path pattern) (string= (file-namestring pattern) "")))))))
 
 ;; Source paths are portable names in an explicitly mounted virtual filesystem.
 (defun %canonical-path (path)

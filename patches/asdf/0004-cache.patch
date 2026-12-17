@@ -1,0 +1,12 @@
+--- a/uiop/configuration.lisp
++++ b/uiop/configuration.lisp
+@@ -356,7 +356,8 @@
+      `(,(or (getenv-absolute-directory "XDG_CACHE_HOME")
+             (os-cond
+              ((os-windows-p) (xdg-data-home "cache/"))
+-             (t (subpathname* (user-homedir-pathname) ".cache/"))))
++             (t (subpathname* #+miricl (truename *default-pathname-defaults*)
++                              #-miricl (user-homedir-pathname) ".cache/"))))
+        ,more)))
+
+   (defun xdg-runtime-dir (&rest more)

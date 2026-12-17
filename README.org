@@ -85,8 +85,15 @@ With Wasmtime 51, download just the [[https://ak-coram.github.io/miricl/miricl-r
 The WASI adapter currently requires a non-ARM host.
 
 #+begin_src sh
-wasmtime run -W stack-switching=y -S p3=y miricl-repl.wasm
+wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
 #+end_src
+
+Both terminal REPLs read and write real files. Node.js resolves relative
+paths from the working directory and accepts absolute host paths.
+Use =--directory PATH= to treat a project directory as the Lisp root.
+Wasmtime grants access through preopens. The command above maps the
+working directory to the Lisp root. Browser access through the
+development server is read-only on the host.
 
 Try =(+ 20 22)=. You should see =42=. Enter =:quit= to exit.
 
@@ -124,7 +131,7 @@ one of these commands.
 node miricl.js miricl-repl.wasm --dev-server
 
 # Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
   --dir .::. miricl-repl.wasm --dev-server
 #+end_src
 
@@ -186,15 +193,8 @@ Edit the greeting and run both forms again to see the change without
 reloading the page. Lisp reads the served directory as =/=. Writes stay
 in the browser's virtual filesystem. Enter =:quit= to stop the server.
 
-For an ASDF project with =app/app.asd= under the served directory,
-download [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] into that directory. Load it and your system
-in the same REPL.
-
-#+begin_src lisp
-(load "/miricl-asdf.wasm")
-(asdf:load-asd #P"/app/app.asd")
-(asdf:load-system "app")
-#+end_src
+For a local ASDF project with dependencies, see
+[[#quicklisp][Load a local ASDF project with Quicklisp]].
 
 **** Emacs with inferior Lisp
 
@@ -206,7 +206,7 @@ REPL, then reload the [[http://127.0.0.1:8000/index.html?dev][development page]]
 node miricl.js miricl-repl.wasm --dev-server --repl-bridge
 
 # Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
   --dir .::. miricl-repl.wasm --dev-server --repl-bridge
 #+end_src
 
@@ -237,41 +237,150 @@ above. The linked page starts the server on each load. Connect to =127.0.0.1=.
 
 Use both flags and [[http://127.0.0.1:8000/index.html?dev&swank&slynk][both servers]] together. See [[file:editor.org][editor setup]] for automatic reconnection.
 
-*** Build an application
+*** Load a local ASDF project with Quicklisp
+:PROPERTIES:
+:CUSTOM_ID: quicklisp
+:END:
 
-Save this as =hello.asd= beside =hello.lisp= and [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]].
+Put matching copies of =miricl.js=, =miricl.wasm=, =miricl-repl.wasm=,
+[[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] and =miricl-loader.mjs= in one working directory.
+Quicklisp is part of the ASDF library. By default, it installs systems in
+=quicklisp/= under the REPL's working directory. Loading the library works offline.
+
+**** Define the local project
+
+ASDF looks in the working directory where you loaded =miricl-asdf.wasm=.
+For example, save this as =local-example.asd= there.
 
 #+begin_src lisp
-(asdf:defsystem "hello" :components ((:file "hello")))
+(asdf:defsystem "local-example"
+  :depends-on ("alexandria")
+  :serial t
+  :components ((:file "package")
+               (:file "local-example")))
 #+end_src
 
-Run either whole-program build command from that directory.
+Define the package in =package.lisp=. With =:serial t=, ASDF loads this
+file before compiling =local-example.lisp=.
+
+#+begin_src lisp
+(defpackage #:local-example (:use #:cl) (:export #:run))
+#+end_src
+
+Save the entry point in =local-example.lisp=.
+
+#+begin_src lisp
+(in-package #:local-example)
+
+(defun run () (alexandria:iota 5 :start 10))
+#+end_src
+
+**** Install dependencies from a terminal
+
+Start either REPL in the working directory.
 
 #+begin_src sh
 # Node.js
-node miricl.js --optimize hello --native --entry HELLO:START --output app.wasm
+node miricl.js miricl.wasm
 
 # Wasmtime
-wasmtime run -W stack-switching=y -S p3=y --dir . miricl-repl.wasm \
-  --optimize hello --native --entry HELLO:START --output app.wasm
+wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
 #+end_src
 
-Both commands compile the system and its dependencies into a native
-bundle. =--entry= keeps a function available for the application to call.
-Repeat it for additional entry points.
+Enter these forms one at a time. Quicklisp finds the local project
+through ASDF and downloads the distribution indexes and Alexandria over
+HTTPS if needed. The local project stays in place. As with other Lisp
+software, load only systems you trust.
 
-To run the bundle, replace the module script contents in =index.html=.
+#+begin_src lisp
+(load "miricl-asdf.wasm")
+(ql:quickload :local-example)
+(local-example:run)
+;; => (10 11 12 13 14)
+#+end_src
+
+For a project outside the search path, register its definition with
+=(asdf:load-asd (truename "path/to/local-example.asd"))= before calling
+=ql:quickload=.
+
+Enter =:quit= to exit. You can reuse the same installation from either
+terminal or from a browser.
+
+**** Reuse the installation through the development server
+
+Save the following as =index.html= in the same directory.
+
+#+begin_src html
+<!doctype html>
+<h1>Alexandria in the browser</h1>
+<script type="module">
+  import {loadMiricl} from "./miricl-loader.mjs";
+  const lisp = await loadMiricl("./miricl.wasm", {dev: true});
+</script>
+#+end_src
+
+Start one of these servers in that directory.
+
+#+begin_src sh
+# Node.js
+node miricl.js miricl-repl.wasm --dev-server
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
+  --dir .::. miricl-repl.wasm --dev-server
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the local page]]. The same terminal now evaluates Lisp in the browser.
+Load the installed Alexandria with Quicklisp, then load the local project
+with ASDF. The result appears in the tab title.
+
+#+begin_src lisp
+(load "/miricl-asdf.wasm")
+(ql:quickload :alexandria)
+(asdf:load-system "local-example")
+(setf (js:property (js:global "document") "title")
+      (format nil "~S" (local-example:run)))
+#+end_src
+
+The browser reads installed systems over HTTP from the development
+server. Writes stay in the virtual filesystem until the page reloads.
+Direct browser downloads require a server that allows cross-origin
+requests. If the browser blocks a download, install the system in
+the terminal first.
+
+**** Build and ship the application
+
+Enter =:quit= to stop the development server. From the directory containing
+=local-example.asd= and =quicklisp/=, run either command.
+
+#+begin_src sh
+# Node.js
+node miricl.js --optimize local-example --native \
+  --entry LOCAL-EXAMPLE:RUN --output app.wasm
+
+# Wasmtime
+wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm \
+  --optimize local-example --native --entry LOCAL-EXAMPLE:RUN --output app.wasm
+#+end_src
+
+The optimizer keeps =local-example:run= and the code it needs from
+Alexandria in =app.wasm=. Repeat =--entry= for additional entry points.
+
+Replace the contents of the module script in =index.html= with the following.
 
 #+begin_src javascript
 import {loadMiricl} from "./miricl-loader.mjs";
 
 const lisp = await loadMiricl("./miricl.wasm");
 lisp.mountFile("/app.wasm", await (await fetch("./app.wasm")).arrayBuffer());
-await lisp.evaluateAsync('(load "/app.wasm") (hello:start)', {eof: true});
+await lisp.evaluateAsync('(load "/app.wasm")', {eof: true});
+const result = await lisp.evaluateAsync("(local-example:run)", {eof: true});
+document.querySelector("h1").textContent = result.output.trim();
 #+end_src
 
-Serve =index.html=, =miricl-loader.mjs=, =miricl.wasm= and =app.wasm=
-together. The greeting appears as soon as the page loads.
+Serve just =index.html=, =miricl-loader.mjs=, =miricl.wasm= and =app.wasm=
+from a static web server. The page displays =(10 11 12 13 14)= without
+the development bridge, the ASDF image or the =quicklisp/= directory.
 
 *** Build Miricl from source
 

@@ -78,7 +78,7 @@ if (help) {
   --tcp-port PORT             TCP REPL port (4005)
   --http-port PORT            HTTP port (8000)
   --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
-  --directory PATH           Served directory (current directory)`);
+  --directory PATH           Terminal filesystem root or directory to serve`);
 } else if (browserRepl || options.devServer || options.tcpBridge) {
   const {startReplBridge} = await import('./repl-bridge.mjs');
   const bridge = await startReplBridge(image ?? 'miricl-repl.wasm', options);
@@ -140,7 +140,14 @@ if (help) {
     })
   });
   const {HostFilesystem} = await import('./host-filesystem.mjs');
-  const filesystem = new HostFilesystem(interpreter, options.directory);
+  const terminalFiles = !options.bundle && !options.optimize;
+  const nativePaths = terminalFiles && options.directory === undefined;
+  const filesystem = new HostFilesystem(interpreter,
+    nativePaths ? path.parse(process.cwd()).root : options.directory, terminalFiles);
+  if (nativePaths) {
+    const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
+    await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
+  }
   const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
   if (options.bundle || options.optimize) {
     try {

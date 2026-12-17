@@ -39,7 +39,7 @@ Run either command.
 node miricl.js miriclj-repl.wasm
 
 # Wasmtime 51
-wasmtime run -W stack-switching=y -S p3=y miriclj-repl.wasm
+wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm
 #+end_src
 
 * Develop your own browser app
@@ -83,7 +83,7 @@ directory. Only the HTML, loader and compressed image need to ship.
 node miricl.js miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
 
 # Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
   --dir .::. miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
 #+end_src
 

@@ -1,5 +1,5 @@
 ;;;; Blocking terminal filesystem calls suspend the terminal continuation while
-;;;; WASI 0.3 I/O runs. The evaluator and browser retain the same file semantics.
+;;;; WASI 0.3 I/O runs. Matching preopens receive terminal filesystem writes.
 (in-package :miricl)
 (named-readtables:in-readtable :miricl-wat)
 
@@ -10,7 +10,7 @@
     (global $fs-result (mut i32) (i32.const 0))
     (global $fs-directories (mut i32) (i32.const 0))
     (global $fs-count (mut i32) (i32.const 0))
-    (elem (table $filesystem) (i32.const 0) func $filesystem-service)
+    (elem (table $filesystem) (i32.const 0) func $filesystem-service $filesystem-service $filesystem-service)
     ;; Keep this away from the command driver's option strings at 128..522.
     (data (i32.const 3584) ".")
     (func $fs-wait (param $handle i32) (result i32)
@@ -103,12 +103,38 @@
         (then (call $directories (i32.const 512))
           (global.set $fs-directories (i32.load (i32.const 512)))
           (global.set $fs-count (i32.load (i32.const 516)))))
+      (if (i32.eq (local.get $op) (i32.const 9))
+        (then (call $file-pair (local.get $path)) (local.set $result) (local.set $path)))
       (call $path-name (local.get $path)) (local.set $n) (local.set $p)
 
+      (if (i32.eq (local.get $op) (i32.const 4))
+        (then (return (call $https (local.get $path) (local.get $p) (local.get $n)))))
+      (if (i32.gt_u (local.get $n) (i32.const 4096)) (then (return (ref.null extern) (i32.const 2))))
       (call $fs-path (local.get $p) (local.get $n) (local.get $op))
       (local.set $fd (i32.load (i32.const 544)))
       (local.set $p (i32.load (i32.const 548))) (local.set $n (i32.load (i32.const 552)))
       (if (i32.eq (local.get $fd) (i32.const -1)) (then (return (ref.null extern) (i32.const 0))))
+      (if (i32.ge_u (local.get $op) (i32.const 6))
+        (then
+          (if (i32.eq (local.get $op) (i32.const 9))
+            (then
+              (memory.copy (i32.const 20480) (local.get $p) (local.get $n))
+              (call $path-name (local.get $result)) (local.set $size) (local.set $target)
+              (if (i32.gt_u (local.get $size) (i32.const 4096)) (then (return (ref.null extern) (i32.const 2))))
+              (call $fs-path (local.get $target) (local.get $size) (local.get $op))
+              (if (i32.eq (i32.load (i32.const 544)) (i32.const -1)) (then (return (ref.null extern) (i32.const 2))))
+              (i32.store (i32.const 532) (local.get $fd))
+              (i32.store (i32.const 536) (i32.const 20480))
+              (i32.store (i32.const 540) (local.get $n))
+              (call $fs-task (call $rename (i32.const 532) (i32.const 512))))
+            (else
+              (call $fs-task
+                (if (result i32) (i32.eq (local.get $op) (i32.const 6))
+                  (then (call $unlink (local.get $fd) (local.get $p) (local.get $n) (i32.const 512)))
+                  (else (if (result i32) (i32.eq (local.get $op) (i32.const 7))
+                    (then (call $mkdir (local.get $fd) (local.get $p) (local.get $n) (i32.const 512)))
+                    (else (call $rmdir (local.get $fd) (local.get $p) (local.get $n) (i32.const 512)))))))))
+          (return (local.get $path) (i32.shl (i32.load8_u (i32.const 512)) (i32.const 1)))))
       (if (i32.eq (local.get $op) (i32.const 3))
         (then
           (block $done (loop $parents
@@ -119,6 +145,7 @@
                 (if (i32.and (i32.load8_u (i32.const 512)) (i32.ne (i32.load8_u (i32.const 516)) (i32.const 6)))
                   (then (return (ref.null extern) (i32.const 2))))))
             (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $parents)))))
+      (if (i32.eq (local.get $op) (i32.const 5)) (then (local.set $op (i32.const 3))))
       (i32.store (i32.const 768) (local.get $fd)) (i32.store (i32.const 772) (i32.const 1))
       (i32.store (i32.const 776) (local.get $p)) (i32.store (i32.const 780) (local.get $n))
       (i32.store (i32.const 784) (select (i32.const 9) (i32.const 0) (i32.eq (local.get $op) (i32.const 3))))
@@ -146,7 +173,7 @@
                                     (i32.eqz (i32.and (local.get $r) (i32.const 15))))))
           (call $drop-writer (local.get $stream))
           (local.set $r (call $fs-close (local.get $file) (i32.const -1) (local.get $future)))
-          (return (ref.null extern) (select (i32.const 2) (i32.const 0)
+          (return (local.get $path) (select (i32.const 2) (i32.const 0)
             (i32.or (local.get $r) (i32.ne (local.get $offset) (local.get $length)))))))
       (call $fs-task (call $file-stat (local.get $file) (i32.const 640)))
       (if (i32.load8_u (i32.const 640))

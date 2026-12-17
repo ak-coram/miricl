@@ -44,17 +44,21 @@ export async function runtimeInputKey({workspace = root, execute = run} = {}) {
   add('setup-miricl', await read('.github/actions/setup-miricl/action.yml'));
   add('package-local-nicknames', await read('compatibility/package-local-nicknames.lisp'));
   for (const name of tracked.filter(name => name.startsWith('patches/asdf/')).sort()) add(name, await read(name));
-  const directory = path.join(root, 'vendor/asdf');
-  const git = async args => (await run('git', ['-C', directory, ...args], {maxBuffer: 8 * 1024 * 1024})).stdout;
-  const pin = (await run('git', ['ls-files', '--stage', '--', 'vendor/asdf'], {cwd: root})).stdout;
-  const revision = (await git(['rev-parse', 'HEAD'])).trim();
-  if (!pin.startsWith(`160000 ${revision} 0\t`)) throw new Error('ASDF checkout does not match the indexed pin.');
-  await git(['diff', '--quiet', 'HEAD', '--']); add('asdf-pin', Buffer.from(pin));
-  for (const name of (await git(['ls-files', '-z'])).split('\0').filter(Boolean).sort()) {
-    const file = path.join(directory, name), stat = await fs.lstat(file);
-    if (stat.isDirectory()) continue; // Optional ASDF development submodules.
-    if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error(`Invalid ASDF input ${name}`);
-    add(`asdf/${name}`, stat.isSymbolicLink() ? Buffer.from(await fs.readlink(file)) : await fs.readFile(file));
+  for (const name of ['compatibility/quicklisp-host.lisp', 'compatibility/quicklisp.lisp', 'patches/quicklisp.patch'])
+    add(name, await read(name));
+  for (const project of ['asdf', 'quicklisp-client']) {
+    const directory = path.join(root, 'vendor', project);
+    const git = async args => (await run('git', ['-C', directory, ...args], {maxBuffer: 8 * 1024 * 1024})).stdout;
+    const pin = (await run('git', ['ls-files', '--stage', '--', 'vendor/' + project], {cwd: root})).stdout;
+    const revision = (await git(['rev-parse', 'HEAD'])).trim();
+    if (!pin.startsWith(`160000 ${revision} 0\t`)) throw new Error(`${project} checkout does not match the indexed pin.`);
+    await git(['diff', '--quiet', 'HEAD', '--']); add(project + '-pin', Buffer.from(pin));
+    for (const name of (await git(['ls-files', '-z'])).split('\0').filter(Boolean).sort()) {
+      const file = path.join(directory, name), stat = await fs.lstat(file);
+      if (stat.isDirectory()) continue; // Optional ASDF development submodules.
+      if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error(`Invalid ${project} input ${name}`);
+      add(`${project}/${name}`, stat.isSymbolicLink() ? Buffer.from(await fs.readlink(file)) : await fs.readFile(file));
+    }
   }
   const host = JSON.parse(await read('build/runtime-host-inputs.json'));
   if (!host.implementation || !host.asdf || !Array.isArray(host.systems)) throw new Error('Missing host dependency identity.');

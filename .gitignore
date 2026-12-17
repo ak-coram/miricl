@@ -12,6 +12,8 @@ ansi-compiler-results.json
 ansi-results.html
 ansi-compiler-results.html
 /build/
+/.cache/
+/quicklisp/
 /runtime/
 /miricl.js
 

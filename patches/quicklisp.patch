@@ -1,0 +1,88 @@
+--- a/quicklisp/setup.lisp
++++ b/quicklisp/setup.lisp
+@@ -68,8 +68,8 @@
+   (let ((asdf-systems '())
+         (quicklisp-systems '()))
+     (labels ((recurse (name)
+-               (let ((asdf-system (asdf:find-system name nil))
+-                     (quicklisp-system (find-system name)))
++               (let* ((asdf-system (asdf:find-system name nil))
++                      (quicklisp-system (unless asdf-system (find-system name))))
+                  (cond (asdf-system
+                         (push asdf-system asdf-systems))
+                        (quicklisp-system
+--- a/quicklisp/client.lisp
++++ b/quicklisp/client.lisp
+@@ -48,8 +48,14 @@
+ (defmethod quickload :around (systems &key verbose prompt explain
+                                       &allow-other-keys)
+   (declare (ignorable systems verbose prompt explain))
+-  (with-consistent-dists
+-    (call-next-method)))
++  (flet ((attempt ()
++           (with-consistent-dists (call-next-method))))
++    ;; Retry outside the first, empty distribution snapshot.
++    (handler-case (attempt)
++      (system-not-found (condition)
++        (when (all-dists) (error condition))
++        (install-dist *initial-dist-url* :prompt nil)
++        (attempt)))))
+
+ (defun system-list ()
+   (provided-systems t))
+--- a/quicklisp/dist-update.lisp
++++ b/quicklisp/dist-update.lisp
+@@ -154,11 +154,13 @@
+                   (press-enter-to-continue))
+           (ensure-directories-exist (base-directory new-dist))
+-          (copy-file temp-file (relative-to new-dist "distinfo.txt"))
+           (ensure-release-index-file new-dist)
+           (ensure-system-index-file new-dist)
+           (enable new-dist)
+           (setf (preference new-dist) (get-universal-time))
++          ;; Publish the dist only when both indexes are available. An
++          ;; interrupted first download can then be retried by QUICKLOAD.
++          (copy-file temp-file (relative-to new-dist "distinfo.txt"))
+           (when old-dist
+-            (clear-dist-systems old-dist))
+-          (clear-dist-systems new-dist)
++            (clear-dist-systems old-dist)
++            (clear-dist-systems new-dist))
+           new-dist)))))
+--- a/quicklisp/minitar.lisp
++++ b/quicklisp/minitar.lisp
+@@ -52,6 +52,7 @@
+         (return header))
+       (multiple-value-bind (keyword value new-offset)
+           (decode-pax-header-record vector offset)
++        (unless (< offset new-offset (1+ length)) (error "Invalid PAX record length"))
+         (setf header (acons keyword value header))
+         (setf offset new-offset)))))
+
+@@ -130,6 +131,13 @@
+   ;; payload.
+   (let ((payload (read-octet-vector size stream)))
+     (ascii-subseq payload 0 (1- size))))
++
++(defun checked-tar-path (name directory)
++  (when (or (zerop (length name)) (char= (char name 0) #\/)
++            (find #\\ name) (find #\: name) (find (code-char 0) name)
++            (member ".." (uiop:split-string name :separator "/") :test #'equal))
++    (error "Unsafe archive pathname ~S" name))
++  (merge-pathnames name directory))
+
+ (defun unpack-tarball (tarfile &key (directory *default-pathname-defaults*))
+   (let ((block (make-block-buffer))
+@@ -147,9 +155,11 @@
+                 (payload-type (payload-type payload-code))
+                 (tar-path (or (shiftf extended-path nil)
+                               (full-path block)))
+-                (full-path (merge-pathnames tar-path directory))
++                (full-path (checked-tar-path tar-path directory))
+                 (payload-size (payload-size block))
+                 (block-count (ceiling (payload-size block) +block-size+)))
++         (unless (<= 0 payload-size (- (file-length stream) (file-position stream)))
++           (error "Invalid tar payload size for ~S" tar-path))
+          (case payload-type
+            (:file
+             (save-file full-path payload-size stream))

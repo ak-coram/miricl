@@ -8,6 +8,7 @@
     #@(component
       ,(wat-fragment imports)
       ,(repl-terminal-imports-wat)
+      ,(repl-https-types-wat)
       (import "wasi:cli/environment@0.3.0" (instance $environment
         (type $strings (list string)) (export "get-arguments" (func (result $strings)))))
       (component $relay ,(wat-fragment (subseq relay (length "(component ") (1- (length relay)))))

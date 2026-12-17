@@ -27,7 +27,7 @@ Run one command. Omit a port you don't need.
 #+begin_src sh
 node miricl.js miricl-repl.wasm --directory . --editor-port 4010 --editor-port 4011
 
-wasmtime run -W stack-switching=y -S p3=y -S inherit-network=y \
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
   --dir .::. miricl-repl.wasm --editor-port 4010 --editor-port 4011
 #+end_src
 
