@@ -141,7 +141,9 @@ async function measure() {
       const deadline = Date.now() + 180000;
       let result;
       while (!(result = await js('globalThis.startupResult'))) {
-        assert.ok(Date.now() < deadline, `Startup timed out: ${await js('document.body.innerText')}`);
+        if (Date.now() >= deadline) {
+          assert.fail(`Startup timed out: ${await js('document.body?.innerText ?? "(no document body)"')}`);
+        }
         assert.equal(await js('!!document.querySelector("#status.error")'), false,
           await js('document.querySelector("#status")?.textContent'));
         await new Promise(resolve => setTimeout(resolve, 20));

@@ -62,6 +62,7 @@
 (def ^:dynamic *assert* true)
 (def ^:dynamic *ns* (find-ns 'user))
 (def ^:dynamic *file* nil)
+(def ^:dynamic *command-line-args* nil)
 (def ^:dynamic *1 nil)
 (def ^:dynamic *2 nil)
 (def ^:dynamic *3 nil)

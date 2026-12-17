@@ -17,6 +17,12 @@ const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] 
 const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
 let image;
 let commandArgs;
+const actions = [];
+let programArgs = [], main;
+let quitAfterInit = false, disableDebugger = false;
+const actionFlags = new Map(!asset ? [] : clojure
+  ? [['-e', 'eval'], ['--eval', 'eval'], ['-i', 'init'], ['--init', 'init'], ['-m', 'main'], ['--main', 'main']]
+  : [['--eval', 'eval'], ['--load', 'load']]);
 let sources, directLinking;
 const linkingModes = new Map([['core', ':core'], ['all', 't'], ['off', 'nil']]);
 let help = false;
@@ -39,6 +45,38 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--version') { version = true; continue; }
   if (arg === '--help' || arg === '-h') { help = true; continue; }
   const name = arg.split('=', 1)[0];
+  if (asset && !clojure) {
+    if (arg === '--quit') { quitAfterInit = true; continue; }
+    if (arg === '--disable-debugger') { disableDebugger = true; continue; }
+    if (arg === '--non-interactive') { quitAfterInit = disableDebugger = true; continue; }
+    if (name === '--script') {
+      const file = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+      main = file === undefined ? 'stdin' : 'script';
+      actions.push({kind: main, value: file});
+      programArgs = args.slice(i + 1);
+      disableDebugger = true;
+      break;
+    }
+  }
+  if (clojure && (arg === '-r' || arg === '--repl' || arg === '-' ||
+      (!arg.startsWith('-') && !/\.wasm(?:\.gz)?$/iu.test(arg)))) {
+    main = arg === '-' ? 'stdin' : arg.startsWith('-') ? 'repl' : 'script';
+    if (main !== 'repl') actions.push({kind: main, value: arg});
+    programArgs = args.slice(i + 1);
+    break;
+  }
+  const action = actionFlags.get(name);
+  if (action) {
+    const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+    if (value === undefined) throw new Error(`Missing value for ${name}.`);
+    actions.push({kind: action, value});
+    if (action === 'main') {
+      main = action;
+      programArgs = args.slice(i + 1);
+      break;
+    }
+    continue;
+  }
   const server = serverFlags.get(name);
   const key = server ?? {'--direct-linking': clojure && 'linking',
     '--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
@@ -75,6 +113,11 @@ for (let i = 0; i < args.length; i++) {
 }
 // Explicit images use the ordinary Node loader and their own matching libraries.
 const embedded = image === undefined ? asset : null;
+const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
+const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
+if (hasCommand && (browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize || commandArgs))
+  throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
+if (batch && servers.size) throw new Error('Automatic editor servers require a REPL.');
 if (sources) {
   if (!embedded || sources.some(file => !/\.clj$/i.test(file)))
     throw new Error('Expected .clj source files after --bundle.');
@@ -103,7 +146,46 @@ if (help) {
   image.wasm -- ARG ...      Pass arguments to an ASDF program
 
   (default)                  Local terminal REPL, without listeners${asset ? '\n  image.wasm                 Use an external image instead of the embedded runtime and libraries' : ''}
-  --browser-repl             Browser REPL over WebSocket
+  ${!asset ? '' : clojure ? `
+  -e, --eval EXPRS           Evaluate expressions and print each non-nil result
+  -i, --init FILE            Load a file without printing its return value
+
+  Repeat or mix -e and -i in order. Initialization alone exits.
+  To continue, choose one action after the initialization options.
+
+  -r, --repl [ARGS...]       Enter the interactive REPL
+  -m, --main NS [ARGS...]    Call NS/-main with the remaining arguments
+  FILE [ARGS...]             Run a script, skipping an initial #! line
+  - [ARGS...]                Read a script from standard input
+
+  *command-line-args* holds the remaining strings even during initialization,
+  or nil if there are none. Scripts and -main print their own output.
+  If -main is missing, look under the working directory for .clj or .cljc
+  files. For example, demo.say-hello maps to demo/say_hello.clj.
+  A .wasm or .wasm.gz path selects an image.
+
+  miriclj -e '(+ 20 22) nil false'
+  miriclj -i setup.clj -r
+  miriclj -m demo.say-hello Ada
+
+  ` : `
+  --eval FORM                Evaluate one form without printing its values
+  --load FILE                Load a Lisp file
+  --quit                     Exit after initialization
+  --disable-debugger         Exit with status 1 on an unhandled error
+  --non-interactive          Combine --quit and --disable-debugger
+  --script [FILE [ARGS...]]  Run a file or, if omitted, standard input and exit
+
+  Repeat or mix --eval and --load in order. The REPL starts afterward
+  unless you use --quit, --non-interactive or --script.
+  --script disables the debugger and skips an initial #! line. Arguments
+  after FILE go to (uiop:command-line-arguments), including option names.
+  Use (uiop:quit 23) to exit with status 23.
+
+  miricl --non-interactive --eval '(print (+ 20 22))'
+  miricl --script task.lisp "two words" --verbose
+
+  `}--browser-repl             Browser REPL over WebSocket
   --dev-server               Browser REPL and local HTTP server
   --repl-bridge              Browser REPL and TCP listener
   --dev-server --repl-bridge  Browser REPL, HTTP server, and TCP listener
@@ -192,20 +274,25 @@ if (help) {
   const compilerImage = embedded ? embedded('image') : useComponent ? await replCompilerImage(selectedImage) : undefined;
   const {TerminalDebugger} = await import('./terminal-debugger.mjs');
   const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
-  let starting = Boolean(embedded);
+  let starting = Boolean(embedded || hasCommand);
+  const argv = commandArgs ?? programArgs;
+  const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
   let command = false, status;
   const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
     imports: {miriclCommand: {
       prepare() { command = true; },
-      argc() { return 1 + (commandArgs?.length ?? 0); },
-      arg(i) { return i === 0 ? selectedImage : commandArgs[i - 1]; },
+      argc() { return 1 + argv.length; },
+      arg(i) { return i === 0 ? argv0 : argv[i - 1]; },
+      actionCount() { return actions.length; },
+      kind(i) { return actions[i].kind; },
+      value(i) { return actions[i].value; },
       finish(code) {
         if (!Number.isInteger(code)) throw new Error('Expected an integer program exit status.');
         status = code;
       }
     }},
     onOutput: output => process.stdout.write(output), onThreadError: report,
-    onDebugger: debuggerUI && (event => {
+    onDebugger: debuggerUI && !disableDebugger ? (event => {
       // Startup runs before the terminal can drive an interactive debugger.
       if (starting || command) {
         if (event.type === 'stopped') void event.stop.abort();
@@ -214,7 +301,7 @@ if (help) {
       if (event.type === 'stopped' && !debuggerUI.sessions.has(event.stop.sessionId))
         remember(event.stop.diagnostic, event.stop.backtrace);
       debuggerUI.handle(event);
-    })
+    }) : undefined
   });
   const {HostFilesystem} = await import('./host-filesystem.mjs');
   const terminalFiles = !options.bundle && !options.optimize;
@@ -245,7 +332,6 @@ if (help) {
         }
         console.error(`${kind} listening on 127.0.0.1:${port}`);
       }
-      starting = false;
     } catch (error) {
       sockets?.close();
       filesystem.close();
@@ -253,7 +339,32 @@ if (help) {
       throw error;
     }
   }
-  if (command || commandArgs) {
+  let completed = false;
+  if (hasCommand) {
+    try {
+      if (command) throw new Error('A program image cannot run terminal initialization options.');
+      if (main === 'stdin') {
+        process.stdin.setEncoding('utf8');
+        let source = '';
+        for await (const chunk of process.stdin) source += chunk;
+        actions.at(-1).value = source;
+      }
+      if (actions.length || main) {
+        const result = await interpreter.evaluateAsync(asset('command').toString(), {eof: true, source: '<command-line>'});
+        if (result.output) process.stdout.write(result.output);
+        warnings(result);
+        await filesystem.publish();
+      }
+      if (status !== undefined) process.exitCode = status;
+      completed = batch || status !== undefined;
+    } catch (error) { report(error); process.exitCode = 1; completed = true; }
+  }
+  starting = false;
+  if (completed) {
+    sockets?.close();
+    filesystem.close();
+    interpreter.close();
+  } else if (command || commandArgs) {
     try {
       if (!command) throw new Error('This image does not accept program arguments.');
       const result = await interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true});
@@ -350,7 +461,12 @@ if (help) {
         await filesystem.publish();
         if (!result.incomplete) pending = '';
         if (result.quit) {quit = true; lines.length = 0; input.close();}
-      } catch (error) {report(error); pending = ''; if (eof) process.exitCode = 1;}
+      } catch (error) {
+        report(error);
+        pending = '';
+        if (eof || disableDebugger) process.exitCode = 1;
+        if (disableDebugger) {quit = true; lines.length = 0; input.close();}
+      }
       finally {evaluating = false; pump(); prompt();}
     }
     function pump() {

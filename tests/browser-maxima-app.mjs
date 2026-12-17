@@ -69,7 +69,9 @@ try {
   const waitFor = async expression => {
     const deadline = Date.now() + 180000;
     while (!(await js(expression))) {
-      assert.ok(Date.now() < deadline, `Timed out: ${await js('document.body.innerText')}`);
+      if (Date.now() >= deadline) {
+        assert.fail(`Timed out: ${await js('document.body?.innerText ?? "(no document body)"')}`);
+      }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   };

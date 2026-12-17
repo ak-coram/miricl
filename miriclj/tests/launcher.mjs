@@ -11,6 +11,28 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.doesNotMatch(help, /--swank-port|--slynk-port/u);
   const plain = await launch([], input => input.write("(resolve 'nrepl.server/start-server)\n(resolve 'editor)\n(+ 20 22)\n"));
   assert.match(plain, /user=> #'nrepl\.server\/start-server\s+user=> nil\s+user=> 42/u);
+  for (const flag of ['--eval', '--init', '--main', '--repl']) assert.ok(help.includes(flag));
+  const copy = (source, target) => fs.copyFile(new URL(source, import.meta.url), path.join(cwd, target));
+  await copy('launcher-init.clj', 'init file.clj');
+  await copy('launcher-script.clj', 'say.clj');
+  await fs.mkdir(path.join(cwd, 'launcher'));
+  await copy('launcher-main.clj', 'launcher/say_hello.clj');
+  const init = ['-e', '(def seed 40) nil false', '--init', 'init file.clj'];
+  const outputLines = text => text.trim().split(/\r?\n/u);
+  assert.deepEqual(outputLines(await launch([...init, '--eval', 'launcher.init/answer *command-line-args*'])),
+    ["#'user/seed", 'false', '42']);
+  assert.deepEqual(outputLines(await launch(['-e', '(def seed 40)', '-i', 'init file.clj',
+    '-e', '(vec launcher.init/args)', '-m', 'launcher.say-hello', 'two words', '--help'])),
+    ["#'user/seed", '["two words" "--help"]', '["two words" "--help"] true']);
+  assert.equal((await launch(['--main', 'launcher.say-hello', 'hi'])).trim(), '["hi"] true');
+  assert.equal((await launch(['say.clj', 'hello', '-r'])).trim(), '"say.clj" ["hello" "-r"]');
+  assert.equal((await launch(['-', '42'], input => input.write('(println (first *command-line-args*))\n:unprinted\n'))).trim(), '42');
+  assert.match(await launch([...init, '-r', 'arg'], input => input.write('[launcher.init/answer (first *command-line-args*)]\n')),
+    /user=> \[42 "arg"\]/u);
+  assert.match(await launch(['--repl'], input => input.write('(+ 1 2)\n')), /user=> 3/u);
+  assert.match(await launch(['-m', 'not.available'], undefined, 1), /not\.available/u);
+  assert.match(await launch(['--eval', '(no-such-call)'], undefined, 1), /no-such-call/u);
+  assert.match(await launch(['-i'], undefined, 1), /Missing value/u);
   const files = ['library-defs.clj', 'library-calls.clj'];
   for (const file of files) await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
   assert.match(await launch(['--bundle', ...files], undefined, 1), /--output/u);

@@ -59,6 +59,7 @@ if (import.meta.main) {
   await writeLauncher(process.argv[3] ?? 'build/launchers', 'miricl', {
     main: await read('miricl.js'),
     language: Buffer.from('miricl'),
+    command: await fs.readFile(new URL('./launcher-command.lisp', import.meta.url)),
     startup: await fs.readFile(new URL('./launcher-startup.lisp', import.meta.url)),
     image: await terminalImage(await read('miricl.wasm'), await read('miricl-asdf.wasm')),
     swank: await read('miricl-swank.wasm'),

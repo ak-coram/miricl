@@ -12,6 +12,22 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   assert.match(await launch(['--swank-port=1', '--slynk-port=1'], undefined, 1), /distinct ports/u);
   assert.match(await launch(['--swank-port=0'], undefined, 1), /1 to 65535/u);
 
+  assert.match(help, /--eval/u);
+  assert.match(await launch(['--eval'], undefined, 1), /Missing value/u);
+  assert.match(await launch(['--script'], input => input.write('(write-line "stdin")\n42\n')), /^stdin\s*$/u);
+  assert.equal((await launch(['--script'], input => input.write('#!/usr/bin/env miricl\n(print 42)\n'))).trim(), '42');
+  const script = 'test script.lisp';
+  await fs.copyFile(new URL('launcher-script.lisp', import.meta.url), path.join(cwd, script));
+  await fs.copyFile(new URL('launcher-load.lisp', import.meta.url), path.join(cwd, 'load.lisp'));
+  await launch(['--script', script, 'two words', '--help'], undefined, 23);
+  const actions = ['--eval', '(defpackage :launcher-test (:use :cl))', '--eval', '(in-package :launcher-test)',
+    '--eval', '(defparameter *answer* 41)', '--load', 'load.lisp'];
+  assert.match(await launch([...actions, '--eval', '(print *answer*)', '--quit']), /^\s*42\s*$/u);
+  assert.match(await launch(actions, input => input.write('*answer*\n:quit\n')), /^\s*42\s*$/u);
+  assert.match(await launch(['--non-interactive', '--eval', '42 43'], undefined, 1), /one form/u);
+  assert.match(await launch(['--disable-debugger'], input => input.write('(error "batch failure")\n42\n'), 1),
+    /batch failure/u);
+
   for (const file of ['launcher-program.asd', 'launcher-program.lisp'])
     await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
   await launch([], input => input.write('(asdf:make "launcher-program")\n:quit\n'));
