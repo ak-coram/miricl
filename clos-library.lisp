@@ -956,19 +956,23 @@
   (setf (%get method :generic-function) gf (%get gf :methods) (cons method (%get gf :methods)))
   (let ((scan (%get method :specializers))) (%%while scan (funcall %raw-add-direct-method (pop scan) method)))
   (unless %booting (%set-generic-discriminator gf (compute-discriminating-function gf))) gf)
+;; The interpreter closes over the whole lexical environment. Keep the public
+;; method function independent of the definition arguments and parser state.
+(define-closure-factory %lexical-method-function (gf method body)
+  (%%structure-function
+    (lambda (args next) (%public-method-call gf method body args next)) nil body 18))
 (defun %ensure-method (name qualifiers ll specializers function canonical-ll &optional lexical-body)
   ;; Adding a method must not reinitialize an existing generic function.
   (let ((gf (if (fboundp name) (fdefinition name)
                 (ensure-generic-function name :lambda-list ll))))
     (when (eq gf (%%generic-info gf)) (error 'program-error))
-    (let ((method nil))
+    (let ((method (%%allocate-method (generic-function-method-class gf)
+                    (list :qualifiers qualifiers :lambda-list ll :specializers specializers :function function)
+                    canonical-ll)))
+      ;; Allocation owns the plist. Finish its existing :FUNCTION slot before
+      ;; SHARED-INITIALIZE or ADD-METHOD can observe the new method.
       (when lexical-body
-        (let ((body function))
-          (setq function (%%structure-function
-            (lambda (args next) (%public-method-call gf method body args next)) nil body 18))))
-      (setq method (%%allocate-method (generic-function-method-class gf)
-            (list :qualifiers qualifiers :lambda-list ll :specializers specializers :function function)
-            canonical-ll))
+        (setf (%get method :function) (%lexical-method-function gf method function)))
       (shared-initialize method t)
       (add-method gf method) method)))
 (defun %specializer-matches (specializer arg)
@@ -1649,7 +1653,7 @@
         (list 'let (list (list gf
           (append (list 'ensure-generic-function (%quote name) :lambda-list (%quote ll)) initargs)))
           (list 'setf (list '%get gf :defgeneric-methods) (cons 'list (reverse methods))) gf)))))
-(defun %install-accessor (class name slot writer)
+(define-closure-factory %install-accessor (class name slot writer)
   (let ((function (if writer
         (lambda (args next)
           (unless (and args (cdr args) (not (cddr args))) (error 'program-error))
@@ -1672,7 +1676,7 @@
         (%%while readers (%install-accessor class (pop readers) (slot-definition-name slot) nil))
         (%%while writers (%install-accessor class (pop writers) (slot-definition-name slot) t))))) nil)
 
-(defun %install-condition-methods (name report)
+(define-closure-factory %install-condition-methods (name report)
   (let ((class (find-class name)))
     (%install-accessors class)
     (when report
@@ -1834,6 +1838,52 @@
 (defvar %structure-print-depth 0)
 (defun %define-structure (name options specs documentation package)
   (let ((*gensym-counter* 0)) (%define-structure-1 name options specs documentation package)))
+;; The interpreter captures the whole lexical environment. Keep the two
+;; source functions for a slot together and the option parser out of both
+;; these and the per-structure closures.
+(define-closure-factory %struct-access-functions (class slot)
+  (values (lambda (object) (%%structure-access object class slot nil nil))
+          (lambda (value object) (%%structure-access object class slot value t))))
+(define-closure-factory %install-structure-functions (class representation constructors predicate copier printer-option)
+  ;; Keep actual generated names, including custom and BOA constructors.
+  ;; Typed structures have a descriptor even when they have no class.
+  (setf (%get class :struct-functions) (list* predicate copier (%map 'car constructors)))
+  (%%while constructors
+    (let* ((spec (pop constructors)) (constructor (car spec)) (boa (cadr spec)))
+      (if (cdr spec)
+          (setf (fdefinition constructor) (%struct-boa-function class boa))
+          (progn (setf (%get class :struct-reader-constructor) constructor)
+            (setf (fdefinition constructor) (%%structure-function
+              (lambda (&rest args) (%struct-construct class args)) class nil 2))))))
+  (when predicate (setf (fdefinition predicate)
+    (%%structure-function
+      (if representation (lambda (object) (%%typed-structure-p object class))
+          (lambda (object) (%instancep object class)))
+      class representation 22)))
+  (when copier
+    (setf (fdefinition copier)
+      (if representation
+          (lambda (object)
+            (unless (typep object representation)
+              (error 'type-error :datum object :expected-type representation))
+            (copy-seq object))
+          (%%structure-function
+            (lambda (object)
+              (unless (%instancep object class) (error 'type-error :datum object :expected-type class))
+              (%%structure-copy object))
+            class nil 23))))
+  (when printer-option
+    (%ensure-method 'print-object nil '(object stream) (list class (find-class t))
+      (lambda (args next)
+        (let ((object (car args)) (stream (cadr args)))
+          (if (cdr printer-option)
+              (let* ((name (cadr printer-option))
+                     (printer (if (functionp name) name (fdefinition name))))
+                (if (eq (car printer-option) :print-function)
+                    (funcall printer object stream %structure-print-depth)
+                    (funcall printer object stream)))
+              (%%print-structure object stream))
+          object)) nil)))
 (defun %define-structure-1 (name options specs documentation package)
   (let* ((text (symbol-name name))
          (prefix (format nil "~A-" text)) (constructors nil) (constructor-option nil)
@@ -1925,52 +1975,14 @@
             ;; must continue to accept parent instances as well as children.
             (unless (%member accessor (and include (%get include :struct-accessors)))
               (push accessor accessors)
-              (setf (fdefinition accessor) (%%structure-function (lambda (object)
-                (%%structure-access object class slot nil nil)) class slot 0))
-              (unless (%member slot-name readonly)
-                (setf (fdefinition (list 'setf accessor)) (%%structure-function (lambda (value object)
-                  (%%structure-access object class slot value t)) class slot 1))))))
+              (multiple-value-bind (reader writer) (%struct-access-functions class slot)
+                (setf (fdefinition accessor) (%%structure-function reader class slot 0))
+                (unless (%member slot-name readonly)
+                  (setf (fdefinition (list 'setf accessor))
+                    (%%structure-function writer class slot 1)))))))
         (setf (%get class :struct-accessors) accessors))
       (unless constructor-option (setq constructors (list (list (%struct-name "MAKE-" text package)))))
-      ;; Keep actual generated names, including custom and BOA constructors.
-      ;; Typed structures have a descriptor even when they have no class.
-      (setf (%get class :struct-functions) (list* predicate copier (%map 'car constructors)))
-      (%%while constructors
-        (let* ((spec (pop constructors)) (constructor (car spec)) (boa (cadr spec)))
-          (if (cdr spec)
-              (setf (fdefinition constructor) (%struct-boa-function class boa))
-              (progn (setf (%get class :struct-reader-constructor) constructor)
-                (setf (fdefinition constructor) (%%structure-function
-                  (lambda (&rest args) (%struct-construct class args)) class nil 2))))))
-      (when predicate (setf (fdefinition predicate)
-        (%%structure-function
-          (if representation (lambda (object) (%%typed-structure-p object class))
-              (lambda (object) (%instancep object class)))
-          class representation 22)))
-      (when copier
-        (setf (fdefinition copier)
-          (if representation
-              (lambda (object)
-                (unless (typep object representation)
-                  (error 'type-error :datum object :expected-type representation))
-                (copy-seq object))
-              (%%structure-function
-                (lambda (object)
-                  (unless (%instancep object class) (error 'type-error :datum object :expected-type class))
-                  (%%structure-copy object))
-                class nil 23))))
-      (when printer-option
-        (%ensure-method 'print-object nil '(object stream) (list class (find-class t))
-          (lambda (args next)
-            (let ((object (car args)) (stream (cadr args)))
-              (if (cdr printer-option)
-                  (let* ((name (cadr printer-option))
-                         (printer (if (functionp name) name (fdefinition name))))
-                    (if (eq (car printer-option) :print-function)
-                        (funcall printer object stream %structure-print-depth)
-                        (funcall printer object stream)))
-                  (%%print-structure object stream))
-              object)) nil))
+      (%install-structure-functions class representation constructors predicate copier printer-option)
       name)))
 (defun %expand-struct-spec (spec)
   (if (symbolp spec) (%quote spec)
@@ -2148,7 +2160,7 @@
 (defparameter %raw-add-direct-method (fdefinition 'add-direct-method))
 (defparameter %raw-add-method (fdefinition 'add-method))
 (defparameter %raw-ensure-generic (fdefinition 'ensure-generic-function-using-class))
-(defun %promote (name ll specializers property)
+(define-closure-factory %promote (name ll specializers property)
   (let* ((original (fdefinition name))
          (gf (funcall %raw-ensure-generic nil name :lambda-list
                (if (%member name '(allocate-instance initialize-instance make-instance reinitialize-instance

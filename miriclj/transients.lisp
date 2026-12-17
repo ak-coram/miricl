@@ -29,7 +29,7 @@
 
 (defun transient-lookup (edit key)
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
-    (cond (used (let ((i (array-map-index backing key used t)))
+    (cond (used (let ((i (array-map-index backing key used)))
                   (if i (values (aref backing (1+ i)) t) (values nil nil))))
           ((eq :vector (clj-transient-kind edit)) (value-lookup backing key))
           (t (stored-map-lookup backing key)))))
@@ -46,7 +46,7 @@
   (let* ((backing (editable-backing edit)) (used (clj-transient-used edit)))
     (when (eq :set (clj-transient-kind edit)) (raise-clj :type "assoc! requires a map or vector"))
     (cond (used
-           (let ((i (array-map-index backing key used t)))
+           (let ((i (array-map-index backing key used)))
              (cond (i (setf (aref backing (1+ i)) val))
                    ((< used (length backing))
                     (setf (aref backing used) key (aref backing (1+ used)) val
@@ -68,7 +68,7 @@
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
     (unless (eq kind (clj-transient-kind edit)) (raise-clj :type "Expected a transient ~A" kind))
     (if used
-        (let ((i (array-map-index backing key used t)) (last (- used 2)))
+        (let ((i (array-map-index backing key used)) (last (- used 2)))
           (when i
             (setf (aref backing i) (aref backing last)
                   (aref backing (1+ i)) (aref backing (1+ last))

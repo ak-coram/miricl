@@ -5,6 +5,14 @@
 
 (defvar *runtime-library-compiler-statistics* t)
 
+;; Interpreted closures retain the entire lexical environment. Install
+;; private factories as plain lambdas so their closures need not retain
+;; an implicit BLOCK. Use DEFUN when the body needs a named exit.
+(defmacro define-closure-factory (name parameters &body body)
+  `(setf (fdefinition ',name) (lambda ,parameters ,@body)))
+
+(setf (get 'define-closure-factory 'runtime-inline-macro) t)
+
 ;; Libraries execute in the guest evaluator. No host macroexpansion or reader
 ;; is needed at runtime, and their uninterned symbols cannot capture user names.
 (defun lower-runtime-library (form)

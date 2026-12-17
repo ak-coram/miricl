@@ -56,6 +56,12 @@ native modules without the optimizing compiler. ASDF is loaded separately.
 Node and browser adapters instantiate generated modules. WASI supports linked
 code and portable FASLs, with dynamic native-code loading unavailable.
 
+Interpreted closures retain their entire lexical environment in a saved
+image. Private runtime factories create long-lived closures in a small
+scope, outside the code that parses their definitions. A factory that
+needs no named exit can use a plain lambda to avoid retaining an implicit
+block. Closures still share the binding cells of their enclosing scope.
+
 The host cross-compiler emits runtime kernels. For self-compilation the
 image builder captures the shipping sources in file order before installing
 native code. The interpreted compiler inside Wasm compiles small sealed
@@ -458,7 +464,10 @@ A loop with a conditional exit can scan a prefix of one vector using
 an invariant operand, a second window or a standard predicate. The
 runtime validates each selected element and stops before a decisive
 or uncertain test. Ordinary code performs that iteration, including
-the branch and any nonlocal transfer. [[*Searching, editing and case conversion][Sequence searches]] share the scans.
+the branch and any nonlocal transfer. An integer sum can include a
+guarded read if the checked load proves every continuing test on that
+same value. Packed integers can be wider than the immediate values
+accepted from simple vectors. [[*Searching, editing and case conversion][Sequence searches]] share the scans.
 
 Within one packed array the compiler can also group stores and sums
 of selected reads. It derives each store and summand from the values
@@ -1758,6 +1767,13 @@ New entries and the replacement image section become visible together.
 Images retain code and Lisp data. Host-provided namespaces and Node's
 module cache remain external to the saved graph.
 
+The synchronous JavaScript bridge returns one reference. A separate
+status distinguishes a void result or an exception from one Lisp
+value, including NIL. The host publishes the status after nested
+callbacks finish. Wasm consumes it before Lisp can run again. Wasm
+restores the previous call depth on return and the host restores it
+when a transfer unwinds past the call.
+
 The external Node launcher includes terminal support. The WASI terminal
 component provides a Wasmtime relay and carries the Node compiler image
 and relay core in separate custom sections. The launcher checks enclosing
@@ -1862,6 +1878,12 @@ can share that selection. Recursive cells, mutable fields and calls
 under source debugging keep ordinary dispatch. Selection never invokes
 the callback. A held Var still reads its binding after argument evaluation.
 
+For an anonymous zero-argument function passed to the built-in lazy
+sequence constructor, the frontend can pass the worker directly.
+It checks the captured constructor by identity. A replacement receives
+an ordinary Clojure function that can escape. Named or annotated
+functions, multiple signatures and source debugging keep the wrapper.
+
 =recur= evaluates all new values before updating private loop cells.
 Each iteration binds the source names anew, so closures retain the
 values visible when they were created. An immediate predicate in a
@@ -1893,6 +1915,11 @@ Keyword, symbol and map calls share lookup with =get=. Built-in
 collections handle it directly. Records and user types dispatch through
 the current =ILookup= method for the requested arity.
 
+String positions count UTF-16 code units. A lookup reads a stored
+unit directly or scans a character string only up to the requested
+unit. Either half of a surrogate pair can be the result. Numeric
+=get= keys use 32-bit narrowing, while =nth= checks the index range.
+
 Single-input =map= and =filter= defer work until a caller requests a
 result. A counted integer range or forward vector cursor supplies up
 to 32 elements at a time. A suffix of a vector or realized chunk keeps
@@ -1903,10 +1930,13 @@ element at a time.
 
 Three-argument =clojure.core/reduce= follows sequence order through
 vector blocks, maps, sets and cursors over ranges, arrays, text or
-lazy results. Each traversal loop calls the selected function directly
-and unwraps the first Reduced result before reading the next item.
-Only a fully consumed chunk supplies a continuation. FSet owns its
-traversal loop, so its callbacks use a nonlocal exit to stop early.
+lazy results. The exact built-in addition and subtraction workers can
+accumulate integer ranges and vector prefixes directly when every
+partial result fits a Long. A vector miss resumes ordinary reduction
+with the item already read. Callback loops unwrap the first Reduced
+result before reading the next item. Only a fully consumed chunk
+supplies a continuation. FSet owns its traversal loop, so its callbacks
+use a nonlocal exit to stop early.
 Direct traversal in =map= and =reduce= requires links to the original
 operations. Live dependencies and source debugging keep the Clojure
 implementation.

@@ -40,9 +40,10 @@
   (assert (= lo (aget (long-array [promoted]) 0))))
 
 (defn linked-add [a b] (+ a b))
+(defn linked-parity [x] [(even? x) (odd? x)])
 
 (ns arithmetic-check (:require [clojure.core :as c]
-                               [arithmetic-linked :refer [hi same-number? linked-add]]))
+                               [arithmetic-linked :refer [hi same-number? linked-add linked-parity]]))
 (defn add-pair [a b] (+ a b))
 (assert (= [true [1 1 1] [1 1] [7 3] [] [1] 6]
            (with-redefs [clojure.core/= vector clojure.core/mod vector clojure.core/+ vector]
@@ -74,6 +75,14 @@
   (with-redefs [clojure.core/pos? vector]
     (assert (= [false true false] (signs hi)))
     (assert (= [hi] (#'pos? hi)))))
+
+(let [big (inc hi) xs [hi big]
+      captured (map odd? xs) live (map #'odd? xs)]
+  (with-redefs [clojure.core/even? vector clojure.core/odd? vector]
+    (assert (= [true false] (linked-parity big)))
+    (assert (= [hi] (even? hi) (odd? hi)))
+    (assert (= [true false] captured))
+    (assert (= [[hi] [big]] live))))
 
 (let [captured + live #'clojure.core/+]
   (assert (same-number? 9223372036854775808N (apply captured [hi 1])))

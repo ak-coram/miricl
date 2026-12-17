@@ -726,7 +726,7 @@
 (defparameter %hash-threshold-type '(real 0 1))
 ;; Portable source pathnames. Filesystem access is confined to mounted sources.
 (defun pathnamep (object) (= (%%tag object) 28))
-(defun %standard-dispatch-function (code)
+(define-closure-factory %standard-dispatch-function (code)
   (lambda (stream character argument) (%%reader-dispatch-sub stream code character argument)))
 (defun %namestring (object) (if (stringp object) object (namestring (pathname object))))
 (defun namestring (object) (%%raw-class (pathname object)))
@@ -1426,7 +1426,7 @@
 
 ;; The interpreter's native condition frame is also the expansion target.
 ;; Capturing NAME keeps a copied expander independent of its new macro name.
-(defun %condition-form-expander (name minimum maximum)
+(define-closure-factory %condition-form-expander (name minimum maximum)
   (lambda (form environment) (declare (ignore environment))
     (let ((count (length (cdr form))))
       (unless (and (>= count minimum) (or (not maximum) (<= count maximum)))

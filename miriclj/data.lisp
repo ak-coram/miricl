@@ -815,25 +815,29 @@
        (eql (named-value-separator left) (named-value-separator right))
        (string= (named-value-text left) (named-value-text right))))
 
-(defun array-map-index (pairs key &optional (end (length pairs)) object-comparison)
+(defun array-map-index (pairs key used)
+  ;; NIL searches a persistent map by value. Constructors and transients
+  ;; pass the number of occupied slots and also accept identical NaNs,
+  ;; even when the array is full.
   ;; Dispatch once per search. Symbols and noncanonical keywords still
   ;; compare by kind, namespace boundary and text. Long and BigInt share
-  ;; one numeric domain. Keep identity-sensitive NaNs on the general path.
-  (cond ((clj-nil-p key)
-         (loop for i from 0 below end by 2 when (clj-nil-p (svref pairs i)) return i))
-        ((clj-integer-p key)
-         (let ((n (integer-magnitude key)))
+  ;; one numeric domain.
+  (let ((end (or used (length pairs))))
+    (cond ((clj-nil-p key)
+           (loop for i from 0 below end by 2 when (clj-nil-p (svref pairs i)) return i))
+          ((or (integerp key) (clj-bigint-p key))
+           (let ((n (if (integerp key) key (clj-bigint-integer key))))
+             (loop for i from 0 below end by 2 for old = (svref pairs i)
+                   when (cond ((integerp old) (eql n old))
+                              ((clj-bigint-p old) (eql n (clj-bigint-integer old)))
+                              ;; A restored ratio can have unreduced components.
+                              ((typep old 'ratio) (value-equal key old)))
+                     return i)))
+          ((named-value-p key)
            (loop for i from 0 below end by 2 for old = (svref pairs i)
-                 when (cond ((integerp old) (eql n old))
-                            ((clj-bigint-p old) (eql n (clj-bigint-integer old)))
-                            ;; A restored ratio can have unreduced components.
-                            ((typep old 'ratio) (value-equal key old)))
-                   return i)))
-        ((named-value-p key)
-         (loop for i from 0 below end by 2 for old = (svref pairs i)
-               when (or (eq key old) (and (named-value-p old) (same-name-p key old))) return i))
-        (t (loop for i from 0 below end by 2 for old = (svref pairs i)
-                 when (or (and object-comparison (eq key old)) (value-equal key old)) return i))))
+                 when (or (eq key old) (and (named-value-p old) (same-name-p key old))) return i))
+          (t (loop for i from 0 below end by 2 for old = (svref pairs i)
+                   when (or (and used (eq key old)) (value-equal key old)) return i)))))
 
 (defun stored-map-lookup (storage key)
   (multiple-value-bind (val found original) (fset2:lookup storage (storage-object key))
@@ -851,7 +855,7 @@
 (defun map-lookup (value key)
   (let ((storage (collection-storage value)))
     (if (simple-vector-p storage)
-        (let ((index (array-map-index storage key)))
+        (let ((index (array-map-index storage key nil)))
           (if index (values (svref storage (1+ index)) t (svref storage index))
               (values nil nil nil)))
         (with-tree-order value (stored-map-lookup storage key)))))
@@ -866,9 +870,7 @@
                (multiple-value-bind (present found) (with-tree-order value (fset2:lookup storage (storage-object key)))
                  (values (language-object found) present)))))
         ((and (clj-string-p value) (clj-number-p key))
-         (let ((units (text-units value)) (i (number-int-value key)))
-           (if (<= 0 i (1- (length units))) (values (code-unit-character (aref units i)) t)
-               (values nil nil))))
+         (text-lookup value (number-int-value key)))
         ((and (vectorp value) (clj-number-p key))
          (let ((index (number-int-value key)))
            (if (<= 0 index (1- (length value))) (values (array-language-value value index) t)
@@ -1118,7 +1120,7 @@
 (defconstant +array-map-slots+ 16)
 
 (defun array-map-assoc (pairs key val)
-  (let ((i (array-map-index pairs key)))
+  (let ((i (array-map-index pairs key nil)))
     (cond (i (if (eq val (aref pairs (1+ i))) pairs
                  (let ((copy (copy-seq pairs))) (setf (aref copy (1+ i)) val) copy)))
           ((< (length pairs) +array-map-slots+) (concatenate 'vector pairs (vector key val)))
@@ -1132,7 +1134,7 @@
   ;; Only an assoc which adds a new key promotes the result to a hash map.
   (when (oddp (length items)) (raise-clj :arity "Map constructor expects key/value pairs"))
   (let ((pairs (make-array (length items))) (used 0))
-    (loop for (key val) on items by #'cddr for i = (array-map-index pairs key used t) do
+    (loop for (key val) on items by #'cddr for i = (array-map-index pairs key used) do
       (cond (i (when reject-duplicates (raise-clj :argument "Duplicate map key ~A" (pr-value key)))
                (setf (aref pairs (1+ i)) val))
             (t (setf (aref pairs used) key (aref pairs (1+ used)) val)
@@ -1339,17 +1341,30 @@
   (checked-fixed-integer value -2147483648 2147483647))
 
 (defun checked-fixed-integer (value low high &optional allow-character)
-  (if (and allow-character (clj-character-p value))
-      (setf value (clj-character-code value))
-      (checked-number value))
-  (cond ((eq (float-special value) :nan) 0)
-        ((or (eql -1 (number-order value low)) (eql 1 (number-order value high)))
-         (raise-clj :arithmetic "Integer outside [~D,~D]" low high))
-        ((floatp value) (min high (max low (truncate value))))
-        ((clj-decimal-p value)
-         (if (>= (clj-decimal-scale value) (length (integer-digits (clj-decimal-unscaled value))))
-             0 (truncate (decimal-rational value))))
-        (t (truncate (integer-magnitude value)))))
+  ;; Test exact inputs before truncating them, including boxed BigInts.
+  (unless (realp value)
+    (cond ((and allow-character (clj-character-p value)) (setf value (clj-character-code value)))
+          ((clj-bigint-p value)
+           (setf value (clj-bigint-integer value))
+           (unless (integerp value) (raise-clj :type "Expected an integer")))
+          (t (checked-number value))))
+  (cond ((rationalp value)
+         (when (<= low value high)
+           (return-from checked-fixed-integer
+             (if (integerp value) (values value 0) (truncate value)))))
+        ((floatp value)
+         ;; NUMBER-ORDER compares floats to the binary64 bounds. Long.MAX_VALUE
+         ;; rounds to 2^63, so keep the clamp after truncation.
+         (let ((special (float-special value)))
+           (when (eq special :nan) (return-from checked-fixed-integer 0))
+           (when (and (null special) (<= (float low 1d0) value (float high 1d0)))
+             (return-from checked-fixed-integer (min high (max low (truncate value)))))))
+        ((and (clj-decimal-p value)
+              (not (eql -1 (number-order value low))) (not (eql 1 (number-order value high))))
+         (return-from checked-fixed-integer
+           (if (>= (clj-decimal-scale value) (length (integer-digits (clj-decimal-unscaled value))))
+               0 (truncate (decimal-rational value))))))
+  (raise-clj :arithmetic "Integer outside [~D,~D]" low high))
 
 (defun arithmetic-op (op x y)
   (ecase op (:add (+ x y)) (:subtract (- x y)) (:multiply (* x y)) (:divide (/ x y))))
@@ -1703,7 +1718,8 @@
       (if (simple-vector-p v) (copy-seq v) (object-array-from v))))
 (defun clj-first (v)
   (with-seq-storage (v state) (cursor-read :first v state) (list-storage-first state)
-    (seq-first (seq-from-collection v))))
+    (if (clj-string-p v) (values (text-lookup v 0))
+        (seq-first (seq-from-collection v)))))
 
 (defun clj-tail (v)
   (with-seq-storage (v state) (cursor-read :rest v state) (list-storage-next state)
@@ -1860,7 +1876,7 @@
     (unless (kindp v kind) (raise-clj :type "Expected a ~A" kind))
     (let* ((data (collection-storage v))
            (new (if (simple-vector-p data)
-                    (let ((i (array-map-index data k)))
+                    (let ((i (array-map-index data k nil)))
                       (if i (concatenate 'vector (subseq data 0 i) (subseq data (+ i 2))) data))
                     (with-tree-order v (fset2:less data (storage-object k))))))
       (if (eq data new) v (map-or-set-with-storage v kind new (value-meta v))))))
@@ -2075,10 +2091,18 @@
   (unless (named-value-p v) (raise-clj :type "namespace requires a symbol or keyword"))
   (when (named-value-separator v) (subseq (named-value-text v) 0 (named-value-separator v))))
 
-(defcore "even?" (1 1) (x)
-  (unless (clj-integer-p x) (raise-clj :type "Expected an integer")) (clj-bool (evenp (integer-magnitude x))))
-(defcore "odd?" (1 1) (x)
-  (unless (clj-integer-p x) (raise-clj :type "Expected an integer")) (clj-bool (oddp (integer-magnitude x))))
+(defun checked-bigint-integer (x)
+  (if (clj-bigint-p x) (clj-bigint-integer x)
+      (raise-clj :type "Expected an integer")))
+
+(defun clj-even (x)
+  (clj-bool (evenp (if (integerp x) x (checked-bigint-integer x)))))
+
+(defun clj-odd (x)
+  (clj-bool (oddp (if (integerp x) x (checked-bigint-integer x)))))
+
+(defcore-forward "even?" (1 1) clj-even)
+(defcore-forward "odd?" (1 1) clj-odd)
 
 (defmacro defcore-sign-test (name worker predicate order)
   `(progn

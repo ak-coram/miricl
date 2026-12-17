@@ -566,6 +566,12 @@
     (check "[(clojure.string/upper-case \"Straße\") (clojure.string/lower-case \"ΟΣ\")
              (clojure.string/capitalize \"𐐨Y\") (clojure.string/blank? false)]"
            "[\"STRASSE\" \"ος\" \"𐐨y\" true]")
+    (check "(let [s \"😁x😿y\" half (subs s 1 4)]
+              [(count s) (int (first s)) (int (nth s 4)) (int (get s 5)) (nth s 6 :missing)
+               (int (first half)) (int (nth half 2)) (contains? half 3)
+               (int (get s 4294967296))
+               (try (nth s 4294967296 :missing) (catch ArithmeticException e :overflow))])"
+           "[6 55357 56895 121 :missing 56833 55357 false 55357 :overflow]")
     (check "(let [half (subs \"😁\" 0 1)]
               (= half (with-out-str
                 (let [outer *out*]

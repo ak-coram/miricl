@@ -728,7 +728,7 @@
                 (decf room)))
             (when scope (miriclj.hir::hir-read-variable (caar scope) scope))))))))
 
-(defun lower-arity (name params body environment)
+(defun lower-arity (name params body environment &optional callback)
   (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
     (when (> count 20) (syntax-error-at :arity params "A function accepts at most 20 required parameters"))
     (let* ((*diagnostic-arity* (format nil "~D~A" count (if rest "+" "")))
@@ -756,24 +756,34 @@
                    (recurrent-body patterns
                      (loop for i below (length parameters) collect (miriclj.hir::argument i))
                      environment (lambda (env) (lower-body (function-body-forms params body) env t))))))))
-      (values (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
-                     (when receiver (list (constant-hir t))))
+      (values (if callback
+                  (named-hir 'private-callback callback (constant-hir name) worker (constant-hir (not (null receiver))))
+                  (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
+                         (when receiver (list (constant-hir t)))))
               count rest))))
 
-(defun dispatch-function (name &rest entries)
+(defun name-clj-worker (name worker)
   ;; MIRICL assigns a native closure its function name on installation.
   ;; The uninterned debug symbol belongs to this source function. Release its
   ;; transient binding so closures with captured values can be collected.
-  (when name
-    (dolist (entry entries)
-      (unwind-protect (setf (fdefinition name) (third entry)) (fmakunbound name))))
+  (when name (unwind-protect (setf (fdefinition name) worker) (fmakunbound name)))
+  worker)
+
+(defun dispatch-function (name &rest entries)
   (let ((fixed nil) (variadic nil) (limit 0) (receiver-arities nil))
     (dolist (entry entries)
       (destructuring-bind (count rest worker &optional receiver) entry
+        (name-clj-worker name worker)
         (setf limit (max limit count))
         (when receiver (push (if rest :variadic count) receiver-arities))
         (if rest (setf variadic worker) (push (cons count worker) fixed))))
     (make-clj-function name fixed variadic limit nil receiver-arities)))
+
+(defun private-callback (callable name worker receiver)
+  ;; A replaced constructor may expose the thunk as an ordinary Clojure function.
+  (if (eq callable #'lazy-sequence)
+      (name-clj-worker name worker)
+      (dispatch-function name (list 0 nil worker receiver))))
 
 (defun bind-function-cell (name environment &optional source)
   ;; A named FN* or LETFN* may close over an uninitialized function cell.
@@ -782,7 +792,7 @@
     (setf (miricl-compiler::hir-binding-assigned-p (cdar scope)) t)
     scope))
 
-(defun lower-fn (form args environment)
+(defun lower-fn (form args environment &optional callback)
   (let* ((self (and args (eq (form-kind (first args)) :symbol) (binding-name (pop args))))
          (name (or self *definition-name* (symbol-key "<fn>")))
          (*diagnostic-role* :user)
@@ -792,15 +802,16 @@
                (qualified-name *current-namespace* (symbol-name name))
                (qualified-name (diagnostic-text (or *diagnostic-name* *current-namespace*) 128)
                                (anonymous-name "<fn>" form))))
-         ;; A native worker gets this name when DISPATCH-FUNCTION installs
+         ;; A native worker gets this name when NAME-CLJ-WORKER installs
          ;; it. HIR frames use the entry's own symbol even without a site.
          (entry-name (make-symbol *diagnostic-name*))
-         (debug-name (constant-hir entry-name))
+         (debug-name (unless callback (constant-hir entry-name)))
          (*definition-name* nil)
          (environment (if self (bind-function-cell self environment) environment))
          (*bind-captured-call* (captured-call-binder environment))
          (function
            (cond ((null args) (compile-error-at form "Missing function signature"))
+                 (callback (lower-arity entry-name (car args) (cdr args) environment callback))
                  ((eq (form-kind (first args)) :vector)
                   (named-hir 'dispatch-function debug-name
                     (lower-arity entry-name (car args) (cdr args) environment)))
@@ -1378,7 +1389,13 @@
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
     (let* ((callable (lower-named-operator (car items) environment slot index worker))
-           (arguments (exprs (cdr items) environment))
+           (arguments
+             (if (and (equal op "miriclj.internal/lazy-sequence") (not worker) (not index)
+                      (cdr items) (null (cddr items)) (not (form-meta (car items)))
+                      (not *debug-region*) (not *native-disassembly*) (not *expand-hook*)
+                      (< miriclj.hir::*ordinary-debug-level* 2))
+                 (list (lower-expression (second items) environment nil nil nil nil callable))
+                 (exprs (cdr items) environment)))
            (invoker (nth (length arguments)
                          '(invoke-value-0 invoke-value-1 invoke-value-2
                            invoke-value-3 invoke-value-4 invoke-value-5
@@ -1632,7 +1649,7 @@
                         (debug-site-description *diagnostic-form* expanded))))
     (miriclj.hir::at-origin description environment emitter *native-disassembly*)))
 
-(defun lower-expression (form environment tail &optional expanded restarts as-test)
+(defun lower-expression (form environment tail &optional expanded restarts as-test callback)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (*diagnostic-steps* *diagnostic-steps*)
@@ -1674,7 +1691,15 @@
                                          (not (member (symbol-name key) *pending-names* :test #'equal)))
                                 (compile-error-at expanded "Cannot take the value of macro ~A" (symbol-name key)))
                               (lower-var-reference key var)))))))
-          (:list (lower-call expanded environment tail restarts (unless *debug-region* as-test)))
+          (:list
+           (if (and callback (not *debug-region*) (not *native-disassembly*)
+                    (not (form-meta form)) (not (form-meta expanded))
+                    (equal (operator-name expanded) "fn*")
+                    (second value) (eq (form-kind (second value)) :vector)
+                    (not (form-meta (second value)))
+                    (null (form-value (second value))))
+               (lower-fn expanded (cdr value) environment callback)
+               (lower-call expanded environment tail restarts (unless *debug-region* as-test))))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
            (let ((collection (emit-data kind (exprs value environment))))

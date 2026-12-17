@@ -49,18 +49,25 @@
 
 (define-runtime-function $javascript
     (($operation i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) (:nullable-object)
-  (:locals ($value externref) ($failed i32))
+  (:locals ($value externref) ($failed i32) ($depth i32))
   #@(if (i32.eqz (local.get $operation))
     (then (return (call $bool (i32.eqz (ref.is_null (table.get $javascript-services (i32.const 0))))))))
   #@(if (i32.eq (local.get $operation) (i32.const 1))
     (then (return (call $bool (ref.test (ref $javascript-value) (local.get $a))))))
   #@(if (ref.is_null (table.get $javascript-services (i32.const 0)))
     (then (return (call $apply ,(clos-library-reference 'miricl-js::%unavailable) (ref.null eq)))))
+  ;; The host returns a single reference. Only void results and errors
+  ;; set a status. Consume it before any Lisp reentry, including %RAISE-ERROR.
+  #@(global.set $javascript-status (i32.const 0))
+  #@(local.set $depth (global.get $javascript-depth))
+  #@(global.set $javascript-depth (i32.add (local.get $depth) (i32.const 1)))
   #@(call_indirect $javascript-services (type $javascript-service-type) (local.get $operation)
     (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
-    (extern.convert_any (local.get $c)) (i32.const 0))
-  #@(local.set $failed)
+    (extern.convert_any (local.get $c)) (local.get $depth) (i32.const 0))
   #@(local.set $value)
+  #@(global.set $javascript-depth (local.get $depth))
+  #@(local.set $failed (global.get $javascript-status))
+  #@(global.set $javascript-status (i32.const 0))
   #@(if (i32.eq (local.get $failed) (i32.const 1))
     (then (return (call $apply ,(clos-library-reference 'miricl-js::%raise-error)
       (call $cons (call $javascript-wrap (local.get $value)) (ref.null eq))))))
@@ -163,8 +170,9 @@
     (field $digits (ref null $digits))
     (field $a (mut (ref null eq))) (field $b (mut (ref null eq)))
     (field $c (mut (ref null eq))) (field $external externref))))
-  #@(type $javascript-service-type (func (param i32 externref externref externref) (result externref i32)))
+  #@(type $javascript-service-type (func (param i32 externref externref externref i32) (result externref)))
   #@(table $javascript-services (export "javascript-services") 1 1 funcref)
+  #@(global $javascript-status (export "javascript-status") (mut i32) (i32.const 0))
   ;; Host VM termination can skip JavaScript finally blocks. UNWIND resets
   ;; this counter along with guest dynamic state, allowing safe reuse.
   #@(global $javascript-depth (export "javascript-depth") (mut i32) (i32.const 0))

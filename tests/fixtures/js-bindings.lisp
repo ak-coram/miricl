@@ -35,6 +35,8 @@
     (assert (and (not (boundp name)) (not (fboundp name)))))
   t)
 
+(js:define-import call-detached-void ("sample" "detached") () :void)
+
 (defun check-live-bindings ()
   (assert (search "sample.detached" (documentation 'sample:detached 'function)))
   (assert (search "Origin" (documentation 'sample:detached 'variable)))
@@ -47,7 +49,14 @@
   (assert (js:strict-equal sample:value js:+undefined+))
   (assert (null (find-symbol "MISSING" :sample)))
   (assert (js:from-js (sample:detached)))
-  (assert (js:strict-equal (sample:advance (js:callback (lambda (n) (1+ (js:from-js n))))) 42))
+  ;; A nested void call must leave the outer call's single result intact.
+  (flet ((advance (n)
+           (let ((answer (1+ (js:from-js n))))
+             (assert (null (multiple-value-list (call-detached-void))))
+             answer)))
+    (let ((results (multiple-value-list (sample:advance (js:callback #'advance)))))
+      (assert (and (= (length results) 1) (js:strict-equal (first results) 42)))))
+  (assert (equal (multiple-value-list (js:strict-equal 1 2)) '(nil)))
   (assert (js:strict-equal sample:value 41))
   (assert (js:strict-equal exact:|value| 41))
   (assert (js:strict-equal (sample:detached) "replaced"))

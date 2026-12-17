@@ -197,6 +197,18 @@
   (assert (= 12 (reduce + 0 xs)))
   (assert (= 1 @calls)))
 
+;; A replacement constructor can return its argument to the caller.
+(let [calls (atom 0)
+      make (fn [] (lazy-seq [(swap! calls inc)]))
+      xs (make)
+      f (with-redefs [miriclj.internal/lazy-sequence identity] (make))]
+  (assert (= {:saved true} (meta (with-meta f {:saved true}))))
+  (assert (try (f :wrong) false (catch :default _ true)))
+  (assert (zero? @calls))
+  (assert (= [1] (f)))
+  (assert (= [2] (reduce conj [] xs)))
+  (assert (= 2 (first xs) @calls)))
+
 ;; Stop on the last item of the first chunk. Only a full replay should
 ;; realize its pending tail, even when the reduced payload is itself reduced.
 (let [inputs (range 65) mapped (atom 0) stop (reduced :done)

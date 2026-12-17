@@ -14,7 +14,7 @@ function hostBridge(parameters, results) {
   ]));
 }
 const serviceBridge = hostBridge([i32, f64], [f64]);
-const javascriptBridge = hostBridge([i32, externref, externref, externref], [externref, i32]);
+const javascriptBridge = hostBridge([i32, externref, externref, externref, i32], [externref]);
 const nativeCompilerBridge = hostBridge([externref, externref, externref], [externref]);
 
 // JSPI preserves the evaluator's native Wasm stack while the common scheduler
@@ -442,7 +442,7 @@ class JavaScriptHost {
     this.null = this.link(4);
     this.undefined = this.link(5);
     this.true = this.link(6);
-    const bridge = new WebAssembly.Instance(javascriptBridge, {host: {service: (...args) => this.service(...args)}});
+    const bridge = new WebAssembly.Instance(javascriptBridge, {host: {service: this.invoke.bind(this)}});
     this.vm['javascript-services'].set(0, bridge.exports.service);
   }
 
@@ -740,20 +740,25 @@ class JavaScriptHost {
     return this.fromJS(checked);
   }
 
-  service(op, a, b, c) {
-    const depth = this.depth;
-    this.depth = depth + 1;
+  // The host may call Lisp again before its service returns. Publish status
+  // only at the return boundary, after all such calls have finished.
+  invoke(op, a, b, c, depth) {
     try {
-      const value = this.operation(op, a, b, c);
-      return value === this.void ? [null, 2] : [value, 0];
+      const value = this.service(op, a, b, c);
+      if (value !== this.void) return value;
+      this.vm['javascript-status'].value = 2;
+      return null;
     } catch (cause) {
-      // Lisp transfers must retain their target and unwind through Lisp cleanup.
-      if (cause instanceof WebAssembly.Exception || cause instanceof WebAssembly.RuntimeError) throw cause;
-      return [cause, 1];
-    } finally { this.depth = depth; }
+      // Wasm restores depth on normal return. A transfer bypasses that code.
+      try {
+        if (cause instanceof WebAssembly.Exception || cause instanceof WebAssembly.RuntimeError) throw cause;
+        this.vm['javascript-status'].value = 1;
+        return cause;
+      } finally { this.depth = depth; }
+    }
   }
 
-  operation(op, a, b, c) {
+  service(op, a, b, c) {
     switch (op) {
       case 2: return this.wrap(a === null ? globalThis : globalThis[this.toJS(a)]);
       case 3: return this.wrap(this.toJS(a)[this.toJS(b)]);

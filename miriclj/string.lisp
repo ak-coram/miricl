@@ -20,11 +20,15 @@
   (unless (clj-string-p value) (raise-clj :type "Expected a string"))
   value)
 
+(defmacro supplementary-unit (code lowp)
+  `(if ,lowp (+ #xdc00 (logand ,code #x3ff))
+       (+ #xd800 (ash (- ,code #x10000) -10))))
+
 (defun push-code-units (code buffer)
   (if (< code #x10000) (vector-push-extend code buffer)
-      (let ((n (- code #x10000)))
-        (vector-push-extend (+ #xd800 (ash n -10)) buffer)
-        (vector-push-extend (+ #xdc00 (logand n #x3ff)) buffer))))
+      (progn
+        (vector-push-extend (supplementary-unit code nil) buffer)
+        (vector-push-extend (supplementary-unit code t) buffer))))
 
 (defun append-text-units (text buffer)
   (if (unit-string-p text)
@@ -51,7 +55,25 @@
 
 (defun text-length (text)
   (if (unit-string-p text) (length (unit-string-units text))
-      (+ (length text) (count-if (lambda (c) (> (char-code c) #xffff)) text))))
+      (+ (length text) (loop for c across text count (> (char-code c) #xffff)))))
+
+(defun text-lookup (text index)
+  ;; Guest strings store scalar characters. Advance by one or two UTF-16
+  ;; units until reaching the requested unit, which may split a pair.
+  (when (>= index 0)
+    (if (unit-string-p text)
+        (let ((units (unit-string-units text)))
+          (when (< index (length units))
+            (return-from text-lookup (values (code-unit-character (aref units index)) t))))
+        (loop for c across text for code = (char-code c) do
+          (cond ((> code #xffff)
+                 (when (< index 2)
+                   (return-from text-lookup
+                     (values (make-surrogate (supplementary-unit code (plusp index))) t)))
+                 (decf index 2))
+                ((zerop index) (return-from text-lookup (values (code-unit-character code) t)))
+                (t (decf index))))))
+  (values nil nil))
 
 (defcore "subs" (2 3) (text start &optional (end nil supplied))
   (let* ((units (text-units (require-text text))) (length (length units))
