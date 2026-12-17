@@ -68,34 +68,56 @@ I prefer an unethical sausage to no sausage.
 Yes, tokens don't grow on trees and that's what I spend any funding
 on.
 
-** Usage
+** Run the terminal REPL
 
-*** Start a REPL
+Download [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] and install Node.js 26. The same script works in sh
+and PowerShell. Running =miricl= opens a Common Lisp REPL with ASDF
+and Quicklisp already loaded.
 
-Open the [[https://ak-coram.github.io/miricl/index.html][standalone browser REPL]] or run a terminal REPL locally.
+Save the download in a directory on your =PATH= so you can start the
+REPL from any project directory.
 
-Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] into one directory. With Node.js 26,
-start a REPL there.
+- On Unix, keep the filename =miricl= and make it executable. For
+  example, if you saved it in =~/.local/bin=, run
+  =chmod +x ~/.local/bin/miricl=.
+- On Windows, save it as =miricl.ps1= in a directory on your user
+  =PATH=. Open a new PowerShell window if you changed =PATH=.
+
+Start the REPL from your project directory.
 
 #+begin_src sh
-node miricl.js miricl.wasm
+miricl
 #+end_src
-
-With Wasmtime 51, download just the [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] terminal image.
-The WASI adapter currently requires a non-ARM host.
-
-#+begin_src sh
-wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
-#+end_src
-
-Both terminal REPLs read and write real files. Node.js resolves relative
-paths from the working directory and accepts absolute host paths.
-Use =--directory PATH= to treat a project directory as the Lisp root.
-Wasmtime grants access through preopens. The command above maps the
-working directory to the Lisp root. Browser access through the
-development server is read-only on the host.
 
 Try =(+ 20 22)=. You should see =42=. Enter =:quit= to exit.
+
+Run =miricl --help= to list the options or =miricl --version= to see the
+runtime Git revision (=unknown= when unavailable). Set =NODE= to the
+path of a Node.js executable to override =node= on =PATH=.
+
+#+begin_src sh
+miricl --swank-port 4010 --slynk-port 4011
+miricl --dev-server --directory my-site
+#+end_src
+
+The first command starts both [[file:editor.org][editor servers]] on loopback. Omit either
+flag to skip loading that library. The second serves an existing
+browser application and waits for its browser REPL to connect.
+The script includes the relay. The application supplies the web page
+and its assets.
+
+** Usage
+
+*** Terminal files and saved images
+
+The terminal REPL reads and writes host files. Relative paths start
+in the working directory. Use =miricl --directory PATH= to treat a
+project directory as the Lisp root. Browser access through the
+development server is read-only on the host.
+
+To open a saved image, run =miricl my-image.wasm=. The image uses its
+own runtime and libraries. Use =--editor-port= to authorize listeners
+that you start in that image.
 
 The default DEBUG 1 keeps source locations and function signatures.
 DEBUG 0 omits both but can still report errors in the current input.
@@ -123,16 +145,10 @@ loader and [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]].
 </script>
 #+end_src
 
-To serve the directory locally, put [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] there and run
-one of these commands.
+Start the development server in the directory containing =index.html=.
 
 #+begin_src sh
-# Node.js
-node miricl.js miricl-repl.wasm --dev-server
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
-  --dir .::. miricl-repl.wasm --dev-server
+miricl --dev-server --directory .
 #+end_src
 
 Open [[http://127.0.0.1:8000/index.html][the page]] in a browser with WasmGC and Wasm exception handling.
@@ -142,6 +158,38 @@ enable development mode below.
 The base image includes the native compiler. For lightweight scripting,
 use [[https://ak-coram.github.io/miricl/miricl-interpreter.wasm][miricl-interpreter.wasm]] instead. Both images contain their own
 JavaScript adapter, which the same loader reads in browsers and Node.
+
+*** Development server flags
+:PROPERTIES:
+:CUSTOM_ID: development-server-flags
+:END:
+
+Use =--dev-server --repl-bridge= together for HTTP, WebSocket and TCP.
+
+| Flag | Effect |
+|------+--------|
+| =--browser-repl= | Connect the terminal to a browser over WebSocket. |
+| =--dev-server= | Start the browser REPL and serve files over HTTP. |
+| =--repl-bridge= | Start the browser REPL and accept TCP REPL clients. |
+| =--directory PATH= | Serve PATH instead of the current directory. In local terminal mode, use PATH as the Lisp filesystem root. |
+| =--http-port PORT= | Set the HTTP port for =--dev-server= (default 8000). |
+| =--websocket-port PORT= | Set the WebSocket port for any browser mode (default 4006). |
+| =--tcp-port PORT= | Set the TCP port for =--repl-bridge= (default 4005). |
+| =--editor-port PORT= | Allow the guest to open a loopback listener. Repeat for up to eight ports. |
+
+For example, serve =my-site= on port 8080 and connect a TCP REPL client
+to =127.0.0.1:5005=.
+
+#+begin_src sh
+miricl --dev-server --directory my-site --http-port 8080 --repl-bridge --tcp-port 5005
+#+end_src
+
+Use distinct ports from 1 to 65535. If you change the WebSocket port,
+set the page's =dev.url= to match, for example
+~{dev: {url: "ws://127.0.0.1:5006/repl"}}~ for =--websocket-port 5006=.
+In browser mode the page starts the editor server. The automatic
+=--swank-port= and =--slynk-port= flags apply only to local terminal
+sessions.
 
 *** Develop in the browser
 
@@ -202,12 +250,7 @@ Restart the development server with =--repl-bridge= to enable the TCP
 REPL, then reload the [[http://127.0.0.1:8000/index.html?dev][development page]].
 
 #+begin_src sh
-# Node.js
-node miricl.js miricl-repl.wasm --dev-server --repl-bridge
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
-  --dir .::. miricl-repl.wasm --dev-server --repl-bridge
+miricl --dev-server --repl-bridge
 #+end_src
 
 In your Lisp source buffer, use =M-:= to evaluate this expression.
@@ -242,15 +285,13 @@ Use both flags and [[http://127.0.0.1:8000/index.html?dev&swank&slynk][both serv
 :CUSTOM_ID: quicklisp
 :END:
 
-Put matching copies of =miricl.js=, =miricl.wasm=, =miricl-repl.wasm=,
-[[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] and =miricl-loader.mjs= in one working directory.
-Quicklisp is part of the ASDF library. By default, it installs systems in
-=quicklisp/= under the REPL's working directory. Loading the library works offline.
+The =miricl= command loads ASDF and Quicklisp automatically, even offline.
+By default, Quicklisp installs systems in =quicklisp/= under the REPL's
+working directory.
 
 **** Define the local project
 
-ASDF looks in the working directory where you loaded =miricl-asdf.wasm=.
-For example, save this as =local-example.asd= there.
+Save this as =local-example.asd= in your project directory.
 
 #+begin_src lisp
 (asdf:defsystem "local-example"
@@ -277,14 +318,10 @@ Save the entry point in =local-example.lisp=.
 
 **** Install dependencies from a terminal
 
-Start either REPL in the working directory.
+Start the REPL in the directory containing =local-example.asd=.
 
 #+begin_src sh
-# Node.js
-node miricl.js miricl.wasm
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
+miricl
 #+end_src
 
 Enter these forms one at a time. Quicklisp finds the local project
@@ -293,7 +330,6 @@ HTTPS if needed. The local project stays in place. As with other Lisp
 software, load only systems you trust.
 
 #+begin_src lisp
-(load "miricl-asdf.wasm")
 (ql:quickload :local-example)
 (local-example:run)
 ;; => (10 11 12 13 14)
@@ -303,12 +339,13 @@ For a project outside the search path, register its definition with
 =(asdf:load-asd (truename "path/to/local-example.asd"))= before calling
 =ql:quickload=.
 
-Enter =:quit= to exit. You can reuse the same installation from either
-terminal or from a browser.
+Enter =:quit= to exit. The browser can reuse the installed dependencies.
 
 **** Reuse the installation through the development server
 
-Save the following as =index.html= in the same directory.
+The browser runs its own Lisp image. Download matching copies of
+[[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]], [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] into the project
+directory. Save the following as =index.html= there.
 
 #+begin_src html
 <!doctype html>
@@ -319,15 +356,10 @@ Save the following as =index.html= in the same directory.
 </script>
 #+end_src
 
-Start one of these servers in that directory.
+Start the development server in the project directory.
 
 #+begin_src sh
-# Node.js
-node miricl.js miricl-repl.wasm --dev-server
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
-  --dir .::. miricl-repl.wasm --dev-server
+miricl --dev-server --directory .
 #+end_src
 
 Open [[http://127.0.0.1:8000/index.html][the local page]]. The same terminal now evaluates Lisp in the browser.
@@ -350,17 +382,11 @@ the terminal first.
 
 **** Build and ship the application
 
-Enter =:quit= to stop the development server. From the directory containing
-=local-example.asd= and =quicklisp/=, run either command.
+Enter =:quit= to stop the development server. Build the application
+from the directory containing =local-example.asd= and =quicklisp/=.
 
 #+begin_src sh
-# Node.js
-node miricl.js --optimize local-example --native \
-  --entry LOCAL-EXAMPLE:RUN --output app.wasm
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm \
-  --optimize local-example --native --entry LOCAL-EXAMPLE:RUN --output app.wasm
+miricl --optimize local-example --native --entry LOCAL-EXAMPLE:RUN --output app.wasm
 #+end_src
 
 The optimizer keeps =local-example:run= and the code it needs from
@@ -395,12 +421,15 @@ just build-asdf
 just test
 #+end_src
 
+After =just build-asdf=, run =just build-swank build-slynk build-launcher=
+to write =build/launchers/miricl=. Packaging uses the matching images
+already built.
+
 ** JavaScript interop
 
 The =MIRICL-JS= package has the nickname =JS=. Try these forms in the
-browser or Node.js REPL. Use =(js:available-p)= to check for a
-JavaScript host. The standalone Wasmtime REPL returns =NIL= and
-signals =js:javascript-unavailable= on JavaScript calls.
+browser or the =miricl= terminal REPL. Use =(js:available-p)= to check
+for a JavaScript host.
 
 *** Call JavaScript from Lisp
 
@@ -549,6 +578,20 @@ On JavaScript hosts, =js:make-weak-hash-table= accepts =:weakness :key=
 or =:weakness :value=. Use a standard test with its default hash function.
 The usual Lisp hash table operations work on the result.
 =js:hash-table-weakness= returns =:key=, =:value= or =NIL=.
+
+** Run with Wasmtime
+
+Download [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] and use Wasmtime 51 on a non-ARM host.
+This command maps the working directory to the Lisp root.
+
+#+begin_src sh
+wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
+#+end_src
+
+For ASDF and Quicklisp, place [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in that directory and
+evaluate =(load "miricl-asdf.wasm")=. For the development server, add
+=-S inherit-network=y= before the image and =--dev-server= after it.
+The standalone REPL has no JavaScript host.
 
 ** Legal
 

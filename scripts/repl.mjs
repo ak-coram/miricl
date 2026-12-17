@@ -7,9 +7,17 @@ import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 
+// The generated Node module accepts an asset reader from single-file launchers.
+const asset = null;
+const language = asset?.('language').toString();
+const clojure = language === 'miriclj';
+const servers = new Map();
+const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
+  [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
 const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
 let image;
 let help = false;
+let version = false;
 let browserRepl = false;
 const args = process.argv.slice(2);
 const lispString = value => '"' + value.replace(/["\\]/g, '\\$&') + '"';
@@ -21,9 +29,11 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--native') { options.native = true; continue; }
   if (arg === '--full-trace') { options.fullTrace = true; continue; }
   if (arg === '--no-strip') { options.noStrip = true; continue; }
+  if (arg === '--version') { version = true; continue; }
   if (arg === '--help' || arg === '-h') { help = true; continue; }
   const name = arg.split('=', 1)[0];
-  const key = {'--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
+  const server = serverFlags.get(name);
+  const key = server ?? {'--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
     '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
     '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
   if (key) {
@@ -34,7 +44,11 @@ for (let i = 0; i < args.length; i++) {
     else {
       if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
         throw new RangeError(`${name} must be an integer from 1 to 65535.`);
-      if (key === 'editorPorts') options.editorPorts.push(Number(value));
+      if (server) {
+        if (servers.has(server)) throw new Error(`Specify ${name} only once.`);
+        servers.set(server, Number(value));
+        options.editorPorts.push(Number(value));
+      } else if (key === 'editorPorts') options.editorPorts.push(Number(value));
       else options[key] = Number(value);
     }
     continue;
@@ -43,8 +57,14 @@ for (let i = 0; i < args.length; i++) {
   if (image !== undefined) throw new Error(`Unexpected argument: ${arg}`);
   image = arg;
 }
+// Explicit images use the ordinary Node loader and their own matching libraries.
+const embedded = image === undefined ? asset : null;
+if (servers.size && !embedded)
+  throw new Error('Automatic editor servers require the embedded image. Use --editor-port with an external image.');
 if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
 checkPorts(options.editorPorts);
+if (servers.size && (browserRepl || options.devServer || options.tcpBridge))
+  throw new Error('Automatic editor servers require a local terminal REPL. Use --editor-port for a browser guest.');
 if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || options.editorPorts.length))
   throw new Error('Build operations cannot be combined with browser or server modes.');
 if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
@@ -53,15 +73,23 @@ if (options.optimize && !options.noStrip && !options.entryPoints.length)
 if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || options.native))
   throw new Error('--entry, --keep, --report, --native and --no-strip require --optimize.');
 if (help) {
-  console.log(`Usage: node scripts/repl.mjs [image.wasm] [options]
+  console.log(`Usage: ${language ?? 'node scripts/repl.mjs'} [image.wasm] [options]
 
-  (default)                  Local terminal REPL, without listeners
+  -h, --help                 Show this help
+  --version                  Show the runtime Git revision or unknown${asset ? '\n  NODE                       Environment variable selecting the Node.js executable' : ''}
+
+  (default)                  Local terminal REPL, without listeners${asset ? '\n  image.wasm                 Use an external image instead of the embedded runtime and libraries' : ''}
   --browser-repl             Browser REPL over WebSocket
   --dev-server               Browser REPL and local HTTP server
   --repl-bridge              Browser REPL and TCP listener
   --dev-server --repl-bridge  Browser REPL, HTTP server, and TCP listener
 
-  Local evaluation defaults to miricl.wasm. Listener modes default to miricl-repl.wasm.
+  ${!asset ? 'Local evaluation defaults to miricl.wasm. Listener modes default to miricl-repl.wasm.' :
+    clojure ? '--nrepl-port PORT          Load nREPL and start its local server' :
+    `The embedded local REPL loads ASDF and Quicklisp by default.
+  --swank-port PORT          Load Swank and start its local server for SLIME
+  --slynk-port PORT          Load Slynk and start its local server for SLY`}
+
   --full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
@@ -71,17 +99,23 @@ if (help) {
   --native                   Compile retained application code to WASM
   --no-strip                 Compact all definitions; no entry points required
   --keep PACKAGE:NAME        Retain a dynamically accessed definition (repeatable)
-  --report PATH             Explain retained and removed definitions
-  --output PATH              Application FASL output (ASDF default if omitted)
+  --report PATH              Explain retained and removed definitions
+  --output PATH              Application FASL output (ASDF default if omitted)${clojure ? '\n  ASDF builds require miricl-asdf.wasm in the project directory.' : ''}
 
   --websocket-port PORT       Browser connection port (4006)
-  --tcp-port PORT             TCP REPL port (4005)
+  --tcp-port PORT             TCP REPL port for --repl-bridge (4005)
   --http-port PORT            HTTP port (8000)
   --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
   --directory PATH           Terminal filesystem root or directory to serve`);
+} else if (version) {
+  const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'));
+  try {
+    const {output} = vm.evaluate('(format nil "~A ~A" (lisp-implementation-type) (or (lisp-implementation-version) "unknown"))');
+    console.log((embedded && clojure ? 'miriclj on ' : '') + JSON.parse(output));
+  } finally { vm.close(); }
 } else if (browserRepl || options.devServer || options.tcpBridge) {
   const {startReplBridge} = await import('./repl-bridge.mjs');
-  const bridge = await startReplBridge(image ?? 'miricl-repl.wasm', options);
+  const bridge = await startReplBridge(embedded?.('bridge') ?? image ?? 'miricl-repl.wasm', options);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => bridge.close());
 } else {
   const fullTrace = options.fullTrace || !!(options.bundle || options.optimize);
@@ -127,13 +161,19 @@ if (help) {
   const selectedImage = image ?? 'miricl.wasm';
   // Local REPL evaluation honors the selected core image's policy. Build
   // commands and an explicitly selected WASI component can reuse its Node core.
-  const compilerImage = options.bundle || options.optimize || path.basename(selectedImage) === 'miricl-repl.wasm'
-    ? await replCompilerImage(selectedImage) : undefined;
+  const useComponent = options.bundle || options.optimize || path.basename(selectedImage) === 'miricl-repl.wasm';
+  const compilerImage = embedded ? embedded('image') : useComponent ? await replCompilerImage(selectedImage) : undefined;
   const {TerminalDebugger} = await import('./terminal-debugger.mjs');
   const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
+  let starting = Boolean(embedded);
   const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
     onOutput: output => process.stdout.write(output), onThreadError: report,
     onDebugger: debuggerUI && (event => {
+      // Startup runs before the terminal can drive an interactive debugger.
+      if (starting) {
+        if (event.type === 'stopped') void event.stop.abort();
+        return;
+      }
       if (event.type === 'stopped' && !debuggerUI.sessions.has(event.stop.sessionId))
         remember(event.stop.diagnostic, event.stop.backtrace);
       debuggerUI.handle(event);
@@ -149,6 +189,33 @@ if (help) {
     await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
   }
   const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
+  if (embedded) {
+    try {
+      if (!clojure) {
+        for (const kind of ['asdf', ...servers.keys()]) {
+          const file = '/miricl-' + kind + '.wasm';
+          interpreter.mountFile(file, embedded(kind));
+          await interpreter.evaluateAsync(`(load ${lispString(file)})`, {eof: true});
+        }
+      }
+      for (const [kind, port] of servers) {
+        if (clojure) {
+          interpreter.mountFile('/miriclj-nrepl.wasm', embedded(kind));
+          const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
+          if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
+        } else {
+          await interpreter.evaluateAsync(`(${kind}:create-server :port ${port} :style :spawn :dont-close t)`, {eof: true});
+        }
+        console.error(`${kind} listening on 127.0.0.1:${port}`);
+      }
+      starting = false;
+    } catch (error) {
+      sockets?.close();
+      filesystem.close();
+      interpreter.close();
+      throw error;
+    }
+  }
   if (options.bundle || options.optimize) {
     try {
       const system = lispString(options.bundle ?? options.optimize);

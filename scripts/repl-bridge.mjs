@@ -21,7 +21,8 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
   const ports = [websocketPort, ...(tcpBridge ? [tcpPort] : []), ...(devServer ? [httpPort] : [])];
   checkPorts(editorPorts, ports);
   const authorized = new Set(editorPorts);
-  const core = extractComponentCore(await fs.readFile(component), 'miricl.repl-bridge', `${component} (miricl-repl.wasm)`);
+  const core = component instanceof Uint8Array ? component :
+    extractComponentCore(await fs.readFile(component), 'miricl.repl-bridge', `${component} (miricl-repl.wasm)`);
   const memory = new WebAssembly.Memory({initial: 334});
   const handles = new Map();
   const events = new Map();

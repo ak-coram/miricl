@@ -83,6 +83,19 @@ build-nrepl:
 
 build-editors: build-swank build-slynk build-nrepl
 
+# Package single-file Node commands from existing matching runtime and editor images.
+build-launcher:
+    {{ quote(node) }} scripts/build-launcher.mjs {{ quote(build_dir) }}
+
+build-miriclj-launcher:
+    {{ quote(node) }} scripts/build-miriclj-launcher.mjs {{ quote(build_dir) }} {{ quote(clojure_dir / 'site') }}
+
+test-launcher shell='sh':
+    {{ quote(node) }} tests/launcher.mjs build/launchers {{ quote(shell) }}
+
+test-miriclj-launcher shell='sh':
+    {{ quote(node) }} miriclj/tests/launcher.mjs build/launchers {{ quote(shell) }}
+
 # Test actual distribution commands. The browser cases require Chromium.
 test-editor-transport runtime='node':
     {{ editor_node }} tests/dev-status.mjs {{ quote(precompiled) }} {{ quote(wasi_repl) }} {{ quote(runtime) }}

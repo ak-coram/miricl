@@ -3,7 +3,15 @@
 
 * Choose a library
 
-Download the library and language image from the same build. Each library
+With Node.js 26, the [[file:README.org][single-file commands]] start editor servers directly
+in the terminal REPL. Specify only the servers you want to load.
+
+#+begin_src sh
+miricl --swank-port 4010 --slynk-port 4011
+miriclj --nrepl-port 7888
+#+end_src
+
+For separate files, download the library and language image from the same build. Each library
 runs inside the application and sees the definitions used by its terminal
 and web page. The two Common Lisp servers can run side by side.
 

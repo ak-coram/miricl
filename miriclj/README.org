@@ -1,5 +1,42 @@
 #+title: miriclj
 
+* Run the terminal REPL
+
+Download [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] and install Node.js 26. The same script works in sh
+and PowerShell and contains the Clojure image and nREPL library.
+Save it in a directory on your =PATH= so you can run =miriclj= from
+any project directory.
+
+- On Unix, keep the filename =miriclj= and make it executable with
+  =chmod +x miriclj= in that directory.
+- On Windows, save it as =miriclj.ps1= and use PowerShell.
+
+Start the Clojure REPL from your project directory.
+
+#+begin_src sh
+miriclj
+#+end_src
+
+Try =(+ 20 22)= at the prompt. You should see =42=.
+
+Run =miriclj --help= to list the options.
+Set =NODE= to choose a Node.js executable. Use =miriclj --version=
+for the miricl runtime revision or =unknown= when unavailable.
+
+#+begin_src sh
+miriclj --nrepl-port 7888
+#+end_src
+
+Only =--nrepl-port= loads nREPL and starts a server in the terminal session.
+Use =M-x cider-connect-clj= to connect to =127.0.0.1= on the selected port.
+To stop the server while keeping the prompt, evaluate
+=(nrepl.server/stop-server editor)= in the =user= namespace.
+
+To open a saved image with its own runtime and libraries, run
+=miriclj my-image.wasm=. For ASDF builds with =miriclj --bundle= or
+=miriclj --optimize=, put the matching [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in the project
+directory.
+
 * Run miriclj in a web page
 
 The miriclj browser image runs Clojure on MIRICL and includes its matching
@@ -29,18 +66,6 @@ label to =Hello, world!=.
 =clj('user/greet')= looks up =greet= in the default =user= namespace.
 The button passes it a name and displays the returned string. Keep the
 instance open while the page uses Clojure callbacks.
-
-* Run the terminal REPL
-
-Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]]. Node.js 26 also needs [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]].
-Run either command.
-
-#+begin_src sh
-node miricl.js miriclj-repl.wasm
-
-# Wasmtime 51
-wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm
-#+end_src
 
 * Develop your own browser app
 
@@ -75,17 +100,20 @@ Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/mir
 </script>
 #+end_src
 
-Use the terminal files above to start a development server in the app
-directory. Only the HTML, loader and compressed image need to ship.
+Start a development server from the app directory. Only the HTML,
+loader and compressed image need to ship.
 
 #+begin_src sh
-# Node.js
-node miricl.js miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
-
-# Wasmtime
-wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
-  --dir .::. miriclj-repl.wasm --dev-server --repl-bridge --editor-port 7888
+miriclj --dev-server --directory . --repl-bridge --editor-port 7888
 #+end_src
+
+Use =--directory PATH= to serve another directory. The page starts
+nREPL, so authorize its port with =--editor-port= here. Reserve
+=--nrepl-port= for local terminal sessions.
+
+The [[file:../README.org::#development-server-flags][development server flags]] also include =--http-port= (8000),
+=--websocket-port= (4006) and =--tcp-port= (4005). Use =--browser-repl=
+alone for a WebSocket connection to a page served elsewhere.
 
 Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. When the button is enabled, connect
 your nREPL client to =127.0.0.1:7888=. Evaluate =(user/greet "Ada")= in
@@ -100,10 +128,17 @@ miriclj retries. See [[file:../editor.org][editor setup]] for standalone use.
 * Build and package Clojure code
 
 The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miricl/actions][MIRICL CI]] includes the
-Clojure overlay for =miricl.wasm= and the =miriclj-repl.wasm=
-command for Node and Wasmtime.
+Clojure overlay for =miricl.wasm= and the terminal component.
 
-Run the build commands from the repository root.
+Run the build commands from the repository root. To build the single-file
+Node.js command with its matching Clojure image and nREPL library, run
+
+#+begin_src sh
+just build-miriclj
+just build-nrepl build-miriclj-launcher
+#+end_src
+
+The resulting script is =build/launchers/miriclj=.
 
 To package Clojure source with the browser and WASI images, pass the
 files in load order.
@@ -277,9 +312,9 @@ or =(sale-with-try)= and choose a restart for the missing cable price.
 
 * JavaScript interop
 
-Try these ClojureScript-style forms in Node.js or the browser worksheet.
-=(js-available?)= returns =true= on both and =false= in the standalone
-Wasmtime REPL. The worksheet runs in a worker. For DOM access through
+Try these ClojureScript-style forms in the =miriclj= terminal REPL or
+the browser worksheet. =(js-available?)= returns =true= on both.
+The worksheet runs in a worker. For DOM access through
 =js/document=, embed miriclj in the page's main thread.
 
 ** Call JavaScript from Clojure
@@ -441,3 +476,15 @@ inspect the value JavaScript threw.
      (catch :default e (.-name (ex-cause e))))
 ;; => "SyntaxError"
 #+end_src
+
+* Run with Wasmtime
+
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]] and start the Clojure REPL with Wasmtime 51.
+
+#+begin_src sh
+wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm
+#+end_src
+
+For the browser development example, add =-S inherit-network=y= and
+~--dir .::.~ before the image and =--dev-server --repl-bridge --editor-port 7888=
+after it. The standalone REPL has no JavaScript host.

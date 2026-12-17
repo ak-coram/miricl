@@ -864,6 +864,11 @@ jobs:
               just test-editor-rpc "$runtime" "$mode"
             done
           done
+      - name: Package and test the single-file miricl command
+        run: |
+          just build-launcher
+          just test-launcher
+          just test-launcher pwsh
       - name: Prepare editor downloads
         run: |
           cp editor/NOTICE editor-NOTICE.txt
@@ -875,6 +880,7 @@ jobs:
             miricl-swank.wasm*
             miricl-slynk.wasm*
             editor-NOTICE.txt
+            build/launchers/miricl
           if-no-files-found: error
 
   clojure-editor:
@@ -907,17 +913,56 @@ jobs:
         run: just build-nrepl
       - name: Test bencode, library lifecycle, terminal and both browser relays
         run: just test-nrepl
+      - name: Package and test the single-file miriclj command
+        run: |
+          just build-miriclj-launcher
+          just test-miriclj-launcher
+          just test-miriclj-launcher pwsh
       - name: Prepare nREPL downloads
         run: node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miriclj-nrepl
-          path: miriclj-nrepl.wasm*
+          path: |
+            miriclj-nrepl.wasm*
+            build/launchers/miriclj
           if-no-files-found: error
+
+  windows-launchers:
+    name: PowerShell launchers on Windows
+    needs: [common-lisp-editors, clojure-editor]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          check-latest: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: miricl-editors
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriclj-nrepl
+      - name: Check both short commands on PATH
+        shell: pwsh
+        run: |
+          $bin = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\miricl bin"
+          $env:PATH = "$($bin.FullName);$env:PATH"
+          foreach ($name in 'miricl', 'miriclj') {
+            Copy-Item "build/launchers/$name" "$bin\$name.ps1"
+            & $name --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test miricl with Swank and Slynk
+        run: node tests/launcher.mjs build/launchers pwsh
+      - name: Test miriclj with nREPL
+        run: node miriclj/tests/launcher.mjs build/launchers pwsh
 
   browser-examples:
     name: Assemble browser examples and size report
-    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, common-lisp-editors, clojure-editor]
+    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, windows-launchers]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -984,7 +1029,8 @@ jobs:
           name: miriclj-nrepl
       - name: Assemble the static site and report published payload sizes
         run: |
-          mkdir -p public
+          mkdir -p public/bin
+          cp build/launchers/miricl build/launchers/miriclj public/bin/
           cp editor-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html

@@ -37,6 +37,7 @@ let cli = (await read('repl.mjs')).replace(/^#!.*\n/, '').replace(/^import .*;\n
   .replace("const {replCompilerImage} = await import('./repl-bridge.mjs');", '')
   .replace("const {HostFilesystem} = await import('./host-filesystem.mjs');", '')
   .replace("const {TerminalDebugger} = await import('./terminal-debugger.mjs');", '')
+  .replace('const asset = null;', '')
   .replace('node scripts/repl.mjs', 'node miricl.js');
 const terminalSupport = await localModule('host-filesystem.mjs', 'HostFilesystem') +
   await localModule('host-loopback.mjs', 'HostLoopback, checkPorts') +
@@ -47,17 +48,14 @@ const terminalSupport = await localModule('host-filesystem.mjs', 'HostFilesystem
   await localModule('compilation-statistics.mjs', 'collectCompilationStatistics, writeCompilationStatistics');
 return `${core}
 // The same file is also the Node terminal command; importing it has no CLI effects.
-if (typeof process !== 'undefined' && process.versions?.node && process.argv[1]) {
-  const {fileURLToPath} = await import('node:url');
-  const {realpathSync} = await import('node:fs');
-  if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    const net = (await import('node:net')).default;
-    const fs = (await import('node:fs/promises')).default;
-    const path = (await import('node:path')).default;
-    const readline = (await import('node:readline')).default;
-    ${terminalSupport}
-    ${cli}
-  }
+if (typeof process !== 'undefined' && process.versions?.node && import.meta.main) await runMiricl();
+export async function runMiricl(asset) {
+  const net = (await import('node:net')).default;
+  const fs = (await import('node:fs/promises')).default;
+  const path = (await import('node:path')).default;
+  const readline = (await import('node:readline')).default;
+  ${terminalSupport}
+  ${cli}
 }
 `;
 }
