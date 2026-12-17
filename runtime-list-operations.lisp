@@ -1263,11 +1263,23 @@
             (i32.eq (local.get $character-kind) (i32.const 3)) (local.get $negate)
             (i32.eqz (ref.is_null (local.get $from-end))) (i32.const 1)))
           (call $clear-values) (return (call $int (local.get $count)))))))
+  #@(if (i32.and (ref.is_null (local.get $key)) (call $vectorp-native (local.get $sequence)))
+    (then
+      (call $sequence-predicate-prefix (local.get $function) (local.get $mode) (local.get $item) (local.get $sequence)
+        (local.get $i) (local.get $stop) (i32.eqz (ref.is_null (local.get $from-end))) (local.get $negate)
+        (i32.const 1) (i32.const 0))
+      (local.set $count) (local.set $stop) (local.set $i) (drop)
+      (if (i32.eq (local.get $i) (local.get $stop))
+        (then (call $clear-values) (return (call $int (local.get $count)))))))
   #@(local.set $value (call $count-sequence-value-cl (local.get $item) (local.get $sequence) (local.get $function)
     (array.new_fixed $vector 5 (local.get $key) (call $int (local.get $i))
       (call $int (local.get $stop))
       (call $int (i32.or (local.get $mode) (i32.or (i32.shl (local.get $negate) (i32.const 2))
         (i32.shl (i32.eqz (ref.is_null (local.get $from-end))) (i32.const 3))))) (ref.null eq))))
+  ;; A failed packed EQL or character probe leaves a negative sentinel on lists.
+  #@(if (i32.gt_s (local.get $count) (i32.const 0))
+    (then (local.set $value (call $int (i32.add (local.get $count)
+      (i32.wrap_i64 (call $scalar-integer-value (local.get $value))))))))
   #@(call $clear-values)
   #@(local.get $value))
 

@@ -1,6 +1,90 @@
 ;;;; FIND and POSITION on the current list/string representations.
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
+;; Opcodes match the bounded native loop predicate engine. ITEM is the
+;; first test argument, so the two ordered comparisons exchange roles.
+(define-runtime-function $sequence-predicate-code
+    (($function :nullable-object) ($mode i32)) (i32)
+  (:locals ($id i32))
+  #@(block $miss
+    (local.set $id (i32.sub (call $native-function-header-code (local.get $function)) (i32.const 1)))
+    (br_if $miss (i32.ge_u (local.get $id)
+      (i32.shr_u (array.len (global.get $canonical-builtin-functions)) (i32.const 1))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $function) (array.get $objects
+      (global.get $canonical-builtin-functions) (i32.shl (local.get $id) (i32.const 1))))))
+    (if (local.get $mode)
+      (then
+        ,(wat-symbol-case #@(local.get $id)
+          (zerop #@(return (i32.const 6)))
+          (minusp #@(return (i32.const 8)))
+          (plusp #@(return (i32.const 10)))
+          (oddp #@(return (i32.const 18)))
+          (evenp #@(return (i32.const 19)))))
+      (else
+        ,(wat-symbol-case #@(local.get $id)
+          (= #@(return (i32.const 6)))
+          (/= #@(return (i32.const 7)))
+          (> #@(return (i32.const 8)))
+          (<= #@(return (i32.const 9)))
+          (< #@(return (i32.const 10)))
+          (>= #@(return (i32.const 11)))))))
+  #@(i32.const 0))
+
+;; Return the exact unconsumed interval plus the partial count. A failed
+;; probe in a later strip must never reread data observed before service.
+;; RESULT is meaningful only on completion of FIND or POSITION.
+(define-runtime-function $sequence-predicate-prefix
+    (($function :nullable-object) ($mode i32) ($item :nullable-object) ($sequence :nullable-object)
+     ($first i32) ($stop i32) ($reverse i32) ($negate i32) ($count i32) ($position i32))
+    (:nullable-object i32 i32 i32)
+  (:locals ($op i32) ($flags i32) ($strip i32) ($start i32) ($index i32) ($step i32)
+           ($hit i32) ($kind i32) ($subtotal i32) ($data :nullable-object) ($result :nullable-object))
+  #@(block $done
+    (local.set $op (call $sequence-predicate-code (local.get $function) (local.get $mode)))
+    (br_if $done (i32.eqz (local.get $op)))
+    (if (local.get $mode)
+      (then (local.set $item (ref.i31 (i32.const 0)))
+            (local.set $negate (i32.eq (local.get $mode) (i32.const 2)))))
+    (local.set $flags (i32.or (i32.xor (local.get $negate) (i32.and (local.get $op) (i32.const 1)))
+      (select (i32.const ,+packed-scan-count+) (i32.const 0) (local.get $count))))
+    (local.set $op (i32.shr_u (local.get $op) (i32.const 1)))
+    (local.set $step (select (i32.const -1) (i32.const 1) (local.get $reverse)))
+    (loop $next
+      (br_if $done (i32.eq (local.get $first) (local.get $stop)))
+      (local.set $strip (call $sequence-strip-limit (i32.sub (local.get $stop) (local.get $first)) (i32.const 1)))
+      (br_if $done (i32.eqz (local.get $strip)))
+      (local.set $index (select (i32.sub (local.get $stop) (local.get $strip)) (local.get $first) (local.get $reverse)))
+      (call $array-region (local.get $sequence) (local.get $index) (local.get $strip) (i32.const 1))
+      (local.set $kind) (local.set $start) (local.set $data)
+      (br_if $done (ref.is_null (local.get $data)))
+      (if (local.get $reverse)
+        (then (local.set $start (i32.add (local.get $start) (i32.sub (local.get $strip) (i32.const 1))))))
+      (local.set $hit (if (result i32) (local.get $kind)
+        (then (call $native-packed-predicate (ref.cast (ref $array-blocks) (local.get $data))
+          (local.get $start) (local.get $strip) (local.get $step) (i32.const -1)
+          (local.get $item) (local.get $op) (local.get $flags) (local.get $kind)))
+        (else (call $vector-item-scan (ref.cast (ref $vector) (local.get $data))
+          (local.get $start) (local.get $strip) (local.get $step) (i32.const -1)
+          (local.get $item) (local.get $op) (local.get $flags)))))
+      (br_if $done (i32.lt_s (local.get $hit) (i32.const -1)))
+      (if (local.get $count)
+        (then (local.set $subtotal (i32.add (local.get $subtotal) (local.get $hit))))
+        (else (if (i32.ge_s (local.get $hit) (i32.const 0))
+          (then
+            (local.set $index (select (i32.sub (i32.sub (local.get $stop) (i32.const 1)) (local.get $hit))
+              (i32.add (local.get $first) (local.get $hit)) (local.get $reverse)))
+            (local.set $result (if (result (ref null eq)) (local.get $position)
+              (then (call $int (local.get $index)))
+              (else (call $array-raw-element (local.get $sequence) (local.get $index) (ref.null eq) (i32.const 0)))))
+            (call $sequence-strip-complete (i32.add (local.get $hit) (i32.const 1)) (i32.const 1))
+            (local.set $first (local.get $stop))
+            (br $done)))))
+      (call $sequence-strip-complete (local.get $strip) (i32.const 1))
+      (if (local.get $reverse) (then (local.set $stop (local.get $index)))
+        (else (local.set $first (i32.add (local.get $first) (local.get $strip)))))
+      (br $next)))
+  #@(local.get $result) #@(local.get $first) #@(local.get $stop) #@(local.get $subtotal))
+
 
 (defun $find-sequence-value-cl ()
   (runtime-function-definition '$find-sequence-value-cl
@@ -54,6 +138,14 @@
       (if (local.get $position) (then (return (call $int (local.get $index)))))
       (return (call $node (i32.const 16) (call $simple-string-code (local.get $source) (local.get $index))
         (ref.null eq) (ref.null eq) (ref.null eq)))))
+  #@(if (i32.and (ref.is_null (local.get $key)) (call $vectorp-native (local.get $sequence)))
+    (then
+      (call $sequence-predicate-prefix (local.get $function) (local.get $mode) (local.get $item) (local.get $sequence)
+        (local.get $first) (local.get $stop) (local.get $from-end) (local.get $negate)
+        (i32.const 0) (local.get $position))
+      (drop) (local.set $stop) (local.set $first) (local.set $value)
+      (if (i32.eq (local.get $first) (local.get $stop))
+        (then (call $clear-values) (return (local.get $value))))))
   #@(local.set $value (call $find-sequence-value-cl (local.get $item) (local.get $sequence) (local.get $function)
     (array.new_fixed $vector 5 (local.get $key) (call $int (local.get $first))
       (call $int (local.get $stop))
@@ -63,4 +155,5 @@
   #@(local.get $value))
 
 (define-runtime-section sequence-search-runtime-wat ()
+  ($sequence-predicate-code) ($sequence-predicate-prefix)
   ($find-sequence-value-cl) ($find-sequence-native))

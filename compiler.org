@@ -406,8 +406,9 @@ private counter with an invariant stride. It checks a runtime stride's
 representation, sign and magnitude. The proof tracks the values read by
 parallel and sequential updates and accounts for the checkpoints of
 the selected operations. An early final exit can join the group only
-when the normal exit gives the same values and no intervening effect,
-checkpoint or live counter update would be lost.
+when the normal exit gives the same values at the same observable source
+site and no intervening effect, checkpoint or live counter update would
+be lost.
 
 The runtime can advance a group of iterations within the current
 [[*Scheduling and resumption][work allowance]]. A second private cell can add or subtract a
@@ -416,13 +417,30 @@ bounds every partial sum by considering the first and last terms repeated
 for the entire group. Their two projected totals must fit i31. Their mean
 gives the exact result.
 
-An integer accumulator can also add or subtract elements along one
-array axis or in row-major order. Each group checks the live shape,
-displacement and backing storage. The original loop bound can depend
-on the active length even though indexing uses the physical dimensions.
-Contiguous packed reads can share the integer sum used by REDUCE.
-For mixed vectors the group stops before the first unsupported element
-or update and leaves it to ordinary arithmetic.
+For other integer recurrences the compiler can hold private cells in
+scalar locals for a group. It evaluates arithmetic and bit operations
+in source order, preserving the old values used by parallel updates.
+Bounds on an update can justify narrower arithmetic in the next
+iteration when entry checks establish the same bounds. If an operation
+might promote, the worker checks its result before committing that
+iteration. It publishes only completed iterations and lets ordinary
+code handle the first wider result.
+
+An integer accumulator can also add or subtract array elements or
+their character codes along one axis or in row-major order. Each group
+checks the live shape, displacement and backing storage. Indexing uses
+the physical dimensions even when the loop bound uses the active length.
+For CHAR-CODE and CHAR-INT the proof distinguishes the character from
+its integer result. Contiguous packed reads share the integer sum used
+by REDUCE after validating any character codes. On mixed vectors the
+group stops before the first unsupported element or update and resumes
+the ordinary loop.
+
+A loop with a conditional exit can scan a prefix of one vector using
+an invariant operand, a second window or a standard predicate. The
+runtime validates each selected element and stops before a decisive
+or uncertain test. Ordinary code performs that iteration, including
+the branch and any nonlocal transfer. [[*Searching, editing and case conversion][Sequence searches]] share the scans.
 
 Within one packed array the compiler can also group stores and sums
 of selected reads. It derives each store and summand from the values
@@ -431,15 +449,37 @@ after a store. The runtime checks held setters and arithmetic headroom
 before writing. Overlapping windows advance in loop order. Independent
 windows can share a block operation.
 
-A floating-point accumulator can instead consume successive indices or
-elements of a packed numeric vector. The proof covers the complete path
-from the induction test through the update and latch. The runtime checks
-the current index, accumulator and any backing storage for the group.
-It performs every [[*Floating point][floating-point operation]] in order, rounding an integer
-operand to the selected precision before combining it with a float.
-The final floating-point iteration runs normally to establish live exit
-values. All grouped paths resume the ordinary loop for service or a
-failed check.
+Floating-point groups preserve evaluation order and round each
+[[*Floating point][operation]] to the selected precision. Private recurrences can test a
+conditional exit before any observable store. Comparisons widen the
+operands exactly, even when arithmetic uses single precision. A failed
+test discards the speculative iteration. Parallel updates retain old
+values through the last completed step, including copies used only at
+exit. A reduction over successive indices or packed elements can share
+vector operations for independent terms. The accumulator consumes them
+in source order and the final iteration runs normally to establish live
+exit values.
+
+For straight-line work on packed arrays of narrow integers or one
+floating-point format, the compiler can emit the loop body directly.
+Each access varies along one axis at ranks one through three or uses
+ROW-MAJOR-AREF at any rank. The runtime checks the live shape, fixed
+coordinates, displacement, backing storage, coefficients, held setters
+and both ends of each index range. Floating-point code keeps saved
+values and rereads storage after a write because views can overlap.
+Integer iterations finish all reads and check every intermediate result
+and destination width before the first write. With a common unit stride
+and equal slot sizes, aligned blocks either coincide or are disjoint.
+SIMD can then process independent iterations together. If a check fails,
+the block restarts in scalar order. The worker publishes the last
+completed iteration's live values and the advanced counter before
+returning to the ordinary loop test.
+
+Each group accounts for the complete path from the induction test through
+the update and latch. It can pass [[*Source locations][source markers]] only when the live map
+admits every skipped index without signaling or servicing a thread and
+the ordinary continuation restores the site before it can be observed.
+All grouped paths resume the ordinary loop for service or a failed check.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
@@ -480,9 +520,12 @@ the affected descriptor. After service the current attachment and mask
 govern invocation. Unknown usage requires every operand.
 
 Ordinary non-tail calls pass up to four operands directly. For five to
-eight, one adapter validates target, count, actuals and padding and transfers
-owned storage to the result consumer before the callee runs. Larger calls
-use packets. Fixed workers can read slots directly when validation and
+eight, a compact adapter validates the target, count, operands and padding.
+When the application checkpoint cannot service work, the adapter can pass
+the operands directly to a fixed worker or a resident five-slot binder.
+One runtime activation owns the callee frame and result handling. Misses
+use a private packet built before service. Larger calls use packets.
+Fixed workers can read packet slots directly when validation and
 extraction share a callback-free interval. Computed IEEE calls can charge
 both checkpoints together and reuse an owned packet's validation if
 neither checkpoint can service work. Debugging and misses use ordinary
@@ -606,7 +649,11 @@ and restore dynamic scope on return or transfer. Call frames, interpreter
 evaluation and interrupt handling share a snapshot of the dynamic roots.
 Changing the package, special bindings, handlers, restarts, restart
 associations, catches or nonlocal targets invalidates the snapshot.
-Binding cells stay live. Supported tail calls use Wasm tail transfers with complete
+The native environment separately identifies the special bindings,
+package and nonlocal targets. Restoring that same environment can skip
+the writes. Other writers of these roots invalidate its identity,
+including on thread switches. Binding cells stay live.
+Supported tail calls use Wasm tail transfers with complete
 groups, entry checks and unwind behavior. A standard builtin fallback
 can call and return normally.
 
@@ -623,6 +670,16 @@ Non-tail primary calls retain frames and eligible tail calls replace them.
 A recursive singleton proof needs a concrete producer and agreement across
 call plans. Failed use or executable audits retry ordinary emission without
 dependent proofs.
+
+For small numeric bodies with one result, a fixed worker can store
+non-tail continuations and their live inputs in private chunks. This
+keeps Wasm stack use bounded across those calls. A segment of immediate
+integer operations can run privately while scheduler credit and source
+locations remain valid. Before an observation the worker debits completed
+work and publishes pending frames with their call sites. Checked execution
+resumes at the first unfinished segment, including promotion, interrupts
+and errors. Returns and transfers restore displaced frames. The final
+audit verifies the entire worker after import relocation.
 
 *** Executable permissions
 
@@ -674,15 +731,17 @@ extents. Private validators under a live observation remain synchronous.
 
 Structured loops can prepay bounded work with a token for the current
 scheduler epoch. Interrupt enqueue to the running thread, segment entry,
-external callback entry and refill invalidate credit. Two polls can
-share a credit check across straight-line, nontrapping work on private
-values. A guarded path that calls out checks again after the call.
-Insufficient credit preserves both observations in order, including
-any change of epoch during the first. The slow path checkpoints before
-reserving again and leaves a unit for service. The source and HIR
-interpreters share a private token. Application checkpoints
-still clear multiple-value state. A paid repeat can share a known clear
-until unknown effects intervene. A scheduling poll restores saved values.
+external callback entry and refill invalidate credit. Polls separated
+by nontrapping private work can share a credit check. A complete private
+iteration can also defer source markers after checking the live location
+map. Its exit publishes the active expression. A gate miss or insufficient
+credit runs the ordinary path with its original observations in order.
+A path that calls out checks again after the call. The slow path
+checkpoints before reserving again and leaves a unit for service.
+The source and HIR interpreters share a private token. Application
+checkpoints still clear multiple-value state. A paid repeat can share
+a known clear until unknown effects intervene. A scheduling poll restores
+saved values.
 
 The browser installer checks that final code cannot write or re-export
 live poll and debugger globals. Loading restores read access. Wasmtime
@@ -735,7 +794,11 @@ Otherwise ordinary dispatch handles those checkpoints.
 For immediate integers and a nonzero divisor, rounding adjusts a single
 truncated quotient and remainder together. The quotient can promote or
 convert to floating point. The remainder stays exact even when the caller
-requests a floating quotient.
+requests a floating quotient. A finite float paired with another finite
+float or an immediate integer permits rounding in the widest input
+format before boxing. Potential traps and integer quotients outside
+the signed 64-bit range use ordinary arithmetic. Only IEEE calls can
+omit a discarded floating remainder, which can signal at SAFETY 3.
 Short owned packets can fold exact prefixes in a frame, resuming with
 that prefix and remaining operands at promotion or numeric contagion.
 
@@ -830,19 +893,32 @@ trap. Exact division by zero still signals.
 Storing or propagating an infinity or quiet NaN does not by itself raise
 a new exception.
 
-Hints guide checked transport through arithmetic trees, private loop
-cells, joins and array operations. REAL alone establishes no float layout.
-Unary negation and binary addition, subtraction and multiplication can
-use raw snapshots with status and a fallback object. Binary32 values
-promote exactly to binary64 for transport. Each operation rounds to its
-result precision and preserves signed zero. SAFETY 3 classification of
-nonfinite results or tiny products uses the original operands.
+Hints select a float format for arithmetic trees, private loop cells,
+joins and array operations. Each snapshot holds a checked payload or
+the original boxed value, which a later operation can check again.
+Unary negation and binary addition, subtraction and multiplication
+use these snapshots at every safety level. Short IEEE calls can also
+carry them through ABS and the four basic arithmetic operations.
+Binary32 values promote exactly to binary64 for transport. Each step
+rounds to its result precision and follows IEEE signed-zero rules. SAFETY 3
+classifies nonfinite results and tiny products with the original operands.
 
-Each operation retains its checkpoints. A miss materializes saved inputs
-at their original precision for ordinary arithmetic. Zero trips can
-return the original initializer. Each array read observes the live slot
-and the final setter retains its identity and checks. Extending transport
-to n-ary operations must preserve the single entry after all operands.
+Each operation retains its checkpoints. After operand evaluation, a
+float fold needs an actual float in its first pair or sole argument.
+Immediate integers convert to the current float format before arithmetic.
+An exact prefix, an unsupported representation or pending service leaves
+the original arguments for ordinary dispatch. Zero trips can return
+the original initializer. Each array read observes the live slot and
+the final setter retains its identity and checks.
+
+Complex floating-point arithmetic keeps the two components separate
+inside an operation. Each step uses the current operand formats and
+rounds before the next step. A fold can start with exact arithmetic
+and change precision as it consumes operands. Division scales the
+divisor before squaring and can recover a finite quotient from exact
+ratios when scaling loses precision near the limits of the format.
+Checked division distinguishes cancellation from underflow and retains
+the source operands for a condition.
 
 *** Predicates and equality
 
@@ -1036,9 +1112,14 @@ directly under canonical EQL or supported character tests.
 
 **** Searching, editing and case conversion
 
-COUNT, POSITION, FIND and singleton SEARCH share packed scans for
-canonical tests without keys. MISMATCH, structural comparisons and string
-relations can scan paired regions. Scans clip active bounds, ignore
+COUNT, POSITION and FIND can scan reference or packed vectors for
+canonical tests without keys. Numeric predicates use immediate
+integers or packed lanes that fit the immediate range. The lane
+bounds can settle a comparison for an entire strip. On a numeric
+fallback, ordinary traversal starts at the first unconsumed strip
+and COUNT retains the subtotal. Singleton SEARCH shares the packed
+scan. MISMATCH, structural comparisons and string relations can
+scan paired regions. Scans clip active bounds, ignore
 padding, validate selected lanes and retain the decisive elements and
 index before service. EQL observes float format and signed zero. EQUALP
 uses numeric comparison. MISMATCH returns the original bounding index.
@@ -1047,6 +1128,7 @@ For longer character SEARCH patterns a private copy supplies the first
 or last character filter. Knuth-Morris-Pratt completes the remaining
 interval in linear time. Other packed EQL searches recheck a live anchor
 after each grant and resume ordinary comparison at a possible match.
+For a list pattern SEARCH holds the starting cons and rereads its CAR.
 Single-character trim bags use inverted scans with live bag checks.
 
 Packed edits can mark matches in a bitmap before copying runs. COUNT,
@@ -1222,12 +1304,15 @@ bound cell admits a lexical read or write, and writes validate the incoming
 value before changing the shared slot. Graph codecs preserve cycles
 and sharing.
 
-Compiled special-variable reads, =SYMBOL-VALUE= and =BOUNDP= resolve a
-symbol's current binding by ID after validating the symbol once. Dynamic
-lookup checks the newest binding and caches cells and absent names for the
-active persistent binding spine. A dynamic miss consults the current
-global binding. A value read checks the state and reads the value from
-the same cell vector. For an absent binding or unbound cell, =BOUNDP=
+Compiled special-variable bindings combine the native environment, a
+link to the enclosing bindings and the mutable cell in one record.
+These records and ordinary interpreter bindings can share a chain.
+Compiled reads, =SYMBOL-VALUE= and =BOUNDP= resolve a symbol's current
+binding by ID after validating the symbol once. Lookup checks a short
+prefix and can reuse cached locations and misses when it reaches the
+same enclosing chain. A dynamic miss consults the current global
+binding. Reads check the live state and value of the selected cell.
+For an absent binding or unbound cell, =BOUNDP=
 returns false and a value read invokes the unbound-variable protocol
 with the original symbol.
 
@@ -1320,10 +1405,13 @@ both positive and negative decisions for the current dispatch epoch.
 
 A generic function's private index maps discriminating arguments to
 effective history. One constrained class can use EQ. Multiple classes
-or EQL tests use EQUAL with opaque identities. Different keys with the
-same ordered method list can share an effective function. Publication
-checks the observed token and copies the key and method spines. History
-replacement or semantic edits detach derived storage.
+or EQL tests use EQUAL with opaque identities. Short calls can probe
+the table directly with the current classes and EQL matches. A collision
+requires comparing the complete key, including negative matches.
+Different keys with the same ordered method list can share an effective
+function. Publication checks the observed token and copies the key and
+method spines. History replacement or semantic edits detach derived
+storage.
 
 A hit proposes a public unary effective function or a private plan.
 The runtime checks ownership, live history, table roots and mutation
@@ -1345,7 +1433,9 @@ For short fixed calls the runtime can verify an unqualified standard
 primary chain against independently ranked methods. It derives private
 continuations only for checked rows. Short variable calls also need the
 actual count and keys checked against the generic function and applicable
-methods. Standard adapters can consume a packet. Custom effective methods receive
+methods. A current row can remember accepted argument counts for its
+generic function. Keyword and method checks still apply.
+Standard adapters can consume a packet. Custom effective methods receive
 the public list. Positional bodies can share literal defaults and bindings
 between public and selected calls. Fixed native methods take the lexical
 context in the first slot. After the live method lookup, up to fifteen
@@ -1413,11 +1503,13 @@ selector T and still-unbound instance slots. General cases retain ordered
 initialization.
 
 A primary-value direct call can pass a captured callee, designator and
-up to seven literal-key pairs positionally. Dynamic keys, full demand
-and NOTINLINE retain ordinary dispatch. Plans and miss hints are transient.
-The runtime rechecks live class binding and protocol before copying an
-eligible template. Dispatch failure invokes the captured function with
-the evaluated operands.
+up to seven evaluated key/value pairs positionally. Full demand and
+NOTINLINE retain ordinary dispatch. Plans and miss hints are transient.
+The runtime matches the supplied keys in order and rechecks class
+bindings and protocols before copying an eligible template. Each call
+checks supplied values against every destination slot's type before
+exposing the instance. A failed check discards the private copy and
+invokes the captured function with the evaluated operands.
 
 Without a template, positional initialization can use the current call's
 ordered slot snapshot for up to 64 effective slots and 16 names per slot.

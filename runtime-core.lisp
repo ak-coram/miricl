@@ -413,7 +413,7 @@
                  ;; the process. Escaped values are ordinary Lisp data.
                  (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names
                                       $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan
-                                      $method-worker $method-binding $native-scalar-function $initialization-check)
+                                      $method-worker $method-binding $native-scalar-function $native-site-frame $initialization-check $constructor-site $initialization-bundle)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value $diagnostic-input)))
     (runtime-wat-forms

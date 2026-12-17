@@ -28,11 +28,12 @@
   (safety 0) (speed 3) (space 1) (debug 0))
 (define-wide-native-pair soundness-five-left soundness-five-right 5 :full)
 (define-wide-native-pair soundness-eight-left soundness-eight-right 8 :full)
+(define-wide-native-pair soundness-eight-captured-left soundness-eight-captured-right 8 :captured)
 
 (defun check-wide-native-recursion ()
   (loop with depth = 1200
         for (function arity) in '((soundness-wide-left 11) (soundness-five-left 5)
-                                  (soundness-eight-left 8))
+                                  (soundness-eight-left 8) (soundness-eight-captured-left 8))
         for args = (loop for i from 1 below arity collect i)
         always (equal (multiple-value-list (apply function depth args))
                       (list nil (* (1+ depth) (reduce #'+ args)) :state))))

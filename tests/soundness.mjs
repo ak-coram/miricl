@@ -1973,6 +1973,8 @@ try {
   vm.vm[`core-set:${vectorType}`](refSource, 0, pair);
   vm.vm[`core-set:${vectorType}`](refSource, 1, pair);
   vm.vm[`core-set:${vectorType}`](refSource, 2, rank1Private);
+  rejectPacketOperation(() => vm.vm['native-aref-float-snapshot'](refSource, null, 2n, 1, 3));
+  assert.equal(vm.vm['native-aref-snapshot'](refSource, rank1Index)[2], pair);
   rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, refSource));
   rejectPacketOperation(() => vm.vm['native-call2'](bulkReplace, refTarget, refSource));
   assert.equal(rank1ReadRaw(refTarget, 0n), null);
@@ -2189,6 +2191,11 @@ try {
   const boxedNil = rank1Value('(vector nil)');
   const immediateZero = rank1Value('0');
   assert.deepEqual(rank1WideSnapshot(boxedNil, 0n), [0n, 0, null]);
+  // Only the original array must be rank one. Its target can be a matrix.
+  const boxedMatrix = vm.vm[rank1Reader](rank1ObjectMatrixView)[rank1BackingSlot];
+  rejectPacketOperation(() => rank1WideSnapshot(boxedMatrix, 0n));
+  rejectPacketOperation(() => rank1WideSnapshot(rank1ObjectMatrixView, 4294967297n));
+  rank1Equal(rank1Snapshot(rank1ObjectMatrixView, rank1BoxedIndex)[2], rank1Value("'c"));
   rank1WideStore(rank1Write, -(1n << 63n), rank1Numeric, rank1Index);
   for (const invalid of [foreign, rank1Private, ...rank1BadTargets, rank1Cycle]) {
     rejectPacketOperation(() => rank1WideSnapshot(invalid, 0n));
@@ -2226,6 +2233,22 @@ try {
   const singleOne = rank1Value('1.0f0');
   const singleHalf = rank1Value('0.5f0');
   assert.deepEqual(floatPair(0, 3, 0, 0n, singleOne, singleHalf), [0x3ff8000000000000n, 1, null]);
+  // A single-float header alone cannot establish that its payload already
+  // fits binary32 or that the object is free of conflicting integer storage.
+  const tooWide = rank1Clone(singleOne, fields => {fields[2] = 0x7fefffffffffffffn;});
+  const falseFloat = rank1Clone(vm.vm['native-int64'](1n << 40n), fields => {
+    fields[0] = coreFields(singleOne).values[0];
+  });
+  for (const invalid of [tooWide, falseFloat])
+    rejectPacketOperation(() => floatPair(4, 3, 1, 0x3ff0000000000000n, null, invalid));
+  rejectPacketOperation(() => vm.vm['native-float-flow'](3, 3, 0n, 0, falseFloat, 0n, 0, null));
+  const floatTarget = rank1Value("(make-array 1 :element-type 'single-float :initial-element 1f0)");
+  rejectPacketOperation(() => scalarWrite(rank1Write, falseFloat, floatTarget, immediateZero));
+  rejectPacketOperation(() => vm.vm['native-row-major-set-inline'](falseFloat, floatTarget, immediateZero));
+  rank1Equal(scalarRead(floatTarget, immediateZero), singleOne);
+  scalarWrite(rank1Write, singleHalf, floatTarget, immediateZero);
+  rank1Equal(scalarRead(floatTarget, immediateZero), singleHalf);
+  rank1Equal(floatPair(4, 3, 1, 0x3fe0000000000000n, null, singleHalf)[2], singleOne);
   for (const invalid of [foreign, packets.empty(), rank1Private]) {
     rejectPacketOperation(() => floatPair(0, 3, 0, 0n, invalid, singleHalf));
     rejectPacketOperation(() => floatPair(1, 3, 1, 0x3ff8000000000000n, null, invalid));
@@ -3325,6 +3348,25 @@ try {
     rejectPacketOperation(sum);
     packets.set(terms, 7, vm.vm['native-int64'](1n << 40n));
     assert.equal(vm.javascript.integer(sum()), (1n << 40n) + 28n);
+    // Both named and held arithmetic must own the complete packet before
+    // service. The next call observes the replacement and its precision.
+    const heldPlus = packetFunction("#'+");
+    for (const held of [false, true]) {
+      const inputs = packetOf([singleHalf, singleOne, rank1Value('2d0')]);
+      const add = flags => ieee(held ? heldPlus : null, inputs, held ? 0 : plus, flags);
+      const replace = () => packets.set(inputs, 2, 4);
+      const value = held ? acrossEntryInterrupt(() => {}, () => add(1), replace)
+        : acrossEntryInterrupt(replace, () => add(1));
+      rank1Equal(value, rank1Value('3.5d0'));
+      vm.vm['native-return2'](originalFirst, changedFirst);
+      const values = vm.javascript.list(add(0), x => x);
+      assert.equal(values.length, 1);
+      rank1Equal(values[0], rank1Value('5.5f0'));
+      for (const bad of [falseFloat, packets.empty()]) {
+        packets.set(inputs, 2, bad);
+        rejectPacketOperation(() => add(1));
+      }
+    }
     const factors = packetOf([120, 2, 3, 4, 0]);
     const quotient = () => ieee(null, factors, divide, 1);
     rejectPacketOperation(quotient);
@@ -3383,6 +3425,8 @@ try {
       () => vm.vm['native-ieee-binary'](timesCode, -1073741824, -1))), 1073741824n);
     const heldFloor = packetFunction("#'floor");
     rejectPacketOperation(() => exact(heldFloor, -7, 2, 3));
+    rejectPacketOperation(() => exact(heldFloor, singleOne, tooWide, 1));
+    rejectPacketOperation(() => exact(heldFloor, falseFloat, singleOne, 0));
     const pairOfValues = acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 0), () => {});
     assert.deepEqual(vm.javascript.list(pairOfValues, x => x), [-4, 1]);
     assert.equal(acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 1), () => {}), -4);

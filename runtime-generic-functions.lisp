@@ -228,7 +228,8 @@
 
 (defparameter *generic-cache-row-entry-index* 4)
 (defparameter *generic-cache-row-plan-index* 6)
-(defparameter *generic-cache-row-size* (1+ *generic-cache-row-plan-index*))
+(defparameter *generic-cache-row-counts-index* (1+ *generic-cache-row-plan-index*))
+(defparameter *generic-cache-row-size* (1+ *generic-cache-row-counts-index*))
 
 ;; INFO comes from FUNCALLABLE-STATE for the owner being observed. The
 ;; restored store's null C and a stale proof both decline speculative reads.
@@ -698,22 +699,36 @@
     (ref.cast (ref $objects) (call $native-packet-tail (local.get $packet) (i32.const 1)))))
 
 ;; %ENSURE-METHOD builds four pairs and ADD-METHOD prepends the owner.
-;; Recognize the complete live list, including every value and the final
-;; NIL. A shared spine may have been spliced anywhere since the last call.
-;; A miss leaves each caller's own list and eligibility checks in force.
+;; Source locations and other metadata can precede them. Walk the live
+;; prefix within the same 32-pair limit, rejecting an earlier :FUNCTION.
+;; Check the complete suffix because a shared spine can change at any cell.
 (define-runtime-function $standard-method-function-cell (($root :nullable-object)) ((ref null $cons))
-  (:locals ($cell (ref $cons)))
+  (:locals ($cell (ref $cons)) ($key :nullable-object) ($remaining i32))
   #@(block $general
+    (local.set $remaining (i32.const 27))
     (block $not-cons (result (ref null eq))
-      ,@(loop for key in '(:generic-function :qualifiers :lambda-list :specializers :function)
-              for cursor = '(local.get $root) then '(struct.get $cons $cdr (local.get $cell))
+      (local.set $cell (block $owner (result (ref $cons)) (loop $prefix
+        (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) (local.get $root)))
+        (local.set $key (struct.get $cons $car (local.get $cell)))
+        (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+          (struct.get $cons $cdr (local.get $cell))))
+        (br_if $general (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
+        (if (ref.eq (local.get $key) ,(clos-library-reference :generic-function))
+          (then (br $owner (local.get $cell))))
+        (br_if $general (i32.eqz (local.get $remaining)))
+        (br_if $general (ref.eq (local.get $key) ,(clos-library-reference :function)))
+        (br_if $general (i32.eqz (call $lisp-value-p (local.get $key))))
+        (local.set $root (struct.get $cons $cdr (local.get $cell)))
+        (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+        (br $prefix)) unreachable))
+      ,@(loop for key in '(:qualifiers :lambda-list :specializers :function)
+              for next = '(struct.get $cons $cdr (local.get $cell))
               for value = '(struct.get $cons $car (local.get $cell))
               append
-              `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,cursor))
+              `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,next))
                 (br_if $general (i32.eqz (ref.eq ,value ,(clos-library-reference key))))
-                (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
-                  (struct.get $cons $cdr (local.get $cell))))
-                (br_if $general (i32.eqz ,(if (member key '(:generic-function :function))
+                (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,next))
+                (br_if $general (i32.eqz ,(if (eq key :function)
                                              `(call $lisp-value-p ,value)
                                              `(ref.test (ref null $cons) ,value))))))
       (if (ref.is_null (struct.get $cons $cdr (local.get $cell))) (then (return (local.get $cell))))
@@ -783,7 +798,7 @@
       (br_if $miss (i32.ne (call $tag (local.get $method)) (i32.const 23)))
       (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
       ;; Only a complete, paired spine of at most 32 pairs may prepare a
-      ;; worker. The standard five pairs also permit immediate invocation.
+      ;; worker. A live standard suffix also permits immediate invocation.
       (local.set $cell (block $found (result (ref $cons))
         (if (i32.ge_u (local.get $count) (i32.const 4))
           (then (br_on_non_null $found (local.tee $live (call $standard-method-function-cell (local.get $root))))))
@@ -2452,13 +2467,37 @@
     (i32.and (i32.eqz (i32.and (local.get $mode) (i32.const 3840)))
       (i32.le_u (i32.popcnt (local.get $classes)) (i32.const 1)))))
 
+;; A NIL projection excludes every current specializer. Even a positive
+;; observation needs a proper profile spine, including the remaining tail.
+;; Do not carry any observation through a serviceable checkpoint.
+(define-runtime-function $generic-project-specializer
+    (($scan :nullable-object) ($argument :nullable-object)) (:nullable-object i32)
+  (:locals ($slow :nullable-object) ($index i32) ($candidate :nullable-object)
+           ($specializer :nullable-object) ($match i32))
+  #@(local.set $slow (local.get $scan))
+  #@(block $miss
+    (loop $test
+      (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
+      (local.set $candidate (call $car (local.get $scan)))
+      (if (ref.is_null (local.get $specializer))
+        (then
+          (local.set $match (call $generic-specializer-eql (local.get $candidate) (local.get $argument)))
+          (br_if $miss (i32.lt_s (local.get $match) (i32.const 0)))
+          (if (local.get $match) (then (local.set $specializer (local.get $candidate)))))
+        (else (br_if $miss (i32.eqz (call $lisp-value-p (local.get $candidate))))))
+      ,(generic-eql-scan-step-wat '$scan '$miss
+        '(br_if $miss (i32.ne (call $native-work-limit (i32.const 2)) (i32.const 2)))
+        '(call $thread-checkpoint))
+      (br_if $test (i32.eqz (ref.is_null (local.get $scan)))))
+    (return (local.get $specializer) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
 (define-runtime-function $generic-index-key
     (($mode i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($profile :nullable-object))
     (:nullable-object i32)
   (:locals ($position i32) ($bit i32) ($argument :nullable-object)
-           ($bounded i32) ($no-fixed-plan i32) ($scan :nullable-object) ($match i32)
-           ($slow :nullable-object) ($index i32) ($candidate :nullable-object)
+           ($bounded i32) ($no-fixed-plan i32) ($match i32)
            ($class :nullable-object) ($key :nullable-object) ($specializer :nullable-object))
   #@(block $miss
     (br_if $miss (i32.lt_u (local.get $count) (i32.and (local.get $mode) (i32.const 7))))
@@ -2505,29 +2544,12 @@
           (if (i32.and (local.get $mode) (i32.shl (local.get $bit) (i32.const 4)))
             (then
               (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $profile))))
-              ;; Retain the first match but check the spine through its end.
-              ;; A NIL token needs every comparison and precludes a fixed plan.
-              (local.set $scan (call $car (local.get $profile)))
-              (local.set $specializer (ref.null eq))
               (block $matched
                 (block $ordinary
                   (br_if $ordinary (i32.eqz (local.get $bounded)))
-                  (local.set $slow (local.get $scan))
-                  (local.set $index (i32.const 0))
-                  (loop $test
-                    (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $scan))))
-                    (local.set $candidate (call $car (local.get $scan)))
-                    (if (ref.is_null (local.get $specializer))
-                      (then
-                        (local.set $match (call $generic-specializer-eql (local.get $candidate) (local.get $argument)))
-                        (br_if $ordinary (i32.lt_s (local.get $match) (i32.const 0)))
-                        (if (local.get $match) (then (local.set $specializer (local.get $candidate)))))
-                      (else (br_if $ordinary (i32.eqz (call $lisp-value-p (local.get $candidate))))))
-                    ;; Leave any serviceable checkpoint to the full lookup.
-                    ,(generic-eql-scan-step-wat '$scan '$ordinary
-                      '(br_if $ordinary (i32.ne (call $native-work-limit (i32.const 2)) (i32.const 2)))
-                      '(call $thread-checkpoint))
-                    (br_if $test (i32.eqz (ref.is_null (local.get $scan)))))
+                  (call $generic-project-specializer (call $car (local.get $profile)) (local.get $argument))
+                  (local.set $match) (local.set $specializer)
+                  (br_if $ordinary (i32.eqz (local.get $match)))
                   (br_if $matched (i32.eqz (ref.is_null (local.get $specializer))))
                   (local.set $no-fixed-plan (i32.const 1))
                   (br $matched))
@@ -2818,20 +2840,36 @@
     (return (local.get $plan)))
   #@(ref.null $generic-fixed-plan))
 
-;; The four locals hold current classes of constrained arguments. A missing
-;; class on an active axis declines the projection before entering this helper.
-(define-runtime-function $generic-class-key-p
-    (($key :nullable-object) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)) (i32)
-  #@(block $miss
-    ,@(loop for axis in '($cd $cc $cb $ca) collect
-        `(if (i32.eqz (ref.is_null (local.get ,axis)))
+;; In dispatch key order each EQL token immediately precedes its class.
+;; A null class omits that position but a null EQL token is a real key.
+(defun generic-projected-tokens-wat (body)
+  (loop for class in '($cd $cc $cb $ca) for eql in '($ed $ec $eb $ea)
+        for bit in '(2048 1024 512 256)
+        collect
+        `(if (i32.eqz (ref.is_null (local.get ,class)))
            (then
-             (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
-             (br_if $miss (i32.eqz (ref.eq (local.get ,axis)
-               (struct.get $cons $car (ref.cast (ref $cons) (local.get $key))))))
-             (local.set $key (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $key)))))))
+             (if (i32.and (local.get $eqls) (i32.const ,bit))
+               (then ,@(funcall body eql t)))
+             ,@(funcall body class nil)))))
+
+(define-runtime-function $generic-tuple-key-p
+    (($key :nullable-object) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
+     ($eqls i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object)) (i32)
+  #@(block $miss
+    ,@(generic-projected-tokens-wat
+       (lambda (token eql)
+         (declare (ignore eql))
+         `((br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $key))))
+           (br_if $miss (i32.eqz (ref.eq (local.get ,token)
+             (struct.get $cons $car (ref.cast (ref $cons) (local.get $key))))))
+           (local.set $key (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $key)))))))
     (return (ref.is_null (local.get $key))))
   #@(i32.const 0))
+
+(define-runtime-function $generic-class-key-p
+    (($key :nullable-object) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)) (i32)
+  #@(return_call $generic-tuple-key-p (local.get $key) (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
+    (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq)))
 
 ;; OBSERVATION is a checked hint or a key from a nonservicing table hit.
 ;; The one-class EQ table stores a bare class. Row and plan keys use lists.
@@ -2872,7 +2910,8 @@
 ;; distinguish colliding tuples. An unfinished resize, unusual storage or a
 ;; longer collision chain goes through the full table reader.
 (define-runtime-function $generic-projected-lookup
-    (($recent (ref $objects)) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object))
+    (($recent (ref $objects)) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
+     ($eqls i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object))
     ((ref null $objects) :nullable-object)
   (:locals ($table (ref $hash-table)) ($storage (ref $vector)) ($pairs (ref $vector))
            ($controls :nullable-object) ($key :nullable-object)
@@ -2890,12 +2929,15 @@
       (local.set $mask (i32.sub (local.get $capacity) (i32.const 1)))
       (br_if $miss (i32.and (local.get $mask) (local.get $capacity)))
       (local.set $word (i32.const ,+placement-hash-offset+))
-      ,@(loop for axis in '($cd $cc $cb $ca) collect
-              `(if (i32.eqz (ref.is_null (local.get ,axis)))
-                 (then
-                   (local.set $component (call $generic-class-word (local.get ,axis)))
-                   (br_if $miss (i32.lt_s (local.get $component) (i32.const 0)))
-                   (local.set $word (call $placement-spine-word (local.get $word) (local.get $component))))))
+      ,@(generic-projected-tokens-wat
+         (lambda (token eql)
+           (if eql
+               ;; The resolver returns only NIL or a checked metaobject.
+               `((local.set $word (call $placement-spine-word (local.get $word)
+                    (call $placement-identity-word (local.get ,token)))))
+               `((local.set $component (call $generic-class-word (local.get ,token)))
+                 (br_if $miss (i32.lt_s (local.get $component) (i32.const 0)))
+                 (local.set $word (call $placement-spine-word (local.get $word) (local.get $component)))))))
       (local.set $word (call $placement-mix-atom (local.get $word) (i32.const 0)))
       (local.set $slot (i32.and (call $hash-avalanche32 (local.get $word)) (local.get $mask)))
       (loop $flat
@@ -2904,7 +2946,8 @@
         (if (i32.gt_u (local.get $control) (i32.const 1))
           (then
             (local.set $key (array.get $vector (local.get $pairs) (i32.shl (local.get $slot) (i32.const 1))))
-            (br_if $found (call $generic-class-key-p (local.get $key) (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)))))
+            (br_if $found (call $generic-tuple-key-p (local.get $key) (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
+              (local.get $eqls) (local.get $ea) (local.get $eb) (local.get $ec) (local.get $ed)))))
         (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
         (br_if $flat (i32.lt_u (local.tee $step (i32.add (local.get $step) (i32.const 1))) (i32.const 8))))
       (br $miss))
@@ -2912,6 +2955,38 @@
     ,@(generic-published-row-wat)
     ,(native-bounded-work-debit-wat '(i32.const 1))
     (return (local.get $row) (local.get $key)))
+  #@(ref.null $objects) #@(ref.null eq))
+
+;; Resolve all class and EQL axes without constructing a temporary key.
+;; The bounded profile check also covers inactive and trailing positions.
+(define-runtime-function $generic-eql-projected-lookup
+    (($recent (ref $objects)) ($layout i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object)) ((ref null $objects) :nullable-object)
+  (:locals ($profile :nullable-object) ($ok i32)
+           ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
+           ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object))
+  #@(block $miss
+    (br_if $miss (i32.lt_u (local.get $count) (i32.and (local.get $layout) (i32.const 7))))
+    (local.set $profile (call $car (array.get $objects (local.get $recent)
+      (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*))))))
+    (br_if $miss (i32.ne (call $call-next-small-list-count (local.get $profile))
+      (i32.and (local.get $layout) (i32.const 7))))
+    ,@(loop for arg in '($a $b $c $d) for class in '($ca $cb $cc $cd)
+            for eql in '($ea $eb $ec $ed) for bit in '(16 32 64 128) append
+        `((if (i32.and (local.get $layout) (i32.const ,bit))
+            (then
+              (local.set ,class (br_on_null $miss (call $generic-argument-class (local.get ,arg))))
+              (if (i32.and (local.get $layout) (i32.const ,(ash bit 4)))
+                (then
+                  (call $generic-project-specializer (call $car (local.get $profile)) (local.get ,arg))
+                  (local.set $ok) (local.set ,eql)
+                  (br_if $miss (i32.eqz (local.get $ok)))))))
+          ,@(when (< bit 128)
+              `((if (i32.ge_u (local.get $layout) (i32.const ,(ash bit 5)))
+                  (then (local.set $profile (call $cdr (local.get $profile)))))))))
+    (return_call $generic-projected-lookup (local.get $recent)
+      (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
+      (local.get $layout) (local.get $ea) (local.get $eb) (local.get $ec) (local.get $ed)))
   #@(ref.null $objects) #@(ref.null eq))
 
 (define-runtime-function $generic-index-lookup
@@ -3289,18 +3364,17 @@
     (return (local.get $plan)))
   #@(ref.null $generic-variable-plan))
 
-;; For one class axis the EQ table itself owns the executable row. The count
-;; mask uses the slot occupied by the forward key in EQL and wide rows.
-;; Callers have checked the live table, occupied key and published history.
+;; Callers have checked the live table, complete key and published history.
+;; Keep the count mask separate from the forward key used by EQL and wide
+;; rows. A semantic write, including a new lambda list, detaches the index.
 (define-runtime-function $generic-row-program
     (($recent (ref $objects)) ($row (ref $objects)) ($layout i32) ($count i32))
     ((ref null $direct-function))
   (:locals ($effective :nullable-object) ($entry (ref $direct-function)) ($value :nullable-object)
-           ($counts i32) ($bit i32))
+           ($counts i32) ($bit i32) ($arity i32))
   #@(block $miss
     (br_if $miss (i32.ge_u (local.get $count) (i32.const 31)))
-    (br_if $miss (i32.ne (i32.popcnt (i32.and (local.get $layout) (i32.const 240))) (i32.const 1)))
-    ;; Exact layout excludes slot-sensitive rows, EQL axes and wide profiles.
+    ;; Exact layout excludes slot-sensitive rows and wide profiles.
     (br_if $miss (i32.eqz (ref.eq (ref.i31 (local.get $layout))
       (array.get $objects (local.get $row) (i32.const 3)))))
     (br_if $miss (i32.eqz (ref.eq (global.get $generic-dispatch-version)
@@ -3312,16 +3386,21 @@
     (br_if $miss (struct.get $obj $n (local.get $entry)))
     (br_if $miss (i32.eqz ,(wat-method-program-p '(struct.get $direct-function $mode (local.get $entry)))))
     (local.set $bit (i32.shl (i32.const 1) (local.get $count)))
-    (local.set $value (array.get $objects (local.get $row) (i32.const 1)))
+    (local.set $value (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-counts-index*)))
     (if (ref.test (ref i31) (local.get $value))
       (then
         (local.set $counts (i31.get_u (ref.cast (ref i31) (local.get $value))))
         (if (i32.and (local.get $counts) (local.get $bit)) (then (return (local.get $entry))))))
-    (br_if $miss (i32.eqz (call $generic-variable-arity-ready-p
+    (local.set $arity (call $generic-variable-arity-ready-p
       (call $car (array.get $objects (local.get $recent)
         (i32.const ,(1+ (position :lambda-list *generic-property-cache-keys*)))))
-      (i32.and (local.get $layout) (i32.const 7)) (local.get $count))))
-    (array.set $objects (local.get $row) (i32.const 1) (ref.i31 (i32.or (local.get $counts) (local.get $bit))))
+      (i32.and (local.get $layout) (i32.const 7)) (local.get $count)))
+    (br_if $miss (i32.eqz (local.get $arity)))
+    ;; A short variable-arity tuple can acquire a checked scalar plan.
+    (if (i32.and (i32.eq (local.get $arity) (i32.const 1)) (i32.le_u (local.get $count) (i32.const 4)))
+      (then (br_if $miss (i32.eqz (call $generic-single-class-key-p (local.get $layout))))))
+    (array.set $objects (local.get $row) (i32.const ,*generic-cache-row-counts-index*)
+      (ref.i31 (i32.or (local.get $counts) (local.get $bit))))
     (return (local.get $entry)))
   #@(ref.null $direct-function))
 
@@ -3473,10 +3552,26 @@
             (else
               (br_if $no-hint (i32.eqz (call $generic-recent-key-ready-p (local.get $expected) (local.get $required)
                 (ref.null $objects) (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))
-          (local.set $plan-object (call $generic-hinted-variable-plan (local.get $gf) (local.get $recent) (local.get $count)
+          ;; Preserve the observed layout in PLAN-OBJECT if the hint fails.
+          (local.set $value (call $generic-hinted-variable-plan (local.get $gf) (local.get $recent) (local.get $count)
             (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $hint)))
-          (if (i32.eqz (ref.is_null (local.get $plan-object))) (then (return (local.get $plan-object) (i32.const 0)))))
-        (br_if $full (i32.eqz (local.get $layout)))
+          (if (i32.eqz (ref.is_null (local.get $value))) (then (return (local.get $value) (i32.const 0)))))
+        (if (i32.eqz (local.get $layout))
+          (then
+            (br_if $full (i32.eqz (ref.test (ref i31) (local.get $plan-object))))
+            (local.set $required (i31.get_u (ref.cast (ref i31) (local.get $plan-object))))
+            (br_if $full (i32.eqz (i32.and (local.get $required) (i32.const 3840))))
+            ;; Distinct EQL numbers can require ordinary fixed-plan
+            ;; preparation for a native tail transfer.
+            (br_if $full (i32.and (local.get $tail)
+              (i32.and (i32.le_u (local.get $count) (i32.const 3))
+                (i32.eq (local.get $count) (i32.and (local.get $required) (i32.const 7))))))
+            (call $generic-eql-projected-lookup (local.get $recent) (local.get $required) (local.get $count)
+              (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+            (local.set $observation) (local.set $row)
+            (br_if $full (ref.is_null (local.get $row)))
+            (local.set $tuple-layout (local.get $required))
+            (br $looked-up)))
           (block $multiple
             (br_if $multiple (i32.ne (i32.popcnt (i32.and (local.get $layout) (i32.const 240))) (i32.const 1)))
             (local.set $observation (block $axis (result (ref null eq))
@@ -3486,7 +3581,8 @@
             (br_if $looked-up (i32.eqz (ref.is_null (local.get $row))))
             (br $full))
           (call $generic-projected-lookup (local.get $recent)
-            (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd))
+            (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
+            (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
           (local.set $observation) (local.set $row)
           (br_if $looked-up (i32.eqz (ref.is_null (local.get $row)))))
       ;; Unfinished migration and long collisions retain the full lookup.
@@ -3500,8 +3596,7 @@
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))
       (local.set $observed-class) (local.set $row (br_on_null $miss))
       (br_if $miss (i64.ne (local.get $poll) (global.get $poll-epoch-base)))
-      ;; The EQL table observes a whole key. Keep it separate from a
-      ;; single class and from the class-only row program's count mask.
+      ;; The EQL table observes a whole key, distinct from a single class.
       (if (ref.test (ref $cons) (local.get $observed-class))
         (then
           (local.set $tuple-layout (i31.get_u (ref.cast (ref i31)
@@ -3520,9 +3615,10 @@
       (br_if $general (local.get $tail))
       (br_if $general (ref.eq (array.get $objects (local.get $row) (i32.const 3))
         (ref.i31 (i32.or (local.get $layout) (i32.const 4096)))))
-      (br_if $general (i32.eqz (local.get $layout)))
+      (br_if $general (i32.eqz (i32.or (local.get $layout) (local.get $tuple-layout))))
       (return (br_on_null $general (call $generic-row-program (local.get $recent)
-        (ref.as_non_null (local.get $row)) (local.get $layout) (local.get $count))) (i32.const 0)))
+        (ref.as_non_null (local.get $row)) (i32.or (local.get $layout) (local.get $tuple-layout))
+        (local.get $count))) (i32.const 0)))
     (block $row-miss
         (local.set $plan-object (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)))
         (if (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object)))
@@ -4493,6 +4589,7 @@
   ($generic-property-topology-p) ($generic-checked-metadata-cache) ($generic-metadata-properties)
   ($generic-hinted-plan) ($bound-specialized-access) ($generic-class-index-row) ($generic-argument-class)
   ($generic-class-key-p) ($generic-observed-key-p) ($generic-class-word) ($generic-projected-lookup)
+  ($generic-tuple-key-p) ($generic-project-specializer) ($generic-eql-projected-lookup)
   ($generic-single-class-key-p) ($generic-index-eligible-p) ($generic-index-current-p) ($generic-history-key) ($generic-index-key) ($generic-index-lookup)
   ($generic-index-reserve) ($generic-history-entry) ($generic-wide-projection) ($generic-wide-row) ($generic-prepend-history)
   ($generic-verified-primary) ($public-accessor-entry) ($public-accessor-apply) ($packet-effective-apply) ($apply-method-body) ($generic-public-effective) ($generic-fixed-plan) ($generic-index-continue-p) ($generic-specializer-eql) ($generic-eql-key-current-p)

@@ -144,7 +144,7 @@
               (local.set $count (i32.sub (local.get $count) (i32.const 1))) (br $gc-next)))
             (br $decoded)))
         (br_if $unsupported (i32.eqz ,(wat-native-op-member
-          '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa0 #xa1 #xa2 #xa7 #xac #xad #xb2 #xb6 #xb7 #xbb #xbd #xbf #xd1 #xd3)))))
+          '(#x00 #x05 #x0b #x0f #x1a #x45 #x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x50 #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x79 #x7b #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #x95 #xa0 #xa1 #xa2 #xa3 #xa7 #xac #xad #xb2 #xb6 #xb7 #xbb #xbd #xbf #xd1 #xd3)))))
       (if (i32.or (ref.is_null (local.get $references))
                   ,(wat-native-op-member '(#x10 #x12 #xd2)))
         (then
@@ -265,7 +265,7 @@
               (then (local.set $consumed (i32.const 3)) (br $effect-done)))))
         (if ,(wat-native-op-member '(#x22 #x45 #x50 #x79 #x7b #xa7 #xac #xad #xb2 #xb6 #xb7 #xbb #xbd #xbf #xd1 #xfb))
           (then (local.set $consumed (i32.const 1)) (local.set $produced (i32.const 1)) (br $effect-done)))
-        (if ,(wat-native-op-member '(#x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #xa0 #xa1 #xa2 #xd3))
+        (if ,(wat-native-op-member '(#x46 #x47 #x48 #x49 #x4a #x4b #x4c #x4d #x4e #x4f #x51 #x52 #x53 #x54 #x55 #x56 #x57 #x58 #x59 #x5a #x6a #x6b #x71 #x7c #x7d #x7e #x80 #x82 #x83 #x84 #x85 #x86 #x87 #x95 #xa0 #xa1 #xa2 #xa3 #xd3))
           (then (local.set $consumed (i32.const 2)) (local.set $produced (i32.const 1)) (br $effect-done)))
         (if ,(wat-native-op-member '(#x10 #x12))
           (then

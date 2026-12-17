@@ -1,3 +1,32 @@
+;; The destination overlaps the next source values, both within and across
+;; packed blocks. A failed store commits only the preceding iterations.
+(let* ((worker
+         (miricl-compiler:compile-native
+           '(lambda (a b out n)
+              (dotimes (i n n)
+                (setf (aref out 0 0 i) (+ (aref a 0 i) (row-major-aref b i)))))))
+       (kind '(unsigned-byte 14)) (limit (ash 1 14)) (n 267) (bad 131)
+       (b (make-array (1+ n) :element-type kind :initial-element 1 :fill-pointer 0)))
+  (dolist (gap '(1 8))
+    (let* ((data (make-array (+ (* n 2) gap) :element-type kind :initial-element 1))
+           (a (make-array (list 2 n) :element-type kind :displaced-to data))
+           (out (make-array (list 1 2 n) :element-type kind
+                            :displaced-to data :displaced-index-offset gap)))
+      (setf (aref b bad) (1- limit))
+      (assert (handler-case (progn (funcall worker a b out n) nil)
+                (type-error (e) (= (type-error-datum e) (+ limit (floor bad gap))))))
+      (dotimes (i n)
+        (assert (= (aref out 0 0 i) (if (< i bad) (+ 2 (floor i gap)) 1))))
+      (fill data 1)
+      (setf (aref b bad) 1)
+      ;; The next row has physical space but the final axis is exhausted.
+      (assert (handler-case (progn (funcall worker a b out (1+ n)) nil)
+                (error () t)))
+      (dotimes (i n) (assert (= (aref out 0 0 i) (+ 2 (floor i gap)))))
+      (assert (= (aref out 0 1 0) 1))
+      (assert (equal (list n) (multiple-value-list (funcall worker a b out n))))))
+  (values))
+
 ;; Checked word computations retain exact results and the order of packed
 ;; reads, writes and pending interrupt delivery.
 (let* ((worker

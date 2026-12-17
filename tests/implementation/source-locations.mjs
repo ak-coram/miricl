@@ -106,11 +106,38 @@ function checkLiveMap(vm) {
     set(maps, ordinal, null);
     core['native-site'](fn, 1);
     assert.ok(!marked());
+    set(maps, ordinal, table);
+    core['native-site'](fn, 1);
+    assert.ok(marked());
+    core['native-site'](fn, 0);
+    assert.ok(!marked());
   } finally {
     set(maps, ordinal, table);
     core['native-frame-leave'](null, depth, saved, 0);
   }
   checkPrice(vm, 1);
+}
+
+// Equivalent integer and floating bounds use the same worker. A bad marker
+// must stop both at the same store or exit, even with grouped iterations.
+function checkLoopMarkers(vm) {
+  submit(vm, 'swap-entries', 'swap.lisp');
+  const {table, at, set} = locationTable(vm, 'capture-swap');
+  const count = at(table, 3);
+  const expected = '(NIL (2 1 4 3 6 5))\n';
+  assert.equal(submit(vm, 'swap-float'), expected);
+  assert.equal(submit(vm, 'swap-integer'), expected);
+  let rejected = false;
+  for (let i = 0; i < count; i++) {
+    try {
+      set(table, 3, i);
+      const ordinary = submit(vm, 'swap-float');
+      if (ordinary.includes(':REJECTED')) rejected = true;
+      assert.equal(submit(vm, 'swap-integer'), ordinary, 'Different effects at source count ' + i);
+    } finally {set(table, 3, count);}
+  }
+  assert.ok(rejected);
+  assert.equal(submit(vm, 'swap-integer'), expected);
 }
 
 async function rejectImages(vm, {at, set}, invalid) {
@@ -328,6 +355,7 @@ async function checkSession(image, native) {
       assert.equal(submit(vm, 'native-owner-validation'), 'T\n');
       await checkUnopenedChild(vm);
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
+      checkLoopMarkers(vm);
     }
   } finally {vm.close();}
 }

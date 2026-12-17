@@ -24,6 +24,28 @@
                                (division-by-zero () :zero))))
                       (and (eq (result 1 0) :zero)
                            (= (result minimum one) 1)
+                           ;; Rescaling a complex quotient must not erase a
+                           ;; nonzero component before division by the scale.
+                           (eql (funcall divide (complex minimum (* 3 minimum))
+                                               (complex minimum minimum))
+                                (complex (+ one one) one))
+                           ;; Distinguish cancellation from a component that
+                           ;; rounds to zero. A disabled trap keeps its sign.
+                           (eql (funcall divide (complex minimum minimum)
+                                               (complex one one))
+                                (complex minimum zero))
+                           (let ((tiny (complex (- minimum) minimum))
+                                 (two (+ one one)))
+                             (and (let ((miricl:*trap-floating-point-underflow* nil))
+                                    (and (eql (funcall divide tiny two) (complex (- zero) zero))
+                                         (eql (imagpart (funcall divide one (complex (/ maximum 8) one)))
+                                              (- zero))))
+                                  (if (eql safety 3)
+                                      (handler-case (progn (funcall divide tiny two) nil)
+                                        (floating-point-underflow (c)
+                                          (and (eq (arithmetic-error-operation c) '/)
+                                               (equal (arithmetic-error-operands c) (list tiny two)))))
+                                      (eql (funcall divide tiny two) (complex (- zero) zero)))))
                            ;; Halfway between two subnormals rounds to the even one.
                            (= (result (* 3 minimum) 2) 2)
                            (= (result one zero) infinity)
@@ -33,6 +55,35 @@
                                     (eq (result minimum 2) :underflow))
                                (and (= (result maximum 1/2) infinity)
                                     (= (result minimum 2) 0))))))))
+  ;; A reciprocal or a later step in a fold reports the source operands.
+  (let ((divide (miricl-compiler:compile-native
+                  '(lambda (args) (declare (optimize (safety 3))) (apply #'/ args))))
+        (tiny (complex least-positive-double-float least-positive-double-float)))
+    (loop for args in (list (list tiny) (list tiny 1 2))
+          for type in '(floating-point-overflow floating-point-underflow)
+          always (handler-case (progn (funcall divide args) nil)
+                   (arithmetic-error (c)
+                     (and (typep c type) (eq (arithmetic-error-operation c) '/)
+                          (equal (arithmetic-error-operands c) args))))))
+  ;; The quotient fits, but forming the discarded remainder overflows.
+  ;; A primary-only caller may skip that product only under IEEE policy.
+  (let ((ieee (miricl-compiler:compile-native
+                '(lambda (x y) (values (ceiling x y)))))
+        (checked (miricl-compiler:compile-native
+                   '(lambda (x y)
+                      (declare (optimize (safety 3)))
+                      (values (ceiling x y))))))
+    (loop for maximum in (list most-positive-single-float most-positive-double-float)
+          for minimum in (list least-positive-single-float least-positive-double-float)
+          for divisor = (* maximum 3/4)
+          always
+          (and (eql (funcall ieee maximum divisor) 2)
+               (handler-case (progn (funcall checked maximum divisor) nil)
+                 (floating-point-overflow () t))
+               (let ((miricl:*trap-floating-point-overflow* nil))
+                 (eql (funcall checked maximum divisor) 2))
+               (handler-case (progn (funcall checked minimum 2) nil)
+                 (floating-point-underflow () t)))))
   ;; A loop can carry raw payloads across the backedge. The product must
   ;; honor its lexical policy before the next iteration or the final box.
   (loop for safety from 0 to 3

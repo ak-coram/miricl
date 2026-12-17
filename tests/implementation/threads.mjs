@@ -325,12 +325,13 @@ vm.hostService = (operation, argument) => originalHostService(operation, argumen
 try {
   // Advancing the clock on each sample makes the peer runnable throughout
   // a long operation regardless of the host's actual execution speed.
-  for (const operation of ['fill', 'replace', 'search', 'search-pattern', 'mismatch', 'equalp', 'nstring-upcase',
+  for (const operation of ['fill', 'replace', 'search', 'search-pattern', 'search-list', 'mismatch', 'equalp', 'nstring-upcase',
     'string-left-trim', 'reverse', 'list-length', 'member', 'getf']) {
     assert.equal((await vm.evaluateAsync(`(cl-user::check-sequence-checkpoints :${operation})`,
       {eof: true})).output, 'T\n', `Peer interrupt inside ${operation}`);
   }
-  for (const operation of ['wide-product', 'bit-and', 'read-line']) {
+  for (const operation of ['wide-product', 'bit-and', 'read-line', 'float-sum', 'code-sum', 'row-copy',
+                            'reference-loop', 'count-predicate']) {
     assert.equal((await vm.evaluateAsync(`(cl-user::check-runtime-kernel-checkpoints :${operation})`,
       {eof: true})).output, 'T\n', `Peer progress inside ${operation}`);
   }

@@ -465,6 +465,35 @@
 ;;; histories
 0 0 0 0
 
+;;; swap-entries
+(defun swap-entries (v limit)
+  (declare (type (simple-array (unsigned-byte 8) (*)) v))
+  ;; Both exits return NIL, but carry distinct source locations.
+  (let ((i 1))
+    (block done
+      (tagbody
+       more
+         (unless (< i limit) (return-from done nil))
+         (let ((a (aref v (1- i))) (b (aref v i)))
+           (setf (aref v (1- i)) b (aref v i) a))
+         (let ((next (+ i 2)))
+           (unless (< next limit) (return-from done nil))
+           (setq i next))
+         (go more)))))
+(defun swapped-prefix (limit)
+  (declare (notinline swap-entries))
+  (let ((v (make-array 6 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3 4 5 6))))
+    (list (handler-case (swap-entries v limit)
+            (error () :rejected))
+          (coerce v 'list))))
+
+;;; capture-swap
+(progn (js:callback #'swap-entries) (values))
+;;; swap-integer
+(swapped-prefix 6)
+;;; swap-float
+(swapped-prefix 6.0d0)
+
 ;;; capture
 (progn (js:callback #'invoice) (values))
 

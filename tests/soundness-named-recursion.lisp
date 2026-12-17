@@ -115,6 +115,39 @@
   (assert (eq *soundness-named-scope* :outside))
   (assert (= (funcall entry 5 0) 5)))
 
+;; A non-tail call must resume with the right input on each side of the
+;; split. Exercise deep returns, checked promotion, and a transfer that
+;; reenters the same function while the original frames remain live.
+(let ((*compile-evaluations* t))
+  (eval '(defun soundness-named-resume (n split seed)
+           (declare (optimize (safety 1) (debug 1)))
+           (if (zerop n) (+ seed 0)
+               (if (< n split)
+                   (+ (soundness-named-resume (1- n) split seed) n)
+                   (- (soundness-named-resume (1- n) split seed) n))))))
+(unwind-protect
+     (let ((fn #'soundness-named-resume) (depth 16000) (split 8000)
+           (seed (1- (ash 1 63))))
+       (assert (compiled-function-p fn))
+       (flet ((sum-to (n) (/ (* n (1+ n)) 2)))
+         (assert (= (funcall fn depth split 0)
+                    (- (* 2 (sum-to (1- split))) (sum-to depth))))
+         (assert (equal (multiple-value-list (funcall fn depth (1+ depth) seed))
+                        (list (+ seed (sum-to depth)))))
+         (assert (equal (multiple-value-list
+                          (catch 'resume-exit
+                            (handler-bind
+                                ((type-error
+                                   (lambda (c)
+                                     (throw 'resume-exit
+                                       (values (type-error-datum c)
+                                               (funcall fn 99 100 0) :kept)))))
+                              (funcall fn depth 2 :invalid))))
+                        (list :invalid (sum-to 99) :kept)))
+         (assert (equal (multiple-value-list (funcall fn 200 1 3))
+                        (list (- 3 (sum-to 200)))))))
+  (fmakunbound 'soundness-named-resume))
+
 ;; A direct tail edge can coexist with a live NOTINLINE edge. Later
 ;; arguments can modify a binding already read by an earlier argument.
 (dolist (mode '(t :interpreted))

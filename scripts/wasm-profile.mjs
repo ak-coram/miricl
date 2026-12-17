@@ -39,8 +39,19 @@ export function visitNativeFunctions(owner, visit) {
         for (let j = 0; j < type.length(object); j++) queue.push(type.read(object, j));
     } else {
       const values = type.read(object), entry = type.signature.indexOf('e');
-      if (entry >= 0 && values[6] && owner.javascript.kind(values[6]) === 6) {
-        visit(owner.javascript.text(fields(values[6])[4]), values[entry].name, values[entry - 1], readCode);
+      if (entry >= 0) {
+        // Mirror $function-name-or-env. Definition metadata wraps the name
+        // in a cons whose car is the runtime's function marker.
+        let name = values[6];
+        if (name && vm['core-object-type'](name) === vm['core-cons-type'].value) {
+          const [, marker, tail] = fields(name);
+          if (marker && layout(marker)?.signature === 'iIlrRRR') {
+            const [tag, id] = fields(marker);
+            if ((tag & 63) === 9 && id === -1) name = tail;
+          }
+        }
+        if (name && owner.javascript.kind(name) === 6)
+          visit(owner.javascript.text(fields(name)[4]), values[entry].name, values[entry - 1], readCode);
       }
       for (let j = 0; j < values.length; j++)
         if (type.signature[j].toLowerCase() === 'r') queue.push(values[j]);

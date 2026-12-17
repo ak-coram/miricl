@@ -40,6 +40,9 @@ embedded bytes count toward raw image size budgets. Users should not have to mat
 a separate full adapter to an image. Keep app loaders and distribution documentation
 consistent with this contract.
 
+Report complete image sizes without repeating that the adapter is included.
+Mention the adapter separately when its size changes or it affects the comparison.
+
 # Artifact compatibility
 
 Compatibility between compiler versions is not required for any generated

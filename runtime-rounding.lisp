@@ -54,9 +54,77 @@
     (else (call $int (local.get $q))))
   #@(ref.i31 (local.get $r)))
 
+(defun rounding-float-integral-wat ()
+  (runtime-wat-sequence
+    #@(if (i32.eq (local.get $mode) (i32.const 0)) (then (local.set $value (f64.floor (local.get $value)))))
+    #@(if (i32.eq (local.get $mode) (i32.const 1)) (then (local.set $value (f64.ceil (local.get $value)))))
+    #@(if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $value (f64.trunc (local.get $value)))))
+    #@(if (i32.eq (local.get $mode) (i32.const 3)) (then (local.set $value (f64.nearest (local.get $value)))))))
+
+;; No callback or allocation before the grant. An unsupported operand,
+;; quotient or intermediate leaves both results to the ordinary path.
+;; Only an exact non-tail IEEE call may request just the primary value.
+(define-runtime-function $rounding-float-pair
+    (($a :nullable-object) ($b :nullable-object) ($mode i32) ($floating i32)
+     ($native i32) ($primary i32)) (:nullable-object :object)
+  (:locals ($kind i32) ($other i32) ($x f64) ($y f64) ($value f64) ($r f64))
+  #@(block $miss
+    (call $native-real-scalar (local.get $a))
+    (local.set $kind) (local.set $x)
+    (br_if $miss (i32.eqz (local.get $kind)))
+    (call $native-real-scalar (local.get $b))
+    (local.set $other) (local.set $y)
+    (br_if $miss (i32.eqz (local.get $other)))
+    (br_if $miss (i32.eqz (i32.and (call $finite-float-value-p (local.get $x))
+      (call $finite-float-value-p (local.get $y)))))
+    (if (i32.gt_u (local.get $other) (local.get $kind)) (then (local.set $kind (local.get $other))))
+    (br_if $miss (i32.eq (local.get $kind) (i32.const 1)))
+    (br_if $miss (f64.eq (local.get $y) (f64.const 0)))
+    ;; Convert an integer partner before division. Preserve the format's
+    ;; rounding at each operation, including the multiply in the remainder.
+    (local.set $x (call $checked-float (local.get $kind) (local.get $x)))
+    (local.set $y (call $checked-float (local.get $kind) (local.get $y)))
+    (local.set $value (call $float-binary (i32.const 3) (local.get $kind) (local.get $x) (local.get $y)))
+    (br_if $miss (call $float-exception (i32.const 3) (local.get $x) (local.get $y) (local.get $value)))
+    ,(rounding-float-integral-wat)
+    (if (i32.eqz (local.get $floating))
+      (then
+        ;; The finite rounded value must fit the signed conversion.
+        ;; The negative endpoint fits, but positive 2^63 is a bignum.
+        (br_if $miss (f64.lt (local.get $value) (f64.const -9223372036854775808)))
+        (br_if $miss (f64.ge (local.get $value) (f64.const 9223372036854775808)))
+        ;; Integer zero has no sign when converted back for multiplication.
+        (if (f64.eq (local.get $value) (f64.const 0)) (then (local.set $value (f64.const 0))))))
+    (if (i32.eqz (local.get $primary))
+      (then
+        ;; A nonzero integral multiplier has magnitude >= 1. Its product
+        ;; cannot underflow. The subtraction is between same-format floats.
+        (local.set $r (call $float-binary (i32.const 2) (local.get $kind) (local.get $value) (local.get $y)))
+        (br_if $miss (i32.eqz (call $finite-float-value-p (local.get $r))))
+        (local.set $r (call $float-binary (i32.const 1) (local.get $kind) (local.get $x) (local.get $r)))
+        (br_if $miss (i32.eqz (call $finite-float-value-p (local.get $r))))))
+    (if (local.get $native) (then ,(native-bounded-work-debit-wat '(i32.const 2))))
+    (return
+      (if (result (ref eq)) (local.get $floating)
+        (then (call $float (local.get $kind) (local.get $value)))
+        (else (call $int64 (i64.trunc_f64_s (local.get $value)))))
+      (if (result (ref eq)) (local.get $primary)
+        (then (ref.i31 (i32.const 0)))
+        (else (call $float (local.get $kind) (local.get $r))))))
+  #@(ref.null eq) #@(ref.i31 (i32.const 0)))
+
+;; REAL has checked the public type. A header can still have incompatible
+;; storage. Only integers and ratios may lack a valid scalar or float layout.
+(define-runtime-function $rounding-check-real (($x :object)) ()
+  (:locals ($kind i32))
+  #@(call $native-real-scalar (local.get $x))
+  #@(local.set $kind) #@(drop)
+  #@(if (i32.eqz (local.get $kind))
+    (then (drop (call $checked-numeric-layout (local.get $x) (i32.const 2))))))
+
 (define-runtime-function $rounding-native-mode
     (($a :object) ($b :object) ($mode i32) ($floating i32) ($ieee i32)) (:object :object)
-  (:locals ($an :object) ($bn :object) ($q :object) ($r :object)
+  (:locals ($short :nullable-object) ($an :object) ($bn :object) ($q :object) ($r :object)
            ($kind i32) ($sign i32) ($adjust i32) ($cmp i32) ($value f64))
   #@(if ,(wat-i31-pair-p '$a '$b)
     (then
@@ -66,6 +134,14 @@
           (local.get $mode) (local.get $floating))))))
   #@(local.set $kind (select (call $tag (local.get $a)) (call $tag (local.get $b))
     (i32.gt_u (call $tag (local.get $a)) (call $tag (local.get $b)))))
+  #@(if (i32.ge_u (local.get $kind) (i32.const 3))
+    (then
+      (call $rounding-float-pair (local.get $a) (local.get $b) (local.get $mode) (local.get $floating)
+        (i32.const 0) (i32.const 0))
+      (local.set $r) (local.set $short)
+      (if (i32.eqz (ref.is_null (local.get $short))) (then (return (ref.as_non_null (local.get $short)) (local.get $r))))))
+  #@(call $rounding-check-real (local.get $a))
+  #@(call $rounding-check-real (local.get $b))
   ;; There is no IEEE representation for an infinite integer quotient.
   #@(if (i32.and (call $zero (local.get $b))
         (i32.or (i32.eqz (local.get $floating)) (i32.lt_u (local.get $kind) (i32.const 3))))
@@ -79,10 +155,7 @@
       (if (i32.ne (call $tag (local.get $b)) (local.get $kind))
         (then (local.set $b (call $float (local.get $kind) (call $coerce-float-mode (local.get $b) (local.get $kind) (local.get $ieee))))))
       (local.set $value (struct.get $obj $f (ref.cast (ref $obj) (call $real-op-mode (i32.const 3) (local.get $a) (local.get $b) (local.get $ieee)))))
-      (if (i32.eq (local.get $mode) (i32.const 0)) (then (local.set $value (f64.floor (local.get $value)))))
-      (if (i32.eq (local.get $mode) (i32.const 1)) (then (local.set $value (f64.ceil (local.get $value)))))
-      (if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $value (f64.trunc (local.get $value)))))
-      (if (i32.eq (local.get $mode) (i32.const 3)) (then (local.set $value (f64.nearest (local.get $value)))))
+      ,(rounding-float-integral-wat)
       (local.set $q (call $float (local.get $kind) (local.get $value)))
       (if (i32.eqz (local.get $floating)) (then (local.set $q (call $rational (local.get $q)))))
       (return (local.get $q) (call $real-op-mode (i32.const 1) (local.get $a)
@@ -277,6 +350,6 @@
     (else (local.get $value))))
 
 (define-runtime-section rounding-runtime-wat ()
-  ($rounding-i31) ($rounding-i31-pair)
+  ($rounding-i31) ($rounding-i31-pair) ($rounding-float-pair) ($rounding-check-real)
   ($rounding-native) ($rounding-native-mode) ($rounding-remainder) ($rounding-remainder-mode) ($rounding-apply)
   ($rational-in-interval-cl) ($check-rational-interval) ($rational-in-interval) ($rationalize-native))

@@ -149,7 +149,10 @@
         (progn (if shared (shared-initialize object t) (make-instance 'constant-slot)) nil)
       (error () (or (null object) (not (slot-boundp object 'payload)))))))
 
-(defclass site-record () ((payload :initarg :p) (q :initarg :q :initform (list 1))))
+(defclass site-record ()
+  ((payload :initarg :p :type integer)
+   (mirror :initarg :p :type number)
+   (q :initarg :q :initform (list 1))))
 (defclass site-child (site-record) ((serial :initarg :serial))
   (:default-initargs :serial 4))
 (defvar *site-calls* 0)
@@ -189,6 +192,9 @@
          (child (find-class 'site-child))
          (literal (miricl-compiler:compile-native
                     '(lambda (p) (values (make-instance 'site-record :q :fixed :p p)))))
+         (keyed (miricl-compiler:compile-native
+                  '(lambda (key x)
+                     (values (make-instance 'site-record (funcall key) x :q :fixed :p 17)))))
          (dynamic (miricl-compiler:compile-native
                     '(lambda (probe)
                        (values (make-instance (funcall probe 0)
@@ -213,12 +219,36 @@
                      (= (slot-value object 'payload) i)
                      (equal q '(1)) (not (member q seen))))
         (push q seen))
-      (let ((object (funcall literal i)))
-        (assert (and (eq (class-of object) class) (= (slot-value object 'payload) i)
+      ;; Reuse the same literal keys with different integer representations.
+      ;; Both typed slots must receive the current call's value.
+      (let* ((value (if (oddp i) i (ash 1 (+ 70 i))))
+             (object (funcall literal value)))
+        (assert (and (eq (class-of object) class)
+                     (= (slot-value object 'payload) (slot-value object 'mirror) value)
                      (eq (slot-value object 'q) :fixed))))
       (assert (eq (class-of (funcall with-unknown class t)) class)))
     (assert (handler-case (progn (funcall with-unknown class nil) nil) (error () t)))
     (assert (eq (class-of (funcall with-unknown class t)) class))
+    ;; Reuse one site with a different leftmost key and a different method
+    ;; set. Evaluate the key exactly once, before selecting the constructor.
+    (let ((key (lambda () :p)) (calls 0) (method nil))
+      (flet ((construct (x)
+               (funcall keyed (lambda () (incf calls) (funcall key)) x)))
+        (unwind-protect
+             (progn
+               (dotimes (i 3) (assert (= i (slot-value (construct i) 'payload))))
+               (setq key (lambda () :q))
+               (let ((object (construct :new)))
+                 (assert (and (eq :new (slot-value object 'q))
+                              (= 17 (slot-value object 'payload)))))
+               (setq key (lambda ()
+                           (setq method (eval '(defmethod initialize-instance :after
+                                                  ((object site-record) &key)
+                                                (setf (slot-value object 'q) :changed))))
+                           :q))
+               (assert (eq :changed (slot-value (construct :last) 'q)))
+               (assert (= calls 5)))
+          (when method (remove-method #'initialize-instance method)))))
     (unwind-protect
          (flet ((probe (step) (if (zerop step) 'site-alias 17)))
            (setf (find-class 'site-alias) class)

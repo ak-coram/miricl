@@ -433,7 +433,7 @@ explicit labels for nested loops. The list local is consumed."
   (make-symbol (concatenate 'string "$set-" (string-downcase (subseq (string root) 1)))))
 
 (defun runtime-dynamic-private-global-p (name)
-  (or (string-equal name '$cached-dynamic-scope)
+  (or (member name '($cached-dynamic-scope $native-environment-cache) :test #'string-equal)
       (member name *runtime-dynamic-state* :test #'string-equal)))
 
 (defun validate-runtime-global-set (name owner)
@@ -441,6 +441,11 @@ explicit labels for nested loops. The list local is consumed."
     (error "Runtime WAT global operand must be symbolic: ~A." name))
   (when (runtime-dynamic-private-global-p name)
     (unless (or (equal owner "$restore-dynamic-scope")
+                (and (string-equal name '$native-environment-cache)
+                     (or (member owner '("$native-environment" "$native-bind" "$native-restore-environment" "$unwind")
+                                 :test #'equal)
+                         (member owner '($dynamic-variables $dynamic-package $targets)
+                                 :key #'runtime-dynamic-state-setter :test #'string=)))
                 (and (string-equal name '$cached-dynamic-scope)
                      (equal owner "$capture-dynamic-scope"))
                 (and (member name '($dynamic-variables $dynamic-package $targets $cached-dynamic-scope)
@@ -474,12 +479,15 @@ explicit labels for nested loops. The list local is consumed."
       #@(func $restore-dynamic-scope (param $snapshot (ref $objects))
           ,@(loop for root in *runtime-dynamic-state* for i from 0 collect
                `(global.set ,root (array.get $objects (local.get $snapshot) (i32.const ,i))))
+          (global.set $native-environment-cache (ref.null $native-context))
           (global.set $cached-dynamic-scope (local.get $snapshot)))
       (runtime-wat-forms
         (loop for root in *runtime-dynamic-state* collect
           `(func ,(runtime-dynamic-state-setter root) (param $value (ref null eq))
              (if (i32.eqz (ref.eq (global.get ,root) (local.get $value)))
                (then (global.set $cached-dynamic-scope (ref.null $objects))
+                 ,@(when (member root '($dynamic-variables $dynamic-package $targets))
+                     '((global.set $native-environment-cache (ref.null $native-context))))
                  (global.set ,root (local.get $value))))))))))
 
 (defun wat-dynamic-call (expression &key cleanup)

@@ -1484,6 +1484,16 @@
       (else (f64.div (local.get $x) (local.get $y))))))
   #@(call $checked-float (local.get $kind) (local.get $r)))
 
+;; A reciprocal and a multi-argument fold report their actual arguments.
+;; Only an internal operation without a source list reconstructs a pair.
+(define-runtime-function $float-operands
+    (($a :nullable-object) ($b :nullable-object) ($args :nullable-object)) (:nullable-object)
+  #@(if (ref.is_null (local.get $args))
+    (then (return (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq))))))
+  #@(if (ref.test (ref $objects) (local.get $args))
+    (then (return_call $native-arguments-list (local.get $args))))
+  #@(local.get $args))
+
 ;; Reconstruct only omitted floats. Keep each boxed operand in its original
 ;; type, including an integer converted to the other operand's precision.
 ;; EXPT supplies its argument list instead of the intermediate factors.
@@ -1505,10 +1515,7 @@
               (then (local.set $a (call $float (local.get $kind) (local.get $x)))))
             (if (ref.is_null (local.get $b))
               (then (local.set $b (call $float (local.get $kind) (local.get $y)))))
-            (if (ref.is_null (local.get $args))
-              (then (local.set $args (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq)))))
-              (else (if (ref.test (ref $objects) (local.get $args))
-                (then (local.set $args (call $native-arguments-list (local.get $args)))))))
+            (local.set $args (call $float-operands (local.get $a) (local.get $b) (local.get $args)))
             (local.set $id (select
               (select (i32.const ,(runtime-symbol-id '+)) (i32.const ,(runtime-symbol-id '-)) (i32.eqz (local.get $op)))
               (select (i32.const ,(runtime-symbol-id '*)) (i32.const ,(runtime-symbol-id '/))
@@ -1530,7 +1537,7 @@
   ($rational)
   ($coerce-float) ($coerce-float-mode) ($coerce-float-raw)
   ($float-trap-type) ($float-error)
-  ($float-exception) ($float-binary) ($float-op)
+  ($float-exception) ($float-binary) ($float-operands) ($float-op)
   ($checked-float)
   ($float))
 
@@ -1586,6 +1593,7 @@
 
 (define-runtime-function $complex-absolute (($z :object) ($ieee i32)) (:object)
   (:locals ($a :object) ($b :object) ($kind i32))
+  #@(drop (call $checked-numeric-layout (local.get $z) (i32.const 5)))
   #@(local.set $a (ref.as_non_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $b (ref.as_non_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $z)))))
   #@(local.set $kind (select (i32.const 4) (i32.const 3) (i32.eq (call $tag (local.get $a)) (i32.const 4))))
@@ -1791,14 +1799,126 @@
       (else (if (call $zero (local.get $b)) (then (return (local.get $a))))))
   #@(call $node (i32.const 5) (i32.const 0) (local.get $a) (local.get $b) (ref.null eq)))
 
+;; Component pairs stay in registers after contagion. Both result components
+;; have the same known float format, so even a zero imaginary part stays
+;; complex. Leave the ordinary object layout visible to all other consumers.
+(define-runtime-function $box-float-complex (($kind i32) ($x f64) ($y f64)) (:object)
+  (wat-new-object #@(i32.const 5)
+    :a #@(call $float (local.get $kind) (local.get $x))
+    :b #@(call $float (local.get $kind) (local.get $y))))
+
+;; The scalar trap path reconstructs intermediate operands only on error.
+;; Preserve every product's rounding before either sum, including at SAFETY 3.
+(defun complex-float-component-wat (op x y)
+  (flet ((operand (value) (if (symbolp value) `(local.get ,value) value)))
+    `(call $float-op ,(if (integerp op) `(i32.const ,op) `(local.get ,op)) (local.get $kind)
+       ,(operand x) ,(operand y) (local.get $ieee) (ref.null eq) (ref.null eq) (ref.null eq))))
+
+;; Both components of each operand have already been rounded to KIND.
+;; Status zero requests exact division. The caller retains the original
+;; inputs, and a speculative IEEE packet must decline before any service.
+(define-runtime-function $complex-float-binary
+    (($op i32) ($kind i32) ($ar f64) ($ai f64) ($br f64) ($bi f64) ($ieee i32)) (f64 f64 i32)
+  #@(if (i32.lt_u (local.get $op) (i32.const 2))
+    (then (return ,(complex-float-component-wat '$op '$ar '$br)
+                  ,(complex-float-component-wat '$op '$ai '$bi) (i32.const 1))))
+  #@(if (i32.eq (local.get $op) (i32.const 2))
+    (then (return
+      ,(complex-float-component-wat 1 (complex-float-component-wat 2 '$ar '$br)
+                                    (complex-float-component-wat 2 '$ai '$bi))
+      ,(complex-float-component-wat 0 (complex-float-component-wat 2 '$ar '$bi)
+                                    (complex-float-component-wat 2 '$ai '$br))
+      (i32.const 1))))
+  #@(return_call $complex-float-quotient (local.get $ar) (local.get $ai) (local.get $br) (local.get $bi)))
+
+;; Scale before squaring. An overflowing intermediate can still cancel
+;; or multiply by zero. Conversely, shrinking either component into the
+;; subnormal range can discard bits before a subsequent rescaling or sum.
+;; Request exact recovery only for finite inputs.
+(define-runtime-function $complex-float-quotient
+    (($ar f64) ($ai f64) ($x f64) ($y f64)) (f64 f64 i32)
+  (:locals ($scale f64) ($d f64) ($u f64) ($v f64) ($finite i32)
+           ($small f64) ($bound f64) ($recover i32))
+  #@(local.set $scale (f64.max (f64.abs (local.get $x)) (f64.abs (local.get $y))))
+  #@(if (f64.eq (local.get $scale) (f64.const 0))
+    (then (return (f64.div (local.get $ar) (local.get $x))
+                  (f64.div (local.get $ai) (local.get $x)) (i32.const 1))))
+  #@(local.set $finite (call $finite-float-value-p (local.get $scale)))
+  #@(local.set $small (f64.min (f64.abs (local.get $x)) (f64.abs (local.get $y))))
+  #@(local.set $x (f64.div (local.get $x) (local.get $scale)))
+  #@(local.set $y (f64.div (local.get $y) (local.get $scale)))
+  ;; On an axis the normalized components are a signed unit and zero.
+  ;; Form the exact numerators before scaling. This keeps the sign of a
+  ;; tiny result and avoids multiplying an overflowing quotient by zero.
+  #@(if (f64.eq (local.get $small) (f64.const 0))
+    (then (return
+      (f64.div (f64.add (f64.mul (local.get $ar) (local.get $x))
+                        (f64.mul (local.get $ai) (local.get $y))) (local.get $scale))
+      (f64.div (f64.sub (f64.mul (local.get $ai) (local.get $x))
+                        (f64.mul (local.get $ar) (local.get $y))) (local.get $scale))
+      (i32.const 1))))
+  #@(local.set $d (f64.add (f64.mul (local.get $x) (local.get $x)) (f64.mul (local.get $y) (local.get $y))))
+  #@(if (f64.ge (local.get $scale) (f64.const 1))
+    (then (local.set $u (f64.div (f64.div (local.get $ar) (local.get $scale)) (local.get $d)))
+          (local.set $v (f64.div (f64.div (local.get $ai) (local.get $scale)) (local.get $d))))
+    (else (local.set $u (f64.div (f64.div (local.get $ar) (local.get $d)) (local.get $scale)))
+          (local.set $v (f64.div (f64.div (local.get $ai) (local.get $d)) (local.get $scale)))))
+  ;; Protect X/SCALE and Y/SCALE, and both numerator components
+  ;; divided by D*max(1,SCALE). Test before shrinking, including the case
+  ;; where the quotient would already be zero. Keep signed zeros for 0/Z.
+  #@(if (i32.or (f64.ne (local.get $ar) (f64.const 0)) (f64.ne (local.get $ai) (f64.const 0)))
+    (then
+      (local.set $bound (f64.const 2.2250738585072014e-308))
+      (local.set $recover (f64.lt (local.get $small) (f64.mul (local.get $scale) (local.get $bound))))
+      (local.set $bound (f64.mul (f64.mul (local.get $bound) (f64.max (f64.const 1) (local.get $scale))) (local.get $d)))
+      ,@(loop for part in '($ar $ai) collect
+          `(if (i32.and (f64.ne (local.get ,part) (f64.const 0))
+                        (f64.lt (f64.abs (local.get ,part)) (local.get $bound)))
+             (then (local.set $recover (i32.const 1)))))))
+  #@(if (i32.or (local.get $recover)
+               (i32.eqz (i32.and (call $finite-float-value-p (local.get $u))
+                                 (call $finite-float-value-p (local.get $v)))))
+    (then (if (i32.and (local.get $finite) (i32.and (call $finite-float-value-p (local.get $ar))
+                                                   (call $finite-float-value-p (local.get $ai))))
+      (then (return (f64.const 0) (f64.const 0) (i32.const 0))))))
+  ;; Both divisor components are nonzero. With just one nonzero numerator
+  ;; component, adding a zero term could erase a negative underflow sign.
+  #@(if (f64.eq (local.get $v) (f64.const 0))
+    (then (if (f64.ne (local.get $u) (f64.const 0))
+      (then (return (f64.mul (local.get $u) (local.get $x))
+                    (f64.neg (f64.mul (local.get $u) (local.get $y))) (i32.const 1)))))
+    (else (if (f64.eq (local.get $u) (f64.const 0))
+      (then (return (f64.mul (local.get $v) (local.get $y))
+                    (f64.mul (local.get $v) (local.get $x)) (i32.const 1))))))
+  #@(f64.add (f64.mul (local.get $u) (local.get $x)) (f64.mul (local.get $v) (local.get $y)))
+  #@(f64.sub (f64.mul (local.get $v) (local.get $x)) (f64.mul (local.get $u) (local.get $y)))
+  #@(i32.const 1))
+
+;; In checked arithmetic a rounded zero is ambiguous only if one of its
+;; two numerator products has nonzero factors. Preserve zeros from two
+;; zero products, including their signs, without an exact recomputation.
+(defun ambiguous-quotient-zero-wat (part first second)
+  (flet ((term (x y)
+           `(i32.and (f64.ne (local.get ,x) (f64.const 0))
+                     (f64.ne (local.get ,y) (f64.const 0)))))
+    `(i32.and (f64.eq (call $checked-float (local.get $kind) (local.get ,part)) (f64.const 0))
+              (i32.or ,(term '$x first) ,(term '$y second)))))
+
 (define-runtime-function $complex-quotient-part
-    (($kind i32) ($ieee i32) ($a :nullable-object) ($b :nullable-object) ($value f64)) (:object)
+    (($kind i32) ($nonzero i32) ($a :nullable-object) ($b :nullable-object)
+     ($args :nullable-object) ($value f64)) (:object)
+  (:locals ($type i32))
   #@(local.set $value (call $checked-float (local.get $kind) (local.get $value)))
   #@(if (i32.eqz (call $finite-float-value-p (local.get $value)))
     (then (if (i32.and (call $finite-number-p (ref.as_non_null (local.get $a)))
                        (call $finite-number-p (ref.as_non_null (local.get $b))))
-      (then (call $float-error (local.get $ieee) (i32.const ,(runtime-symbol-id 'floating-point-overflow))
-        (i32.const ,(runtime-symbol-id '/)) (call $cons (local.get $a) (call $cons (local.get $b) (ref.null eq))))))))
+      (then (local.set $type (i32.const ,(runtime-symbol-id 'floating-point-overflow))))))
+    (else (if (i32.and (local.get $nonzero) (f64.eq (local.get $value) (f64.const 0)))
+      (then (local.set $type (i32.const ,(runtime-symbol-id 'floating-point-underflow)))))))
+  #@(if (local.get $type)
+    (then (if (call $float-trap-type (local.get $type))
+      (then (call $elementary-error (local.get $type) (i32.const ,(runtime-symbol-id '/))
+        (call $float-operands (local.get $a) (local.get $b) (local.get $args)))))))
   #@(call $float (local.get $kind) (local.get $value)))
 
 (define-runtime-function $finite-number-p (($x :object)) (i32)
@@ -1831,8 +1951,7 @@
            ($y f64)
            ($u f64)
            ($v f64)
-           ($scale f64)
-           ($d f64))
+           ($real f64) ($imag f64) ($ok i32) ($nonzero-r i32) ($nonzero-i i32))
   ;; Integer arithmetic needs no numeric contagion or floating/complex
   ;; dispatch. This also keeps small loop counters on IADD's short path.
   #@(if (i32.and (i32.eq (local.tee $ta (call $tag (local.get $a))) (i32.const 1))
@@ -1855,6 +1974,11 @@
   #@(drop (call $number (local.get $a)))
   #@(drop (call $numeric-argument-tag (local.get $b)
     (i32.add (i32.const ,(runtime-symbol-id '+)) (local.get $op)) (local.get $ordinal) (i32.const 1)))
+  ;; List and fixed call entries can supply unchecked component slots.
+  #@(if (i32.eq (local.get $ta) (i32.const 5))
+    (then (drop (call $checked-numeric-layout (local.get $a) (i32.const 5)))))
+  #@(if (i32.eq (local.get $tb) (i32.const 5))
+    (then (drop (call $checked-numeric-layout (local.get $b) (i32.const 5)))))
   #@(local.set $ar (call $part (ref.as_non_null (local.get $a)) (i32.const 0)))
   #@(local.set $ai (call $part (ref.as_non_null (local.get $a)) (i32.const 1)))
   #@(local.set $br (call $part (ref.as_non_null (local.get $b)) (i32.const 0)))
@@ -1864,50 +1988,60 @@
       `(if (i32.gt_u (call $tag (local.get ,part)) (local.get $kind))
            (then (local.set $kind (call $tag (local.get ,part)))))))
   #@(if (i32.ge_u (local.get $kind) (i32.const 3))
-      (then
-        ,@(loop for part in '($ar $ai $br $bi) collect
-            `(local.set ,part (call $float (local.get $kind) (call $coerce-float-mode (local.get ,part) (local.get $kind) (local.get $ieee)))))
-        ;; Scale floating complex division to avoid squaring large/small components.
-        (if (i32.eq (local.get $op) (i32.const 3))
+    (then
+      ,@(loop for part in '($ar $ai $br $bi) for value in '($x $y $u $v) collect
+          `(local.set ,value (call $checked-float (local.get $kind)
+             (call $coerce-float-mode (local.get ,part) (local.get $kind) (local.get $ieee)))))
+      (call $complex-float-binary (local.get $op) (local.get $kind)
+        (local.get $x) (local.get $y) (local.get $u) (local.get $v) (local.get $ieee))
+      (local.set $ok) (local.set $imag) (local.set $real)
+      (if (i32.and (i32.eq (local.get $op) (i32.const 3)) (i32.eqz (local.get $ieee)))
+        (then
+          (if (i32.or ,(ambiguous-quotient-zero-wat '$real '$u '$v)
+                      ,(ambiguous-quotient-zero-wat '$imag '$v '$u))
             (then
-              (local.set $x (struct.get $obj $f (ref.cast (ref $obj) (local.get $br))))
-              (local.set $y (struct.get $obj $f (ref.cast (ref $obj) (local.get $bi))))
-              (local.set $scale (f64.max (f64.abs (local.get $x)) (f64.abs (local.get $y))))
-              (if (f64.eq (local.get $scale) (f64.const 0))
-                (then
-                  (return (call $complex
-                    (call $float (local.get $kind) (f64.div (call $to-float (local.get $ar)) (local.get $x)))
-                    (call $float (local.get $kind) (f64.div (call $to-float (local.get $ai)) (local.get $x)))))))
-              (local.set $x (f64.div (local.get $x) (local.get $scale)))
-              (local.set $y (f64.div (local.get $y) (local.get $scale)))
-              (local.set $d (f64.add (f64.mul (local.get $x) (local.get $x)) (f64.mul (local.get $y) (local.get $y))))
-              (local.set $u (struct.get $obj $f (ref.cast (ref $obj) (local.get $ar))))
-              (local.set $v (struct.get $obj $f (ref.cast (ref $obj) (local.get $ai))))
-              (if (f64.ge (local.get $scale) (f64.const 1))
-                  (then (local.set $u (f64.div (f64.div (local.get $u) (local.get $scale)) (local.get $d)))
-                        (local.set $v (f64.div (f64.div (local.get $v) (local.get $scale)) (local.get $d))))
-                  (else (local.set $u (f64.div (f64.div (local.get $u) (local.get $d)) (local.get $scale)))
-                        (local.set $v (f64.div (f64.div (local.get $v) (local.get $d)) (local.get $scale)))))
-              ;; An overflowing intermediate can still cancel or multiply
-              ;; by zero. Recompute from the finite, already coerced inputs
-              ;; using exact division before rounding the two components.
-              (if (i32.eqz (i32.and (call $finite-float-value-p (local.get $u))
-                                    (call $finite-float-value-p (local.get $v))))
-                (then
-                  (if (i32.and (i32.and (call $finite-number-p (local.get $ar)) (call $finite-number-p (local.get $ai)))
-                               (i32.and (call $finite-number-p (local.get $br)) (call $finite-number-p (local.get $bi))))
-                    (then
-                      (local.set $den (call $op (i32.const 3)
-                        (call $complex (call $rational (local.get $ar)) (call $rational (local.get $ai)))
-                        (call $complex (call $rational (local.get $br)) (call $rational (local.get $bi)))))
-                      (return (call $complex
-                        (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b)
-                          (call $coerce-float-raw (call $part (local.get $den) (i32.const 0)) (local.get $kind)))
-                        (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b)
-                          (call $coerce-float-raw (call $part (local.get $den) (i32.const 1)) (local.get $kind)))))))))
-              (return (call $complex
-                (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b) (f64.add (f64.mul (local.get $u) (local.get $x)) (f64.mul (local.get $v) (local.get $y))))
-                (call $complex-quotient-part (local.get $kind) (local.get $ieee) (local.get $a) (local.get $b) (f64.sub (f64.mul (local.get $v) (local.get $x)) (f64.mul (local.get $u) (local.get $y))))))))))
+              ;; Exclude ordinary cancellations. If both numerator parts
+              ;; exceed SCALE * 2^-64, each dot product has a term larger
+              ;; than SCALE^2 * 2^-64. Even cancellation of two 2p-bit
+              ;; products can leave no nonzero quotient smaller than
+              ;; 2^(-64-2p-3), above the zero-rounding threshold at p=24
+              ;; and p=53. The strict comparison also tolerates rounding
+              ;; the bound in the subnormal range.
+              (if (i32.and
+                    (f64.le (f64.min (f64.abs (local.get $x)) (f64.abs (local.get $y)))
+                            (f64.mul (f64.max (f64.abs (local.get $u)) (f64.abs (local.get $v)))
+                                     (f64.const 5.421010862427522e-20)))
+                    (i32.and (i32.and (call $finite-float-value-p (local.get $x))
+                                      (call $finite-float-value-p (local.get $y)))
+                             (i32.and (call $finite-float-value-p (local.get $u))
+                                      (call $finite-float-value-p (local.get $v)))))
+                (then (local.set $ok (i32.const 0))))))))
+      (if (i32.eqz (local.get $ok))
+        (then
+          ;; Reconstruct the already coerced components only for exact division.
+          (local.set $den (call $op (i32.const 3)
+            (call $complex (call $rational (call $float (local.get $kind) (local.get $x)))
+                           (call $rational (call $float (local.get $kind) (local.get $y))))
+            (call $complex (call $rational (call $float (local.get $kind) (local.get $u)))
+                           (call $rational (call $float (local.get $kind) (local.get $v))))))
+          ;; Save the exact nonzero bits before narrowing. A component that
+          ;; was already an exact signed zero keeps its original sign.
+          ,@(loop for part in '($ar $ai) for value in '($real $imag)
+                  for flag in '($nonzero-r $nonzero-i) for index from 0
+                  append `((local.set ,part (call $part (local.get $den) (i32.const ,index)))
+                           (local.set ,flag (i32.eqz (call $zero (local.get ,part))))
+                           (if (i32.or (local.get ,flag) (f64.ne (local.get ,value) (f64.const 0)))
+                             (then (local.set ,value (call $coerce-float-raw (local.get ,part) (local.get $kind)))))))))
+      ;; Division classifies the final components with the original operands.
+      ;; A zero float divisor produces IEEE results at every safety level.
+      (if (i32.and (i32.eq (local.get $op) (i32.const 3)) (i32.eqz (local.get $ieee)))
+        (then (if (i32.or (f64.ne (local.get $u) (f64.const 0)) (f64.ne (local.get $v) (f64.const 0)))
+          (then (return (call $complex
+            (call $complex-quotient-part (local.get $kind) (local.get $nonzero-r)
+              (local.get $a) (local.get $b) (local.get $args) (local.get $real))
+            (call $complex-quotient-part (local.get $kind) (local.get $nonzero-i)
+              (local.get $a) (local.get $b) (local.get $args) (local.get $imag))))))))
+      (return_call $box-float-complex (local.get $kind) (local.get $real) (local.get $imag))))
   #@(if (i32.le_u (local.get $op) (i32.const 1))
       (then (return (call $complex (call $real-op-mode (local.get $op) (local.get $ar) (local.get $br) (local.get $ieee))
                                   (call $real-op-mode (local.get $op) (local.get $ai) (local.get $bi) (local.get $ieee))))))
@@ -2061,6 +2195,7 @@
   ($real-op) ($real-op-mode) ($real-op-mode-arguments)
   ($part)
   ($complex) ($complex-mode) ($complex-quotient-part)
+  ($box-float-complex) ($complex-float-binary) ($complex-float-quotient)
   ($op) ($op-mode) ($op-mode-arguments) ($expt-one)
   ($comparison-floatp)
   ($compare-rationally)

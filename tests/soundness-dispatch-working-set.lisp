@@ -102,6 +102,7 @@
 
 (defun check-projections ()
   (let ((a (first *evicted-receivers*)) (b (second *evicted-receivers*))
+        (peer (make-instance 'evicted-b))
         (other (list :key)) (number (parse-integer (write-to-string *integer-key*))))
     (dotimes (pass 3)
       (assert (eq (paired-read a pass b) :both))
@@ -122,14 +123,21 @@
       (assert (eq (tagged-read b nil) :nil)))
     ;; OTHER starts outside the EQL profile. Adding and removing a method
     ;; must invalidate the warmed selection in both directions.
-    (flet ((check (expected)
+    (flet ((check (expected &optional (peer-expected expected))
              (dotimes (pass 3)
                (assert (eq (tagged-read b other) expected))
+               (assert (eq (tagged-read peer other) peer-expected))
                (assert (eq (tagged-read a other) :ordinary))
                (assert (eq (tagged-read b *right-key*) :ordinary)))))
       (check :ordinary)
       (let ((method (defmethod tagged-read ((left evicted-b) (right (eql other))) right)))
         (unwind-protect (check other)
+          (remove-method #'tagged-read method)))
+      (check :ordinary)
+      ;; Both positions now discriminate by identity. B and PEER still
+      ;; have the same class and OTHER is EQUAL to the two permanent keys.
+      (let ((method (defmethod tagged-read ((left (eql b)) (right (eql other))) :both)))
+        (unwind-protect (check :both :ordinary)
           (remove-method #'tagged-read method)))
       (check :ordinary))))
 

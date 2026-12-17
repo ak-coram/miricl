@@ -53,8 +53,28 @@
                     (equal results (list t :caller (if use-symbol :after :before) :first nil :last))))))
       (fmakunbound 'thread-wide-designator))))
 
+(defun check-thread-binding-restore ()
+  ;; A queued interrupt sees the innermost binding. Leaving the PROGV
+  ;; must recover the mutated enclosing cell, including after a throw.
+  (let ((*thread-wide-owner* :caller) (seen nil))
+    (and (eq :done
+             (catch 'finished
+               (setq *thread-wide-owner* :changed)
+               (progv '(*thread-wide-owner*) '(:shadow)
+                 (miricl-threads:without-interrupts
+                   (miricl-threads:interrupt-thread
+                    (miricl-threads:current-thread)
+                    (lambda ()
+                      (setq seen *thread-wide-owner*)
+                      (makunbound '*thread-wide-owner*))))
+                 (miricl-threads:thread-yield)
+                 (when (and (eq seen :shadow) (not (boundp '*thread-wide-owner*)))
+                   (throw 'finished :done)))))
+         (eq *thread-wide-owner* :changed))))
+
 (defun check-thread-wide-call-checkpoint ()
   (and (run-thread-wide-call-checkpoint #'thread-wide-call-at-checkpoint)
        (run-thread-wide-call-checkpoint #'thread-grouped-call-at-checkpoint)
+       (check-thread-binding-restore)
        (eq *thread-wide-owner* :outside)
        (not *thread-wide-fired*)))

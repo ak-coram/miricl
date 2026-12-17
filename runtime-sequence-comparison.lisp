@@ -114,7 +114,20 @@
         (br_if $ordinary (global.get $debug-evaluating))
         (br_if $ordinary (i32.eqz (local.get $fast)))
         (br_if $ordinary (i32.and (i32.ne (local.get $fast) (i32.const 1)) (i32.eqz (local.get $character-path))))
-        (br_if $ordinary (i32.eqz (i32.and (call $arrayp-native (local.get $a)) (call $arrayp-native (local.get $b)))))
+        (br_if $ordinary (i32.eqz (call $arrayp-native (local.get $b))))
+        ;; A nonempty proper list is already bounded. Select its starting
+        ;; cursor once, as in SEARCH-SEQUENCE-VALUE. Its CAR remains live
+        ;; after service, including when a later match needs the full worker.
+        (if (ref.test (ref $cons) (local.get $a))
+          (then
+            (call $list-advance (local.get $a) (local.get $first1) (i32.const 0))
+            (br_if $ordinary)
+            (local.set $saved)
+            (br_if $ordinary (i32.eqz (ref.test (ref $cons) (local.get $saved))))
+            (local.set $a (local.get $saved))
+            (local.set $first1 (i32.const 0))
+            (local.set $stop1 (local.get $length)))
+          (else (br_if $ordinary (i32.eqz (call $arrayp-native (local.get $a))))))
         ;; The character KMP snapshots all pattern codes before inspecting
         ;; the source. Keep a checked private pattern when pruning its input.
         (if (i32.and (local.get $character-path) (i32.gt_u (local.get $length) (i32.const 1)))

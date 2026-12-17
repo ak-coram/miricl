@@ -1,3 +1,42 @@
+;; Each read belongs to its own operand. Reuse the saved float through
+;; negation and division, then observe an intervening replacement.
+(let* ((fold (miricl-compiler:compile-native
+              '(lambda (a count observe)
+                 (let ((x 0f0))
+                   (dotimes (i count (values x :done))
+                     (let ((old (- (aref a 0))))
+                       (setq x (+ x (/ old 2) (funcall observe i) (abs (aref a 0))))))))))
+       (a (vector -2f0))
+       (seen nil)
+       (observe (lambda (i)
+                  (push i seen)
+                  (decf (aref a 0) 2f0)
+                  (values (if (zerop i) 3f0 3d0) nil :extra))))
+  (assert (equal (multiple-value-list (funcall fold a 2 observe)) '(19d0 :done)))
+  (assert (equal seen '(1 0)))
+  (assert (eql (aref a 0) -6f0))
+  (values))
+
+;; AREF may read beyond the fill pointer. Compare the displaced recurrence
+;; to a list traversal with separate rounding and reversed subtraction.
+(let* ((fold (miricl-compiler:compile-native
+              '(lambda (a n)
+                 (declare (type (vector single-float) a))
+                 (let ((s 0f0))
+                   (dotimes (i n (values s i))
+                     (setq s (- (- 1f0 (* 0.5f0 (aref a i))) s)))))))
+       (items '(-2f0 -8f0 -4f0 -33554432f0 0f0 33554432f0 -6f0 22f0
+                4f0 14f0 0f0 18f0 2f0 -4f0 0f0 20f0 24f0))
+       (n (length items))
+       (storage (make-array (+ n 2) :element-type 'single-float
+                                    :initial-contents (append '(71f0) items '(-83f0))))
+       (view (make-array n :element-type 'single-float :fill-pointer 1
+                           :displaced-to storage :displaced-index-offset 1))
+       (expected 0f0))
+  (dolist (x items) (setq expected (- (- 1f0 (* 0.5f0 x)) expected)))
+  (assert (equal (multiple-value-list (funcall fold view n)) (list expected n)))
+  (values))
+
 ;; A long displaced reduction rounds after each addition and rereads the
 ;; live backing after ADJUST-ARRAY, including after a boxed fallback.
 (let* ((sum (miricl-compiler:compile-native
@@ -16,6 +55,51 @@
             (type-error () t)))
   (adjust-array view n :displaced-to b :displaced-index-offset 0)
   (assert (equal (multiple-value-list (funcall sum view)) '(1025.0f0 1025)))
+  (values))
+
+;; The next read observes the preceding store through a different view.
+;; A late error commits exactly the valid prefix, even across a work limit.
+(let* ((move (miricl-compiler:compile-native
+              '(lambda (a b k n)
+                 (declare (type (array single-float (*)) a b))
+                 (let ((last nil))
+                   (dotimes (i n (values last i))
+                     (setq last (setf (aref b i) (* k (aref a i)))))))))
+       (n 1031)
+       (a (make-array (1+ n) :element-type 'single-float :initial-element 7f0))
+       (b (make-array n :element-type 'single-float :fill-pointer 1
+                        :displaced-to a :displaced-index-offset 1)))
+  (assert (equal (multiple-value-list (funcall move a b -1f0 0)) '(nil 0)))
+  (assert (handler-case (progn (funcall move a b -1f0 (1+ n)) nil)
+            (error () t)))
+  (dotimes (i (1+ n))
+    (assert (eql (aref a i) (if (evenp i) 7f0 -7f0))))
+  (assert (equal (multiple-value-list (funcall move a b 1f0 n)) (list 7f0 n)))
+  (assert (eql (aref a n) 7f0))
+  (values))
+
+;; A parallel step needs the previous value even when only the exit reads it.
+;; Test the sign of a copied zero and a run spanning multiple work grants.
+(let ((advance
+        (miricl-compiler:compile-native
+          '(lambda (n seed)
+             (declare (double-float seed))
+             (do ((i 0 (1+ i)) (x seed (+ x 1d0)) (old 0d0 x))
+                 ((>= i n) (values i x old)))))))
+  (assert (minusp (float-sign (nth-value 2 (funcall advance 1 -0d0)))))
+  (assert (equal (multiple-value-list (funcall advance 4099 2d0)) '(4099 4101d0 4100d0)))
+  (values))
+
+;; Compare the single to the exact bound before rounding the next update.
+(let ((advance
+        (miricl-compiler:compile-native
+          '(lambda (n seed bound)
+             (declare (single-float seed))
+             (do ((i 0 (1+ i)) (x seed (+ x 2f0)) (old 0f0 x))
+                 ((or (>= i n) (>= x bound)) (values i x old)))))))
+  (dolist (bound '(16777217 16777217d0))
+    (assert (equal (multiple-value-list (funcall advance 10 16777216f0 bound))
+                   '(1 16777218f0 16777216f0))))
   (values))
 
 ;; Exact floating-point snapshots and the ordinary boxed continuation.

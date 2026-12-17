@@ -1,3 +1,38 @@
+;; A parallel update reads the old value even on the iteration that
+;; promotes the product. A zero-trip loop need not inspect the seed.
+(let ((stepper
+        (miricl-compiler:compile-native
+          '(lambda (n seed)
+             (do ((i 0 (1+ i)) (x seed (* x -3)) (sum 0 (+ sum x)))
+                 ((= i n) (values i x sum)))))))
+  (assert (equal (multiple-value-list (funcall stepper 0 :unused)) '(0 :unused 0)))
+  (dolist (n '(3 21 47))
+    (let ((power (expt -3 n)))
+      (assert (equal (multiple-value-list (funcall stepper n 7))
+                     (list n (* 7 power) (* 7 (/ (- 1 power) 4)))))))
+  (values))
+
+;; The shifted write feeds the next read. An early exit must retain the
+;; decisive index and value, including beyond a fill pointer.
+(let* ((move
+         (miricl-compiler:compile-native
+           '(lambda (src dst n)
+              (dotimes (i n n)
+                (setf (aref dst i) (+ 2 (aref src i)))))))
+       (locate
+         (miricl-compiler:compile-native
+           '(lambda (src n item)
+              (dotimes (i n (values :missing n))
+                (when (eql item (aref src i)) (return (values i (aref src i))))))))
+       (a (make-array 1026 :element-type '(unsigned-byte 16) :initial-element 7))
+       (b (make-array 1025 :element-type '(unsigned-byte 16) :fill-pointer 1
+                           :displaced-to a :displaced-index-offset 1)))
+  (assert (= 1025 (funcall move a b 1025)))
+  (assert (equal (multiple-value-list (funcall locate b 1025 2057)) '(1024 2057)))
+  (assert (equal (multiple-value-list (funcall locate b 1024 2057)) '(:missing 1024)))
+  (assert (loop for i below 1026 always (= (aref a i) (+ 7 (* 2 i)))))
+  (values))
+
 ;; Scalar snapshots survive the backedge, user callbacks and numeric promotion.
 (loop for (speed space) in '((1 2) (3 1))
       always
