@@ -179,7 +179,7 @@
   #@(call $integer-normalized (local.get $sign) (local.get $digits) (i32.const 1)))
 
 (define-runtime-function $small-integer-value (($x :object)) (i32)
-  ;; Callers prove at most two magnitude limbs (or otherwise an i32 range).
+  ;; Callers prove scalar storage and a signed i32 value.
   #@(i32.wrap_i64 (call $scalar-integer-value (local.get $x))))
 
 (define-runtime-function $negative (($x :object)) (:object)

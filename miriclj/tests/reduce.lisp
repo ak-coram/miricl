@@ -8,7 +8,32 @@
             return form
           finally (error "Missing clojure.core/~A in core.clj" name))))
 
+(defun check-reduce-boundaries ()
+  (labels ((walk (fn xs) (reduce-storage fn 0 xs (reducible-storage xs)))
+           (reject (xs &optional (expected :bounds))
+             (assert (eq expected (handler-case (walk (core-function "+") xs)
+                                    (clj-error (e) (clj-error-category e)))))))
+    (dolist (xs (list (%map-entry #()) (%subvector (%collection :map #(1 2)) 0 1)
+                      (%collection :seq (cons :pending :bad))
+                      (indexed-position 0 2 (sequence-vector -1 #(1 2) nil) nil)
+                      (indexed-position 0 1 (sequence-vector 0 #(1) nil) nil)))
+      (reject xs))
+    ;; Stop at the last valid slot before a damaged block, then demand
+    ;; that block and replay the same reverse cursor after repair.
+    (let* ((items (loop for i below 34 collect i))
+           (v (vector-value items)) (back (vector-sequence v t))
+           (tree (collection-storage v)) (root (vector-tree-root tree)) (block (svref root 0)))
+      (setf (svref root 0) #())
+      (assert (= (+ 33 32) (walk (lambda (a x) (if (= x 32) (make-reduced (+ a x)) (+ a x))) back)))
+      (reject back)
+      ;; NIL ends the numeric prefix and must signal before the damaged block.
+      (setf (svref (vector-tree-tail tree) 0) nil)
+      (reject back :type)
+      (setf (svref (vector-tree-tail tree) 0) 32 (svref root 0) block)
+      (assert (= (reduce #'+ items) (walk (core-function "+") back))))))
+
 (defun check-reduce-linking (mode)
+  (check-reduce-boundaries)
   (let* ((*current-namespace* "clojure.core")
          (source (with-open-file (stream "/test-core.clj")
                    (let ((text (make-string (file-length stream))))
@@ -84,15 +109,21 @@
                    (assert (plusp calls))))))
         (define-var "clojure.core/reduce" metadata original)))
     ;; Recompile MAP with live linking. Replacing REST after constructing
-    ;; the mapped value must affect the still-pending traversal.
+    ;; the mapped list must affect its still-pending scalar traversal.
     (let* ((definition (read-sequence-definition source "map"))
            (*current-namespace* (symbol-name (gensym "map.shadow.")))
            (*default-direct-linking* nil)
            (var (define-var (qualified-name *current-namespace* "rest") nil (core-function "rest")))
            (mapper (var-value (eval-form definition mode nil)))
-           (mapped (invoke-value mapper #'identity xs))
+           (mapped (invoke-value mapper #'identity (make-data :list '(4 8))))
+           (seen nil)
+           (chunked (invoke-value mapper (lambda (x) (push x seen) x) xs))
            (called nil))
       (bind-var-root var (lambda (x) (declare (ignore x)) (setf called t) nil) nil)
+      (assert (null seen))
+      (assert (= 4 (clj-first chunked)))
+      (assert (equal '(8 4) seen))
+      (assert (not called))
       (assert (equal '(4) (data-items mapped)))
       (assert called))
     :reduce-linking-passed))

@@ -125,4 +125,15 @@
     (assert (handler-case (progn (js:subclass 5) nil) (js:javascript-error () t)))
     (assert (js:strict-equal (js:invoke box "add" 3) 42)))
   t)
+
+;; A callback escaping from cleanup must not run the cleanup again.
+(let ((source '(lambda ()
+                 (let ((count 0))
+                   (list (catch 'done
+                           (unwind-protect :ok
+                             (incf count)
+                             (js:call (js:callback (lambda () (throw 'done :callback))))))
+                         count)))))
+  (assert (equal (funcall (miricl-compiler:compile-hir source)) '(:callback 1)))
+  (assert (equal (funcall (miricl-compiler:compile-native source)) '(:callback 1))))
 (values)

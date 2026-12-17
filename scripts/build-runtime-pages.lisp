@@ -1,5 +1,5 @@
 ;;;; Regenerate pages from explicit matching distribution files, without building
-;;;; or loading the MIRICL host compiler. Used on both CI image cache routes.
+;;;; or loading the miricl host compiler.
 (require :asdf)
 (load (merge-pathnames "html-builder.lisp" *load-truename*))
 (let ((output (uiop:ensure-directory-pathname

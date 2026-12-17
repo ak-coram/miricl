@@ -72,12 +72,16 @@
 
 (defun scalar-text-value (value)
   (cond ((null value) "")
-        ((clj-string-p value) value)
+        ((stringp value) value)
+        ((characterp value) (string value))
+        ;; ~D prints ratios as decimal-base ~A. Keep custom pprint dispatch
+        ;; through PR-VALUE when pretty printing is enabled.
+        ((and (rationalp value) (not *print-pretty*)) (format nil "~D" value))
+        ((unit-string-p value) value)
         ((clj-pattern-p value) (clj-pattern-source value))
         ((clj-uuid-p value) (clj-uuid-text value))
         ((clj-instant-p value) (with-output-to-string (s) (write-instant value s nil)))
         ((surrogate-p value) (make-unit-string (vector (surrogate-code value))))
-        ((characterp value) (string value))
         ((clj-bigint-p value) (format nil "~D" (clj-bigint-integer value)))
         ((clj-decimal-p value) (with-output-to-string (s) (write-clj-decimal value s)))
         ((and (implements-owner-p value "clojure.lang.Object")
@@ -88,12 +92,20 @@
              (:nan "NaN") (t (pr-value value))))))
 
 (defun string-values (values)
-  (let ((texts (mapcar #'scalar-text-value values)))
-    (if (every #'stringp texts)
-        (with-output-to-string (s) (dolist (text texts) (write-string text s)))
-        (let ((units (make-array 16 :adjustable t :fill-pointer 0)))
-          (dolist (text texts) (append-text-units text units))
-          (text-from-units units)))))
+  ;; Convert once in order before copying. A later toString method can
+  ;; mutate an earlier string or return an unpaired UTF-16 unit.
+  (let* ((ordinary t)
+         (texts (loop for value in values for text = (scalar-text-value value)
+                      unless (stringp text) do (setf ordinary nil)
+                      collect text)))
+    (cond ((not ordinary)
+           (let ((units (make-array 16 :adjustable t :fill-pointer 0)))
+             (dolist (text texts) (append-text-units text units))
+             (text-from-units units)))
+          ;; The result type also counts against the argument limit.
+          ((< (1+ (length texts)) call-arguments-limit)
+           (apply #'concatenate 'string texts))
+          (t (with-output-to-string (s) (dolist (text texts) (write-string text s)))))))
 
 (defun receiver-text (value)
   (unless value (raise-clj :type "Cannot convert nil to a string receiver"))

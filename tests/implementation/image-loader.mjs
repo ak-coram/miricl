@@ -58,6 +58,14 @@ async function checkStructReferences(vm, original) {
   // A first miss of +1 selects object 1. Discovery selects object 2.
   await reject(1, [...immutable, 0], [[3], [0, 2]], /Invalid immutable reference/u);
   await reject(1, [...immutable, ...bit], [[]], /Invalid object reference/u);
+  // A hashless cons cannot expose private native bytes, even when its CAR
+  // first refers back to the cons itself and the bad edge is its CDR.
+  const pair = [0, ...word(vm.vm['core-cons-type'].value)];
+  const native = [0, ...word(vm.vm['core-native-bytes-type'].value)];
+  await reject(2, [...pair, 2, 2, ...native],
+    [[], [1], [1], [0, 42]], /Invalid native code reference/u);
+  await reject(2, [...pair, 6, 4, ...native],
+    [[3], [0, 2], [], [1], [1], [0, 42]], /Invalid native code reference/u);
   const invalid = /Invalid discovery mask/u;
   const index = [0, ...word(indexType)], slots = [0, ...word(slotsType)];
   await reject(1, [...index, 0], [], /Truncated Miricl image/u);
@@ -694,6 +702,10 @@ function checkScalarWords(vm, assign = false) {
     write(shared, 65, shared, last);
     write(last, 129, first, last);
     core[`core-set:${vectorType}`](box, 4, first);
+    // Both fields of this hashless cons need the same identity during restore.
+    const cycle = make();
+    write(cycle, 0, cycle, cycle);
+    core[`core-set:${vectorType}`](box, 5, cycle);
   }
   const first = read(box, 4);
   const [a, shared, alias] = fields(first);
@@ -704,6 +716,9 @@ function checkScalarWords(vm, assign = false) {
   assert.equal(self, shared);
   assert.equal(back, first);
   assert.equal(tail, last);
+  const cycle = read(box, 5), [, car, cdr] = fields(cycle);
+  assert.equal(car, cycle);
+  assert.equal(cdr, cycle);
 }
 
 async function rejectMalformedInstanceImages(vm) {
@@ -961,7 +976,7 @@ for (const filename of [image, scripting]) {
       (defparameter *embedded-image-bytes* (vector nil))
       (defparameter *embedded-image-graph*
         (let* ((shared (list :shared))
-               (graph (vector shared shared *embedded-image-key* nil nil)))
+               (graph (vector shared shared *embedded-image-key* nil nil nil)))
           (setf (cdr shared) shared
                 (svref graph 3) (vector graph nil -17 graph shared 23 nil graph -1073741824 1073741823))
           graph))

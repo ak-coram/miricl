@@ -70,6 +70,8 @@
 (def ^:dynamic *compiler-options* {})
 (def ^:dynamic *agent* nil)
 (def ^:dynamic *math-context* nil)
+(def ^:dynamic *clojure-version*
+  {:major 0 :minor 0 :incremental 0 :qualifier miriclj.internal/build-revision})
 
 (defmacro when [test & body]
   `(if ~test (do ~@body) nil))
@@ -125,6 +127,13 @@
     `(when-let [items# (seq ~expr)] (let [~pattern (first items#)] ~@body))))
 
 (defn some? [x] (not (nil? x)))
+
+(defn clojure-version []
+  (let [v *clojure-version* i (:incremental v) q (:qualifier v)]
+    (str (:major v) "." (:minor v)
+         (when i (str "." i))
+         (when (seq q) (str "-" q))
+         (when (:interim v) "-SNAPSHOT"))))
 
 (defn test [v]
   (if-let [check (:test (meta v))]
@@ -379,15 +388,17 @@
        ([result] (rf result))
        ([result input] (rf result (f input)))
        ([result input & inputs] (rf result (apply f input inputs))))))
-  ;; Keep the two-argument call direct. Evaluate REST before the callback,
-  ;; just as when constructing one row for several input collections.
+  ;; Realize a chunk at a time when the input supplies one. On scalar
+  ;; inputs, evaluate REST before the callback as for a multi-input row.
   ([f coll]
    (miriclj.internal/mapped-sequence-or f coll
      (let [step (fn step [input]
                   (lazy-seq
                     (when-let [s (seq input)]
-                      (let [x (first s) more (rest s)]
-                        (cons (f x) (step more))))))]
+                      (if (chunked-seq? s)
+                        (miriclj.internal/mapped-chunk f s step)
+                        (let [x (first s) more (rest s)]
+                          (cons (f x) (step more)))))))]
        (step coll))))
   ([f coll & colls]
    (let [step (fn step [inputs]
@@ -443,8 +454,10 @@
    (lazy-seq
      (loop [s (seq coll)]
        (when s
-         (let [x (first s)]
-           (if (pred x) (cons x (filter pred (rest s))) (recur (next s)))))))))
+         (if (chunked-seq? s)
+           (miriclj.internal/mapped-chunk pred s (fn [more] (filter pred more)) true)
+           (let [x (first s)]
+             (if (pred x) (cons x (filter pred (rest s))) (recur (next s))))))))))
 
 (defn remove
   ([pred] (filter (complement pred)))

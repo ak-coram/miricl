@@ -4,16 +4,20 @@
 (defun javascript-exception (cause)
   (make-condition 'clj-error :category :javascript :message "JavaScript operation failed" :cause cause))
 
+(defun raise-foreign-error (condition)
+  (if (typep condition 'js:javascript-unavailable)
+      (raise-clj :javascript-unavailable "This host does not provide JavaScript")
+      (error (javascript-exception (js:javascript-error-value condition)))))
+
 (defmacro with-foreign-errors (&body body)
   `(handler-case (progn ,@body)
-     (js:javascript-unavailable ()
-       (raise-clj :javascript-unavailable "This host does not provide JavaScript"))
-     (js:javascript-error (condition)
-       (error (javascript-exception (js:javascript-error-value condition))))))
+     ((or js:javascript-unavailable js:javascript-error) (condition)
+       (raise-foreign-error condition))))
 
 (defun foreign-value-p (value)
   ;; The host cross-compiler also loads the frontend for portable core checks.
-  (and (fboundp 'js:valuep) (js:valuep value)))
+  #+sbcl (and (fboundp 'js:valuep) (js:valuep value))
+  #-sbcl (js:valuep value))
 
 (defun foreign-function-p (value)
   (and (foreign-value-p value) (string= "function" (js:typeof value))))
@@ -61,19 +65,20 @@
          (instant (and (foreign-value-p temporal) (js:property temporal "Instant"))))
     (and (foreign-function-p instant) instant)))
 
-(defun from-foreign-object (value)
-  (handler-case
-      (let ((instant (temporal-instant-constructor)))
-        ;; Use the current realm's instanceof hook. A matching prototype
-        ;; alone can be forged, so use Temporal's own getter for the value.
-        (when (and instant (js:from-js (js:invoke instant (js:property (js:global "Symbol") "hasInstance")
-                                                  value)))
-          (let ((nanos (js:from-js (js:invoke (js:global "Reflect") "get"
-                                              (js:property instant "prototype")
-                                              "epochNanoseconds" value))))
-            (when (instant-nanos-p nanos) (return-from from-foreign-object (make-clj-instant nanos)))))
-        value)
-    (js:javascript-error () value)))
+(defun from-foreign-reference (value)
+  ;; Only preserved wrappers need this handler. Lisp callback exits and
+  ;; errors in subsequent UTF-16 reads must propagate to the caller.
+  (let ((info (handler-case (js::%reference-info value)
+                (js:javascript-error () nil))))
+    (cond ((null info) value)
+          ((eq info t)
+           (let* ((size (truncate (js:from-js (js:property value "length"))))
+                  (units (make-array size)))
+             (dotimes (i size)
+               (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
+             (text-from-units units)))
+          ((instant-nanos-p info) (make-clj-instant info))
+          (t value))))
 
 (defun from-foreign (wrapped)
   (let ((value (js:from-js wrapped)))
@@ -84,17 +89,7 @@
           ;; BigInt. Preserve even small BigInts through callbacks.
           ((floatp value) (foreign-number value))
           ((integerp value) (make-bigint value))
-          ((foreign-value-p value)
-           (let ((kind (js:typeof value)))
-             (cond ((string= kind "object") (from-foreign-object value))
-                   ;; Strings with unmatched surrogates stay wrapped by the bridge.
-                   ((string= kind "string")
-                    (let* ((size (truncate (js:from-js (js:property value "length"))))
-                           (units (make-array size)))
-                      (dotimes (i size)
-                        (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
-                      (text-from-units units)))
-                   (t value))))
+          ((eq value wrapped) (from-foreign-reference value))
           (t value))))
 
 (defvar *foreign-callbacks* nil)
@@ -175,11 +170,10 @@
                (js:call (js:global "BigInt") (clj-instant-nanos value)))))
 
 (defun to-foreign (value)
-  (cond ((or (stringp value) (realp value) (eq value t)) value)
+  (cond ((or (stringp value) (foreign-value-p value) (realp value) (eq value t)) value)
         ((null value) js:+null+)
         ((eq value :false) nil)
         ((eq value :js-undefined) js:+undefined+)
-        ((foreign-value-p value) value)
         ((clj-bigint-p value) (js:call (js:global "BigInt") (clj-bigint-integer value)))
         ((clj-uuid-p value) (clj-uuid-text value))
         ((clj-instant-p value) (foreign-instant value))
@@ -232,8 +226,8 @@
 (defmacro with-module-errors (&body body)
   `(with-foreign-errors
      (handler-case (progn ,@body)
-       (file-error (condition) (raise-clj :io "~A" condition))
-       (simple-error (condition) (raise-clj :resolution "~A" condition)))))
+       ((or file-error simple-error) (condition)
+         (raise-clj (if (typep condition 'file-error) :io :resolution) "~A" condition)))))
 
 (defun check-module-requires (modules refers runtime)
   (with-module-errors
@@ -288,10 +282,13 @@
     (setf (js:property (to-foreign receiver) (to-foreign key)) (to-foreign value))
     value))
 
-(defun foreign-call (callee receiver &rest args)
+(defun foreign-call-list (callee receiver args)
   (with-foreign-errors
     (from-foreign (apply #'js:call-with-this (to-foreign callee) (to-foreign receiver)
                          (mapcar #'to-foreign args)))))
+
+(defun foreign-call (callee receiver &rest args)
+  (foreign-call-list callee receiver args))
 
 (defun interop-new (constructor &rest args)
   (let ((type (gethash constructor *concrete-types*)))
@@ -318,6 +315,15 @@
 (defun foreign-object ()
   (with-foreign-errors (js:new (js:global "Object"))))
 
+(defun foreign-constant-object (fields)
+  ;; Only the scalar operands are shared. Construction and each own
+  ;; property definition can enter JavaScript, even for a quoted object.
+  (with-foreign-errors
+    (let ((object (js:new (js:global "Object"))))
+      (loop for i from 0 below (length fields) by 2 do
+        (js:define-data-property object (svref fields i) (svref fields (1+ i))))
+      object)))
+
 (defun foreign-literal-prototype (object value)
   (with-foreign-errors
     (let ((constructor (js:global "Object")) (converted (to-foreign value)))
@@ -328,7 +334,7 @@
 (defun foreign-literal-property (object key value)
   (with-foreign-errors
     (let ((converted (to-foreign value)))
-      (js:define-data-property object (to-foreign key) converted))))
+      (js:define-data-property object (if (stringp key) key (to-foreign key)) converted))))
 
 (defun javascript-available-p ()
   (and (fboundp 'js:available-p) (js:available-p)))
@@ -406,7 +412,8 @@
 
 (defun foreign-method-receiver (object)
   ;; Look up the method and bind its this value on the same JS object.
-  (with-foreign-errors (js:to-js (to-foreign object))))
+  (if (foreign-value-p object) object
+      (with-foreign-errors (js:to-js (to-foreign object)))))
 
 (defun interop-get-time (receiver)
   (if (clj-instant-p receiver) (clj-instant-millis receiver)
@@ -482,6 +489,20 @@
     (case (form-kind form)
       (:js-array (apply #'named-hir 'foreign-array (mapcar #'element (form-value form))))
       (:js-object
+       ;; Keep interleaved evaluation and writes unless every conversion
+       ;; is inert. The portable host may lack the bridge's sentinels.
+       (let ((pairs (form-value form)))
+         (when (and pairs (not *debug-region*) (not *native-disassembly*) (not *expand-hook*)
+                    (< *expansion-depth* 128) (boundp 'js:+null+) (boundp 'js:+undefined+)
+                    (loop for (key item) on pairs by #'cddr
+                          for name = (form-value key) for value = (form-value item)
+                          always (and (stringp name) (not (equal name "__proto__"))
+                                      (eq (form-kind item) :literal) (null (form-meta item))
+                                      (or (stringp value) (realp value)
+                                          (member value '(t nil :false :js-undefined))))))
+           (return-from lower-js-literal
+             (named-hir 'foreign-constant-object
+               (constant-hir (map 'simple-vector (lambda (item) (to-foreign (form-value item))) pairs))))))
        (let ((object (named-hir 'foreign-object)))
          (loop for (key value) on (form-value form) by #'cddr do
            (let ((name (form-value key)))

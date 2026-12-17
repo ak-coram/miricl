@@ -235,10 +235,19 @@
 (define-runtime-function $require-list (($x :nullable-object)) ()
   #@(drop (call $require-list-cl (local.get $x))))
 
+;; Callers establish integer layout and the full unsigned 32-bit range.
+;; A small value can still have normalized digit storage at a native boundary.
+(define-runtime-function $unsigned-word-value (($x :object)) (i32)
+  #@(if (call $scalar-integer-p (local.get $x))
+    (then (return (i32.wrap_i64 (call $scalar-integer-value (local.get $x))))))
+  #@(i32.or (call $digit (local.get $x) (i32.const 0))
+    (i32.or (i32.shl (call $digit (local.get $x) (i32.const 1)) (i32.const 15))
+            (i32.shl (call $digit (local.get $x) (i32.const 2)) (i32.const 30)))))
+
 ;; Saturation is useful for finite list lengths. NTHCDR separately retains
 ;; large counters because its input can also be circular.
 (define-runtime-function $natural-count (($x :nullable-object)) (i32)
-  (:locals ($value i32) ($wide i64) ($digits (ref $digits)))
+  (:locals ($value i32) ($wide i64))
   ;; Immediate counts dominate indexing. Preserve the single shape test.
   #@(if (ref.test (ref i31) (local.get $x))
     (then (local.set $value (i31.get_s (ref.cast (ref i31) (local.get $x))))
@@ -257,13 +266,9 @@
     (then
       (if (i32.gt_s (call $value-n (local.get $x)) (i32.const 0))
         (then
-          (local.set $digits (ref.as_non_null
-            (struct.get $obj $digits (ref.cast (ref $obj) (local.get $x)))))
-          ;; Four normalized base-32768 limbs already exceed the limit.
-          (if (i32.gt_u (array.len (local.get $digits)) (i32.const 3))
+          (if (i32.gt_u (call $bitlength (ref.as_non_null (local.get $x))) (i32.const 31))
             (then (return (i32.const 2147483647))))
-          ;; The checked boundary also accepts a short digit representation.
-          (local.set $x (call $integer (i32.const 1) (local.get $digits)))))))
+          (return_call $unsigned-word-value (ref.as_non_null (local.get $x)))))))
   #@(i32.wrap_i64 (call $scalar-integer-value
     (call $natural-count-cl (local.get $x) (call $int (i32.const 2147483647))))))
 
@@ -1144,7 +1149,10 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$bounded-index-cl 'miricl-runtime:bounded-index-value))))
 
 (define-runtime-function $bounded-index (($x :nullable-object) ($limit i32)) (i32)
-  #@(i32.wrap_i64 (call $scalar-integer-value
+  ;; Check storage before the CL range check. Only magnitudes too large
+  ;; for any legal index can reach a validation checkpoint.
+  #@(call $check-integer-layout (local.get $x) (i32.const 1))
+  #@(return_call $unsigned-word-value (ref.as_non_null
     (call $bounded-index-cl (local.get $x) (call $int (local.get $limit))))))
 
 (define-runtime-function $sequence-character-kind (($function :nullable-object)) (i32)
@@ -1651,7 +1659,8 @@
   ($pop-argument-cl) ($pop-argument) ($list-eq) ($find-method-list)
   ($check-generic-arguments) ($check-generic-arity) ($check-remaining-arity)
   ($check-keyword-pairs) ($unknown-keyword) ($keyword-result) ($keyword-single-pair-valid-p) ($check-keywords-native)
-  ($list-type-error) ($require-list-cl) ($require-list) ($natural-count-cl) ($natural-count) ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)
+  ($list-type-error) ($require-list-cl) ($require-list) ($unsigned-word-value) ($natural-count-cl) ($natural-count)
+  ($copy-list-spine) ($copy-alist-spine) ($copy-tree-value-cl) ($copy-spine)
   ($clos-copy-spine) ($copy-checked-spine) ($clos-list-snapshot)
   ($reverse-copy-onto) ($reverse-mutate-onto) ($reverse-onto) ($reverse-sequence)
   ($make-list-bounded) ($make-list-native) ($list-tail-span) ($list-cycle-error) ($list-advance) ($nthcdr-native) ($public-nth-cl) ($list-last-region) ($last-native)

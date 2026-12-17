@@ -41,6 +41,38 @@
   (dolist (worker (list (compile-native source) (compile-native-hir wire)))
     (assert (equal (multiple-value-list (funcall worker)) '(10000000007 28629151 5)))))
 
+;; The forwarded bound is invariant. The sibling writer still changes
+;; the starting total of an already escaped loop.
+(let* ((source '(lambda (limit seed)
+                  (values (lambda () (lambda ()
+                            (do ((i 0 (1+ i)) (total seed (+ total i)))
+                                ((>= i limit) (values i total)))))
+                          (lambda (new) (setq seed new)))))
+       (factory (compile-native-hir (emit-hir-code (lower-source-to-hir source)))))
+  (dolist (limit '(10 5/2))
+    (multiple-value-bind (make-reader write-seed) (funcall factory limit 0)
+      (let ((read-sum (funcall make-reader)))
+        (assert (equal (multiple-value-list (funcall read-sum))
+                       (if (integerp limit) '(10 45) '(3 3))))
+        (funcall write-seed :bad)
+        (assert (handler-case (progn (funcall read-sum) nil) (type-error () t)))
+        (funcall write-seed 7)
+        (assert (equal (multiple-value-list (funcall read-sum))
+                       (if (integerp limit) '(10 52) '(3 10))))))))
+
+;; A stored group cannot stand in for the primary value of a binding.
+(dolist (op '(:cell-new :cell-write))
+  (let* ((unit (lower-source-to-hir '(lambda ()
+                 (let ((x (values 17 23))) (setq x (values 19 29)) (lambda () x)))))
+         (body (hir-block-instructions (hir-function-entry (first (hir-unit-functions unit)))))
+         (use (find op body :key (lambda (i) (hir-instruction-opcode i))))
+         (group (find :values body :key (lambda (i) (hir-instruction-opcode i))))
+         (wire (emit-hir-code unit)))
+    (setf (car (last (hir-instruction-inputs use))) (hir-instruction-output group))
+    (assert (handler-case (progn (compile-native-hir (emit-hir-code-checked unit)) nil)
+              (hir-code-input-error (c) (search "single value" (hir-code-error-reason c)))))
+    (assert (= 19 (funcall (funcall (compile-native-hir wire)))))))
+
 ;; A failed integer guard sees the last complete pair and the exact
 ;; candidate, even when later terms would bring the sum back into range.
 (let ((worker (compile-native
@@ -63,6 +95,28 @@
                  (list :overflow -2 (1+ most-negative-fixnum) (1- most-negative-fixnum))))
   (assert (equal (multiple-value-list (funcall worker 0 3/2 4)) '(:other 0 3/2)))
   (assert (equal (multiple-value-list (funcall worker 0 0 65537)) '(65537 2147516416))))
+
+;; The bound and stride also enter the product. A third integer test
+;; controls only the exit and must keep its place after both guards.
+(let ((worker (compile-native
+               '(lambda (limit step witness)
+                  (let ((i 0) (total 0))
+                    (block done
+                      (tagbody again
+                        (unless (integerp limit) (return-from done :limit))
+                        (unless (< i limit) (go finish))
+                        (unless (integerp step) (return-from done :step))
+                        (unless (integerp witness) (return-from done :witness))
+                        (psetq i (+ i step) total (+ total (* limit step)))
+                        (go again)
+                       finish)
+                      (values i total)))))))
+  (assert (equal (multiple-value-list (funcall worker 10 3 1)) '(12 120)))
+  (assert (equal (multiple-value-list (funcall worker 0 :bad :bad)) '(0 0)))
+  (assert (eq (funcall worker 5/2 :bad :bad) :limit))
+  (assert (eq (funcall worker 5 1/2 :bad) :step))
+  (assert (eq (funcall worker 5 1 :bad) :witness))
+  (assert (equal (multiple-value-list (funcall worker 4 2 (ash 1 80))) '(4 16))))
 
 ;; The product can promote before the addition. Retry that iteration
 ;; exactly once and keep the original argument check on a nonnumeric step.
@@ -228,6 +282,23 @@
     (assert (equal (multiple-value-list (funcall worker a 0)) '(10 5)))
     (assert (equalp a #(1 2 3 4 6 6 7))))
   (assert (equal (multiple-value-list (funcall worker #* :empty)) '(:empty 1))))
+
+;; A checked sum stops before its first rejected slot. Packed AREF can
+;; read two wider integers that cancel without satisfying the first guard.
+(dolist (reader '(svref aref))
+  (let ((worker (compile-native
+                 `(lambda (items n sum)
+                    (do ((i 0 (1+ i))) ((>= i n) (values sum i nil))
+                      (let ((x (,reader items i)))
+                        (unless (integerp x) (return (values sum i x)))
+                        (when (> x 1073741823) (return (values sum i x)))
+                        (incf sum x)))))))
+    (assert (equal (multiple-value-list (funcall worker #(2 3 1/2 4) 4 10)) '(15 2 1/2)))
+    (when (eq reader 'aref)
+      (let* ((kind '(signed-byte 32))
+             (data (make-array 5 :element-type kind :initial-contents '(0 2 1073741824 -1073741824 3)))
+             (view (make-array 4 :element-type kind :displaced-to data :displaced-index-offset 1 :fill-pointer 0)))
+        (assert (equal (multiple-value-list (funcall worker view 4 10)) '(12 1 1073741824)))))))
 
 ;; A descending column uses a physical stride different from the loop
 ;; step. A mixed element after an immediate prefix must use the

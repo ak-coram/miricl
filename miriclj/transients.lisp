@@ -135,18 +135,18 @@
           (t (%subvector v lo hi)))))
 
 (defun vector-base-storage (v)
-  (collection-storage (if (subvector-p v) (collection-storage v) v)))
+  (when (subvector-p v)
+    (setf v (collection-storage v))
+    (unless (kindp v :vector) (raise-clj :bounds "Invalid subvector parent")))
+  (if (map-entry-p v) (entry-part v nil) (collection-storage v)))
 
 (defun vector-sequence (v reverse-p)
   (let ((storage (vector-base-storage v)) (step (if reverse-p -1 1))
+        (chunked (not (or reverse-p (subvector-p v))))
         (start (if (subvector-p v) (subvector-start v) 0)) (size (value-count v)))
-    (labels ((walk (i remaining)
-               (when (plusp remaining)
-                 (sequence-position remaining
-                   (vector-item storage i)
-                   (walk (+ i step) (1- remaining))
-                   i step))))
-      (walk (if reverse-p (1- (+ start size)) start) size))))
+    (when (plusp size)
+      (indexed-position (if reverse-p (1- (+ start size)) start)
+                        size (sequence-vector step storage chunked) nil))))
 
 (defun subvector-assoc (v index item size)
   (let ((start (subvector-start v)) (end (subvector-end v)))
@@ -161,64 +161,153 @@
   (clj-bool (or (kindp v :vector) (sorted-collection-p v) (implements-owner-p v "clojure.lang.Reversible"))))
 
 (defun reducible-storage (coll)
-  (when (collection-p coll)
-    (let ((storage (collection-storage coll)))
-      (case (collection-kind coll)
-        ((:seq :list) :cursor)
-        (:vector (vector-base-storage coll))
-        (:map (and (typep storage '(or fset:wb-map fset:ch-map)) storage))
-        (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))))
+  (if (collection-p coll)
+      (let ((storage (collection-storage coll)))
+        (case (collection-kind coll)
+          ((:seq :list) :cursor)
+          (:vector :vector)
+          (:map (if (simple-vector-p storage) :cursor
+                    (and (typep storage '(or fset:wb-map fset:ch-map)) storage)))
+          (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))
+      (when (or (vectorp (array-elements coll)) (unit-string-p coll)) :cursor)))
 
-(defun reduce-vector-storage (step init coll storage)
-  ;; Walk one block at a time, reading each element only after the previous
-  ;; callback returns. Even a subvector can refer to a live object array.
-  (let* ((view (subvector-p coll)) (start (if view (subvector-start coll) 0))
-         (end (if view (subvector-end coll) (value-count coll)))
-         (flat (simple-vector-p storage)))
-    (when (and view (not (and (integerp start) (integerp end)
-                              (<= 0 start end (if flat (length storage) (vector-tree-size storage))))))
+(defun reduce-interval (block first stop init)
+  ;; A completed prefix leaves I = STOP. On a miss return the observed
+  ;; slot as well so the callback consumes that exact value, including NIL.
+  (macrolet ((scan (test move)
+               `(do ((i first (,move i))) ((,test i stop) (values init i nil))
+                  (let ((x (svref block i)))
+                    (unless (integerp x) (return (values init i x)))
+                    (when (< x -1073741824) (return (values init i x)))
+                    (when (> x 1073741823) (return (values init i x)))
+                    (incf init x)))))
+    (if (< first stop) (scan >= 1+) (scan <= 1-))))
+
+(defun reduce-vector-storage (step init coll keyed)
+  ;; A direct vector, subvector or checked indexed suffix selects [start,end).
+  ;; Keep traversal local, even when a nested callback reuses the cursor.
+  (let* ((source (when (consp coll) (position-source coll)))
+         (storage (if source (sequence-vector-storage source) (vector-base-storage coll)))
+         (flat (simple-vector-p storage))
+         (size (cond (flat (length storage)) ((vector-tree-p storage) (vector-tree-size storage))))
+         (start 0) (end size) (stride 1))
+    (cond (source
+           (let ((i (position-index coll)) (n (position-count coll)))
+             (setf stride (sequence-vector-step source))
+             (unless (or (eql stride 1) (eql stride -1))
+               (raise-clj :bounds "Invalid vector reduction stride"))
+             (setf start (if (eql stride 1) i (- (1+ i) n))
+                   end (+ start n))))
+          ((subvector-p coll)
+           (setf start (subvector-start coll) end (subvector-end coll))))
+    (unless (and (integerp start) (integerp end) (integerp size)
+                 (or flat (> size 32)) (<= 0 start end size))
       (raise-clj :bounds "Invalid vector reduction range"))
-    (loop while (< start end) do
-      (let* ((block (if flat storage (vector-block storage start)))
-             (first (if flat start (logand start 31)))
-             (count (min (- end start) (- (length block) first))))
-        (unless (plusp count)
-          (raise-clj :bounds "No vector elements at index ~D in block of length ~D" start (length block)))
-        (loop for i from first below (+ first count) do
-          (setf init (funcall step init (svref block i))))
-        (incf start count)))
-    init))
+    (when (= start end) (return-from reduce-vector-storage init))
+    ;; Cache the checked tree layout, never a later leaf or element.
+    (multiple-value-bind (shift root tail)
+        (unless flat (checked-vector-shift storage))
+      (let* ((cutoff (and tail (- size (length tail))))
+             (backward (eql stride -1)) (origin start)
+             (subtract (eq step #'clj-subtract))
+             (bounded (and (not keyed) (or subtract (eq step #'clj-add))
+                           (typep init '(signed-byte 63)) (<= (- end start) #x7fffffff))))
+        ;; Accumulate subtraction as the negated sum while bounded. Even
+        ;; the longest admitted prefix has magnitude below 2^62 + 2^31*2^30.
+        (when (and bounded subtract) (setf init (- init)))
+        (loop while (< start end) do
+          (let* ((at (if backward (1- end) start))
+                 ;; Each branch checks the leaf on demand. A tail was checked
+                 ;; with the header. All individual slots remain live.
+                 (block (cond (flat storage) ((>= at cutoff) tail)
+                              (t (vector-branch root shift at))))
+                 (first (if flat at (logand at 31)))
+                 (n (min (- end start) (if backward (1+ first) (- (length block) first))))
+                 (stop (if backward (- first n) (+ first n)))
+                 (base (when keyed (- at first origin))))
+            (unless (plusp n)
+              (raise-clj :bounds "No vector elements at index ~D in block of length ~D" at (length block)))
+            (when bounded
+              (multiple-value-bind (sum i item) (reduce-interval block first stop init)
+                (setf first i init sum)
+                ;; Consume the exact slot that ended the integer prefix once.
+                ;; All later calls use the ordinary worker, even after cancellation.
+                (unless (eql first stop)
+                  (when subtract (setf init (- init)))
+                  (setf bounded nil init (funcall step init item))
+                  (incf first stride))))
+            ;; Read each live slot after the previous callback. Keys are
+            ;; relative to the view even for a partial first block.
+            (do ((i first (+ i stride))) ((eql i stop))
+              (let ((item (svref block i)))
+                (advance-reduction init (if base (funcall step init (+ base i) item) (funcall step init item))
+                                   reduce-vector-storage)))
+            (if backward (decf end n) (incf start n))))
+        (if (and bounded subtract) (- init) init)))))
+
+(defun reduce-indexed-position (step acc state)
+  ;; An indexed position has no continuation. Check its coordinates once
+  ;; without forcing or following its cached successor.
+  (unless (and (consp (cdr state)) (consp (cadr state)))
+    (raise-clj :bounds "Invalid indexed reduction position"))
+  (let ((source (position-source state)) (start (position-index state)) (n (position-count state)))
+    (unless (and (integerp start) (integerp n) (plusp n))
+      (raise-clj :bounds "Invalid reduction index or count"))
+    (cond ((and (integerp source) (not (zerop source)) (<= n #x7fffffff))
+           ;; Compare the captured binary workers shared by +, +' and -, -'.
+           ;; A held Var must still look up its binding on each call.
+           (let ((subtract (eq step #'clj-subtract)))
+             ;; Bound the stride before computing the last term. All terms
+             ;; lie between the endpoints, so every prefix has magnitude
+             ;; at most 2^62 + n*2^31 < 2^63 and cannot promote to BigInt.
+             (when (and (or subtract (eq step #'clj-add))
+                        (typep acc '(signed-byte 63)) (typep start '(signed-byte 32))
+                        (typep source '(signed-byte 33))
+                        (typep (+ start (* (1- n) source)) '(signed-byte 32)))
+               (when subtract (setf start (- start) source (- source)))
+               (do ((left n (1- left)) (x start (+ x source)))
+                   ((<= left 0) (return-from reduce-indexed-position acc))
+                 (setf acc (+ acc x)))))
+           (do ((left n (1- left)) (i start (+ i source))) (nil)
+             (advance-reduction acc (funcall step acc i))
+             (when (eql left 1) (return acc))))
+          ((sequence-vector-p source) (reduce-vector-storage step acc state nil))
+          (t (raise-clj :bounds "Invalid indexed reduction source")))))
 
 (defun reduce-storage (f init coll storage)
   (let* ((cursor (when (eq storage :cursor) (seq-value coll)))
          (step (binary-callable f)))
-    (flet ((advance (acc item)
-             (let ((result (funcall step acc item)))
-               (if (clj-reduced-p result)
-                   (return-from reduce-storage (clj-reduced-value result))
-                   result))))
-      (cond ((eq storage :cursor)
-             (let* ((state (and (kindp cursor :seq) (collection-storage cursor)))
+    (cond ((eq storage :cursor)
+           (loop while (truthy-p cursor) do
+             (let* ((state (concrete-cursor-state cursor))
                     (reducer (and (functionp state) (funcall state :reducer))))
-               (when reducer (return-from reduce-storage (funcall reducer #'advance init))))
-             ;; FIRST and NEXT each normalize the current value. A lazy seq
-             ;; can delegate to an effectful Seqable whose result is deferred.
-             (loop while (truthy-p cursor)
-                   do (setf init (advance init (clj-first cursor))
-                            cursor (clj-next cursor))
-                   finally (return init)))
-            ((kindp coll :vector)
-             (reduce-vector-storage #'advance init coll storage))
-            ((typep storage 'fset:map)
-             (fset:reduce (if (kindp coll :map)
-                              (lambda (acc key val)
-                                (advance acc (entry-value (language-object key) (language-object val))))
-                              (lambda (acc key val)
-                                (declare (ignore val))
-                                (advance acc (language-object key))))
-                          storage :initial-value init))
-            (t (fset:reduce (lambda (acc item) (advance acc (language-object item)))
-                            storage :initial-value init))))))
+               (when (consp state) (return (reduce-indexed-position step init state)))
+               (if reducer
+                   ;; Only a fully consumed block can supply a raw tail.
+                   (multiple-value-bind (result more) (funcall reducer step init)
+                     (setf init result cursor (and more (seq-value more))))
+                   ;; A lazy seq can delegate to an effectful Seqable.
+                   ;; FIRST and NEXT each normalize the current value.
+                   (let ((item (if state (funcall state :first) (clj-first cursor))))
+                     (advance-reduction init (funcall step init item))
+                     (setf cursor (if state (funcall state :next) (clj-next cursor))))))
+                 finally (return init)))
+          ((eq storage :vector) (reduce-vector-storage step init coll nil))
+          ;; FSet owns its traversal loop. Only these callbacks need a nonlocal exit.
+          (t (block done
+               (flet ((advance (acc item)
+                        (advance-reduction acc (funcall step acc item) done)
+                        acc))
+                 (if (typep storage 'fset:map)
+                     (fset:reduce (if (kindp coll :map)
+                                      (lambda (acc key val)
+                                        (advance acc (entry-value (language-object key) (language-object val))))
+                                      (lambda (acc key val)
+                                        (declare (ignore val))
+                                        (advance acc (language-object key))))
+                                  storage :initial-value init)
+                     (fset:reduce (lambda (acc item) (advance acc (language-object item)))
+                                  storage :initial-value init))))))))
 
 (defcore "reduce-kv" (3 3) (f result coll)
   (if (implements-owner-p coll "clojure.lang.IKVReduce")
@@ -226,23 +315,10 @@
       (reduce-keyed-items f result coll)))
 
 (defun reduce-keyed-items (f result coll)
-  (let* ((vector-p (and (kindp coll :vector) (not (map-entry-p coll))))
-         (step (ternary-callable f))
-         (storage (and vector-p (reducible-storage coll))))
-    (when storage
-      ;; Keys are relative to the view, even when its base starts elsewhere.
-      (let ((index 0))
-        (flet ((advance (acc item)
-                 (let ((next (funcall step acc index item)))
-                   (when (clj-reduced-p next)
-                     (return-from reduce-keyed-items (clj-reduced-value next)))
-                   (incf index)
-                   next)))
-          (return-from reduce-keyed-items
-            (reduce-vector-storage #'advance result coll storage)))))
-    (loop for s = (seq-value coll) then (seq-next s) while s for i from 0
-          for item = (seq-first s) do
-      (setf result (if vector-p (funcall step result i item)
-                       (funcall step result (entry-part item 0) (entry-part item 1))))
-      (when (clj-reduced-p result) (return (clj-reduced-value result)))
-      finally (return result))))
+  (let ((step (ternary-callable f)))
+    (if (and (kindp coll :vector) (not (map-entry-p coll)))
+        (reduce-vector-storage step result coll t)
+        (loop for s = (seq-value coll) then (seq-next s) while s do
+          (let ((pair (entry-part (seq-first s) nil)))
+            (advance-reduction result (funcall step result (svref pair 0) (svref pair 1))))
+          finally (return result)))))

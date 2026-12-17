@@ -55,6 +55,13 @@
     (check "(deftype Tagged [^clojure.lang.String name ^java.lang.Object data]
               java.lang.Object (toString [_] name))
             (str (->Tagged \"ok\" nil))" "\"ok\"")
+    (check "(let [seen (atom [])
+                  piece (fn [id text] (reify Object (toString [_] (swap! seen conj id) text)))
+                  high (piece :high (subs \"😀\" 0 1))
+                  low (piece :low (subs \"😀\" 1))]
+              [(try (str (piece :bad 17) low) (catch Exception _ :rejected))
+               (str -42 high nil low \"/\" 1/2) @seen])"
+           "[:rejected \"-42😀/1/2\" [:bad :high :low]]")
     (check "(let [seen (atom false)
                   r (reify clojure.lang.Closeable (close [_] (reset! seen true)))]
               (.close r) [(instance? java.io.Closeable r) @seen])" "[true true]")

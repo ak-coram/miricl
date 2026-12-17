@@ -228,6 +228,7 @@
 (install-var "miriclj.internal" "capture-output" #'captured-output)
 (install-var "miriclj.internal" "clock-millis"
              (lambda () (* (get-internal-real-time) (/ 1000d0 internal-time-units-per-second))))
+(install-var "miriclj.internal" "build-revision" #+miricl (lisp-implementation-version) #-miricl nil)
 (install-var "miriclj.internal" "standard-input" :standard-input)
 (install-var "miriclj.internal" "standard-output" :standard-output)
 (install-var "miriclj.internal" "error-output" :error-output)

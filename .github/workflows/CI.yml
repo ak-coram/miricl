@@ -97,46 +97,14 @@ jobs:
           c-api: 'true'
       - name: Install Rolldown and the browser REPL example
         run: npm ci --ignore-scripts
-      - name: Identify exact compiler, runtime, ASDF and host tool inputs
-        id: runtime-inputs
-        run: |
-          node --test tests/runtime-image-cache.mjs
-          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/runtime-cache-host-inputs.lisp --quit
-          node scripts/runtime-image-cache.mjs key
-      - name: Cache complete matching runtime distribution
-        uses: actions/cache@v6
-        id: runtime-images
-        with:
-          path: |
-            miricl.js
-            miricl-loader.mjs
-            miricl.wasm
-            miricl-interpreter.wasm
-            miricl-cold.wasm
-            miricl-repl.wasm
-            miricl-asdf.wasm
-            runtime/miricl.js
-            runtime/miricl-loader.mjs
-            runtime/version-assets.mjs
-            runtime/compress-images.mjs
-            build/asdf/asdf.lisp
-            build/runtime-images.json
-          key: runtime-images-v1-${{ runner.os }}-${{ steps.runtime-inputs.outputs.key }}
-      - name: Build runtime images and ASDF on an exact cache miss
-        if: steps.runtime-images.outputs.cache-hit != 'true'
+      - name: Build runtime images and ASDF for this revision
         run: |
           # Preserve the interpreted guest bootstrap and native compiler stages.
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-wasm.lisp --quit
           node tests/build-identity.mjs "$GITHUB_SHA" miricl-interpreter.wasm miricl.wasm
           node scripts/build-asdf.mjs build/asdf miricl.wasm miricl-asdf.wasm
-          node scripts/runtime-image-cache.mjs record
-      - name: Validate cached artifacts and regenerate current standalone pages
-        run: |
-          node scripts/runtime-image-cache.mjs verify
-          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-runtime-pages.lisp --quit
-      - name: Record reused compiler bootstrap
-        if: steps.runtime-images.outputs.cache-hit == 'true'
-        run: node scripts/write-compilation-coverage.mjs compiler-bootstrap true 'runtime image cache'
+      - name: Generate the standalone pages
+        run: ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-runtime-pages.lisp --quit
       - name: Check the offline REPL, TODO and shared application UI
         env:
           CHROMIUM: google-chrome
@@ -260,6 +228,84 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: ignore
 
+  miriclj:
+    name: Application / miriclj
+    needs: runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      LISP: sbcl-bin
+      CHROMIUM: google-chrome
+      MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
+      MIRICL_STATISTICS_JOB: application-miriclj
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checkout pinned miriclj sources
+        run: git submodule update --init --depth 1 -- vendor/asdf miriclj/upstream
+      - uses: ./.github/actions/setup-miricl
+        with:
+          lisp: 'true'
+          c-api: 'true'
+          cli: 'true'
+          just: 'true'
+      - uses: actions/download-artifact@v8
+        with:
+          name: miricl-runtime
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-support
+      - name: Package and test miriclj
+        run: |
+          npm ci --ignore-scripts
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
+          node scripts/build-miriclj.mjs
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
+          just test-miriclj
+      - name: Save miriclj suite accounting
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: miriclj-conformance
+          path: |
+            build/miriclj/suite-report.json
+            build/miriclj/suite-report.jsonl
+          if-no-files-found: ignore
+      - name: Compress miriclj payloads for distribution
+        run: node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: application-miriclj
+          path: build/miriclj/site/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: miriclj-results
+          path: |
+            build/miriclj/compile.json
+            build/miriclj/optimization.json
+            build/miriclj/retention.txt
+            build/miriclj/tests.json
+            build/miriclj/core-tests.json
+            build/miriclj/browser/
+            build/miriclj/*.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miriclj-wasm
+          path: |
+            build/miriclj/miriclj.wasm
+            build/miriclj/miriclj-repl.wasm
+            build/miriclj/site/LICENSE
+            build/miriclj/site/DEPENDENCY-LICENSES.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compiler-statistics-miriclj-attempt-${{ github.run_attempt }}
+          path: build/compiler-statistics/*.json
+          if-no-files-found: warn
+
   applications:
     name: Application / ${{ matrix.app }}
     needs: runtime
@@ -268,7 +314,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [game-of-life, miriclj, maxima, fricas, mcclim, lem, ironclad]
+        app: [game-of-life, maxima, fricas, mcclim, lem, ironclad]
     env:
       LISP: sbcl-bin
       CHROMIUM: google-chrome
@@ -283,7 +329,6 @@ jobs:
           checkout_sources() { git submodule update --init --depth 1 "$@"; }
           case "$APPLICATION" in
             game-of-life) checkout_sources -- vendor/asdf ;;
-            miriclj) checkout_sources -- vendor/asdf miriclj/upstream ;;
             maxima|fricas|ironclad) checkout_sources --recursive -- "vendor/$APPLICATION" ;;
             mcclim) checkout_sources --recursive -- mcclim/deps ;;
             lem)
@@ -306,9 +351,7 @@ jobs:
           path: ext/closer-closer-mop
       - uses: ./.github/actions/setup-miricl
         with:
-          lisp: ${{ (matrix.app == 'game-of-life' || matrix.app == 'miriclj') && 'true' || 'false' }}
-          c-api: ${{ matrix.app == 'miriclj' && 'true' || 'false' }}
-          cli: ${{ matrix.app == 'miriclj' && 'true' || 'false' }}
+          lisp: ${{ matrix.app == 'game-of-life' && 'true' || 'false' }}
           native-tools: ${{ (matrix.app == 'maxima' || matrix.app == 'fricas' || matrix.app == 'lem' || matrix.app == 'ironclad') && 'true' || 'false' }}
           just: 'true'
       - uses: actions/download-artifact@v8
@@ -317,23 +360,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: build-support
-      - name: Package and test miriclj
-        if: matrix.app == 'miriclj'
-        run: |
-          npm ci --ignore-scripts
-          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
-          node scripts/build-miriclj.mjs
-          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
-          just test-miriclj
-      - name: Save miriclj suite accounting
-        if: always() && matrix.app == 'miriclj'
-        uses: actions/upload-artifact@v7
-        with:
-          name: miriclj-conformance
-          path: |
-            build/miriclj/suite-report.json
-            build/miriclj/suite-report.jsonl
-          if-no-files-found: ignore
       - name: Build and test Game of Life
         if: matrix.app == 'game-of-life'
         run: |
@@ -457,9 +483,6 @@ jobs:
             fricas)
               node scripts/wasm-size.mjs --write-compressed build/fricas/site/filesystem.bin.gz
               ;;
-            miriclj)
-              node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
-              ;;
             mcclim|lem)
               node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
               ;;
@@ -499,16 +522,6 @@ jobs:
             build/${{ matrix.app }}/browser/
             build/${{ matrix.app }}/*.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
-        if: matrix.app == 'miriclj'
-        with:
-          name: miriclj-wasm
-          path: |
-            build/miriclj/miriclj.wasm
-            build/miriclj/miriclj-repl.wasm
-            build/miriclj/site/LICENSE
-            build/miriclj/site/DEPENDENCY-LICENSES.txt
-          if-no-files-found: error
       - name: Record reused compilation
         if: always() && matrix.app != 'lem'
         env:
@@ -896,7 +909,7 @@ jobs:
 
   clojure-editor:
     name: Optional miriclj nREPL library
-    needs: [runtime, applications]
+    needs: [runtime, miriclj]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -939,12 +952,17 @@ jobs:
             build/launchers/miriclj
           if-no-files-found: error
 
-  windows-launchers:
-    name: PowerShell launchers on Windows
-    needs: [common-lisp-editors, clojure-editor]
+  windows-miricl:
+    name: PowerShell launcher / miricl
+    needs: common-lisp-editors
     runs-on: windows-latest
     timeout-minutes: 15
-    steps:
+    env:
+      LAUNCHER: miricl
+      EDITOR_ARTIFACT: miricl-editors
+    outputs:
+      react: ${{ steps.counter.outputs.react }}
+    steps: &windows-launcher
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -952,28 +970,39 @@ jobs:
           check-latest: true
       - uses: actions/download-artifact@v8
         with:
-          name: miricl-editors
-      - uses: actions/download-artifact@v8
-        with:
-          name: miriclj-nrepl
-      - name: Check both short commands on PATH
+          name: ${{ env.EDITOR_ARTIFACT }}
+      - name: Check the short command on PATH
         shell: pwsh
         run: |
           $bin = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\miricl bin"
           $env:PATH = "$($bin.FullName);$env:PATH"
-          foreach ($name in 'miricl', 'miriclj') {
-            Copy-Item "build/launchers/$name" "$bin\$name.ps1"
-            & $name --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          $name = $env:LAUNCHER
+          Copy-Item "build/launchers/$name" "$bin\$name.ps1"
+          & $name --version
       - name: Test miricl with Swank and Slynk
+        if: env.LAUNCHER == 'miricl'
         run: node tests/launcher.mjs build/launchers pwsh
       - name: Test miriclj with nREPL
+        if: env.LAUNCHER == 'miriclj'
         run: node miriclj/tests/launcher.mjs build/launchers pwsh
       - name: Exercise local npm and Rolldown on Windows
+        if: env.LAUNCHER == 'miricl'
         run: node tests/prepare-js.mjs
-      - name: Prepare both counters with PowerShell
-        run: node tests/js-counter.mjs pwsh --prepare-only
+      - name: Prepare the counter with PowerShell
+        id: counter
+        run: node tests/js-counter.mjs pwsh --prepare-only --language $env:LAUNCHER
+
+  windows-miriclj:
+    name: PowerShell launcher / miriclj
+    needs: clojure-editor
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      LAUNCHER: miriclj
+      EDITOR_ARTIFACT: miriclj-nrepl
+    outputs:
+      react: ${{ steps.counter.outputs.react }}
+    steps: *windows-launcher
 
   js-modules:
     name: JavaScript modules / ${{ matrix.os }}
@@ -1035,10 +1064,15 @@ jobs:
 
   browser-examples:
     name: Assemble browser examples and size report
-    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, windows-launchers, js-modules]
+    needs: [host, runtime, core-checks, applications, miriclj, acl2, coalton, clysm, windows-miricl, windows-miriclj, js-modules]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
+      - name: Compare React releases installed by the Windows launchers
+        env:
+          MIRICL_REACT: ${{ needs.windows-miricl.outputs.react }}
+          MIRICLJ_REACT: ${{ needs.windows-miriclj.outputs.react }}
+        run: test -n "$MIRICL_REACT" && test "$MIRICL_REACT" = "$MIRICLJ_REACT"
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -1135,7 +1169,7 @@ jobs:
 
   compiler-report:
     name: Collect compiler and prover report
-    needs: [compiler-report-check, host, runtime, core-checks, applications, acl2, coalton, clysm, ansi-reports, browser-examples]
+    needs: [compiler-report-check, host, runtime, core-checks, applications, miriclj, acl2, coalton, clysm, ansi-reports, browser-examples]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 360

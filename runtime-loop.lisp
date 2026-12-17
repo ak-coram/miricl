@@ -675,6 +675,10 @@
   #@(local.set $inclusive (i32.eqz (call $loop-word-p (call $car (local.get $scan)) ,(wat-text-literal "BELOW"))))
   #@(local.set $scan (call $cdr (local.get $scan)))
   #@(local.set $stop (call $real (call $eval (call $car (local.get $scan)) (local.get $env))))
+  ;; REAL checks the Lisp type. Both collection shortcuts and the general
+  ;; comparison loop also need valid storage for any integer bounds.
+  #@(call $check-integer-layout (local.get $start) (i32.const 1))
+  #@(call $check-integer-layout (local.get $stop) (i32.const 1))
   #@(local.set $new-env (call $bind (local.get $env) (local.get $name) (local.get $start)))
   #@(call $activate-bindings (local.get $new-env) (local.get $env))
   #@(local.set $value (call $car (call $cdr (call $cdr (local.get $scan)))))
@@ -682,8 +686,8 @@
   #@(if (i32.eqz (local.get $identity))
     (then (local.set $value (call $eval (local.get $value) (local.get $new-env)))))
   #@(if (i32.and (local.get $identity)
-        (i32.and (i32.eq (call $tag (local.get $start)) (i32.const 1))
-                 (i32.eq (call $tag (local.get $stop)) (i32.const 1))))
+        (i32.and (call $scalar-integer-p (local.get $start))
+                 (call $scalar-integer-p (local.get $stop))))
     (then
       ;; Leave room for an inclusive end and the terminating increment.
       (if (i32.and (i32.le_u (call $bitlength (local.get $start)) (i32.const 30))

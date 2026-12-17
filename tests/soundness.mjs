@@ -4177,21 +4177,94 @@ try {
     assert.equal(callStandard2(predicateCode, highByte, operand) !== null, expected !== 0n);
     assert.equal(vm.javascript.integer(callStandard2(fieldCode, highByte, operand)), expected << 60n);
   }
-  const shortDigits = vm.vm[`core-new:${digitsType}`](1);
-  setDigit(shortDigits, 0, 1);
+  // A normalized magnitude can fit in a scalar without having scalar
+  // storage. For negative values the low limb controls the borrow at bit 15.
+  const withLimbs = (sample, ...limbs) => {
+    const digits = vm.vm[`core-new:${digitsType}`](limbs.length);
+    limbs.forEach((limb, i) => setDigit(digits, i, limb));
+    return rank1Clone(sample, fields => {fields[magnitude] = digits;});
+  };
+  const shortOne = withLimbs(bValue, 1);
+  const corruptMiddle = withLimbs(bValue, 1, 32768, 1);
+  const negativeLimbs = [0, 1].map(low => [withLimbs(aValue, low, 1), -32768n - BigInt(low)]);
+  const andc1Code = canonicalCode('logandc1'), booleCode = canonicalCode('boole');
+  const booleXor = rank1Value('boole-xor');
+  const limbXor = withLimbs(bValue, Number(vm.javascript.integer(booleXor)));
+  for (const invalid of [wrongSign, mixedInteger, corruptMiddle])
+    rejectPacketOperation(() => callStandard3(booleCode, invalid, shortOne, boxedOne));
+  assert.equal(vm.javascript.integer(checkedAnd(shortOne, boxedOne)), 1n);
+  for (const [value, number] of negativeLimbs) {
+    assert.equal(vm.javascript.integer(callStandard2(logeqvCode, value, shortOne)), ~(number ^ 1n));
+    assert.equal(vm.javascript.integer(callStandard2(andc1Code, value, shortOne)), ~number & 1n);
+    for (const selector of [booleXor, limbXor])
+      assert.equal(vm.javascript.integer(callStandard3(booleCode, selector, value, shortOne)), number ^ 1n);
+  }
+  // Bounded sequence indices and nonnegative list counts share this
+  // representation check. A successful NTHCDR must still share its tail.
+  const boundsTail = vm.vm['native-cons'](boxedOne, null);
+  const boundsHead = vm.vm['native-cons'](freshZero, boundsTail);
+  const subseqCode = canonicalCode('subseq');
+  const boundSlice = start => callStandard3(subseqCode, boundsHead, start, null);
+  rejectPacketOperation(() => boundSlice(corruptMiddle));
+  assert.deepEqual(vm.javascript.list(boundSlice(shortOne), x => vm.javascript.integer(x)), [1n]);
+  assert.equal(call2(packetFunction("#'nthcdr"), shortOne, boundsHead), boundsTail);
+  for (const name of ['logbitp', 'logtest']) {
+    const code = canonicalCode(name), held = packetFunction(`#'${name}`);
+    const captured = (x, y) => {
+      vm.vm['native-return2'](integerOne, integerOne);
+      const [value, , , , count] = vm.vm['native-fixed-call-captured'](held, x, y, null, null, 2);
+      assert.equal(count, 1);
+      return value;
+    };
+    const bit = name === 'logbitp';
+    for (const apply of [(x, y) => callStandard2(code, x, y), (x, y) => call2(held, x, y), captured]) {
+      for (const invalid of [privateArray, wrongSign, mixedInteger, corruptMiddle]) {
+        rejectPacketOperation(() => apply(invalid, boxedOne));
+        rejectPacketOperation(() => apply(integerOne, invalid));
+      }
+      assert.notEqual(apply(bit ? freshZero : integerOne, shortOne), null);
+      for (const [value, number] of negativeLimbs)
+        assert.equal(apply(bit ? 15 : 32768, value) !== null, (number & (1n << 15n)) !== 0n);
+      assert.equal(apply(boxedOne, boxedOne) !== null, !bit);
+    }
+  }
+  const missingDigits = rank1Clone(bValue, fields => {fields[magnitude] = null;});
+  const invalidIntegers = [wrongSign, mixedInteger, missingDigits, corruptMiddle];
+  const rawIntegerLength = vm.vm['native-integer-length-inline'];
+  const rawCodeChar = vm.vm['native-code-character-inline'];
+  for (const raw of [rawIntegerLength, rawCodeChar])
+    for (const invalid of [foreign, privateArray, ...invalidIntegers])
+      rejectPacketOperation(() => raw(invalid));
+  const shortCode = withLimbs(bValue, 65);
+  assert.equal(vm.javascript.integer(vm.vm['native-character-code-inline'](rawCodeChar(shortCode))), 65n);
+  assert.equal(vm.javascript.integer(rawIntegerLength(shortCode)), 7n);
+  for (const [name, expected] of [['integer-length', 16n], ['logcount', 1n], ['lognot', 32768n]]) {
+    const held = packetFunction(`#'${name}`);
+    for (const invalid of invalidIntegers) rejectPacketOperation(() => call1(held, invalid));
+    // The complement of -(2^15 + 1) has one bit set in its second limb.
+    assert.equal(vm.javascript.integer(call1(held, withLimbs(aValue, 1, 1))), expected);
+  }
+  // The evaluator specializes both induction-variable and constant collection.
+  // Reversed bounds keep the rejection probes finite even if a check is lost.
+  const collectBounds = packetFunction('(lambda (start stop) (loop for i from start below stop collect i))');
+  const collectConstant = packetFunction('(lambda (start stop) (loop for i from start to stop collect 7))');
+  const collected = (fn, a, b) => vm.javascript.list(call2(fn, a, b), x => vm.javascript.integer(x));
+  for (const fn of [collectBounds, collectConstant]) {
+    for (const invalid of invalidIntegers) {
+      rejectPacketOperation(() => call2(fn, invalid, aValue));
+      rejectPacketOperation(() => call2(fn, bValue, invalid));
+    }
+  }
+  const shortMinusOne = withLimbs(aValue, 1);
+  for (const [a, b] of [[shortMinusOne, shortOne], [shortMinusOne, boxedOne], [-1, shortOne],
+    [shortMinusOne, rank1Value('1/2')]])
+    assert.deepEqual(collected(collectBounds, a, b), [-1n, 0n]);
+  assert.deepEqual(collected(collectConstant, shortMinusOne, shortOne), [7n, 7n, 7n]);
+  rejectBitOperands(missingDigits);
+  rejectByteCount(missingDigits);
   const readSvref = packetFunction("#'svref");
   const writeSvref = packetFunction("#'(setf svref)");
-  for (const replacement of [null, shortDigits]) {
-    const fields = bigintFields.values.slice();
-    fields[magnitude] = replacement;
-    const forged = vm.vm[`core-new:${bigintFields.type}`](...fields.filter((_, i) =>
-      bigintFields.signature[i] === bigintFields.signature[i].toLowerCase()));
-    vm.vm[`core-set:${bigintFields.type}`](forged, ...fields.filter((_, i) =>
-      bigintFields.signature[i] !== bigintFields.signature[i].toLowerCase()));
-    if (replacement === null) {
-      rejectBitOperands(forged);
-      rejectByteCount(forged);
-    }
+  for (const forged of [missingDigits, shortOne]) {
     for (const read of [vm.vm['native-svref'], (v, i) => call2(readSvref, v, i)])
       rejectPacketOperation(() => read(indexed, forged));
     for (const write of [vm.vm['native-set-svref'], (x, v, i) => vm.vm['native-call3'](writeSvref, x, v, i)])
@@ -4641,10 +4714,18 @@ try {
   // a binding, even when the individual records and operands are well formed.
   for (const [opcode, mutation, reason] of [
     [':capture', '(setf (hir-instruction-output instruction) nil)', /capture must produce/],
+    [':capture', '(setf (hir-value-kind (hir-instruction-output instruction)) :dynamic)', /capture must produce/],
     [':capture', '(setf (first (hir-instruction-attributes instruction)) (length (hir-function-captures function)))', /index and identity/],
     [':capture', '(setf (second (hir-instruction-attributes instruction)) (second (hir-function-captures function)))', /index and identity/],
+    [':capture', `(let* ((attrs (hir-instruction-attributes instruction))
+                         (alias (copy-seq (second attrs))))
+                    (setf (nth (first attrs) (hir-function-captures function)) alias
+                          (second attrs) alias))`, /lexical cell allocation/],
     [':closure', '(setf (hir-instruction-inputs instruction) (cdr (hir-instruction-inputs instruction)))', /operand count/],
     [':closure', '(push (first (hir-instruction-inputs instruction)) (hir-instruction-inputs instruction))', /operand count/],
+    [':closure', '(setf (hir-function-bindings function) nil)', /allocation/],
+    [':closure', `(setf (hir-function-bindings (first (hir-instruction-attributes instruction)))
+                      (hir-function-bindings function))`, /wrong function/],
   ]) reject(`(let* ((unit (compile-to-hir '(lambda (x y) (lambda () (values x y)))))
       (function (find-if (lambda (function)
         (find ${opcode} (mapcan (lambda (block) (copy-list (hir-block-instructions block)))
@@ -4760,18 +4841,18 @@ try {
       (${consumer} unit))`, /output|owner|producer/, 'compiler-input-error');
   }
 
-  // Capture slots require shared cells. A client cannot clear the binding's
-  // capture flag and select private storage for a cell used by a closure.
+  // Captured writes need a shared cell on both sides of the closure.
   for (const consumer of ['infer-hir-types', 'emit-native-module', 'emit-hir-code'])
-    reject(`(let* ((unit (compile-to-hir '(lambda (replacement)
+    for (const flag of ['captured', 'assigned'])
+      reject(`(let* ((unit (compile-to-hir '(lambda (replacement)
           (declare (optimize (safety 1) (debug 0)))
           (let ((x 0))
             (flet ((change () (setq x replacement))) (change) x)))))
         (root (first (hir-unit-functions unit)))
         (binding (find 'x (hir-function-bindings root)
           :key (lambda (binding) (hir-binding-name binding)))))
-      (setf (hir-binding-captured-p binding) nil)
-      (${consumer} unit))`, /captured binding|marked captured/);
+      (setf (hir-binding-${flag}-p binding) nil)
+      (${consumer} unit))`, new RegExp(`marked ${flag}`));
   check(`(let ((function (compile-native '(lambda (replacement)
         (declare (optimize (safety 1) (debug 0)))
         (let ((x 0))
@@ -5717,8 +5798,18 @@ try {
         (mapcan (lambda (block) (copy-list (hir-block-instructions block))) (hir-function-blocks worker))
         :key (lambda (instruction) (hir-instruction-opcode instruction)))))
     (emit-native-module unit)
-    (setf (first (hir-instruction-inputs closure)) (hir-binding-cell replacement-binding)
-          (hir-binding-captured-p replacement-binding) t (hir-binding-assigned-p replacement-binding) t)
+    (flet ((rejected ()
+             (handler-case (progn (verify-hir unit) nil)
+               (compiler-input-error (c) (plusp (length (compiler-error-reason c)))))))
+      (setf (hir-binding-assigned-p worker-binding) nil)
+      (assert (rejected))
+      (setf (hir-binding-assigned-p worker-binding) t
+            (first (hir-instruction-inputs closure)) (hir-binding-cell replacement-binding)
+            (hir-binding-captured-p replacement-binding) t (hir-binding-assigned-p replacement-binding) nil)
+      (assert (rejected))
+      (setf (hir-binding-assigned-p replacement-binding) t (hir-binding-captured-p replacement-binding) nil)
+      (assert (rejected))
+      (setf (hir-binding-captured-p replacement-binding) t))
     (verify-hir unit)
     (and (null (hir-result-callee (second (hir-instruction-inputs recursive))
                  (hir-result-callees unit (hir-optimization-barriers unit))))

@@ -5,15 +5,18 @@ import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {promisify} from 'node:util';
+import {parseArgs, promisify} from 'node:util';
 import {openBrowser} from './editor-browser.mjs';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
 import {HostLoopback} from '../scripts/host-loopback.mjs';
 import {connect, readForms} from '../miriclj/tests/nrepl/wire.mjs';
 import {editorPort} from '../miriclj/tests/nrepl/application.mjs';
 
-const shell = process.argv[2] ?? 'sh';
-const prepareOnly = process.argv.includes('--prepare-only');
+const {positionals: [shell = 'sh'], values: {'prepare-only': prepareOnly, language}} = parseArgs({
+  allowPositionals: true, options: {'prepare-only': {type: 'boolean'}, language: {type: 'string'}}
+});
+const languages = ['miricl', 'miriclj'];
+if (language !== undefined) assert.ok(languages.includes(language), 'Expected --language miricl or miriclj');
 const read = file => fs.readFile(file, 'utf8');
 const run = promisify(execFile);
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl counter ő '));
@@ -124,11 +127,14 @@ async function check({clj, library, jsBundle}) {
 }
 
 try {
-  for (const language of ['miricl', 'miriclj']) {
-    const app = await prepare(language);
+  for (const name of language ? [language] : languages) {
+    const app = await prepare(name);
     if (!prepareOnly) await check(app);
-    console.log(language + (prepareOnly ? ' prepared the counter.' : ' counter, editor queries and offline restore passed.'));
+    console.log(name + (prepareOnly ? ' prepared the counter.' : ' counter, editor queries and offline restore passed.'));
   }
-  assert.equal(release.size, 1, 'Both applications and renderer must use the same React release.');
-  console.log('React ' + [...release][0]);
+  assert.equal(release.size, 1, 'The counters and renderer must use the same React release.');
+  const [version] = release;
+  console.log('React ' + version);
+  if (language && process.env.GITHUB_OUTPUT)
+    await fs.appendFile(process.env.GITHUB_OUTPUT, 'react=' + JSON.stringify(version) + '\n');
 } finally {await fs.rm(temp, {recursive: true, force: true});}

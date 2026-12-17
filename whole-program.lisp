@@ -1235,7 +1235,7 @@ With STRIP NIL, retain every definition and compact only the representation."
           (declare (special *wasm-file-reference-targets*))
           (multiple-value-bind (code literals debug)
               (emit-native-module-checked (make-hir-unit :functions (apply #'append (nreverse functions)))
-                                         entries)
+                                         entries t nil nil :ranges)
             (values code literals debug (mapcar #'car recipes) initializer-count count)))
         (values nil nil nil nil initializer-count count))))
 

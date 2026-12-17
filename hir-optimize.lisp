@@ -78,7 +78,7 @@
             (remhash input cells)))))
     cells))
 
-(defun hir-self-reference-p (value function binding callees)
+(defun hir-self-reference-p (value function binding sources)
   ;; A code fact alone cannot distinguish two instances of a closure.
   ;; Require the very cell captured from the defining LABELS contour.
   (let ((source (hir-value-producer value)))
@@ -87,7 +87,10 @@
              (and (eq :cell-read (hir-instruction-opcode source))
                   (eq (hir-binding-owner binding) (hir-function-parent function))
                   (eq (hir-local-function (hir-binding-local binding)) function)
-                  (eq (hir-result-callee value callees) function)
+                  (let* ((init (first (gethash value sources)))
+                         (closure (and init (hir-value-producer init))))
+                    (and (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
+                         (eq function (first (hir-instruction-attributes closure)))))
                   (let ((capture (hir-value-producer (first (hir-instruction-inputs source)))))
                     (and (%hir-instruction-p capture) (eq :capture (hir-instruction-opcode capture))
                          (destructuring-bind (index identity) (hir-instruction-attributes capture)
@@ -98,7 +101,7 @@
                   (eq (first (hir-instruction-attributes source)) (hir-function-name function))
                   (not (eq (second (hir-instruction-attributes source)) 'notinline)))))))
 
-(defun hir-self-tail-plan (candidate barriers callees fuel)
+(defun hir-self-tail-plan (candidate barriers sources fuel)
   (destructuring-bind (function binding definition blocks) candidate
     (let ((parameters (hir-function-parameters function))
           (*hir-inline-growth-policy* (hir-function-optimization-policy function)))
@@ -146,7 +149,7 @@
                          (= (length (cddr inputs)) arity)
                          (unique ref call 1)
                          (unique (hir-instruction-output call) end (if (eq kind :block-return) 2 0))
-                         (hir-self-reference-p ref function binding callees)
+                         (hir-self-reference-p ref function binding sources)
                          (native-tail-environment-p (first inputs) function 32)
                          (or (eq kind :return)
                              (and target (member kind '(:jump :block-return))
@@ -209,15 +212,21 @@
 (defun hir-self-tail-loops (unit candidates mode)
   ;; Only fresh source lowering has the transient direct-call tables. Resolve
   ;; all lexical targets on the unchanged graph before installing any loops.
-  (let* ((barriers (hir-optimization-barriers unit 65536)) (fuel (list 4096)) (plans nil))
+  (let ((barriers (hir-optimization-barriers unit 65536)) (remaining 65536) (plans nil))
     (when barriers
-      (let ((callees (when (some #'second candidates) (hir-result-callees unit barriers))))
+      ;; The exact capture load must refer to a cell initialized directly by
+      ;; the child closure. Spend the general primary-flow and forwarding
+      ;; budgets on that full alias audit and independent function plans.
+      (let ((sources (when (some #'second candidates) (make-hash-table :test 'eq))))
+        (when sources (hir-local-callee-flow unit barriers sources nil 196608))
         (dolist (candidate candidates)
-          (when (minusp (decf (car fuel))) (return-from hir-self-tail-loops nil))
-          (let ((plan (hir-self-tail-plan candidate barriers callees fuel)))
-            (when plan (push plan plans))))
-        (unless (minusp (car fuel))
-          (dolist (plan plans) (hir-install-self-tail plan mode)))))))
+          (when (minusp (decf remaining)) (return))
+          (let* ((allowance (min 4096 remaining)) (fuel (list allowance))
+                 (plan (hir-self-tail-plan candidate barriers sources fuel)))
+            (decf remaining (- allowance (max 0 (car fuel))))
+            ;; Later exhaustion cannot invalidate a complete sibling plan.
+            (when (and plan (not (minusp (car fuel)))) (push plan plans))))
+        (dolist (plan plans) (hir-install-self-tail plan mode))))))
 
 (defun hir-copy-instruction (instruction value)
   (declare (type simple-vector instruction value))

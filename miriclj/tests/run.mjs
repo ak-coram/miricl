@@ -32,6 +32,19 @@ async function checkJavaScript(session, mode) {
     shadowedInstant() {
       return Object.defineProperty(Temporal.Instant.fromEpochNanoseconds(1n), 'epochNanoseconds', {value: 2n});
     },
+    probeInstant(visit, leave) {
+      const original = Object.getOwnPropertyDescriptor(globalThis, 'Temporal');
+      const temporal = globalThis.Temporal, instant = temporal.Instant.fromEpochNanoseconds(1n);
+      let lookup = () => {throw new Error('Temporal unavailable');};
+      try {
+        Object.defineProperty(globalThis, 'Temporal', {configurable: true, get: () => lookup()});
+        if (visit(instant)) return false;
+        lookup = () => temporal;
+        if (!visit(instant)) return false;
+        lookup = leave;
+        return visit(instant);
+      } finally {Object.defineProperty(globalThis, 'Temporal', original);}
+    },
     fail() {throw new TypeError('interop test exception');},
   };
   globalThis.miricljInteropTest = host;

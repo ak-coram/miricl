@@ -26,6 +26,7 @@
 (defvar *recurrence* nil)
 (defvar *recurrence-site* nil)
 (defvar *bind-loop-call* nil)
+(defvar *bind-captured-call* nil)
 (defvar *javascript-this* nil)
 (defvar *definition-name* nil)
 (defvar *evaluation-mode* nil)
@@ -698,10 +699,41 @@
         (setf body (list (apply #'macro-call params "let*" bindings (append (cdr post) (list result)))))))
     (append pre body)))
 
+(defun captured-call-binder (environment)
+  ;; Select once where FN* creates the closure. Its arities can share a
+  ;; worker for the same lexical binding and call arity.
+  (when (and environment (not *debug-region*))
+    (let* ((outer miriclj.hir::*hir-function*) (block miriclj.hir::*hir-block*)
+           (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
+           (policy miricl-compiler::*hir-size-policy*)
+           (room (if (> (logand policy 3) (logand (ash policy -2) 3)) 6 3))
+           (entries nil))
+      (lambda (binding selector)
+        ;; Exclude helper closures, parameters and shadowing bindings.
+        (when (and (eq outer (miricl-compiler::hir-function-parent miriclj.hir::*hir-function*))
+                   (eq binding (assoc (car binding) environment))
+                   (not (miricl-compiler::hir-binding-special-p (cdr binding)))
+                   (not (miricl-compiler::hir-binding-assigned-p (cdr binding))))
+          (let ((scope (loop for entry in entries
+                             when (and (eq binding (first entry)) (eq selector (second entry)))
+                               return (cddr entry))))
+            ;; The parent block is still open until the child is complete.
+            (when (and (null scope) (plusp room))
+              (let* ((miriclj.hir::*hir-function* outer) (miriclj.hir::*hir-block* block)
+                     (miriclj.hir::*hir-dynamic* dynamic) (miriclj.hir::*hir-origin* nil)
+                     (miricl-compiler::*hir-location* location)
+                     (value (miriclj.hir::hir-read-variable (car binding) environment)))
+                (setf scope (miriclj.hir::bind-value (gensym) (named-hir selector value) nil))
+                (push (list* binding selector scope) entries)
+                (decf room)))
+            (when scope (miriclj.hir::hir-read-variable (caar scope) scope))))))))
+
 (defun lower-arity (name params body environment)
   (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
     (when (> count 20) (syntax-error-at :arity params "A function accepts at most 20 required parameters"))
     (let* ((*diagnostic-arity* (format nil "~D~A" count (if rest "+" "")))
+           ;; In particular, lazy sequence thunks generally run only once.
+           (*bind-captured-call* (when parameters *bind-captured-call*))
            (receiver nil)
            (worker
              (miriclj.hir::closure name parameters
@@ -743,6 +775,13 @@
         (if rest (setf variadic worker) (push (cons count worker) fixed))))
     (make-clj-function name fixed variadic limit nil receiver-arities)))
 
+(defun bind-function-cell (name environment &optional source)
+  ;; A named FN* or LETFN* may close over an uninitialized function cell.
+  ;; Mark it before lowering any of the initializers, ahead of the write.
+  (let ((scope (bind-local name (constant-hir nil) environment source)))
+    (setf (miricl-compiler::hir-binding-assigned-p (cdar scope)) t)
+    scope))
+
 (defun lower-fn (form args environment)
   (let* ((self (and args (eq (form-kind (first args)) :symbol) (binding-name (pop args))))
          (name (or self *definition-name* (symbol-key "<fn>")))
@@ -758,7 +797,8 @@
          (entry-name (make-symbol *diagnostic-name*))
          (debug-name (constant-hir entry-name))
          (*definition-name* nil)
-         (environment (if self (miriclj.hir::bind-value self (constant-hir nil) environment) environment))
+         (environment (if self (bind-function-cell self environment) environment))
+         (*bind-captured-call* (captured-call-binder environment))
          (function
            (cond ((null args) (compile-error-at form "Missing function signature"))
                  ((eq (form-kind (first args)) :vector)
@@ -791,7 +831,7 @@
       (unless (member (operator-name init) '("fn*" "fn" "clojure.core/fn") :test #'equal)
         (compile-error-at init "letfn* requires a function initializer"))
       (push symbol names)
-      (setf environment (bind-local symbol (constant-hir nil) environment name)))
+      (setf environment (bind-function-cell symbol environment name)))
     (loop for (name init) on (form-value bindings) by #'cddr do
       (let ((*definition-name* (binding-name name)))
         (miricl-compiler::hir-write-variable *definition-name* (lower-expression init environment nil)
@@ -1323,6 +1363,17 @@
           (lambda () (miriclj.hir::invoke selected arguments)) ordinary)))))
 
 (defun lower-invocation (items op environment as-test)
+  ;; A plain lexical operator cannot expand. Its private worker observes
+  ;; the original argument list and preserves live Vars and error timing.
+  (when (and *bind-captured-call* op (not *debug-region*) (not (form-meta (car items)))
+             (< *expansion-depth* 128))
+    (let* ((selector (case (length (cdr items))
+                       (1 'unary-callable) (2 'binary-callable) (3 'ternary-callable)))
+           (binding (and selector (lexical-binding op environment)))
+           (worker (and binding (not (mutable-field-place (car items) environment))
+                        (funcall *bind-captured-call* binding selector))))
+      (when worker
+        (return-from lower-invocation (miriclj.hir::invoke worker (exprs (cdr items) environment))))))
   (multiple-value-bind (slot index direct worker core inline)
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.

@@ -13,15 +13,15 @@
 (defun find-protocol-method (protocol name)
   (find name (clj-protocol-methods protocol) :key #'protocol-method-name :test #'equal))
 
-(defgeneric lookup-two (receiver key))
-(defgeneric lookup-three (receiver key default))
-(defmethod lookup-two (receiver key) (built-in-value-get receiver key))
-(defmethod lookup-three (receiver key default) (built-in-value-get receiver key default))
+(defgeneric protocol-lookup-two (receiver key))
+(defgeneric protocol-lookup-three (receiver key default))
+(defmethod protocol-lookup-two (receiver key) (built-in-value-get receiver key))
+(defmethod protocol-lookup-three (receiver key default) (built-in-value-get receiver key default))
 
 (defvar *lookup-interface*
   (make-clj-protocol :name "clojure.lang.ILookup"
     :methods (list (make-protocol-method :name "valAt" :arities '(2 3)
-                     :entries (list (cons 2 #'lookup-two) (cons 3 #'lookup-three))))))
+                     :entries (list (cons 2 #'protocol-lookup-two) (cons 3 #'protocol-lookup-three))))))
 (defvar *invocation-interface*
   (make-clj-protocol :name "clojure.lang.IFn"
     :methods (list (make-protocol-method :name "invoke" :arities (loop for i from 1 to 22 collect i))

@@ -96,6 +96,52 @@
         t))))
 (assert (check-soundness-optional-boa))
 
+;; An omitted optional argument can invalidate the class plist even when
+;; every slot still corresponds to the parameter in the same position.
+(defvar *soundness-boa-init-hook* nil)
+(defstruct (soundness-boa-reentry (:constructor make-soundness-boa-reentry (a &optional b))
+                                  (:constructor make-soundness-key-reentry))
+  (a 0 :type (satisfies soundness-slot-integer-p))
+  (b (progn (when *soundness-boa-init-hook* (funcall *soundness-boa-init-hook*)) 42)))
+
+(let ((ctor (symbol-function 'make-soundness-boa-reentry)) (calls 0))
+  (assert (eql (soundness-boa-reentry-b (funcall ctor 1)) 42))
+  (let* ((raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
+         (properties (funcall raw (find-class 'soundness-boa-reentry)))
+         (tail (last properties))
+         (*soundness-boa-init-hook* (lambda () (incf calls) (setf (cdr tail) :bad))))
+    (assert (unwind-protect
+                (handler-case (progn (funcall ctor 1) nil)
+                  (type-error (condition) (eq properties (type-error-datum condition))))
+              (setf (cdr tail) nil))))
+  (assert (= calls 1))
+  (assert (eql (soundness-boa-reentry-b (funcall ctor 1)) 42)))
+
+;; B's plist can be replaced by A's type predicate or B's own initializer.
+;; A match before a malformed suffix must still validate the whole new root.
+(let* ((get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
+       (raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
+       (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%SET-RAW-SLOTS")))
+       (slots (funcall get (find-class 'soundness-boa-reentry) :slots))
+       (slot (find 'b slots :key (lambda (item) (funcall get item :name))))
+       (properties (funcall raw slot))
+       (broken (copy-list properties)))
+  (setf (cdr (last broken)) broken)
+  (dolist (keyword-p '(nil t))
+    (let ((ctor (symbol-function (if keyword-p 'make-soundness-key-reentry 'make-soundness-boa-reentry)))
+          (calls 0))
+      (flet ((construct () (if keyword-p (funcall ctor :a 1) (funcall ctor 1 42)))
+             (replace-properties () (incf calls) (funcall put slot broken)))
+        (assert (eql (soundness-boa-reentry-b (construct)) 42))
+        (assert (unwind-protect
+                    (let ((*structure-write-hook* (unless keyword-p #'replace-properties))
+                          (*soundness-boa-init-hook* (when keyword-p #'replace-properties)))
+                      (handler-case (progn (construct) nil)
+                        (type-error (condition) (eq broken (type-error-datum condition)))))
+                  (funcall put slot properties)))
+        (assert (= calls 1))
+        (assert (eql (soundness-boa-reentry-b (construct)) 42))))))
+
 (defstruct (soundness-sparse (:constructor soundness-sparse (&aux x y))
                              (:constructor soundness-full))
   x y)

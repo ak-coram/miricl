@@ -182,12 +182,13 @@ try {
   check(`(progn (js:define-import transport-current ("transport" "current") () :value) t)`);
   const large = (1n << 100n) + 17n;
   for (const [value, predicate] of [
-    ['λ\0🙂', 'stringp'], ['λ\0🙂\ud800', null], ['\udfff', null],
+    ['λ\0🙂', 'stringp'], ['λ\0🙂'.repeat(16384) + '終', 'stringp'], ['', 'stringp'],
+    ['λ\0🙂\ud800', 'js:valuep'], ['\udfff', 'js:valuep'],
     [large, 'integerp'], [-large, 'integerp'],
   ]) {
     fixture.value = value;
     check(`(let* ((original (transport-current)) (converted (js:from-js original)))
-      (and ${predicate ? `(${predicate} converted)` : 't'}
+      (and (${predicate} converted)
         (js:strict-equal original (js:to-js converted))))`);
   }
   check(`(let ((cleaned nil))

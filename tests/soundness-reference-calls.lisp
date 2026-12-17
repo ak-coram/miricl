@@ -230,5 +230,37 @@
                   (remove call (member write instructions))))
     (assert (verify-hir unit))
     (assert (null (resolved)))))
+
+;; The initializer inside the branch supplies both the starting call and
+;; the captured recursive read. One unit short of a complete audit must
+;; publish neither read, even when the caller ignores the return value.
+(let* ((unit (lower-source-to-hir
+               '(lambda (enabled)
+                  (if enabled
+                      (labels ((visit (x) (if x (visit nil) :done)))
+                        (declare (notinline visit))
+                        (visit enabled))))))
+       (owner (first (hir-unit-functions unit)))
+       (child (hir-local-function (hir-binding-local
+                (find 'visit (hir-function-bindings owner)
+                      :key (lambda (binding) (hir-binding-name binding))))))
+       (barriers (hir-optimization-barriers unit)))
+  (assert (verify-hir unit))
+  (labels ((resolved (fuel)
+             (let ((sources (make-hash-table :test 'eq)) (readers nil))
+               (hir-local-callee-flow unit barriers sources nil fuel)
+               (maphash (lambda (value inputs)
+                          (when (eq child (hir-result-callee (first inputs)))
+                            (push (hir-value-owner value) readers))) sources)
+               readers))
+           (complete (fuel)
+             (let ((readers (resolved fuel)))
+               (and (member owner readers) (member child readers)))))
+    (let ((low 0) (high 65536))
+      (assert (complete high))
+      (loop while (> (- high low) 1) do
+        (let ((mid (ash (+ low high) -1)))
+          (if (complete mid) (setq high mid) (setq low mid))))
+      (assert (null (resolved low))))))
 (in-package #:cl-user)
 (values)

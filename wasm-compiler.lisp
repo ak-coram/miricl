@@ -80,6 +80,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *outlining-compiler-payload* nil)
 (defvar *wasm-bootstrap-direct-workers* nil)
 (defvar *wasm-import-counts* nil)
+(defvar *wasm-range-planning* nil)
 (defvar *wasm-loop-call-vetoes* nil)
 (defvar *wasm-prefer-float-loops* nil)
 (defvar *wasm-loop-aref-hints* nil)
@@ -7687,8 +7688,8 @@ An inverted endpoint pair denotes an empty intersection."
        (emit-native-integer-chain arguments nil kind t)
        (unless (svref record 6) (wasm-call "native-boolean")))
       ((eq kind :capture)
-       ;; Closure capture slots are immutable. Cache the binding cell's address,
-       ;; not its mutable contents; subsequent CELL-READs stay in the loop.
+       ;; Immutable capture slots hold either the binding's value or a
+       ;; shared cell. Reads of a shared cell stay in the loop.
        (wasm-local 0)
        (wasm-integer (first (hir-instruction-attributes (svref record 0))))
        (wasm-call "native-capture"))
@@ -9597,10 +9598,26 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                        (member (cdr kind) '(0 1 2)))
                   (values name (cdr kind))))))))))
 
+(defun native-range-capture-p (value)
+  ;; A checked preheader load of an unassigned binding is already the
+  ;; value. For a mutable capture the same load supplies only its cell.
+  (let ((record (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value))))
+    (and record (eq (svref record 1) :capture)
+         (eq (svref record 0) (hir-value-producer value))
+         (native-value-slot *wasm-local-cells* value))))
+
+(defun native-range-external-p (value owners nodes)
+  ;; Verified dominance covers definitions outside this complete region,
+  ;; including inner loops using outer counters. Invariant capture loads
+  ;; keep their HIR identity even when emitted in a surrounding prefix.
+  (let ((owner (and (%hir-value-p value) (gethash (hir-value-producer value) owners))))
+    (and owner (or (not (member owner nodes)) (native-range-capture-p value)))))
+
 (defun native-range-barrier-p (value)
   (or (gethash value *wasm-optimization-barriers*)
       (and *wasm-reused-values* (native-value-slot *wasm-reused-values* value))
-      (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value))))
+      (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* value)
+           (not (native-range-capture-p value)))))
 
 (defun native-range-local (value cellp &optional guarded-index)
   ;; Return the live storage itself. Never borrow the SSA temporary used
@@ -9966,9 +9983,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (steps (reverse (remove update math))))
     (labels ((need (condition) (unless condition (return-from native-recurrence-plan nil)))
              (storage (x)
-               (need (and (%hir-value-p x)
-                          (let ((owner (gethash (hir-value-producer x) owners)))
-                            (and owner (not (member owner nodes))))))
+               (need (native-range-external-p x owners nodes))
                (let ((local (native-range-local x (member x reads) t)))
                  (need local) local))
              (fixed (x negate)
@@ -9999,7 +10014,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (need delta)
           (setq op (if (minusp delta) '> '<)))
         (when delta (need (if (member op '(> >=)) (minusp delta) (plusp delta))))
-        (dolist (check checks) (input check))
+        ;; The grant already validates the exact bound and stride as
+        ;; physical i31 inputs. Their arithmetic uses still need locals.
+        (dolist (check checks)
+          (unless (or (eq check bound) (eq check step)) (input check)))
         (dolist (item steps)
           (when (eq (first item) 'ash) (need (typep (third item) '(integer -31 31))))
           (dolist (arg (rest item)) (input arg)))
@@ -10045,15 +10063,22 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (labels ((need (condition)
                (unless condition (return-from native-range-plan (and fallback (plusp (car budget)) (funcall fallback)))))
              (value (v) (or (native-value-slot bindings v) v))
-             (external (v)
-               ;; Verified SSA dominance and the complete owner index
-               ;; cover outer counters and rows of nested traversals.
-               (let ((owner (and (%hir-value-p v) (gethash (hir-value-producer v) owners))))
-                 (and owner (not (member owner nodes)))))
+             (external (v) (native-range-external-p v owners nodes))
+             (hoisted-check (ins out args)
+               ;; COMPUTE records the exact operand for rechecking on each
+               ;; grant. Require the same external SSA snapshot as the hoist.
+               ;; Cells name locations and hoisted constants reload literals.
+               (let ((record (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* out))))
+                 (and record (eq ins (svref record 0)) (eq (svref record 1) :integerp)
+                      (not (and *wasm-reused-values* (native-value-slot *wasm-reused-values* out)))
+                      (let ((v (value (third args))))
+                        (and (eq v (first (svref record 2))) (external v)
+                             (not (native-value-slot *wasm-local-cells* v))
+                             (not (member (hir-instruction-opcode (hir-value-producer v))
+                                          '(:constant :capture :cell-new))))))))
              (small (v) (and (integerp v) (<= -65536 v 65536)))
              (held (v)
-               (if (and (consp v) (eq (first v) :capture)) (second v)
-                   (and (external v) (not (member v reads)) (native-range-local v nil))))
+               (and (external v) (not (member v reads)) (native-range-local v nil)))
              (guard (cmp positive)
                (need (and tests (not lanes) (not (fourth guards))))
                (when (member cmp events)
@@ -10482,7 +10507,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (need (and (plusp (decf (car budget))) (or out (and scalar (eq op :poll) (not args)))
                        (not (nthcdr (if lanes 7 6) args))
                        (or (not (native-range-barrier-p out))
-                           (and (not lanes) (eq op :capture) (not (gethash out *wasm-optimization-barriers*))))))
+                           (and scalar (eq op :call) (not (gethash out *wasm-optimization-barriers*))
+                                (hoisted-check ins out args)))))
             (setf (native-value-slot bindings out)
               (case op
                 (:poll (need (and scalar (not args) (not out))) (incf cost) nil)
@@ -10527,16 +10553,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (t (need (or (member literal '(nil t)) (small literal)))
                         (or literal :nil)))))
                 (:capture
-                 ;; An unassigned binding is already held in the local
-                 ;; established by its checked preheader capture. A cell
-                 ;; with mutable contents must still be read in the body.
-                 (let ((record (and *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* out))))
-                   (need (and (not (or scalar lanes)) record (eq ins (svref record 0)) (eq (svref record 1) :capture)
-                              (native-value-slot *wasm-local-cells* out)
-                              (not (and *wasm-reused-values* (native-value-slot *wasm-reused-values* out)))
-                              (native-value-slot *wasm-live-values* out)
-                              (native-value-slot *wasm-locals* out)))
-                   (list :capture (native-value-slot *wasm-locals* out))))
+                 (need (and (native-range-capture-p out) (integerp (native-range-local out nil))))
+                 out)
                 ((:copy :primary :values)
                  (need (and args (null (rest args))
                             (case op
@@ -10547,9 +10565,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                 ((:cell-read :cell-write)
                  ;; A read observes the latest write at that point. Copies
                  ;; retain the earlier observation across a parallel update.
-                 (let* ((cell (first args)) (prior (assoc cell writes)) (saved (value cell)))
-                   (if (and (eq op :cell-read) (consp saved) (eq (first saved) :capture))
-                       saved
+                 (let* ((cell (first args)) (prior (assoc cell writes)))
+                   (if (and (eq op :cell-read) (native-value-slot bindings cell)
+                            (native-range-capture-p cell))
+                       cell
                        (progn
                          (need (and (gethash cell cells) (external cell)))
                          (pushnew cell reads)
@@ -10681,7 +10700,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (when (and (null step) (member update math) (member op '(< <= > >=)))
           (let* ((a (second update)) (b (third update))
                  (stride (cond ((eq a counter) b) ((and (eq (first update) '+) (eq b counter)) a)))
-                 (source (and (external stride) (not (member stride reads)) (native-range-local stride nil))))
+                 (source (held stride)))
             (need source)
             (push update observed)
             (setq step (if (member op '(< <=)) 1 -1)
@@ -10690,8 +10709,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (or (and (eq op '/=) (= 1 (abs step)))
                        (member op (if (plusp step) '(< <=) '(> >=))))))
         (multiple-value-setq (bound offset) (translation bound))
-        (need (or (small bound)
-                  (and (external bound) (not (member bound reads)) (native-range-local bound nil))))
+        (need (or (small bound) (held bound)))
         ;; Adjust the exclusive limit to an inclusive endpoint. Include
         ;; the step unless the final exit still needs ordinary execution.
         (let* ((index (native-range-local counter t)) (total (and sum (native-range-local sum t)))
@@ -10727,6 +10745,31 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                               (native-range-local axis (member axis reads)))))
                                 (need (integerp row))
                                 row))) axes))
+              ;; A read-only reduction commits only checked integer slots.
+              ;; SVREF hits require physical i31s. AREF and ROW-MAJOR-AREF
+              ;; can also hit on packed integers outside that interval.
+              ;; Prove each continuing edge for this exact observed load.
+              ;; Keep constant-delta counters on the predicate scan.
+              (when (and guards sum (not (native-range-delta change sum))
+                         (< access 5) (not literals)
+                         (not (rest events)) (eq (caar events) :load) (not (fourth (car events)))
+                         (let ((type (case access ((1 2) 'bit) (4 '(signed-byte 31)) (t 'integer))))
+                           (every
+                            (lambda (item)
+                              (destructuring-bind (test x y positive) item
+                                (and (eq x (car events))
+                                     ;; A direct truth test uses EQ against NIL.
+                                     ;; Only EQ/EQL also take a boolean as a second operand.
+                                     (if (and (member test '(eq eql)) (member y '(:nil t)))
+                                         (and (not positive) (hir-type-proves-p type '(not symbol)))
+                                         (and (or (integerp y)
+                                                  (and (eq y :nil) (standard-function-predicate-type test)))
+                                              (hir-type-proves-p
+                                               (hir-inline-result-type test
+                                                 (cons type (when (integerp y) (list (list 'eql y)))))
+                                               (if positive '(not null) 'null)))))))
+                            guards)))
+                (setq guards nil))
               (let* ((r (if (= access 3) 0 rank))
                      (transfer (if guards
                                    (native-predicate-transfer guards events sum change math observed
@@ -10756,7 +10799,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun native-range-plans (structured function)
   (let ((policy (hir-function-optimization-policy function)) (fuel (list 1536)) (plans nil))
-    (when (and structured *wasm-branch-tests* *wasm-loop-call-vetoes* *wasm-import-counts*
+    (when (and structured *wasm-branch-tests* *wasm-range-planning* *wasm-import-counts*
                *wasm-inline-simple-calls* *wasm-inline-vector-calls*
                *wasm-optimization-barriers* (not (gethash function *wasm-optimization-barriers*))
                (plusp (logand policy 3)) (< (logand 3 (ash policy -2)) 3)
@@ -14976,13 +15019,17 @@ the named-entry format for hosts that translate individual Wasm workers."
       (if (< (+ (length table) (length compact)) (length named))
           (values table compact) (values nil named)))))
 
-(defun emit-native-module-checked (unit entries &optional (entry-tables t) named-recursion sealed epoch-polling owned-spines)
-  (let ((*wasm-owned-graph-spines* owned-spines)
-        (*wasm-prefer-float-loops* (and epoch-polling (not *compiler-bootstrapping*)
-                                      (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)))
-        (*wasm-reference-enabled* *wasm-reference-enabled*)
-        (*wasm-native-multiple-results* *wasm-native-multiple-results*)
-        (*wasm-declared-integer-guards* *wasm-declared-integer-guards*))
+(defun emit-native-module-checked (unit entries &optional (entry-tables t) named-recursion sealed loop-planning owned-spines)
+  ;; :RANGES uses bounded work grants in structured HIR loops. T also
+  ;; enables the later epoch rewrite, its call vetoes and split pricing.
+  (let* ((epoch-polling (eq loop-planning t))
+         (*wasm-range-planning* loop-planning)
+         (*wasm-owned-graph-spines* owned-spines)
+         (*wasm-prefer-float-loops* (and epoch-polling (not *compiler-bootstrapping*)
+                                        (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)))
+         (*wasm-reference-enabled* *wasm-reference-enabled*)
+         (*wasm-native-multiple-results* *wasm-native-multiple-results*)
+         (*wasm-declared-integer-guards* *wasm-declared-integer-guards*))
     (loop
       (let ((result (catch 'native-multiple-result-fallback
                       (multiple-value-list
@@ -15690,6 +15737,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
   '(miricl::%qualified miricl::%primary miricl::%auxiliary
     miricl::%execute-standard miricl::%around
     miricl::%dispatch-cache-permitted-p miricl::%quote miricl::%coerce
+    miricl-js::%module-query miricl-js:module-export
     nreverse (setf slot-value) (setf cdr)))
 
 (defvar *native-compiler-seeds* nil

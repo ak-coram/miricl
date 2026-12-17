@@ -31,6 +31,10 @@
 (defun new (constructor &rest arguments) (miricl::%%javascript 7 constructor nil arguments))
 (defun to-js (object) (miricl::%%javascript 8 object nil nil))
 (defun from-js (object) (miricl::%%javascript 9 object nil nil))
+;; For wrappers preserved by FROM-JS, return T for a lone-surrogate string,
+;; epoch nanoseconds for a current-realm instant, or NIL for an opaque value.
+(defmacro %reference-info (object)
+  (list 'miricl::%%javascript 36 object nil nil))
 (defun typeof (object) (miricl::%%javascript 10 object nil nil))
 (defun strict-equal (a b) (miricl::%%javascript 11 a b nil))
 (defun callback (function &key pass-this)
@@ -54,16 +58,22 @@ The optional constructor method initializes the instance after super(...args)."
     (miricl::%%javascript 34 base (nreverse pairs) nil)))
 (defun array (&rest elements) (miricl::%%javascript 13 elements nil nil))
 
+;; Keep CHECK-TYPE and its correction restarts off the native lookup path.
+(defun %module-string (value)
+  (check-type value string)
+  value)
+
 ;; The host returns +UNDEFINED+ for an absent module, NIL for an absent
 ;; export, and a wrapped value (even for JS undefined) for a live binding.
-(defun %module-query (operation module &optional (name nil name-p))
-  (check-type module string)
-  (when name-p (check-type name string))
+(defun %module-query (operation module name name-p)
+  (unless (stringp module) (setq module (%module-string module)))
+  (when name-p
+    (unless (stringp name) (setq name (%module-string name))))
   (let ((answer (miricl::%%javascript operation module name nil)))
     (when (eq answer +undefined+)
       (error "Missing JavaScript module ~S. Run --prepare-deps and restart." module))
     answer))
-(defun module (specifier) (%module-query 25 specifier))
+(defun module (specifier) (%module-query 25 specifier nil nil))
 (defun require-module (specifier)
   (check-type specifier string)
   (unless (available-p)
@@ -90,15 +100,15 @@ The optional constructor method initializes the instance after super(...args)."
   (check-type specifier string)
   (%bundle 10 path specifier)
   (module specifier))
-(defun exports (specifier) (%module-query 27 specifier))
+(defun exports (specifier) (%module-query 27 specifier nil nil))
 (defun %description (specifier name info)
   (when info
     (list :module specifier :name name :kind (first info)
           :signature (second info) :documentation (third info) :source (fourth info))))
 (defun describe-export (specifier name)
-  (%description specifier name (%module-query 28 specifier name)))
+  (%description specifier name (%module-query 28 specifier name t)))
 (defun module-export (specifier name)
-  (or (%module-query 29 specifier name)
+  (or (%module-query 29 specifier name t)
       (error "JavaScript module ~S has no export ~S." specifier name)))
 
 ;; For editor queries, follow data properties only. NIL starts at globalThis,
@@ -159,6 +169,7 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
                  exports describe-export members describe-path
                  javascript-error javascript-error-value javascript-unavailable define-import
                  make-weak-hash-table hash-table-weakness)))
+  (shadowing-import '%reference-info package)
   (shadowing-import symbols package)
   (export symbols package))
 (miricl::%boot-class 'value (list (find-class t)) (find-class 'built-in-class))

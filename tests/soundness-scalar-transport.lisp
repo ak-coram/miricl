@@ -17,6 +17,15 @@
   (declare (type integer value))
   value)
 
+(defun soundness-transport-range (n step seed)
+  (do ((left n (1- left)) (term 1 (+ term step)) (total seed (+ total term)))
+      ((<= left 0) (values total term :range))))
+
+(defun soundness-transport-vector (items n)
+  (declare (notinline soundness-transport-integer))
+  (do ((i 0 (1+ i)) (total 0 (+ total (aref items i))))
+      ((>= i n) (values (soundness-transport-integer total) i :vector))))
+
 (defun soundness-transport-character (text index)
   (char text index))
 

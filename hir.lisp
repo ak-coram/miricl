@@ -2789,7 +2789,8 @@ global definitions. Internal calls refer to this group's lexical definitions."
              (when (eq opcode :capture)
                (capture-identity (second attributes))
                (unless (and (hir-instruction-output object)
-                            (member (hir-value-kind (hir-instruction-output object)) '(:single :dynamic)))
+                            (eq (hir-value-kind (hir-instruction-output object))
+                                (if (%hir-binding-p (second attributes)) :single :dynamic)))
                  (compiler-input-fail "HIR capture" object "capture must produce a single value or control token"))
                (unless (and (< (first attributes) (length (hir-function-captures function)))
                             (eq (second attributes) (nth (first attributes) (hir-function-captures function))))
@@ -2873,6 +2874,22 @@ global definitions. Internal calls refer to this group's lexical definitions."
   (dolist (function (hir-unit-functions unit)) (hir-refresh-predecessors function))
   t)
 
+(defun hir-lexical-identity (value)
+  (let ((producer (hir-value-producer value)))
+    (when (%hir-instruction-p producer)
+      (case (hir-instruction-opcode producer)
+        ((:cell-new :block-enter) (first (hir-instruction-attributes producer)))
+        (:capture (second (hir-instruction-attributes producer)))))))
+
+(defun hir-binding-allocation (binding)
+  ;; Inference follows the descriptor to its defining cell even when a
+  ;; closure supplies another compatible binding for that slot.
+  (let* ((cell (hir-binding-cell binding)) (producer (and cell (hir-value-producer cell))))
+    (unless (and (%hir-instruction-p producer) (eq :cell-new (hir-instruction-opcode producer))
+                 (eq (hir-value-kind cell) :single) (eq binding (first (hir-instruction-attributes producer))))
+      (compiler-input-fail "HIR binding" binding "invalid lexical cell allocation"))
+    producer))
+
 (defun verify-hir-contents (unit)
   ;; Only VERIFY-HIR calls this kernel, after validating every record shape,
   ;; list spine, ownership field and allocation count. Keep the semantic
@@ -2893,6 +2910,15 @@ global definitions. Internal calls refer to this group's lexical definitions."
           (error "HIR value IDs must be unique, dense and owned by their function."))
         (setf (aref values (hir-value-id value)) value) (incf count))
       (unless (= count (length values)) (error "HIR value count does not match its values."))
+      ;; Bindings and blocks have disjoint record keys. Check both directions
+      ;; of the allocation map before a backend indexes locals by value ID.
+      (dolist (binding (hir-function-bindings function))
+        (when (hir-binding-cell binding)
+          (unless (eq (hir-binding-owner binding) function)
+            (compiler-input-fail "HIR binding" binding "listed in the wrong function"))
+          (setf (gethash binding index) (hir-binding-allocation binding))))
+      (dolist (slot (hir-function-captures function))
+        (when (%hir-binding-p slot) (hir-binding-allocation slot)))
       (dolist (block blocks)
         (unless (= (hir-block-id block) id)
           (compiler-input-fail "HIR block ID" block "block IDs must be dense and ordered"))
@@ -2900,6 +2926,26 @@ global definitions. Internal calls refer to this group's lexical definitions."
       (dolist (block blocks)
         (unless (hir-block-terminator block) (error "Unterminated HIR block."))
         (dolist (instruction (append (hir-block-instructions block) (list (hir-block-terminator block))))
+          (case (hir-instruction-opcode instruction)
+            (:cell-new
+             (unless (eq instruction (gethash (first (hir-instruction-attributes instruction)) index))
+               (compiler-input-fail "HIR cell" instruction "allocation does not match its binding")))
+            (:cell-write
+             (let ((binding (hir-lexical-identity (first (hir-instruction-inputs instruction)))))
+               (unless (and (%hir-binding-p binding) (hir-binding-assigned-p binding))
+                 (compiler-input-fail "HIR cell write" instruction "requires a binding marked assigned"))))
+            (:closure
+             ;; Check every forwarding hop. Mutable captures share a cell,
+             ;; immutable captures can carry the value directly. A control
+             ;; token denotes the specific landing block used by inference.
+             (loop for slot in (hir-function-captures (first (hir-instruction-attributes instruction)))
+                   for input in (hir-instruction-inputs instruction)
+                   for actual = (hir-lexical-identity input) do
+               (unless (if (%hir-binding-p slot)
+                           (and (%hir-binding-p actual) (hir-binding-captured-p actual)
+                                (eq (null (hir-binding-assigned-p actual)) (null (hir-binding-assigned-p slot))))
+                           (and (eq actual slot) (hir-target-captured-p slot)))
+                 (compiler-input-fail "HIR closure" input "incompatible capture storage")))))
           (dolist (input (if (hir-instruction-output instruction)
                             (cons (hir-instruction-output instruction) (hir-instruction-inputs instruction))
                             (hir-instruction-inputs instruction)))

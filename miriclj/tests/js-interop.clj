@@ -23,6 +23,13 @@
    (= "after" (.-label data))
    (= 2 (.-length (.-items data)) (alength (.-items data)))
    (= 3 (aget data "items" 1))
+   (let [make (fn [] #js {:label "before" "label" "after" :seen false :value nil})
+         left (make) right (make)
+         field (js/Object.getOwnPropertyDescriptor right "label")]
+     (set! (.-label left) "changed")
+     (and (not (identical? left right)) (= "after" (.-label right))
+          (.-writable field) (.-enumerable field) (.-configurable field)
+          (false? (.-seen right)) (identical? nil (.-value right))))
    (let [prototype (js/Object.defineProperty #js {} "score" #js {:value 0})
          child #js {:__proto__ prototype :score 42}
          field (js/Object.getOwnPropertyDescriptor child "score")]
@@ -77,6 +84,10 @@
           (not (inst? (.toZonedDateTimeISO next "UTC")))
           (not (inst? (js/Object.create js/Temporal.Instant.prototype)))
           (not (inst? (.echo obj #js {:epochNanoseconds 1N})))))
+   ;; A failed probe must retry on the same reference. A nested Clojure
+   ;; exception must still unwind through the live getter and callback.
+   (try (.probeInstant obj inst? (fn [] (throw (ex-info "probe exit" {})))) false
+        (catch ExceptionInfo e (= "probe exit" (ex-message e))))
    (every? (fn [n]
              (let [x (js/Temporal.Instant.fromEpochNanoseconds n)
                    y (clojure.edn/read-string (pr-str x))]

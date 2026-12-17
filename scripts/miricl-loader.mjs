@@ -6,27 +6,37 @@ const headerIs = (bytes, header) => bytes.length >= 8 && header.every((value, i)
 async function imageBytes(source) {
   if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice();
   if (source instanceof ArrayBuffer) return new Uint8Array(source.slice(0));
-  if (source instanceof Blob || source instanceof Response) return new Uint8Array(await source.arrayBuffer());
-  if (typeof source !== 'string' && !(source instanceof URL))
+  // Checking Response initializes Node's HTTP stack, even for local paths.
+  if (typeof source === 'string' || source instanceof URL) {
+    const name = String(source);
+    if (globalThis.process?.versions?.node && !/^(?:https?|data|blob):/u.test(name)) {
+      const {readFile} = await import('node:fs/promises');
+      return new Uint8Array(await readFile(name.startsWith('file:') ? new URL(name) : name));
+    }
+    source = await fetch(source);
+    if (!source.ok) throw new Error(`Cannot load image: ${source.status} ${source.statusText}`);
+  } else if (!(source instanceof Blob || source instanceof Response)) {
     throw new TypeError('Expected image bytes, a Blob, a Response, a pathname or a URL.');
-  const name = String(source);
-  if (globalThis.process?.versions?.node && !/^(?:https?|data|blob):/u.test(name)) {
-    const {readFile} = await import('node:fs/promises');
-    return new Uint8Array(await readFile(name.startsWith('file:') ? new URL(name) : name));
   }
-  const response = await fetch(source);
-  if (!response.ok) throw new Error(`Cannot load image: ${response.status} ${response.statusText}`);
-  return new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await source.arrayBuffer());
 }
 
 async function gunzip(bytes, limit, label) {
-  // Count the actual stream, not the untrusted 32-bit size in the gzip tail.
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
-    .pipeThrough(new TransformStream({transform(chunk, controller) {
-      if ((limit -= chunk.byteLength) < 0) throw new RangeError(label + ' decompression limit exceeded.');
-      controller.enqueue(chunk);
+  // Count output bytes directly to avoid Response and an untrusted gzip size.
+  const chunks = [];
+  let length = 0;
+  await new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+    .pipeTo(new WritableStream({write(chunk) {
+      if ((length += chunk.byteLength) > limit) throw new RangeError(label + ' decompression limit exceeded.');
+      chunks.push(chunk);
     }}));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const data = new Uint8Array(length);
+  let start = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, start);
+    start += chunk.byteLength;
+  }
+  return data;
 }
 
 function* customSections(bytes, section, bounds) {

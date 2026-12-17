@@ -453,32 +453,38 @@ class JavaScriptHost {
   bool(value) { return this.vm['javascript-make'](0, value ? 1 : 0, 0, 0); }
   number(value) { return this.vm['javascript-make'](1, 0, 0, value); }
 
-  data(value) {
-    const [start, length] = this.vm['javascript-data'](value);
-    // CURSOR can be unaligned, so use DataView rather than a typed array view.
-    return {view: new DataView(this.vm.memory.buffer, start, length * 4), length};
+  // CURSOR can be unaligned and memory can grow during either reservation.
+  // Refresh the view after each Wasm call and read the current scratch contents.
+  view() {
+    const buffer = this.vm.memory.buffer;
+    if (this.words?.buffer !== buffer) this.words = new DataView(buffer);
+    return this.words;
   }
 
   text(value) {
-    const {view, length} = this.data(value);
-    const chunks = [];
-    for (let start = 0; start < length; start += 4096) {
-      const codes = [];
-      for (let i = start; i < Math.min(start + 4096, length); i++) codes.push(view.getUint32(i * 4, true));
-      chunks.push(String.fromCodePoint(...codes));
+    const [start, length] = this.vm['javascript-data'](value), view = this.view();
+    let result = '';
+    for (let i = 0; i < length;) {
+      const codes = [], end = Math.min(i + 4096, length);
+      for (; i < end; i++) codes.push(view.getUint32(start + i * 4, true));
+      result += String.fromCodePoint(...codes);
     }
-    return chunks.join('');
+    return result;
   }
 
   makeData(op, sign, data) {
     if (data.length > 0x3fffffff) throw new RangeError('JavaScript conversion is too large.');
-    const start = this.vm['javascript-buffer'](data.length * 4);
-    const view = new DataView(this.vm.memory.buffer, start, data.length * 4);
-    data.forEach((code, i) => view.setUint32(i * 4, code, true));
+    const start = this.vm['javascript-buffer'](data.length * 4), view = this.view();
+    for (let i = 0; i < data.length; i++) view.setUint32(start + i * 4, data[i], true);
     return this.vm['javascript-make'](op, sign, data.length, 0);
   }
 
-  makeText(value) { return this.makeData(2, 0, Array.from(value, c => c.codePointAt(0))); }
+  makeText(value) {
+    const codes = [];
+    for (const c of value) codes.push(c.codePointAt(0));
+    return this.makeData(2, 0, codes);
+  }
+
   makeInteger(value) {
     const sign = value < 0n ? -1 : value > 0n ? 1 : 0;
     let magnitude = value < 0n ? -value : value;
@@ -488,9 +494,9 @@ class JavaScriptHost {
   }
 
   integer(value) {
-    const {view, length} = this.data(value);
+    const [start, length] = this.vm['javascript-data'](value), view = this.view();
     let result = 0n;
-    for (let i = length; i > 0; i--) result = (result << 15n) | BigInt(view.getUint32((i - 1) * 4, true));
+    for (let i = length; i > 0; i--) result = (result << 15n) | BigInt(view.getUint32(start + (i - 1) * 4, true));
     return this.vm['javascript-info'](2, value) < 0 ? -result : result;
   }
 
@@ -532,6 +538,27 @@ class JavaScriptHost {
         return /[\uD800-\uDFFF]/u.test(value) ? original ?? this.wrap(value) : this.makeText(value);
       default: return original ?? this.wrap(value);
     }
+  }
+
+  // Inspect a wrapper preserved by FROM-JS. Reuse it as the local marker
+  // for opaque intermediate results, avoiding temporary Wasm wrappers.
+  referenceInfo(original) {
+    const value = this.unwrap(original);
+    if (typeof value === 'string') return this.true;
+    if (typeof value !== 'object' || value === null) return null;
+    const temporal = globalThis.Temporal;
+    if (this.fromJS(temporal, original) !== original) return null;
+    const instant = temporal.Instant;
+    if (typeof instant !== 'function') return null;
+    const key = globalThis.Symbol.hasInstance;
+    const test = Reflect.apply(instant[key], instant, [value]);
+    // Only JS false becomes Lisp NIL. A matching prototype can be forged,
+    // so read the epoch through the current realm's getter with VALUE as THIS.
+    if (this.fromJS(test, original) === null) return null;
+    const reflect = globalThis.Reflect, prototype = instant.prototype;
+    const nanos = Reflect.apply(reflect.get, reflect, [prototype, 'epochNanoseconds', value]);
+    const converted = this.fromJS(nanos, original);
+    return typeof nanos === 'bigint' ? converted : null;
   }
 
   list(value, convert = x => this.toJS(x)) {
@@ -776,6 +803,7 @@ class JavaScriptHost {
         });
         return a;
       }
+      case 36: return this.referenceInfo(a);
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }
   }
@@ -2310,18 +2338,49 @@ const nativeOperand = new Uint8Array(256).fill(1, 69, 197);
 for (const op of [0,1,5,11,15,26,209,211]) nativeOperand[op] = 1; // No operands.
 for (const op of [2,3,4,8,12,13,16,18,32,33,34,35,208,210]) nativeOperand[op] = 2; // One word.
 
+// Read the validated interface and compact table layout once for both
+// the source scanner and the independent bounded proof reader.
+function nativeLayout(module, bytes, listed) {
+  const imports = WebAssembly.Module.imports(module), exports = WebAssembly.Module.exports(module);
+  if (listed && !exports.length) throw new Error('A native module has no export section with entries.');
+  const compact = compactNativeEntries(module, bytes, imports, exports);
+  const bounds = listed && nativeLocationBounds(bytes, imports, exports, compact);
+  return {imports, exports, compact, bounds};
+}
+
 // Check executable sites once per module, even when the image contains
 // only a factory. A private worker can hold every site of its otherwise
 // empty packet. Equal packets can have different attached workers.
-function nativeLocationBounds(module, bytes) {
-  const imports = WebAssembly.Module.imports(module), exports = WebAssembly.Module.exports(module);
-  if (!exports.length) throw new Error('A native module has no export section with entries.');
+function nativeLocationBounds(bytes, imports, exports, compact) {
   const names = imports.filter(row => row.kind === 'function').map(row => row.module === 'm' && row.name);
-  const compact = compactNativeEntries(module, bytes, imports, exports);
-  const first = names.length, named = new Map(), children = [], roots = [], sites = [], boxed = new Map();
+  const first = names.length, named = new Map(), children = [], entries = [], sites = [], boxed = new Map();
   const fail = () => { throw new Error('Invalid native source instruction or owner.'); };
   const closures = names.includes('debug-close');
   let table;
+  function skip(reader, op) {
+    if (op === 66) {
+      // A source marker only consumes an i32, never an i64.
+      while (reader.byte() >= 128) {}
+    } else if (op === 14) {
+      for (let k = reader.word() + 1; k--; ) reader.word();
+    } else if (op === 31) {
+      reader.word();
+      for (let k = reader.word(); k--; ) {
+        if (reader.byte() < 2) reader.word();
+        reader.word();
+      }
+    } else if (op === 251) {
+      const gc = reader.word();
+      if (gc === 2 || gc === 5) reader.word();
+      if ([2,5,11,14,20,21,22,23].includes(gc)) reader.word();
+      else if (![15,26,27,28,29].includes(gc)) fail();
+    } else if (op === 253) {
+      const sub = reader.word();
+      if (sub === 13) reader.take(16);
+      else if (sub === 27 || sub === 28) reader.byte();
+      else if (![14,17,80,81,171,173,174].includes(sub)) fail();
+    } else fail();
+  }
   function scan(reader, index) {
     // The Wasm engine has already validated types, stacks and instruction
     // encodings. Consume immediates of the emitter's subset only. A byte
@@ -2331,62 +2390,50 @@ function nativeLocationBounds(module, bytes) {
       const type = reader.byte();
       if (type === 99 || type === 100) reader.word();
     }
-    const refs = [];
-    let max = 0, prefix = 0, n = 0, previous, owner, immediate, child, after, reset;
-    while (reader.position < reader.bytes.length) {
-      const op = reader.byte();
-      let arg;
-      if (nativeOperand[op] === 2) arg = reader.word();
-      else if (op === 65) {
+    const body = reader.bytes, refs = [];
+    // Record instruction ordinals only for potential operands. Every
+    // instruction advances n, so any intervening instruction breaks adjacency.
+    let max = 0, prefix = 0, owner = -3, constant = -3, ref = -3, immediate = 0, child, after, reset;
+    for (let n = 0; reader.position < body.length; n++) {
+      const op = body[reader.position++], shape = nativeOperand[op];
+      if (shape === 1) continue;
+      if (op === 65) {
+        constant = n;
         let b, shift = 0;
-        arg = 0;
+        immediate = 0;
         do {
           b = reader.byte();
-          arg |= (b & 127) << shift;
+          immediate |= (b & 127) << shift;
           shift += 7;
         } while (b >= 128);
         // A fifth group already sets the sign bit of this validated i32.
-        if (shift < 32 && (b & 64)) arg |= -1 << shift;
-      } else if (op === 66) {
-        // A source marker only consumes an i32, never an i64.
-        while (reader.byte() >= 128) {}
-      } else if (op === 14) {
-        for (let k = reader.word() + 1; k--; ) reader.word();
-      } else if (op === 31) {
-        reader.word();
-        for (let k = reader.word(); k--; ) {
-          if (reader.byte() < 2) reader.word();
-          reader.word();
-        }
-      } else if (op === 251) {
-        const gc = reader.word();
-        if (gc === 2 || gc === 5) reader.word();
-        if ([2,5,11,14,20,21,22,23].includes(gc)) reader.word();
-        else if (![15,26,27,28,29].includes(gc)) fail();
-      } else if (op === 253) {
-        const sub = reader.word();
-        if (sub === 13) reader.take(16);
-        else if (sub === 27 || sub === 28) reader.byte();
-        else if (![14,17,80,81,171,173,174].includes(sub)) fail();
-      } else if (!nativeOperand[op]) fail();
-
-      if (op === 32 && arg === n) prefix++;
+        if (shift < 32 && (b & 64)) immediate |= -1 << shift;
+        continue;
+      }
+      if (!shape) {
+        skip(reader, op);
+        continue;
+      }
+      const arg = reader.word();
+      if (op === 32) {
+        if (arg === n) prefix++;
+        if (arg === 0) owner = n;
+      }
       // NATIVE-ELIDE-LOOP-VALUE-CLEARS can invalidate its clean flag
       // after a closure constructor or worker attachment. Only this
       // adjacent pair consumes its own i32 and leaves both the closure
       // and its externref owner untouched (Wasm checks the local type).
-      if (child && !reset && n === after + 2 && previous === 65 && immediate === 0 && op === 33) {
+      else if (op === 33 && child && !reset && n === after + 2 && constant === n - 1 && immediate === 0) {
         after = n;
         reset = true;
-      }
-      if (op === 210) {
+      } else if (op === 210) {
+        ref = n;
         if (arg < first || refs.length === 2) fail();
         if (closures) refs.push(arg);
-      }
-      if (op === 16 || op === 18) {
+      } else if (op === 16 || op === 18) {
         const name = names[arg];
         if (name === 'site' || name === 'debug-close') {
-          if (op !== 16 || !owner || previous !== 65 || immediate < 0) fail();
+          if (op !== 16 || owner !== n - 2 || constant !== n - 1 || immediate < 0) fail();
           if (name === 'site') max = Math.max(max, immediate);
           else {
             if (!child || n !== after + 3) fail();
@@ -2394,7 +2441,7 @@ function nativeLocationBounds(module, bytes) {
             child = null;
           }
         } else if (closures && name === 'same-entry') {
-          if (refs.length !== 1 || previous !== 210) fail();
+          if (refs.length !== 1 || ref !== n - 1) fail();
           refs.pop();
         } else if (closures && ['close','close-fixed','close-cached','close-scalar'].includes(name)) {
           if (child || refs.length !== (name === 'close-scalar' ? 2 : 1)) fail();
@@ -2402,7 +2449,7 @@ function nativeLocationBounds(module, bytes) {
           after = n;
           reset = false;
         } else if (closures && (name === 'attach-direct' || name === 'attach-direct-usage')) {
-          if (!child || child.length !== 1 || refs.length !== 1 || previous !== (name === 'attach-direct' ? 210 : 65) ||
+          if (!child || child.length !== 1 || refs.length !== 1 || (name === 'attach-direct' ? ref : constant) !== n - 1 ||
               n !== after + (name === 'attach-direct' ? 2 : 3)) fail();
           child.push(refs.pop());
           after = n;
@@ -2413,10 +2460,6 @@ function nativeLocationBounds(module, bytes) {
           boxed.set(index, arg);
         }
       }
-      owner = previous === 32 && immediate === 0;
-      previous = op;
-      immediate = arg;
-      n++;
     }
     if (child || (closures && refs.length)) fail();
     sites[index] = max;
@@ -2447,35 +2490,33 @@ function nativeLocationBounds(module, bytes) {
   }
   const single = named.has('entry');
   if (compact && !table) fail();
+  const unclaimed = new Set();
+  for (let i = first; i < sites.length; i++) if (sites[i]) unclaimed.add(i);
+  function role(packet, worker) {
+    if (sites[packet] === undefined || worker !== undefined && sites[worker] === undefined) fail();
+    const target = boxed.get(worker);
+    unclaimed.delete(packet);
+    unclaimed.delete(worker);
+    unclaimed.delete(target);
+    return [packet, worker, Math.max(sites[packet], sites[worker] || 0, sites[target] || 0)];
+  }
+  for (const item of children) item[1] = role(item[1][0], item[1][1]);
   let direct = compact?.count;
   for (let j = 0; ; j++) {
     const name = single ? 'entry' : 'entry' + j;
     const packet = compact ? j < compact.count ? table[j] : undefined : named.get(name);
     if (packet === undefined) break;
-    let worker = named.get('scalar-' + name);
-    if (compact) {
-      if (compact.descriptors[j]) worker = table[direct++];
-    } else {
+    let worker = compact?.descriptors[j] ? table[direct++] : named.get('scalar-' + name);
+    if (!compact) {
       for (let k = 0; k <= 16; k++) {
         const target = named.get('direct-' + name + '-' + k);
         if (target !== undefined) {worker = target; break;}
       }
     }
-    roots.push([packet, worker]);
+    entries.push(role(packet, worker));
     if (single) break;
   }
-  if (!roots.length) fail();
-  const unclaimed = new Set();
-  for (let i = first; i < sites.length; i++) if (sites[i]) unclaimed.add(i);
-  const role = ([packet, worker]) => {
-    if (sites[packet] === undefined || worker !== undefined && sites[worker] === undefined) fail();
-    const target = boxed.get(worker);
-    for (const body of [packet, worker, target]) unclaimed.delete(body);
-    return [packet, worker, Math.max(sites[packet], sites[worker] || 0, sites[target] || 0)];
-  };
-  for (const item of children) item[1] = role(item[1]);
-  const entries = roots.map(role);
-  if (unclaimed.size) fail();
+  if (!entries.length || unclaimed.size) fail();
   return [first, sites.length, bytes.length, (indices, maps, ids, vectors, saved) => {
     if (indices === null) {
       if (sites.some(Boolean)) throw new Error('Missing native source descriptor.');
@@ -2485,7 +2526,8 @@ function nativeLocationBounds(module, bytes) {
     const length = ids === null ? 0 : vectors.length(ids);
     if (!saved && length !== (single ? 0 : entries.length)) fail();
     const owners = new Map(), unlisted = new Set();
-    function check(id, [packet, worker, max]) {
+    function check(id, role) {
+      const [packet, worker, max] = role;
       if (!Number.isInteger(id) || id < 0 || id >= count) fail();
       const index = at(indices, id), map = maps === null ? null : at(maps, id);
       const old = owners.get(id);
@@ -2493,7 +2535,7 @@ function nativeLocationBounds(module, bytes) {
           index !== null && index !== packet || map !== null && at(map, 0) !== packet) fail();
       if ((map === null ? 0 : at(map, 3)) !== max)
         throw new Error('Invalid native source marker range at ordinal ' + id + '.');
-      owners.set(id, [packet, worker]);
+      owners.set(id, role);
     }
     for (const [id, child] of children) check(id, child);
     let next = 0;
@@ -2529,7 +2571,7 @@ function cachedNativeModule(owner, imports, code, unmarked) {
     const bytes = new Uint8Array(vm.memory.buffer, address, size).slice();
     const module = new WebAssembly.Module(bytes);
     const check = WebAssembly.Module.imports(module).some(row => row.module === 'm' && row.name === 'site')
-      ? () => nativeLocationBounds(module, bytes)[3](null) : null;
+      ? () => nativeLayout(module, bytes, true).bounds[3](null) : null;
     if (unmarked && check) check();
     const storage = vm['core-native-code']?.(null, address, size) ?? null;
     loaded = loadNativeInstance(module, bytes, vm, imports);
@@ -2559,7 +2601,7 @@ function bindNativeLocations(owner, imports) {
       // for byte before the runtime can attach any of its maps.
       const [address, size] = vm['native-code-bytes'](code);
       const bytes = new Uint8Array(vm.memory.buffer, address, size);
-      const bounds = nativeLocationBounds(new WebAssembly.Module(bytes), bytes);
+      const {bounds} = nativeLayout(new WebAssembly.Module(bytes), bytes, true);
       bounds[3](vectors.read(info, 0), vectors.read(info, 1), ids, vectors, false);
       return null;
     } catch (error) {
@@ -2964,11 +3006,8 @@ function exposeNativeEntries(bytes, indices, aliases) {
   throw new Error("A saved native module has no export section.");
 }
 
-function loadNativeInstance(module, bytes, vm, imports, requested) {
-  // Read exact names from the validated module once. The proof reader
-  // still accounts for every name byte against its existing work limit.
-  const descriptors = WebAssembly.Module.imports(module), exports = WebAssembly.Module.exports(module);
-  const compact = compactNativeEntries(module, bytes, descriptors, exports);
+function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
+  const {imports: descriptors, exports, compact, bounds} = nativeLayout(module, bytes, listed);
   const proofs = nativeDirectProofs(bytes, compact, descriptors, exports, requested);
   const known = projectionAuthorities.get(vm);
   const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
@@ -3002,11 +3041,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested) {
     packets.set(entry(packet), {worker:entry(target), mask});
   const entries = bindCompactNativeEntries(compact, instance, vm, requested ? null : proofs);
   const bindings = requested && new Map([...requested].map(index => [index, entry(index)]));
-  return {instance, entries, proofs, bindings};
-}
-
-function coreNativeEntries(vm, bytes, requested, imports) {
-  return loadNativeInstance(new WebAssembly.Module(bytes), bytes, vm, imports, requested).bindings;
+  return {instance, entries, proofs, bindings, bounds};
 }
 
 function restoreCore(vm, imageBytes, runtimeImports, tables) {
@@ -3015,6 +3050,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   const hashTableType = vm["core-hash-table-type"]?.value;
   const scanType = vm["core-strong-hash-scan-type"]?.value;
   const {roots: rootLayout, types} = coreLayout(vm), wire = new CoreReader(imageBytes);
+  const pairs = types[vm['core-cons-type'].value], makePair = vm['native-cons'];
   const [functionIndexType, functionSlotsType, functionPagesType, ...functionRoots] =
     vm["core-function-binding-layout"]();
   const type = vm["core-object-type"];
@@ -3057,6 +3093,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       slots, width, immutable, mutable, references,
       typedStorage: layout.type === indexType || layout.type === functionIndexType || isPages(layout.type),
       rowWidth: !layout.array && /^IR+$/.test(signature) ? signature.length : 0,
+      directPair: layout === pairs && signature === 'IRR' && mask !== 0 && !(mask & 1),
       values: Array.from(signature, field => wide(field) ? 0n : 0),
       mutableData: mutable.some(slot => mask & 1 << slot), needsSet: mutable.length > 0};
   }
@@ -3141,7 +3178,9 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     const start = offsets[id] = reserveWords(layout.rowWidth);
     for (const slot of layout.slots)
       words[start + slot] = fieldWord(coreColumn(layout.columns, slot, open), layout, slot);
-    objects[id] = layout.create();
+    // Null reserves a mutable identity. Undefined still marks unfinished
+    // immutable dependencies. Keep saved hashes and all-default rows eager.
+    objects[id] = layout.directPair ? null : layout.create();
   }
   const nativeBytes = new Map(), nativeBytesType = vm['core-native-bytes-type'].value;
   const listingBounds = new Map(), locationOwners = [];
@@ -3425,11 +3464,10 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       if (!bytes) throw new Error('Invalid native code reference in Miricl image.');
       if (module.size !== undefined && bytes.length !== module.size)
         throw new Error('Invalid native code size in Miricl image.');
-      if (module.debug) {
-        const executable = new WebAssembly.Module(bytes);
-        listingBounds.set(objects[code >>> 1], nativeLocationBounds(executable, bytes));
-        modules.set(code, loadNativeInstance(executable, bytes, vm, runtimeImports, module.entries).bindings);
-      } else modules.set(code, coreNativeEntries(vm, bytes, module.entries, runtimeImports));
+      const {bindings, bounds} = loadNativeInstance(new WebAssembly.Module(bytes), bytes, vm, runtimeImports,
+        module.entries, module.debug);
+      if (bounds) listingBounds.set(objects[code >>> 1], bounds);
+      modules.set(code, bindings);
     } else {
       const entries = new Map();
       for (const name of ['core-compiler-functions', 'core-frontend-functions']) {
@@ -3454,7 +3492,8 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
         if (incoming[index] < 254) incoming[index]++;
         else if (isSlots(layouts[layoutIds[index]].type)) overflow.set(index, (overflow.get(index) ?? 254) + 1);
       }
-      return value;
+      // Earlier references, including self references, need a shared shell.
+      return value ?? (objects[index] = pairs.create());
     }
     if (kind === 'i' || kind === 'I') return coreUnsigned(word);
     if (kind === 'e') {
@@ -3495,7 +3534,9 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       stack.pop();
     }
   }
-  for (let index = 1; index <= objectCount; index++) {
+  // Fresh children have larger IDs. Fill them first so ordinary pairs
+  // can be constructed once with the same nullable eq casts as CORE-SET.
+  for (let index = objectCount; index; index--) {
     const layout = layouts[layoutIds[index]], object = objects[index];
     if (layout.array) {
       if (coreReference(layout.signature)) {
@@ -3507,8 +3548,12 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       if (layout.rowWidth) {
         const pos = offsets[index];
         const scalar = coreUnsigned(words[pos]);
-        if (layout.rowWidth === 3) layout.set(object, scalar, decodeField("R", words[pos + 1]), decodeField("R", words[pos + 2]));
-        else {
+        if (layout.rowWidth === 3) {
+          const car = decodeField("R", words[pos + 1]), cdr = decodeField("R", words[pos + 2]);
+          // Either edge may have requested this row's identity.
+          if (objects[index] === null) objects[index] = makePair(car, cdr);
+          else layout.set(objects[index], scalar, car, cdr);
+        } else {
           args.length = layout.rowWidth;
           args[0] = scalar;
           for (let j = 1; j < layout.rowWidth; j++) args[j] = decodeField("R", words[pos + j]);
@@ -3740,7 +3785,6 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     }
     let markers, keyword;
     function definition(attributes) {
-      const pairs = types[vm['core-cons-type'].value];
       function pair(item) {
         require(type(item) === pairs.type, 'Invalid definition metadata.');
         return pairs.read(item);

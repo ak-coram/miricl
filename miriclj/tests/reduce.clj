@@ -7,13 +7,29 @@
     (if s (recur (next s) (conj result (first s))) result)))
 
 ;; Replay from the current position, including a shared, already visited tail.
-(let [window (subvec [0 1 2 3 4] 1 4)]
+(let [window (subvec [0 1 2 3 4] 1 4)
+      m (array-map :a 1 :b nil :c false :d 4)]
+  (doseq [xs [(keys m) (vals m)]]
+    (assert (and (not (counted? xs)) (not (chunked-seq? xs)))))
   (doseq [xs [(range 11 -7 -3) (range -7 11 3) (seq window) (rseq window)
+              (keys m) (vals m)
               (seq "ab🌱c") (seq {:a 1 :b 2 :c 3}) (seq (int-array [3 4 5]))]]
-    (let [tail (next xs) expected (seq-items tail)]
+    (let [alias (with-meta xs {:alias true})
+          tail (next alias) expected (seq-items tail)]
+      (assert (= {:alias true} (meta alias)))
+      (assert (nil? (meta tail)))
+      (assert (identical? tail (rest xs)))
       (assert (= expected (reduce conj [] (with-meta tail {:view true}))))
       (assert (= expected (reduce conj [] tail)))
       (assert (identical? tail (next xs))))))
+
+;; CONJ preserves a nonempty tail, even when its first item is nil.
+(let [tail (with-meta (list nil false) {:tail true})
+      xs (with-meta (conj tail :head) {:head true})
+      single (conj (empty tail) nil)]
+  (assert (= {:tail true} (meta (rest xs)) (meta (next xs))))
+  (assert (= [:head nil false] (reduce conj [] (lazy-seq xs))))
+  (assert (and (nil? (next single)) (= '() (rest single)))))
 
 (let [xs (range -9223372036854775808 9223372036854775807 9223372036854775807)
       seen (atom []) stop (reduced :done)]
@@ -22,6 +38,23 @@
                                      (when (= x -1) (reduced stop))) nil xs)))
   (assert (= [-9223372036854775808 -1] @seen))
   (assert (= [-9223372036854775808 -1 9223372036854775806] (reduce conj [] xs))))
+
+(let [xs (range 7 -8 -3) plus +]
+  (with-redefs [clojure.core/+ -]
+    (assert (= 5 (reduce plus xs)))
+    (assert (= 9 (reduce #'clojure.core/+ xs))))
+  (assert (= 12 (reduce +' 14 (next xs))))
+  (assert (= 16 (reduce -' 14 (next xs)))))
+
+;; The two orders have the same sum, but only one crosses the Long limit.
+(let [hi 9223372036854775807 forward (range -1 2) back (range 1 -2 -1)]
+  (assert (= "9223372036854775807N" (pr-str (reduce +' hi back)) (pr-str (reduce -' hi forward))))
+  (assert (= "9223372036854775807" (pr-str (reduce + hi forward)) (pr-str (reduce - hi back)))))
+
+;; Cross a vector block before overflowing. Cancellation must retain BigInt
+;; in either direction, including when subtraction resumes on the wide term.
+(let [xs (vec (concat (range 32) [9223372036854775807 -9223372036854775807] (range -31 1)))]
+  (assert (= "7N" (pr-str (reduce +' 7 xs)) (pr-str (reduce -' 7 (rseq xs))))))
 
 (let [editing (loop [i 0 m (transient {})]
                 (if (= i 40) m (recur (inc i) (assoc! m i (- i)))))
@@ -45,7 +78,16 @@
                           (if (= x 2) (reduced stop) acc))
                         nil s)))
       (assert (= prefix @seen))))
-  (assert (= (seq-items (range 31 66)) (reduce conj [] window))))
+  (assert (= (seq-items (range 31 66)) (reduce conj [] window)))
+  (assert (= window (reduce-kv (fn [items i x]
+                                 (assert (= i (count items)))
+                                 (conj items x)) [] window)))
+  ;; Revisit the first block after crossing into another during reduction.
+  (let [xs (rseq window)]
+    (assert (= (range 65 30 -1)
+               (reduce (fn [items x]
+                         (when (= x 63) (assert (= 65 (first xs))))
+                         (conj items x)) [] xs)))))
 
 (let [original (with-meta [1] {:original true})
       equal-key '(1)
@@ -73,18 +115,18 @@
                        nil view)))
   (assert (= [[0 true] [1 false] [2 true] [3 :stop]] @seen)))
 
-(let [stop (reduced :done)
-      inputs [nil false :stop :unused]
-      seen (atom [])]
+(let [stop (reduced :done)]
   (assert (identical? stop (reduce 17 stop [])))
   (assert (identical? stop (reduce 17 stop nil)))
   (assert (identical? stop (reduce 17 [stop])))
   (assert (identical? stop (reduce (fn [] stop) [])))
   (assert (= [:init :only] (reduce vector :init [:only])))
-  (assert (identical? stop
-            (reduce (fn [a x] (swap! seen conj [a x])
-                      (if (= x :stop) (reduced stop) x)) :init inputs)))
-  (assert (= [[:init nil] [nil false] [false :stop]] @seen)))
+  (doseq [inputs [[nil false :stop :unused] (vals (array-map :a nil :b false :c :stop :d :unused))]]
+    (let [seen (atom [])]
+      (assert (identical? stop
+                (reduce (fn [a x] (swap! seen conj [a x])
+                          (if (= x :stop) (reduced stop) x)) :init inputs)))
+      (assert (= [[:init nil] [nil false] [false :stop]] @seen)))))
 
 (let [seen (atom [])
       walk (fn [acc x] (swap! seen conj x)
@@ -136,6 +178,15 @@
       (aset a 0 7)
       (assert (= 7 (first coll))))))
 
+;; A saved position in a vector view still reads its live array.
+(let [a (object-array [0 1 2 3 4])
+      xs (rseq (subvec (vec a) 1 4)) tail (next xs)]
+  (assert (= 2 (first tail)))
+  (assert (= [3 42 1] (reduce (fn [items x]
+                                 (when (= x 3) (aset a 2 42))
+                                 (conj items x)) [] xs)))
+  (assert (= 42 (first tail))))
+
 (let [calls (atom 0)
       xs (cons 4 (lazy-seq (swap! calls inc) '(8)))
       tail (rest xs)]
@@ -145,6 +196,19 @@
   (assert (= 8 (first tail)))
   (assert (= 12 (reduce + 0 xs)))
   (assert (= 1 @calls)))
+
+;; Stop on the last item of the first chunk. Only a full replay should
+;; realize its pending tail, even when the reduced payload is itself reduced.
+(let [inputs (range 65) mapped (atom 0) stop (reduced :done)
+      xs (map (fn [x] (swap! mapped inc) x) inputs)]
+  (assert (zero? (first xs)))
+  (let [n @mapped]
+    (assert (< n (count inputs)))
+    (assert (identical? stop
+              (reduce (fn [_ x] (when (= (inc x) n) (reduced stop))) nil xs)))
+    (assert (= n @mapped)))
+  (assert (= inputs (reduce conj [] xs)))
+  (assert (= (count inputs) @mapped)))
 
 ;; The lazy tail can succeed before its Seqable conversion fails. Retry
 ;; the projection, share the successful result, and keep the raw tail live.

@@ -56,6 +56,16 @@
   (assert (eq js:+undefined+ (js:from-js (js:module-export "clock" "value"))))
   (assert (handler-case (progn (js:module-export "clock" "missing") nil) (error () t)))
   (assert (handler-case (progn (js:exports 5) nil) (type-error () t)))
+  (assert (handler-case (progn (js:describe-export "clock" nil) nil) (type-error () t)))
+  ;; A supplied NIL still needs a name. Correct the module first, retrying
+  ;; its invalid replacement before moving on to the export.
+  (let ((replacements (list 42 "clock" "default")) (seen nil))
+    (handler-bind ((type-error (lambda (condition)
+                                 (assert replacements)
+                                 (push (type-error-datum condition) seen)
+                                 (store-value (pop replacements) condition))))
+      (assert (js:strict-equal (js:module-export 11 nil) "initial")))
+    (assert (equal (reverse seen) '(11 42 nil))))
   (assert (js:from-js (js:call (js:module-export "clock" "detached"))))
   (let ((position (js:new (js:module-export "clock" "Position") 19)))
     (assert (= 19 (js:from-js (js:property position "value")))))

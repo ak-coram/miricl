@@ -12,7 +12,7 @@
          (descriptors (svref payload 1)) (count (length descriptors))
          (functions (make-array count)) (values (make-array count))
          (blocks (make-array count)) (captures (make-array count))
-         (closures nil) (instructions nil))
+         (closures nil) (instructions nil) (captured nil))
     ;; Reserve canonical identities before connecting code and capture edges.
     (dotimes (fi count)
       (let* ((d (svref descriptors fi))
@@ -170,7 +170,16 @@
         (let ((f (svref functions fi)))
           (setf (hir-function-captures f) (coerce (svref captures fi) 'list))
           (dolist (id (hir-function-captures f))
-            (cond ((%hir-binding-p id) (setf (hir-binding-captured-p id) t))
+            (cond ((%hir-binding-p id)
+                   ;; Resolve each slot to its allocation before selecting
+                   ;; storage. A visible frame at any hop keeps the cell.
+                   (unless (hir-binding-captured-p id)
+                     (setf (hir-binding-captured-p id) t
+                           (hir-binding-assigned-p id)
+                           (>= (hir-function-debug-level (hir-binding-owner id)) 2))
+                     (setq captured t))
+                   (when (>= (hir-function-debug-level f) 2)
+                     (setf (hir-binding-assigned-p id) t)))
                   ((%hir-target-p id) (setf (hir-target-captured-p id) t))
                   (t (hir-code-error fi "function has no lexical capture source"))))))
       (dolist (entry instructions)
@@ -189,23 +198,17 @@
       (dolist (function (hir-unit-functions unit)) (hir-refresh-predecessors function))
       ;; These are admission checks for the untrusted stored program, not
       ;; integrity checks on the reconstruction algorithm.
-      (verify-hir-code-operands unit)
+      (verify-hir-code-operands unit captured)
       (verify-hir-code-dominance unit)
       (optimize-hir-checked unit)
       unit)))
 
-(defun verify-hir-code-operands (unit)
+(defun verify-hir-code-operands (unit &optional reconstruct-captures)
   ;; A wire-level register is not a proof of an internal representation. The
   ;; native ABI uses unchecked context/cell accesses, unlike the guarded VM.
   (declare (optimize (safety 3)))
   (let ((parents (make-hash-table :test 'eq)))
-   (labels ((identity-of (value)
-             (let ((producer (hir-value-producer value)))
-               (when (%hir-instruction-p producer)
-                 (case (hir-instruction-opcode producer)
-                   ((:cell-new :block-enter) (first (hir-instruction-attributes producer)))
-                   (:capture (second (hir-instruction-attributes producer)))))))
-           (context-p (value)
+   (labels ((context-p (value)
              (or (eq value (hir-function-environment (hir-value-owner value)))
                  (let ((producer (hir-value-producer value)))
                    (and (%hir-instruction-p producer)
@@ -235,6 +238,12 @@
         (dolist (instruction (append (hir-block-instructions block) (list (hir-block-terminator block))))
           (let ((opcode (hir-instruction-opcode instruction)) (inputs (hir-instruction-inputs instruction)))
             (loop for input in inputs for index from 0 do
+              ;; Only the private reconstruction pass infers storage. A
+              ;; read or the resolved closure edge keeps the cell private.
+              ;; Any other use, including a write or raw alias, vetoes it.
+              (when (and reconstruct-captures (not (member opcode '(:cell-read :closure))))
+                (let ((id (hir-lexical-identity input)))
+                  (when (%hir-binding-p id) (setf (hir-binding-assigned-p id) t))))
               (when (and (context-p input)
                          (not (and (zerop index)
                            (member opcode '(:dynamic-bind :environment-restore :global-read :global-write :block-enter
@@ -244,13 +253,17 @@
                                   :call :control-call :restart-signal :multiple-value-call :block-return :throw))
               (unless (context-p (first inputs)) (hir-code-error opcode "operand is not a dynamic environment")))
             (when (member opcode '(:cell-read :cell-write))
-              (unless (%hir-binding-p (identity-of (first inputs)))
+              (unless (%hir-binding-p (hir-lexical-identity (first inputs)))
                 (hir-code-error opcode "operand is not a lexical cell")))
             (when (eq opcode :block-return)
-              (unless (%hir-target-p (identity-of (second inputs)))
+              (unless (%hir-target-p (hir-lexical-identity (second inputs)))
                 (hir-code-error opcode "operand is not a lexical control target"))
               (when (third inputs) (group (third inputs))))
             (case opcode
+              ((:cell-new :cell-write)
+               (let ((value (if (eq opcode :cell-new) (first inputs) (second inputs))))
+                 (unless (eq (hir-value-kind value) :single)
+                   (hir-code-error (hir-value-id value) "lexical cell requires a single value"))))
               (:function-reference
                (compiler-function-name (first (hir-instruction-attributes instruction)) "HIR function name"))
               (:block-enter

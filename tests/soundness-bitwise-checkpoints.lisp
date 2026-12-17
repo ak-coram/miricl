@@ -1,6 +1,7 @@
 ;; Queue immediately before the bitwise observation. The control confirms
 ;; argument setup/return alone does not service the interrupt.
 (loop for (expression expected) in '((x 6) ((logand x y) 4) ((logior x y) 7)
+                                      ((logbitp y x) nil) ((if (logtest x y) t nil) t)
                                       ((logxor x y) 3) ((logxor x 0) 6)
                                       ((progn (logior x y) :done) :done)
                                       ((logand source 255) 6))

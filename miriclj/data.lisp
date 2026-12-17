@@ -290,20 +290,23 @@
                  (simple-vector-p root) (<= (if (= shift 5) 1 2) (length root) 32)
                  (= (length root) (1+ (ash (- size 33) (- shift)))))
       (raise-clj :bounds "Invalid vector tree size, height or block layout"))
-    shift))
+    ;; Return the same checked references so a traversal can retain them.
+    (values shift root tail)))
+
+(defun vector-branch (node shift index)
+  (loop for bits downfrom shift above 0 by 5
+        for i = (logand 31 (ash index (- bits))) do
+    (unless (and (simple-vector-p node) (< i (length node)) (<= (length node) 32))
+      (raise-clj :bounds "Invalid vector branch at index ~D" index))
+    (setf node (svref node i)))
+  (unless (and (simple-vector-p node) (= 32 (length node)))
+    (raise-clj :bounds "Invalid vector block at index ~D" index))
+  node)
 
 (defun vector-block (tree index)
-  (let ((shift (checked-vector-shift tree)) (tail (vector-tree-tail tree)))
+  (multiple-value-bind (shift root tail) (checked-vector-shift tree)
     (if (>= index (- (vector-tree-size tree) (length tail))) tail
-        (let ((node (vector-tree-root tree)))
-          (loop for bits downfrom shift above 0 by 5
-                for i = (logand 31 (ash index (- bits))) do
-            (unless (and (simple-vector-p node) (< i (length node)) (<= (length node) 32))
-              (raise-clj :bounds "Invalid vector branch at index ~D" index))
-            (setf node (svref node i)))
-          (unless (and (simple-vector-p node) (= 32 (length node)))
-            (raise-clj :bounds "Invalid vector block at index ~D" index))
-          node))))
+        (vector-branch root shift index))))
 
 (defun vector-item (storage index)
   (if (simple-vector-p storage) (svref storage index)
@@ -373,7 +376,7 @@
   (%collection :seq
                (lambda (request)
                  (ecase request
-                   ((:reducer :count) nil)
+                   ((:reducer :count :chunked :chunk) nil)
                    (:first head)
                    (:rest tail)
                    (:next (seq-value tail))))))
@@ -385,7 +388,7 @@
     (%collection :seq
                  (lambda (request)
                    (ecase request
-                     (:reducer nil)
+                     ((:reducer :chunked :chunk) nil)
                      (:count remaining)
                      (:first (funcall first-function))
                      ((:rest :next)
@@ -395,31 +398,124 @@
                         (setf next (funcall next-function) next-function nil))
                       (if (eq request :next) (seq-value next) next)))))))
 
-(defmacro sequence-position (remaining head successor &optional index stride)
+;; Range positions carry their actual integer value and a shared stride.
+;; Vector positions carry an absolute index and a shared descriptor.
+(defstruct (sequence-vector (:constructor sequence-vector (step storage chunked)))
+  step storage chunked leaf)
+
+;; A concrete position owns one successor slot and an immutable (index . count).
+;; The source is shared across all positions and their metadata aliases.
+(defmacro position-tail (state) `(car ,state))
+(defmacro position-index (state) `(caadr ,state))
+(defmacro position-count (state) `(cdadr ,state))
+(defmacro position-source (state) `(cddr ,state))
+
+(defun indexed-position (i n source cursor)
+  (let ((storage (cons :pending (cons (cons i n) source))))
+    ;; Reuse the current wrapper's shape on scalar steps, but never
+    ;; carry its metadata or a link back to its prefix into the tail.
+    (if cursor
+        (let ((result (copy-collection cursor)))
+          (setf (collection-storage result) storage (collection-meta result) nil)
+          result)
+        (%collection :seq storage))))
+
+(defun indexed-stride (source) (if (integerp source) source (sequence-vector-step source)))
+
+(defun indexed-item (i source)
+  ;; Only persistent trees permit caching a checked leaf. A flat array
+  ;; can change between successive reads of the same position.
+  (let ((storage (sequence-vector-storage source)))
+    (if (simple-vector-p storage)
+        (svref storage i)
+        (let ((key (ash i -5)) (leaf (sequence-vector-leaf source)))
+          (unless (and leaf (eql key (car leaf)))
+            (setf leaf (cons key (vector-block storage i))
+                  (sequence-vector-leaf source) leaf))
+          (svref (cdr leaf) (logand i 31))))))
+
+(defun indexed-tail (state cursor)
+  (let* ((n (position-count state)) (source (position-source state))
+         (tail (when (> n 1)
+                 (indexed-position (+ (position-index state) (indexed-stride source)) (1- n) source cursor))))
+    ;; A nested traversal may have published the successor during allocation.
+    (when (eq (position-tail state) :pending)
+      (setf (position-tail state) tail))
+    (position-tail state)))
+
+;; CURSOR names the current lexical binding. Give ordinary cursors their
+;; own direct call and avoid calling a worker for a cached tail or range head.
+(defmacro cursor-read (request cursor &optional (storage `(collection-storage ,cursor)))
+  (let ((state (gensym)) (source (gensym)) (i (gensym)) (tail (gensym)))
+    `(let ((,state ,storage))
+       (if (consp ,state)
+           ,(ecase request
+              (:first
+               `(let ((,source (position-source ,state)) (,i (position-index ,state)))
+                  (if (integerp ,source) ,i (indexed-item ,i ,source))))
+              ((:rest :next)
+               `(let ((,tail (position-tail ,state)))
+                  (if (eq ,tail :pending) (indexed-tail ,state ,cursor) ,tail))))
+           (funcall ,state ,request)))))
+
+(defun cursor-count (state)
+  (if (consp state) (position-count state) (and (functionp state) (funcall state :count))))
+
+(defun cursor-chunked (state)
+  (if (consp state)
+      (let ((source (position-source state))) (or (integerp source) (sequence-vector-chunked source)))
+      (funcall state :chunked)))
+
+(defun cursor-chunk (state)
+  ;; Only forward full vectors and counted ranges provide indexed chunks.
+  ;; A vector suffix ends at its original block boundary.
+  (if (consp state)
+      (when (cursor-chunked state)
+        (let* ((source (position-source state)) (i (position-index state)) (n (position-count state))
+               (vectorp (not (integerp source))) (storage (and vectorp (sequence-vector-storage source)))
+               (treep (and vectorp (not (simple-vector-p storage))))
+               (offset (if vectorp (logand i 31) 0))
+               (width (min n (- 32 offset))))
+          (values (cond (treep (vector-block storage i)) (vectorp storage) (t source))
+                  (if treep offset i) width
+                  (when (> n width)
+                    (indexed-position (+ i (* width (indexed-stride source))) (- n width) source nil)))))
+      (funcall state :chunk)))
+
+(defmacro advance-reduction (acc next &optional block)
+  ;; ACC is a local. Only a step result can stop a reduction. Return one
+  ;; value so even a block reducer leaves its raw tail unobserved on exit.
+  `(progn
+     (setf ,acc ,next)
+     (when (clj-reduced-p ,acc) (return-from ,block (clj-reduced-value ,acc)))))
+
+(defmacro sequence-position (remaining head successor &optional index stride (iterations remaining))
   ;; The head and successor share a source position. Keep a live head and
   ;; cache the successor only after it returns. SUCCESSOR must produce a
   ;; concrete nonempty cursor or NIL, so REST and NEXT agree. REMAINING is
-  ;; a count bound at construction, or NIL. Use SEQUENCE-NODE for raw tails
+  ;; the public count or NIL. ITERATIONS can bound indexed reduction even
+  ;; for an uncounted cursor. Use SEQUENCE-NODE for raw tails
   ;; or when realizing the tail should release inputs captured by its thunk.
-  ;; A counted, indexed source can replay HEAD at each position without
+  ;; An indexed source can replay HEAD at each position without
   ;; forcing the shared tail. Read each item only after the previous
   ;; callback returns, since the source may be a live array.
   (let ((request (gensym)) (tail (gensym))
-        (advance (gensym)) (acc (gensym)) (start (gensym)))
+        (step (gensym)) (acc (gensym)) (start (gensym)) (left (gensym)))
     `(%collection :seq
                   (let ((,tail :pending))
                     (lambda (,request)
                       (ecase ,request
                         (:first ,head)
                         (:count ,remaining)
+                        ((:chunked :chunk) nil)
                         (:reducer
                          ,(when index
-                            `(lambda (,advance ,acc)
+                            `(lambda (,step ,acc)
                                (let ((,start ,index))
-                                 (loop repeat ,remaining
+                                 (loop for ,left downfrom ,iterations above 0
                                        for ,index = ,start then (+ ,index ,stride)
-                                       do (setf ,acc (funcall ,advance ,acc ,head)))
-                                 ,acc))))
+                                       do (advance-reduction ,acc (funcall ,step ,acc ,head))
+                                       finally (return ,acc))))))
                         ((:rest :next)
                          (when (eq ,tail :pending)
                            (setf ,tail ,successor))
@@ -458,22 +554,23 @@
           (deferred-sequence-thunk state) nil))
   (deferred-sequence-value state))
 
-(defmacro with-seq-storage ((value state) concrete fallback)
-  ;; Unwrap lazy seqs in the caller's local VALUE. A concrete cursor can
-  ;; answer directly using the storage we just inspected. Other values
-  ;; still go through the ordinary conversion, including user Seqable.
-  `(loop while (kindp ,value :seq) do
-         (let ((,state (collection-storage ,value)))
-           ;; Concrete cursors are closures. Skip the structure test for them.
-           (when (or (functionp ,state) (not (deferred-sequence-p ,state)))
-             (return ,concrete))
-           (setf ,value (realize-deferred-sequence ,state)))
-         finally (return ,fallback)))
+(defmacro with-seq-storage ((value state) concrete on-list fallback)
+  ;; Unwrap lazy seqs in the caller's local VALUE. Project concrete cursors
+  ;; and lists directly, even when obtained from a lazy wrapper.
+  (let ((kind (gensym)))
+    `(loop for ,kind = (and (collection-p ,value) (collection-kind ,value))
+           while (eq ,kind :seq) do
+           (let ((,state (collection-storage ,value)))
+             (when (or (consp ,state) (functionp ,state) (not (deferred-sequence-p ,state)))
+               (return ,concrete))
+             (setf ,value (realize-deferred-sequence ,state)))
+           finally (return (if (eq ,kind :list)
+                               (let ((,state (collection-storage ,value))) ,on-list)
+                               ,fallback)))))
 
 (defun seq-from-collection (value)
   (setf value (array-elements value))
   (cond ((null value) nil)
-        ((kindp value :list) (when (collection-storage value) value))
         ((and (kindp value :map) (simple-vector-p (collection-storage value)))
          (array-map-seq (collection-storage value) 0))
         ((kindp value :vector) (vector-sequence value nil))
@@ -489,28 +586,32 @@
         (t (raise-clj :type "Expected a seqable value"))))
 
 (defun seq-value (value)
-  (with-seq-storage (value state) value (seq-from-collection value)))
+  (with-seq-storage (value state) value (and state value) (seq-from-collection value)))
+
+(defun list-storage-first (data)
+  (if (listp data) (car data) (list-link-head data)))
+
+(defun list-storage-next (data)
+  ;; LIST-LINK retains CONJ's normalized tail, so both representations
+  ;; yield NIL or an already nonempty list for REST and NEXT.
+  (if (listp data)
+      (let ((tail (cdr data))) (when tail (%collection :list tail)))
+      (list-link-tail data)))
 
 (defun seq-first (seq)
   (cond ((null seq) nil)
-        ((kindp seq :list)
-         (let ((data (collection-storage seq))) (if (list-link-p data) (list-link-head data) (car data))))
-        (t (funcall (collection-storage seq) :first))))
-
-(defun list-tail (seq)
-  (let ((data (collection-storage seq)))
-    (if (list-link-p data) (list-link-tail data)
-        (when (cdr data) (%collection :list (cdr data))))))
+        ((kindp seq :list) (list-storage-first (collection-storage seq)))
+        (t (cursor-read :first seq))))
 
 (defun seq-tail (seq)
   (cond ((null seq) nil)
-        ((kindp seq :list) (list-tail seq))
-        (t (funcall (collection-storage seq) :rest))))
+        ((kindp seq :list) (list-storage-next (collection-storage seq)))
+        (t (cursor-read :rest seq))))
 
 (defun seq-next (seq)
   (cond ((null seq) nil)
-        ((kindp seq :list) (seq-value (list-tail seq)))
-        (t (funcall (collection-storage seq) :next))))
+        ((kindp seq :list) (list-storage-next (collection-storage seq)))
+        (t (cursor-read :next seq))))
 
 (defun flat-list-items (value)
   ;; A nonempty list backed by conses can be read directly. CONJ's
@@ -534,7 +635,7 @@
          (let ((data (collection-storage value))) (if (list-link-p data) (list-link-count data) (length data))))
         ((kindp value :seq)
          (loop for s = (seq-value value) then (seq-next s) while s
-               for remaining = (and (kindp s :seq) (funcall (collection-storage s) :count))
+               for remaining = (and (kindp s :seq) (cursor-count (collection-storage s)))
                for before from 0 when remaining return (+ before remaining) count t))
         ((subvector-p value) (- (subvector-end value) (subvector-start value)))
         ((clj-transient-p value) (transient-count value))
@@ -709,12 +810,30 @@
 (defun object-equivalent-p (left right)
   (or (eq left right) (value-equal left right)))
 
+(defun same-name-p (left right)
+  (and (eq (named-value-kind left) (named-value-kind right))
+       (eql (named-value-separator left) (named-value-separator right))
+       (string= (named-value-text left) (named-value-text right))))
+
 (defun array-map-index (pairs key &optional (end (length pairs)) object-comparison)
-  ;; PersistentArrayMap looks up numeric keys by numeric equality. Its
-  ;; constructors and transient implementation also accept object identity.
-  (loop for i from 0 below end by 2
-        for existing = (aref pairs i)
-        when (or (and object-comparison (eq key existing)) (value-equal key existing)) return i))
+  ;; Dispatch once per search. Symbols and noncanonical keywords still
+  ;; compare by kind, namespace boundary and text. Long and BigInt share
+  ;; one numeric domain. Keep identity-sensitive NaNs on the general path.
+  (cond ((clj-nil-p key)
+         (loop for i from 0 below end by 2 when (clj-nil-p (svref pairs i)) return i))
+        ((clj-integer-p key)
+         (let ((n (integer-magnitude key)))
+           (loop for i from 0 below end by 2 for old = (svref pairs i)
+                 when (cond ((integerp old) (eql n old))
+                            ((clj-bigint-p old) (eql n (clj-bigint-integer old)))
+                            ;; A restored ratio can have unreduced components.
+                            ((typep old 'ratio) (value-equal key old)))
+                   return i)))
+        ((named-value-p key)
+         (loop for i from 0 below end by 2 for old = (svref pairs i)
+               when (or (eq key old) (and (named-value-p old) (same-name-p key old))) return i))
+        (t (loop for i from 0 below end by 2 for old = (svref pairs i)
+                 when (or (and object-comparison (eq key old)) (value-equal key old)) return i))))
 
 (defun stored-map-lookup (storage key)
   (multiple-value-bind (val found original) (fset2:lookup storage (storage-object key))
@@ -729,16 +848,18 @@
          (let ((*tree-comparator* (ordered-collection-comparator ,collection))) (operate))
          (operate))))
 
+(defun map-lookup (value key)
+  (let ((storage (collection-storage value)))
+    (if (simple-vector-p storage)
+        (let ((index (array-map-index storage key)))
+          (if index (values (svref storage (1+ index)) t (svref storage index))
+              (values nil nil nil)))
+        (with-tree-order value (stored-map-lookup storage key)))))
+
 (defun value-lookup (value key)
   (setf value (array-elements value))
   (cond ((clj-transient-p value) (transient-lookup value key))
-        ((kindp value :map)
-         (let ((storage (collection-storage value)))
-           (if (simple-vector-p storage)
-               (let ((index (array-map-index storage key)))
-                 (if index (values (aref storage (1+ index)) t (aref storage index))
-                     (values nil nil nil)))
-               (with-tree-order value (stored-map-lookup storage key)))))
+        ((kindp value :map) (map-lookup value key))
         ((kindp value :set)
          (let ((storage (collection-storage value)))
            (if (typep storage 'fset:ch-map) (stored-map-lookup storage key)
@@ -766,6 +887,24 @@
 (defun built-in-value-get (value key &optional default)
   (multiple-value-bind (result present) (value-lookup value key)
     (if present result default)))
+
+;; Only the private collection representation has a fixed lookup contract.
+;; Records, deftype and reify receivers keep the live ILookup overload.
+(defun lookup-two (receiver key)
+  (if (collection-p receiver)
+      (if (eq (collection-kind receiver) :map)
+          ;; All persistent map backings return NIL on a miss.
+          (values (map-lookup receiver key))
+          (built-in-value-get receiver key))
+      (protocol-lookup-two receiver key)))
+
+(defun lookup-three (receiver key default)
+  (if (collection-p receiver)
+      (if (eq (collection-kind receiver) :map)
+          (multiple-value-bind (item present) (map-lookup receiver key)
+            (if present item default))
+          (built-in-value-get receiver key default))
+      (protocol-lookup-three receiver key default)))
 
 (defun value-get (value key &optional (default nil supplied))
   (if supplied (lookup-three value key default) (lookup-two value key)))
@@ -819,10 +958,7 @@
         ((and (unit-string-p left) (unit-string-p right))
          (equalp (unit-string-units left) (unit-string-units right)))
         ((and (surrogate-p left) (surrogate-p right)) (= (surrogate-code left) (surrogate-code right)))
-        ((and (named-value-p left) (named-value-p right))
-         (and (eq (named-value-kind left) (named-value-kind right))
-              (eql (named-value-separator left) (named-value-separator right))
-              (string= (named-value-text left) (named-value-text right))))
+        ((and (named-value-p left) (named-value-p right)) (same-name-p left right))
         ((and (seq-value-p left) (seq-value-p right)) (seq-equal left right))
         ((record-value-p left)
          (and (eq (class-of left) (class-of right))
@@ -836,24 +972,31 @@
              (unordered-equal left right)))
         (t (foreign-identical-p left right))))
 
+(defmacro mix-hash (hash number)
+  ;; Expose the bounded recurrence in hot loops. Finish both operands
+  ;; before doing arithmetic, including recursive hashes of lazy values.
+  (let ((h (gensym)) (n (gensym)))
+    `(let ((,h ,hash) (,n ,number))
+       (logand #x1fffffff (+ (* ,h 31) ,n)))))
+
 (defun hash-mix (hash number)
-  ;; Fit a target fixnum, independent of host integer representation.
-  (logand #x1fffffff (+ (* hash 31) number)))
+  (mix-hash hash number))
 
 (defun value-hash (value)
   (cond ((integerp value) (logand #x1fffffff value))
-        ((stringp value) (loop with h = 0 for c across value do (setf h (hash-mix h (char-code c)))
-                               finally (return h)))
+        ((stringp value)
+         (loop with h = 0 for c across value do (setf h (mix-hash h (char-code c)))
+               finally (return h)))
+        ((named-value-p value) (mix-hash (if (eq (named-value-kind value) :keyword) 2 3)
+                                         (value-hash (named-value-text value))))
         ((stored-nan-p value) (value-hash (stored-nan-float value)))
         ((unit-string-p value) (reduce #'hash-mix (unit-string-units value) :initial-value 0))
         ((surrogate-p value) (surrogate-code value))
         ((clj-uuid-p value) (value-hash (clj-uuid-text value)))
         ((clj-instant-p value) (value-hash (clj-instant-nanos value)))
-        ((named-value-p value) (hash-mix (if (eq (named-value-kind value) :keyword) 2 3)
-                                         (value-hash (named-value-text value))))
         ((seq-value-p value)
          (loop with h = 1 for s = (seq-value value) then (seq-next s) while s
-               do (setf h (hash-mix h (value-hash (seq-first s)))) finally (return h)))
+               do (setf h (mix-hash h (value-hash (seq-first s)))) finally (return h)))
         ((collection-p value)
          (let ((iterator (unordered-iterator value)) (hash 0))
            (loop while (funcall iterator :more?) do
@@ -1004,12 +1147,12 @@
 
 (defun assoc-pair (value key element)
   (cond ((or (null value) (kindp value :map))
-         (when (and (sorted-collection-p value) (not (ordered-collection-p value))) (check-sorted-key key))
          (let* ((old (if value (collection-storage value) #()))
                 (new (cond ((simple-vector-p old) (array-map-assoc old key element))
                            ((typep old 'fset:ch-map)
                             (fset2:with old (hash-map-key-for-update old key) (storage-object element)))
-                           (t (with-tree-order value (fset2:with old (storage-object key) (storage-object element)))))))
+                           (t (unless (ordered-collection-p value) (check-sorted-key key))
+                              (with-tree-order value (fset2:with old (storage-object key) (storage-object element)))))))
            (if (eq old new) value (map-or-set-with-storage value :map new (value-meta value)))))
         ((kindp value :vector)
          (unless (clj-integer-p key) (raise-clj :type "Vector index must be an integer"))
@@ -1111,13 +1254,13 @@
         (invoke-clj-variadic function count args more))))
 
 (defun invoke-other-value (callable args)
-  (cond ((clj-promise-p callable)
+  (cond ((foreign-value-p callable) (foreign-call-list callable :js-undefined args))
+        ((clj-promise-p callable)
          (unless (= (length args) 1) (raise-clj :arity "A promise takes one argument"))
          (complete-pending callable :value (car args)))
         ((clj-ref-p callable) (apply #'invoke-value (read-transactional-ref callable) args))
         ((clj-multifn-p callable) (invoke-multimethod callable args))
         ((clj-transient-p callable) (transient-invoke callable args))
-        ((foreign-value-p callable) (apply #'foreign-call callable :js-undefined args))
         ((and (fboundp 'unbound-root-p) (unbound-root-p callable))
          (raise-clj :unbound-var "Cannot invoke unbound Var ~A" (unbound-root-qualified-name callable)))
         ((and (fboundp 'clj-var-p) (clj-var-p callable))
@@ -1149,6 +1292,10 @@
             (let ((fixed (assoc ,(length args) (clj-function-fixed callable))))
               (if fixed (values (funcall (cdr fixed) ,@args))
                   (invoke-clj-variadic callable ,(length args) (list ,@args) nil))))
+           ,@(when (<= 1 (length args) 2)
+               (let ((lookup (if (cdr args) 'lookup-three 'lookup-two)))
+                 `(((named-value-p callable) (,lookup ,(car args) callable ,@(cdr args)))
+                   ((kindp callable :map) (,lookup callable ,@args)))))
            (t (invoke-other-value callable (list ,@args))))))
 
 ;; Forward fixed calls through eight operands without building a rest list
@@ -1167,12 +1314,7 @@
   (unless (clj-number-p value) (raise-clj :type "Expected a number")) value)
 
 (defun counted-range-sequence (start step remaining)
-  ;; Every visited integer lies between the original integer endpoints.
-  ;; No promotion is needed for an in-range successor.
-  (sequence-position remaining start
-    (when (> remaining 1)
-      (counted-range-sequence (+ start step) step (1- remaining)))
-    start step))
+  (indexed-position start remaining step nil))
 
 (defun range-sequence (start end step)
   (if (and end (let ((direction (number-order step 0)) (order (number-order start end)))
@@ -1341,10 +1483,12 @@
   (make-condition 'clj-error :category :ex-info :message message
                   :data (or data (%collection :map #())) :cause cause))
 
+(defun sequence-tail (tail)
+  (if (or (kindp tail :seq) (kindp tail :list)) tail (seq-value tail)))
+
 (defun cons-value (head tail)
   (if (null tail) (%collection :list (list head))
-      (let ((seq (if (or (kindp tail :seq) (kindp tail :list)) tail (seq-value tail))))
-        (sequence-cons head seq))))
+      (sequence-cons head (sequence-tail tail))))
 
 (defun apply-values (function &rest arguments)
   (let* ((prefix (butlast arguments)) (seq (car (last arguments)))
@@ -1378,32 +1522,51 @@
 (defun core-arity-error (name args)
   (raise-clj :arity "~A called with ~D arguments" name (length args)))
 
-(defmacro with-fixed-core-arguments ((name args) parameters &body body)
+(defmacro with-fixed-core-arguments ((name args &optional rest min max) parameters &body body)
   ;; &REST supplies a proper list. Check the last required cell before
-  ;; binding the arguments, including when its value is NIL.
-  (let* ((tails (loop for p in parameters for tail = args then `(cdr ,tail) collect tail))
-         (last (car (last tails)))
+  ;; binding the fixed prefix, including when its value is NIL. The public
+  ;; minimum can exceed the number of named arguments (e.g. BIT-AND).
+  (let* ((minimum (or min (length parameters)))
+         (maximum (if rest max minimum))
+         (tails (loop for tail = args then `(cdr ,tail)
+                      repeat (1+ (or maximum minimum)) collect tail))
          (forms (member-if-not (lambda (f) (and (consp f) (eq (car f) 'declare))) body)))
-    `(if ,(if last `(and ,last (null (cdr ,last))) `(null ,args))
-         (let ,(mapcar (lambda (p tail) `(,p (car ,tail))) parameters tails)
+    `(if (and ,@(when (plusp minimum) (list (nth (1- minimum) tails)))
+              ,@(when maximum (list `(null ,(nth maximum tails)))))
+         (let (,@(mapcar (lambda (p tail) `(,p (car ,tail))) parameters tails)
+               ,@(when rest (list `(,rest ,(nth (length parameters) tails)))))
            ,@(if (and (cdr forms) (stringp (car forms)))
                  (remove (car forms) body :test #'eq :count 1) body))
          (core-arity-error ,name ,args))))
 
 (defmacro defcore (name (min max) parameters &body body)
-  (let ((args (gensym "ARGS")))
+  (let* ((args (gensym "ARGS"))
+         (rest (member '&rest parameters))
+         (required (if rest (ldiff parameters rest) parameters))
+         (vars (if rest (append required (cdr rest)) parameters)))
     `(setf (gethash ,name *core-functions*)
-           (lambda (&rest ,args)
-             ,(if (and (integerp min) (eql min max) (= min (length parameters))
-                       (every (lambda (p) (and (symbolp p) (not (constantp p))
-                                               (not (member p lambda-list-keywords))))
-                              parameters)
-                       (= min (length (remove-duplicates parameters))))
-                  `(with-fixed-core-arguments (,name ,args) ,parameters ,@body)
-                  `(progn
-                     (unless (and (>= (length ,args) ,min) ,(if max `(<= (length ,args) ,max) t))
-                       (core-arity-error ,name ,args))
-                     (apply (lambda ,parameters ,@body) ,args)))))))
+           ,(cond
+              ;; With no arity checks, let the lambda handle optional defaults.
+              ((and (eql min 0) (null max) rest (member (first parameters) '(&rest &optional)))
+               `(lambda ,parameters ,@body))
+              ;; Bound unrolled rest checks to the positional invokers' width.
+              ;; Longer calls can still pass the entire suffix to the body.
+              ((and (integerp min)
+                    (if rest
+                        (and (= (length rest) 2) (<= (length required) min 8)
+                             (or (null max) (and (integerp max) (<= min max 8))))
+                        (and (eql min max) (= min (length parameters))))
+                    (every (lambda (p) (and (symbolp p) (not (constantp p))
+                                            (not (member p lambda-list-keywords))))
+                           vars)
+                    (= (length vars) (length (remove-duplicates vars))))
+               `(lambda (&rest ,args)
+                  (with-fixed-core-arguments (,name ,args ,(second rest) ,min ,max) ,required ,@body)))
+              (t
+               `(lambda (&rest ,args)
+                  (unless (and (>= (length ,args) ,min) ,(if max `(<= (length ,args) ,max) t))
+                    (core-arity-error ,name ,args))
+                  (apply (lambda ,parameters ,@body) ,args)))))))
 
 (defvar *core-call-workers* (make-hash-table :test 'equal))
 (defvar *core-callable-plans* (make-hash-table :test 'eq))
@@ -1452,7 +1615,7 @@
                   (lambda ,parameters (invoke-clj-variadic callable ,arity (list ,@parameters) nil)))
                  ((clj-var-p callable)
                   (lambda ,parameters (,invoke (var-value callable) ,@parameters)))
-                 (t (lambda ,parameters (invoke-other-value callable (list ,@parameters)))))))))
+                 (t (lambda ,parameters (,invoke callable ,@parameters))))))))
 
 (define-callback-selector unary-callable invoke-value-1 x)
 (define-callback-selector binary-callable invoke-value-2 a b)
@@ -1515,7 +1678,7 @@
   (clj-bool (or (record-value-p v) (clj-transient-p v) (and (collection-p v)
                  (or (not (kindp v :seq))
                      (let ((state (collection-storage v)))
-                       (and (functionp state) (funcall state :count))))))))
+                       (cursor-count state)))))))
 (defcore "coll?" (1 1) (v) (clj-bool (or (collection-p v) (record-value-p v))))
 (defcore "associative?" (1 1) (v) (clj-bool (or (map-value-p v) (kindp v :vector))))
 (defcore "map?" (1 1) (v) (clj-bool (map-value-p v)))
@@ -1539,37 +1702,107 @@
         (make-array size :initial-element nil))
       (if (simple-vector-p v) (copy-seq v) (object-array-from v))))
 (defun clj-first (v)
-  (with-seq-storage (v state) (funcall state :first) (seq-first (seq-from-collection v))))
+  (with-seq-storage (v state) (cursor-read :first v state) (list-storage-first state)
+    (seq-first (seq-from-collection v))))
 
 (defun clj-tail (v)
-  (with-seq-storage (v state) (funcall state :rest) (seq-tail (seq-from-collection v))))
+  (with-seq-storage (v state) (cursor-read :rest v state) (list-storage-next state)
+    (seq-tail (seq-from-collection v))))
 
 ;; REST preserves an unforced tail. NEXT asks whether it is nonempty.
 (defun clj-rest (v) (or (clj-tail v) *empty-list*))
 (defun clj-next (v)
-  (with-seq-storage (v state) (funcall state :next)
+  (with-seq-storage (v state) (cursor-read :next v state) (list-storage-next state)
     (seq-value (seq-tail (seq-from-collection v)))))
 (defcore-forward "first" (1 1) clj-first)
 (defcore-forward "rest" (1 1) clj-rest)
 (defcore-forward "next" (1 1) clj-next)
 
+(defun sequence-chunk (items index more)
+  ;; MORE is the pending tail shared by all suffixes of this block.
+  ;; Expose only its unconsumed portion to the next map or reduction.
+  (let ((tail nil))
+    (%collection :seq
+                 (lambda (request)
+                   (ecase request
+                     (:first (svref items index))
+                     (:count nil)
+                     (:chunked t)
+                     (:chunk (values items index (- (length items) index) more))
+                     (:reducer
+                      (lambda (step acc)
+                        (loop for i from index below (length items)
+                              do (advance-reduction acc (funcall step acc (svref items i)))
+                              finally (return (values acc more)))))
+                     ((:rest :next)
+                      (if (< (1+ index) (length items))
+                          (or tail (setf tail (sequence-chunk items (1+ index) more)))
+                          (if (eq request :rest) more (seq-value more)))))))))
+
+(defun map-block (step source start count)
+  ;; Fetch each element after the previous callback, even for a vector
+  ;; backed by a mutable object array. Publish only a complete result.
+  (let ((items (make-array count)))
+    (if (integerp source)
+        (loop for i below count for x = start then (+ x source) do
+          (setf (svref items i) (funcall step x)))
+        (loop for i below count do
+          (setf (svref items i) (funcall step (svref source (+ start i))))))
+    items))
+
+(defun concrete-cursor-state (s)
+  (let ((state (and (kindp s :seq) (collection-storage s))))
+    (when (or (consp state) (functionp state)) state)))
+
+(defun clj-chunked-seq-test (s)
+  (let ((state (concrete-cursor-state s)))
+    (clj-bool (and state (cursor-chunked state)))))
+(defcore-forward "chunked-seq?" (1 1) clj-chunked-seq-test)
+
+(defun filter-block (step source start count)
+  ;; Only the selected part is visible to downstream chunk operations.
+  (let* ((items (make-array count)) (size 0)
+         (range (integerp source)) (stride (if range source 1)))
+    (loop repeat count for i = start then (+ i stride)
+          for x = (if range i (svref source i)) do
+      (when (truthy-p (funcall step x))
+        (setf (svref items size) x)
+        (incf size)))
+    (cond ((= size count) items)
+          ((plusp size) (subseq items 0 size)))))
+
+(defun mapped-chunk (f s recur &optional filtering)
+  ;; The source body has already read its live SEQ Var. Only concrete
+  ;; chunked cursors bypass the scalar FIRST, REST and CONS branch.
+  (let ((state (concrete-cursor-state s)))
+    (multiple-value-bind (block start count more) (when state (cursor-chunk state))
+      (unless block (raise-clj :type "Expected a chunked sequence"))
+      (let* ((step (unary-callable f))
+             (items (if (truthy-p filtering)
+                        (filter-block step block start count)
+                        (map-block step block start count)))
+             (tail (invoke-value-1 recur more)))
+        ;; Skip an empty result without forcing the tail recursively.
+        (if items (sequence-chunk items 0 (sequence-tail tail)) tail)))))
+
 (defun mapped-sequence (f input)
   ;; Select a positional entry once, but read held Vars at each invocation.
-  ;; Each result position uses normal lazy memoization. A failure before
-  ;; returning SEQUENCE-CONS leaves this position pending with its input.
+  ;; A failed block stays pending. Completed upstream blocks remain shared.
   (let ((step (unary-callable f)))
     (labels ((walk (source)
                (lazy-sequence
                 (lambda ()
                   (let ((s (seq-value source)))
                     (when (truthy-p s)
-                      ;; SEQ can return another deferred seq. FIRST and REST
-                      ;; must then project it independently, in that order.
-                      (let* ((state (and (kindp s :seq) (collection-storage s)))
-                             (concrete (functionp state))
-                             (x (if concrete (funcall state :first) (clj-first s)))
-                             (tail (if concrete (funcall state :rest) (clj-rest s))))
-                        (sequence-cons (funcall step x) (walk tail)))))))))
+                      (let ((state (concrete-cursor-state s)))
+                        (multiple-value-bind (block start count more) (when state (cursor-chunk state))
+                          (if block
+                              (sequence-chunk (map-block step block start count) 0 (walk more))
+                              ;; A delegated seq can be deferred. FIRST and
+                              ;; REST must then project it independently.
+                              (let ((x (if state (cursor-read :first s state) (clj-first s)))
+                                    (tail (if state (cursor-read :rest s state) (clj-rest s))))
+                                (sequence-cons (funcall step x) (walk tail))))))))))))
       (walk input))))
 
 (defcore-forward "nth" (2 3) checked-nth)
@@ -1647,8 +1880,13 @@
 (register-core-workers "disj" (core-function "disj") nil nil '(nil nil disj-key))
 
 (defun entry-part (entry i)
+  ;; NIL requests the whole pair for consumers of both slots.
   (unless (map-entry-p entry) (raise-clj :type "Expected a map entry"))
-  (aref (collection-storage entry) i))
+  (let ((pair (collection-storage entry)))
+    (unless (and (simple-vector-p pair) (eql 2 (length pair)))
+      (raise-clj :bounds "Invalid map entry storage"))
+    (if i (svref pair i) pair)))
+
 (defcore "key" (1 1) (v) (entry-part v 0))
 (defcore "val" (1 1) (v) (entry-part v 1))
 
@@ -1657,8 +1895,22 @@
     (sequence-position nil
       (entry-part (seq-first seq) i)
       (map-projection (seq-next seq) i))))
-(defcore "keys" (1 1) (v) (map-projection (seq-value v) 0))
-(defcore "vals" (1 1) (v) (map-projection (seq-value v) 1))
+
+(defun array-map-projection (pairs index)
+  ;; Preserve the uncounted, scalar cursor. An even INDEX selects keys
+  ;; and an odd INDEX selects values, so round the slot count up.
+  (when (< index (length pairs))
+    (sequence-position nil (svref pairs index)
+      (array-map-projection pairs (+ index 2))
+      index 2 (ash (- (1+ (length pairs)) index) -1))))
+
+(defun project-map (value part)
+  (if (and (kindp value :map) (simple-vector-p (collection-storage value)))
+      (array-map-projection (collection-storage value) part)
+      (map-projection (seq-value value) part)))
+
+(defcore "keys" (1 1) (v) (project-map v 0))
+(defcore "vals" (1 1) (v) (project-map v 1))
 (defcore "find" (2 2) (v k)
   (when v
     (unless (or (map-value-p v) (kindp v :vector)

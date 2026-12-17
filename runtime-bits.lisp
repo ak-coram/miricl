@@ -188,10 +188,10 @@
   #@(return_call $ash-integer-digits
     (call $require-bit-integer (local.get $x)) (call $require-bit-integer (local.get $count))))
 
-(define-runtime-function $integer-bit-measure (($x :nullable-object) ($lengthp i32)) (:nullable-object)
+(define-runtime-function $integer-bit-measure (($x (ref null any)) ($lengthp i32)) (:nullable-object)
   (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
            ($value :object) ($i i32) ($v i32) ($digit i32) ($borrow i32) ($result i32) ($scalar i64))
-  #@(local.set $value (call $require-integer (local.get $x)))
+  #@(local.set $value (call $require-bit-integer (local.get $x)))
   #@(if (call $scalar-integer-p (local.get $value))
     (then
       (local.set $scalar (call $scalar-integer-value (local.get $value)))
@@ -211,24 +211,70 @@
         (i32.sub (i32.const 32) (i32.clz (local.get $v))))))))
       (else (local.set $result (i32.add (local.get $result) (i32.popcnt (local.get $v))))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))))))
-  #@(call $int (local.get $result)))
+  ;; The validated limb count bounds the measure to an unsigned word.
+  #@(call $int64 (i64.extend_i32_u (local.get $result))))
 
-(defun $logbitp-native-cl ()
-  (runtime-function-definition '$logbitp-native-cl
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$logbitp-native-cl 'miricl-runtime:integer-bit-present-p))))
+;; Both input shapes and scalar metadata are checked before testing
+;; the bits. Return a truth bit and a miss flag, without touching Lisp state.
+(define-runtime-function $try-scalar-bit-predicate
+    (($id i32) ($left (ref null any)) ($right (ref null any))) (i32 i32)
+  (:locals ($x :nullable-object) ($y :nullable-object) ($a i64) ($b i64))
+  #@(block $miss
+    (block $foreign (result (ref null any))
+      (local.set $x (br_on_cast_fail $foreign (ref null any) (ref null eq) (local.get $left)))
+      ,(wat-decode-scalar-integer '$x '$a '$miss)
+      (local.set $y (br_on_cast_fail $foreign (ref null any) (ref null eq) (local.get $right)))
+      ,(wat-decode-scalar-integer '$y '$b '$miss)
+      (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'logtest)))
+        (then (return (i64.ne (i64.and (local.get $a) (local.get $b)) (i64.const 0)) (i32.const 0))))
+      ;; For LOGBITP, every bit past bit 63 repeats the sign. Clamp the
+      ;; complete index before Wasm can reduce the shift count modulo 64.
+      (br_if $miss (i64.lt_s (local.get $a) (i64.const 0)))
+      (return (i32.and (i32.const 1) (i32.wrap_i64 (i64.shr_u (local.get $b)
+        (select (local.get $a) (i64.const 63) (i64.lt_u (local.get $a) (i64.const 63))))))
+        (i32.const 0)))
+    (drop))
+  #@(i32.const 0) #@(i32.const 1))
 
 (define-runtime-function $logbitp-native (($index :nullable-object) ($x :nullable-object)) (:nullable-object)
-  #@(local.set $x (call $require-integer (local.get $x)))
-  #@(drop (call $natural-count (local.get $index)))
-  ;; Once the ordinary arguments are checked, an immediate zero index
-  ;; needs only the low bit of a validated scalar integer.
-  #@(block $ordinary
-    (br_if $ordinary (i32.eqz (ref.eq (local.get $index) (ref.i31 (i32.const 0)))))
-    (br_if $ordinary (i32.eqz (call $scalar-integer-p (local.get $x))))
-    (call $validate-bit-integer-layout (local.get $x))
-    (return (call $bool
-      (i32.and (i32.wrap_i64 (call $scalar-integer-value (local.get $x))) (i32.const 1)))))
-  #@(call $logbitp-native-cl (local.get $index) (local.get $x)))
+  (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
+           ($value :object) ($position i32) ($offset i32) ($word i32) ($negative i32) ($i i32))
+  #@(block $miss
+    (call $try-scalar-bit-predicate (i32.const ,(runtime-symbol-id 'logbitp))
+      (local.get $index) (local.get $x))
+    (br_if $miss)
+    (return_call $bool))
+  ;; Check every limb, including those outside the selected bit. Counts
+  ;; may also have short normalized storage at the native boundary.
+  #@(local.set $value (call $require-bit-integer (local.get $x)))
+  #@(local.set $position (call $natural-count (local.get $index)))
+  #@(local.set $negative (i32.lt_s (call $value-n (local.get $value)) (i32.const 0)))
+  ;; NATURAL-COUNT saturates at 2^31-1. The validated magnitude can
+  ;; span up to 2^32-1 bits, so retain the complete unsigned index.
+  #@(if (i32.eq (local.get $position) (i32.const 2147483647))
+    (then
+      (if (i32.gt_u (call $bitlength (ref.as_non_null (local.get $index))) (i32.const 32))
+        (then (return_call $bool (local.get $negative))))
+      (local.set $position (call $unsigned-word-value (ref.as_non_null (local.get $index))))))
+  #@(local.set $offset (i32.div_u (local.get $position) (i32.const 15)))
+  #@(if (i32.ge_u (local.get $offset) (call $integer-length (local.get $value)))
+    (then (return_call $bool (local.get $negative))))
+  #@(local.set $word (call $digit (local.get $value) (local.get $offset)))
+  ;; Negate the magnitude in base 2^15. When all lower limbs are zero
+  ;; this limb is -D, otherwise it is -D-1. Stop at the first nonzero limb.
+  #@(if (local.get $negative)
+    (then
+      (local.set $word (i32.sub (i32.const 0) (local.get $word)))
+      (block $done ,(wat-limb-loop #@(local.get $offset) #@(block
+        (if (call $digit (local.get $value) (local.get $i))
+          (then
+            (local.set $word (i32.sub (local.get $word) (i32.const 1)))
+            (call $sequence-strip-complete
+              (i32.add (i32.sub (local.get $limb-strip) (local.get $limb-left)) (i32.const 1)) (i32.const 1))
+            (br $done)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))))))))
+  #@(return_call $bool (i32.and (i32.const 1)
+    (i32.shr_u (local.get $word) (i32.rem_u (local.get $position) (i32.const 15))))))
 
 (define-runtime-function $boole-word (($op i32) ($a i32) ($b i32)) (i32)
   ;; Dispatch once to the native operation instead of expanding the truth table
@@ -284,13 +330,8 @@
       (return (call $int64 (local.get $scalar)))))
   #@(local.set $na (call $integer-length (ref.as_non_null (local.get $a))))
   #@(local.set $nb (call $integer-length (ref.as_non_null (local.get $b))))
-  #@(if (i32.and (i32.le_u (local.get $na) (i32.const 2)) (i32.le_u (local.get $nb) (i32.const 2)))
-    (then
-      (local.set $av (call $small-integer-value (local.get $a)))
-      (local.set $bv (call $small-integer-value (local.get $b)))
-      (local.set $v (call $boole-word (local.get $op) (local.get $av) (local.get $bv)))
-      (if (local.get $predicate) (then (return (call $bool (i32.ne (local.get $v) (i32.const 0))))))
-      (return (call $int (local.get $v)))))
+  ;; A short normalized digit array is still a magnitude. The scalar
+  ;; pair above already handled all inputs with two scalar payloads.
   #@(local.set $n (i32.add (select (local.get $na) (local.get $nb) (i32.gt_u (local.get $na) (local.get $nb))) (i32.const 1)))
   #@(if (i32.eqz (local.get $predicate)) (then (local.set $digits (array.new_default $digits (local.get $n)))))
   #@(local.set $negative-a (i32.lt_s (call $value-n (local.get $a)) (i32.const 0)))
@@ -408,7 +449,7 @@
       (wat-arity 1) #@(return (call $integer-bit-measure (call $car (local.get $args))
         (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'integer-length))))))
     (lognot (wat-arity 1) #@(return (call $negative
-      (call $iadd (call $require-integer (call $car (local.get $args))) (call $int (i32.const 1))))))
+      (call $iadd (call $require-bit-integer (call $car (local.get $args))) (call $int (i32.const 1))))))
     (boole (wat-arity 3) #@(return (call $boole-native
       (call $bounded-index (call $car (local.get $args)) (i32.const 15))
       (call $car (call $cdr (local.get $args))) (call $car (call $cdr (call $cdr (local.get $args)))) (i32.const 0)))))
@@ -435,5 +476,5 @@
 (define-runtime-section integer-bits-runtime-wat ()
   ($require-integer-cl) ($require-integer) ($ash-integer-digits)
   ($check-integer-layout) ($validate-bit-integer-layout) ($require-bit-integer) ($ash-native)
-  ($integer-bit-measure) ($logbitp-native-cl) ($logbitp-native)
+  ($integer-bit-measure) ($try-scalar-bit-predicate) ($logbitp-native)
   ($boole-word) ($boole-i31) ($boole64-word) ($boole-native) ($binary-byte-operation) ($integer-bits-apply) ($fixed-scalar-integer-bits))

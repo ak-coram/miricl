@@ -7,6 +7,14 @@
 (def ticket-matcher (re-matcher #"([A-Z]+)-([0-9]+)" "AX-1 BZ-22"))
 (defn saved-lookup [key] (get basket key))
 
+;; Save a shared tail just before crossing into the next vector block.
+(def held-cursors
+  (mapv (fn [xs]
+          (let [alias (with-meta xs {:saved true})]
+            [xs alias (next alias)]))
+        [(range 30 35) (nthnext (vec (range 35)) 30)]))
+(def cursor-offset (atom 0))
+
 (defprotocol Stored (stored [this]))
 (deftype Saved [v] Stored (stored [_] v) clojure.lang.IFn (invoke [_] v))
 (def saved-object (->Saved 13))

@@ -219,6 +219,10 @@ and end in explicit transfers. Instructions carry effects, scoped safety
 and available source origins. Shared cells and captures represent mutable
 bindings. Dynamic bindings, cleanups and nonlocal targets remain explicit.
 A group of values has a distinct representation from its primary value.
+Before selecting storage, the verifier checks lexical allocations against
+their owning functions and requires writes to use assignable bindings.
+Closure operands can supply a different binding with compatible storage.
+Each forwarded control token must still name its original landing.
 
 Retained code packs block descriptors into bytes and shares an identity-keyed
 literal pool within a unit. Private unmodified cells can use initializer
@@ -231,9 +235,13 @@ keep their runtime identities.
 
 Public loading copies executable containers into private storage. Checked
 readers support disassembly and reconstruct native input and its analyses
-from operands, registers and control contracts. The HIR interpreter caches
-decoded code transiently, specializes small calls and primary results and
-retains full-value and debugger paths.
+from operands, registers and control contracts. Reconstruction follows
+each capture to its allocation. The native worker can carry the value
+directly if every use reads it or forwards it into a checked closure and
+no participating frame exposes it to the debugger. A write or a possible
+alias keeps the shared cell. The HIR interpreter caches decoded code
+transiently, specializes small calls and primary results and retains
+full-value and debugger paths.
 
 *** Evidence and invalidation
 
@@ -422,7 +430,11 @@ scalar locals for a group. It follows one checked path through the loop,
 including integer predicates and scalar joins. Each group checks its
 inputs and any live type literals. Bounds on an update can justify
 narrower arithmetic in the next iteration when entry checks establish
-the same bounds.
+the same bounds. A hoisted INTEGERP can participate when the group
+checks the exact same outer SSA value. A bound or stride check can
+serve this purpose. A checked load of an immutable capture can supply
+that value even when its original instruction lies inside the loop.
+Arithmetic uses still load the operand.
 
 The worker evaluates arithmetic in source order and preserves the old
 values used by parallel updates. Addition, subtraction and multiplication
@@ -666,6 +678,9 @@ can call and return normally.
 Source lowering resolves direct recursion after macro expansion and lexical
 lookup. A DEFUN can use recursive-call consistency. A LABELS call must use
 the current closure's own binding. NOTINLINE keeps the call out of line.
+The compiler can recognize a fresh cell filled immediately by its own
+closure after loading the captures. It checks all aliases, uses and
+writes before making any of these call targets available.
 Below DEBUG 2, a fixed-arity tail call that forwards every value without
 dynamic restoration can become a loop in fresh HIR. Each edge evaluates
 all arguments before rebinding private parameter cells and retains a
@@ -830,8 +845,11 @@ Two immediate integers give an immediate binary logical result. With
 one literal, evaluation against zero and minus one determines a mask and
 XOR for an idle immediate path. Short canonical LOGAND, LOGIOR, LOGXOR
 and LOGEQV folds accept signed scalar words. INTEGER-LENGTH and LOGCOUNT
-can measure proved signed scalars directly. LOGBITP at immediate index
-zero can inspect a checked low bit. Other operands use full bit operations.
+can measure proved signed scalars directly. LOGBITP and LOGTEST accept
+checked scalar pairs, extending the sign for high bit indices. For a
+validated magnitude, LOGBITP reads the selected digit. Negative values
+need a borrow only if a lower digit is nonzero. Even a short digit array
+uses the magnitude representation.
 
 **** From BYTE to LDB
 
@@ -1356,24 +1374,34 @@ child's effective type and resolve storage again after predicates that
 can change layout. Typed accessors operate on the original sequence.
 Named sequence predicates read the live marker. On vectors, a slot uses
 physical bounds and a marker must lie within the active length. Ordinary
-predicates check ancestry.
+predicates check ancestry unless a disjoint built-in type rules out a
+match.
 
-Fixed calls can omit the application frame for exact-class predicates,
-bound dense reads with a matching slot hint and bounded sequence reads
-and predicates. The runtime checks the result and requires enough work
-budget for all pending checkpoints, traversal and numeric conversion
-without service. When service is due, ordinary dispatch keeps the selected
-function and observes the receiver again after service. Name searches,
-ancestry checks and unbound-slot handlers keep their ordinary call path.
+Fixed calls can omit the application frame for predicates on exact or
+disjoint types, bound dense reads with a matching slot hint and bounded
+sequence reads and predicates. The runtime checks the result and requires
+enough work budget for all pending checkpoints, traversal and numeric
+conversion without service. When service is due, ordinary dispatch keeps
+the selected function and observes the receiver again after service.
+Name searches, ancestry checks and unbound-slot handlers keep their
+ordinary call path.
 
-Positional BOA constructors can share a worker for ordinary lexical
-parameters with required arguments and trailing optionals. Omitted
-optionals use their inherited slot defaults or explicit NIL in parameter
-order. Supplied-p variables, computed parameter defaults and special
-bindings use the general binder. Remaining slot defaults run before type
-checking. Retained names recover current descriptors after finalization.
-Keyword constructors distinguish omitted arguments from leftmost supplied
-NIL. A private marker represents unbound storage. EQUALP compares effective
+Positional BOA constructors share a worker for required and trailing
+optional lexical parameters. It snapshots the checked arguments before
+running inherited slot defaults in parameter order. An explicit NIL
+suppresses the inherited default. When slot order matches parameter
+order, the snapshot also holds the prepared slots. Other layouts keep
+the original arguments for reordered or repeated bindings. Supplied-p
+variables, computed parameter defaults and special bindings use the
+general binder. All positional defaults precede type checks. Retained
+names recover current descriptors after finalization.
+
+Constructors read each slot's name and type together after any earlier
+type predicates. Keyword constructors use the leftmost supplied value,
+including NIL. If a default runs, the constructor checks the current
+slot type again because the initializer can replace its property list.
+
+A private marker represents unbound storage. EQUALP compares effective
 slots of same-class structures. Ordinary copies own independent storage
 with shared values and preserve descendant class and bindings. Typed
 copiers check representation and use COPY-SEQ.
@@ -1673,6 +1701,10 @@ decoding the next dependent unit. Nested loads preserve the unit's
 dynamic context and traversal checkpoints. An eager build can use a
 verified nullary literal return below DEBUG 2 while retaining the
 entry checkpoint, literal identity and original output module.
+Final native bundles use the [[*Loop proofs][loop planner]] to group iterations within
+the current work allowance. Direct native compilation can also rewrite
+individual polls to check the scheduler epoch. Bundles avoid the extra
+global imports and installation work for that rewrite.
 
 *** Packed startup data
 
@@ -1776,8 +1808,11 @@ confers no [[*Executable permissions][execution permission]].
    symbol indices and page directories. Arrays and structs without
    immutable dependencies can be allocated early. Numeric arrays fill
    directly with bounded staging. Other constructors wait for immutable
-   dependencies. Mutable edges attach after their targets exist, closing
-   cycles. Omitted mutable defaults require runtime validation.
+   dependencies. The loader fills mutable fields in reverse discovery
+   order so a cons without a saved hash can often be constructed with
+   both fields in place. An earlier reference reserves its identity
+   before filling, preserving shared tails and cycles. Omitted mutable
+   defaults require runtime validation.
 4. Packed descriptors, character and float payloads, ownership, identity
    words and [[*Serialization][table storage]] must agree before root publication. Function
    indices and canonical builtin slots require checked storage and entries.
@@ -1821,6 +1856,12 @@ callable. Missing or ambiguous workers use the captured public function
 with ordinary arity checks. A fixed worker distinguishes a supplied
 =nil= default in three-argument =get= from two-argument lookup.
 
+When a closure calls an immutable lexical binding with one to three
+arguments, it can select the callback at closure creation. Its arities
+can share that selection. Recursive cells, mutable fields and calls
+under source debugging keep ordinary dispatch. Selection never invokes
+the callback. A held Var still reads its binding after argument evaluation.
+
 =recur= evaluates all new values before updating private loop cells.
 Each iteration binds the source names anew, so closures retain the
 values visible when they were created. An immediate predicate in a
@@ -1835,18 +1876,44 @@ An edit copies the tail or the affected path. A vector over an object
 array keeps the live array until an edit or conversion to a transient
 detaches it. Subvectors retain their base and bounds.
 
-Three-argument =clojure.core/reduce= can traverse vector blocks, FSet
-maps and sets, and sequence cursors directly. It visits sequence order,
-constructs map entries as needed and unwraps the first Reduced result.
-Single-input =map= can defer one callback per position and share each
-successfully realized result. Both paths require direct links to the
-original operations they replace. Live dependencies and source debugging
-keep the Clojure implementation.
+Counted integer ranges and vector sequences memoize one successor per
+position. Metadata aliases share that position. A range stores the
+current value and stride. Vector positions share a descriptor that
+caches the last checked leaf of a persistent tree. Reduction walks
+vector blocks in either direction with a private index. Subvectors
+and saved positions bound the walk to the remaining slice. Keys in
+=reduce-kv= start at zero for each view. The loop reads each flat
+array slot after the previous callback so writes remain visible.
 
-The traversal can select a fixed callback once. =map= supplies one
-argument, =reduce= two and built-in =reduce-kv= three. A registered
-worker requires exact callable identity. Held Vars read the current
-binding each step. Other callbacks retain public invocation, and
+Array maps store alternating keys and values. Lookup selects the key
+comparison once per search and keeps the original key on replacement.
+=keys= and =vals= traverse the corresponding slots in insertion order.
+The cursor can bound a reduction privately while remaining uncounted.
+Keyword, symbol and map calls share lookup with =get=. Built-in
+collections handle it directly. Records and user types dispatch through
+the current =ILookup= method for the requested arity.
+
+Single-input =map= and =filter= defer work until a caller requests a
+result. A counted integer range or forward vector cursor supplies up
+to 32 elements at a time. A suffix of a vector or realized chunk keeps
+its original end. Each stage shares completed chunks and retries a
+failed chunk from the start. A filter may produce a shorter chunk or
+skip an empty one. Lists, unbounded ranges and raw arrays yield one
+element at a time.
+
+Three-argument =clojure.core/reduce= follows sequence order through
+vector blocks, maps, sets and cursors over ranges, arrays, text or
+lazy results. Each traversal loop calls the selected function directly
+and unwraps the first Reduced result before reading the next item.
+Only a fully consumed chunk supplies a continuation. FSet owns its
+traversal loop, so its callbacks use a nonlocal exit to stop early.
+Direct traversal in =map= and =reduce= requires links to the original
+operations. Live dependencies and source debugging keep the Clojure
+implementation.
+
+Traversal uses the same callback selection. =map= supplies one argument,
+=reduce= two and built-in =reduce-kv= three. A registered worker requires
+exact callable identity. Other callbacks retain public invocation, and
 =IKVReduce= receives the original callback.
 
 *** Debugging and conditions

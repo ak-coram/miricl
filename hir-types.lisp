@@ -86,7 +86,7 @@ ingress; empty VALUES has no function primary. This is not an escape certificate
 (defun hir-local-callee-flow (unit barriers sources &optional owner (fuel 65536))
   "Certify captured lexical function cells from executable initialization.
 LOCAL metadata only selects candidates. Audit every alias, write and closure
-capture; assigned initialization must precede calls/exposure in the owner's entry.
+capture. Assigned initialization must precede possible calls or exposure.
 Debugger-visible, escaping or mutated cells retain ordinary lookup."
   (let ((certificates (and owner (make-hash-table :test 'eq)))
         (cells (make-hash-table :test 'eq)) (aliases (make-hash-table :test 'eq))
@@ -97,14 +97,30 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
       (unless (or (gethash function barriers) (>= (hir-function-debug-level function) 2))
         (dolist (block (hir-function-blocks function))
           (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
-          (dolist (instruction (hir-block-instructions block))
+          (loop for tail on (hir-block-instructions block) for instruction = (first tail) do
             (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
             (when (eq (hir-instruction-opcode instruction) :cell-new)
               (let ((binding (first (hir-instruction-attributes instruction)))
                     (cell (hir-instruction-output instruction)))
                 (when (and (%hir-binding-p binding) (hir-binding-local binding)
                            (eq cell (hir-binding-cell binding)))
-                  (setf (gethash cell cells) binding (gethash cell aliases) cell))))))))
+                  (setf (gethash cell cells) binding (gethash cell aliases) cell)
+                  ;; A LABELS cell can be allocated after a branch. If only
+                  ;; capture loads and the closure precede its store, no read
+                  ;; or escape can intervene. Keep factory certificates on
+                  ;; the entry proof below. The alias audit checks uniqueness.
+                  (unless (eq function owner)
+                    (let ((next (rest tail)))
+                      (loop while (and next (eq :capture (hir-instruction-opcode (first next)))) do
+                        (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
+                        (pop next))
+                      (when (minusp (decf fuel 2)) (return-from hir-local-callee-flow nil))
+                      (let ((closure (first next)) (write (second next)))
+                        (when (and write (eq :closure (hir-instruction-opcode closure))
+                                   (eq :cell-write (hir-instruction-opcode write))
+                                   (eq cell (first (hir-instruction-inputs write)))
+                                   (eq (hir-instruction-output closure) (second (hir-instruction-inputs write))))
+                          (setf (gethash cell initialized) write))))))))))))
     (when (zerop (hash-table-count cells)) (return-from hir-local-callee-flow nil))
     (dolist (function (hir-unit-functions unit))
       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
@@ -144,6 +160,8 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
               (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
               (when cell
                 (cond ((and (zerop index) (eq opcode :cell-read))
+                       ;; Reserve publication work before changing SOURCES.
+                       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
                        (push instruction (gethash cell reads)))
                       ((and (zerop index) (eq opcode :cell-write))
                        (push instruction (gethash cell writes)))
@@ -154,8 +172,9 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
     (maphash (lambda (cell binding)
       (declare (ignore binding))
       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
-      (unless (gethash cell writes)
-        (setf (gethash cell initialized) (hir-value-producer cell)))) cells)
+      (cond ((null (gethash cell writes))
+             (setf (gethash cell initialized) (hir-value-producer cell)))
+            ((cdr (gethash cell writes)) (remhash cell initialized)))) cells)
     (dolist (function (hir-unit-functions unit))
       (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
       (let ((started nil) (prefix t) (ready (make-hash-table :test 'eq)))
@@ -171,12 +190,11 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
             (unless (or (not started) (member opcode '(:constant :argument :capture :closure :cell-new :cell-read :copy :primary :values :check-arguments))
                         (and (eq opcode :cell-write) (gethash cell cells)))
               (setq prefix nil))
-            (when (and prefix (gethash cell cells) (eq (hir-value-owner cell) function))
-              (let ((source (case opcode
-                              (:cell-new (unless (gethash cell writes) (first inputs)))
-                              (:cell-write (when (null (cdr (gethash cell writes))) (second inputs))))))
-                (when source
-                  (setf (gethash cell initialized) instruction (gethash cell ready) t))))
+            (when (and (eq opcode :cell-write) (gethash cell cells) (eq (hir-value-owner cell) function))
+              (when (and prefix (null (cdr (gethash cell writes))))
+                (setf (gethash cell initialized) instruction))
+              (when (eq instruction (gethash cell initialized))
+                (setf (gethash cell ready) t)))
             ;; An early load snapshots the pre-initialization value; it must
             ;; not inherit a later write's target even though the cell is local.
             (when (and cell (gethash cell writes) (eq (hir-value-owner cell) function)
@@ -193,7 +211,6 @@ Debugger-visible, escaping or mutated cells retain ordinary lookup."
                             (first (hir-instruction-attributes origin))))
                (snapshots nil))
           (dolist (instruction (gethash cell reads))
-            (when (minusp (decf fuel)) (return-from hir-local-callee-flow nil))
             (unless (gethash instruction bad)
               (let ((output (hir-instruction-output instruction)))
                 (setf (gethash output sources) (list source))

@@ -19,6 +19,12 @@ miriclj
 
 Try =(+ 20 22)= at the prompt. You should see =42=.
 
+Use =(clojure-version)= to identify the miricl runtime in this image.
+For a clean build it returns =0.0.0-= followed by the full Git hash.
+Read the hash directly with =(:qualifier *clojure-version*)=. If the
+runtime was built with local changes or without Git metadata, the
+qualifier is =nil= and the version is =0.0.0=.
+
 Run =miriclj --help= to list the options.
 Set =NODE= to choose a Node.js executable.
 

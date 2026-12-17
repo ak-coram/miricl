@@ -14,7 +14,7 @@
            #:read-list-path #:write-list-path #:pop-argument-box #:bounded-index-value
            #:check-keyword-pairs #:list-cursor-buffer
            #:property-value #:nthcdr-general #:public-nth-value #:check-generic-arguments
-           #:integer-gcd #:integer-lcm-list #:integer-square-root #:integer-bit-present-p #:integer-all-ones-p #:integer-power-of-two-p #:deposit-integer-field #:text-equal-p #:text-fold-equal-p #:text-designator #:ascii-white-p #:ascii-upper-code #:ascii-digit-value #:integer-power #:calendar-part-value #:calendar-days-before-year #:calendar-days-before-month
+           #:integer-gcd #:integer-lcm-list #:integer-square-root #:integer-all-ones-p #:integer-power-of-two-p #:deposit-integer-field #:text-equal-p #:text-fold-equal-p #:text-designator #:ascii-white-p #:ascii-upper-code #:ascii-digit-value #:integer-power #:calendar-part-value #:calendar-days-before-year #:calendar-days-before-month
            #:if-expression #:expand-values-form #:expand-logical-form #:expand-conditional-form #:expand-selection-form #:function-block-forms #:split-function-documentation #:condition-operator-name-p
            #:allocate-like-vector #:reverse-vector-value #:fill-array-values #:slice-simple-vector #:vector-elements-equalp #:fill-sequence-values #:copy-sequence-values #:copy-subsequence-values #:concatenate-sequence-values #:character-bag-member-p #:trim-text-value #:generated-symbol-text #:copy-symbol-value #:format-index-value #:format-parameter-value #:format-comparison-value #:format-escape-value-p #:format-minimum-column #:flatten-value-groups #:standard-syntax-code
            #:checked-integer-value #:checked-float-value #:checked-readtable-value #:checked-random-state-value #:checked-stream-value #:checked-character-value #:checked-bit-value #:checked-fill-pointer-value #:checked-bit-array-value #:calendar-zone-value #:argument-value #:rest-argument-values #:check-private-arguments #:path-component-value-p #:path-directory-end-value #:path-name-end-value #:path-prefix-value-p #:hash-key-value-p #:loop-word-value-p #:spread-call-arguments #:integer-interval-bound-value
@@ -859,11 +859,6 @@ The native boundary checks LIST before entering this sealed worker."
           (if (>= next root) (return-from done root))
           (setq root next))
         (go next))))))
-
-(defun integer-bit-present-p (index value)
-  (declare (type unsigned-byte index) (type integer value)
-           (optimize (safety 0) (debug 0)) (inline zerop logand ash -))
-  (values (if (zerop (logand 1 (ash value (- index)))) nil t)))
 
 (defun integer-all-ones-p (value)
   (declare (type integer value) (optimize (safety 0) (debug 0)))

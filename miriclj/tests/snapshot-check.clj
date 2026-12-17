@@ -2,6 +2,11 @@
 (assert (= held-instant #inst "2023-11-14T22:13:20.123456789Z"))
 (assert (= 1700000000123456789N (.-epochNanoseconds held-instant)))
 (assert (= [:before :after] [(linked-user-result) (user-result)]))
+(let [offset (swap! cursor-offset inc)]
+  (doseq [[xs alias tail] held-cursors]
+    (assert (identical? tail (rest xs)))
+    (assert (identical? tail (next alias)))
+    (assert (= (+ 30 offset) (first (nthnext alias offset))))))
 (assert (= 42 (saved-inline-increment 41)))
 (assert (= [41] (saved-live-increment 41) (#'clojure.core/inc' 41)))
 (with-redefs [clojure.core/inc' saved-inc-prime]

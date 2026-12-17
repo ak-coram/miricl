@@ -1,6 +1,27 @@
 (in-package :cl-user)
 
 (defun soundness-scalar-consumers ()
+  ;; Separate initializers share the native module. Check their literals
+  ;; and the values crossing the loop exit before and after restoration.
+  (let* ((n 4097) (items (make-array n :initial-element 1))
+         (saved #'soundness-transport-integer) (seen nil))
+    (assert (equal (multiple-value-list (soundness-transport-range n 2 -7))
+                   (list (- (* n n) 7) (1+ (* 2 n)) :range)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'soundness-transport-integer)
+                 (lambda (total)
+                   (push total seen)
+                   (check-type total integer)
+                   (values (1+ total) :ignored)))
+           (setf (aref items (1- n)) 1/2)
+           (assert (handler-case (progn (soundness-transport-vector items n) nil)
+                     (type-error () t)))
+           (setf (aref items (1- n)) 2)
+           (assert (equal (multiple-value-list (soundness-transport-vector items n))
+                          (list (+ n 2) n :vector)))
+           (assert (equal seen (list (1+ n) (- n 1/2)))))
+      (setf (fdefinition 'soundness-transport-integer) saved)))
   (let ((cases
           '((soundness-transport-mask
              (lambda (array index) (logand (soundness-transport-mask array index) 127))

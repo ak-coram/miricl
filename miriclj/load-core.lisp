@@ -71,6 +71,7 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
                                 (register-core-link (symbol-key (qualified-name "clojure.core" name)) function))
                               *core-functions*)
                      (install-var "miriclj.internal" "lazy-sequence" #'lazy-sequence)
+                     (install-var "miriclj.internal" "mapped-chunk" #'mapped-chunk)
                      (install-var "miriclj.internal" "invoke-with-bindings" #'invoke-with-bindings)
                      (install-var "miriclj.internal" "var-has-root?"
                                   (lambda (var) (clj-bool (not (unbound-root-p (clj-var-root (require-var var)))))))

@@ -129,6 +129,16 @@
              (check "(inc 2)" "3")))
     (check-disassembly mode)
     (check-language-diagnostics mode)
+    (let ((revision (lisp-implementation-version)))
+      (check "(let [v clojure.core/*clojure-version*]
+                [(:major v) (:minor v) (:incremental v) (:qualifier v :missing)])"
+             (format nil "[0 0 0 ~A]" (pr-value revision)))
+      (check "(binding [*clojure-version* {:major 2 :minor 3 :qualifier \"\"}] (clojure-version))"
+             "\"2.3\"")
+      (check "(binding [*clojure-version* {:major 2 :minor 3 :incremental 0 :qualifier \"RC\" :interim true}]
+                (clojure-version))"
+             "\"2.3.0-RC-SNAPSHOT\"")
+      (check "(clojure-version)" (pr-value (format nil "0.0.0~@[-~A~]" revision))))
     (check "(if false 1 (if nil 2 (if [] 3 4)))" "3")
     (check "(let [a 2 f (fn [x] (+ a x)) a 10] (f 3))" "5")
     (check "((fn [x x] (if (zero? x) x (recur 42 (dec x)))) 10 2)" "0")
@@ -210,6 +220,11 @@
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
             (#'current-op (do (def current-op dec) 4))" "3")
+    (check "^{:miriclj/debug false}
+            (let [f (fn ([x] x) ([x y] [x y]) ([x y z] [x y z]))
+                  call (fn ([x] (f x)) ([x y] (f x y)) ([x y z] (f x y z)))]
+              [(call nil) (call false 2) (call 1 2 3)])"
+           "[nil [false 2] [1 2 3]]")
     ;; Reuse the same operator twice, then change its root during the
     ;; operand. The next call sees another capture, then a map, then the original.
     (check "(let [capture (fn [tag] (fn [x] [tag x]))
@@ -231,9 +246,13 @@
            "[0 1 :other :map 4]")
     (dolist (source '("(loop [] (first))" "(loop [] (assoc {} :key))"
                       "(loop [] (assoc {} :a 1 :b))" "(loop [] (conj! (transient []) 1 2))"
+                      "(apply = [])" "(apply bit-xor [7])" "(apply range [0 1 1 1])"
                       "(:price)" "(:price {} :default :extra)"))
       (assert (handler-case (progn (evaluate source) nil)
                 (clj-error (c) (eq :arity (clj-error-category c))))))
+    (check "[(apply = [nil]) (apply bit-xor 7 [3]) (vec (apply range [0 5 2]))
+             (apply conj []) (apply conj [nil])]"
+           "[true 4 [0 2 4] [] nil]")
     (check "(with-redefs [clojure.core/get (fn [& _] :wrong)]
               (let [events (atom [])
                     hit (:price (do (swap! events conj :target) {:price false})
@@ -297,6 +316,15 @@
     (evaluate "(def ^:dynamic *live* :root) (def ^:dynamic *op* inc)
                (def watched-live (fn [] *live*))
                (def held-op #'*op*)")
+    ;; The forward reference must see the initialized sibling. The held
+    ;; Var observes the operand's change and the saved function stays put.
+    (check "^{:miriclj/debug false}
+            (binding [*op* inc]
+              (let [held #'*op* saved *op*]
+                (letfn [(call [x] [(held (change x)) (saved x) (let [saved vector] (saved x))])
+                        (change [x] (var-set #'*op* dec) x)]
+                  (call 4))))"
+           "[3 5 [4]]")
     (check "(let [saved (binding [*live* :saved] (bound-fn [] (watched-live)))]
               (binding [*live* nil *op* dec]
                 [(watched-live) (held-op 4) (apply held-op [4]) (@held-op 4)
