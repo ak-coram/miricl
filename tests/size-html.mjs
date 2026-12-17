@@ -161,6 +161,10 @@ try {
   fs.writeFileSync(path.join(miricljSite, 'build.json'), JSON.stringify({assets: languageAssets}));
   const base = collectImageSizes(directory);
   assert.doesNotThrow(() => renderImageSizes(base));
+  const launchers = ['build/launchers/miricl', 'build/launchers/miriclj'];
+  fs.mkdirSync(path.join(directory, 'build/launchers'));
+  for (const file of launchers)
+    fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n');
   const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miriclj-nrepl.wasm'];
   for (const file of editorLibraries)
     fs.writeFileSync(path.join(directory, file), Buffer.concat([header, Buffer.from([0, file.length + 1, file.length]), Buffer.from(file)]));
@@ -170,6 +174,7 @@ try {
   checkMeasurements(report, directory);
   for (const file of editorLibraries)
     assert.equal(report.artifacts.find(artifact => artifact.file === file)?.kind, 'wasm', file);
+  assert.deepEqual(report.artifacts.filter(row => row.kind === 'launcher').map(row => row.file), launchers);
   const applications = report => report.artifacts.filter(artifact => artifact.kind === 'application');
   assert.deepEqual(applications(report), applications(base), 'Optional editor servers must not affect application totals');
   const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
@@ -226,12 +231,12 @@ try {
   }
   const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
   assert.deepEqual(collectImageSizes(directory, publishedOptions), restoredCoalton);
-  for (const file of editorLibraries) {
+  for (const file of [...editorLibraries, ...launchers]) {
     const missing = path.join(directory, file);
     fs.renameSync(missing, missing + '.saved');
     assert.throws(() => collectImageSizes(directory, publishedOptions), error => error.message.includes(file));
     const partial = collectImageSizes(directory);
-    for (const name of editorLibraries)
+    for (const name of [...editorLibraries, ...launchers])
       assert.equal(partial.artifacts.some(row => row.file === name), name !== file, name);
     fs.renameSync(missing + '.saved', missing);
   }
@@ -291,9 +296,12 @@ try {
   assert.match(localHtml, /href="\.\/miricl\.wasm" download/);
   assert.match(localHtml, /href="\.\/build\/miriclj\/site\/miriclj-image\.wasm\.gz" download/);
   assert.doesNotMatch(localHtml, /href="\.\/miricl\.wasm\.br" download/);
+  for (const file of launchers)
+    assert.ok(localHtml.includes(`href="./${file}" download`), file);
   // CI assembles a flat site with each application in its own directory.
   const publicDir = path.join(directory, 'public');
   fs.mkdirSync(publicDir);
+  fs.cpSync(path.join(directory, 'build/launchers'), path.join(publicDir, 'bin'), {recursive: true});
   const payloadFiles = new Set(report.artifacts.flatMap(row => (row.files ?? [row]).map(item => item.file)));
   for (const file of payloadFiles)
     if (/\.(?:wasm|gz)$/.test(file)) writeCompressedVariants(path.join(directory, file));
@@ -312,6 +320,10 @@ try {
   for (const file of editorLibraries) {
     assert.deepEqual(siteJson.artifacts.find(row => row.file === file), report.artifacts.find(row => row.file === file));
     for (const suffix of ['', '.gz', '.br']) assert.ok(siteHtml.includes(`href="./${file}${suffix}" download`), file + suffix);
+  }
+  for (const file of launchers) {
+    const link = `href="./bin/${path.basename(file)}" download`;
+    assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
   }
   for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
     'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz'])

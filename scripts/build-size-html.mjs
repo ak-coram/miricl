@@ -12,6 +12,12 @@ const runtime = [
   {file: 'miricl-repl.wasm', description: 'Terminal REPL, precompiled compiler and development relay for Node and WASI', kind: 'wasm'},
   {file: 'miricl-asdf.wasm', description: 'Optional ASDF and UIOP library', kind: 'wasm'},
 ];
+const launchers = [
+  {file: 'build/launchers/miricl', kind: 'launcher',
+    description: 'Common Lisp launcher for Node.js with ASDF, Quicklisp, Swank and Slynk'},
+  {file: 'build/launchers/miriclj', kind: 'launcher',
+    description: 'Clojure launcher for Node.js with nREPL'},
+];
 const clEditorLibraries = [
   {file: 'miricl-swank.wasm', description: 'Optional Swank server for SLIME', kind: 'wasm'},
   {file: 'miricl-slynk.wasm', description: 'Optional Slynk server for SLY', kind: 'wasm'},
@@ -164,13 +170,13 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       description: 'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger',
       files: [...assets, 'build.json'].map(name => 'build/miriclj/site/' + name)}, miricljImage, miricljWasi];
   }
-  // Local builds can produce each editor library independently. Published builds ship all three.
-  const includeLibrary = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
+  // Local builds can produce each launcher and editor library independently.
+  const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
   const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
-      ...runtime, ...clEditorLibraries.filter(includeLibrary), ...applications,
+      ...runtime, ...launchers.filter(includeDownload), ...clEditorLibraries.filter(includeDownload), ...applications,
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
-      ...selectedCoalton, ...miricljArtifacts, ...(includeLibrary(miricljNrepl) ? [miricljNrepl] : []),
+      ...selectedCoalton, ...miricljArtifacts, ...(includeDownload(miricljNrepl) ? [miricljNrepl] : []),
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
@@ -189,10 +195,12 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
 function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publishedPayloads) {
   const links = new Map();
   for (const {file, kind} of report.artifacts) {
-    if (kind !== 'wasm' && !file.endsWith('.wasm.gz')) continue;
+    const image = kind === 'wasm' || file.endsWith('.wasm.gz');
+    if (!image && kind !== 'launcher') continue;
     const source = measuredFiles.get(file);
     const served = siteLayout
-      ? path.join(outputDirectory, file.replace(/^game-of-life\/build\//, 'game-of-life/')
+      ? path.join(outputDirectory, file.replace(/^build\/launchers\//, 'bin/')
+        .replace(/^game-of-life\/build\//, 'game-of-life/')
         .replace(/^build\/([^/]+)\/site\//, '$1/'))
       : source;
     const url = filename => {
@@ -200,7 +208,7 @@ function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publ
       return './' + path.relative(outputDirectory, filename).split(path.sep).map(encodeURIComponent).join('/');
     };
     const entry = {file: url(served)};
-    if (publishedPayloads) {
+    if (publishedPayloads && image) {
       const base = served.replace(/\.gz$/, '');
       entry.gzip = url(base + '.gz');
       entry.brotli = url(base + '.br');
@@ -243,7 +251,8 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
   const isMiriclj = ({file}) => file === 'miriclj/' || file.startsWith('build/miriclj/') || file === miricljNrepl.file;
   const rows = [
-    ['Runtime files', artifact => artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact)],
+    ['Runtime files', artifact => artifact.kind === 'launcher' ||
+      (artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact))],
     ['Standalone applications', artifact => artifact.kind === 'html'],
     ['Game of Life', artifact => artifact.file.startsWith('game-of-life/')],
     ['FriCAS', artifact => artifact.file === 'fricas/' || artifact.file.startsWith('build/fricas/')],

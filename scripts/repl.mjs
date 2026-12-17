@@ -109,8 +109,8 @@ if (help) {
   --dev-server --repl-bridge  Browser REPL, HTTP server, and TCP listener
 
   ${!asset ? 'Local evaluation defaults to miricl.wasm. Listener modes default to miricl-repl.wasm.' :
-    clojure ? '--nrepl-port PORT          Load nREPL and start its local server' :
-    `The embedded local REPL loads ASDF and Quicklisp by default.
+    clojure ? '--nrepl-port PORT          Start the local nREPL server' :
+    `The embedded local REPL includes ASDF and Quicklisp.
   --swank-port PORT          Load Swank and start its local server for SLIME
   --slynk-port PORT          Load Slynk and start its local server for SLY`}
 
@@ -229,7 +229,8 @@ if (help) {
   if (embedded) {
     try {
       if (!clojure) {
-        for (const kind of ['asdf', ...servers.keys()]) {
+        await interpreter.evaluateAsync(embedded('startup').toString(), {eof: true});
+        for (const kind of servers.keys()) {
           const file = '/miricl-' + kind + '.wasm';
           interpreter.mountFile(file, embedded(kind));
           await interpreter.evaluateAsync(`(load ${lispString(file)})`, {eof: true});
@@ -237,7 +238,6 @@ if (help) {
       }
       for (const [kind, port] of servers) {
         if (clojure) {
-          interpreter.mountFile('/miriclj-nrepl.wasm', embedded(kind));
           const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
           if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
         } else {

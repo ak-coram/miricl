@@ -3,7 +3,7 @@
 * Run the terminal REPL
 
 Download [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] and install Node.js 26. The same script works in sh
-and PowerShell and contains the Clojure image and nREPL library.
+and PowerShell and contains a Clojure image with nREPL preloaded.
 Save it in a directory on your =PATH= so you can run =miriclj= from
 any project directory.
 
@@ -26,7 +26,8 @@ Set =NODE= to choose a Node.js executable.
 miriclj --nrepl-port 7888
 #+end_src
 
-Only =--nrepl-port= loads nREPL and starts a server in the terminal session.
+The terminal starts without a listener. Use =--nrepl-port= to start the
+server in the terminal session.
 Use =M-x cider-connect-clj= to connect to =127.0.0.1= on the selected port.
 To stop the server while keeping the prompt, evaluate
 =(nrepl.server/stop-server editor)= in the =user= namespace.

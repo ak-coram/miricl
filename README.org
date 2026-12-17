@@ -154,6 +154,21 @@ After editing a source file, reload the example.
 (local-example:main)
 #+end_src
 
+*** Save a REPL session
+
+To keep loaded definitions and data for another session, start =miricl=
+without editor servers and evaluate these forms.
+
+#+begin_src lisp
+(defparameter *saved-example* 42)
+(uiop:dump-image "session.wasm")
+#+end_src
+
+Enter =:quit=, then run =miricl session.wasm= from the same directory.
+Evaluating =*saved-example*= returns =42=. A snapshot preserves the
+initialized Lisp state. A library bundle runs its initialization forms
+when you load it into an existing session.
+
 *** Save and run a self-contained application image
 
 Build =example.wasm= in a fresh =miricl= session in the project
@@ -360,8 +375,9 @@ just test
 #+end_src
 
 After =just build-asdf=, run =just build-swank build-slynk build-launcher=
-to write =build/launchers/miricl=. Packaging uses the matching images
-already built.
+to write =build/launchers/miricl=. Packaging loads ASDF and Quicklisp once
+and saves the resulting image inside the launcher. Each terminal restores
+that image and uses its own working directory.
 
 ** JavaScript interop
 

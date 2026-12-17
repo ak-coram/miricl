@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipSync} from 'node:zlib';
-import {extractComponentCore} from './miricl-loader.mjs';
+import {extractComponentCore, loadMiricl} from './miricl-loader.mjs';
 
 export async function writeLauncher(directory, name, files, notice = '') {
   // Single quotes delimit this argument in both shells. Backticks inside
@@ -42,14 +42,25 @@ exit $LASTEXITCODE
   await fs.writeFile(path.join(directory, name), wrapper + payload, {mode: 0o755});
 }
 
+// Load once without a host filesystem. Each terminal restores the definitions
+// before installing its own working directory and optional editor servers.
+export async function terminalImage(image, library) {
+  const vm = await loadMiricl(image);
+  try {
+    vm.mountFile('/launcher-library.wasm', library);
+    await vm.evaluateAsync(await fs.readFile(new URL('./launcher-image.lisp', import.meta.url), 'utf8'));
+    return vm.saveImage();
+  } finally { vm.close(); }
+}
+
 if (import.meta.main) {
   const directory = process.argv[2] ?? '.';
   const read = name => fs.readFile(path.join(directory, name));
   await writeLauncher(process.argv[3] ?? 'build/launchers', 'miricl', {
     main: await read('miricl.js'),
     language: Buffer.from('miricl'),
-    image: await read('miricl.wasm'),
-    asdf: await read('miricl-asdf.wasm'),
+    startup: await fs.readFile(new URL('./launcher-startup.lisp', import.meta.url)),
+    image: await terminalImage(await read('miricl.wasm'), await read('miricl-asdf.wasm')),
     swank: await read('miricl-swank.wasm'),
     slynk: await read('miricl-slynk.wasm'),
     bridge: extractComponentCore(await read('miricl-repl.wasm'), 'miricl.repl-bridge'),

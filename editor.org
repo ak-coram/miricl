@@ -4,7 +4,7 @@
 * Choose a library
 
 With Node.js 26, the [[file:README.org][single-file commands]] start editor servers directly
-in the terminal REPL. Specify only the servers you want to load.
+in the terminal REPL. Specify only the servers you want to start.
 
 #+begin_src sh
 miricl --swank-port 4010 --slynk-port 4011
