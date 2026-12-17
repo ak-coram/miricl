@@ -26,12 +26,20 @@ export async function startHost(runtime, binary, mode, directory = '.', ports = 
   const flags = modes.filter(mode => mode !== 'default' && mode !== 'local').map(mode => `--${mode}`);
   for (const [name, value] of Object.entries(ports))
     for (const port of [value].flat()) flags.push(`--${name}-port=${port}`);
-  const args = runtime === 'node'
-    ? [process.env.MIRICL_TEST_LAUNCHER ?? 'scripts/repl.mjs', binary, ...flags, `--directory=${directory}`]
-    : ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', '-S', 'inherit-network=y',
+  let command, args, env;
+  if (runtime === 'launcher') {
+    command = 'sh';
+    args = [binary, ...flags, `--directory=${directory}`];
+    env = {...process.env, NODE: process.execPath};
+  } else if (runtime === 'node') {
+    command = process.execPath;
+    args = [process.env.MIRICL_TEST_LAUNCHER ?? 'scripts/repl.mjs', binary, ...flags, `--directory=${directory}`];
+  } else {
+    command = process.env.WASMTIME ?? 'wasmtime';
+    args = ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', '-S', 'inherit-network=y',
       ...(local || modes.includes('dev-server') ? ['--dir', `${directory}::.`] : []), binary, ...flags];
-  const child = spawn(runtime === 'node' ? process.execPath : process.env.WASMTIME ?? 'wasmtime', args,
-    {stdio: ['pipe', 'pipe', 'pipe']});
+  }
+  const child = spawn(command, args, {env});
   let output = '', diagnostics = '', ended = false;
   const exited = new Promise(resolve => child.on('exit', (code, signal) => {
     ended = true; resolve({code, signal});
@@ -114,6 +122,7 @@ globalThis.app = await loadMiricl('./miricl.wasm', {
   imports: {webapp}, dev: query.has('dev')
     ? {url: ${JSON.stringify(`ws://127.0.0.1:${testPorts.websocket}/repl`)},
        onStatus: state => statuses.push(state),
+       jsBundle: query.has('modules'),
        indicator: query.get('indicator') === 'off' ? false : query.get('indicator') ?? true,
        filesystem: !query.has('no-filesystem')} : false
 });

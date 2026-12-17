@@ -1,8 +1,8 @@
-//~ The WebSocket handshake determines which tab owns the live image. Do
-//~ nothing on a worker or in Node, where there is no document to annotate.
+// The WebSocket handshake determines which tab owns the live image. Do
+// nothing on a worker or in Node, where there is no document to annotate.
 export function devStatusIndicator(mode = true) {
   if (!mode || typeof document === 'undefined') return;
-  //~ Multiple images in one document share a single title and indicator.
+  // Multiple images in one document share a single title and indicator.
   const key = Symbol.for('miricl.devStatus');
   if (document[key]) return document[key]();
   const sessions = new Map();
@@ -21,8 +21,8 @@ export function devStatusIndicator(mode = true) {
   const label = mode !== 'title' && document.createElement('span');
   let prefix = '';
   function fade(event) {
-    //~ The label never participates in hit testing, even when transparent.
-    //~ Use a passive capture listener so controls below retain their events.
+    // The label never participates in hit testing, even when transparent.
+    // Use a passive capture listener so controls below retain their events.
     if (event.type === 'pointerout' && event.relatedTarget) return;
     const near = event.type !== 'pointerout' && event.clientX < 44 &&
       event.clientY > innerHeight - 44;

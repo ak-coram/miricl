@@ -19,12 +19,17 @@ async function imageBytes(source) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-async function gunzip(bytes) {
-  return new Uint8Array(await new Response(new Blob([bytes]).stream()
-    .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+async function gunzip(bytes, limit, label) {
+  // Count the actual stream, not the untrusted 32-bit size in the gzip tail.
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+    .pipeThrough(new TransformStream({transform(chunk, controller) {
+      if ((limit -= chunk.byteLength) < 0) throw new RangeError(label + ' decompression limit exceeded.');
+      controller.enqueue(chunk);
+    }}));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-function* customSections(bytes, section) {
+function* customSections(bytes, section, bounds) {
   let position = 8;
   const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
   const word = limit => {
@@ -39,14 +44,17 @@ function* customSections(bytes, section) {
     throw new Error('Invalid image section length.');
   };
   while (position < bytes.length) {
-    const kind = bytes[position++], length = word(bytes.length), end = position + length;
+    const start = position, kind = bytes[position++], length = word(bytes.length), end = position + length;
     if (end > bytes.length) throw new Error('Image section exceeds its container.');
     if (kind === 0) {
       const size = word(end);
       if (size > end - position) throw new Error('Truncated image custom section name.');
       const name = decoder.decode(bytes.subarray(position, position + size));
       position += size;
-      if (name === section) yield bytes.subarray(position, end);
+      if (name === section) {
+        if (bounds) Object.assign(bounds, {start, end});
+        yield bytes.subarray(position, end);
+      }
     }
     position = end;
   }
@@ -61,33 +69,270 @@ export function extractComponentCore(bytes, section, source = 'Wasm component') 
   return core;
 }
 
-export async function getMiriclAdapter(source) {
+const jsSection = 'miricl.js.gz';
+const validText = text => typeof text === 'string' && !/[\uD800-\uDFFF]/u.test(text);
+function checkSpecifier(name) {
+  if (!validText(name) || !name.length || name.length > 4096 || /[\x00-\x1f\x7f]/u.test(name))
+    throw new TypeError('Invalid JavaScript module specifier.');
+}
+
+async function decodeBundle(bytes) {
+  if (bytes.length > 33 * 1024 * 1024) throw new RangeError('Oversized ' + jsSection + ' section.');
+  const json = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true})
+    .decode(await gunzip(bytes, 32 * 1024 * 1024, jsSection));
+  const graphs = JSON.parse(json);
+  if (!Array.isArray(graphs) || !graphs.length) throw new TypeError('Invalid ' + jsSection + ' manifest.');
+  const names = new Set();
+  for (const graph of graphs) validateGraph(graph, names);
+  return graphs;
+}
+
+function validateGraph(bundle, names) {
+  if (!validText(bundle?.code) || !bundle.code.length ||
+      !Array.isArray(bundle.modules) || !bundle.modules.length ||
+      Object.keys(bundle).some(key => !['code', 'modules', 'standalone'].includes(key)) ||
+      (Object.hasOwn(bundle, 'standalone') && (bundle.standalone !== true || bundle.modules.length !== 1)))
+    throw new TypeError('Invalid ' + jsSection + ' manifest.');
+  for (const row of bundle.modules) {
+    if (!Array.isArray(row) || row.length !== 2) throw new TypeError('Invalid JavaScript module entry.');
+    const [name, keys] = row;
+    checkSpecifier(name);
+    if (names.has(name)) throw new Error('Duplicate JavaScript module ' + name);
+    names.add(name);
+    if (!Array.isArray(keys) || !keys.every(validText) || new Set(keys).size !== keys.length)
+      throw new TypeError('Invalid JavaScript exports for ' + name);
+  }
+}
+
+function putBundle(image, compressed, {start = image.length, end = image.length} = {}) {
+  // Keep the original compressed bytes with the adapter. The ordinary image
+  // writer replaces only the Lisp graph, preserving both sections on resave.
+  const name = new TextEncoder().encode(jsSection);
+  const header = [0];
+  let length = 1 + name.length + compressed.length;
+  while (length >= 128) {
+    header.push((length & 127) | 128);
+    length >>>= 7;
+  }
+  header.push(length, name.length, ...name);
+  const bytes = new Uint8Array(image.length - (end - start) + header.length + compressed.length);
+  bytes.set(image.subarray(0, start));
+  bytes.set(header, start);
+  bytes.set(compressed, start + header.length);
+  bytes.set(image.subarray(end), start + header.length + compressed.length);
+  return bytes;
+}
+
+function moduleEntries(record, label) {
+  if (!record || typeof record !== 'object' || Array.isArray(record))
+    throw new TypeError('Expected an object for ' + label);
+  return Object.getOwnPropertyNames(record).map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (!Object.hasOwn(descriptor, 'value')) throw new TypeError('Expected a data property for ' + label);
+    return [key, descriptor.value];
+  });
+}
+
+function indexModule(name, namespace, declared = []) {
+  if (!namespace || typeof namespace !== 'object')
+    throw new TypeError('Invalid JavaScript namespace for ' + name);
+  // CommonJS wrappers can add exports at initialization. Keep those names
+  // too, without reading any value through an accessor.
+  const exports = new Map(), unknown = Object.create(null);
+  for (const key of Object.getOwnPropertyNames(namespace)) {
+    if (key === '__esModule' && !Object.getOwnPropertyDescriptor(namespace, key).enumerable) continue;
+    if (!validText(key)) throw new TypeError('Invalid export name for ' + name);
+    exports.set(key, unknown);
+  }
+  for (const key of declared)
+    if (!exports.has(key)) throw new Error('Missing JavaScript export ' + name + '.' + key);
+  return {namespace, exports};
+}
+
+function checkName(registry, imports, name) {
+  if (registry?.has(name) || Object.hasOwn(imports, name) || name === 'miriclCore' || name === 'miriclDebugger')
+    throw new Error('Conflicting JavaScript module ' + name);
+}
+
+function prepareRegistry({modules = {}, moduleMetadata = {}, imports}, graphs = []) {
+  const registry = new Map();
+  function reserve(name, entry) {
+    checkName(registry, imports, name);
+    registry.set(name, entry);
+  }
+  for (const [name, namespace] of moduleEntries(modules, 'modules')) {
+    checkSpecifier(name);
+    reserve(name, indexModule(name, namespace));
+  }
+  for (const [name, info] of moduleEntries(moduleMetadata, 'moduleMetadata')) {
+    const entry = registry.get(name);
+    if (!entry) throw new Error('Unknown JavaScript module ' + name);
+    for (const [key, fields] of moduleEntries(info, name)) {
+      if (!entry.exports.has(key)) throw new Error('Unknown JavaScript export ' + name + '.' + key);
+      const metadata = Object.create(null);
+      for (const [field, value] of moduleEntries(fields, key)) {
+        if (!['kind', 'signature', 'documentation', 'source'].includes(field) || !validText(value))
+          throw new TypeError('Invalid JavaScript export metadata for ' + name + '.' + key);
+        metadata[field] = value;
+      }
+      entry.exports.set(key, metadata);
+    }
+  }
+  for (const graph of graphs) for (const [name] of graph.modules) reserve(name, null);
+  return registry;
+}
+
+async function initializeModules(registry, {code, modules, standalone}) {
+  // Hosts cache ESM by URL. Import one fresh graph for each VM, keeping all
+  // references inside the graph shared. A wrapper also prevents a standalone
+  // export named "then" from being called by dynamic import's promise.
+  const url = source => 'data:text/javascript,' + encodeURIComponent(source);
+  const entry = url(code) + '#' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+  const source = standalone
+    ? url('import * as ns from ' + JSON.stringify(entry) + '; export default [ns];') : entry;
+  const {default: namespaces} = await import(source).catch(cause => {
+    // ES modules can throw any value. Preserve it for an embedding host
+    // and give the worksheet and Lisp file service a usable diagnostic.
+    const names = modules.map(([name]) => name).join(', ');
+    let detail;
+    try { detail = String(cause); }
+    catch { detail = 'unprintable exception'; }
+    throw new Error(`Cannot initialize JavaScript module ${names}: ${detail}`, {cause});
+  });
+  if (!Array.isArray(namespaces) || namespaces.length !== modules.length)
+    throw new TypeError('JavaScript entry does not match the module manifest.');
+  modules.forEach(([name, keys], i) => registry.set(name, indexModule(name, namespaces[i], keys)));
+}
+
+// Each prepared graph has its own private imports. A session can load several
+// graphs, but its saved image always has one bounded, validated JS section.
+async function installGraphs(vm, bytes, graphs, signal) {
+  const host = vm.javascript, image = vm.imageBase;
+  if (!host || !image) throw new Error('JavaScript bundles require a saveable JavaScript runtime.');
+  const bounds = {};
+  const [previous] = customSections(image, jsSection, bounds);
+  const current = previous ? await decodeBundle(previous) : [];
+  const known = new Set(current.map(graph => JSON.stringify(graph)));
+  const fresh = graphs.filter(graph => !known.has(JSON.stringify(graph)));
+  if (!fresh.length) return;
+  const names = fresh.flatMap(graph => graph.modules.map(([name]) => name));
+  const check = () => {
+    signal?.throwIfAborted();
+    for (const name of names) checkName(host.modules, host.imports, name);
+  };
+  check();
+  if (previous || !bytes) {
+    const data = new TextEncoder().encode(JSON.stringify([...current, ...fresh]));
+    if (data.length > 32 * 1024 * 1024) throw new RangeError(jsSection + ' exceeds 32 MiB.');
+    const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'));
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  const next = putBundle(image, bytes, bounds);
+  const staged = new Map();
+  for (const graph of fresh) {
+    check();
+    await initializeModules(staged, graph);
+  }
+  // A concurrent explicit Node require may have claimed a name during
+  // import. Publish the entire registry change and the new image together.
+  check();
+  host.modules ??= new Map();
+  for (const [name, entry] of staged) host.modules.set(name, entry);
+  host.bindings = new WeakMap();
+  vm.imageBase = next;
+}
+
+function bundleService() {
+  let pending = Promise.resolve();
+  return async function (bytes, {execute, specifier, signal}) {
+    let graphs;
+    if (specifier !== undefined) {
+      // An explicitly named, self-contained ES module needs no manifest.
+      // Derive the names from the live namespace after the host imports it.
+      checkSpecifier(specifier);
+      if (bytes.length > 32 * 1024 * 1024) throw new RangeError('JavaScript file exceeds 32 MiB.');
+      const code = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+      graphs = [{standalone: true, code: code || '\n', modules: [[specifier, []]]}];
+      bytes = undefined;
+    } else graphs = await decodeBundle(bytes);
+    if (execute) {
+      const request = pending.then(() => installGraphs(this, bytes, graphs, signal));
+      pending = request.catch(() => {});
+      await request;
+    }
+    return graphs.flatMap(graph => graph.modules.map(([name]) => name)).sort();
+  };
+}
+
+// A worksheet can opt into the same project files as DevFilesystem. Blob
+// workers receive the page's absolute filesystem base in their startup data.
+async function projectBundle({filesystem = true}) {
+  const base = new URL(filesystem === true ? '/' : filesystem,
+    globalThis.location?.href ?? 'http://127.0.0.1:8000/');
+  if (!['http:', 'https:'].includes(base.protocol))
+    throw new TypeError('The development filesystem URL must use http: or https:.');
+  if (!base.pathname.endsWith('/')) base.pathname += '/';
+  const path = 'node_modules/.miricl/' + jsSection;
+  const response = await fetch(new URL('__miricl__/fs/read/' + path, base),
+    {cache: 'no-store', credentials: 'same-origin', redirect: 'error'});
+  if (response.status === 404) return;
+  if (!response.ok) throw new Error('Development filesystem: HTTP ' + response.status + ' for ' + path);
+  return imageBytes(response);
+}
+
+async function readImage(source, jsBundle, dev) {
   let bytes = await imageBytes(source);
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = await gunzip(bytes);
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = await gunzip(bytes, 512 * 1024 * 1024, 'Image');
   if (headerIs(bytes, componentHeader)) bytes = extractComponentCore(bytes, 'miricl.node-compiler');
   if (!headerIs(bytes, coreHeader)) throw new Error('Expected a core Wasm image.');
   // Plain images can reuse the engine's compilation cache at instantiation.
   // Saved images instantiate a different module without the graph. Validate
   // the full image before importing JavaScript but avoid compiling it twice.
-  let graph;
-  try { [graph] = customSections(bytes, 'miricl.core'); }
+  let graph, repeated;
+  try { [graph, repeated] = customSections(bytes, 'miricl.core'); }
   catch (error) { throw new WebAssembly.CompileError(error.message); }
   if (!graph) await WebAssembly.compile(bytes);
   else if (!WebAssembly.validate(bytes)) throw new WebAssembly.CompileError('Invalid Wasm image.');
+  if (repeated) throw new Error('Duplicate Miricl image sections.');
   const [compressed, duplicate] = customSections(bytes, 'miricl.adapter.gz');
   if (!compressed || duplicate) throw new Error('Expected one embedded MIRICL JavaScript adapter.');
-  const sourceBytes = await gunzip(compressed);
+  const [embedded, second] = customSections(bytes, jsSection);
+  if (second) throw new Error('Duplicate ' + jsSection + ' sections.');
+  let supplied;
+  if (jsBundle !== undefined) supplied = await imageBytes(jsBundle);
+  else if (!embedded && dev?.jsBundle === true && dev.filesystem !== false) supplied = await projectBundle(dev);
+  if (embedded && supplied && (embedded.length !== supplied.length || !embedded.every((b, i) => b === supplied[i])))
+    throw new Error('The image already contains a different ' + jsSection + ' bundle.');
+  const payload = embedded ?? supplied;
+  const bundle = payload && await decodeBundle(payload);
+  if (supplied && !embedded) bytes = putBundle(bytes, supplied);
+  return {image: bytes, compressed, bundle};
+}
+
+async function importAdapter(compressed) {
+  const sourceBytes = await gunzip(compressed, 8 * 1024 * 1024, 'Adapter');
   const adapter = new TextDecoder('utf-8', {fatal: true}).decode(sourceBytes);
   const exports = await import('data:text/javascript,' + encodeURIComponent(adapter));
   if (typeof exports.Miricl?.instantiate !== 'function') throw new Error('Embedded adapter does not export Miricl.');
-  return {image: bytes, adapter: exports};
+  return exports;
 }
 
-export async function loadMiricl(source, options) {
-  const {image, adapter} = await getMiriclAdapter(source);
+export async function getMiriclAdapter(source) {
+  const {image, compressed} = await readImage(source);
+  return {image, adapter: await importAdapter(compressed)};
+}
+
+export async function loadMiricl(source, options = {}) {
+  const {image, compressed, bundle} = await readImage(source, options.jsBundle, options.dev);
+  const host = {...options, imports: {...options.imports}};
+  host.moduleRegistry = bundle || host.modules !== undefined || host.moduleMetadata !== undefined
+    ? prepareRegistry(host, bundle) : undefined;
+  const adapter = await importAdapter(compressed);
+  if (bundle) for (const graph of bundle) await initializeModules(host.moduleRegistry, graph);
+  host.moduleBundle = bundleService();
   // Pass the actual bytes. An unrelated caller-supplied compiled Module must
   // never stand in for the executable whose metadata the adapter validates.
-  const interpreter = await adapter.Miricl.instantiate(image, options);
+  const interpreter = await adapter.Miricl.instantiate(image, host);
   Object.defineProperty(interpreter, 'adapter', {value: adapter});
   return interpreter;
 }

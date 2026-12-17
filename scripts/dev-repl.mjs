@@ -1,10 +1,10 @@
 import {devStatusIndicator} from './dev-status.mjs';
 import {Loopback} from './loopback.mjs';
 
-//~ One binary WebSocket message per record. The header is an opcode and a
-//~ little-endian uint32. Channel zero carries terminal bytes. The browser
-//~ supplies listener IDs, the relay assigns connection IDs with the high bit
-//~ set. Replacing the WebSocket retires both maps before another can use them.
+// One binary WebSocket message per record. The header is an opcode and a
+// little-endian uint32. Channel zero carries terminal bytes. The browser
+// supplies listener IDs, the relay assigns connection IDs with the high bit
+// set. Replacing the WebSocket retires both maps before another can use them.
 class DevLoopback {
   constructor(interpreter) {
     this.incoming = new Map();
@@ -74,7 +74,7 @@ class DevLoopback {
       this.outgoing.set(connection, channel);
       return;
     }
-    //~ Ignore bytes in flight after a guest close.
+    // Ignore bytes in flight after a guest close.
     if (!id) return;
     if (op === 4) {
       if (!service.data(id, bytes.subarray(5))) throw Error();
@@ -114,8 +114,8 @@ class DevRepl {
   }
   schedule(input, args) {
     const next = this.evaluations.then(() => {
-      //~ A decoded line can still be queued behind a running application
-      //~ when the terminal is replaced or disconnected.
+      // A decoded line can still be queued behind a running application
+      // when the terminal is replaced or disconnected.
       if (input && (input !== this.input || this.closed ||
           this.socket?.readyState !== WebSocket.OPEN)) return;
       this.filesystem?.refresh();
@@ -152,7 +152,7 @@ class DevRepl {
     };
     socket.onmessage = ({data}) => {
       if (this.closed || socket !== this.socket) return;
-      //~ An editor interrupt or reply must bypass the text evaluation queue.
+      // An editor interrupt or reply must bypass the text evaluation queue.
       if (socket.protocol === 'miricl-mux') {
         try {
           if (typeof data === 'string') throw Error();

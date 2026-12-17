@@ -52,6 +52,9 @@ const groups = {
       note: 'Two futures wait for the same promise. Edit the delivered batch and compare the minimum, maximum and spread.'},
     {id: 'query', file: 'examples/query.clj', category: 'JavaScript interop', title: 'Edit a map link with the host URL API', manual: 'java_interop',
       note: 'Add a third tag. The JavaScript iterator calls a Clojure function for each query parameter.'},
+    {id: 'chess', file: 'examples/chess.clj', category: 'JavaScript modules', title: 'Play the Orangutan Opening with chess.js',
+      manual: 'https://github.com/jhlywa/chess.js#readme',
+      note: 'Follow the bishops to b4 and e5. Change Black’s last move from Nf6 to Nc6 and compare the boards.'},
   ],
 };
 

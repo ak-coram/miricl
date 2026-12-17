@@ -9,6 +9,13 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   const ports = {swank: testPorts.tcp + 5, slynk: testPorts.tcp + 6};
   assert.match(help, /--swank-port/u);
   assert.match(help, /--slynk-port/u);
+  assert.match(help, /--prepare-deps \[SYSTEM\]/u);
+  assert.match(help, /--js-entry/u);
+  assert.match(await launch(['--prepare-deps'], undefined, 1), /ASDF system/u);
+  assert.match(await launch(['--prepare-deps='], undefined, 1), /ASDF system/u);
+  assert.match(await launch(['--prepare-deps', '--js-entry'], undefined, 1), /module specifier/u);
+  assert.match(await launch(['--js-entry', 'react'], undefined, 1), /--prepare-deps/u);
+  assert.match(await launch(['--prepare-deps', 'demo', '--bundle', 'demo'], undefined, 1), /without other commands/u);
   assert.match(await launch(['--swank-port=1', '--slynk-port=1'], undefined, 1), /distinct ports/u);
   assert.match(await launch(['--swank-port=0'], undefined, 1), /1 to 65535/u);
 
@@ -56,4 +63,41 @@ await withLauncher('miricl', async (launch, cwd, help) => {
       input.write(':quit\n');
     });
   }
+
+  for (const ext of ['asd', 'lisp', 'mjs'])
+    await fs.copyFile(new URL('fixtures/launcher-js.' + ext, import.meta.url),
+      path.join(cwd, ext === 'mjs' ? 'local module.mjs' : 'launcher-js.' + ext));
+  const load = ['--non-interactive', '--eval', '(asdf:load-system :launcher-js)'];
+  assert.match(await launch(load, undefined, 1), /local module\.mjs.*--prepare-deps/iu);
+  const prepared = await launch(['--prepare-deps', 'launcher-js', '--js-entry', './local module.mjs']);
+  assert.doesNotMatch(prepared, /Live JavaScript module loaded/u);
+  assert.match(await launch(load), /Live JavaScript module loaded/u);
+  await assert.rejects(fs.stat(path.join(cwd, 'package.json')), {code: 'ENOENT'});
+  await launch(['--prepare-deps', 'launcher-program']);
+  assert.match(await launch(load, undefined, 1), /local module\.mjs.*--prepare-deps/iu);
+
+  // Here the definition helper itself calls JS. A failed final selection
+  // must leave no bundle from a partially prepared dependency graph.
+  for (const ext of ['asd', 'lisp'])
+    await fs.copyFile(new URL('fixtures/launcher-using-js.' + ext, import.meta.url),
+      path.join(cwd, 'launcher-using-js.' + ext));
+  assert.match(await launch(['--prepare-deps', 'launcher-using-js/missing'], undefined, 1), /missing\.mjs/u);
+  await assert.rejects(fs.stat(path.join(cwd, 'node_modules/.miricl/miricl.js.gz')), {code: 'ENOENT'});
+  const helper = await launch(['--prepare-deps', 'launcher-using-js']);
+  assert.match(helper, /Live JavaScript module loaded/u);
+  assert.doesNotMatch(helper, /Application selected/u);
+  assert.match(await launch(['--non-interactive', '--eval', '(asdf:load-system :launcher-using-js)']),
+    /Application selected by definition helper/u);
+
+  assert.match(await launch(['--prepare-deps', '--js-entry', './local module.mjs', '--js-entry=./local module.mjs']),
+    /miricl\.js\.gz/u);
+  assert.match(await launch(load), /Live JavaScript module loaded/u);
+
+  const project = 'another project';
+  await fs.mkdir(path.join(cwd, project));
+  for (const ext of ['cjs', 'lisp'])
+    await fs.copyFile(new URL('fixtures/launcher-require.' + ext, import.meta.url),
+      path.join(cwd, project, 'launcher-require.' + ext));
+  assert.match(await launch(['--directory', project, '--script', 'launcher-require.lisp']),
+    /Project directory resolved/u);
 });

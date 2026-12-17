@@ -30,10 +30,85 @@
 (defun from-js (object) (miricl::%%javascript 9 object nil nil))
 (defun typeof (object) (miricl::%%javascript 10 object nil nil))
 (defun strict-equal (a b) (miricl::%%javascript 11 a b nil))
-(defun callback (function)
+(defun callback (function &key pass-this)
+  "Wrap FUNCTION for JavaScript. With PASS-THIS, pass the caller's JavaScript
+receiver as the first argument, followed by the ordinary arguments."
   (check-type function function)
-  (miricl::%%javascript 12 function nil nil))
+  (miricl::%%javascript 12 function pass-this nil))
+(defun subclass (base &rest methods)
+  "Extend BASE with alternating JS names and Lisp functions taking THIS first.
+The optional constructor method initializes the instance after super(...args)."
+  (let ((seen (make-hash-table :test #'equal)) (pairs nil))
+    (loop for (name function) on methods by #'cddr
+          do (unless (and (stringp name) (functionp function))
+               (error "Expected a JavaScript method name and function, got ~S and ~S."
+                      name function))
+             (when (gethash name seen)
+               (error "Duplicate JavaScript method ~S." name))
+             (setf (gethash name seen) t)
+             (push name pairs)
+             (push (callback function :pass-this t) pairs))
+    (miricl::%%javascript 34 base (nreverse pairs) nil)))
 (defun array (&rest elements) (miricl::%%javascript 13 elements nil nil))
+
+;; The host returns +UNDEFINED+ for an absent module, NIL for an absent
+;; export, and a wrapped value (even for JS undefined) for a live binding.
+(defun %module-query (operation module &optional (name nil name-p))
+  (check-type module string)
+  (when name-p (check-type name string))
+  (let ((answer (miricl::%%javascript operation module name nil)))
+    (when (eq answer +undefined+)
+      (error "Missing JavaScript module ~S. Run --prepare-deps and restart." module))
+    answer))
+(defun module (specifier) (%module-query 25 specifier))
+(defun require-module (specifier)
+  (check-type specifier string)
+  (unless (available-p)
+    (error "Cannot require module ~S. JavaScript is unavailable on this host." specifier))
+  (let ((result (miricl::%%javascript 32 specifier nil nil)))
+    (when (stringp result) (error "Cannot require JavaScript module ~S. ~A" specifier result))
+    result))
+(defun modules () (miricl::%%javascript 26 nil nil nil))
+(defun available-modules () (when (available-p) (miricl::%%javascript 33 nil nil nil)))
+(defun %bundle (op path &optional specifier)
+  (unless (available-p) (%unavailable))
+  (let ((answer (miricl::%%filesystem op (miricl::%source-path path) specifier)))
+    (cond ((stringp answer) (error "JavaScript bundle ~S failed. ~A" path answer))
+          ((null answer) (error "Cannot read JavaScript bundle ~S on this host." path))
+          (t answer))))
+(defun bundle-modules (path)
+  "List the module names in a prepared file without executing JavaScript."
+  (%bundle 9 path))
+(defun load-module-bundle (path)
+  "Initialize a trusted, prepared file and return its module names."
+  (%bundle 10 path))
+(defun load-module (specifier path)
+  "Import a self-contained JavaScript module from PATH under SPECIFIER."
+  (check-type specifier string)
+  (%bundle 10 path specifier)
+  (module specifier))
+(defun exports (specifier) (%module-query 27 specifier))
+(defun %description (specifier name info)
+  (when info
+    (list :module specifier :name name :kind (first info)
+          :signature (second info) :documentation (third info) :source (fourth info))))
+(defun describe-export (specifier name)
+  (%description specifier name (%module-query 28 specifier name)))
+(defun module-export (specifier name)
+  (or (%module-query 29 specifier name)
+      (error "JavaScript module ~S has no export ~S." specifier name)))
+
+;; For editor queries, follow data properties only. NIL starts at globalThis,
+;; a string at a registered module, and a JS value at an explicit receiver.
+(defun %path-query (operation root path)
+  (check-type root (or null string value))
+  (dolist (name path) (check-type name string))
+  (miricl::%%javascript operation root path nil))
+(defun members (root &rest path) (%path-query 30 root path))
+(defun describe-path (root name &rest path)
+  (let ((keys (cons name path)))
+    (%description (and (stringp root) root) (car (last keys))
+                  (%path-query 31 root keys))))
 
 (defun make-weak-hash-table (&rest arguments &key weakness &allow-other-keys)
   "Make a JavaScript-hosted weak hash table, using the ordinary CL hash API.
@@ -75,6 +150,10 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
 (let ((package (make-package "MIRICL-JS" :nicknames '("JS") :use '("CL")))
       (symbols '(available-p value valuep global property call call-with-this invoke new
                  to-js from-js typeof strict-equal callback array +null+ +undefined+
+                 subclass
+                 module require-module module-export modules available-modules
+                 bundle-modules load-module-bundle load-module
+                 exports describe-export members describe-path
                  javascript-error javascript-error-value javascript-unavailable define-import
                  make-weak-hash-table hash-table-weakness)))
   (shadowing-import symbols package)

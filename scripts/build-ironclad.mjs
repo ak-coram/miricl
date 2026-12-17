@@ -6,6 +6,7 @@ import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {loadMiricl} from './miricl-loader.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {collectCompilationStatistics} from './compilation-statistics.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -70,7 +71,7 @@ try {
 await fs.mkdir(output, {recursive: true});
 for (const filename of ['index.html', 'app.mjs', 'worker.mjs', 'runner.lisp'])
   await fs.copyFile(path.join(app, filename), path.join(output, filename));
-await fs.copyFile(path.join(root, 'scripts/miricl-loader.mjs'), path.join(output, 'miricl-loader.mjs'));
+await fs.copyFile(applicationLoaderPath(imageFile), path.join(output, 'miricl-loader.mjs'));
 await fs.copyFile(path.join(upstream, 'benchmark/benchmark-implementation.lisp'), path.join(output, 'upstream-benchmarks.lisp'));
 await fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'IRONCLAD-LICENSE'));
 await fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE'));

@@ -4,6 +4,20 @@
       data #js {:label "before" "items" #js [2 3]}
       callback (fn [n] (+ n 2))]
   [(= 42 sum)
+   (instance? js/Array #js [])
+   (not (instance? js/Array []))
+   (instance? js/URL url)
+   (not (instance? js/URL nil))
+   (try (throw (js/Error. "probe"))
+        (catch js/Error e (= "probe" (.-message e))))
+   (try (js/JSON.parse "{") false
+        (catch js/TypeError e false)
+        (catch js/SyntaxError e (instance? js/Error e)))
+   (try (.fail obj) false
+        (catch :default e (instance? js/TypeError (ex-cause e))))
+   (try (throw (ex-info "clj" {})) false
+        (catch js/SomeUnboundGlobal e false)
+        (catch ExceptionInfo e (= "clj" (ex-message e))))
    (= "pear" (.get (.-searchParams url) "fruit"))
    (= "after" (set! (.-label data) "after"))
    (= "after" (.-label data))

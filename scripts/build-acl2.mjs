@@ -5,6 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {versionAssets} from './version-assets.mjs';
 import {gzipSnapshot} from './wasm-size.mjs';
@@ -63,7 +64,8 @@ await Promise.all([
     data[name] ? fs.writeFile(path.join(output, name), data[name]) : fs.rm(path.join(output, name), {force: true})),
   ...['index.html', 'examples.mjs', 'worker.mjs'].map(name => fs.copyFile(path.join(root, 'acl2', name), path.join(output, name))),
   ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
-  ...['miricl-loader.mjs', 'acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
+  fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
+  ...['acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'LICENSE')),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE')),
 ]);

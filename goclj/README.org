@@ -1,0 +1,76 @@
+#+title: goclj
+
+Play Go locally with a second player. The 9×9, 13×13 and 19×19 boards
+each keep their own move history.
+
+* Set up
+
+Use Node.js 26, npm and [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] on your =PATH=.
+Run the commands below in your copy of =goclj/=.
+
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]]
+into this directory. Keep the image compressed.
+
+#+begin_src sh
+miriclj --prepare-deps
+#+end_src
+
+Repeat this step after changing dependencies.
+
+* Develop locally
+
+#+begin_src sh
+miriclj --dev-server
+#+end_src
+
+Open [[http://127.0.0.1:8000/dev.html][dev.html]]. Enter forms in the same terminal to change the running
+game. Reload the page to start over.
+
+* Build for production
+
+#+begin_src sh
+miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
+#+end_src
+
+Rebuild after editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server
+to try the compiled game.
+
+For static hosting, keep =index.html=, =go.css=, =miricl-loader.mjs=,
+=miriclj-image.wasm.gz=, =study.wasm= and =node_modules/.miricl/miricl.js.gz=
+at their current relative paths. Include the license notices.
+
+* Try a variation
+
+Play Black B1, White A1, Black A2 to capture A1. Undo and play C3 to
+keep A1. Select either third move in the tree to revisit its position.
+Redo follows the most recently visited continuation.
+
+An occupied point, suicide or immediate ko recapture leaves the turn
+unchanged. Pass twice to review the game without scoring.
+
+Use Tab to reach the board, the arrow keys to move between intersections
+and Enter or Space to play. Hover over a history node to see the move.
+Up selects its parent and Down follows the preferred child. Left and
+Right switch variations.
+
+* Edit the running game
+
+On [[http://127.0.0.1:8000/dev.html][dev.html]], play B1, A1, A2, undo, then play C3. Switch to the
+terminal running =miriclj --dev-server= and enter these forms.
+
+#+begin_src clojure
+(ns goclj.app)
+(defn move-label [node] (str "Edited " (:move node)))
+(redraw!)
+#+end_src
+
+Return to the browser. C3 is still selected in History. Hover over the
+two branches to see =Edited A2= and =Edited C3=.
+
+* Test and distribute from the checkout
+
+Run =just test-goclj= to build and test or =just build-goclj= to build.
+Open =build/goclj/index.html= directly for a single-file, offline game.
+For HTTP deployment serve the contents of =build/goclj/site/= together.
+Keep the license notices with the application. Neither deployment needs
+the source checkout, npm or =node_modules/=.

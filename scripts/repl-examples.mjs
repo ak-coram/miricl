@@ -112,6 +112,9 @@ const exampleGroups = {
       "Body/f_disass.htm"],
   ],
   "Browser": [
+    ["chess", "JAVASCRIPT MODULES", "Play the Orangutan Opening with chess.js",
+      "Follow the bishops to b4 and e5. Change Black’s last move from Nf6 to Nc6 and compare the boards.",
+      "https://github.com/jhlywa/chess.js#readme"],
     ["environment", "BROWSER", "Inspect the browser environment"],
     ["timeout", "CALLBACKS", "A Lisp closure on a timer"],
   ],

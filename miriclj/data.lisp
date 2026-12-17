@@ -23,7 +23,7 @@
 
 (defun throw-value (value &optional restarts)
   (unless (typep value 'clj-error)
-    (raise-clj :type "throw requires an exception"))
+    (setf value (or (foreign-throw value) (raise-clj :type "throw requires an exception"))))
   (signal-condition-value value t restarts))
 
 (defun assertion-failed (test &optional (message nil supplied))
@@ -189,8 +189,9 @@
 (defstruct (list-link (:constructor list-link (head tail count))) head tail count)
 (defparameter *empty-list* (%collection :list nil))
 
-(defstruct (clj-function (:constructor make-clj-function (name fixed variadic limit &optional meta)))
-  name fixed variadic limit meta)
+(defstruct (clj-function (:constructor make-clj-function
+                            (name fixed variadic limit &optional meta receiver-arities)))
+  name fixed variadic limit meta receiver-arities)
 (defstruct clj-multifn name dispatch default hierarchy methods preferences (state (make-reference-state)))
 
 (defun kindp (object kind)
@@ -224,7 +225,8 @@
          (%name :symbol (named-value-text value) meta (named-value-separator value)))
         ((clj-function-p value)
          (make-clj-function (clj-function-name value) (clj-function-fixed value)
-                            (clj-function-variadic value) (clj-function-limit value) meta))
+                            (clj-function-variadic value) (clj-function-limit value) meta
+                            (clj-function-receiver-arities value)))
         ((typep value 'clj-meta-object) (copy-object-with-meta value meta))
         ((and (functionp value) (not (implements-owner-p value "clojure.lang.IFn")))
          (make-clj-function nil nil (lambda (args) (apply-values value args)) 0 meta))

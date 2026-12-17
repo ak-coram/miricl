@@ -33,16 +33,20 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(await launch(['-m', 'not.available'], undefined, 1), /not\.available/u);
   assert.match(await launch(['--eval', '(no-such-call)'], undefined, 1), /no-such-call/u);
   assert.match(await launch(['-i'], undefined, 1), /Missing value/u);
-  const files = ['library-defs.clj', 'library-calls.clj'];
+  const files = ['library-defs.clj', 'library-calls.clj', 'launcher-module.clj'];
   for (const file of files) await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
+  await copy('launcher-module.mjs', 'local module.mjs');
+  assert.match(await launch(['-i', 'launcher-module.clj'], undefined, 1), /local module\.mjs.*--prepare-deps/iu);
+  await launch(['--prepare-deps']);
+  const check = await fs.readFile(new URL('launcher-bundle-check.clj', import.meta.url), 'utf8');
   assert.match(await launch(['--bundle', ...files], undefined, 1), /--output/u);
   assert.match(await launch(['--bundle', ...files, '--direct-linking=bad'], undefined, 1), /--direct-linking/u);
   const output = 'dist/shop library.wasm';
   for (const [flags, expected] of [[[], 'second'], [['--native', '--direct-linking=all'], 'first']]) {
     await launch(['--bundle', ...files, '--output', output, ...flags]);
-    const result = await launch([], input => input.write(
-      `(miriclj/load-library "${output}")\n(batch.calls/earlier 42)\n`));
+    const result = await launch([], input => input.write(check));
     assert.ok(result.includes(`[:${expected} 42]`), result);
+    assert.ok(result.includes('[[40 42 43 44] [5 10 15 20]]'), result);
   }
   const saved = await fs.readFile(path.join(cwd, output));
   assert.match(await launch(['--bundle', 'absent.clj', '--output', output], undefined, 1), /absent\.clj/u);

@@ -1,22 +1,33 @@
 ;;;; Independent services for reading, HTTPS downloads and terminal mutations.
 ;;;; Operations: 0 stat -> (kind . date), 1 read -> source entry,
 ;;;; 2 directory -> ((path . directory-p) ...), 3 publish, 4 HTTPS GET,
-;;;; 5 write, 6 unlink, 7 mkdir, 8 rmdir, 9 rename, -1 poll, -2 cancel.
+;;;; 5 write, 6 unlink, 7 mkdir, 8 rmdir, 9 rename, 10 inspect JS bundle,
+;;;; 11 load JS bundle, -1 poll, -2 cancel.
 ;;;; Service results carry status 0 (done), 1 (waiting) or 2 (file error).
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
+
+(define-runtime-function $host-file-error (($operation i32) ($path :nullable-object)) ()
+  ;; Rename passes (old . new). Bundle operations pass (entry . specifier),
+  ;; and the entry itself holds the path and the file contents.
+  #@(if (i32.ge_u (local.get $operation) (i32.const 9))
+    (then (local.set $path (call $car (local.get $path)))
+      (if (i32.ge_u (local.get $operation) (i32.const 10))
+        (then (local.set $path (call $car (local.get $path)))))))
+  #@(return_call $file-error (local.get $path)))
 
 (define-runtime-function $host-file
     (($operation i32) ($path :nullable-object)) (:nullable-object)
   (:locals ($value externref) ($request externref) ($status i32) ($thrown i32)
            ($slot i32) ($cleanup externref) ($cleanup-status i32))
-  #@(local.set $slot (select (i32.const 2) (i32.eq (local.get $operation) (i32.const 4))
-    (i32.ge_u (local.get $operation) (i32.const 5))))
+  #@(local.set $slot (select (i32.const 1)
+    (select (i32.const 2) (i32.const 0) (i32.ge_u (local.get $operation) (i32.const 5)))
+    (i32.or (i32.eq (local.get $operation) (i32.const 4)) (i32.ge_u (local.get $operation) (i32.const 10)))))
   #@(if (ref.is_null (table.get $filesystem-services (local.get $slot)))
     (then (return (ref.null eq))))
   ;; Browser I/O runs through the existing asynchronous thread driver.
   #@(if (i32.or (i32.eqz (global.get $thread-active)) (global.get $javascript-depth))
-    (then (call $file-error (local.get $path))))
+    (then (call $host-file-error (local.get $operation) (local.get $path))))
   #@(call_indirect $filesystem-services (type $filesystem-service-type)
     (local.get $operation) (extern.convert_any (local.get $path))
     (extern.convert_any (call $thread-current)) (local.get $slot))
@@ -40,8 +51,8 @@
         (i32.const -2) (extern.convert_any (local.get $path)) (local.get $request) (local.get $slot))
       (local.set $cleanup-status) (local.set $cleanup)
       (if (local.get $thrown) (then (throw $transfer)))))
-  #@(if (i32.ne (local.get $status) (i32.const 0)) (then (call $file-error (if (result (ref null eq)) (i32.eq (local.get $operation) (i32.const 9))
-      (then (call $car (local.get $path))) (else (local.get $path))))))
+  #@(if (i32.ne (local.get $status) (i32.const 0))
+    (then (call $host-file-error (local.get $operation) (local.get $path))))
   #@(ref.cast (ref null eq) (any.convert_extern (local.get $value))))
 
 (define-runtime-function $filesystem-wake (($thread (ref $green-thread))) ()
@@ -114,9 +125,13 @@
 
 (define-runtime-function $filesystem-data (($path externref)) (i32 i32)
   (:export-raw "filesystem-data")
-  (:locals ($entry :nullable-object) ($buffer (ref $text-stream)) ($bytes :digits) ($i i32) ($length i32))
-  #@(local.set $entry (call $local-source-file (ref.cast (ref eq) (any.convert_extern (local.get $path)))))
-  #@(local.set $buffer (call $file-buffer (local.get $entry)))
+  #@(call $filesystem-entry-data (extern.convert_any
+    (call $local-source-file (ref.cast (ref eq) (any.convert_extern (local.get $path)))))))
+
+(define-runtime-function $filesystem-entry-data (($entry externref)) (i32 i32)
+  (:export-raw "filesystem-entry-data")
+  (:locals ($buffer (ref $text-stream)) ($bytes :digits) ($i i32) ($length i32))
+  #@(local.set $buffer (call $file-buffer (ref.cast (ref eq) (any.convert_extern (local.get $entry)))))
   #@(local.set $length (struct.get $text-stream $length (local.get $buffer)))
   #@(local.set $bytes (struct.get $text-stream $data (local.get $buffer)))
   #@(call $reserve (local.get $length))
@@ -167,6 +182,6 @@
 (define-runtime-section file-host-runtime-wat ()
   #@(type $filesystem-service-type (func (param i32 externref externref) (result externref i32)))
   #@(table $filesystem-services (export "filesystem-services") 3 3 funcref)
-  ($host-file) ($filesystem-wake) ($filesystem-file)
+  ($host-file-error) ($host-file) ($filesystem-wake) ($filesystem-file)
   ($filesystem-name) ($filesystem-mount) ($filesystem-local-data)
-  ($filesystem-pair) ($filesystem-path) ($filesystem-result) ($filesystem-data) ($source-file-p))
+  ($filesystem-pair) ($filesystem-path) ($filesystem-result) ($filesystem-data) ($filesystem-entry-data) ($source-file-p))

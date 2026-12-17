@@ -1,29 +1,27 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import {adapterSource} from '../../scripts/build-adapter.mjs';
+import {readFile} from 'node:fs/promises';
+import path from 'node:path';
+import {adapterSource, loaderSource} from '../../scripts/build-adapter.mjs';
 
-const external = await adapterSource();
-const embedded = await adapterSource({terminal: false});
-const sourceNote = /^[ \t]*\/\/~ .*/gm;
-const indentation = /^[ \t]+/gm;
-const core = external.split('\n', embedded.split('\n').length).join('\n').replace(sourceNote, '');
-assert.equal(core.replace(indentation, ''), embedded,
-  'Embedding removes only developer notes and indentation, retaining line breaks.');
+// A data URL has no source directory to resolve relative imports against.
+// Starting a VM exercises the filesystem adapter's deferred import too.
+const bundled = source => import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const directory = path.dirname(process.argv[2] ?? 'miricl.wasm');
+const image = await readFile(path.join(directory, 'miricl-interpreter.wasm'));
 
-function checkModule(input) {
-  const parsed = spawnSync(process.execPath, ['--input-type=module', '--check'], {
-    input, encoding: 'utf8',
-  });
-  if (parsed.error) throw parsed.error;
-  assert.equal(parsed.status, 0, parsed.stderr);
+for (const terminal of [false, true]) {
+  const adapter = await bundled(await adapterSource({terminal}));
+  if (terminal) assert.equal(typeof adapter.runMiricl, 'function');
+  else assert.equal(adapter.runMiricl, undefined);
+  const vm = await adapter.Miricl.instantiate(image);
+  try {
+    assert.throws(() => vm.evaluate('(error "adapter test")'), adapter.MiriclError);
+    assert.equal((await vm.evaluateAsync('(+ 19 23)')).output, '42\n');
+  } finally { vm.close(); }
 }
 
-// A line comment ignores the probe. In a block comment it ends the comment,
-// in template text it opens an expression, and in a continued string one of
-// the quotes ends the string. Each case then encounters an invalid token.
-checkModule(external.replace(sourceNote, '//~ */@ ${@} \'@ "@'));
-
-// Indentation must be whitespace between tokens. A block comment is valid
-// there, but exposes an invalid expression in template text or a broken
-// quote in a continued string.
-checkModule(core.replace(indentation, '/* ${@} \'@ "@ */'));
+const loader = await bundled(await loaderSource());
+const vm = await loader.loadMiricl(image, {modules: {example: {answer: 42}}});
+try {
+  assert.equal(vm.evaluate('(js:strict-equal (js:module-export "example" "answer") 42)').output, 'T\n');
+} finally { vm.close(); }

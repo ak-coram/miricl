@@ -3,143 +3,177 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
+import {clojureEntries, definitionBundle, prepareJs, readPreparedJs} from './prepare-js.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 
+export {Miricl, MiriclError} from './miricl.mjs';
+
+if (import.meta.main) await runMiricl();
+
 // The generated Node module accepts an asset reader from single-file launchers.
-const asset = null;
-const language = asset?.('language').toString();
-const clojure = language === 'miriclj';
-const servers = new Map();
-const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
-  [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
-const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
-let image;
-let commandArgs;
-const actions = [];
-let programArgs = [], main;
-let quitAfterInit = false, disableDebugger = false;
-const actionFlags = new Map(!asset ? [] : clojure
-  ? [['-e', 'eval'], ['--eval', 'eval'], ['-i', 'init'], ['--init', 'init'], ['-m', 'main'], ['--main', 'main']]
-  : [['--eval', 'eval'], ['--load', 'load']]);
-let sources, directLinking;
-const linkingModes = new Map([['core', ':core'], ['all', 't'], ['off', 'nil']]);
-let help = false;
-let version = false;
-let browserRepl = false;
-const args = process.argv.slice(2);
-const lispString = value => '"' + value.replace(/["\\]/g, '\\$&') + '"';
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i];
-  if (arg === '--') {
-    commandArgs = args.slice(i + 1);
-    break;
+export async function runMiricl(asset) {
+  const language = asset?.('language').toString();
+  const clojure = language === 'miriclj';
+  const servers = new Map();
+  const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
+    [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
+  const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
+  let image;
+  let commandArgs;
+  const actions = [];
+  let programArgs = [], main;
+  let quitAfterInit = false, disableDebugger = false;
+  const actionFlags = new Map(!asset ? [] : clojure
+    ? [['-e', 'eval'], ['--eval', 'eval'], ['-i', 'init'], ['--init', 'init'], ['-m', 'main'], ['--main', 'main']]
+    : [['--eval', 'eval'], ['--load', 'load']]);
+  let sources, directLinking;
+  let prepareDeps = false, dependencySystem;
+  const dependencies = [];
+  async function prepareModules() {
+    const file = await prepareJs(options.directory, dependencies);
+    console.log(file ?? 'No JavaScript modules selected.');
   }
-  if (arg === '--browser-repl') { browserRepl = true; continue; }
-  if (arg === '--repl-bridge') { options.tcpBridge = true; continue; }
-  if (arg === '--dev-server') { options.devServer = true; continue; }
-  if (arg === '--native') { options.native = true; continue; }
-  if (arg === '--full-trace') { options.fullTrace = true; continue; }
-  if (arg === '--no-strip') { options.noStrip = true; continue; }
-  if (arg === '--version') { version = true; continue; }
-  if (arg === '--help' || arg === '-h') { help = true; continue; }
-  const name = arg.split('=', 1)[0];
-  if (asset && !clojure) {
-    if (arg === '--quit') { quitAfterInit = true; continue; }
-    if (arg === '--disable-debugger') { disableDebugger = true; continue; }
-    if (arg === '--non-interactive') { quitAfterInit = disableDebugger = true; continue; }
-    if (name === '--script') {
-      const file = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
-      main = file === undefined ? 'stdin' : 'script';
-      actions.push({kind: main, value: file});
-      programArgs = args.slice(i + 1);
-      disableDebugger = true;
+  const linkingModes = new Map([['core', ':core'], ['all', 't'], ['off', 'nil']]);
+  let help = false;
+  let version = false;
+  let browserRepl = false;
+  const args = process.argv.slice(2);
+  const lispString = value => '"' + value.replace(/["\\]/g, '\\$&') + '"';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      commandArgs = args.slice(i + 1);
       break;
     }
-  }
-  if (clojure && (arg === '-r' || arg === '--repl' || arg === '-' ||
-      (!arg.startsWith('-') && !/\.wasm(?:\.gz)?$/iu.test(arg)))) {
-    main = arg === '-' ? 'stdin' : arg.startsWith('-') ? 'repl' : 'script';
-    if (main !== 'repl') actions.push({kind: main, value: arg});
-    programArgs = args.slice(i + 1);
-    break;
-  }
-  const action = actionFlags.get(name);
-  if (action) {
-    const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
-    if (value === undefined) throw new Error(`Missing value for ${name}.`);
-    actions.push({kind: action, value});
-    if (action === 'main') {
-      main = action;
+    if (arg === '--browser-repl') { browserRepl = true; continue; }
+    if (arg === '--repl-bridge') { options.tcpBridge = true; continue; }
+    if (arg === '--dev-server') { options.devServer = true; continue; }
+    if (arg === '--native') { options.native = true; continue; }
+    if (arg === '--full-trace') { options.fullTrace = true; continue; }
+    if (arg === '--no-strip') { options.noStrip = true; continue; }
+    if (arg === '--version') { version = true; continue; }
+    if (arg === '--help' || arg === '-h') { help = true; continue; }
+    const name = arg.split('=', 1)[0];
+    if (asset && name === '--prepare-deps') {
+      if (prepareDeps) throw new Error('Specify --prepare-deps only once.');
+      prepareDeps = true;
+      if (clojure) {
+        if (arg !== name) throw new Error('miriclj --prepare-deps takes no system name.');
+      } else if (arg !== name || (args[i + 1] !== undefined && !args[i + 1].startsWith('-'))) {
+        dependencySystem = arg !== name ? arg.slice(name.length + 1) : args[++i];
+        if (!dependencySystem || dependencySystem.startsWith('-')) throw new Error('Expected an ASDF system name.');
+      }
+      continue;
+    }
+    if (asset && name === '--js-entry') {
+      const specifier = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+      if (!specifier || specifier.startsWith('-')) throw new Error('--js-entry requires a module specifier.');
+      dependencies.push({specifier, source: name});
+      continue;
+    }
+    if (asset && !clojure) {
+      if (arg === '--quit') { quitAfterInit = true; continue; }
+      if (arg === '--disable-debugger') { disableDebugger = true; continue; }
+      if (arg === '--non-interactive') { quitAfterInit = disableDebugger = true; continue; }
+      if (name === '--script') {
+        const file = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+        main = file === undefined ? 'stdin' : 'script';
+        actions.push({kind: main, value: file});
+        programArgs = args.slice(i + 1);
+        disableDebugger = true;
+        break;
+      }
+    }
+    if (clojure && (arg === '-r' || arg === '--repl' || arg === '-' ||
+        (!arg.startsWith('-') && !/\.wasm(?:\.gz)?$/iu.test(arg)))) {
+      main = arg === '-' ? 'stdin' : arg.startsWith('-') ? 'repl' : 'script';
+      if (main !== 'repl') actions.push({kind: main, value: arg});
       programArgs = args.slice(i + 1);
       break;
     }
-    continue;
-  }
-  const server = serverFlags.get(name);
-  const key = server ?? {'--direct-linking': clojure && 'linking',
-    '--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
-    '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
-    '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
-  if (key) {
-    const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
-    if (value === undefined) throw new Error(`Missing value for ${name}.`);
-    if (key === 'bundle' && options.bundle) throw new Error('Specify --bundle only once.');
-    if (key === 'linking') {
-      directLinking = linkingModes.get(value);
-      if (!directLinking) throw new Error('--direct-linking expects off, core or all.');
-    } else if (clojure && key === 'bundle' && /\.clj$/i.test(value)) {
-      options.bundle = value;
-      sources = [value];
-      while (args[i + 1] && !args[i + 1].startsWith('-')) sources.push(args[++i]);
-    } else if (['entryPoints', 'keep'].includes(key)) options[key].push(value);
-    else if (['directory', 'bundle', 'optimize', 'output', 'report'].includes(key)) options[key] = value;
-    else {
-      if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
-        throw new RangeError(`${name} must be an integer from 1 to 65535.`);
-      if (server) {
-        if (servers.has(server)) throw new Error(`Specify ${name} only once.`);
-        servers.set(server, Number(value));
-        options.editorPorts.push(Number(value));
-      } else if (key === 'editorPorts') options.editorPorts.push(Number(value));
-      else options[key] = Number(value);
+    const action = actionFlags.get(name);
+    if (action) {
+      const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+      if (value === undefined) throw new Error(`Missing value for ${name}.`);
+      actions.push({kind: action, value});
+      if (action === 'main') {
+        main = action;
+        programArgs = args.slice(i + 1);
+        break;
+      }
+      continue;
     }
-    continue;
+    const server = serverFlags.get(name);
+    const key = server ?? {'--direct-linking': clojure && 'linking',
+      '--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
+      '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
+      '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
+    if (key) {
+      const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
+      if (value === undefined) throw new Error(`Missing value for ${name}.`);
+      if (key === 'bundle' && options.bundle) throw new Error('Specify --bundle only once.');
+      if (key === 'linking') {
+        directLinking = linkingModes.get(value);
+        if (!directLinking) throw new Error('--direct-linking expects off, core or all.');
+      } else if (clojure && key === 'bundle' && /\.clj$/i.test(value)) {
+        options.bundle = value;
+        sources = [value];
+        while (args[i + 1] && !args[i + 1].startsWith('-')) sources.push(args[++i]);
+      } else if (['entryPoints', 'keep'].includes(key)) options[key].push(value);
+      else if (['directory', 'bundle', 'optimize', 'output', 'report'].includes(key)) options[key] = value;
+      else {
+        if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
+          throw new RangeError(`${name} must be an integer from 1 to 65535.`);
+        if (server) {
+          if (servers.has(server)) throw new Error(`Specify ${name} only once.`);
+          servers.set(server, Number(value));
+          options.editorPorts.push(Number(value));
+        } else if (key === 'editorPorts') options.editorPorts.push(Number(value));
+        else options[key] = Number(value);
+      }
+      continue;
+    }
+    if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
+    if (image !== undefined) throw new Error(`Unexpected argument: ${arg}`);
+    image = arg;
   }
-  if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
-  if (image !== undefined) throw new Error(`Unexpected argument: ${arg}`);
-  image = arg;
-}
-// Explicit images use the ordinary Node loader and their own matching libraries.
-const embedded = image === undefined ? asset : null;
-const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
-const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
-if (hasCommand && (browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize || commandArgs))
-  throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
-if (batch && servers.size) throw new Error('Automatic editor servers require a REPL.');
-if (sources) {
-  if (!embedded || sources.some(file => !/\.clj$/i.test(file)))
-    throw new Error('Expected .clj source files after --bundle.');
-  if (!options.output) throw new Error('Clojure bundles require --output PATH.');
-} else if (directLinking) throw new Error('--direct-linking requires --bundle with .clj sources.');
-if (commandArgs && (!image || browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize))
-  throw new Error('Program arguments require a local program image.');
-if (servers.size && !embedded)
-  throw new Error('Automatic editor servers require the embedded image. Use --editor-port with an external image.');
-if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
-checkPorts(options.editorPorts);
-if (servers.size && (browserRepl || options.devServer || options.tcpBridge))
-  throw new Error('Automatic editor servers require a local terminal REPL. Use --editor-port for a browser guest.');
-if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || options.editorPorts.length))
-  throw new Error('Build operations cannot be combined with browser or server modes.');
-if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
-if (options.optimize && !options.noStrip && !options.entryPoints.length)
-  throw new Error('--optimize requires --entry PACKAGE:FUNCTION or --no-strip.');
-if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || (options.native && !sources)))
-  throw new Error('--entry, --keep, --report, --native and --no-strip require --optimize.');
-if (help) {
-  console.log(`Usage: ${language ?? 'node scripts/repl.mjs'} [image.wasm] [options]
+  // Explicit images use the ordinary Node loader and their own matching libraries.
+  const embedded = image === undefined ? asset : null;
+  const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
+  const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
+  if (dependencies.length && !prepareDeps) throw new Error('--js-entry requires --prepare-deps.');
+  if (prepareDeps && !clojure && !dependencySystem && !dependencies.length)
+    throw new Error('--prepare-deps requires an ASDF system or at least one --js-entry.');
+  if (prepareDeps && (!embedded || hasCommand || commandArgs || browserRepl || options.devServer ||
+      options.tcpBridge || options.bundle || options.optimize || options.editorPorts.length))
+    throw new Error('--prepare-deps requires the embedded image without other commands or servers.');
+  if (hasCommand && (browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize || commandArgs))
+    throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
+  if (batch && servers.size) throw new Error('Automatic editor servers require a REPL.');
+  if (sources) {
+    if (!embedded || sources.some(file => !/\.clj$/i.test(file)))
+      throw new Error('Expected .clj source files after --bundle.');
+    if (!options.output) throw new Error('Clojure bundles require --output PATH.');
+  } else if (directLinking) throw new Error('--direct-linking requires --bundle with .clj sources.');
+  if (commandArgs && (!image || browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize))
+    throw new Error('Program arguments require a local program image.');
+  if (servers.size && !embedded)
+    throw new Error('Automatic editor servers require the embedded image. Use --editor-port with an external image.');
+  if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
+  checkPorts(options.editorPorts);
+  if (servers.size && (browserRepl || options.devServer || options.tcpBridge))
+    throw new Error('Automatic editor servers require a local terminal REPL. Use --editor-port for a browser guest.');
+  if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || options.editorPorts.length))
+    throw new Error('Build operations cannot be combined with browser or server modes.');
+  if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
+  if (options.optimize && !options.noStrip && !options.entryPoints.length)
+    throw new Error('--optimize requires --entry PACKAGE:FUNCTION or --no-strip.');
+  if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || (options.native && !sources)))
+    throw new Error('--entry, --keep, --report, --native and --no-strip require --optimize.');
+  if (help) {
+    console.log(`Usage: ${language ?? 'node ' + path.basename(process.argv[1])} [image.wasm] [options]
 
   -h, --help                 Show this help
   --version                  Show the runtime Git revision or unknown${asset ? '\n  NODE                       Environment variable selecting the Node.js executable' : ''}
@@ -199,7 +233,10 @@ if (help) {
   --full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
-  ${clojure ? `--bundle FILE.clj ...      Compile Clojure sources in order (requires --output, optional --native)
+  ${!asset ? '' : `--prepare-deps${clojure ? '             Read module entries from Clojure ns forms' : ' [SYSTEM]    Read ASDF entries or use --js-entry alone'}
+                             Prepare node_modules/.miricl/miricl.js.gz with project npm dependencies
+  --js-entry SPECIFIER       Add an entry to --prepare-deps (repeatable)
+  `}${clojure ? `--bundle FILE.clj ...      Compile Clojure sources in order (requires --output, optional --native)
   --direct-linking MODE      Clojure linking policy: core (default), all or off
   ` : ''}--bundle SYSTEM            Compile one ASDF system and its dependencies, then exit
   --optimize SYSTEM          Remove unreachable definitions from an ASDF FASL bundle
@@ -215,303 +252,349 @@ if (help) {
   --http-port PORT            HTTP port (8000)
   --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
   --directory PATH           Terminal filesystem root or directory to serve`);
-} else if (version) {
-  const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'),
-    {imports: {miriclCommand: {prepare() {}}}});
-  try {
-    const {output} = vm.evaluate('(format nil "~A ~A" (lisp-implementation-type) (or (lisp-implementation-version) "unknown"))');
-    console.log((embedded && clojure ? 'miriclj on ' : '') + JSON.parse(output));
-  } finally { vm.close(); }
-} else if (browserRepl || options.devServer || options.tcpBridge) {
-  const {startReplBridge} = await import('./repl-bridge.mjs');
-  const bridge = await startReplBridge(embedded?.('bridge') ?? image ?? 'miricl-repl.wasm', options);
-  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => bridge.close());
-} else {
-  const fullTrace = options.fullTrace || !!(options.bundle || options.optimize);
-  let reports = [];
-  function remember(diagnostic, backtrace) {
-    if (!diagnostic) return;
-    // Warnings arrive with the result, after a live debugger stop. Do not
-    // evict the stop that identifies an abort, even on warning overflow.
-    if (reports.length >= 32) {
-      const warning = reports.findIndex(item => item.diagnostic.severity === 'warning');
-      if (warning !== -1) reports.splice(warning, 1);
-      else if (diagnostic.severity === 'warning') return;
-      else reports.shift();
-    }
-    reports.push({diagnostic, backtrace});
-  }
-  function warnings(result) {
-    // WARN already wrote to the selected stream in program order. Keep
-    // presentation data available separately without echoing that message.
-    for (const warning of result.warnings ?? []) {
-      remember(warning);
-      if (fullTrace) {
-        const details = [diagnosticUI.text(warning, {omitHeading: true}),
-          diagnosticUI.text(warning, {details: 'all'})].filter(Boolean).join('\n');
-        if (details) process.stderr.write(details + '\n');
-      }
-    }
-  }
-  function report(error) {
-    if (error.output) process.stdout.write(error.output);
-    warnings(error);
-    const {diagnostic, backtrace} = error;
-    if (diagnostic) {
-      if (diagnostic.id !== undefined && reports.some(item => item.diagnostic.id === diagnostic.id)) return;
-      remember(diagnostic, backtrace);
-      process.stderr.write(diagnosticUI.format(diagnostic, fullTrace && 'all', backtrace) + '\n');
-    } else {
-      process.stderr.write(`Error: ${diagnosticUI.escape(error.message)}\n`);
-      if (backtrace) process.stderr.write(diagnosticUI.trace(backtrace));
-    }
-  }
-  const {replCompilerImage} = await import('./repl-bridge.mjs');
-  const selectedImage = image ?? 'miricl.wasm';
-  // Local REPL evaluation honors the selected core image's policy. Build
-  // commands and an explicitly selected WASI component can reuse its Node core.
-  const useComponent = options.bundle || options.optimize || path.basename(selectedImage) === 'miricl-repl.wasm';
-  const compilerImage = embedded ? embedded('image') : useComponent ? await replCompilerImage(selectedImage) : undefined;
-  const {TerminalDebugger} = await import('./terminal-debugger.mjs');
-  const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
-  let starting = Boolean(embedded || hasCommand);
-  const argv = commandArgs ?? programArgs;
-  const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
-  let command = false, status;
-  const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
-    imports: {miriclCommand: {
-      prepare() { command = true; },
-      argc() { return 1 + argv.length; },
-      arg(i) { return i === 0 ? argv0 : argv[i - 1]; },
-      actionCount() { return actions.length; },
-      kind(i) { return actions[i].kind; },
-      value(i) { return actions[i].value; },
-      finish(code) {
-        if (!Number.isInteger(code)) throw new Error('Expected an integer program exit status.');
-        status = code;
-      }
-    }},
-    onOutput: output => process.stdout.write(output), onThreadError: report,
-    onDebugger: debuggerUI && !disableDebugger ? (event => {
-      // Startup runs before the terminal can drive an interactive debugger.
-      if (starting || command) {
-        if (event.type === 'stopped') void event.stop.abort();
-        return;
-      }
-      if (event.type === 'stopped' && !debuggerUI.sessions.has(event.stop.sessionId))
-        remember(event.stop.diagnostic, event.stop.backtrace);
-      debuggerUI.handle(event);
-    }) : undefined
-  });
-  const {HostFilesystem} = await import('./host-filesystem.mjs');
-  const terminalFiles = !options.bundle && !options.optimize;
-  const nativePaths = terminalFiles && options.directory === undefined;
-  const filesystem = new HostFilesystem(interpreter,
-    nativePaths ? path.parse(process.cwd()).root : options.directory, terminalFiles);
-  if (nativePaths) {
-    const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
-    await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
-  }
-  const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
-  if (embedded) {
+  } else if (version) {
+    const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'),
+      {imports: {miriclCommand: {prepare() {}}}});
     try {
-      if (!clojure) {
-        await interpreter.evaluateAsync(embedded('startup').toString(), {eof: true});
-        for (const kind of servers.keys()) {
-          const file = '/miricl-' + kind + '.wasm';
-          interpreter.mountFile(file, embedded(kind));
-          await interpreter.evaluateAsync(`(load ${lispString(file)})`, {eof: true});
+      const {output} = vm.evaluate('(format nil "~A ~A" (lisp-implementation-type) (or (lisp-implementation-version) "unknown"))');
+      console.log((embedded && clojure ? 'miriclj on ' : '') + JSON.parse(output));
+    } finally { vm.close(); }
+  } else if (prepareDeps && !clojure && !dependencySystem) {
+    // Explicit entries need only the project files, no guest or ASDF.
+    await prepareModules();
+  } else if (browserRepl || options.devServer || options.tcpBridge) {
+    const {startReplBridge} = await import('./repl-bridge.mjs');
+    const bridge = await startReplBridge(embedded?.('bridge') ?? image ?? 'miricl-repl.wasm', options);
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => bridge.close());
+  } else {
+    // A definition-time ASDF dependency can need JavaScript before its
+    // dependent .asd can be read. Retry in a fresh VM only on new entries.
+    // Do not load a potentially stale or damaged bundle during discovery.
+    const explicit = dependencies.length, prerequisites = new Map(), supplied = new Set();
+    let jsBundle = embedded && !prepareDeps ? await readPreparedJs(options.directory) : undefined;
+    for (;;) {
+      const missing = await terminal(jsBundle);
+      if (!missing) break;
+      const selected = dependencies.splice(explicit);
+      if (supplied.has(missing) || !selected.some(row => !row.tool && row.specifier === missing))
+        throw Error(`Could not satisfy JavaScript definition dependency ${missing}.`);
+      for (const row of selected) {
+        if (!row.tool) supplied.add(row.specifier);
+        prerequisites.set(JSON.stringify(row), row);
+      }
+      jsBundle = await definitionBundle(options.directory, prerequisites.values());
+    }
+  }
+
+  async function terminal(jsBundle) {
+    const fullTrace = options.fullTrace || !!(options.bundle || options.optimize);
+    let reports = [];
+    function remember(diagnostic, backtrace) {
+      if (!diagnostic) return;
+      // Warnings arrive with the result, after a live debugger stop. Do not
+      // evict the stop that identifies an abort, even on warning overflow.
+      if (reports.length >= 32) {
+        const warning = reports.findIndex(item => item.diagnostic.severity === 'warning');
+        if (warning !== -1) reports.splice(warning, 1);
+        else if (diagnostic.severity === 'warning') return;
+        else reports.shift();
+      }
+      reports.push({diagnostic, backtrace});
+    }
+    function warnings(result) {
+      // WARN already wrote to the selected stream in program order. Keep
+      // presentation data available separately without echoing that message.
+      for (const warning of result.warnings ?? []) {
+        remember(warning);
+        if (fullTrace) {
+          const details = [diagnosticUI.text(warning, {omitHeading: true}),
+            diagnosticUI.text(warning, {details: 'all'})].filter(Boolean).join('\n');
+          if (details) process.stderr.write(details + '\n');
         }
       }
-      for (const [kind, port] of servers) {
+    }
+    function report(error) {
+      if (error.output) process.stdout.write(error.output);
+      warnings(error);
+      const {diagnostic, backtrace} = error;
+      if (diagnostic) {
+        if (diagnostic.id !== undefined && reports.some(item => item.diagnostic.id === diagnostic.id)) return;
+        remember(diagnostic, backtrace);
+        process.stderr.write(diagnosticUI.format(diagnostic, fullTrace && 'all', backtrace) + '\n');
+      } else {
+        process.stderr.write(`Error: ${diagnosticUI.escape(error.message)}\n`);
+        if (backtrace) process.stderr.write(diagnosticUI.trace(backtrace));
+      }
+    }
+    const {replCompilerImage} = await import('./repl-bridge.mjs');
+    const selectedImage = image ?? 'miricl.wasm';
+    // Local REPL evaluation honors the selected core image's policy. Build
+    // commands and an explicitly selected WASI component can reuse its Node core.
+    const useComponent = options.bundle || options.optimize || path.basename(selectedImage) === 'miricl-repl.wasm';
+    const compilerImage = embedded ? embedded('image') : useComponent ? await replCompilerImage(selectedImage) : undefined;
+    const {TerminalDebugger} = await import('./terminal-debugger.mjs');
+    const debuggerUI = prepareDeps || options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
+    let starting = Boolean(embedded || hasCommand);
+    const argv = commandArgs ?? programArgs;
+    const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
+    let command = false, status, definition;
+    const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
+      jsBundle,
+      moduleDirectory: options.directory,
+      imports: {miriclCommand: {
+        dependency(specifier, version, system, kind) {
+          if (!prepareDeps || clojure || !['module', 'tool', 'definition'].includes(kind))
+            throw new Error('Unexpected JavaScript dependency declaration.');
+          if (kind === 'definition') { definition = specifier; return; }
+          dependencies.push({specifier, version, source: 'ASDF system ' + system, tool: kind === 'tool'});
+        },
+        prepare() { command = true; },
+        argc() { return 1 + argv.length; },
+        arg(i) { return i === 0 ? argv0 : argv[i - 1]; },
+        actionCount() { return actions.length; },
+        kind(i) { return actions[i].kind; },
+        value(i) { return actions[i].value; },
+        finish(code) {
+          if (!Number.isInteger(code)) throw new Error('Expected an integer program exit status.');
+          status = code;
+        }
+      }},
+      onOutput: output => process.stdout.write(output), onThreadError: report,
+      onDebugger: debuggerUI && !disableDebugger ? (event => {
+        // Startup runs before the terminal can drive an interactive debugger.
+        if (starting || command) {
+          if (event.type === 'stopped') void event.stop.abort();
+          return;
+        }
+        if (event.type === 'stopped' && !debuggerUI.sessions.has(event.stop.sessionId))
+          remember(event.stop.diagnostic, event.stop.backtrace);
+        debuggerUI.handle(event);
+      }) : undefined
+    });
+    const {HostFilesystem} = await import('./host-filesystem.mjs');
+    const terminalFiles = !options.bundle && !options.optimize;
+    const nativePaths = terminalFiles && options.directory === undefined;
+    const filesystem = new HostFilesystem(interpreter,
+      nativePaths ? path.parse(process.cwd()).root : options.directory, terminalFiles);
+    if (nativePaths) {
+      const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
+      await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
+    }
+    const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
+    if (embedded) {
+      try {
+        if (!clojure) {
+          await interpreter.evaluateAsync(embedded('startup').toString(), {eof: true});
+          for (const kind of servers.keys()) {
+            const file = '/miricl-' + kind + '.wasm';
+            interpreter.mountFile(file, embedded(kind));
+            await interpreter.evaluateAsync(`(load ${lispString(file)})`, {eof: true});
+          }
+        }
+        for (const [kind, port] of servers) {
+          if (clojure) {
+            const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
+            if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
+          } else {
+            await interpreter.evaluateAsync(`(${kind}:create-server :port ${port} :style :spawn :dont-close t)`, {eof: true});
+          }
+          console.error(`${kind} listening on 127.0.0.1:${port}`);
+        }
+      } catch (error) {
+        sockets?.close();
+        filesystem.close();
+        interpreter.close();
+        throw error;
+      }
+    }
+    let completed = false;
+    if (hasCommand) {
+      try {
+        if (command) throw new Error('A program image cannot run terminal initialization options.');
+        if (main === 'stdin') {
+          process.stdin.setEncoding('utf8');
+          let source = '';
+          for await (const chunk of process.stdin) source += chunk;
+          actions.at(-1).value = source;
+        }
+        if (actions.length || main) {
+          const result = await interpreter.evaluateAsync(asset('command').toString(), {eof: true, source: '<command-line>'});
+          if (result.output) process.stdout.write(result.output);
+          warnings(result);
+          await filesystem.publish();
+        }
+        if (status !== undefined) process.exitCode = status;
+        completed = batch || status !== undefined;
+      } catch (error) { report(error); process.exitCode = 1; completed = true; }
+    }
+    starting = false;
+    if (prepareDeps) {
+      try {
         if (clojure) {
-          const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
-          if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
+          for (const entry of await clojureEntries(interpreter, options.directory)) dependencies.push(entry);
         } else {
-          await interpreter.evaluateAsync(`(${kind}:create-server :port ${port} :style :spawn :dont-close t)`, {eof: true});
+          const result = await interpreter.evaluateAsync(`(asdf::report-js-dependencies ${lispString(dependencySystem)})`, {eof: true});
+          if (result.output) process.stdout.write(result.output);
+          warnings(result);
+          await filesystem.publish();
+          if (definition) return definition;
         }
-        console.error(`${kind} listening on 127.0.0.1:${port}`);
-      }
-    } catch (error) {
+        await prepareModules();
+      } catch (error) { report(error); process.exitCode = 1; }
+      finally { filesystem.close(); interpreter.close(); }
+    } else if (completed) {
       sockets?.close();
       filesystem.close();
       interpreter.close();
-      throw error;
-    }
-  }
-  let completed = false;
-  if (hasCommand) {
-    try {
-      if (command) throw new Error('A program image cannot run terminal initialization options.');
-      if (main === 'stdin') {
-        process.stdin.setEncoding('utf8');
-        let source = '';
-        for await (const chunk of process.stdin) source += chunk;
-        actions.at(-1).value = source;
-      }
-      if (actions.length || main) {
-        const result = await interpreter.evaluateAsync(asset('command').toString(), {eof: true, source: '<command-line>'});
-        if (result.output) process.stdout.write(result.output);
-        warnings(result);
-        await filesystem.publish();
-      }
-      if (status !== undefined) process.exitCode = status;
-      completed = batch || status !== undefined;
-    } catch (error) { report(error); process.exitCode = 1; completed = true; }
-  }
-  starting = false;
-  if (completed) {
-    sockets?.close();
-    filesystem.close();
-    interpreter.close();
-  } else if (command || commandArgs) {
-    try {
-      if (!command) throw new Error('This image does not accept program arguments.');
-      const result = await interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true});
-      if (result.output) process.stdout.write(result.output);
-      warnings(result);
-      await filesystem.publish();
-      if (status === undefined) throw new Error('The program did not report an exit status.');
-      process.exitCode = status;
-    } catch (error) { report(error); process.exitCode = 1; }
-    finally { sockets?.close(); filesystem.close(); interpreter.close(); }
-  } else if (options.bundle || options.optimize) {
-    try {
-      let operation, form;
-      if (sources) {
-        operation = 'miriclj:compile-library';
-        const target = filesystem.resolve(options.output);
-        if (sources.some(file => filesystem.resolve(file) === target))
-          throw new Error('Bundle output must differ from its sources.');
-        interpreter.mountFile('/load-core.lisp', embedded('compiler'));
-        await interpreter.evaluateAsync('(load "/load-core.lisp")', {eof: true});
-        const files = sources.map(file => lispString(file.split(path.sep).join('/'))).join(' ');
-        form = `(${operation} '(${files}) "/portable.wasm" :direct-linking ${directLinking ?? ':core'}` +
-          (options.native ? ' :native "/native.wasm")' : ')');
-      } else {
-        operation = options.optimize ? 'miricl-compiler:optimize-system' : 'miricl-bundle:dump-system';
-        const system = lispString(options.bundle ?? options.optimize);
-        const output = options.output ? ` :output ${lispString(options.output)}` : '';
-        const optimization = options.optimize
-          ? ` :entry-points '(${options.entryPoints.map(lispString).join(' ')}) :keep '(${options.keep.map(lispString).join(' ')})` +
-            (options.noStrip ? ' :strip nil' : '') +
-            (options.native ? ' :native t' : '') +
-            (options.report ? ` :report ${lispString(options.report)}` : '')
-          : '';
-        form = `(${operation} ${system}${output}${optimization})`;
-      }
-      const workload = options.optimize ?? options.bundle;
-      const workloadScope = 'application';
-      const result = await collectCompilationStatistics(interpreter,
-        {workload, workloadScope, phase: operation, compilationMode: options.native ? 'mixed' : 'portable',
-          reason: options.native ? 'Collects portable and native compilation together.' : undefined},
-        () => interpreter.evaluateAsync(form, {eof: true}));
-      if (!sources && result.output) process.stdout.write(result.output);
-      warnings(result);
-      if (sources) {
-        await filesystem.publishFile(options.native ? '/native.wasm' : '/portable.wasm', options.output);
-        console.log(options.output);
-      } else await filesystem.publish();
-      if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
-        await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
-          compilationMode: options.native ? 'native' : 'portable', status: 'complete', recordType: 'measurement', counters: [],
-          runtimeBytes: compilerImage?.length ?? (await fs.stat(selectedImage)).size, outputBytes: (await fs.stat(filesystem.resolve(options.output))).size});
-    } catch (error) { report(error); process.exitCode = 1; }
-    finally { filesystem.close(); interpreter.close(); }
-  } else if (interpreter.terminal) {
-    // Application images own their reader, multiline input and prompts.
-    const {start, readLine, end} = interpreter.terminal;
-    const input = readline.createInterface({input: process.stdin, output: process.stdout});
-    let quit = false;
-    input.on('SIGINT', () => { quit = true; input.close(); });
-    try {
-      process.stdout.write((await start()).output);
-      for await (const line of input) {
-        const result = await readLine(line);
-        process.stdout.write(result.output);
-        if (result.quit) {quit = true; break;}
-      }
-      if (!quit) {
-        process.stdout.write((await end()).output);
-        await sockets?.wait();
-      }
-    } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
-  } else {
-    const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    const input = readline.createInterface({input: process.stdin, output: process.stdout, terminal});
-    let pending = '', submission = 0, quit = false, ended = false, evaluating = false, finished = false;
-    const lines = [];
-    const commands = new Set();
-    let finish;
-    const done = new Promise(resolve => {finish = resolve;});
-    function prompt() {
-      if (ended || finished) return;
-      const debugPrompt = debuggerUI.ready ? debuggerUI.prompt() : '';
-      if (terminal) { input.setPrompt(debugPrompt || (pending ? '...> ' : 'miricl> ')); input.prompt(); }
-      else if (debugPrompt) process.stdout.write(debugPrompt);
-    }
-    async function submit(source, eof = false) {
-      evaluating = true;
-      reports = [];
+    } else if (command || commandArgs) {
       try {
-        const result = await interpreter.evaluateAsync(source,
-          {eof, source: `<repl-${submission}>`, revision: submission});
+        if (!command) throw new Error('This image does not accept program arguments.');
+        const result = await interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true});
         if (result.output) process.stdout.write(result.output);
         warnings(result);
         await filesystem.publish();
-        if (!result.incomplete) pending = '';
-        if (result.quit) {quit = true; lines.length = 0; input.close();}
-      } catch (error) {
-        report(error);
-        pending = '';
-        if (eof || disableDebugger) process.exitCode = 1;
-        if (disableDebugger) {quit = true; lines.length = 0; input.close();}
+        if (status === undefined) throw new Error('The program did not report an exit status.');
+        process.exitCode = status;
+      } catch (error) { report(error); process.exitCode = 1; }
+      finally { sockets?.close(); filesystem.close(); interpreter.close(); }
+    } else if (options.bundle || options.optimize) {
+      try {
+        let operation, form;
+        if (sources) {
+          operation = 'miriclj:compile-library';
+          const target = filesystem.resolve(options.output);
+          if (sources.some(file => filesystem.resolve(file) === target))
+            throw new Error('Bundle output must differ from its sources.');
+          interpreter.mountFile('/load-core.lisp', embedded('compiler'));
+          await interpreter.evaluateAsync('(load "/load-core.lisp")', {eof: true});
+          const files = sources.map(file => lispString(file.split(path.sep).join('/'))).join(' ');
+          form = `(${operation} '(${files}) "/portable.wasm" :direct-linking ${directLinking ?? ':core'}` +
+            (options.native ? ' :native "/native.wasm")' : ')');
+        } else {
+          operation = options.optimize ? 'miricl-compiler:optimize-system' : 'miricl-bundle:dump-system';
+          const system = lispString(options.bundle ?? options.optimize);
+          const output = options.output ? ` :output ${lispString(options.output)}` : '';
+          const optimization = options.optimize
+            ? ` :entry-points '(${options.entryPoints.map(lispString).join(' ')}) :keep '(${options.keep.map(lispString).join(' ')})` +
+              (options.noStrip ? ' :strip nil' : '') +
+              (options.native ? ' :native t' : '') +
+              (options.report ? ` :report ${lispString(options.report)}` : '')
+            : '';
+          form = `(${operation} ${system}${output}${optimization})`;
+        }
+        const workload = options.optimize ?? options.bundle;
+        const workloadScope = 'application';
+        const result = await collectCompilationStatistics(interpreter,
+          {workload, workloadScope, phase: operation, compilationMode: options.native ? 'mixed' : 'portable',
+            reason: options.native ? 'Collects portable and native compilation together.' : undefined},
+          () => interpreter.evaluateAsync(form, {eof: true}));
+        if (!sources && result.output) process.stdout.write(result.output);
+        warnings(result);
+        if (sources) {
+          await filesystem.publishFile(options.native ? '/native.wasm' : '/portable.wasm', options.output);
+          console.log(options.output);
+        } else await filesystem.publish();
+        if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
+          await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
+            compilationMode: options.native ? 'native' : 'portable', status: 'complete', recordType: 'measurement', counters: [],
+            runtimeBytes: compilerImage?.length ?? (await fs.stat(selectedImage)).size, outputBytes: (await fs.stat(filesystem.resolve(options.output))).size});
+      } catch (error) { report(error); process.exitCode = 1; }
+      finally { filesystem.close(); interpreter.close(); }
+    } else if (interpreter.terminal) {
+      // Application images own their reader, multiline input and prompts.
+      const {start, readLine, end} = interpreter.terminal;
+      const input = readline.createInterface({input: process.stdin, output: process.stdout});
+      let quit = false;
+      input.on('SIGINT', () => { quit = true; input.close(); });
+      try {
+        process.stdout.write((await start()).output);
+        for await (const line of input) {
+          const result = await readLine(line);
+          process.stdout.write(result.output);
+          if (result.quit) {quit = true; break;}
+        }
+        if (!quit) {
+          process.stdout.write((await end()).output);
+          await sockets?.wait();
+        }
+      } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
+    } else {
+      const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      const input = readline.createInterface({input: process.stdin, output: process.stdout, terminal});
+      let pending = '', submission = 0, quit = false, ended = false, evaluating = false, finished = false;
+      const lines = [];
+      const commands = new Set();
+      let finish;
+      const done = new Promise(resolve => {finish = resolve;});
+      function prompt() {
+        if (ended || finished) return;
+        const debugPrompt = debuggerUI.ready ? debuggerUI.prompt() : '';
+        if (terminal) { input.setPrompt(debugPrompt || (pending ? '...> ' : 'miricl> ')); input.prompt(); }
+        else if (debugPrompt) process.stdout.write(debugPrompt);
       }
-      finally {evaluating = false; pump(); prompt();}
-    }
-    function pump() {
-      if (finished) return;
-      const stop = debuggerUI.active;
-      if (stop) {
-        const local = /^(sessions?|threads|help|\?)\b/i.test(lines[0] ?? '');
-        if ((!debuggerUI.ready && !local) || commands.has(stop.stopId)) return;
-        const line = lines.length ? lines.shift() : ended ? 'abort' : undefined;
-        if (line === undefined) return;
-        commands.add(stop.stopId);
-        debuggerUI.command(line).finally(() => {commands.delete(stop.stopId); pump(); prompt();});
-        return;
+      async function submit(source, eof = false) {
+        evaluating = true;
+        reports = [];
+        try {
+          const result = await interpreter.evaluateAsync(source,
+            {eof, source: `<repl-${submission}>`, revision: submission});
+          if (result.output) process.stdout.write(result.output);
+          warnings(result);
+          await filesystem.publish();
+          if (!result.incomplete) pending = '';
+          if (result.quit) {quit = true; lines.length = 0; input.close();}
+        } catch (error) {
+          report(error);
+          pending = '';
+          if (eof || disableDebugger) process.exitCode = 1;
+          if (disableDebugger) {quit = true; lines.length = 0; input.close();}
+        }
+        finally {evaluating = false; pump(); prompt();}
       }
-      if (evaluating) return;
-      while (!pending && lines[0]?.trim() === ',details') {
-        lines.shift();
-        if (!reports.length) process.stderr.write('No diagnostic for the previous input.\n');
-        for (const {diagnostic, backtrace} of reports)
-          process.stderr.write(diagnosticUI.format(diagnostic, 'all', backtrace) + '\n');
+      function pump() {
+        if (finished) return;
+        const stop = debuggerUI.active;
+        if (stop) {
+          const local = /^(sessions?|threads|help|\?)\b/i.test(lines[0] ?? '');
+          if ((!debuggerUI.ready && !local) || commands.has(stop.stopId)) return;
+          const line = lines.length ? lines.shift() : ended ? 'abort' : undefined;
+          if (line === undefined) return;
+          commands.add(stop.stopId);
+          debuggerUI.command(line).finally(() => {commands.delete(stop.stopId); pump(); prompt();});
+          return;
+        }
+        if (evaluating) return;
+        while (!pending && lines[0]?.trim() === ',details') {
+          lines.shift();
+          if (!reports.length) process.stderr.write('No diagnostic for the previous input.\n');
+          for (const {diagnostic, backtrace} of reports)
+            process.stderr.write(diagnosticUI.format(diagnostic, 'all', backtrace) + '\n');
+          prompt();
+        }
+        if (lines.length) {
+          if (!pending) submission++;
+          pending += lines.shift() + '\n';
+          void submit(pending);
+          return;
+        }
+        if (ended) {
+          if (pending && !quit) {const source = pending; pending = ''; void submit(source, true);}
+          else {finished = true; finish();}
+        }
+      }
+      debuggerUI.onReady = () => {pump(); prompt();};
+      input.on('line', line => {lines.push(line); pump();});
+      input.on('close', () => {ended = true; pump();});
+      input.on('SIGINT', () => {
+        if (debuggerUI.active) {lines.unshift('abort'); pump();}
+        else if (pending) {pending = ''; process.stdout.write('\n'); prompt();}
+        else {quit = true; input.close();}
+      });
+      try {
         prompt();
-      }
-      if (lines.length) {
-        if (!pending) submission++;
-        pending += lines.shift() + '\n';
-        void submit(pending);
-        return;
-      }
-      if (ended) {
-        if (pending && !quit) {const source = pending; pending = ''; void submit(source, true);}
-        else {finished = true; finish();}
-      }
+        await done;
+        if (!quit) await sockets?.wait();
+      } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
     }
-    debuggerUI.onReady = () => {pump(); prompt();};
-    input.on('line', line => {lines.push(line); pump();});
-    input.on('close', () => {ended = true; pump();});
-    input.on('SIGINT', () => {
-      if (debuggerUI.active) {lines.unshift('abort'); pump();}
-      else if (pending) {pending = ''; process.stdout.write('\n'); prompt();}
-      else {quit = true; input.close();}
-    });
-    try {
-      prompt();
-      await done;
-      if (!quit) await sockets?.wait();
-    } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
   }
 }

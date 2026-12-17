@@ -14,6 +14,7 @@ import {examples as fricasExamples} from '../fricas/examples.mjs';
 import {examples as acl2Examples} from '../acl2/examples.mjs';
 import {examples as coaltonExamples} from '../coalton/examples.mjs';
 import {examples as lispExamples} from './repl-examples.mjs';
+import {checkOrangutan} from '../tests/helpers/chess-example.mjs';
 
 const [site, output, ...options] = process.argv.slice(2);
 if (!site || !output) throw new Error('Expected SITE OUTPUT.json [--app NAME] [--timeout MILLISECONDS].');
@@ -482,6 +483,8 @@ async function workerExamples(application, {js, wait}) {
       assert.doesNotMatch(measured.output, /System error|Internal Error|ACL2 Error|HARD ACL2 ERROR/i);
       if (application.id === 'repl' && example.id === 'compilation' && embeddedSourceMatches)
         assert.match(measured.output, /(?:^|\n)144\s+25\s*$/u, 'Both recompiled functions should run.');
+      if (application.id === 'repl' && example.id === 'chess' && embeddedSourceMatches)
+        checkOrangutan(measured.output);
       if (orderExample) await checkOrderCorrection({js, wait}, example);
       if (application.id === 'repl' && example.id === 'cost' && embeddedSourceMatches)
         await checkInvoice({js, wait}, example, measured.output);
@@ -495,7 +498,7 @@ async function workerExamples(application, {js, wait}) {
     }, embeddedSourceMatches && (application.id === 'maxima' || application.id === 'fricas'
       || application.id === 'coalton' && example.mode === 'expression'
       || application.id === 'acl2' && ['arithmetic','inspect'].includes(example.id)
-      || application.id === 'repl' && ['arithmetic','loop','environment'].includes(example.id)));
+      || application.id === 'repl' && ['arithmetic','loop','environment','chess'].includes(example.id)));
   }
 }
 

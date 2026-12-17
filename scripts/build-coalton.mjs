@@ -5,6 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {examples, documentationSource} from '../coalton/examples.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {versionAssets} from './version-assets.mjs';
 import {gzipSnapshot} from './wasm-size.mjs';
 const root = path.resolve(import.meta.dirname, '..');
@@ -50,7 +51,8 @@ await Promise.all([
   fs.writeFile(path.join(output, 'examples.mjs'),
     exampleSource.replaceAll('@@REVISION@@', revision)),
   ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
-  ...['miricl-loader.mjs', 'coalton.mjs', 'repl-debugger.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
+  fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
+  ...['coalton.mjs', 'repl-debugger.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   fs.copyFile(path.join(root, 'vendor/coalton/LICENSE.txt'), path.join(output, 'LICENSE.txt')),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE')),
 ]);

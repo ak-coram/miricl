@@ -21,8 +21,6 @@
           unless (assoc primitive short) collect
       #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op primitive)))
         (then ,(wat-arity minimum (or maximum 2147483647) #@(local.get $count))
-          ,@(when (eq name 'miricl-js:callback)
-              (list (wat-fragment #@(call $check-type (local.get $a) (call $symbol (i32.const ,(runtime-symbol-id 'function)))))))
           (call $clear-values)
           (return_call $javascript (i32.const ,operation)
             ,(wat-fragment (if (eq name 'miricl-js:array) #@(local.get $args) #@(local.get $a)))

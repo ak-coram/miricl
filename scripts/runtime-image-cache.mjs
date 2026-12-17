@@ -44,7 +44,8 @@ export async function runtimeInputKey({workspace = root, execute = run} = {}) {
   add('setup-miricl', await read('.github/actions/setup-miricl/action.yml'));
   add('package-local-nicknames', await read('compatibility/package-local-nicknames.lisp'));
   for (const name of tracked.filter(name => name.startsWith('patches/asdf/')).sort()) add(name, await read(name));
-  for (const name of ['compatibility/quicklisp-host.lisp', 'compatibility/quicklisp.lisp', 'patches/quicklisp.patch'])
+  for (const name of ['package.json', 'package-lock.json', 'compatibility/js-modules.lisp', 'compatibility/js-bindings.lisp',
+    'compatibility/quicklisp-host.lisp', 'compatibility/quicklisp.lisp', 'patches/quicklisp.patch'])
     add(name, await read(name));
   for (const project of ['asdf', 'quicklisp-client']) {
     const directory = path.join(root, 'vendor', project);

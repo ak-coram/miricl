@@ -8,6 +8,8 @@ import os from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
 import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-bridge-fixture.mjs';
 import {examples} from './examples.mjs';
+import {checkOrangutan} from '../tests/helpers/chess-example.mjs';
+import {checkProjectWorksheet} from '../tests/helpers/worksheet-project.mjs';
 
 const target = process.argv[2] ?? 'build/miriclj/site';
 const library = process.argv[3];
@@ -168,6 +170,13 @@ try {
     await selectExample(id);
     assert.equal(await submit(), value, id);
   }
+  await selectExample('chess');
+  const opening = await js(byId('source') + '.value');
+  for (const move of ['Nf6', 'Nc6']) {
+    await submit(opening.replace('"Nf6"', JSON.stringify(move)));
+    checkOrangutan(await js(`Array.from(document.querySelectorAll('#history li:last-child pre:not(.input)'),
+      node => node.textContent).join('\\n')`), move);
+  }
   await selectExample('braking');
   const braking = await js(byId('source') + '.value');
   assert.equal(await submit(), '[65.0 65.0]');
@@ -320,7 +329,12 @@ try {
     try {
       host = await startHost(runtime, path.resolve(root, 'miriclj-repl.wasm'), 'dev-server+repl-bridge',
         root, editor ? {http, editor: [editor.editorPort]} : {http});
-      await run('Page.navigate', {url: `http://127.0.0.1:${http}/index.html?dev=${testPorts.websocket}`});
+      const worksheet = `http://127.0.0.1:${http}/index.html?dev=${testPorts.websocket}`;
+      // Only the editor setup has a disposable project directory.
+      if (editor && runtime === 'node') {
+        await checkProjectWorksheet({command: run, evaluate: js}, root, worksheet,
+          '(miriclj/js-export "chess.js" "projectAnswer")');
+      } else await run('Page.navigate', {url: worksheet});
       await until('document.querySelector("#evaluate")?.disabled === false');
       await until('document.querySelector("[data-miricl-status=live]") && document.title.startsWith("●")');
       terminal = await connectTerminal();

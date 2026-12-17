@@ -43,13 +43,20 @@
       (setf (gethash "arglists" info) (miriclj:pr-value args))))
   info)
 
-(defun lookup-info (ns name)
+(defun display-owner (owner)
+  (or (gethash owner miriclj::*module-specifiers*) owner))
+
+(defun lookup-info (ns name &optional context)
   (unless (gethash ns miriclj::*namespaces*) (error "No such namespace: ~A" ns))
+  (multiple-value-bind (info interop) (interop-info name ns context)
+    (when interop (return-from lookup-info info)))
   (when (miriclj::special-form-name-p name)
     (let ((entry (assoc name *special-forms* :test #'equal)))
       (return-from lookup-info
         (dict "name" name "ns" "clojure.core" "special-form" "true"
               "forms" (list (cons name (cddr entry))) "doc" (second entry)))))
+  (let ((info (module-info ns name)))
+    (when info (return-from lookup-info info)))
   (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name))))
     (when var
       (let* ((meta (miriclj::var-metadata var))
@@ -71,9 +78,6 @@
         (add-hints info meta t t)
         (setf (gethash "arglists-str" info) (gethash "arglists" info ""))
         (values info var meta)))))
-
-(defun starts-with (text prefix)
-  (and (<= (length prefix) (length text)) (string= prefix text :end2 (length prefix))))
 
 (defun matches-name (text prefix &optional (separator #\-))
   ;; Match initial segments of dash-separated words as well as a plain
@@ -145,8 +149,27 @@
           ((or (meta-field meta "arglists") (functionp root) (miriclj::clj-function-p root)) "function")
           (t "var"))))
 
-(defun var-candidates (prefix ns extras)
+(defun module-candidates (ns scope head tail extras)
+  (let ((results nil))
+    (flet ((offer (name)
+             (when (matches-name name tail)
+               (let* ((text (concatenate 'string head name))
+                      (info (javascript-candidate (module-info ns text) text extras)))
+                 (when info (push info results))))))
+      (if scope
+          (let ((module (gethash scope miriclj::*module-specifiers*)))
+            (when module (mapc #'offer (js:members module))))
+          (dolist (name (miricl-threads:without-interrupts
+                          (loop with base = (concatenate 'string ns "/")
+                                for local being the hash-keys of miriclj::*namespace-refers*
+                                when (starts-with local base) collect (subseq local (length base)))))
+            (offer name))))
+    results))
+
+(defun var-candidates (prefix ns extras &optional context)
   (when (starts-with prefix ":") (return-from var-candidates (keyword-candidates prefix ns)))
+  (multiple-value-bind (results interop) (interop-candidates prefix ns context extras)
+    (when interop (return-from var-candidates results)))
   (let* ((literal (or (find-if (lambda (s) (starts-with prefix s)) '("@@#'" "@#'" "#'" "'" "@")) ""))
          (body (subseq prefix (length literal)))
          (slash (miriclj::namespace-separator body))
@@ -156,9 +179,12 @@
                          qualifier)))
          (tail (if slash (subseq body (1+ slash)) body))
          (head (if slash (subseq prefix 0 (- (length prefix) (length tail))) literal))
-         (docs (member "docs" extras :test #'equal))
+         (docs (or (member "docs" extras :test #'equal) (member "doc" extras :test #'equal)))
          (args (member "arglists" extras :test #'equal))
-         (results nil))
+         (results (when (and (zerop (length literal))
+                             (plusp (hash-table-count miriclj::*module-specifiers*))
+                             (miriclj::javascript-available-p))
+                    (module-candidates ns scope head tail extras))))
     (dolist (var (registry-vars))
       (let* ((qualified (miriclj::clj-var-qualified-name var))
              (name (subseq qualified (1+ (position #\/ qualified)))))
@@ -204,15 +230,16 @@
               (if custom
                   (wire-value (miriclj::invoke-value-2 custom (miriclj::%name :symbol ns)
                                                         (miriclj::%name :symbol name)))
-                  (lookup-info ns name)))
+                  (lookup-info ns name (field job "context"))))
         (let* ((options (field job "options" (dict)))
-               (extra (gethash "extra-metadata" options)))
+               (extra (field job "extra-metadata" (gethash "extra-metadata" options)))
+               (context (field job "context" (gethash "context" options))))
           (unless (and (listp extra) (every #'stringp extra)) (error "Invalid extra-metadata."))
           (dict "completions"
                 (if custom
                     (wire-value (miriclj::invoke-value-3 custom name (miriclj::%name :symbol ns)
                                                           (completion-options options extra)))
-                    (sort (var-candidates name (if (gethash ns miriclj::*namespaces*) ns "user") extra)
+                    (sort (var-candidates name (if (gethash ns miriclj::*namespaces*) ns "user") extra context)
                           #'string< :key (lambda (v) (gethash "candidate" v)))))))))
 
 (defun queue-query (request)
@@ -220,10 +247,12 @@
 
 (register "lookup" 'queue-query "Resolve a symbol and return its public metadata."
           (dict "sym" "Symbol name.")
-          (dict "ns" "Resolution namespace." "lookup-fn" "Qualified function of namespace and symbol.")
+          (dict "ns" "Resolution namespace." "lookup-fn" "Qualified function of namespace and symbol."
+                "context" "Enclosing form with the symbol replaced by __prefix__.")
           (dict "info" "Symbol metadata."))
 (register "completions" 'queue-query "Complete names in a live namespace."
           (dict "prefix" "Prefix to complete.")
           (dict "ns" "Resolution namespace." "complete-fn" "Qualified completion function."
-                "options" "Use extra-metadata for docs and arglists.")
+                "options" "Use extra-metadata for docs and arglists."
+                "context" "Enclosing form with the symbol replaced by __prefix__.")
           (dict "completions" "Candidates with type and namespace."))

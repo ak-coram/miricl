@@ -6,6 +6,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync, gunzipSync} from 'node:zlib';
 import {clysmFiles} from './clysm-files.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -21,7 +22,7 @@ const [image, inventory, template, workerSource, loader, filesystem, jsffi, comm
   fs.readFile(imagePath), clysmFiles(root),
   fs.readFile(path.join(root, 'clysm/index.html'), 'utf8'),
   fs.readFile(path.join(root, 'clysm/worker.mjs'), 'utf8'),
-  fs.readFile(path.join(root, 'scripts/miricl-loader.mjs'), 'utf8'),
+  fs.readFile(applicationLoaderPath(imagePath), 'utf8'),
   fs.readFile(path.join(root, 'scripts/filesystem-archive.mjs'), 'utf8'),
   fs.readFile(path.join(root, 'clysm/upstream/host/jsffi.mjs'), 'utf8'),
   fs.readFile(path.join(root, 'clysm/upstream/host/common.mjs'), 'utf8'),

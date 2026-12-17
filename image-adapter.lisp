@@ -6,7 +6,8 @@
 (defun image-javascript-adapter-bytes ()
   ;; Content identity, rather than timestamps, also catches rapid edits and
   ;; replacement of source files while a persistent host compiler remains live.
-  (let* ((names '("scripts/build-adapter.mjs" "scripts/miricl.mjs"
+  (let* ((names '("package.json" "package-lock.json"
+                  "scripts/build-adapter.mjs" "scripts/miricl.mjs"
                   "scripts/dev-repl.mjs" "scripts/dev-filesystem.mjs"
                   "scripts/dev-status.mjs" "scripts/loopback.mjs"))
          (sources (mapcar (lambda (name)

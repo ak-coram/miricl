@@ -8,6 +8,8 @@ import {versionAssets} from './version-assets.mjs';
 import {gzipSnapshot} from './wasm-size.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {initializeMiriclj} from './snapshot-miriclj.mjs';
+import {loaderSource} from './build-adapter.mjs';
+import {chessModule} from './build-repl-modules.mjs';
 import {examples} from '../miriclj/examples.mjs';
 
 const root = path.resolve(import.meta.dirname, '..'), app = path.join(root, 'miriclj');
@@ -96,16 +98,21 @@ const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs',
   ...new Set(examples.map(example => example.file))];
 const shared = ['repl-debugger.mjs', 'repl-diagnostics.mjs', 'miricl-loader.mjs',
   'dev-status.mjs', 'repl-development.mjs'];
-const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css'];
+const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css', 'repl-modules.mjs'];
+const chess = 'examples/chess.mjs';
 await Promise.all([
+  chessModule().then(bytes => fs.writeFile(path.join(site, chess), bytes)),
   ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),
   fs.writeFile(path.join(directory, 'miriclj-image.wasm'), image),
-  ...shared.map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
+  ...shared.map(name => name === 'miricl-loader.mjs'
+    ? loaderSource().then(code => fs.writeFile(path.join(site, name), code))
+    : fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
   ...worksheet.map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(site, name))),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(site, 'LICENSE')),
   fs.writeFile(path.join(site, imageName), gzipSnapshot(image)),
 ]);
 const dependencies = await fs.readdir(path.join(app, 'quicklisp'));
+// chess.mjs carries its own license. These notices also ship with the CLI.
 const notices = [];
 for (const name of dependencies.sort()) {
   const dir = path.join(app, 'quicklisp', name);
@@ -123,7 +130,7 @@ for (const name of dependencies.sort()) {
   }
 }
 await fs.writeFile(path.join(site, 'DEPENDENCY-LICENSES.txt'), notices.join('\n\n'));
-const assets = [...local, ...shared, ...worksheet, imageName, 'LICENSE', 'DEPENDENCY-LICENSES.txt'];
+const assets = [...local, ...shared, ...worksheet, chess, imageName, 'LICENSE', 'DEPENDENCY-LICENSES.txt'];
 const assetVersion = await versionAssets(site, assets);
 await fs.writeFile(path.join(site, 'build.json'), JSON.stringify({assetVersion, dependencies, assets}, null, 2) + '\n');
 const destination = path.join(directory, 'site');

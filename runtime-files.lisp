@@ -224,6 +224,17 @@
 
 (define-runtime-function $filesystem-native (($mode i32) ($path :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($entry :nullable-object) ($date f64))
+  ;; Read through the same overlay and provider as OPEN. Pass the resolved
+  ;; file to the asynchronous JavaScript service without mounting a copy.
+  #@(if (i32.or (i32.eq (local.get $mode) (i32.const 9)) (i32.eq (local.get $mode) (i32.const 10)))
+    (then
+      (if (i32.eqz (call $stringp-native (local.get $path))) (then (call $file-error (local.get $path))))
+      (if (i32.eqz (i32.or (ref.is_null (local.get $value)) (call $stringp-native (local.get $value))))
+        (then (call $file-error (local.get $path))))
+      (local.set $entry (call $source-file (local.get $path)))
+      (if (ref.is_null (local.get $entry)) (then (call $file-error (local.get $path))))
+      (return (call $host-file (i32.add (local.get $mode) (i32.const 1))
+        (call $cons (local.get $entry) (local.get $value))))))
   ;; Install the completed HTTPS response in the overlay only on success.
   #@(if (i32.eq (local.get $mode) (i32.const 8))
     (then

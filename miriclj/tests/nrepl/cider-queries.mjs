@@ -37,6 +37,29 @@ export async function ciderQueries(port) {
     assert.equal((await query('eldoc', {ns, sym:'secret'})).type, 'variable');
     assert.equal((await query('eldoc', {ns, sym:'twice'})).type, 'macro');
     assert.deepEqual((await query('complete', {prefix:'inv/ch'})).completions.map(c => c.candidate), [sym]);
+    const complete = async (prefix, context) =>
+      (await query('complete', {prefix, context})).completions.map(c => c.candidate);
+    assert.ok((await complete('js/Ma', '')).includes('js/Math'));
+    assert.deepEqual(await complete('js/Math.ma', ''), ['js/Math.max']);
+    assert.deepEqual(await complete('js/Math.MA', ''), []);
+    assert.deepEqual(await complete('js/String.prototype.toUpper', ''), ['js/String.prototype.toUpperCase']);
+    assert.deepEqual(await complete('.ma', code.method), ['.max']);
+    assert.deepEqual(await complete('ma', code.long), ['max']);
+    assert.deepEqual(await complete('ma', code.nested), ['max']);
+    assert.deepEqual(await complete('.-pathn', code.property), ['.-pathname']);
+    assert.deepEqual(await complete('.-camel', code.literal), ['.-camelCase']);
+    assert.deepEqual(await complete('.incl', code.array), ['.includes']);
+    assert.deepEqual(await complete('.toUpper', code.text), ['.toUpperCase']);
+    assert.deepEqual(await complete('.cle', code.constructor), ['.clear']);
+    assert.deepEqual(await complete('.ma', code.unknown), []);
+    assert.equal((await query('info', {sym: 'js/Math.PI'}))['js-kind'], 'number');
+    assert.equal((await query('eldoc', {sym: '.max', context: code.method})).type, 'function');
+    const {info: member} = await run('lookup', {sym: '.-pathname', context: code.property});
+    assert.equal(member.name, 'pathname');
+    assert.equal(member['js-kind'], 'unknown');
+    assert.deepEqual((await run('completions', {prefix: 'js/Math.ma'})).completions.map(c => c.candidate),
+      ['js/Math.max']);
+    await query('info', {sym: 'js/Math.nonexistent'}, 'no-info');
     const names = (await query('ns-list', {'exclude-regexps':['^cider.checkout', '^nrepl']}))['ns-list'];
     assert.ok(names.includes(ns) && !names.includes('cider.checkout') && !names.includes('nrepl.server'));
     assert.equal((await query('ns-path', {ns})).path, 'invoice.clj');

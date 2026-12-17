@@ -89,7 +89,9 @@ export function buildAsdf(output = path.join(root, 'build/asdf')) {
     // UIOP's feature-dependent package imports and nickname installers.
     fs.writeFileSync(temporary,
       fs.readFileSync(path.join(root, 'compatibility/package-local-nicknames.lisp'), 'utf8') + '\n' +
-      fs.readFileSync(path.join(source, 'build/asdf.lisp'), 'utf8') + '\n' + quicklisp);
+      fs.readFileSync(path.join(source, 'build/asdf.lisp'), 'utf8') + '\n' + quicklisp + '\n' +
+      fs.readFileSync(path.join(root, 'compatibility/js-modules.lisp'), 'utf8') + '\n' +
+      fs.readFileSync(path.join(root, 'compatibility/js-bindings.lisp'), 'utf8'));
     fs.renameSync(temporary, path.join(output, 'asdf.lisp'));
     return path.join(output, 'asdf.lisp');
   } finally {

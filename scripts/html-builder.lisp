@@ -54,7 +54,7 @@
   ;; Keep the editable sources outside both the runtime and JS strings.
   (with-output-to-string (out)
     (dolist (name '("compilation" "diagnostics" "cost" "bindings" "timetable"
-                    "seats" "receipt" "compiler-notes" "stock"))
+                    "seats" "receipt" "compiler-notes" "stock" "chess"))
       (let* ((file (merge-pathnames (format nil "scripts/examples/~A.lisp" name) root))
              (source (uiop:read-file-string file :external-format :utf-8)))
         (when (search "</script" source :test #'char-equal)
@@ -70,7 +70,11 @@
                                           :external-format :utf-8))
          ;; The image owns its adapter. Inline only the generic loader as a
          ;; classic script, so workers and pages also run directly from file://.
-         (loader (browser-inline-module (merge-pathnames "scripts/miricl-loader.mjs" root))))
+         (loader (uiop:run-program
+                   (list (or (uiop:getenv "NODE") "node")
+                         (namestring (merge-pathnames "scripts/build-adapter.mjs" root))
+                         "--inline-loader")
+                   :output :string :error-output *error-output* :external-format :utf-8)))
     ;; Explicit distribution input avoids rebuilding the compiler when CI reuses
     ;; matching runtime artifacts. Ordinary callers still build current sources.
     (unless image
@@ -97,8 +101,14 @@
                                            :external-format :utf-8))
               replacements))
       (when (search "@@MIRICL_EXAMPLE_SOURCES@@" template)
-        (push (cons "@@MIRICL_EXAMPLE_SOURCES@@" (browser-example-sources root)) replacements))
+        (push (cons "@@MIRICL_EXAMPLE_SOURCES@@" (browser-example-sources root)) replacements)
+        (push (cons "@@MIRICL_CHESS@@"
+                    (uiop:run-program
+                     (list (or (uiop:getenv "NODE") "node")
+                           (namestring (merge-pathnames "scripts/build-repl-modules.mjs" root)))
+                     :output :string :error-output *error-output*)) replacements))
       (dolist (entry '(("@@MIRICL_SESSION_STORE@@" . "app-common/session-store.mjs")
+                       ("@@MIRICL_REPL_MODULES@@" . "app-common/repl-modules.mjs")
                        ("@@MIRICL_REPL_EXAMPLES@@" . "scripts/repl-examples.mjs")
                        ("@@MIRICL_REPL_DIAGNOSTICS@@" . "scripts/repl-diagnostics.mjs")
                        ("@@MIRICL_REPL_DEBUGGER@@" . "scripts/repl-debugger.mjs")

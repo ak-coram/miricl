@@ -177,6 +177,14 @@ function start(onReady) {
     $('#startup-output').textContent = ''; $('#startup-details').hidden = true; $('#startup-details').open = false;
   }
   const running = worker = config.createWorker ? config.createWorker() : new Worker('./worker.mjs', {type: 'module'});
+  function failWorker(message, details) {
+    // A worker can report a startup failure after opening a development
+    // connection. Release it now and ignore any messages already queued.
+    worker = undefined;
+    running.terminate();
+    starting = false; ready = false; readyAction = undefined; prompt.hidden = true;
+    startupError(message, details);
+  }
   running.onmessage = ({data}) => {
     if (worker !== running) return;
     if (debuggerUI?.message(data)) return;
@@ -235,7 +243,7 @@ function start(onReady) {
       }
     }
     if (data.type === 'error') {
-      if (!ready || data.fatal) {starting = false; ready = false; readyAction = undefined; startupError(data.message, [data.output, data.backtrace].filter(Boolean).join('\n'));}
+      if (!ready || data.fatal) failWorker(data.message, [data.output, data.backtrace].filter(Boolean).join('\n'));
       if (replay) {replay = null; busy = false; viewing = true; controls(); setStatus(`Resume stopped: ${data.message}`); return;}
       if (active) {
         if (data.output) recordOutput(data.output);
@@ -252,9 +260,10 @@ function start(onReady) {
   };
   running.onerror = event => {
     if (worker !== running) return;
-    starting = false; ready = false; readyAction = undefined; busy = false; replay = null;
+    failWorker(event.message);
+    busy = false; replay = null;
     if (active) {recordOutput(event.message, 'error'); active.state = 'error'; active = null; activeNode = null; save();}
-    startupError(event.message); setStatus(event.message); controls();
+    setStatus(event.message); controls();
   };
   running.postMessage({type: 'start'});
 }

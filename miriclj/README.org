@@ -338,6 +338,30 @@ the browser worksheet. =(js-available?)= returns =true= on both.
 The worksheet runs in a worker. For DOM access through
 =js/document=, embed miriclj in the page's main thread.
 
+** Prepare and require modules
+
+See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications. The
+[[https://ak-coram.github.io/miricl/miriclj/][browser worksheet]] preloads =chess.js= for the [[file:examples/chess.clj][chess example]].
+
+=miriclj --prepare-deps= reads string imports from =ns= forms in
+=.clj= and =.cljc= files and uses the project's =package.json=.
+Select additional entries with =--js-entry= or =miricl.entries=.
+The launcher preloads =node_modules/.miricl/miricl.js.gz=. Repeat
+preparation and restart after changing dependencies.
+
+String imports accept =:as=, =:refer= and =:default=. Exports are live
+and case-sensitive. At the REPL, =require= accepts a quoted vector and
+can also load Node built-ins and installed packages synchronously.
+
+- =miriclj/js-available-modules= lists candidates for =require=.
+  =miriclj/js-modules= lists registered modules.
+- =miriclj/js-exports= and =miriclj/js-describe-export= support
+  [[file:../editor.org::*Completion and help for JavaScript exports][editor completion and help]]. =miriclj/js-module= and =miriclj/js-export=
+  return live values.
+- =miriclj/js-bundle-modules= inspects a bundle in the guest filesystem.
+  =miriclj/load-js-bundle= loads it. =miriclj/load-js-module= takes
+  a module name and the path to a self-contained ES module.
+
 ** Call JavaScript from Clojure
 
 Use =js/= to access a global, including a dotted path such as
@@ -471,6 +495,11 @@ index and array, so the callback needs to accept all three arguments.
 Passing the same function again reuses its JavaScript callback. Keep
 the function if you plan to remove an event listener later.
 
+=this-as= binds the JavaScript receiver to a local name without changing
+the callback arguments. =miriclj/js-subclass= takes a base constructor
+and pairs of method names and functions. Its optional ="constructor"=
+method runs after =super=. See the [[file:tests/js-modules.clj][interop tests]].
+
 Use =app.clojureFunction= with a fully qualified name to get a JavaScript
 function. It follows the Var, so redefining the function at the REPL
 updates existing listeners. The [[*Develop your own browser app][browser app above]] makes this lookup
@@ -497,6 +526,11 @@ inspect the value JavaScript threw.
      (catch :default e (.-name (ex-cause e))))
 ;; => "SyntaxError"
 #+end_src
+
+=instance?= and =catch= accept JavaScript constructors named through
+module aliases, referred exports, local bindings or Vars. A typed
+JavaScript catch binds the original exception. =throw= accepts
+JavaScript =Error= instances.
 
 * Run with Wasmtime
 

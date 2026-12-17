@@ -36,6 +36,23 @@ try {
     `${await fs.realpath(output)}::images`, `${await fs.realpath(dependency)}::quicklisp/fset`]);
   assert.ok(args.includes('--http-port=18080') && args.includes('--websocket-port=14060'));
   assert.deepEqual(args.slice(-3), ['--repl-bridge', '--directory=app sources', '--literal=$(exit 1)']);
+
+  // Snapshots can live beside their runtime distribution or in a separate
+  // build directory. Check what actually ships after asset versioning.
+  const loader = 'miricl-loader.mjs';
+  const local = Buffer.from('export function loadMiricl() {}');
+  await fs.writeFile(path.join(output, loader), local);
+  const fallback = await fs.readFile(path.join(root, loader)).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return fs.readFile(path.join(root, 'scripts', loader));
+  });
+  await fs.copyFile(path.join(output, 'miricl.wasm'), path.join(temporary, 'miricl.wasm'));
+  for (const [name, directory, expected] of [['lem', output, local], ['mcclim', temporary, fallback]]) {
+    const site = path.join(temporary, name);
+    execFileSync(process.execPath, [path.join(root, name, 'page.mjs'), path.join(directory, 'miricl.wasm'), site]);
+    assert.deepEqual(await fs.readFile(path.join(site, loader)), expected);
+    assert.match(await fs.readFile(path.join(site, 'app.mjs'), 'utf8'), /miricl-loader\.mjs\?v=/u);
+  }
   console.log('Application setup: discovered dependencies, production build without optional libraries, and WASI preopens with quoted paths pass.');
 } finally {
   await fs.rm(temporary, {recursive: true, force: true});

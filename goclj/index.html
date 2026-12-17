@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#9999cc">
+<title>goclj / Go study</title>
+<link rel="stylesheet" href="./go.css">
+</head>
+<body>
+<main id="app"><p>Loading goclj…</p></main>
+<script type="module">
+  import {loadMiricl} from './miricl-loader.mjs';
+
+  const vm = await loadMiricl('./miriclj-image.wasm.gz', {
+    jsBundle: './node_modules/.miricl/miricl.js.gz'
+  });
+  const bundle = await fetch('./study.wasm');
+  if (!bundle.ok) throw new Error('Cannot load study.wasm: ' + bundle.status);
+  vm.mountFile('/study.wasm', await bundle.arrayBuffer());
+  await vm.evaluateClojure('(miriclj/load-library "/study.wasm")');
+  await vm.clojureFunction('goclj.app/mount!')(document.getElementById('app'));
+  globalThis.miriclInterpreter = vm;
+</script>
+</body>
+</html>

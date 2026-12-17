@@ -425,7 +425,8 @@
           (reader-issue r :reader "Reserved feature keyword :~A" (form-value feature)))
         (let* ((name (form-value feature))
                (ordinary (member name '("miriclj" "default") :test #'string=))
-               (matches (if (and *reader-feature-predicate* (not *suppress-data-readers*))
+               (matches (if (and *reader-feature-predicate* (not *suppress-data-readers*)
+                                 (not (eq (source-reader-mode r) :syntax)))
                             (funcall *reader-feature-predicate* origin name ordinary)
                             ordinary))
                (*suppress-data-readers* (or *suppress-data-readers* (not matches)))
@@ -485,7 +486,7 @@
   (loop with start = (source-reader-index r) for c = (take-source r) do
     (unless c (reader-issue r :incomplete "Unterminated regex literal"))
     (case c
-      (#\" (return (unless *suppress-data-readers*
+      (#\" (return (unless (or *suppress-data-readers* (eq (source-reader-mode r) :syntax))
                      (handler-case
                          (compile-pattern (subseq (source-reader-text r) start (1- (source-reader-index r))))
                        (clj-error (e) (reader-issue r :reader "~A" (clj-error-message e)))))))
@@ -524,7 +525,11 @@
                 (body (required-form r)))
            (setf (form-end tag) end)
            (cond (*suppress-data-readers* (derived-form origin :literal nil))
-                 ((and (eq (source-reader-mode r) :code) (equal name "js")) (read-js-literal r origin body))
+                 ((and (not (eq (source-reader-mode r) :edn)) (equal name "js"))
+                  (read-js-literal r origin body))
+                 ;; Module discovery and editor context need syntax, never a
+                 ;; user-supplied data reader or the value of its argument.
+                 ((eq (source-reader-mode r) :syntax) (derived-form origin :literal nil))
                  (t (let ((*diagnostic-form* tag))
                       (derived-form origin :literal (read-tagged-value r name (quoted-value body))))))))))))
 
@@ -581,7 +586,8 @@
     (decf (source-reader-depth r))))
 
 (defun read-form (r &optional (*read-cond* :allow))
-  (let ((*pending-reader-forms* :toplevel) (*suppress-data-readers* nil)
+  (let ((*pending-reader-forms* :toplevel)
+        (*suppress-data-readers* nil)
         (*reader-opener* nil) (*template-work-left* 65536)
         (miricl-debugger:*diagnostic-provider* #'clojure-diagnostic)
         (*diagnostic-reader* r) (*diagnostic-phase* :read-source)

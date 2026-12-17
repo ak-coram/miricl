@@ -9,8 +9,8 @@ for (const name of ['transport', 'filesystem-archive', 'mounted-filesystem', 'de
                     'hir-debugger', 'diagnostics', 'diagnostic-view', 'source-locations', 'definition-metadata',
                     'argument-diagnostics', 'threads',
                     'package-local-nicknames', 'hash-placement', 'hash-custom', 'hash-growth',
-                    'adapter-source', 'image-loader']) {
-  const usesWasi = (name === 'threads' || name === 'hash-custom') && wasi;
+                    'adapter-source', 'image-loader', 'js-modules', 'js-bindings']) {
+  const usesWasi = ['threads', 'hash-custom', 'js-modules'].includes(name) && wasi;
   console.log(`Implementation: ${name} (${image}${usesWasi ? `; ${wasi}` : ''})`);
   await import(`./implementation/${name}.mjs`);
 }

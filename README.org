@@ -24,6 +24,7 @@ of these applications.
 
 - [[https://ak-coram.github.io/miricl/todo.html][TODO]] (uses the interpreter)
 - [[https://ak-coram.github.io/miricl/game-of-life/][Game of Life]] (bundles a compiled ASDF application that uses FSet)
+- Go studies with React in [[https://ak-coram.github.io/miricl/gocl/][Common Lisp]] ([[file:gocl/README.org][gocl]]) and [[https://ak-coram.github.io/miricl/goclj/][Clojure]] ([[file:goclj/README.org][goclj]])
 - [[https://ak-coram.github.io/miricl/acl2/][ACL2]]
 - [[https://ak-coram.github.io/miricl/clysm/][Clysm]]
 - [[https://ak-coram.github.io/miricl/coalton/][Coalton]]
@@ -366,10 +367,13 @@ set the page's =dev.url= to match, for example
 Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/][Wasmtime 51 C API]]
 shared library. Make the library discoverable by your system loader.
 Set =QUICKLISP_SETUP= if Quicklisp is outside =~/quicklisp/setup.lisp=.
+The source build uses npm for Rolldown and the browser REPL's chess.js
+example. The launchers include all preparation and loading code.
 
 #+begin_src sh
 git -c core.autocrlf=false clone --recurse-submodules https://github.com/ak-coram/miricl.git
 cd miricl
+npm ci --ignore-scripts
 just build-asdf
 just test
 #+end_src
@@ -399,6 +403,38 @@ Use =(js:global)= for =globalThis= or pass a name to look up a global.
 =js:new= calls a constructor. =js:invoke= calls a method with its object
 as ~this~. For a function you already have, use =(js:call fn arg)= or
 =(js:call-with-this fn receiver arg)=.
+
+*** Prepare npm dependencies
+
+Declare =:npm-module= components in [[file:gocl/gocl.asd][ASDF]] and run =miricl --prepare-deps SYSTEM=.
+The launcher creates any missing local npm files and installs
+=rolldown@latest= unless =package.json= or =:js-build-tools= selects a
+version. Use =--js-entry= for additional entry points. The launcher and
+the browser REPL in =?dev= mode preload =node_modules/.miricl/miricl.js.gz=.
+Repeat preparation and restart after changing dependencies. See [[file:gocl/README.org][gocl]]
+and [[file:goclj/README.org][goclj]] for development and offline builds.
+
+*** JavaScript modules
+
+- =js:module= and =js:module-export= read live bindings. =js:require-module=
+  also resolves synchronous Node modules on Node. =js:modules= lists the
+  registry. =js:available-modules= adds Node built-ins and installed
+  direct dependencies. Standalone Wasmtime has no JavaScript engine.
+- =js:exports=, =js:describe-export=, =js:members= and =js:describe-path=
+  inspect names and metadata without calling getters. The ASDF library's
+  =js:define-module= generates a [[file:gocl/dom.lisp][Lisp package]] with live values and functions
+  for [[file:editor.org::*Complete JavaScript bindings][SLIME and SLY]]. Choose =:kebab= or =:exact= with =:naming=, override
+  names with =:rename=, and select =:error= or =:skip= with =:on-collision=.
+- =loadMiricl= accepts host namespaces in =modules=, optional =moduleMetadata=
+  and a prepared =jsBundle=. Use =dev.jsBundle= to preload a project.
+  From the virtual filesystem, =js:load-module= loads a self-contained
+  ES module, as in the [[file:app-common/repl-modules.mjs][worksheet loader]] for the [[file:scripts/examples/chess.lisp][chess.js example]].
+  See its [[file:scripts/build-repl-modules.mjs][standalone Rolldown command]].
+  =js:bundle-modules= inspects a prepared bundle and =js:load-module-bundle=
+  registers it. Use =evaluateAsync= for these file operations.
+- Load only trusted code. Saved images retain the loaded bundles.
+  Supply host namespaces again and repeat any Node-only imports on
+  restart. Recreate callbacks and other live JS objects.
 
 *** Lisp to JavaScript
 
@@ -463,6 +499,15 @@ the index and the array, which the callback ignores.
 
 See the [[file:scripts/todo.html][TODO source]] for DOM events and browser storage.
 
+With =:pass-this t=, =js:callback= passes the JavaScript receiver from
+each call as the first wrapped Lisp argument. Reusing the same function
+and option preserves callback identity for removing listeners.
+
+=js:subclass= takes a base constructor and pairs of method names and
+Lisp functions. Methods always receive the instance first. An optional
+="constructor"= runs after the base constructor with the same arguments.
+See the [[file:gocl/app.lisp][React component in gocl]].
+
 *** Define typed imports
 
 =js:define-import= defines a Lisp function with argument and result
@@ -488,7 +533,8 @@ const lisp = await loadMiricl("./miricl.wasm", {
 ;; => "Hello, Ada!"
 #+end_src
 
-Miricl checks =imports= first, then looks for a global such as =Math=.
+Miricl checks registered modules and =imports= before looking for a
+global such as =Math=. A host import and a module cannot share a name.
 Use an empty object name for =globalThis=. Give one type per argument
 in the parameter list and one result type after it.
 

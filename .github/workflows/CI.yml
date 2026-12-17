@@ -95,6 +95,8 @@ jobs:
         with:
           lisp: 'true'
           c-api: 'true'
+      - name: Install Rolldown and the browser REPL example
+        run: npm ci --ignore-scripts
       - name: Identify exact compiler, runtime, ASDF and host tool inputs
         id: runtime-inputs
         run: |
@@ -135,10 +137,11 @@ jobs:
       - name: Record reused compiler bootstrap
         if: steps.runtime-images.outputs.cache-hit == 'true'
         run: node scripts/write-compilation-coverage.mjs compiler-bootstrap true 'runtime image cache'
-      - name: Check TODO and shared application UI
+      - name: Check the offline REPL, TODO and shared application UI
         env:
           CHROMIUM: google-chrome
         run: |
+          node tests/browser-repl-modules.mjs miricl.html
           node tests/browser-todo.mjs todo.html
           node tests/session-sharing.mjs
           node tests/browser-session-sharing.mjs miricl.html
@@ -240,7 +243,14 @@ jobs:
           MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
         run: node tests/compiler-decisions.mjs miricl.wasm
       - name: Check Node and WASI implementation behavior
-        run: node tests/implementation.mjs miricl.wasm miricl-repl.wasm
+        run: |
+          npm ci --ignore-scripts
+          node tests/implementation.mjs miricl.wasm miricl-repl.wasm
+          node tests/implementation/js-dependencies.mjs
+      - name: Check module loading on a page and in a worker
+        env:
+          CHROMIUM: google-chrome
+        run: node tests/implementation/js-modules.mjs miricl-interpreter.wasm --browser
       - name: Check Quicklisp installation and offline reuse
         run: node tests/quicklisp.mjs
       - uses: actions/upload-artifact@v7
@@ -310,6 +320,7 @@ jobs:
       - name: Package and test miriclj
         if: matrix.app == 'miriclj'
         run: |
+          npm ci --ignore-scripts
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
           node scripts/build-miriclj.mjs
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
@@ -959,10 +970,72 @@ jobs:
         run: node tests/launcher.mjs build/launchers pwsh
       - name: Test miriclj with nREPL
         run: node miriclj/tests/launcher.mjs build/launchers pwsh
+      - name: Exercise local npm and Rolldown on Windows
+        run: node tests/prepare-js.mjs
+      - name: Prepare both counters with PowerShell
+        run: node tests/js-counter.mjs pwsh --prepare-only
+
+  js-modules:
+    name: JavaScript modules / ${{ matrix.os }}
+    needs: [common-lisp-editors, clojure-editor]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - uses: actions/download-artifact@v8
+        with:
+          name: miricl-editors
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriclj-nrepl
+      - name: Check project-local installs and offline reuse
+        run: node tests/prepare-js.mjs
+      - name: Prepare both counters on Apple Silicon
+        if: runner.os == 'macOS'
+        run: node tests/js-counter.mjs sh --prepare-only
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Linux'
+        with:
+          name: miricl-runtime
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Linux'
+        with:
+          name: application-miriclj
+          path: build/miriclj/site
+      - name: Check both editors and restore the React counters offline
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --ignore-scripts
+          node tests/js-counter.mjs
+      - name: Build and exercise both Go studies
+        if: runner.os == 'Linux'
+        run: |
+          test ! -e gocl/package.json
+          test ! -e gocl/package-lock.json
+          chmod +x build/launchers/miricl build/launchers/miriclj
+          just test-gocl test-goclj
+          node tests/go-dependencies.mjs
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: go-studies
+          path: |
+            build/gocl/
+            build/goclj/
+          if-no-files-found: error
 
   browser-examples:
     name: Assemble browser examples and size report
-    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, windows-launchers]
+    needs: [host, runtime, core-checks, applications, acl2, coalton, clysm, windows-launchers, js-modules]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -977,6 +1050,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: runtime-pages
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-studies
+          path: build
       - uses: actions/download-artifact@v8
         with:
           name: application-game-of-life
@@ -1035,6 +1112,10 @@ jobs:
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           cp -R game-of-life/build public/game-of-life
+          for app in gocl goclj; do
+            cp -R "build/$app/site" "public/$app"
+            cp "build/$app/index.html" "public/$app/offline.html"
+          done
           cp -R build/maxima/site public/maxima
           cp -R build/fricas/site public/fricas
           cp -R build/acl2/site public/acl2

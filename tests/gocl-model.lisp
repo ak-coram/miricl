@@ -1,0 +1,51 @@
+;;;; Test-only transport for the shared Go study scenarios.
+(defpackage #:gocl-test
+  (:use #:cl #:gocl)
+  (:export #:act #:connect))
+(in-package #:gocl-test)
+
+(defvar *book* (make-instance 'notebook))
+
+(defun snapshot (study reason)
+  (let* ((node (cursor study))
+         (children (js:array))
+         (result (js:new (js:global "Object"))))
+    (dolist (child (children node))
+      (js:invoke children "push" (node-id child)))
+    (setf (js:property result "size") (board-size study)
+          (js:property result "id") (node-id node)
+          (js:property result "parent") (if (parent node) (node-id (parent node)) js:+null+)
+          (js:property result "depth") (depth node)
+          (js:property result "move") (move-label study node)
+          (js:property result "turn") (string (turn node))
+          (js:property result "black") (black-captures node)
+          (js:property result "white") (white-captures node)
+          (js:property result "review") (review-p node)
+          (js:property result "count") (length (positions study))
+          (js:property result "children") children
+          (js:property result "board") (board node)
+          (js:property result "error") (if reason (string-downcase reason) js:+null+))
+    result))
+
+(defun act (action argument)
+  (let ((name (js:from-js action))
+        (arg (js:from-js argument))
+        (study (current-study *book*))
+        (problem nil))
+    (cond
+      ((equal name "reset") (setf *book* (make-instance 'notebook)))
+      ((equal name "size") (switch-size *book* (truncate arg)))
+      ((equal name "play") (setf problem (nth-value 1 (play study arg))))
+      ((equal name "pass") (play study :pass))
+      ((equal name "undo") (undo study))
+      ((equal name "redo") (redo study))
+      ((equal name "select") (select-node study (truncate arg)))
+      ((equal name "previous") (sibling study -1))
+      ((equal name "next") (sibling study 1)))
+    (snapshot (current-study *book*) problem)))
+
+(js:define-import register ("goTest" "register") (:value) :void)
+
+(defun connect ()
+  (register (js:callback #'act))
+  (values))

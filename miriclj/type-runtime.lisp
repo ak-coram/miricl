@@ -378,9 +378,11 @@
   (clj-bool (or (implements-protocol-p receiver protocol) (external-extension protocol receiver))))
 
 (defcore "instance?" (2 2) (class receiver)
-  (unless (language-class-p class) (raise-clj :type "instance? requires a class or interface"))
-  (clj-bool (and (not (clj-nil-p receiver))
-                 (nominal-subclass-p (language-class receiver) class))))
+  (clj-bool
+   (cond ((language-class-p class)
+          (and (not (clj-nil-p receiver)) (nominal-subclass-p (language-class receiver) class)))
+         ((foreign-function-p class) (foreign-instance-p class receiver))
+         (t (raise-clj :type "instance? requires a class or interface")))))
 
 (defun write-type-field (value name input)
   (let ((type (gethash (class-of value) *concrete-types*)))

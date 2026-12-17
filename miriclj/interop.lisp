@@ -1,13 +1,15 @@
 ;;;; ClojureScript host forms use MIRICL's JavaScript service in the current realm.
 (in-package :miriclj)
 
+(defun javascript-exception (cause)
+  (make-condition 'clj-error :category :javascript :message "JavaScript operation failed" :cause cause))
+
 (defmacro with-foreign-errors (&body body)
   `(handler-case (progn ,@body)
      (js:javascript-unavailable ()
        (raise-clj :javascript-unavailable "This host does not provide JavaScript"))
      (js:javascript-error (condition)
-       (error 'clj-error :category :javascript :message "JavaScript operation failed"
-              :cause (js:javascript-error-value condition)))))
+       (error (javascript-exception (js:javascript-error-value condition))))))
 
 (defun foreign-value-p (value)
   ;; The host cross-compiler also loads the frontend for portable core checks.
@@ -18,6 +20,31 @@
 
 (defun foreign-identical-p (a b)
   (and (foreign-value-p a) (foreign-value-p b) (js:strict-equal a b)))
+
+(defun foreign-instance-p (constructor value)
+  ;; Test references in the current realm without converting a Clojure
+  ;; collection, callback or exception into a different JavaScript value.
+  (when (foreign-value-p value)
+    (with-foreign-errors
+      (let* ((key (js:property (js:global "Symbol") "hasInstance"))
+             (hook (js:property constructor key))
+             (test (if (member (js:from-js hook) (list js:+null+ js:+undefined+))
+                       (js:property (js:property (js:global "Function") "prototype") key)
+                       hook)))
+        (js:from-js (js:call (js:global "Boolean") (js:call-with-this test constructor value)))))))
+
+(defun foreign-throw (value)
+  (when (and (foreign-value-p value)
+             (foreign-instance-p (foreign-root "Error") value))
+    (javascript-exception value)))
+
+(defun foreign-catch-p (condition constructor)
+  ;; Resolve only a JavaScript catch type, and only while matching a
+  ;; JavaScript failure. An ex-info with a foreign cause stays an ex-info.
+  (and (typep condition 'clj-error) (eq :javascript (clj-error-category condition))
+       (foreign-value-p (clj-error-cause condition))
+       (let ((class (funcall constructor)))
+         (and (foreign-function-p class) (foreign-instance-p class (clj-error-cause condition))))))
 
 (defun foreign-number (value)
   ;; JS Number loses the distinction between 7 and 7.0. Prefer integer
@@ -68,18 +95,64 @@
           (t value))))
 
 (defvar *foreign-callbacks* nil)
+(defvar *pending-receiver* nil)
 
-(defun foreign-callback (callable)
+(defun take-javascript-receiver ()
+  ;; Consumed once in the function prologue, before any user expression.
+  ;; Ordinary recursive calls do not inherit their caller's receiver.
+  (if *pending-receiver*
+      (from-foreign (prog1 *pending-receiver* (setf *pending-receiver* nil)))
+      :js-undefined))
+
+(defun invoke-callback (callable self wrapped)
+  (let* ((target (if (clj-var-p callable) (var-value callable) callable))
+         (arities (and (clj-function-p target) (clj-function-receiver-arities target))))
+    ;; Borrowed JS methods need their original receiver and arguments.
+    (when (and (not (clj-function-p target)) (foreign-function-p target))
+      (return-from invoke-callback
+        (with-foreign-errors (apply #'js:call-with-this target self wrapped))))
+    (let ((args (mapcar #'from-foreign wrapped)))
+      (to-foreign
+        (if arities
+            (let* ((n (length args))
+                   (arity (cond ((assoc n (clj-function-fixed target)) n)
+                                ((>= n (clj-function-limit target)) :variadic)))
+                   (*pending-receiver* (and (member arity arities) self)))
+              (invoke-clj-function target args))
+            (apply #'invoke-value target args))))))
+
+(defun callback-adapter (callable)
   ;; The host already caches JS functions by Lisp closure identity. Memoize
   ;; just the adapting Lisp closure so listener removal sees the same function.
   (unless *foreign-callbacks*
     (setq *foreign-callbacks* (js:make-weak-hash-table :test 'eq :weakness :key)))
-  (js:callback
-   (or (gethash callable *foreign-callbacks*)
-       (setf (gethash callable *foreign-callbacks*)
-             (lambda (&rest wrapped)
-               (with-clojure-diagnostics (nil :callback)
-                 (to-foreign (apply #'invoke-value callable (mapcar #'from-foreign wrapped)))))))))
+  (or (gethash callable *foreign-callbacks*)
+      (setf (gethash callable *foreign-callbacks*)
+            (lambda (self &rest wrapped)
+              (with-clojure-diagnostics (nil :callback)
+                (invoke-callback callable self wrapped))))))
+
+(defun foreign-callback (callable)
+  (js:callback (callback-adapter callable) :pass-this t))
+
+(defun checked-callback-adapter (callable)
+  (unless (truthy-p (funcall (core-function "ifn?") callable))
+    (raise-clj :type "Expected a callable value for a JavaScript callback"))
+  (callback-adapter callable))
+
+(install-var "miriclj" "js-subclass"
+  (lambda (&rest args)
+    (unless (and args (evenp (length (rest args))))
+      (raise-clj :arity "js-subclass expects a constructor and pairs of method names and callbacks"))
+    (with-foreign-errors
+      (unless (foreign-function-p (first args))
+        (raise-clj :type "js-subclass expects a JavaScript constructor"))
+      (let ((methods
+              (loop for (name function) on (rest args) by #'cddr do
+                (unless (stringp name) (raise-clj :type "Expected a JavaScript method name string"))
+                append (list name (checked-callback-adapter function)))))
+        (handler-case (apply #'js:subclass (first args) methods)
+          (simple-error (condition) (raise-clj :argument "~A" condition)))))))
 
 (defun foreign-unit-string (units)
   ;; JS strings can contain unmatched surrogates. Pass bounded groups of UTF-16
@@ -121,6 +194,89 @@
                  (null (js:from-js (js:invoke (js:global "Reflect") "has" (js:global) name))))
         (raise-clj :javascript "Undefined JavaScript global ~A" name))
       value)))
+
+(defun javascript-modules (source file)
+  ;; The launcher supplies decoded source, never forms to evaluate. Read
+  ;; successive top-level forms so comments, discards and reader conditionals
+  ;; have the same meaning as in the compiler. Keep aliases local to the scan
+  ;; for ::alias/key in the rest of the file. No application macros or tag
+  ;; handlers run, and the registry need not exist yet.
+  (unless (and (stringp source) (stringp file))
+    (raise-clj :argument "Expected Clojure source and a filename"))
+  (when (and (>= (length source) 2) (string= "#!" source :end2 2))
+    (setf source (copy-seq source) (char source 0) #\;))
+  (let ((reader (make-source-reader source file :syntax))
+        (*current-namespace* "user")
+        (*namespace-aliases* (make-hash-table :test 'equal))
+        (*namespace-refers* (make-hash-table :test 'equal))
+        (names nil))
+    (with-clojure-diagnostics (reader :read-source)
+      (labels ((visit (form)
+                 (let ((op (operator-name form)))
+                   (cond ((equal op "do") (mapc #'visit (rest (form-value form))))
+                         ((member op '("ns" "clojure.core/ns") :test #'equal)
+                          (multiple-value-bind (namespace aliases refers meta modules)
+                              (parse-namespace form (rest (form-value form)))
+                            (declare (ignore refers meta))
+                            (setf *current-namespace* namespace)
+                            (dolist (pair aliases)
+                              (setf (gethash (qualified-name namespace (car pair)) *namespace-aliases*)
+                                    (cdr pair)))
+                            (dolist (entry modules) (pushnew (cdr entry) names :test #'equal))))))))
+        (loop for form = (read-form reader) while form do (visit form))))
+    (apply #'js:array (nreverse names))))
+
+(install-var "miriclj.internal" "javascript-modules" #'javascript-modules)
+
+(defmacro with-module-errors (&body body)
+  `(with-foreign-errors
+     (handler-case (progn ,@body)
+       (file-error (condition) (raise-clj :io "~A" condition))
+       (simple-error (condition) (raise-clj :resolution "~A" condition)))))
+
+(defun check-module-requires (modules refers runtime)
+  (with-module-errors
+    (dolist (entry modules)
+      (if runtime (js:require-module (cdr entry)) (js:module (cdr entry))))
+    (dolist (entry refers)
+      (let* ((name (cdr entry))
+             (slash (position #\/ name)) (key (subseq name (1+ slash)))
+             (module (cdr (assoc (subseq name 0 slash) modules :test #'equal))))
+        (when (and module (not (js:describe-export module key)))
+          (raise-clj :resolution "JavaScript module ~S has no export ~S" module key))))))
+
+(defun foreign-module-value (module key)
+  ;; Never retain a JS value in a Var, a HIR constant or a direct link.
+  ;; Function position still uses the usual detached foreign call.
+  (with-module-errors
+    (if key (from-foreign (js:module-export module key)) (js:module module))))
+
+(defun lower-module-value (name)
+  (multiple-value-bind (module key) (module-binding name)
+    (when module
+      (named-hir 'foreign-module-value (constant-hir module) (constant-hir key)))))
+
+(defmacro define-module-query (name parameters &body body)
+  `(install-var "miriclj" ,name
+     (lambda (&rest args)
+       (unless (= (length args) ,(length parameters))
+         (raise-clj :arity "~A expects ~D string argument~:P" ,name ,(length parameters)))
+       (unless (every #'stringp args) (raise-clj :argument "~A expects strings" ,name))
+       (with-module-errors (apply (lambda ,parameters ,@body) args)))))
+
+(define-module-query "js-module" (module) (js:module module))
+(define-module-query "js-export" (module name) (from-foreign (js:module-export module name)))
+(define-module-query "js-modules" () (make-data :vector (js:modules)))
+(define-module-query "js-available-modules" () (make-data :vector (js:available-modules)))
+(define-module-query "js-bundle-modules" (path) (make-data :vector (js:bundle-modules path)))
+(define-module-query "load-js-bundle" (path) (make-data :vector (js:load-module-bundle path)))
+(define-module-query "load-js-module" (specifier path) (js:load-module specifier path))
+(define-module-query "js-exports" (module) (make-data :vector (js:exports module)))
+(define-module-query "js-describe-export" (module name)
+  (let ((info (js:describe-export module name)))
+    (when info
+      (make-data :map (loop for (key value) on info by #'cddr
+                            when value append (list (keyword-value (string-downcase (symbol-name key))) value))))))
 
 (defun foreign-get (receiver key)
   (with-foreign-errors

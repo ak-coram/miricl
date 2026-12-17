@@ -1,4 +1,5 @@
 import {loadMiricl} from './miricl-loader.mjs';
+import {loadChessExample} from './repl-modules.mjs';
 
 let session, busy = false;
 const stops = new Map();
@@ -39,6 +40,11 @@ onmessage = async ({data}) => {
         onThreadError: ({message, output, diagnostic, warnings, backtrace}) =>
           postMessage({type: 'thread-error', message, output, diagnostic, warnings, backtrace}),
         onOutput: output => postMessage({type: 'output', output})});
+      await loadChessExample(session, async () => {
+        const chess = await fetch(new URL('examples/chess.mjs', import.meta.url));
+        if (!chess.ok) throw new Error('Loading chess.js failed with HTTP ' + chess.status);
+        return chess.arrayBuffer();
+      });
       postMessage({type: 'ready', namespace: session.clojureNamespace});
     } else if (data.type === 'evaluate') {
       if (!session) throw new Error('miriclj has not finished loading.');

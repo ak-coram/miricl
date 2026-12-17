@@ -1,10 +1,261 @@
-const w=[7,...new TextEncoder().encode("service")],t=new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,9,1,96,3,127,111,111,2,111,127,2,16,1,4,104,111,115,116,...w,0,0,7,11,1,...w,0,0]));class DevFilesystem{constructor(r,i=!0,slot=0){if(this.interpreter=r,this.vm=r.vm,this.js=r.javascript,!this.vm["filesystem-services"]||!r.threads)throw new Error("Development file access requires an interpreter with asynchronous filesystem support.");if(this.url=new URL(i===!0?"/":i,(slot?null:globalThis.location?.href)??"http://127.0.0.1:8000/"),!["http:","https:"].includes(this.url.protocol))throw new TypeError("The development filesystem URL must use http: or https:.");this.url.pathname.endsWith("/")||(this.url.pathname+="/"),this.requests=new Set,this.cache=new Map,this.decoder=new TextDecoder("utf-8",{fatal:!0});const n=new WebAssembly.Instance(t,{host:{service:(...o)=>this.service(...o)}});this.serviceFunction=n.exports.service,this.slot=slot,this.previous=this.vm["filesystem-services"].get(slot),this.vm["filesystem-services"].set(slot,this.serviceFunction)}refresh(){this.cache=new Map}async fetch(r,i,n){const o=i.split("/").map(encodeURIComponent).join("/"),a=await globalThis.fetch(new URL(`__miricl__/fs/${r}/${o}`,this.url),{cache:"no-store",signal:n,credentials:"same-origin"});if(a.status===404)return null;if(!a.ok)throw new Error(`Development filesystem: HTTP ${a.status} for ${i}`);return new Uint8Array(await a.arrayBuffer())}async stat(r,i,n){const o=`stat:${r}`;if(n.has(o))return n.get(o);const a=await this.fetch("stat",r,i);let d=null;if(a){if(a.length!==24)throw new Error("Invalid filesystem metadata.");const k=new DataView(a.buffer,a.byteOffset,a.byteLength);if(d={kind:k.getUint32(0,!0),date:k.getUint32(4,!0)?Number(k.getBigInt64(8,!0))+2208988800:null},![2,5].includes(d.kind))throw new Error("Invalid filesystem entry type.")}return n.set(o,d),d}async list(r,i,n){const o=`list:${r}`;if(n.has(o))return n.get(o);const a=await this.fetch("list",r,i);if(!a)return n.set(o,null),null;const d=[],k=new DataView(a.buffer,a.byteOffset,a.byteLength);let m=0,l=!1;for(;m+8<=a.length;){const g=k.getUint32(m,!0),x=k.getUint32(m+4,!0);if(m+=8,g===0&&x===0){l=!0;break}if(m+x>a.length)break;const A=this.decoder.decode(a.subarray(m,m+x));if(!A||A==="."||A===".."||/[\\/\u0000-\u001f\u007f]/u.test(A))throw new Error("Invalid filesystem directory entry.");(g===2||g===5)&&d.push([A,g===2]),m+=x}if(!l||m!==a.length)throw new Error("Incomplete filesystem directory listing.");return n.set(o,d),d}async directory(r,i,n){if(!r.includes("*")){const x=r.replace(/\/$/u,""),A=await this.stat(x,i,n);return A?[[x,A.kind===2]]:[]}const o=r.split("/").slice(0,-1),a=o.findIndex(x=>x.includes("*")),d=(a<0?o:o.slice(0,a)).join("/"),k=o.includes("**"),m=a<0?0:o.length-a-Number(r.endsWith("/")),l=new Map,visit=async(x,A)=>{const E=await this.list(x,i,n);if(E){l.set(x,!0);for(const[T,y]of E){const I=x?`${x}/${T}`:T;l.set(I,y),y&&(k||A>0)&&await visit(I,A-1)}}};return await visit(d,m),[...l]}async operation(r,i,n,o){
-    if (r === 4) {
-      const url = new URL(i);
-      if (url.protocol !== 'https:') throw new Error('Expected HTTPS.');
-      const response = await globalThis.fetch(url, {signal:n, credentials:'omit', redirect:'error'});
-      if (response.status !== 200) throw new Error('HTTPS download failed.');
-      return {bytes:new Uint8Array(await response.arrayBuffer())};
+// Read-through development files. Fetching parks the Lisp thread, so the browser
+// and other Lisp threads can keep running while ordinary file APIs wait for I/O.
+
+// Service operations and reply statuses from runtime-file-host.lisp.
+const CANCEL = -2, POLL = -1, STAT = 0, READ = 1, DIRECTORY = 2, HTTPS_GET = 4;
+const RENAME = 9, INSPECT_MODULES = 10, LOAD_MODULES = 11;
+const DONE = 0, WAITING = 1, FAILED = 2;
+const DIRECTORY_KIND = 2, FILE_KIND = 5;
+
+function moduleOperation(op) {
+  return op === INSPECT_MODULES || op === LOAD_MODULES;
+}
+
+// Re-export host.service as a typed Wasm function for the service table.
+// (i32, externref, externref) -> (externref, i32)
+const serviceName = [7, ...new TextEncoder().encode('service')];
+const bridgeModule = new WebAssembly.Module(new Uint8Array([
+  0,97,115,109,1,0,0,0,
+  1,9,1,96,3,127,111,111,2,111,127,
+  2,16,1,4,104,111,115,116,...serviceName,0,0,
+  7,11,1,...serviceName,0,0,
+]));
+
+export class DevFilesystem {
+  constructor(interpreter, base = true, slot = 0) {
+    this.interpreter = interpreter;
+    this.vm = interpreter.vm;
+    this.js = interpreter.javascript;
+    if (!this.vm['filesystem-services'] || !interpreter.threads)
+      throw new Error('Development file access requires an interpreter with asynchronous filesystem support.');
+    // Slot 1 handles HTTPS and JavaScript modules outside development sessions too.
+    // In a blob worker, location.href cannot resolve a relative path.
+    this.url = new URL(base === true ? '/' : base,
+      (slot ? null : globalThis.location?.href) ?? 'http://127.0.0.1:8000/');
+    if (!['http:', 'https:'].includes(this.url.protocol))
+      throw new TypeError('The development filesystem URL must use http: or https:.');
+    if (!this.url.pathname.endsWith('/')) this.url.pathname += '/';
+    this.requests = new Set();
+    this.cache = new Map();
+    this.decoder = new TextDecoder('utf-8', {fatal: true});
+    const bridge = new WebAssembly.Instance(bridgeModule, {host: {service: (...args) => this.service(...args)}});
+    this.serviceFunction = bridge.exports.service;
+    this.slot = slot;
+    this.previous = this.vm['filesystem-services'].get(slot);
+    this.vm['filesystem-services'].set(slot, this.serviceFunction);
+  }
+
+  refresh() { this.cache = new Map(); }
+
+  async fetch(operation, name, signal) {
+    const encoded = name.split('/').map(encodeURIComponent).join('/');
+    const response = await globalThis.fetch(new URL(`__miricl__/fs/${operation}/${encoded}`, this.url),
+      {cache: 'no-store', signal, credentials: 'same-origin'});
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`Development filesystem: HTTP ${response.status} for ${name}`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async stat(name, signal, cache) {
+    const key = `stat:${name}`;
+    if (cache.has(key)) return cache.get(key);
+    const bytes = await this.fetch('stat', name, signal);
+    let result = null;
+    if (bytes) {
+      if (bytes.length !== 24) throw new Error('Invalid filesystem metadata.');
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      result = {kind: view.getUint32(0, true),
+        date: view.getUint32(4, true) ? Number(view.getBigInt64(8, true)) + 2208988800 : null};
+      if (![DIRECTORY_KIND, FILE_KIND].includes(result.kind)) throw new Error('Invalid filesystem entry type.');
     }
-    if(r===0)return this.stat(i,n,o);if(r===2)return this.directory(i,n,o);if(r!==1)throw new Error("Unknown filesystem operation.");const a=await this.stat(i,n,o);if(!a||a.kind!==5)return null;const d=await this.fetch("read",i,n);return d?{bytes:d,date:a.date}:null}convert(r,i,n){if(n===null)return null;if(r===0)return this.js.link(2,this.js.makeInteger(BigInt(n.kind)),n.date===null?null:this.js.makeInteger(BigInt(n.date)));if(r===1||r===4){const a=this.vm["javascript-buffer"](n.bytes.length);return new Uint8Array(this.vm.memory.buffer,a,n.bytes.length).set(n.bytes),this.vm["filesystem-file"](i,n.bytes.length,n.date??-1)}let o=null;for(let a=n.length-1;a>=0;a--){const[d,k]=n[a];o=this.js.link(2,this.js.link(2,this.js.makeText(d),this.js.bool(k)),o)}return o}wake(r){this.vm["filesystem-wake"](r.thread),this.interpreter.threads.schedule()}service(r,i,n){if(r===-2)return n.cancelled=!0,n.controller.abort(),this.requests.delete(n),this.closed&&this.requests.size===0&&this.detach(),[null,0];if(r===-1){if(!n.ready)return[n,1];if(n.error)return[null,2];try{return this.currentCache(),n.op===0&&this.cache.set(`stat:${n.name}`,n.result),n.op===1&&n.result&&this.cache.set(`stat:${n.name}`,{kind:5,date:n.result.date}),[this.convert(n.op,i,n.result),0]}catch{return[null,2]}}if(this.closed)return[null,0];const o={op:r,thread:n,controller:new AbortController};this.requests.add(o);try{const a=r===9?this.vm["filesystem-pair"](i).map(x=>this.js.text(x)):this.js.text(i);if(this.currentCache(),r===0&&this.cache.has(`stat:${a}`))return this.requests.delete(o),[this.convert(r,i,this.cache.get(`stat:${a}`)),0];o.name=a,this.operation(r,a,o.controller.signal,this.cache).then(d=>{o.cancelled||o.ready||(o.result=d,o.ready=!0,this.wake(o))},d=>{o.cancelled||o.ready||(o.error=d,o.ready=!0,this.wake(o))})}catch{return this.requests.delete(o),[null,2]}return[o,1]}currentCache(){const r=this.interpreter.threads.segment;return this.segment!==r&&(this.refresh(),this.segment=r),this.cache}detach(){this.vm["filesystem-services"].get(this.slot)===this.serviceFunction&&this.vm["filesystem-services"].set(this.slot,this.previous)}close(){this.closed=!0;for(const r of this.requests)r.error=new Error("Development filesystem closed."),r.ready=!0,r.controller.abort(),this.wake(r);this.requests.size===0&&this.detach(),this.cache.clear()}}
-export {DevFilesystem};
+    cache.set(key, result);
+    return result;
+  }
+
+  async list(name, signal, cache) {
+    const key = `list:${name}`;
+    if (cache.has(key)) return cache.get(key);
+    const bytes = await this.fetch('list', name, signal);
+    if (!bytes) { cache.set(key, null); return null; }
+    const entries = [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0, ended = false;
+    while (offset + 8 <= bytes.length) {
+      const kind = view.getUint32(offset, true), size = view.getUint32(offset + 4, true);
+      offset += 8;
+      if (kind === 0 && size === 0) { ended = true; break; }
+      if (offset + size > bytes.length) break;
+      const entry = this.decoder.decode(bytes.subarray(offset, offset + size));
+      if (!entry || entry === '.' || entry === '..' || /[\\/\u0000-\u001f\u007f]/u.test(entry))
+        throw new Error('Invalid filesystem directory entry.');
+      if (kind === DIRECTORY_KIND || kind === FILE_KIND) entries.push([entry, kind === DIRECTORY_KIND]);
+      offset += size;
+    }
+    if (!ended || offset !== bytes.length) throw new Error('Incomplete filesystem directory listing.');
+    cache.set(key, entries);
+    return entries;
+  }
+
+  async directory(pattern, signal, cache) {
+    if (!pattern.includes('*')) {
+      const name = pattern.replace(/\/$/u, '');
+      const stat = await this.stat(name, signal, cache);
+      return stat ? [[name, stat.kind === DIRECTORY_KIND]] : [];
+    }
+    const parts = pattern.split('/').slice(0, -1);
+    const first = parts.findIndex(part => part.includes('*'));
+    const base = (first < 0 ? parts : parts.slice(0, first)).join('/');
+    const recursive = parts.includes('**');
+    const depth = first < 0 ? 0 : parts.length - first - Number(pattern.endsWith('/'));
+    const result = new Map();
+    const visit = async (name, level) => {
+      const entries = await this.list(name, signal, cache);
+      if (!entries) return;
+      result.set(name, true);
+      for (const [entry, directory] of entries) {
+        const child = name ? `${name}/${entry}` : entry;
+        result.set(child, directory);
+        if (directory && (recursive || level > 0)) await visit(child, level - 1);
+      }
+    };
+    await visit(base, depth);
+    return [...result];
+  }
+
+  async operation(op, name, signal, cache) {
+    if (moduleOperation(op)) {
+      try {
+        const [entry, specifier] = this.vm['filesystem-pair'](name);
+        const [start, length] = this.vm['filesystem-entry-data'](entry);
+        const bytes = new Uint8Array(this.vm.memory.buffer, start, length).slice();
+        return await this.interpreter.moduleBundle(bytes, {
+          execute: op === LOAD_MODULES,
+          specifier: specifier === null ? undefined : this.js.text(specifier),
+          signal,
+        });
+      } catch (error) {
+        return String(error.message || error).slice(0, 1024);
+      }
+    }
+    if (op === HTTPS_GET) {
+      const url = new URL(name);
+      if (url.protocol !== 'https:') throw new Error('Expected HTTPS.');
+      const response = await globalThis.fetch(url, {signal, credentials: 'omit', redirect: 'error'});
+      if (response.status !== 200) throw new Error('HTTPS download failed.');
+      return {bytes: new Uint8Array(await response.arrayBuffer())};
+    }
+    if (op === STAT) return this.stat(name, signal, cache);
+    if (op === DIRECTORY) return this.directory(name, signal, cache);
+    if (op !== READ) throw new Error('Unknown filesystem operation.');
+    const stat = await this.stat(name, signal, cache);
+    if (!stat || stat.kind !== FILE_KIND) return null;
+    const bytes = await this.fetch('read', name, signal);
+    return bytes ? {bytes, date: stat.date} : null;
+  }
+
+  convert(op, path, result) {
+    if (moduleOperation(op)) {
+      if (typeof result === 'string') return this.js.makeText(result);
+      return result.reduceRight((list, name) => this.js.link(2, this.js.makeText(name), list), null);
+    }
+    if (result === null) return null;
+    if (op === STAT)
+      return this.js.link(2, this.js.makeInteger(BigInt(result.kind)),
+        result.date === null ? null : this.js.makeInteger(BigInt(result.date)));
+    if (op === READ || op === HTTPS_GET) {
+      const start = this.vm['javascript-buffer'](result.bytes.length);
+      new Uint8Array(this.vm.memory.buffer, start, result.bytes.length).set(result.bytes);
+      return this.vm['filesystem-file'](path, result.bytes.length, result.date ?? -1);
+    }
+    let list = null;
+    for (let i = result.length - 1; i >= 0; i--) {
+      const [name, directory] = result[i];
+      list = this.js.link(2, this.js.link(2, this.js.makeText(name), this.js.bool(directory)), list);
+    }
+    return list;
+  }
+
+  wake(request) {
+    this.vm['filesystem-wake'](request.thread);
+    this.interpreter.threads.schedule();
+  }
+
+  argument(op, path) {
+    // A module request carries a file entry and an optional specifier.
+    if (moduleOperation(op)) return path;
+    if (op === RENAME) return this.vm['filesystem-pair'](path).map(name => this.js.text(name));
+    return this.js.text(path);
+  }
+
+  service(op, path, value) {
+    if (op === CANCEL) {
+      value.cancelled = true;
+      value.controller.abort();
+      this.requests.delete(value);
+      if (this.closed && this.requests.size === 0) this.detach();
+      return [null, DONE];
+    }
+    if (op === POLL) {
+      if (!value.ready) return [value, WAITING];
+      if (value.error) return [null, FAILED];
+      try {
+        this.currentCache();
+        if (value.op === STAT) this.cache.set(`stat:${value.name}`, value.result);
+        if (value.op === READ && value.result)
+          this.cache.set(`stat:${value.name}`, {kind: FILE_KIND, date: value.result.date});
+        return [this.convert(value.op, path, value.result), DONE];
+      }
+      catch { return [null, FAILED]; }
+    }
+    if (this.closed) return [null, DONE];
+    const request = {op, thread: value, controller: new AbortController()};
+    this.requests.add(request);
+    try {
+      const name = this.argument(op, path);
+      this.currentCache();
+      if (op === STAT && this.cache.has(`stat:${name}`)) {
+        this.requests.delete(request);
+        return [this.convert(op, path, this.cache.get(`stat:${name}`)), DONE];
+      }
+      request.name = name;
+      const finish = (result, error) => {
+        if (request.cancelled || request.ready) return;
+        request.result = result;
+        request.error = error;
+        request.ready = true;
+        this.wake(request);
+      };
+      this.operation(op, name, request.controller.signal, this.cache)
+        .then(finish, error => finish(undefined, error));
+    } catch {
+      this.requests.delete(request);
+      return [null, FAILED];
+    }
+    return [request, WAITING];
+  }
+
+  currentCache() {
+    // Reuse metadata only while Lisp runs uninterrupted. A yield or I/O wait
+    // starts a new segment, allowing background file watchers to see host edits.
+    const segment = this.interpreter.threads.segment;
+    if (this.segment !== segment) { this.refresh(); this.segment = segment; }
+    return this.cache;
+  }
+
+  detach() {
+    if (this.vm['filesystem-services'].get(this.slot) === this.serviceFunction)
+      this.vm['filesystem-services'].set(this.slot, this.previous);
+  }
+
+  close() {
+    this.closed = true;
+    for (const request of this.requests) {
+      request.error = new Error('Development filesystem closed.');
+      request.ready = true;
+      request.controller.abort();
+      this.wake(request);
+    }
+    if (this.requests.size === 0) this.detach();
+    this.cache.clear();
+  }
+}

@@ -1,0 +1,77 @@
+#+title: gocl
+
+A two-player Go game in Common Lisp. Play locally, undo moves and
+explore variations on 9×9, 13×13 and 19×19 boards.
+
+* Set up
+
+Use Node.js 26, npm and [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] on your =PATH=.
+Run the commands below in your copy of =gocl/=.
+
+Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]
+into this directory.
+
+#+begin_src sh
+miricl --prepare-deps gocl
+#+end_src
+
+Repeat this step after changing dependencies.
+
+* Develop locally
+
+Download [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] into the same directory for development.
+
+#+begin_src sh
+miricl --dev-server
+#+end_src
+
+Open [[http://127.0.0.1:8000/dev.html][dev.html]]. Enter forms in the same terminal to change the running
+game. Reload the page to start over.
+
+* Build for production
+
+#+begin_src sh
+miricl --bundle gocl --output study.wasm
+#+end_src
+
+Rebuild after editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server
+to try the compiled game.
+
+For static hosting, keep =index.html=, =go.css=, =miricl-loader.mjs=,
+=miricl.wasm=, =study.wasm= and =node_modules/.miricl/miricl.js.gz=
+at their current relative paths. Include the license notices.
+
+* Try a variation
+
+Play B1, A1, A2. Black captures A1. Undo and play C3. White's A1 survives.
+History splits into two branches. Hover over a stone to see its move.
+Select either third move. Redo follows your last choice.
+Board sizes keep independent histories. Two passes enter review.
+
+Tab to the board and use arrows to move focus, then Enter or Space to
+play. In History, Up and Down navigate moves, Left and Right variations.
+
+* Edit the running game
+
+On [[http://127.0.0.1:8000/dev.html][dev.html]], play B1, A1, A2, undo, then play C3. Switch to the
+terminal running =miricl --dev-server= and enter these forms.
+
+#+begin_src lisp
+(defun gocl:move-label (study node)
+  (case (gocl:move node)
+    ((nil) "Start")
+    (:pass "Pass")
+    (otherwise
+     (format nil "At ~A"
+             (gocl:coordinate (gocl:board-size study) (gocl:move node))))))
+
+(gocl:redraw)
+#+end_src
+
+Return to the browser. C3 is still selected in History. Hover over the
+two branches to see “At A2” and “At C3”.
+
+* Test and deploy from the checkout
+
+Run =just test-gocl= or build with =just build-gocl=. Open
+=build/gocl/index.html= offline or serve =build/gocl/site/= over HTTP.

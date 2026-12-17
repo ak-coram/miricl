@@ -17,37 +17,44 @@
     (if (equal kind "var") "variable" kind)))
 
 (defun cider-symbol-info (job ns eldoc)
-  (let ((sym (field job "sym")))
+  (let ((sym (or (field job "sym") (field job "member"))))
     (multiple-value-bind (info var meta)
         (when (and (stringp sym) (gethash ns miriclj::*namespaces*))
-          (lookup-info ns sym))
+          (lookup-info ns sym (field job "context")))
       (unless info
         (return-from cider-symbol-info (dict "status" (list (if eldoc "no-eldoc" "no-info")))))
       (let* ((forms (gethash "forms" info))
+             (module (gethash "js-kind" info))
+             (signature (and module (gethash "arglists" info)))
              (args (and meta (meta-field meta "arglists")))
              (signatures (when (or (miriclj::kindp args :list) (miriclj::kindp args :vector))
                            (remove-if-not (lambda (v) (miriclj::kindp v :vector))
                                           (miriclj::data-items args)))))
         (cond (eldoc
                (dict "name" (gethash "name" info) "ns" (gethash "ns" info)
-                     "type" (if var (cider-var-kind var meta) "special-form")
+                     "type" (cond (var (cider-var-kind var meta))
+                                  (module (if (equal module "function") "function" "variable"))
+                                  (t "special-form"))
                      "docstring" (gethash "doc" info "")
-                     "eldoc" (or forms (loop for args in signatures
+                     "eldoc" (or forms (when signature (list (list signature)))
+                                 (loop for args in signatures
                                              collect (mapcar #'miriclj:pr-value (miriclj::data-items args))))))
               (t
                (cond (forms (setf (gethash "forms-str" info) (format nil "(~{~A~^ ~})" (first forms))))
                      (signatures
                       (setf (gethash "arglists-str" info)
                             (format nil "~{~A~^~%~}" (mapcar #'miriclj:pr-value signatures))))
-                     (t (remhash "arglists-str" info)))
+                     ((not module) (remhash "arglists-str" info)))
                info))))))
 
 (defun classify-symbols (job ns)
   (let ((results (dict)))
     (when (gethash ns miriclj::*namespaces*)
       (dolist (name (query-strings job "symbols"))
-        (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name))))
+        (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name)))
+              (module (or (interop-info name ns nil) (module-info ns name))))
           (cond ((miriclj::special-form-name-p name) (setf (gethash name results) "special-form"))
+                (module (setf (gethash name results) (gethash "type" module)))
                 (var (setf (gethash name results) (var-kind var (miriclj::var-metadata var))))))))
     (dict "classification" results)))
 
@@ -141,9 +148,9 @@
       (loop for ns being the hash-keys of miriclj::*namespaces*
             do (setf (gethash ns targets) t))
       (loop for ns being the hash-values of miriclj::*namespace-aliases*
-            do (setf (gethash ns targets) t))
+            do (setf (gethash (display-owner ns) targets) t))
       (loop for q being the hash-values of miriclj::*namespace-refers*
-            do (setf (gethash (subseq q 0 (position #\/ q)) targets) t)))
+            do (setf (gethash (display-owner (subseq q 0 (position #\/ q))) targets) t)))
     (sort (loop for name being the hash-keys of targets collect name) #'string<)))
 
 (defun query-alias (job)
@@ -154,7 +161,7 @@
     (miricl-threads:without-interrupts
       (loop for key being the hash-keys of miriclj::*namespace-aliases* using (hash-value target)
             when (string= key alias :start1 (1+ (position #\/ key)))
-              do (incf (gethash target counts 0))))
+              do (incf (gethash (display-owner target) counts 0))))
     (maphash (lambda (name count)
                (push (dict "ns" name "source" "project" "count" count) result)) counts)
     (dict "candidates"
@@ -241,13 +248,17 @@
   (queue-job request (lambda (job) (with-session job (lambda () (cider-query job))))))
 
 (register "cider/complete" 'queue-query "Complete names in a live namespace."
-          (dict "prefix" "Prefix to complete.") (dict "ns" "Resolution namespace.")
+          (dict "prefix" "Prefix to complete.")
+          (dict "ns" "Resolution namespace." "extra-metadata" "Request doc or arglists."
+                "context" "Enclosing form with the symbol replaced by __prefix__.")
           (dict "completions" "Candidates with type and namespace."))
 (register "cider/info" 'queue-cider-query "Resolve a Clojure symbol."
-          (dict "sym" "Symbol name.") (dict "ns" "Resolution namespace.")
+          (dict "sym" "Symbol name.")
+          (dict "ns" "Resolution namespace." "context" "Enclosing form with the symbol replaced by __prefix__.")
           (dict "name" "Resolved name." "ns" "Owner." "arglists-str" "Signatures." "doc" "Documentation."))
 (register "cider/eldoc" 'queue-cider-query "Describe a call at point."
-          (dict "sym" "Operator.") (dict "ns" "Resolution namespace.")
+          (dict "sym" "Operator.")
+          (dict "ns" "Resolution namespace." "context" "Enclosing form with the symbol replaced by __prefix__.")
           (dict "eldoc" "Argument lists." "type" "Operator kind." "docstring" "Documentation."))
 (register "cider/classify-symbols" 'queue-cider-query "Classify operators for macrostep."
           (dict "symbols" "Operator names.") (dict "ns" "Resolution namespace.")

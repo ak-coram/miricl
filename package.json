@@ -1,0 +1,9 @@
+{
+  "name": "miricl",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "chess.js": "^1.4.0",
+    "rolldown": "^1.5.1"
+  }
+}

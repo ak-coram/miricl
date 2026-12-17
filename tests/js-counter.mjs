@@ -1,0 +1,128 @@
+// Exercise fresh installs using the distributed commands, then take the
+// application away from its source directory and from npm completely.
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {promisify} from 'node:util';
+import {openBrowser} from './editor-browser.mjs';
+import {loadMiricl} from '../scripts/miricl-loader.mjs';
+import {HostLoopback} from '../scripts/host-loopback.mjs';
+import {connect, readForms} from '../miriclj/tests/nrepl/wire.mjs';
+import {editorPort} from '../miriclj/tests/nrepl/application.mjs';
+
+const shell = process.argv[2] ?? 'sh';
+const prepareOnly = process.argv.includes('--prepare-only');
+const read = file => fs.readFile(file, 'utf8');
+const run = promisify(execFile);
+const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl counter ő '));
+const release = new Set();
+
+async function prepare(language) {
+  const clj = language === 'miriclj';
+  const cwd = path.join(temp, language + ' project');
+  await fs.cp(clj ? 'miriclj/tests/counter' : 'tests/fixtures/js-counter', cwd, {recursive: true});
+  const file = path.join(temp, language + (shell === 'sh' ? '' : '.ps1'));
+  await fs.copyFile(path.resolve('build/launchers', language), file);
+  const launch = (...args) => run(shell, [...(shell === 'sh' ? [] : ['-NoProfile', '-File']), file, ...args],
+    {cwd, env: {...process.env, NODE: process.execPath}, timeout: 180000});
+  const bundle = () => launch('--bundle', clj ? 'counter.clj' : 'counter', '--output', 'counter.wasm');
+  await assert.rejects(bundle(), e => /react.*--prepare-deps/isu.test(e.stderr + e.stdout), 'Missing preparation');
+  await launch('--prepare-deps', ...(clj ? [] : ['counter']));
+  for (const name of ['react', 'react-dom']) {
+    const {version} = JSON.parse(await read(path.join(cwd, 'node_modules', name, 'package.json')));
+    assert.match(version, /^19\./u);
+    release.add(version);
+  }
+  await bundle();
+  const jsBundle = await fs.readFile(path.join(cwd, 'node_modules/.miricl/miricl.js.gz'));
+  const library = await fs.readFile(path.join(cwd, 'counter.wasm'));
+  return {clj, library, jsBundle};
+}
+
+async function editors(vm, clj) {
+  if (clj) {
+    const forms = await readForms('../js-modules.clj');
+    vm.mountFile('/nrepl.wasm', await fs.readFile('miriclj-nrepl.wasm'));
+    const sockets = new HostLoopback(vm, [editorPort]);
+    let peer;
+    try {
+      await vm.evaluateClojure(forms.start.replace('@PORT@', String(editorPort)));
+      peer = await connect(editorPort);
+      const query = async (op, params) => (await peer.request({op, ns: 'counter', ...params})).at(-1);
+      const {completions} = await query('cider/complete', {prefix: 'r/use'});
+      assert.ok(completions.some(row => row.candidate === 'r/useState'));
+      const info = await query('cider/info', {sym: 'r/useState'});
+      assert.equal(info.ns, 'react');
+      assert.equal(info.name, 'useState');
+      await vm.evaluateClojure(forms.stop);
+    } finally {peer?.close(); sockets.close();}
+  } else {
+    for (const server of ['swank', 'slynk']) {
+      const file = 'miricl-' + server + '.wasm';
+      vm.mountFile('/' + file, await fs.readFile(file));
+      await vm.evaluateAsync(`(load "/${file}")`, {eof: true});
+    }
+    await vm.evaluateAsync(await read('tests/fixtures/js-counter/editor.lisp'), {eof: true});
+  }
+}
+
+async function check({clj, library, jsBundle}) {
+  const image = await fs.readFile(clj ? 'build/miriclj/site/miriclj-image.wasm.gz' : 'miricl.wasm');
+  const vm = await loadMiricl(image, {jsBundle});
+  try {
+    await vm.evaluateAsync(await read('tests/fixtures/js-counter/reflect.lisp'), {eof: true});
+    vm.mountFile('/counter.wasm', library);
+    await vm.evaluateAsync('(progn (load "/counter.wasm") (delete-file "/counter.wasm") (values))', {eof: true});
+    await editors(vm, clj);
+  } finally {vm.close();}
+
+  const loader = 'data:text/javascript;base64,' + (await fs.readFile('miricl-loader.mjs')).toString('base64');
+  const browser = await openBrowser();
+  try {
+    const page = await browser.open('about:blank');
+    await page.command('Network.enable');
+    await page.command('Network.emulateNetworkConditions',
+      {offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0});
+    const bytes = data => 'Uint8Array.fromBase64(' + JSON.stringify(data.toString('base64')) + ')';
+    await page.evaluate(`(async () => {
+      document.body.innerHTML = '<div id="app"></div>';
+      const {loadMiricl} = await import(${JSON.stringify(loader)});
+      const app = document.querySelector('#app');
+      let vm = await loadMiricl(${bytes(image)}, {jsBundle:${bytes(jsBundle)}});
+      vm.mountFile('/counter.wasm', ${bytes(library)});
+      await vm.evaluateAsync('(progn (load "/counter.wasm") (delete-file "/counter.wasm") (values))', {eof:true});
+      const mount = () => ${clj ? "vm.clojureFunction('counter/mount!')(app)" : "vm.evaluateAsync('(counter:mount)')"};
+      const unmount = () => ${clj ? "vm.clojureFunction('counter/unmount!')()" : "vm.evaluateAsync('(counter:unmount)')"};
+      globalThis.restore = async () => {
+        await unmount();
+        if (app.childNodes.length) throw Error('Counter still mounted.');
+        const saved = vm.saveImage();
+        vm.close();
+        vm = await loadMiricl(saved);
+        await mount();
+      };
+      await mount();
+    })()`);
+    const count = value => page.wait(`document.querySelector('button')?.textContent === '${value}'`);
+    await count(0);
+    await page.evaluate("document.querySelector('button').click()");
+    await count(1);
+    await page.evaluate('restore()');
+    await count(1);
+    await page.evaluate("document.querySelector('button').click()");
+    await count(2);
+    assert.deepEqual(browser.errors, []);
+  } finally {await browser.close();}
+}
+
+try {
+  for (const language of ['miricl', 'miriclj']) {
+    const app = await prepare(language);
+    if (!prepareOnly) await check(app);
+    console.log(language + (prepareOnly ? ' prepared the counter.' : ' counter, editor queries and offline restore passed.'));
+  }
+  assert.equal(release.size, 1, 'Both applications and renderer must use the same React release.');
+  console.log('React ' + [...release][0]);
+} finally {await fs.rm(temp, {recursive: true, force: true});}

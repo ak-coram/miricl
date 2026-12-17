@@ -28,8 +28,6 @@
     (namestring (merge-pathnames "scripts/build-adapter.mjs" root))
     (namestring (merge-pathnames "miricl.js" output))) :output *standard-output* :error-output *error-output*)
   (uiop:copy-file (merge-pathnames "miricl.js" output) (merge-pathnames "miricl.js" runtime))
-  (uiop:copy-file (merge-pathnames "scripts/miricl-loader.mjs" root)
-                  (merge-pathnames "miricl-loader.mjs" output))
   (uiop:copy-file (merge-pathnames "miricl-loader.mjs" output)
                   (merge-pathnames "miricl-loader.mjs" runtime))
   (dolist (name '("version-assets.mjs" "compress-images.mjs"))

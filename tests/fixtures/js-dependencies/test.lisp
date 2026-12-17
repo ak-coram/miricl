@@ -1,0 +1,35 @@
+(load "/miricl-asdf.wasm")
+
+(defvar *js-compiles* 0)
+(defvar *js-loads* 0)
+
+(defun discover-study ()
+  (asdf::report-js-dependencies "js-study")
+  (assert (member :js-fixture-enabled *features*))
+  (values))
+
+(defun check-no-app-load ()
+  (assert (zerop *js-compiles*))
+  (assert (zerop *js-loads*)))
+
+(defun load-study ()
+  (asdf:load-system "js-study")
+  (assert (plusp *js-compiles*))
+  (assert (plusp *js-loads*))
+  (values))
+
+(defun check-up-to-date ()
+  (asdf:operate 'asdf:load-source-op "js-study")
+  (let ((loads *js-loads*) (compiles *js-compiles*))
+    (load-study)
+    (asdf:operate 'asdf:load-source-op "js-study")
+    (assert (= loads *js-loads*))
+    (assert (= compiles *js-compiles*))))
+
+(defun check-dependency-change ()
+  (let ((loads *js-loads*))
+    (asdf:operate 'asdf:load-source-op "js-study")
+    (assert (< loads *js-loads*)))
+  (let ((compiles *js-compiles*))
+    (load-study)
+    (assert (< compiles *js-compiles*))))

@@ -7,7 +7,10 @@ export function worksheetDevelopment(worker) {
   const websocketPort = port || '4006';
   if (!/^\d{1,5}$/u.test(websocketPort) || Number(websocketPort) < 1 || Number(websocketPort) > 65535)
     throw new Error('Expected a local WebSocket port for dev.');
-  const options = {url: 'ws://127.0.0.1:' + websocketPort + '/repl'};
+  // The Common Lisp worksheet runs in a blob worker. Resolve the project
+  // before crossing that boundary, while we still have the page's origin.
+  const options = {url: 'ws://127.0.0.1:' + websocketPort + '/repl',
+    filesystem: location.origin + '/', jsBundle: true};
   const indicator = query.get('indicator');
   if (indicator === 'off') return options;
   const update = devStatusIndicator(indicator === 'title' ? 'title' : true);

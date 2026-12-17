@@ -5,6 +5,7 @@ import {gzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {maximaProbeRevision} from './probe-maxima.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {versionAssets} from './version-assets.mjs';
 import {copyCompressedVariants} from './wasm-size.mjs';
 
@@ -29,7 +30,8 @@ await Promise.all([
     fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
     fs.writeFile(path.join(output, 'maxima.core.gz'), gzipSync(core, {level: 9})),
   ]),
-  ...['miricl-loader.mjs', 'maxima.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
+  fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
+  fs.copyFile(path.join(root, 'scripts/maxima.mjs'), path.join(output, 'maxima.mjs')),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name =>
     fs.copyFile(path.join(root, 'maxima', name), path.join(output, name))),
   ...['app.mjs', 'session-store.mjs'].map(name =>

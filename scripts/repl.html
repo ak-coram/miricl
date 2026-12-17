@@ -73,6 +73,7 @@
 @@MIRICL_EXAMPLE_SOURCES@@
 <script id="miricl-worker" type="text/plain">
 @@MIRICL_LOADER@@
+@@MIRICL_REPL_MODULES@@
 
 let interpreter;
 const debuggerStops = new Map();
@@ -106,6 +107,7 @@ self.onmessage = async ({data}) => {
           }
         }
       });
+      await loadChessExample(interpreter, () => Uint8Array.from(atob('@@MIRICL_CHESS@@'), c => c.charCodeAt(0)));
       self.postMessage({type: 'ready'});
     } else if (data.type === 'debug-command') {
       const stop = debuggerStops.get(data.sessionId);

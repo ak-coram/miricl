@@ -1,6 +1,7 @@
 // Exercise two real tabs against the shared relay and the image's embedded adapter.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {gzipSync} from 'node:zlib';
 import {openBrowser} from './editor-browser.mjs';
 import {startHost, createWebapp, testPorts} from './repl-bridge-fixture.mjs';
 
@@ -20,8 +21,10 @@ try {
   const ordinary = await open('');
   assert.deepEqual(await ordinary.evaluate('[document.title, !!' + label + ', statuses]'), ['User webapp', false, []]);
   await ordinary.close();
-  const live = await open('?dev');
+  const modules = page => page.evaluate('app.evaluate("(js:modules)").output');
+  const live = await open('?dev&modules');
   await live.wait(label + '?.dataset.miriclStatus === "live"');
+  assert.equal(await modules(live), 'NIL\n');
   await live.evaluate('document.body.style.backgroundColor = "#17212b"');
   const fill = 'getComputedStyle(' + label + ').backgroundColor';
   assert.equal(await live.evaluate(fill), 'rgb(0, 255, 0)');
@@ -48,8 +51,17 @@ try {
   await live.wait('document.getElementById("value").value === "42"');
   await mouse('mouseMoved', {x: 240, y: 120});
   await live.wait('getComputedStyle(' + label + ').opacity === "1"');
-  const waiting = await open('?dev');
+  // The next tab should see local dependencies prepared while the first
+  // one was open. The live VM continues with its original registry.
+  const code = await fs.readFile(new URL('./fixtures/js-module-graph.mjs', import.meta.url), 'utf8');
+  const output = directory + '/node_modules/.miricl';
+  await fs.mkdir(output, {recursive: true});
+  await fs.writeFile(output + '/miricl.js.gz', gzipSync(JSON.stringify([{code,
+    modules: [['clock', ['reading']], ['watch', ['clock']]]}])));
+  const waiting = await open('?dev&modules');
   await waiting.wait('statuses.includes("disconnected")');
+  assert.equal(await modules(waiting), '("clock" "watch")\n');
+  assert.equal(await modules(live), 'NIL\n');
   assert.equal(await waiting.evaluate('document.title'), '○ User webapp');
   assert.equal(await waiting.evaluate(label + '.textContent'), '○');
   assert.equal(await waiting.evaluate(label + '.dataset.miriclStatus'), 'waiting');
@@ -63,8 +75,9 @@ try {
   await live.close();
   await waiting.close();
   for (const [mode, title] of [['off', 'User webapp'], ['title', '● User webapp']]) {
-    const page = await open('?dev&indicator=' + mode);
+    const page = await open('?dev&indicator=' + mode + (mode === 'off' ? '&modules&no-filesystem' : ''));
     await page.wait('statuses.includes("connected")');
+    assert.equal(await modules(page), 'NIL\n');
     assert.deepEqual(await page.evaluate('[document.title, !!' + label + ']'), [title, false]);
     await page.close();
   }

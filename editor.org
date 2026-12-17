@@ -59,6 +59,21 @@ Disconnect the client and stop its listener with =(swank:stop-server 4010)=
 or =(slynk:stop-server 4011)=. Stop all listeners and clients before
 saving the image. Start the server explicitly after restoring it.
 
+*** Complete JavaScript bindings
+
+In a [[file:README.org::*Prepare npm dependencies][prepared React project]], evaluate
+=(js:define-module "react" :package :react)= after ASDF has loaded.
+Complete =react:use-= in SLIME or SLY and select =react:use-state=.
+Function and variable help include the JavaScript spelling =react.useState=
+and any documentation supplied by the host. For a module without generated
+bindings, inspect =(js:exports "react")= or
+=(js:describe-export "react" "useState")= directly.
+
+The [[file:gocl/README.org][gocl example]] keeps the board and move history in the running image.
+Evaluate a revised definition of =gocl:move-label= and call
+=(gocl:redraw)=. Hover over a history node to see the new tooltip.
+Saving the source file alone leaves the view unchanged.
+
 *** Start Swank and Slynk on page load
 
 For the [[file:README.org][browser example]], put =miricl-swank.wasm= and
@@ -135,8 +150,8 @@ Var searches.
   can resolve. Optimized calls can have missing frames.
 - Completion, Eldoc, symbol information, macroexpansion and namespace
   browsing use live Clojure definitions. Alias suggestions use known
-  namespaces, aliases, referrals and editor preferences. Completion
-  does not infer lexical locals or Java members.
+  namespaces, aliases, referrals and editor preferences. General local
+  name completion and Java members are unavailable.
 - A CIDER session receives namespace changes after evaluation. Other
   clients can request =cider/get-state= to opt in. Unmapping a Var
   leaves references to the original Var in already compiled callers.
@@ -147,6 +162,48 @@ Var searches.
 - Tracing changes live Var roots across the application. Inlined and
   directly linked calls bypass those roots. Use =M-x cider-untrace-all=
   to remove traces. Closing a connection ends its subscriptions.
+
+*** Completion and help for JavaScript exports
+
+Miriclj resolves JavaScript imports in an =ns= form independently of
+CIDER. To use completion and help, connect an editor to the image
+running your [[file:miriclj/README.org::*Prepare and require modules][prepared modules]]. For example, with React loaded, evaluate
+
+#+begin_src clojure
+(ns counter (:require ["react" :as r :refer [createElement]]))
+#+end_src
+
+Complete =r/use= to see =r/useState=. Look up =r/createElement= or
+=createElement= to see the same export. nREPL and CIDER use the
+connected image's exact export names. Help includes documentation,
+signatures and source paths when the module supplies them. A query
+never invokes a getter.
+
+Regular ClojureScript-style interop also works without any module
+imports. Complete =js/Math.ma= for =js/Math.max= or
+=js/String.prototype.toU= for =js/String.prototype.toUpperCase=.
+For dot forms CIDER sends the enclosing source. For example, complete
+=.-path= in the following expression to find =.-pathname=.
+
+#+begin_src clojure
+(let [url (js/URL. "https://example.org/")]
+  (.-path url))
+#+end_src
+
+The server can inspect a global, a module export, a JavaScript value
+held by a Var, a literal or a known constructor's prototype. It follows
+data properties only. It never evaluates the receiver or calls the
+constructor to find members. If the receiver is unknown, the editor
+offers no JavaScript members.
+
+Inside the string in ~(require '["node:pa" :as path])~, completion
+offers available modules such as =node:path= on Node. A string in an
+=ns= require clause offers registered modules. Completing a name
+leaves the registry unchanged.
+
+For the [[file:miriclj/tests/counter/counter.clj][mounted counter]], evaluate the changed definition, then
+evaluate =(counter/redraw!)=. Saving the source file alone leaves
+the running application unchanged.
 
 * Browser sessions
 

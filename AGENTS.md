@@ -528,6 +528,11 @@ Spell the project names `miricl` and `miriclj` in lowercase. At the start of
 a sentence, `Miricl` and `Miriclj` are also fine. Preserve the exact case of
 code identifiers and quoted output.
 
+In application READMEs and examples, assume the `miricl` and `miriclj`
+launchers are on `PATH`. Invoke them directly by name without a shell
+prefix. Support Windows PowerShell as well as Unix shells when showing
+platform-specific file operations.
+
 Prefer Org files (`.org`) over Markdown for project documentation, plans,
 and successor prompts.
 

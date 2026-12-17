@@ -1,0 +1,5 @@
+(assert (member "react" (js:modules) :test #'equal))
+(assert (member "useState" (js:exports "react") :test #'equal))
+(assert (equal "useState" (getf (js:describe-export "react" "useState") :name)))
+(assert (null (js:describe-export "react" "usestate")))
+(values)

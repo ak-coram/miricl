@@ -73,6 +73,17 @@ const miricljImage = {file: 'build/miriclj/site/miriclj-image.wasm.gz', kind: 'w
   description: 'miriclj — initialized language, runtime and compiler (included in total above)'};
 const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
   description: 'miriclj — Clojure REPL for Node and Wasmtime'};
+const goStudies = ['gocl', 'goclj'].map(name => {
+  const image = `build/${name}/site/study.wasm`;
+  const runtime = name === 'gocl' ? 'miricl.wasm' : 'miriclj-image.wasm.gz';
+  const site = ['index.html', 'go.css', 'miricl-loader.mjs', runtime, 'miricl.js.gz', 'LICENSES.txt'].map(file => `build/${name}/site/${file}`);
+  return [
+    {file: name + '/', kind: 'application', files: [...site, image],
+      description: name + ' — Go study with its page, styles, runtime, loader, React and notices'},
+    {file: image, kind: 'wasm', description: name + ' — compiled game (included in site total)'},
+    {file: `build/${name}/index.html`, kind: 'html', description: name + ' — standalone offline download'},
+  ];
+});
 const mcclimArtifacts = [
   {file: 'mcclim/', description: 'McCLIM — demonstrations page, scripts and reusable native Lisp image',
     kind: 'application', files: ['index.html', 'app.mjs', 'startup.lisp', 'miricl-loader.mjs', 'miricl-mcclim.wasm.gz']
@@ -93,7 +104,8 @@ const clysmArtifacts = [
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
 const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, miricljNrepl, ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
+  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, miricljNrepl, ...goStudies.flat(),
+  ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const number = value => value.toLocaleString('en-US');
@@ -163,7 +175,8 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
     const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
     if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
         [miricljWasi, miricljNrepl, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
-        !assets.every(name => typeof name === 'string' && /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.clj)$/i.test(name)) ||
+        !assets.every(name => typeof name === 'string' &&
+          /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.(?:clj|mjs))$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
       throw new Error('Invalid miriclj site asset list.');
     miricljArtifacts = [{file: 'miriclj/', kind: 'application',
@@ -174,6 +187,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
   const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
   const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
       ...runtime, ...launchers.filter(includeDownload), ...clEditorLibraries.filter(includeDownload), ...applications,
+      ...goStudies.filter(([, image]) => fs.existsSync(path.join(directory, image.file))).flat(),
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
       ...selectedCoalton, ...miricljArtifacts, ...(includeDownload(miricljNrepl) ? [miricljNrepl] : []),
@@ -196,10 +210,11 @@ function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publ
   const links = new Map();
   for (const {file, kind} of report.artifacts) {
     const image = kind === 'wasm' || file.endsWith('.wasm.gz');
-    if (!image && kind !== 'launcher') continue;
+    if (!image && kind !== 'launcher' && !goStudies.some(([, , offline]) => offline.file === file)) continue;
     const source = measuredFiles.get(file);
     const served = siteLayout
       ? path.join(outputDirectory, file.replace(/^build\/launchers\//, 'bin/')
+        .replace(/^build\/(gocl|goclj)\/index\.html$/, '$1/offline.html')
         .replace(/^game-of-life\/build\//, 'game-of-life/')
         .replace(/^build\/([^/]+)\/site\//, '$1/'))
       : source;
@@ -253,8 +268,9 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   const rows = [
     ['Runtime files', artifact => artifact.kind === 'launcher' ||
       (artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact))],
-    ['Standalone applications', artifact => artifact.kind === 'html'],
+    ['Standalone applications', artifact => artifact.kind === 'html' && !artifact.file.includes('/')],
     ['Game of Life', artifact => artifact.file.startsWith('game-of-life/')],
+    ['Go studies', artifact => goStudies.some(study => study.some(entry => entry.file === artifact.file))],
     ['FriCAS', artifact => artifact.file === 'fricas/' || artifact.file.startsWith('build/fricas/')],
     ['Maxima', artifact => artifact.file === 'maxima/' || artifact.file.startsWith('build/maxima/')],
     [initializedAcl2 ? 'ACL2' : 'ACL2 (development preview)', artifact => artifact.file === 'acl2/' || artifact.file.startsWith('build/acl2/')],
@@ -288,6 +304,8 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
       ? `<a href="acl2/">${initializedAcl2 ? 'ACL2' : 'ACL2 preview'}</a>` : '',
     '@@COALTON@@': report.artifacts.some(artifact => artifact.file === 'coalton/') ? '<a href="coalton/">Lisp + Coalton REPL</a>' : '',
     '@@MIRICLJ@@': report.artifacts.some(a => a.file === 'miriclj/') ? '<a href="miriclj/">miriclj Clojure REPL</a>' : '',
+    '@@GO@@': goStudies.map(([site]) => report.artifacts.some(a => a.file === site.file)
+      ? `<a href="${site.file}">${site.file.slice(0, -1)}</a>` : '').join(''),
     '@@LEM@@': report.artifacts.some(artifact => artifact.file === 'lem/') ? '<a href="lem/">LEM Lisp editor</a>' : '',
     '@@MCCLIM@@': report.artifacts.some(artifact => artifact.file === 'mcclim/') ? '<a href="mcclim/">McCLIM</a>' : '',
     '@@REPL@@': escape(replPage), '@@JSON@@': escape(jsonPage)};

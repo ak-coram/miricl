@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#9999cc">
+<title>goclj / Go study</title>
+<link rel="stylesheet" href="./go.css">
+</head>
+<body>
+<main id="app"><p>Loading goclj…</p></main>
+<script type="module">
+  import {loadMiricl} from './miricl-loader.mjs';
+
+  const dev = {jsBundle: true};
+  const port = new URLSearchParams(location.search).get('ws');
+  if (port) dev.url = 'ws://127.0.0.1:' + Number(port) + '/repl';
+  const element = document.getElementById('app');
+  const report = error => {
+    element.textContent = [error.message, error.output].filter(Boolean).join('\n');
+    console.error(error);
+  };
+  let vm;
+  try {
+    vm = await loadMiricl('./miriclj-image.wasm.gz', {
+      dev, onThreadError: report
+    });
+    for (const file of ['model.clj', 'dom.clj', 'app.clj']) {
+      const source = await fetch(file, {cache: 'no-store'}).catch(() => null);
+      if (!source?.ok) throw new Error('Cannot read ' + file);
+      await vm.evaluateClojure(await source.text(), {file: '/' + file});
+    }
+    await vm.clojureFunction('goclj.app/mount!')(element);
+    globalThis.miriclInterpreter = vm;
+  } catch (error) {
+    vm?.close();
+    report(error);
+  }
+</script>
+</body>
+</html>

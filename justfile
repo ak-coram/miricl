@@ -58,8 +58,12 @@ update-submodules:
     git submodule update --init --recursive --remote
 
 # Build the runtime, compiler-free interpreter, precompiled compiler and WASI REPL.
-build:
+build: _js-tools
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-wasm.lisp {{ quote(build_dir) }}
+
+# Build tooling is local to this checkout. Applications install their own copies.
+_js-tools:
+    @if [[ ! -f node_modules/rolldown/package.json || ! -f node_modules/chess.js/package.json ]]; then npm ci --ignore-scripts; fi
 
 # Report the base images and any optional libraries present in the same directory.
 size: build image-sizes
@@ -121,6 +125,7 @@ test-editor-reconnect runtime='node' servers='both':
     {{ editor_node }} tests/editor-reconnect.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} browser {{ quote(servers) }}
 
 test-nrepl:
+    {{ quote(node) }} miriclj/tests/js-modules.mjs {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }}
     {{ quote(node) }} miriclj/tests/nrepl/library.mjs {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
     {{ editor_node }} miriclj/tests/nrepl/application.mjs {{ quote(clojure_dir / 'site/miriclj-repl.wasm') }} {{ quote(nrepl) }}
     {{ editor_node }} miriclj/browser-test.mjs {{ quote(clojure_dir / 'site') }} {{ quote(nrepl) }}
@@ -131,11 +136,11 @@ runtime-rewrite-progress output='build/runtime-rewrite-progress.json':
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/runtime-rewrite-progress.lisp {{ quote(output) }}
 
 # Build a self-contained browser REPL (miricl.html), including the interpreter.
-build-html:
+build-html: _js-tools
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-html.lisp {{ quote(build_dir) }}
 
 # Build the standalone CLOS TODO application (todo.html).
-build-todo:
+build-todo: _js-tools
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-todo.lisp {{ quote(build_dir) }}
 
 # Package Clysm sources; opening the standalone page bootstraps its REPL in MIRICL.
@@ -158,6 +163,47 @@ test-clysm:
 # Prepare an independent application directory with runtime and library symlinks.
 setup-game-of-life: build asdf-init build-asdf
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("game-of-life")) }} game-of-life {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
+
+# Prepare each Go study with its own local npm project and matching launcher.
+setup-gocl:
+    @if [[ ! -s build/launchers/miricl ]]; then {{quote(just_executable())}} build-asdf build-swank build-slynk build-launcher; fi
+    cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --prepare-deps gocl
+    cp {{ quote(precompiled) }} {{ quote(asdf_image) }} {{ quote(build_dir) }}/miricl-loader.mjs gocl/
+
+setup-goclj:
+    @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj build-nrepl build-miriclj-launcher; fi
+    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --prepare-deps
+    cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs} goclj/
+
+dev-gocl:
+    @echo 'Open http://127.0.0.1:8000/dev.html'
+    NODE={{ quote(node) }} build/launchers/miricl --directory gocl --dev-server
+
+dev-goclj:
+    @echo 'Open http://127.0.0.1:8000/dev.html'
+    NODE={{ quote(node) }} build/launchers/miriclj --directory goclj --dev-server
+
+build-gocl: setup-gocl
+    mkdir -p build/gocl/site
+    cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm
+    cp gocl/{index.html,go.css,miricl-loader.mjs,miricl.wasm,study.wasm} gocl/node_modules/.miricl/miricl.js.gz build/gocl/site/
+    cd gocl && cat LICENSE node_modules/{react,react-dom,scheduler}/LICENSE > ../build/gocl/site/LICENSES.txt
+    {{ quote(node) }} scripts/package-go.mjs build/gocl/site miricl.wasm
+
+build-goclj: setup-goclj
+    mkdir -p build/goclj/site
+    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
+    cp goclj/{index.html,go.css,miricl-loader.mjs,miriclj-image.wasm.gz,study.wasm} goclj/node_modules/.miricl/miricl.js.gz build/goclj/site/
+    cd goclj && cat LICENSE ../build/miriclj/site/DEPENDENCY-LICENSES.txt node_modules/{react,react-dom,scheduler}/LICENSE > ../build/goclj/site/LICENSES.txt
+    {{ quote(node) }} scripts/package-go.mjs build/goclj/site miriclj-image.wasm.gz
+
+test-gocl: build-gocl
+    {{ quote(node) }} tests/go-model.mjs gocl {{ quote(build_dir) }}
+    {{ quote(node) }} tests/browser-go.mjs gocl
+
+test-goclj: build-goclj
+    {{ quote(node) }} tests/go-model.mjs goclj
+    {{ quote(node) }} tests/browser-go.mjs goclj
 
 # Build Game of Life with separate HTML, adapter, runtime and application files.
 build-game-of-life: setup-game-of-life

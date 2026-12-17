@@ -1,4 +1,4 @@
-//~ Re-export the JS function with the signature required by the funcref table.
+// Re-export the JS function with the signature required by the funcref table.
 const callback = new WebAssembly.Module(new Uint8Array([
   0,97,115,109,1,0,0,0,1,9,1,96,4,127,127,127,127,1,127,
   2,7,1,1,109,1,102,0,0,7,5,1,1,102,0,0
@@ -20,7 +20,7 @@ export class Loopback {
     table.set(0, this.entry);
   }
   wake(handle, bits) {
-    //~ Also defer closes issued from inside a guest call.
+    // Also defer closes issued from inside a guest call.
     queueMicrotask(() => {
       if (!this.threads.closed) {
         this.vm['loopback-ready'](handle, bits);
@@ -29,7 +29,7 @@ export class Loopback {
     });
   }
   add(record) {
-    //~ Never wrap or recycle a stale ID, even across a development reconnect.
+    // Never wrap or recycle a stale ID, even across a development reconnect.
     if (sequence === 0x3fffffff) return -6;
     this.handles.set(++sequence, record);
     return sequence;
@@ -142,8 +142,8 @@ export class Loopback {
       const n = Math.min(count, record.end - record.start);
       bytes.set(record.bytes.subarray(record.start, record.start + n));
       record.start += n;
-      //~ Batch credit for byte-at-a-time readers. The peer can only append
-      //~ up to capacity until we release the entire consumed prefix.
+      // Batch credit for byte-at-a-time readers. The peer can only append
+      // up to capacity until we release the entire consumed prefix.
       if (record.start === record.end) {
         const credit = record.end;
         record.start = record.end = 0;

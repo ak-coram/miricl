@@ -1511,10 +1511,10 @@
                 operands)))))
 
 (defun javascript-short-primitive-entries ()
-  ;; CALLBACK also checks its argument. Optional and variadic operations
-  ;; have their own list adapters. The short list reader needs a first slot.
+  ;; Optional and variadic operations have their own list adapters.
+  ;; The short list reader needs a first slot.
   (loop for (name primitive operation minimum maximum) in *native-javascript-functions*
-        when (and (eql minimum maximum) (plusp minimum) (not (eq name 'miricl-js:callback)))
+        when (and (eql minimum maximum) (plusp minimum))
           collect (list primitive minimum '$javascript
                     (cons (list :constant operation)
                       (ecase minimum

@@ -4,6 +4,7 @@ import path from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {fricasFiles, fricasRevision} from './fricas-files.mjs';
+import {applicationLoaderPath} from './application-loader.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {prepareFriCASLibraries} from './prepare-fricas-libraries.mjs';
 import {versionAssets} from './version-assets.mjs';
@@ -31,7 +32,8 @@ await Promise.all([
     fs.writeFile(path.join(output, 'fricas.wasm.gz'), gzipSync(core, {level: 9})),
   ]),
   fs.writeFile(path.join(output, 'filesystem.bin.gz'), gzipSync(encodeFilesystem(shipped), {level: 9})),
-  ...['miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
+  fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
+  ...['fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name => fs.copyFile(path.join(root, 'fricas', name), path.join(output, name))),
   ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
   fs.copyFile(path.join(root, 'vendor/fricas/LICENSE.txt'), path.join(output, 'LICENSE.txt')),

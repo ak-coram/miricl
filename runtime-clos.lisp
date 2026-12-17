@@ -67,7 +67,6 @@
     (miricl-js:from-js %%js-from-js 9 1 1)
     (miricl-js:typeof %%js-typeof 10 1 1)
     (miricl-js:strict-equal %%js-strict-equal 11 2 2)
-    (miricl-js:callback %%js-callback 12 1 1)
     (miricl-js:array %%js-array 13 0 nil)))
 (setf *clos-primitives* (append *clos-primitives*
   (mapcar #'cdr *native-clos-defaults*) (mapcar #'second *native-javascript-functions*)))

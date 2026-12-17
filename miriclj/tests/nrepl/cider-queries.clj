@@ -14,3 +14,30 @@
 
 ;; malformed
 (inv/twice 1) (def bad 2)
+
+;; method
+(__prefix__ js/Math 1 2)
+
+;; property
+(let [u (js/URL. "ignored")] (__prefix__ u))
+
+;; constructor
+(__prefix__ (new js/Map))
+
+;; long
+(. js/Math __prefix__ 1 2)
+
+;; nested
+(. js/Math (__prefix__ 1 2))
+
+;; literal
+(__prefix__ #js {:camelCase 1})
+
+;; array
+(__prefix__ #js [])
+
+;; text
+(__prefix__ "example")
+
+;; unknown
+(__prefix__ (make-unknown))

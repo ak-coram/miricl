@@ -5,6 +5,7 @@ protocol.lisp
 jobs.lisp
 output.lisp
 streams.lisp
+javascript.lisp
 lookup.lisp
 print.lisp
 queries.lisp

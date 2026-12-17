@@ -148,17 +148,37 @@ try {
   }
   const miricljSite = path.join(directory, 'build/miriclj/site');
   fs.mkdirSync(miricljSite, {recursive: true});
-  const helpers = ['dev-status.mjs', 'repl-development.mjs'];
-  const languageAssets = ['index.html', ...helpers, 'examples/dispatch.clj', 'miriclj-image.wasm.gz'];
+  const helpers = ['dev-status.mjs', 'repl-development.mjs', 'repl-modules.mjs'];
+  const languageAssets = ['index.html', ...helpers, 'examples/dispatch.clj', 'examples/chess.clj',
+    'examples/chess.mjs', 'miriclj-image.wasm.gz'];
   for (const helper of helpers) fs.writeFileSync(path.join(miricljSite, helper), 'export {}');
   fs.mkdirSync(path.join(miricljSite, 'examples'));
   fs.writeFileSync(path.join(miricljSite, 'examples/dispatch.clj'), '(inc 41)');
+  fs.writeFileSync(path.join(miricljSite, 'examples/chess.clj'), '(chess/Chess.)');
+  fs.writeFileSync(path.join(miricljSite, 'examples/chess.mjs'), 'export class Chess {}');
   fs.writeFileSync(path.join(miricljSite, 'index.html'), '<p>miriclj</p>');
   fs.writeFileSync(path.join(miricljSite, 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));
   const wasiArtifact = 'build/miriclj/site/miriclj-repl.wasm';
   const wasiCommand = path.join(directory, wasiArtifact);
   fs.writeFileSync(wasiCommand, Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
-  fs.writeFileSync(path.join(miricljSite, 'build.json'), JSON.stringify({assets: languageAssets}));
+  const manifest = path.join(miricljSite, 'build.json');
+  for (const invalid of ['examples/../worker.mjs', 'examples/nested/worker.mjs', 'examples/app.js']) {
+    fs.writeFileSync(manifest, JSON.stringify({assets: [...languageAssets, invalid]}));
+    assert.throws(() => collectImageSizes(directory), /Invalid miriclj site asset list/);
+  }
+  fs.writeFileSync(manifest, JSON.stringify({assets: languageAssets}));
+  const studies = ['gocl', 'goclj'];
+  for (const app of studies) {
+    const root = path.join(directory, 'build', app);
+    fs.mkdirSync(path.join(root, 'site'), {recursive: true});
+    for (const file of ['index.html', 'go.css', 'miricl-loader.mjs', 'LICENSES.txt'])
+      fs.writeFileSync(path.join(root, 'site', file), app + ' ' + file);
+    fs.writeFileSync(path.join(root, 'site', 'miricl.js.gz'), gzipSync('React'));
+    fs.writeFileSync(path.join(root, 'site', 'study.wasm'), repeatedSections);
+    if (app === 'gocl') fs.writeFileSync(path.join(root, 'site', 'miricl.wasm'), repeatedSections);
+    else fs.writeFileSync(path.join(root, 'site', 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));
+    fs.writeFileSync(path.join(root, 'index.html'), app + ' offline');
+  }
   const base = collectImageSizes(directory);
   assert.doesNotThrow(() => renderImageSizes(base));
   const launchers = ['build/launchers/miricl', 'build/launchers/miriclj'];
@@ -178,12 +198,20 @@ try {
   const applications = report => report.artifacts.filter(artifact => artifact.kind === 'application');
   assert.deepEqual(applications(report), applications(base), 'Optional editor servers must not affect application totals');
   const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
-  assert.deepEqual(new Set(miriclj.files.map(file => path.relative('build/miriclj/site', file.file))),
+  assert.deepEqual(new Set(miriclj.files.map(file => path.posix.relative('build/miriclj/site', file.file))),
     new Set([...languageAssets, 'build.json']));
   const wasi = report.artifacts.find(artifact => artifact.file === wasiArtifact);
   assert.equal(wasi.kind, 'wasm');
   assert.equal(wasi.rawBytes, fs.statSync(wasiCommand).size);
   assert.match(renderImageSizes(report), /href="miriclj\/"/);
+  for (const app of studies) {
+    const study = report.artifacts.find(row => row.file === app + '/');
+    const image = 'build/' + app + '/site/study.wasm';
+    assert.ok(study.files.some(row => row.file === image));
+    assert.ok(renderImageSizes(report).includes(`href="${app}/"`));
+    assert.equal(report.artifacts.find(row => row.file === image).kind, 'wasm');
+    assert.equal(report.artifacts.find(row => row.file === 'build/' + app + '/index.html').kind, 'html');
+  }
   const lem = report.artifacts.find(artifact => artifact.file === 'lem/');
   assert.ok(lem.files.some(file => file.file.endsWith('/miricl-lem.wasm.gz')));
   assert.ok(!lem.files.some(file => file.file.endsWith('/miricl.wasm.gz')), 'The embedded compiler is counted once');
@@ -311,6 +339,8 @@ try {
   for (const app of fs.readdirSync(path.join(directory, 'build'))) {
     const site = path.join(directory, 'build', app, 'site');
     if (fs.existsSync(site)) fs.cpSync(site, path.join(publicDir, app), {recursive: true});
+    if (studies.includes(app))
+      fs.copyFileSync(path.join(directory, 'build', app, 'index.html'), path.join(publicDir, app, 'offline.html'));
   }
   const siteReport = path.join(publicDir, 'image-sizes.html');
   const siteBuild = spawnSync(process.execPath, [builder, '--published-payloads', '--site-layout', directory, siteReport, 'index.html'], {encoding: 'utf8'});
@@ -325,6 +355,9 @@ try {
     const link = `href="./bin/${path.basename(file)}" download`;
     assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
   }
+  for (const app of studies)
+    for (const file of ['offline.html', 'study.wasm', 'study.wasm.gz', 'study.wasm.br'])
+      assert.ok(siteHtml.includes(`href="./${app}/${file}" download`), file);
   for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
     'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz'])
     assert.ok(siteHtml.includes(`href="./${target}" download`), target);

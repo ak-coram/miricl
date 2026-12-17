@@ -37,9 +37,12 @@
     (loop for (kind name value) in entries do
       (case kind
         (:intern (setf (gethash name interns) (state-metadata value)))
-        (:alias (setf (gethash name aliases) value))
+        (:alias (setf (gethash name aliases) (display-owner value)))
         ;; cider-resolve--var parses the namespace before the slash literally.
-        (:refer (setf (gethash name refers) value))))
+        (:refer
+         (let* ((slash (position #\/ value))
+                (owner (subseq value 0 slash)))
+           (setf (gethash name refers) (concatenate 'string (display-owner owner) (subseq value slash)))))))
     (dict "interns" interns "aliases" aliases "refers" refers)))
 
 (defun send-cider-state (request full)

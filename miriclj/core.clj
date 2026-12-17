@@ -889,6 +889,9 @@
 (defmacro as-> [expr n & forms]
   (reduce (fn [value form] `(let [~n ~value] ~form)) expr forms))
 
+(defmacro this-as [binding & body]
+  `(let [~binding (miriclj.internal/javascript-this)] ~@body))
+
 (defmacro doto [expr & forms]
   (let [v `value#]
     `(let [~v ~expr] ~@(map (fn [form] (miriclj.internal/thread-form v form false)) forms) ~v)))

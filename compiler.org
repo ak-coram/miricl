@@ -1709,6 +1709,17 @@ when it separates the graph from the executable bytes.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
 the same adapter.
 
+The loader initializes optional JavaScript module graphs before image
+restart. One =miricl.js.gz= section contains the compressed list of
+self-contained ES entries and their export manifests. The loader bounds
+decompression and validates names and uniqueness before importing a graph.
+Each instance gets a fresh module URL per graph and a registry shared by
+its Lisp bindings, typed imports and descriptor queries. Filesystem loads
+park the requesting Lisp thread through the asynchronous file service.
+New entries and the replacement image section become visible together.
+Images retain code and Lisp data. Host-provided namespaces and Node's
+module cache remain external to the saved graph.
+
 The external Node launcher includes terminal support. The WASI terminal
 component provides a Wasmtime relay and carries the Node compiler image
 and relay core in separate custom sections. The launcher checks enclosing

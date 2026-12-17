@@ -888,6 +888,36 @@ const trigger = gzipSync('globalThis.embeddedAdapterExecuted = true; export cons
 globalThis.embeddedAdapterExecuted = false;
 await assert.rejects(getMiriclAdapter(section(Uint8Array.from([...header,1,1,255]), sectionName, trigger)), WebAssembly.CompileError);
 const triggered = section(header, sectionName, trigger);
+const javascript = bytes => section(triggered, 'miricl.js.gz', bytes);
+const entry = {code: 'export default [{}]', modules: [['example', []]]};
+const pack = (...manifests) => gzipSync(JSON.stringify(manifests));
+const bundled = javascript(pack(entry));
+await assert.rejects(getMiriclAdapter(section(bundled, 'miricl.js.gz', pack(entry))), /Duplicate miricl.js.gz/u);
+await assert.rejects(getMiriclAdapter(bundled.subarray(0, bundled.length - 1)), WebAssembly.CompileError);
+await assert.rejects(getMiriclAdapter(javascript([1, 2, 3])));
+await assert.rejects(getMiriclAdapter(javascript(gzipSync(Uint8Array.of(255)))));
+await assert.rejects(getMiriclAdapter(javascript(pack())), /Invalid/u);
+await assert.rejects(getMiriclAdapter(javascript(pack(entry, entry))), /Duplicate/u);
+await assert.rejects(getMiriclAdapter(javascript(gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1)))),
+  /decompression limit/u);
+for (const manifest of [
+  null, {}, {...entry, code: '\udfff'}, {...entry, standalone: 'true'},
+  ...[[], [null], [['', []]], [['bad\u0000name', []]], [['\ud800', []]], [['x', null]],
+    [['a', [5]]], [['a', ['\udfff']]], [['a', ['dup', 'dup']]], [['a', []], ['a', []]]]
+    .map(modules => ({...entry, modules})),
+]) await assert.rejects(getMiriclAdapter(javascript(pack(manifest))), /Invalid|Duplicate/u);
+await assert.rejects(loadMiricl(bundled, {imports: {example: {}}}), /Conflicting/u);
+await assert.rejects(loadMiricl(bundled, {modules: {example: {}}}), /Conflicting/u);
+await assert.rejects(loadMiricl(triggered, {modules: {miriclCore: {}}}), /Conflicting/u);
+const modules = {host: {example: undefined}};
+for (const moduleMetadata of [
+  {missing: {}}, {host: {missing: {}}}, {host: {example: {kind: 4}}},
+  {host: {example: {comment: 'unknown field'}}},
+]) await assert.rejects(loadMiricl(triggered, {modules, moduleMetadata}), /Unknown|Invalid/u);
+const metadata = {get kind() { throw new Error('Read a metadata accessor'); }};
+await assert.rejects(loadMiricl(triggered, {modules, moduleMetadata: {host: {example: metadata}}}), /data property/u);
+await assert.rejects(loadMiricl(bundled, {jsBundle: pack({...entry, code: 'export default [{x: 1}]'})}),
+  /already contains/u);
 // The scan must check the rest of the module, including malformed Wasm
 // after the adapter and exact name matches among unrelated custom sections.
 for (const prefix of [triggered, section(triggered, 'miricl.core', [])])
@@ -900,11 +930,19 @@ await assert.rejects(SuppliedMiricl.instantiate(section(header, sectionName, tri
 assert.equal(globalThis.embeddedAdapterExecuted, false, 'An explicitly supplied adapter does not execute an embedded replacement.');
 delete globalThis.embeddedAdapterExecuted;
 
+const stub = section(header, sectionName, fake);
+for (const [code, reason] of [
+  ['export default []', /manifest/u],
+  ['export default [null]', /namespace/u],
+  ['export default [{}]', /Missing JavaScript export/u],
+]) await assert.rejects(loadMiricl(stub, {jsBundle: pack({code, modules: [['example', ['required']]]})}), reason);
+
 for (const filename of [image, scripting]) {
   const original = new Uint8Array(await fs.readFile(filename));
   const module = await WebAssembly.compile(original);
   const sections = WebAssembly.Module.customSections(module, sectionName);
   assert.equal(sections.length, 1, filename + ': matching adapter is embedded');
+  assert.deepEqual(WebAssembly.Module.customSections(module, 'miricl.js.gz'), [], filename + ': JS-free image');
   assert.deepEqual(WebAssembly.Module.customSections(module, bridgeSection), [], filename + ': terminal relay is separate');
   let vm = await loadMiricl(filename);
   try {
@@ -976,6 +1014,8 @@ for (const filename of [image, scripting]) {
     assert.equal(vm.evaluate('(check-image-construction)').output, 'T\n');
     const saved = vm.saveImage();
     const savedModule = await WebAssembly.compile(saved);
+    assert.deepEqual(WebAssembly.Module.customSections(savedModule, 'miricl.js.gz'), [],
+      'A JavaScript-free save has no dependency bundle.');
     assert.deepEqual(WebAssembly.Module.customSections(savedModule, sectionName), sections,
       'Saving retains the matching adapter without duplicating it.');
     const Adapter = vm.adapter.Miricl;

@@ -1,10 +1,16 @@
-// Appended to the matching runtime adapter inside the miriclj image. Keep
-// evaluator state and host callbacks private to each restored instance.
+// The build resolves this module to the matching adapter inside the image.
+import {Miricl} from 'miricl:adapter';
+export {Miricl, MiriclError} from 'miricl:adapter';
+
+// Keep evaluator state and host callbacks private to each restored instance.
 {
   const instantiate = Miricl.instantiate.bind(Miricl);
   const quote = text => '"' + text.replace(/["\\]/gu, '\\$&') + '"';
 
   Miricl.instantiate = async (image, {dev, onNamespace, imports, ...options} = {}) => {
+    // The language adapter adds this host import after the loader has
+    // checked the imports supplied by the embedding application.
+    if (options.moduleRegistry?.has('miriclj')) throw new Error('Conflicting JavaScript module miriclj');
     let value, namespace, lookup, busy = false, sequence = 0, lastStop, pendingInput;
     let pending = '', trace = '', allFrames = '';
     const miriclj = {

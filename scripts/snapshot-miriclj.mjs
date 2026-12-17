@@ -1,5 +1,6 @@
 import {readFile} from 'node:fs/promises';
-import {gzipSync, gunzipSync} from 'node:zlib';
+import {gunzipSync} from 'node:zlib';
+import {clojureAdapterSource, compressedAdapter} from './build-adapter.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {wasmSections} from './wasm-size.mjs';
 
@@ -7,13 +8,13 @@ const asset = name => readFile(new URL('../miriclj/' + name, import.meta.url));
 
 // Extend the adapter already in the snapshot, so saved copies retain the
 // language API and always use the runtime that produced the image.
-function withClojureAdapter(image, extension) {
+async function withClojureAdapter(image) {
   const bytes = Buffer.from(image.buffer, image.byteOffset, image.byteLength);
   const name = Buffer.from('miricl.adapter.gz');
   const sections = [...wasmSections(bytes, 'miriclj image')].filter(s => s.name === 'custom:' + name);
   if (sections.length !== 1) throw new Error('Expected one embedded MIRICL adapter.');
   const {start, end, payload} = sections[0];
-  const adapter = gzipSync(Buffer.concat([gunzipSync(payload), Buffer.from('\n'), extension]), {level: 9, memLevel: 7});
+  const adapter = compressedAdapter(await clojureAdapterSource(gunzipSync(payload).toString('utf8')));
   const header = [0];
   let length = 1 + name.length + adapter.length;
   while (length >= 128) {
@@ -34,6 +35,6 @@ export async function initializeMiriclj(runtime, overlay) {
       vm.mountFile('/' + file, bytes);
       await vm.evaluateAsync(`(progn (load "/${file}") (delete-file "/${file}") (values))`, {eof: true});
     }
-    return withClojureAdapter(vm.saveImage(), await asset('session.mjs'));
+    return withClojureAdapter(vm.saveImage());
   } finally {vm.close();}
 }
