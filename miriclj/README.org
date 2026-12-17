@@ -20,8 +20,7 @@ miriclj
 Try =(+ 20 22)= at the prompt. You should see =42=.
 
 Run =miriclj --help= to list the options.
-Set =NODE= to choose a Node.js executable. Use =miriclj --version=
-for the miricl runtime revision or =unknown= when unavailable.
+Set =NODE= to choose a Node.js executable.
 
 #+begin_src sh
 miriclj --nrepl-port 7888
@@ -91,7 +90,8 @@ Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/mir
 <script type="module">
   import {loadMiricl} from "./miricl-loader.mjs";
 
-  const dev = location.hostname === "127.0.0.1" && location.search === "?dev";
+  const dev = ["localhost", "127.0.0.1"].includes(location.hostname) &&
+              location.search === "?dev";
   const app = await loadMiricl("./miriclj-image.wasm.gz", {dev});
   await app.evaluateClojure(document.querySelector("#app").textContent);
   if (dev) await app.evaluateClojure(document.querySelector("#nrepl").textContent);
@@ -125,7 +125,38 @@ automatically after each page reload. Disconnect manually to stop
 following that REPL. =M-x miriclj-cider-cancel-reconnect= stops all
 miriclj retries. See [[file:../editor.org][editor setup]] for standalone use.
 
-* Build and package Clojure code
+* Package a Clojure library
+
+Pass the source files in load order. The launcher compiles them into
+one portable library, so later files can use macros from earlier ones.
+
+#+begin_src sh
+miriclj --bundle src/price.clj src/shop.clj --output shop.wasm
+#+end_src
+
+Load the library in a fresh =miriclj= session from the same build.
+
+#+begin_src clojure
+(miriclj/load-library "shop.wasm")
+#+end_src
+
+Top-level forms run during compilation and again when you load the
+library. Add =--native= to compile to native Wasm.
+
+#+begin_src sh
+miriclj --bundle src/price.clj src/shop.clj --native --direct-linking=all --output shop-native.wasm
+#+end_src
+
+=--direct-linking=core= enables direct linking for callers compiled in
+=clojure.core= and is the build default. =all= enables it in every
+namespace, including for calls to functions defined earlier in the supplied
+files. =off= selects live Var dispatch for ordinary calls. Namespace
+metadata overrides this build default, and an
+explicit =*compiler-options*= entry takes precedence over both. The build
+flag applies to the packaged sources. Subsequent REPL submissions use
+the default for their current namespace.
+
+** Build miriclj from source
 
 The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miricl/actions][MIRICL CI]] includes the
 Clojure overlay for =miricl.wasm= and the terminal component.
@@ -140,22 +171,8 @@ just build-nrepl build-miriclj-launcher
 
 The resulting script is =build/launchers/miriclj=.
 
-To package Clojure source with the browser and WASI images, pass the
-files in load order.
-
-#+begin_src sh
-just build-miriclj --direct-linking=all --source src/price.clj --source src/shop.clj
-#+end_src
-
-The build compiles core first, then compiles the supplied files together.
-=--direct-linking=core= enables direct linking for callers compiled in
-=clojure.core= and is the build default. =all= enables it in every
-namespace, including for calls to functions defined earlier in the supplied
-files. =off= selects live Var dispatch for ordinary calls. Namespace
-metadata overrides this build default, and an
-explicit =*compiler-options*= entry takes precedence over both. The build
-flag applies to the packaged sources. Subsequent REPL submissions use
-the default for their current namespace.
+To include application code in the browser and WASI images themselves,
+pass =--source= for each file to =just build-miriclj=.
 
 In a MIRICL compiler image with the miriclj overlay loaded, load
 =miriclj/load-core.lisp= to compile a library independently. Supply
@@ -176,12 +193,13 @@ is currently unsupported.
 * Built-in type names
 
 Miriclj prints built-in language types with =clojure.lang= names.
-These include miriclj extensions such as =clojure.lang.Instant= and
-=clojure.lang.UUID=. Implementation-specific types such as
-=miriclj.Function= keep their own names.
+These include =clojure.lang.Instant=, =clojure.lang.UUID=,
+=clojure.lang.Seq=, =clojure.lang.Function= and =clojure.lang.Promise=.
+The concrete =clojure.lang.FutureTask= type implements the
+=clojure.lang.Future= interface.
 
-Existing short names and supported Java class names remain aliases for
-the same types. This also applies to interfaces in =reify= and =deftype=,
+Short names and supported Java class names are aliases for the same
+types. This also applies to interfaces in =reify= and =deftype=,
 exception classes in =catch= and primitive types such as =Long/TYPE=.
 The aliases do not provide Java APIs.
 

@@ -1,0 +1,107 @@
+Subject: [PATCH] Save miricl images and run ASDF programs through the Node launcher
+
+--- a/bundle.lisp
++++ b/bundle.lisp
+@@ -239,9 +239,10 @@
+        #-(or ecl mkcl) (compile-file-type) ; on image-based platforms, used as input and output
+        #+(or ecl mkcl) "fasb") ; on C-linking platforms, only used as output for system bundles
+       ((member :image)
++       #+miricl "wasm"
+        #+allegro "dxl"
+        #+(and clisp os-windows) "exe"
+-       #-(or allegro (and clisp os-windows)) "image")
++       #-(or miricl allegro (and clisp os-windows)) "image")
+       ;; NB: on ECL these implementations, we better agree with
+       ;; (compile-file-type :type bundle-type))
+       ((eql :object) ;; the type of a linkable object file
+@@ -254,6 +255,8 @@
+       ((member :dll :shared-library) ;; the type of a shared library
+        (os-cond ((os-macosx-p) "dylib") ((os-unix-p) "so") ((os-windows-p) "dll")))
+       ((eql :program) ;; the type of an executable program
++       #+miricl "wasm"
++       #-miricl
+        (os-cond ((os-unix-p) nil) ((os-windows-p) "exe")))))
+
+   ;; Compute the output-files for a given bundle action
+--- a/uiop/image.lisp
++++ b/uiop/image.lisp
+@@ -56,11 +56,15 @@
+
+ ;;; Exiting properly or im-
+ (with-upgradability ()
++  #+miricl (defvar *command-exit* nil)
++  #+miricl (defvar *command-argv* nil)
++
+   (defun quit (&optional (code 0) (finish-output t))
+     "Quits from the Lisp world, with the given exit status if provided.
+ This is designed to abstract away the implementation specific quit forms."
+     (when finish-output ;; essential, for ClozureCL, and for standard compliance.
+       (finish-outputs))
++    #+miricl (when *command-exit* (throw *command-exit* code))
+     #+(or abcl xcl) (ext:quit :status code)
+     #+allegro (excl:exit code :quiet t)
+     #+(or clasp ecl) (si:quit code)
+@@ -232,7 +236,8 @@
+     #+clozure ccl:*command-line-argument-list*
+     #+(or cmucl scl) extensions:*command-line-strings*
+     #+gcl si:*command-args*
+-    #+(or miricl genera mcl mezzano) nil
++    #+miricl *command-argv*
++    #+(or genera mcl mezzano) nil
+     #+lispworks sys:*line-arguments-list*
+     #+mkcl (loop :for i :from 0 :below (mkcl:argc) :collect (mkcl:argv i))
+     #+sbcl sb-ext:*posix-argv*
+@@ -266,7 +271,7 @@
+     (cond
+       ((eq *image-dumped-p* :executable) ; yes, this ARGV0 is our argv0 !
+        ;; NB: not currently available on ABCL, Corman, Genera, MCL
+-       (or #+(or allegro clisp clozure cmucl gcl lispworks sbcl scl xcl)
++       (or #+(or miricl allegro clisp clozure cmucl gcl lispworks sbcl scl xcl)
+            (first (raw-command-line-arguments))
+            #+(or clasp ecl) (si:argv 0) #+mkcl (mkcl:argv 0)))
+       (t ;; argv[0] is the name of the interpreter.
+@@ -330,6 +335,24 @@
+
+ ;;; Dumping an image
+
++#+miricl
++(progn
++  ;; Restoration precedes the Node filesystem mount. Defer application code
++  ;; until the launcher has installed the working directory and arguments.
++  (miricl-js:define-import prepare-command ("miriclCommand" "prepare") () :void)
++  (miricl-js:define-import finish-command ("miriclCommand" "finish") (:number) :void)
++
++  (miricl-js:define-import command-argc ("miriclCommand" "argc") () :number)
++  (miricl-js:define-import command-arg ("miriclCommand" "arg") (:number) :string)
++
++  (defun run-command ()
++    (let ((*command-argv* (loop for i below (command-argc) collect (command-arg i)))
++          (*command-exit* (gensym)))
++      (finish-command
++       (catch *command-exit*
++         (restore-image :lisp-interaction nil))))
++    (values)))
++
+ (with-upgradability ()
+   (defun dump-image (filename &key output-name executable
+                                 (postlude *image-postlude*)
+@@ -356,7 +379,9 @@
+     (setf *image-dump-hook* dump-hook)
+     (call-image-dump-hook)
+     (setf *image-restored-p* nil)
+-    #-(or clisp clozure (and cmucl executable) lispworks sbcl scl)
++    #+miricl
++    (miricl-core:save-image filename :toplevel (and executable #'prepare-command))
++    #-(or miricl clisp clozure (and cmucl executable) lispworks sbcl scl)
+     (when executable
+       (not-implemented-error 'dump-image "dumping an executable"))
+     #+allegro ;; revised with help from Franz
+@@ -427,7 +452,7 @@
+               #+(and sbcl os-windows) ;; passing :application-type :gui will disable the console window.
+               ;; the default is :console - only works with SBCL 1.1.15 or later.
+               (when application-type (list :application-type application-type)))))
+-    #-(or allegro clisp clozure cmucl gcl lispworks sbcl scl)
++    #-(or miricl allegro clisp clozure cmucl gcl lispworks sbcl scl)
+     (not-implemented-error 'dump-image))
+
+   (defun create-image (destination lisp-object-files

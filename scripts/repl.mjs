@@ -16,6 +16,9 @@ const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] 
   [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
 const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
 let image;
+let commandArgs;
+let sources, directLinking;
+const linkingModes = new Map([['core', ':core'], ['all', 't'], ['off', 'nil']]);
 let help = false;
 let version = false;
 let browserRepl = false;
@@ -23,6 +26,10 @@ const args = process.argv.slice(2);
 const lispString = value => '"' + value.replace(/["\\]/g, '\\$&') + '"';
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
+  if (arg === '--') {
+    commandArgs = args.slice(i + 1);
+    break;
+  }
   if (arg === '--browser-repl') { browserRepl = true; continue; }
   if (arg === '--repl-bridge') { options.tcpBridge = true; continue; }
   if (arg === '--dev-server') { options.devServer = true; continue; }
@@ -33,13 +40,22 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--help' || arg === '-h') { help = true; continue; }
   const name = arg.split('=', 1)[0];
   const server = serverFlags.get(name);
-  const key = server ?? {'--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
+  const key = server ?? {'--direct-linking': clojure && 'linking',
+    '--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
     '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
     '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
   if (key) {
     const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
     if (value === undefined) throw new Error(`Missing value for ${name}.`);
-    if (['entryPoints', 'keep'].includes(key)) options[key].push(value);
+    if (key === 'bundle' && options.bundle) throw new Error('Specify --bundle only once.');
+    if (key === 'linking') {
+      directLinking = linkingModes.get(value);
+      if (!directLinking) throw new Error('--direct-linking expects off, core or all.');
+    } else if (clojure && key === 'bundle' && /\.clj$/i.test(value)) {
+      options.bundle = value;
+      sources = [value];
+      while (args[i + 1] && !args[i + 1].startsWith('-')) sources.push(args[++i]);
+    } else if (['entryPoints', 'keep'].includes(key)) options[key].push(value);
     else if (['directory', 'bundle', 'optimize', 'output', 'report'].includes(key)) options[key] = value;
     else {
       if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
@@ -59,6 +75,13 @@ for (let i = 0; i < args.length; i++) {
 }
 // Explicit images use the ordinary Node loader and their own matching libraries.
 const embedded = image === undefined ? asset : null;
+if (sources) {
+  if (!embedded || sources.some(file => !/\.clj$/i.test(file)))
+    throw new Error('Expected .clj source files after --bundle.');
+  if (!options.output) throw new Error('Clojure bundles require --output PATH.');
+} else if (directLinking) throw new Error('--direct-linking requires --bundle with .clj sources.');
+if (commandArgs && (!image || browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize))
+  throw new Error('Program arguments require a local program image.');
 if (servers.size && !embedded)
   throw new Error('Automatic editor servers require the embedded image. Use --editor-port with an external image.');
 if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
@@ -70,13 +93,14 @@ if ((options.bundle || options.optimize) && (browserRepl || options.devServer ||
 if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
 if (options.optimize && !options.noStrip && !options.entryPoints.length)
   throw new Error('--optimize requires --entry PACKAGE:FUNCTION or --no-strip.');
-if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || options.native))
+if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || (options.native && !sources)))
   throw new Error('--entry, --keep, --report, --native and --no-strip require --optimize.');
 if (help) {
   console.log(`Usage: ${language ?? 'node scripts/repl.mjs'} [image.wasm] [options]
 
   -h, --help                 Show this help
   --version                  Show the runtime Git revision or unknown${asset ? '\n  NODE                       Environment variable selecting the Node.js executable' : ''}
+  image.wasm -- ARG ...      Pass arguments to an ASDF program
 
   (default)                  Local terminal REPL, without listeners${asset ? '\n  image.wasm                 Use an external image instead of the embedded runtime and libraries' : ''}
   --browser-repl             Browser REPL over WebSocket
@@ -93,7 +117,9 @@ if (help) {
   --full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
-  --bundle SYSTEM            Compile one ASDF system and its dependencies, then exit
+  ${clojure ? `--bundle FILE.clj ...      Compile Clojure sources in order (requires --output, optional --native)
+  --direct-linking MODE      Clojure linking policy: core (default), all or off
+  ` : ''}--bundle SYSTEM            Compile one ASDF system and its dependencies, then exit
   --optimize SYSTEM          Remove unreachable definitions from an ASDF FASL bundle
   --entry PACKAGE:FUNCTION   Production entry point (repeatable)
   --native                   Compile retained application code to WASM
@@ -108,7 +134,8 @@ if (help) {
   --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
   --directory PATH           Terminal filesystem root or directory to serve`);
 } else if (version) {
-  const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'));
+  const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'),
+    {imports: {miriclCommand: {prepare() {}}}});
   try {
     const {output} = vm.evaluate('(format nil "~A ~A" (lisp-implementation-type) (or (lisp-implementation-version) "unknown"))');
     console.log((embedded && clojure ? 'miriclj on ' : '') + JSON.parse(output));
@@ -166,11 +193,21 @@ if (help) {
   const {TerminalDebugger} = await import('./terminal-debugger.mjs');
   const debuggerUI = options.bundle || options.optimize ? undefined : new TerminalDebugger({fullTrace});
   let starting = Boolean(embedded);
+  let command = false, status;
   const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
+    imports: {miriclCommand: {
+      prepare() { command = true; },
+      argc() { return 1 + (commandArgs?.length ?? 0); },
+      arg(i) { return i === 0 ? selectedImage : commandArgs[i - 1]; },
+      finish(code) {
+        if (!Number.isInteger(code)) throw new Error('Expected an integer program exit status.');
+        status = code;
+      }
+    }},
     onOutput: output => process.stdout.write(output), onThreadError: report,
     onDebugger: debuggerUI && (event => {
       // Startup runs before the terminal can drive an interactive debugger.
-      if (starting) {
+      if (starting || command) {
         if (event.type === 'stopped') void event.stop.abort();
         return;
       }
@@ -216,26 +253,54 @@ if (help) {
       throw error;
     }
   }
-  if (options.bundle || options.optimize) {
+  if (command || commandArgs) {
     try {
-      const system = lispString(options.bundle ?? options.optimize);
-      const output = options.output ? ` :output ${lispString(options.output)}` : '';
-      const optimization = options.optimize
-        ? ` :entry-points '(${options.entryPoints.map(lispString).join(' ')}) :keep '(${options.keep.map(lispString).join(' ')})` +
-          (options.noStrip ? ' :strip nil' : '') +
-          (options.native ? ' :native t' : '') +
-          (options.report ? ` :report ${lispString(options.report)}` : '')
-        : '';
-      const operation = options.optimize ? 'miricl-compiler:optimize-system' : 'miricl-bundle:dump-system';
+      if (!command) throw new Error('This image does not accept program arguments.');
+      const result = await interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true});
+      if (result.output) process.stdout.write(result.output);
+      warnings(result);
+      await filesystem.publish();
+      if (status === undefined) throw new Error('The program did not report an exit status.');
+      process.exitCode = status;
+    } catch (error) { report(error); process.exitCode = 1; }
+    finally { sockets?.close(); filesystem.close(); interpreter.close(); }
+  } else if (options.bundle || options.optimize) {
+    try {
+      let operation, form;
+      if (sources) {
+        operation = 'miriclj:compile-library';
+        const target = filesystem.resolve(options.output);
+        if (sources.some(file => filesystem.resolve(file) === target))
+          throw new Error('Bundle output must differ from its sources.');
+        interpreter.mountFile('/load-core.lisp', embedded('compiler'));
+        await interpreter.evaluateAsync('(load "/load-core.lisp")', {eof: true});
+        const files = sources.map(file => lispString(file.split(path.sep).join('/'))).join(' ');
+        form = `(${operation} '(${files}) "/portable.wasm" :direct-linking ${directLinking ?? ':core'}` +
+          (options.native ? ' :native "/native.wasm")' : ')');
+      } else {
+        operation = options.optimize ? 'miricl-compiler:optimize-system' : 'miricl-bundle:dump-system';
+        const system = lispString(options.bundle ?? options.optimize);
+        const output = options.output ? ` :output ${lispString(options.output)}` : '';
+        const optimization = options.optimize
+          ? ` :entry-points '(${options.entryPoints.map(lispString).join(' ')}) :keep '(${options.keep.map(lispString).join(' ')})` +
+            (options.noStrip ? ' :strip nil' : '') +
+            (options.native ? ' :native t' : '') +
+            (options.report ? ` :report ${lispString(options.report)}` : '')
+          : '';
+        form = `(${operation} ${system}${output}${optimization})`;
+      }
       const workload = options.optimize ?? options.bundle;
       const workloadScope = 'application';
       const result = await collectCompilationStatistics(interpreter,
         {workload, workloadScope, phase: operation, compilationMode: options.native ? 'mixed' : 'portable',
-          reason: options.native ? 'Collects portable ASDF compilation and retained native compilation together.' : undefined},
-        () => interpreter.evaluateAsync(`(${operation} ${system}${output}${optimization})`, {eof: true}));
-      if (result.output) process.stdout.write(result.output);
+          reason: options.native ? 'Collects portable and native compilation together.' : undefined},
+        () => interpreter.evaluateAsync(form, {eof: true}));
+      if (!sources && result.output) process.stdout.write(result.output);
       warnings(result);
-      await filesystem.publish();
+      if (sources) {
+        await filesystem.publishFile(options.native ? '/native.wasm' : '/portable.wasm', options.output);
+        console.log(options.output);
+      } else await filesystem.publish();
       if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
         await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
           compilationMode: options.native ? 'native' : 'portable', status: 'complete', recordType: 'measurement', counters: [],

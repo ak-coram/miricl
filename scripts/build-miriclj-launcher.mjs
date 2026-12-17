@@ -11,6 +11,7 @@ const notices = await Promise.all(['LICENSE', 'DEPENDENCY-LICENSES.txt'].map(
 await writeLauncher(output, 'miriclj', {
   main: await readFile(path.join(runtime, 'miricl.js')),
   language: Buffer.from('miriclj'),
+  compiler: await readFile(new URL('../miriclj/load-core.lisp', import.meta.url)),
   image: extractComponentCore(component, 'miricl.node-compiler'),
   bridge: extractComponentCore(component, 'miricl.repl-bridge'),
   nrepl: await readFile(path.join(runtime, 'miriclj-nrepl.wasm')),

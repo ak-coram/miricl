@@ -18,7 +18,14 @@
     (check "[(type (subs \"😀\" 0 1)) (type (first \"😀\"))]"
            "[clojure.lang.String clojure.lang.Character]")
     (check "[(type []) (class {}) (type #{}) (type (atom 1)) (type inc)]"
-           "[clojure.lang.PersistentVector clojure.lang.PersistentArrayMap clojure.lang.PersistentHashSet clojure.lang.Atom miriclj.Function]")
+           "[clojure.lang.PersistentVector clojure.lang.PersistentArrayMap clojure.lang.PersistentHashSet clojure.lang.Atom clojure.lang.Function]")
+    (check "[(type (seq [1])) (class (promise)) (type (future 42))]"
+           "[clojure.lang.Seq clojure.lang.Promise clojure.lang.FutureTask]")
+    (check "[(instance? clojure.lang.ISeq (seq [1]))
+             (instance? clojure.lang.Future (future 42))
+             (isa? clojure.lang.FutureTask clojure.lang.Future)
+             (= clojure.lang.Future java.util.concurrent.Future)]"
+           "[true true true true]")
     (check "[(type (hash-map :a 1)) (type (sorted-map)) (type (sorted-set))]"
            "[clojure.lang.PersistentHashMap clojure.lang.PersistentTreeMap clojure.lang.PersistentTreeSet]")
     (check "[(type (subvec [1 2] 1)) (type (find {:k 1} :k))]"

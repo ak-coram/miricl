@@ -172,9 +172,10 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       const stream = {kind: 'accept', queue: [], binding: editor};
       stream.handle = allocate(stream);
       // Small mux control records can otherwise hold the next RPC behind a delayed ACK.
-      const server = net.createServer({
+      const settings = {
         allowHalfOpen: editor, noDelay: editor || resource.port === websocketPort, highWaterMark: 16384,
-      }, socket => {
+      };
+      const accept = socket => {
         if (closed || !handles.has(stream.handle) || stream.queue.length >= (editor ? 16 : 8) ||
             (editor && editorClients >= 16)) {
           socket.destroy(); return;
@@ -186,15 +187,26 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
         socket.on('close', () => {if (editor) editorClients--; sockets.delete(socket);});
         stream.queue.push(allocate(peer));
         readable(stream);
-      });
-      resource.server = server;
-      const ready = new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(resource.port, '127.0.0.1', () => {
+      };
+      // localhost can resolve to either family. Bind only loopback addresses,
+      // keeping both listeners on the same guest accept queue.
+      const servers = [];
+      resource.server = {close() { for (const server of servers) server.close(); }};
+      const listen = host => new Promise((resolve, reject) => {
+        const server = net.createServer(settings, accept);
+        servers.push(server);
+        server.once('error', error => {
+          if (host === '::1' && ['EAFNOSUPPORT', 'EADDRNOTAVAIL', 'EPROTONOSUPPORT'].includes(error.code))
+            resolve();
+          else reject(error);
+        });
+        server.listen(resource.port, host, () => {
           if (closed || !handles.has(handle)) server.close();
           resolve(server.address());
         });
       });
+      const ready = editor ? listen('127.0.0.1') :
+        Promise.all([listen('127.0.0.1'), listen('::1')]).then(([address]) => address);
       if (editor) {
         ready.then(() => complete(stream, 0, 0), error =>
           complete(stream, 0, error.code === 'EACCES' || error.code === 'EPERM' ? -4 : -5));

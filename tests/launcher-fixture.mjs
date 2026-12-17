@@ -50,7 +50,8 @@ export async function withLauncher(name, exercise) {
       const response = await fetch(`http://127.0.0.1:${testPorts.http}/hello.txt`);
       assert.equal(response.status, 200);
       assert.equal(await response.text(), name);
-      const browser = new WebSocket(`ws://127.0.0.1:${testPorts.websocket}/repl`);
+      assert.equal(await (await fetch(`http://localhost:${testPorts.http}/hello.txt`)).text(), name);
+      const browser = new WebSocket(`ws://localhost:${testPorts.websocket}/repl`);
       browser.binaryType = 'arraybuffer';
       let terminal;
       try {

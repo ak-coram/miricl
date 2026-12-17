@@ -6,10 +6,13 @@ The submodule stays unchanged, and a failed patch stops the build.
 The initial port supports loading systems and compiling Lisp components in
 miricl's mounted filesystem, including host files read through the dev server.
 Compiler output stays in the browser overlay. UIOP uses POSIX pathname syntax,
-Unicode strings and virtual working directory. The guest has no process
-environment or command-line arguments; launching processes and dumping native
-images remain unsupported. Compiled files are miricl FASLs, not standalone
-application executables.
+Unicode strings and a virtual working directory. The guest has no process
+environment and cannot launch subprocesses.
+
+`0005-images.patch` supports interactive Wasm images with `image-op` and
+commands with `program-op`. The Node launcher mounts the working directory
+before running the command, supplies arguments after `--` and returns
+UIOP's exit status. Browser saves stay in the virtual filesystem.
 
 `0002-fasl-bundles.patch` implements UIOP's `combine-fasls`, enabling standard
 `compile-bundle-op`, `monolithic-compile-bundle-op` and their load operations.

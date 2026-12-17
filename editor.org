@@ -21,11 +21,10 @@ and web page. The two Common Lisp servers can run side by side.
 | [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY | Node or Wasmtime | Node or Wasmtime |
 | [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients | Node or Wasmtime | Node |
 
-Treat every enabled port as local code execution. Use a trusted project
-directory, leave secrets outside the served tree, and connect only from
-trusted clients. The servers bind to IPv4 loopback. A repeatable
-=--editor-port= authorizes a port. The guest opens it when you start the
-server. A plain terminal or page starts without editor listeners.
+Treat every enabled port as local code execution. The servers bind to
+IPv4 loopback. A repeatable =--editor-port= authorizes a port. The
+guest opens it when you start the server. A plain terminal or page
+starts without editor listeners.
 
 ** Common Lisp
 
@@ -39,12 +38,9 @@ wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
   --dir .::. miricl-repl.wasm --editor-port 4010 --editor-port 4011
 #+end_src
 
-For browser development, add =--dev-server --repl-bridge= and use the
-[[file:README.org][development example]]. Open =?dev&swank=, =?dev&slynk= or
-=?dev&swank&slynk= to start those servers automatically.
-
-In the standalone terminal or on the plain =?dev= page, enter each
-form separately so LOAD creates the package first.
+In the connected terminal, enter the forms for your editor separately
+so LOAD creates the package first. Skip these forms if the local
+launcher already started the server with =--swank-port= or =--slynk-port=.
 
 #+begin_src lisp
 (load "/miricl-swank.wasm")
@@ -56,12 +52,42 @@ form separately so LOAD creates the package first.
 
 In Emacs, use =M-x slime-connect= with =127.0.0.1= port =4010= or
 =M-x sly-connect= with port =4011=. Try =(defun answer () 42)= in
-the editor and =(answer)= in the terminal. The browser bridge also keeps
-the [[file:README.org][inferior Lisp connection]] on port 4005.
+the editor and =(answer)= in the terminal. Add =--repl-bridge= for
+an inferior Lisp connection on port 4005.
 
 Disconnect the client and stop its listener with =(swank:stop-server 4010)=
 or =(slynk:stop-server 4011)=. Stop all listeners and clients before
 saving the image. Start the server explicitly after restoring it.
+
+*** Start Swank and Slynk on page load
+
+For the [[file:README.org][browser example]], put =miricl-swank.wasm= and
+=miricl-slynk.wasm= beside =index.html=. Save the =load= and
+=create-server= forms above in =editor.lisp= in the same directory.
+
+Use this module script in =index.html=.
+
+#+begin_src html
+<script type="module">
+  import {loadMiricl} from "./miricl-loader.mjs";
+
+  const dev = ["localhost", "127.0.0.1"].includes(location.hostname) &&
+              new URLSearchParams(location.search).has("dev");
+  const lisp = await loadMiricl("./miricl.wasm", {dev});
+  if (dev) await lisp.evaluateAsync('(load "/editor.lisp")', {eof: true});
+</script>
+#+end_src
+
+Start the bridge from the project directory. For just one editor,
+omit the other server's two forms and its =--editor-port= option.
+
+#+begin_src sh
+miricl --dev-server --editor-port 4010 --editor-port 4011
+#+end_src
+
+Open [[http://localhost:8000/index.html?dev][index.html?dev]] and connect SLIME to port 4010 or SLY to port 4011.
+Reloading the page starts the servers again. Without =?dev= the page
+skips =editor.lisp= and both editor libraries.
 
 ** Clojure
 
@@ -134,8 +160,8 @@ through. Use ={dev: {indicator: false}}= to hide both symbols or
 
 Waiting pages retry automatically, so another tab can take over when you
 close or reload the live page. Close extra development tabs to keep the
-same page in control. A reload starts a fresh image. The development
-examples repeat the selected startup forms automatically.
+same page in control. A reload starts a fresh image. Repeat the server
+startup forms unless your page runs them automatically.
 Reconnect the editor after the new listener starts. REPL history, inspector
 handles and stopped frames belong to the old image. Request a fresh nREPL
 session when connecting to the new one.

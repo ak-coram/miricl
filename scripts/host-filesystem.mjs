@@ -1,6 +1,7 @@
 // Development and build clients can mount a read-only tree. The local terminal
 // additionally installs the mutation service in the runtime's third slot.
 import fs from 'node:fs/promises';
+import {writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {DevFilesystem} from './dev-filesystem.mjs';
 
@@ -8,11 +9,21 @@ export class HostFilesystem extends DevFilesystem {
   constructor(interpreter, directory = '.', writable = false) {
     super(interpreter);
     this.root = path.resolve(directory);
-    if (writable) this.vm['filesystem-services'].set(2, this.serviceFunction);
+    if (writable) {
+      this.vm['filesystem-services'].set(2, this.serviceFunction);
+      // SAVE-IMAGE runs synchronously inside the snapshot import.
+      interpreter.writeImage = (name, bytes) => {
+        writeFileSync(this.resolve(name), bytes);
+        this.refresh();
+      };
+    }
   }
   detach() {
     const table = this.vm['filesystem-services'];
-    if (table.length > 2 && table.get(2) === this.serviceFunction) table.set(2, null);
+    if (table.length > 2 && table.get(2) === this.serviceFunction) {
+      table.set(2, null);
+      delete this.interpreter.writeImage;
+    }
     super.detach();
   }
   resolve(name) {
@@ -73,13 +84,14 @@ export class HostFilesystem extends DevFilesystem {
     this.published.add(filename);
     return [this.js.bool(true), 0];
   }
+  async publishFile(name, target = name) {
+    const filename = this.resolve(target);
+    const bytes = await this.interpreter.readFile(name);
+    await fs.mkdir(path.dirname(filename), {recursive: true});
+    await fs.writeFile(filename, bytes);
+  }
   async publish() {
-    for (const name of this.published ?? []) {
-      const filename = this.resolve(name);
-      const bytes = await this.interpreter.readFile(name);
-      await fs.mkdir(path.dirname(filename), {recursive: true});
-      await fs.writeFile(filename, bytes);
-    }
+    for (const name of this.published ?? []) await this.publishFile(name);
     this.published?.clear();
   }
 }

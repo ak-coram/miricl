@@ -52,6 +52,7 @@ if (typeof process !== 'undefined' && process.versions?.node && import.meta.main
 export async function runMiricl(asset) {
   const net = (await import('node:net')).default;
   const fs = (await import('node:fs/promises')).default;
+  const {writeFileSync} = await import('node:fs');
   const path = (await import('node:path')).default;
   const readline = (await import('node:readline')).default;
   ${terminalSupport}
