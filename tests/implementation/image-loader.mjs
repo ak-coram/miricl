@@ -762,16 +762,20 @@ async function rejectMalformedInstanceImages(vm) {
   const writer = fixtureValue(vm, `(lambda (box) ${reject(`(setf ${raw} (car box))`)})`);
   assert.equal(core['native-call1'](writer, core['native-cons'](descriptor, null)), vm.javascript.true);
   assert.equal(vm.evaluate(`(eq ${raw} ${structure})`, {eof: true}).output, 'T\n');
-  // Save with a foreign header, a private array exposed as a Lisp value,
-  // or a valid symbol at the wrong position in the descriptor.
-  for (const [array, index, invalid] of [
+  // Corrupt local fields or expose otherwise valid private storage through
+  // an ordinary rooted vector. Only the graph-wide alias check sees the latter.
+  const box = fixtureValue(vm, '*embedded-image-bytes*');
+  for (const [array, index, invalid, error = /Invalid instance storage/u] of [
     [linkValues, 0, read(recordValues, 0)], [linkValues, 1, descriptor], [descriptor, 1, second],
+    [box, 0, descriptor, /Aliased instance storage/u], [box, 0, linkValues, /Aliased instance storage/u],
   ]) {
-    const previous = read(array, index);
+    const arrayType = core['core-object-type'](array);
+    const previous = core[`core-read:${arrayType}`](array, index);
+    const set = core[`core-set:${arrayType}`];
     let saved;
-    try {write(array, index, invalid); saved = vm.saveImage();}
-    finally {write(array, index, previous);}
-    await assert.rejects(loadMiricl(saved), /Invalid instance storage/u);
+    try {set(array, index, invalid); saved = vm.saveImage();}
+    finally {set(array, index, previous);}
+    await assert.rejects(loadMiricl(saved), error);
     assert.equal(vm.evaluate(check, {eof: true}).output, 'T\n');
   }
 }

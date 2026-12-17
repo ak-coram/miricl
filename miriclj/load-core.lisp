@@ -15,6 +15,9 @@
       '*empty-list*
       (make-load-form-saving-slots value :environment environment)))
 
+(defmethod make-load-form ((value vector-tree) &optional environment)
+  (make-load-form-saving-slots value :environment environment))
+
 (defun compile-library (sources portable &key native (direct-linking :core))
   "Compile SOURCES in order into a portable FASL and optionally a native FASL.
 Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or NIL."

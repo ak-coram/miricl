@@ -1,3 +1,8 @@
+(assert (identical? (batch.calls/open-call) (keyword "replacement")))
+(let [v batch.defs/held k (keyword "batch" "held")]
+  (assert (identical? k (v 0)))
+  (assert (identical? k (peek v)))
+  (assert (= (range 1 32) (subvec (pop v) 1))))
 (with-redefs [batch.defs/target (fn [x] [:live x])
               batch.calls/copied (fn [x] [:live-copy x])
               clojure.core/inc (fn [_] :live)]

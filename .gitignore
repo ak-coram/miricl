@@ -12,6 +12,10 @@ ansi-compiler-results.json
 ansi-results.html
 ansi-compiler-results.html
 /build/
+# Keep local performance experiments alongside the upstream benchmark submodules.
+/benchmarks/*
+!/benchmarks/cl-bench
+!/benchmarks/the-cost-of-nothing
 /.cache/
 /quicklisp/
 /runtime/

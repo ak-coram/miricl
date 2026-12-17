@@ -23,6 +23,30 @@
    (= "after" (.-label data))
    (= 2 (.-length (.-items data)) (alength (.-items data)))
    (= 3 (aget data "items" 1))
+   (let [prototype (js/Object.defineProperty #js {} "score" #js {:value 0})
+         child #js {:__proto__ prototype :score 42}
+         field (js/Object.getOwnPropertyDescriptor child "score")]
+     (and (identical? prototype (js/Object.getPrototypeOf child))
+          (not (js/Object.hasOwn child "__proto__"))
+          (= 0 (.-score prototype)) (= 42 (.-value field))
+          (.-writable field) (.-enumerable field) (.-configurable field)))
+   (let [make (fn [] '#js {"__proto__" nil :nested #js {:score 42}})
+         left (make) right (make)]
+     (and (identical? nil (js/Object.getPrototypeOf left))
+          (not (identical? (.-nested left) (.-nested right)))
+          (= 42 (.-score (.-nested left)))))
+   (identical? js/Object.prototype (js/Object.getPrototypeOf #js {:__proto__ 7}))
+   (let [child #js {:__proto__ callback :add callback}]
+     (and (identical? (js/Object.getPrototypeOf child) (.-add child))
+          (= 42 (.add child 40))))
+   (let [seen (atom [])]
+     (try #js {:first (do (swap! seen conj :first) 1)
+               :bad (do (swap! seen conj :bad) [])
+               :later (swap! seen conj :later)}
+          false
+          (catch :default e (= [:first :bad] @seen))))
+   (let [value #js {"\ud800" \x :high (nth "\ud800" 0)}]
+     (and (= "x" (aget value "\ud800")) (= "\ud800" (.-high value))))
    (= 42 (.callWithForty obj callback))
    (.callWithForty obj integer?)
    (let [id #uuid "ABCDEF01-2345-4678-9ABC-DEF012345678"

@@ -16,9 +16,10 @@
              (replace array storage)
              (%transient :map array (length storage))))
           ((eq kind :vector)
-           ;; FSet vectors have persistent updates. Own the current root and
-           ;; detach vectors that directly alias host arrays.
-           (%transient kind (%collection kind (vector-storage-for-update value))))
+           ;; A tree can be shared until the first persistent edit. Detach
+           ;; any flat array immediately, even if PERSISTENT! is called next.
+           (let ((data (vector-storage-for-update value)))
+             (%transient kind (%collection kind (if (simple-vector-p data) (copy-seq data) data)))))
           (t (%transient kind (fset2:make-transient storage))))))
 
 (defun transient-count (edit)
@@ -114,7 +115,7 @@
   (let ((backing (editable-backing edit)))
     (unless (eq (clj-transient-kind edit) :vector) (raise-clj :type "pop! requires a transient vector"))
     (when (zerop (value-count backing)) (raise-clj :bounds "Cannot pop an empty vector"))
-    (setf (clj-transient-backing edit) (%collection :vector (fset2:less-last (collection-storage backing))))
+    (setf (clj-transient-backing edit) (%collection :vector (vector-storage-pop (collection-storage backing))))
     edit))
 
 (defcore "subvec" (2 3) (v start &optional (end nil supplied))
@@ -127,15 +128,19 @@
            (%subvector (collection-storage v) (+ (subvector-start v) lo) (+ (subvector-start v) hi)))
           (t (%subvector v lo hi)))))
 
-(defun subvector-sequence (v reverse-p)
-  (let ((base (collection-storage v)) (step (if reverse-p -1 1)))
+(defun vector-base-storage (v)
+  (collection-storage (if (subvector-p v) (collection-storage v) v)))
+
+(defun vector-sequence (v reverse-p)
+  (let ((storage (vector-base-storage v)) (step (if reverse-p -1 1))
+        (start (if (subvector-p v) (subvector-start v) 0)) (size (value-count v)))
     (labels ((walk (i remaining)
                (when (plusp remaining)
                  (sequence-position remaining
-                   (value-lookup base i)
+                   (vector-item storage i)
                    (walk (+ i step) (1- remaining))
                    i step))))
-      (walk (if reverse-p (1- (subvector-end v)) (subvector-start v)) (value-count v)))))
+      (walk (if reverse-p (1- (+ start size)) start) size))))
 
 (defun subvector-assoc (v index item size)
   (let ((start (subvector-start v)) (end (subvector-end v)))
@@ -154,19 +159,29 @@
     (let ((storage (collection-storage coll)))
       (case (collection-kind coll)
         ((:seq :list) :cursor)
-        (:vector
-         (when (subvector-p coll) (setf storage (collection-storage storage)))
-         (and (typep storage 'fset:wb-seq) storage))
+        (:vector (vector-base-storage coll))
         (:map (and (typep storage '(or fset:wb-map fset:ch-map)) storage))
         (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))))
 
 (defun reduce-vector-storage (step init coll storage)
-  ;; Persistent vectors store language values directly, including NaNs.
-  ;; A subvector shares its base's storage and has flattened bounds.
-  (if (subvector-p coll)
-      (fset:reduce step storage :initial-value init
-                   :start (subvector-start coll) :end (subvector-end coll))
-      (fset:reduce step storage :initial-value init)))
+  ;; Walk one block at a time, reading each element only after the previous
+  ;; callback returns. Even a subvector can refer to a live object array.
+  (let* ((view (subvector-p coll)) (start (if view (subvector-start coll) 0))
+         (end (if view (subvector-end coll) (value-count coll)))
+         (flat (simple-vector-p storage)))
+    (when (and view (not (and (integerp start) (integerp end)
+                              (<= 0 start end (if flat (length storage) (vector-tree-size storage))))))
+      (raise-clj :bounds "Invalid vector reduction range"))
+    (loop while (< start end) do
+      (let* ((block (if flat storage (vector-block storage start)))
+             (first (if flat start (logand start 31)))
+             (count (min (- end start) (- (length block) first))))
+        (unless (plusp count)
+          (raise-clj :bounds "No vector elements at index ~D in block of length ~D" start (length block)))
+        (loop for i from first below (+ first count) do
+          (setf init (funcall step init (svref block i))))
+        (incf start count)))
+    init))
 
 (defun reduce-storage (f init coll storage)
   (let* ((cursor (when (eq storage :cursor) (seq-value coll)))

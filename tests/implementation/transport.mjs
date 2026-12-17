@@ -19,6 +19,7 @@ const bare = new WebAssembly.Instance(interpreter).exports;
 bare.initialize();
 const source = new TextEncoder().encode(`(and (not (js:available-p))
   (handler-case (js:global "Math") (js:javascript-unavailable () t))
+  (handler-case (progn (js:define-data-property nil "name" 42) nil) (js:javascript-unavailable () t))
   (not (fboundp 'miricl-compiler:compile-native))
   (null miricl-compiler:*compile-evaluations*)
   (= (eval (read-from-string "(+ 20 22)")) 42)

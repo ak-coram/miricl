@@ -25,10 +25,16 @@ async function prepare(language) {
   await fs.cp(clj ? 'miriclj/tests/counter' : 'tests/fixtures/js-counter', cwd, {recursive: true});
   const file = path.join(temp, language + (shell === 'sh' ? '' : '.ps1'));
   await fs.copyFile(path.resolve('build/launchers', language), file);
-  const launch = (...args) => run(shell, [...(shell === 'sh' ? [] : ['-NoProfile', '-File']), file, ...args],
-    {cwd, env: {...process.env, NODE: process.execPath}, timeout: 180000});
+  const launch = (...args) => {
+    const result = run(shell, [...(shell === 'sh' ? [] : ['-NoProfile', '-File']), file, ...args],
+      {cwd, env: {...process.env, NODE: process.execPath}, timeout: 180000});
+    // These are batch commands. PowerShell can wait for EOF even after the launcher exits.
+    result.child.stdin.end();
+    return result;
+  };
   const bundle = () => launch('--bundle', clj ? 'counter.clj' : 'counter', '--output', 'counter.wasm');
-  await assert.rejects(bundle(), e => /react.*--prepare-deps/isu.test(e.stderr + e.stdout), 'Missing preparation');
+  await assert.rejects(bundle(), e => e.code === 1 && /react.*--prepare-deps/isu.test(e.stderr + e.stdout),
+    'Missing preparation');
   await launch('--prepare-deps', ...(clj ? [] : ['counter']));
   for (const name of ['react', 'react-dom']) {
     const {version} = JSON.parse(await read(path.join(cwd, 'node_modules', name, 'package.json')));

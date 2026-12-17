@@ -21,6 +21,9 @@
 (defun global (&optional name) (miricl::%%javascript 2 name nil nil))
 (defun property (object name) (miricl::%%javascript 3 object name nil))
 (defun (setf property) (value object name) (miricl::%%javascript 4 object name value))
+(defun define-data-property (object name value)
+  "Define an enumerable, writable, configurable own data property and return OBJECT."
+  (miricl::%%javascript 35 object name value))
 (defun call (function &rest arguments) (miricl::%%javascript 5 function +undefined+ arguments))
 (defun call-with-this (function receiver &rest arguments)
   (miricl::%%javascript 5 function receiver arguments))
@@ -148,7 +151,7 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
 ;; initially creates private, uninterned guest symbols. Import those identities
 ;; only after the library is defined, just as other private bootstrap libraries.
 (let ((package (make-package "MIRICL-JS" :nicknames '("JS") :use '("CL")))
-      (symbols '(available-p value valuep global property call call-with-this invoke new
+      (symbols '(available-p value valuep global property define-data-property call call-with-this invoke new
                  to-js from-js typeof strict-equal callback array +null+ +undefined+
                  subclass
                  module require-module module-export modules available-modules

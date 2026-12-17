@@ -84,14 +84,17 @@
           ;; BigInt. Preserve even small BigInts through callbacks.
           ((floatp value) (foreign-number value))
           ((integerp value) (make-bigint value))
-          ((and (foreign-value-p value) (string= "string" (js:typeof value)))
-           (let* ((size (truncate (js:from-js (js:property value "length"))))
-                  (units (make-array size)))
-             (dotimes (i size)
-               (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
-             (text-from-units units)))
-          ((and (foreign-value-p value) (string= "object" (js:typeof value)))
-           (from-foreign-object value))
+          ((foreign-value-p value)
+           (let ((kind (js:typeof value)))
+             (cond ((string= kind "object") (from-foreign-object value))
+                   ;; Strings with unmatched surrogates stay wrapped by the bridge.
+                   ((string= kind "string")
+                    (let* ((size (truncate (js:from-js (js:property value "length"))))
+                           (units (make-array size)))
+                      (dotimes (i size)
+                        (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
+                      (text-from-units units)))
+                   (t value))))
           (t value))))
 
 (defvar *foreign-callbacks* nil)
@@ -164,27 +167,25 @@
                (coerce (subseq units start (min (+ start 256) (length units))) 'list))))
     (js:invoke parts "join" "")))
 
-(defgeneric to-foreign (value))
-
-(defmethod to-foreign ((value clj-uuid))
-  (clj-uuid-text value))
-
-(defmethod to-foreign ((value clj-instant))
+(defun foreign-instant (value)
   (let ((instant (temporal-instant-constructor)))
     (unless instant
       (raise-clj :javascript-unavailable "This host does not provide Temporal.Instant"))
     (js:invoke instant "fromEpochNanoseconds"
                (js:call (js:global "BigInt") (clj-instant-nanos value)))))
 
-(defmethod to-foreign (value)
-  (cond ((null value) js:+null+)
+(defun to-foreign (value)
+  (cond ((or (stringp value) (realp value) (eq value t)) value)
+        ((null value) js:+null+)
         ((eq value :false) nil)
         ((eq value :js-undefined) js:+undefined+)
+        ((foreign-value-p value) value)
         ((clj-bigint-p value) (js:call (js:global "BigInt") (clj-bigint-integer value)))
+        ((clj-uuid-p value) (clj-uuid-text value))
+        ((clj-instant-p value) (foreign-instant value))
         ((unit-string-p value) (foreign-unit-string (unit-string-units value)))
         ((clj-character-p value) (to-foreign (scalar-text-value value)))
         ((or (clj-function-p value) (clj-multifn-p value) (functionp value)) (foreign-callback value))
-        ((or (eq value t) (realp value) (stringp value) (foreign-value-p value)) value)
         (t (raise-clj :type "Value requires explicit conversion before passing to JavaScript"))))
 
 (defun foreign-root (name)
@@ -317,22 +318,17 @@
 (defun foreign-object ()
   (with-foreign-errors (js:new (js:global "Object"))))
 
-(defun foreign-literal-property (object key value)
+(defun foreign-literal-prototype (object value)
   (with-foreign-errors
     (let ((constructor (js:global "Object")) (converted (to-foreign value)))
-      (cond ((equal key "__proto__")
-             (when (or (eq converted js:+null+)
-                       (member (js:typeof converted) '("object" "function") :test #'equal))
-               (js:invoke constructor "setPrototypeOf" object converted)))
-            (t
-             ;; A null-prototype descriptor also avoids inherited accessors for
-             ;; the descriptor fields when user code extends Object.prototype.
-             (let ((descriptor (js:invoke constructor "create" js:+null+)))
-               (setf (js:property descriptor "value") converted)
-               (dolist (field '("enumerable" "writable" "configurable"))
-                 (setf (js:property descriptor field) t))
-               (js:invoke constructor "defineProperty" object (to-foreign key) descriptor)))))
-    object))
+      (when (or (eq converted js:+null+)
+                (member (js:typeof converted) '("object" "function") :test #'equal))
+        (js:invoke constructor "setPrototypeOf" object converted)))))
+
+(defun foreign-literal-property (object key value)
+  (with-foreign-errors
+    (let ((converted (to-foreign value)))
+      (js:define-data-property object (to-foreign key) converted))))
 
 (defun javascript-available-p ()
   (and (fboundp 'js:available-p) (js:available-p)))
@@ -488,7 +484,10 @@
       (:js-object
        (let ((object (named-hir 'foreign-object)))
          (loop for (key value) on (form-value form) by #'cddr do
-           (named-hir 'foreign-literal-property object (constant-hir (form-value key)) (element value)))
+           (let ((name (form-value key)))
+             (if (equal name "__proto__")
+                 (named-hir 'foreign-literal-prototype object (element value))
+                 (named-hir 'foreign-literal-property object (constant-hir name) (element value)))))
          object)))))
 
 (defun contains-js-literal-p (form)

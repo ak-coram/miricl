@@ -605,16 +605,16 @@
           pattern origins)
         environment)))
 
-(defun jump-values (target values)
-  (miriclj.hir::hir-terminate :jump
-    (list (miriclj.hir::hir-emit :values values :multiple)) (list target)))
-
 (defun recurrent-body (patterns values environment emitter &optional loop-p)
   (let* ((entry miriclj.hir::*hir-block*)
          (function miriclj.hir::*hir-function*)
-         (block (miriclj.hir::hir-new-block :multiple))
+         (block (miriclj.hir::hir-new-block))
+         ;; Only the backedge writes these private cells. Bind source names
+         ;; anew below so an escaping closure keeps its own iteration's values.
+         (slots (loop for value in values collect
+                  (miriclj.hir::bind-value (gensym) value nil)))
          (*recurrence-site* miriclj.hir::*hir-origin*)
-         (*recurrence* (cons block (length patterns)))
+         (*recurrence* (cons block slots))
          (sites 4)
          (*bind-loop-call*
            (when (and loop-p (not *debug-region*))
@@ -631,8 +631,8 @@
     (miriclj.hir::hir-emit :poll nil nil nil :control)
     ;; All raw arguments are in scope before parameter destructuring. A loop
     ;; with patterns subsequently binds its inner let in source order.
-    (let ((arguments (loop for i below (length patterns) collect
-                       (miricl-compiler::hir-nth-value (first (miriclj.hir::hir-block-parameters block)) i)))
+    (let ((arguments (loop for slot in slots collect
+                       (miriclj.hir::hir-read-variable (caar slot) slot)))
           (mixed (some (lambda (p) (not (eq (form-kind p) :symbol))) patterns)))
       (loop for p in patterns for v in arguments when (eq (form-kind p) :symbol) do
         (setf environment (bind-pattern p v environment)))
@@ -644,7 +644,8 @@
                            (miriclj.hir::hir-read-variable (binding-name p) raw) environment))))))))
     ;; Leave the preheader open until the body has requested its locals.
     (prog1 (funcall emitter environment)
-      (let ((miriclj.hir::*hir-block* entry)) (jump-values block values)))))
+      (let ((miriclj.hir::*hir-block* entry))
+        (miriclj.hir::hir-terminate :jump nil (list block))))))
 
 (defun lower-let (form args environment tail loop-p)
   (check-arity form args 1 nil)
@@ -1239,59 +1240,76 @@
   (miriclj.hir::conditional test
     (lambda () (constant-hir t)) (lambda () (constant-hir :false))))
 
-(defun lower-inline-worker (worker arguments fallback)
+(defun lower-integer-guard (arguments fast fallback)
+  ;; The fixed workers below accept one or two already evaluated operands.
+  ;; HIR-PRIMARY-CONSTANT follows bounded forwarding and returns NIL for
+  ;; unknowns. Keep every guard in the compiler-free frontend and at steps.
+  (when (and (not *debug-region*) (fboundp 'miricl-compiler::hir-primary-constant))
+    (setq arguments
+          (remove-if (lambda (value) (integerp (miricl-compiler::hir-primary-constant value)))
+                     arguments)))
+  (if arguments
+      (let ((first (named-hir 'integerp (first arguments))))
+        (miriclj.hir::conditional
+         (if (cdr arguments)
+             (miriclj.hir::conditional first
+               (lambda () (named-hir 'integerp (second arguments)))
+               (lambda () (constant-hir nil)))
+             first)
+         fast fallback))
+      (funcall fast)))
+
+(defun lower-inline-worker (worker arguments fallback as-test)
   ;; Operands are already HIR values. Only plain integers can use CL
   ;; arithmetic directly. Other numeric representations need the worker's
   ;; coercion, promotion and error rules.
-  (let ((op (case worker
-              (clj-increment '1+) (clj-decrement '1-) (clj-add '+)
-              ((clj-subtract clj-negate) '-) (clj-multiply '*)
-              (clj-zero 'zerop) (clj-positive 'plusp) (clj-negative 'minusp)
-              (clj-less '<) (clj-greater '>) (clj-less-equal '<=)
-              (clj-greater-equal '>=) ((clj-number-equal clj-equal) '=))))
+  (let* ((op (case worker
+               (clj-increment '1+) (clj-decrement '1-) (clj-add '+)
+               ((clj-subtract clj-negate) '-) (clj-multiply '*)
+               (clj-zero 'zerop) (clj-positive 'plusp) (clj-negative 'minusp)
+               (clj-less '<) (clj-greater '>) (clj-less-equal '<=)
+               (clj-greater-equal '>=) ((clj-number-equal clj-equal) '=)))
+         (predicate (member op '(zerop plusp minusp < > <= >= =)))
+         (emit-boolean (or as-test #'lower-boolean)))
     (if op
-        (let ((first (named-hir 'integerp (first arguments))))
-          (miriclj.hir::conditional
-           (if (cdr arguments)
-               (miriclj.hir::conditional first
-                 (lambda () (named-hir 'integerp (second arguments)))
-                 (lambda () (constant-hir nil)))
-               first)
-           (lambda ()
-             (let ((result (miriclj.hir::call-named op arguments)))
-               (if (member op '(zerop plusp minusp < > <= >= =))
-                   (lower-boolean result)
-                   (miriclj.hir::conditional
-                    (named-hir 'typep result (constant-hir '(signed-byte 64)))
-                    (lambda () result) (lambda () (named-hir 'make-bigint result))))))
-           fallback))
+        (lower-integer-guard arguments
+          (lambda ()
+            (let ((result (miriclj.hir::call-named op arguments)))
+              (if predicate
+                  (funcall emit-boolean result)
+                  (miriclj.hir::conditional
+                   (named-hir 'typep result (constant-hir '(signed-byte 64)))
+                   (lambda () result) (lambda () (named-hir 'make-bigint result))))))
+          ;; These fixed comparison workers use CLJ-BOOL even for the
+          ;; non-integer cases. Match the fast arm's CL truth convention.
+          (if (and predicate as-test)
+              (lambda () (named-hir 'eq (funcall fallback) (constant-hir t)))
+              fallback))
         (case worker
           (clj-identical
            ;; Distinct wrappers can denote the same JavaScript object.
            (miriclj.hir::conditional (miriclj.hir::call-named 'eq arguments)
              (lambda () (constant-hir t))
-             (lambda () (lower-boolean (miriclj.hir::call-named 'foreign-identical-p arguments)))))
+             (lambda () (funcall emit-boolean (miriclj.hir::call-named 'foreign-identical-p arguments)))))
           (clj-nil-test
            (miriclj.hir::conditional (first arguments)
-             (lambda () (lower-boolean (named-hir 'eq (first arguments) (constant-hir :js-undefined))))
+             (lambda () (funcall emit-boolean (named-hir 'eq (first arguments) (constant-hir :js-undefined))))
              (lambda () (constant-hir t))))
-          (clj-boolean (lower-boolean (lower-test (first arguments))))
+          (clj-reduced-test
+           (if as-test (funcall as-test (named-hir 'clj-reduced-p (first arguments)))
+               (funcall fallback)))
+          (clj-boolean (funcall emit-boolean (lower-test (first arguments))))
           (otherwise (funcall fallback))))))
-
-(defun exact-call-worker (callable arity)
-  ;; Only the fixed table of this particular closure is immutable. A raw
-  ;; function still goes through its own checked entry, including generics.
-  (cond ((functionp callable) callable)
-        ((clj-function-p callable) (cdr (assoc arity (clj-function-fixed callable))))))
 
 (defun lower-loop-call (callable arguments ordinary)
   (let* ((owner (gensym)) (worker (gensym))
          (locals (funcall *bind-loop-call* owner worker)))
     (unless locals (return-from lower-loop-call (funcall ordinary)))
-    ;; Remember only the first target. A failed selection disables the
-    ;; site without retaining a collection or a variadic closure.
+    ;; Resolve the first captured callable just as for a reduction step.
+    ;; Cache its positional entry only for that identity. A failed selection
+    ;; disables the site without retaining a collection or variadic closure.
     (flet ((initialize ()
-             (let ((entry (named-hir 'exact-call-worker callable (constant-hir (length arguments)))))
+             (let ((entry (named-hir 'positional-worker callable (constant-hir (length arguments)))))
                (miricl-compiler::hir-write-variable owner
                  (miriclj.hir::conditional entry (lambda () callable) (lambda () (constant-hir t))) locals)
                (miricl-compiler::hir-write-variable worker entry locals))))
@@ -1304,7 +1322,7 @@
         (miriclj.hir::conditional selected
           (lambda () (miriclj.hir::invoke selected arguments)) ordinary)))))
 
-(defun lower-invocation (items op environment)
+(defun lower-invocation (items op environment as-test)
   (multiple-value-bind (slot index direct worker core inline)
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
@@ -1319,7 +1337,7 @@
              (positional ()
                (if (or (integerp worker) (eq worker t)) (constant-hir worker)
                    (miriclj.hir::call-named worker arguments))))
-        (cond ((and inline worker) (lower-inline-worker worker arguments #'positional))
+        (cond ((and inline worker) (lower-inline-worker worker arguments #'positional as-test))
               (slot (cond (worker (positional))
                           (direct (miriclj.hir::invoke callable arguments))
                           (t (ordinary))))
@@ -1329,6 +1347,15 @@
                (miriclj.hir::conditional
                 (named-hir 'eq callable (miriclj.hir::hir-read-variable core nil))
                 #'positional #'ordinary))
+              ;; Check the emitted operator after expansion. A keyword or
+              ;; quoted symbol invokes ILookup with the receiver first, even
+              ;; when GET is rebound. Keep an explicit NIL default distinct.
+              ((and (not op) (member invoker '(invoke-value-1 invoke-value-2))
+                    (fboundp 'miricl-compiler::hir-primary-constant)
+                    (named-value-p (miricl-compiler::hir-primary-constant callable)))
+               (if (cdr arguments)
+                   (named-hir 'lookup-three (first arguments) callable (second arguments))
+                   (named-hir 'lookup-two (first arguments) callable)))
               ((and invoker *bind-loop-call* (not *debug-region*))
                (lower-loop-call callable arguments #'ordinary))
               (t (ordinary)))))))
@@ -1379,14 +1406,22 @@
       (miriclj.hir::conditional (named-hir 'eq value (constant-hir :js-undefined))
         (lambda () (constant-hir nil)) (lambda () value)))))
 
-(defun lower-call (form environment tail &optional restarts)
+(defun lower-if-test (form environment)
+  ;; Only the resolved, immediately tested inline predicate may consume
+  ;; this demand. Operands, live calls and debug steps keep Clojure values.
+  (let* ((normalized nil)
+         (value (lower-expression form environment nil nil nil
+                  (lambda (test) (setq normalized t) test))))
+    (if normalized value (lower-test value))))
+
+(defun lower-call (form environment tail &optional restarts as-test)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
       ((null items) (emit-data :list nil))
       ((equal op "quote") (check-arity form args 1) (lower-quotation (car args) environment))
       ((equal op "if")
        (check-arity form args 2 3)
-       (miriclj.hir::conditional (lower-test (lower-expression (first args) environment nil))
+       (miriclj.hir::conditional (lower-if-test (first args) environment)
          (lambda () (lower-expression (second args) environment tail))
          (lambda () (if (third args) (lower-expression (third args) environment tail) (constant-hir nil)))))
       ((equal op "do") (lower-body args environment tail))
@@ -1395,12 +1430,16 @@
       ((equal op "loop*") (lower-let form args environment tail t))
       ((equal op "recur")
        (unless (and tail *recurrence*) (syntax-error-at :recur form "recur requires an enclosing tail position"))
-       (unless (= (cdr *recurrence*) (length args))
-         (syntax-error-at :recur form "recur expects ~D argument~:P, got ~D" (cdr *recurrence*) (length args)))
+       (let ((arity (length (cdr *recurrence*))))
+         (unless (= arity (length args))
+           (syntax-error-at :recur form "recur expects ~D argument~:P, got ~D" arity (length args))))
+       ;; Finish every operand, in order, before changing any slot.
        (let ((values (exprs args environment)))
          (unless (eq *recurrence-site* miriclj.hir::*hir-origin*)
            (miriclj.hir::resume-site *recurrence-site*))
-         (jump-values (car *recurrence*) values))
+         (loop for slot in (cdr *recurrence*) for value in values do
+           (miricl-compiler::hir-write-variable (caar slot) value slot))
+         (miriclj.hir::hir-terminate :jump nil (list (car *recurrence*))))
        nil)
       ((equal op "fn*") (lower-fn form args environment))
       ((equal op "miriclj.internal/javascript-this")
@@ -1454,7 +1493,7 @@
                (t (lower-foreign-set form args environment)))))
       ((js-name-p op) (lower-foreign-global-call form op args environment))
       ((direct-index-chain-p op args environment) (lower-index-chain form op args environment))
-      (t (lower-invocation items op environment)))))
+      (t (lower-invocation items op environment as-test)))))
 
 (defun expanded-expression (form environment)
   ;; Preserve the actual condition and its restarts. LANGUAGE-EXPAND binds
@@ -1530,7 +1569,7 @@
                         (debug-site-description *diagnostic-form* expanded))))
     (miriclj.hir::at-origin description environment emitter *native-disassembly*)))
 
-(defun lower-expression (form environment tail &optional expanded restarts)
+(defun lower-expression (form environment tail &optional expanded restarts as-test)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (*diagnostic-steps* *diagnostic-steps*)
@@ -1548,7 +1587,9 @@
       (lambda ()
         (case kind
           (:literal (constant-hir value))
-          (:keyword (named-hir 'keyword-value (constant-hir value)))
+          ;; As for quoted data, MAKE-LOAD-FORM re-interns the keyword
+          ;; when a compiled library is loaded in a different image.
+          (:keyword (constant-hir (keyword-value value)))
           (:symbol (if (js-name-p value) (lower-foreign-path (js-path expanded value))
                    (let ((binding (lexical-binding value environment)))
                      (cond ((mutable-field-place expanded environment)
@@ -1570,7 +1611,7 @@
                                          (not (member (symbol-name key) *pending-names* :test #'equal)))
                                 (compile-error-at expanded "Cannot take the value of macro ~A" (symbol-name key)))
                               (lower-var-reference key var)))))))
-          (:list (lower-call expanded environment tail restarts))
+          (:list (lower-call expanded environment tail restarts (unless *debug-region* as-test)))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
            (let ((collection (emit-data kind (exprs value environment))))

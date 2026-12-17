@@ -35,7 +35,7 @@
   (:use #:cl)
   (:shadow #:array)
   (:nicknames #:js)
-  (:export #:available-p #:value #:valuep #:global #:property #:call #:call-with-this
+  (:export #:available-p #:value #:valuep #:global #:property #:define-data-property #:call #:call-with-this
            #:invoke #:new #:to-js #:from-js #:typeof #:strict-equal #:callback #:array
            #:subclass
            #:+null+ #:+undefined+ #:javascript-error #:javascript-error-value

@@ -34,6 +34,7 @@ for (const fresh of [true, false]) {
       assert.equal(vm.evaluate('(retry-bindings)').output, 'T\n');
     }
     assert.equal(vm.evaluate('(check-live-bindings)').output, 'T\n');
+    assert.equal(vm.evaluate('(check-js-data-property)').output, 'T\n');
     assert.equal(vm.evaluate('(check-js-subclass)').output, 'T\n');
     assert.equal(reads, 0);
     image = vm.saveImage();

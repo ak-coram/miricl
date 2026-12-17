@@ -59,6 +59,7 @@
     (miricl-js:global %%js-global 2 0 1)
     (miricl-js:property %%js-property 3 2 2)
     ((setf miricl-js:property) %%js-set-property 4 3 3)
+    (miricl-js:define-data-property %%js-define-data-property 35 3 3)
     (miricl-js:call %%js-call 5 1 nil)
     (miricl-js:call-with-this %%js-call-with-this 5 2 nil)
     (miricl-js:invoke %%js-invoke 6 2 nil)

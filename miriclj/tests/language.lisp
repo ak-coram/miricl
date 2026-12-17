@@ -41,6 +41,8 @@
                     (macro-call form "if" (second (form-value form))))
                    ((equal (operator-name form) "signal-hook")
                     (incf calls) (raise-clj :argument "Rejected by the hook"))
+                   ((equal (operator-name form) "key-hook")
+                    (derived-form form :keyword "price"))
                    ((equal (operator-name form) "past-end-hook")
                     (incf calls) (incf (form-end form)) form)
                    ((equal (operator-name form) "cycle-hook")
@@ -63,6 +65,7 @@
         (assert (eq :macro-result (getf (capture "(mutate-hook)") :kind)))
         (assert (eq :macro-result (getf (capture "(past-end-hook)") :kind)))
         (assert (= 5 calls))
+        (assert (= 42 (evaluate "((key-hook) {:price 42} 0)")))
         (assert (= 42 (evaluate "(inc 41)"))))
       (let ((miricl-debugger:*diagnostic-values* nil)
             (miricl-debugger:*diagnostic-excerpts* nil))
@@ -204,6 +207,25 @@
                   (let [v (current-op (do (def current-op (roots i)) (swap! calls inc)))]
                     (recur (inc i) (conj out v))))))"
            "[[:a 1] [:a 2] [:b 3] :map [:a 5]]")
+    ;; Start with a core function that has a positional entry. Replacing
+    ;; its Var inside an argument affects only the next invocation.
+    (check "(def current-op first)
+            (let [roots [first (fn [_] :other) {[3] :map} first first]]
+              (loop [i 0 out []]
+                (if (= i 5) out
+                  (let [v (current-op (do (def current-op (roots i)) [i]))]
+                    (recur (inc i) (conj out v))))))"
+           "[0 1 :other :map 4]")
+    (dolist (source '("(loop [] (first))" "(loop [] (assoc {} :key))"
+                      "(:price)" "(:price {} :default :extra)"))
+      (assert (handler-case (progn (evaluate source) nil)
+                (clj-error (c) (eq :arity (clj-error-category c))))))
+    (check "(with-redefs [clojure.core/get (fn [& _] :wrong)]
+              (let [events (atom [])
+                    hit (:price (do (swap! events conj :target) {:price false})
+                                (do (swap! events conj :default) :missing))]
+                [hit @events (:price {} :missing) (:price nil) (:price {:price nil} :missing)]))"
+           "[false [:target :default] :missing nil nil]")
     ;; An ordinary read compiled before a Var becomes dynamic keeps reading
     ;; its root. Newly compiled code and deref observe the active binding.
     (check "(def raw 1)
@@ -366,6 +388,26 @@
     (reject "(var-set #'*live* :no-thread-binding)")
     (check "(loop [i 10000 a 1 b 2] (if (= i 0) [a b] (recur (dec i) b a)))" "[1 2]")
     (check "((fn [i] (if (= i 0) i (recur (dec i)))) 10000)" "0")
+    ;; Evaluate RECUR operands in order against the old bindings. Closures
+    ;; escaping through an operand must keep their iteration's values.
+    (check "(let [events (atom [])]
+              (loop [i 0 a 1 b 2 f (fn [] [])]
+                (if (< i 3)
+                  (recur (inc i) (do (swap! events conj b) b)
+                         (do (swap! events conj a) a) (fn [] (conj (f) [i a b])))
+                  [a b (f) @events])))"
+           "[2 1 [[0 1 2] [1 2 1] [2 1 2]] [2 1 1 2 2 1]]")
+    (check "((fn [n [x y] f]
+               (if (zero? n) [(f) x y] (recur (dec n) [y x] (fn [] [n x y]))))
+             3 [:a :b] nil)" "[[1 :a :b] :b :a]")
+    (check "(let [n (atom 3)] (loop [] (if (pos? (swap! n dec)) (recur) @n)))" "0")
+    (check "[(if (< ##NaN 1) 1 0) (if (< 1.5 2) 1 0) (if (= [:k] [:k]) 1 0)
+             (if (nil? false) 1 0) (if (boolean 0) 1 0) (if (identical? :a :b) 1 0)
+             (if (reduced? 42) 1 0) (if (reduced? (reduced 42)) 1 0)
+             (let [< (fn [_ _] false)] (if (< 1 2) 1 0))
+             (let [< (fn [_ _] :yes)] (if (< 2 1) 1 0))
+             (< 2 1) (zero? 0) (nil? false) (identical? :a :a)]"
+           "[0 1 1 0 1 0 0 1 0 1 false true false true]")
     (check "(let [m {[1 2] nil}] [(get m '(1 2) :absent) (get m [] :absent)])" "[nil :absent]")
     (check "(let [m {{:a 1 :b 2} :yes}] (get m {:b 2 :a 1}))" ":yes")
     (evaluate "(defmacro twice [x] `(let [y# ~x] (+ y# y#)))")
@@ -475,8 +517,10 @@
                (= \"😁\" \"\\ud83d\\ude01\")])" "[4 true 55357 56833 true \"xHLy\" true true true]")
     (check "(let [whole (keyword nil \"a/b\") qualified (keyword \"a/b\")]
               [(name whole) (namespace whole) (name qualified) (namespace qualified)
-               (= whole qualified) (get {whole 1 qualified 2} whole)])"
-           "[\"a/b\" nil \"b\" \"a\" false 1]")
+               (= whole qualified) (get {whole 1 qualified 2} whole)
+               (identical? :a/b qualified) (identical? :a/b ':a/b)
+               (eval (list whole {whole 1 :a/b 2}))])"
+           "[\"a/b\" nil \"b\" \"a\" false 1 true true 1]")
     (check "[(clojure.string/upper-case \"Straße\") (clojure.string/lower-case \"ΟΣ\")
              (clojure.string/capitalize \"𐐨Y\") (clojure.string/blank? false)]"
            "[\"STRASSE\" \"ος\" \"𐐨y\" true]")
