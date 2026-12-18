@@ -10,7 +10,8 @@
                   parameter)) parameters)))
 
 (defun hir-code-debug-sites (function register)
-  (let ((sites nil) (indices (make-hash-table :test 'eq)) (count 0))
+  (let ((sites nil) (indices (make-hash-table :test 'eq)) (count 0)
+        (previous nil) (scope nil))
     (dolist (block (hir-function-blocks function))
       (dolist (instruction (hir-block-instructions block))
         (when (member (hir-instruction-opcode instruction) '(:debug-step :debug-resume))
@@ -23,7 +24,7 @@
     (labels ((capture (identity)
                (or (position identity (hir-function-captures function))
                    (hir-code-error identity "visible debug binding was not captured")))
-             (scope (site)
+             (build-scope (site)
                (let ((result nil))
                  (dolist (entry (hir-debug-site-variables site))
                    (let* ((binding (cdr entry)) (special (hir-binding-special-p binding))
@@ -49,12 +50,24 @@
                    (setq result (nconc result (list (first entry) 0 (second entry) (third entry)))))
                  (coerce result 'simple-vector))))
       (values
-        (coerce (loop for site in (nreverse sites) collect
+        ;; Register and capture assignments are fixed in this function.
+        ;; Adjacent sites often see exactly the same lexical environment.
+        ;; HIR-VISIBLE-MACROS builds a fresh spine over the visible entries.
+        (coerce (loop for site in (nreverse sites) do
+          (unless (and previous
+                       (eq (hir-debug-site-variables site) (hir-debug-site-variables previous))
+                       (eq (hir-debug-site-functions site) (hir-debug-site-functions previous))
+                       (eq (hir-debug-site-targets site) (hir-debug-site-targets previous))
+                       (eq (hir-debug-site-types site) (hir-debug-site-types previous))
+                       (let ((a (hir-debug-site-macros site)) (b (hir-debug-site-macros previous)))
+                         (and (= (length a) (length b)) (every #'eq a b))))
+            (setq previous site scope (build-scope site)))
+          collect
           (vector (hir-debug-site-kind site) (hir-debug-site-operator site)
             (if (hir-debug-site-value site) (1+ (funcall register (hir-debug-site-value site))) 0)
             (if (hir-debug-site-parent site) (or (gethash (hir-debug-site-parent site) indices)
                                               (hir-code-error site "missing debug parent")) 0)
-            (scope site)
+            scope
             (loop for parent = (hir-debug-site-parent site) then (hir-debug-site-parent parent)
                   while parent count t) (hir-debug-site-form site))) 'simple-vector)
         indices))))

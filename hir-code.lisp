@@ -644,7 +644,11 @@
 
 (defun copy-hir-debug-sites (sites registers captures)
   (declare (optimize (safety 3)))
-  (let ((copy (map 'vector (lambda (site)
+  ;; Preserve shared scopes inside one function's private copy. A repeated
+  ;; reference uses the checked snapshot. No caller-owned vector or register
+  ;; bound carries over to another function, export or load.
+  (let* ((previous nil) (scope nil)
+         (copy (map 'vector (lambda (site)
     (unless (and (simple-vector-p site) (= (length site) 7)
                  (typep (svref site 0) '(integer 0 2)) (symbolp (svref site 1))
                  (typep (svref site 2) '(unsigned-byte 31)) (<= (svref site 2) registers)
@@ -652,7 +656,8 @@
                  (typep (svref site 5) '(unsigned-byte 31)) (< (svref site 5) (length sites))
                  (simple-vector-p (svref site 4)) (zerop (mod (length (svref site 4)) 4)))
       (hir-code-error site "invalid debug site"))
-    (let ((scope (copy-seq (svref site 4))))
+    (unless (eq previous (svref site 4))
+      (setq previous (svref site 4) scope (copy-seq previous))
       (loop for i from 0 below (length scope) by 4 do
         (let ((kind (svref scope i)) (index (svref scope (1+ i))) (name (svref scope (+ i 2))))
           (unless (and (typep kind '(integer 0 10)) (typep index '(unsigned-byte 31))
@@ -668,8 +673,8 @@
             (setf (svref scope (+ i 2)) (list 'setf (second name))))
           (cond ((= kind 10)
                  (unless (functionp (svref scope (+ i 3))) (hir-code-error scope "invalid lexical macro expander")))
-                ((< kind 9) (setf (svref scope (+ i 3)) (copy-hir-debug-type (svref scope (+ i 3))))))))
-      (vector (svref site 0) (svref site 1) (svref site 2) (svref site 3) scope (svref site 5) (svref site 6)))) sites)))
+                ((< kind 9) (setf (svref scope (+ i 3)) (copy-hir-debug-type (svref scope (+ i 3)))))))))
+    (vector (svref site 0) (svref site 1) (svref site 2) (svref site 3) scope (svref site 5) (svref site 6))) sites)))
     (loop for site across copy do
       (let ((parent (svref site 3)) (depth (svref site 5)))
         (unless (if (zerop parent) (zerop depth)

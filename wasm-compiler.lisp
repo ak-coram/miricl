@@ -78,6 +78,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-single-use-entry* nil)
 (defvar *compiler-bootstrapping* nil)
 (defvar *outlining-compiler-payload* nil)
+(defvar *native-outlining-budget* 1000000)
+(defvar *native-outlining-minimum-saving* 128)
 (defvar *wasm-bootstrap-direct-workers* nil)
 (defvar *wasm-import-counts* nil)
 (defvar *wasm-range-planning* nil)
@@ -96,7 +98,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-object-types*)
 (defvar *wasm-dispatch-depth*)
 (defvar *wasm-dispatch-indices*)
-(defvar *wasm-dynamic-bindings*)
+(defvar *wasm-dynamic-bindings*) ; NIL or (required block restores . known exit environments)
 (defvar *wasm-entry-environment*)
 (defvar *wasm-exceptions*)
 (defvar *wasm-tail-calls* nil)
@@ -1132,26 +1134,13 @@ Bind to NIL to interpret forms, including forms without native lowering.")
               (setf (native-value-slot cells value) t))))))
     cells))
 
-(defun native-forward-blocks (function)
-  (declare (type simple-vector function))
-  ;; Share the HIR solver with constant propagation. Edge multiplicity and
-  ;; the reachable-only order are identical to the original backend pass.
-  (hir-forward-blocks function))
-
-(defun native-reachable-blocks (function targets)
-  (declare (type simple-vector function) (type list targets))
-  (let ((seen (make-array (hir-function-block-count function) :initial-element nil))
-        (work (cons (hir-function-entry function) (mapcar (lambda (target) (hir-target-block target)) targets))))
-    (declare (type simple-vector seen) (type list work))
-    (loop while work do
-      (let* ((block (pop work)) (id (hir-block-id block)))
-        (declare (type (unsigned-byte 32) id))
-        (unless (svref seen id)
-          (setf (svref seen id) t)
-          (dolist (successor (hir-instruction-attributes (hir-block-terminator block)))
-            (push successor work)))))
-    (loop for block in (hir-function-blocks function)
-          when (svref seen (the (unsigned-byte 32) (hir-block-id block))) collect block)))
+(defun native-reachable-blocks (function)
+  ;; A captured exit can enter a block unreachable by ordinary branches.
+  ;; Such landings need dispatch even when the ordinary graph is acyclic.
+  (let ((targets (native-block-targets function)))
+    (multiple-value-bind (forward order)
+        (hir-forward-blocks function (mapcar (lambda (target) (hir-target-block target)) targets))
+      (values targets (unless targets forward) order))))
 
 (defun native-loop-region-order (function blocks region regions)
   (declare (type simple-vector function) (type list blocks regions)
@@ -1204,41 +1193,29 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
 (defun native-loop-plan (function blocks)
   (declare (type simple-vector function) (type list blocks))
-  ;; Natural loops must form a proper nesting forest. Numeric backward edges
-  ;; also include ordinary exits, so each latch needs a dominance proof.
+  ;; In reverse postorder, an edge to an already visited block closes a
+  ;; cycle. Group these edges by header, then check dominance while building
+  ;; each natural loop. Irreducible control keeps the dispatcher.
   (when (or (>= (hir-function-debug-level function) 2)
             (and *wasm-optimization-barriers* (gethash function *wasm-optimization-barriers*))
             (> (hir-function-block-count function) 16384))
     (return-from native-loop-plan nil))
   (let ((alive (make-array (hir-function-block-count function) :initial-element nil))
-        (seen (make-array (hir-function-block-count function) :initial-element 0))
         (candidates (make-array (hir-function-block-count function) :initial-element nil))
-        (work nil) (backward nil) (targets nil) (groups nil) (regions nil) (epoch 0) (fuel 65536))
-    (declare (type simple-vector alive seen candidates) (type list work backward targets groups regions)
-             (type (unsigned-byte 32) epoch) (type (integer -1 65536) fuel))
+        (work nil) (groups nil) (regions nil) (fuel 65536))
+    (declare (type simple-vector alive candidates) (type list work groups regions)
+             (type (integer -1 65536) fuel))
     (dolist (block blocks)
       (setf (svref alive (the (unsigned-byte 32) (hir-block-id block))) t)
       (dolist (target (hir-instruction-attributes (hir-block-terminator block)))
-        (when (<= (hir-block-id target) (hir-block-id block))
-          (push (cons block target) backward)
-          (unless (svref candidates (the (unsigned-byte 32) (hir-block-id target)))
-            (setf (svref candidates (the (unsigned-byte 32) (hir-block-id target))) t) (push target targets)))))
-    (dolist (candidate targets)
-      (incf epoch) (setq work (list (hir-function-entry function)))
-      (loop while work do
-        (when (minusp (decf fuel)) (return-from native-loop-plan nil))
-        (let* ((block (pop work)) (id (hir-block-id block)))
-          (declare (type simple-vector block) (type (unsigned-byte 32) id))
-          (unless (or (eq block candidate) (= (the (unsigned-byte 32) (svref seen id)) epoch))
-            (setf (svref seen id) epoch)
-            (dolist (target (hir-instruction-attributes (hir-block-terminator block))) (push target work)))))
-      (let ((latches nil))
-        (dolist (edge backward)
-          (when (minusp (decf fuel)) (return-from native-loop-plan nil))
-          (when (and (eq (cdr edge) candidate)
-                     (/= (the (unsigned-byte 32) (svref seen (the (unsigned-byte 32) (hir-block-id (car edge))))) epoch))
-            (push (car edge) latches)))
-        (when latches (push (cons candidate latches) groups))))
+        (let ((id (hir-block-id target)))
+          (declare (type (unsigned-byte 32) id))
+          (when (svref alive id)
+            ;; Structured polling recognizes latches by their original IDs.
+            (when (> id (hir-block-id block)) (return-from native-loop-plan nil))
+            (unless (svref candidates id)
+              (push (setf (svref candidates id) (list target)) groups))
+            (push block (cdr (svref candidates id)))))))
     ;; Bound region storage, pair comparisons, ordering work and recursion.
     (when (or (null groups) (> (length groups) 16)
               (> (* (1+ (length groups)) (length blocks)) 32768))
@@ -1255,6 +1232,10 @@ Bind to NIL to interpret forms, including forms without native lowering.")
             (unless (svref members id)
               (setf (svref members id) t)
               (unless (eq block header)
+                ;; A path from entry to a latch which avoids the header
+                ;; disproves dominance. Predecessors were rebuilt from the
+                ;; checked terminators. Only reachable ones participate.
+                (when (eq block (hir-function-entry function)) (return-from native-loop-plan nil))
                 (dolist (previous (hir-block-predecessors block))
                   (when (svref alive (the (unsigned-byte 32) (hir-block-id previous))) (push previous work)))))))
         ;; Header, membership, parent, ordered immediate body nodes.
@@ -3921,7 +3902,7 @@ An inverted endpoint pair denotes an empty intersection."
   (let* ((reachable (native-proof-reachable-blocks function))
          (blocks (remove-if (lambda (block)
                               (and reachable (not (svref reachable (hir-block-id block)))))
-                   (native-reachable-blocks function nil)))
+                   (nth-value 1 (hir-forward-blocks function))))
          (*wasm-scalar-groups* (native-value-table function))
          (*wasm-single-calls* (native-value-table function))
          (live (native-live-values function nil blocks)))
@@ -4447,25 +4428,74 @@ An inverted endpoint pair denotes an empty intersection."
            (setq block (first (hir-instruction-attributes terminator))))
           (otherwise (return nil)))))))
 
-(defun native-tail-environment-p (environment function fuel)
-  (declare (type simple-vector environment function))
-  ;; A binding or captured exit in another branch must not inhibit this
-  ;; call. Uncaptured BLOCKs add HIR tokens but no runtime dynamic extent.
+(defun native-environment-root (environment function fuel)
+  (declare (type simple-vector function))
+  ;; Only the incoming environment and dedicated context-producing locals
+  ;; can name a stable context. Uncaptured BLOCKs alias their input.
   ;; Tail planning also visits unreachable blocks where dominance does
   ;; not preclude cycles. The value count covers any acyclic chain.
   (loop repeat fuel do
-    (when (eq environment (hir-function-environment function)) (return t))
+    (unless environment (return nil))
+    (when (eq environment (hir-function-environment function)) (return environment))
     (let ((producer (hir-value-producer environment)))
-      (unless (and (%hir-instruction-p producer)
-                   (eq (hir-instruction-opcode producer) :block-environment)
-                   (not (hir-target-captured-p (first (hir-instruction-attributes producer)))))
-        (return nil))
+      (unless (%hir-instruction-p producer) (return nil))
+      (case (hir-instruction-opcode producer)
+        (:dynamic-bind (return environment))
+        (:block-environment
+         (when (hir-target-captured-p (first (hir-instruction-attributes producer)))
+           (return environment)))
+        (otherwise (return nil)))
       (let ((token (hir-value-producer (first (hir-instruction-inputs producer)))))
         (unless (and (%hir-instruction-p token) (eq (hir-instruction-opcode token) :block-enter)
                      (eq (first (hir-instruction-attributes token))
                          (first (hir-instruction-attributes producer))))
           (return nil))
         (setq environment (first (hir-instruction-inputs token)))))))
+
+(defun native-tail-environment-p (environment function fuel)
+  (declare (type simple-vector environment function))
+  (eq (native-environment-root environment function fuel) (hir-function-environment function)))
+
+(defun native-block-environments (function blocks targets forward)
+  ;; Every emitted block starts with its required roots, either by a checked
+  ;; restore or because every incoming edge already provides them. This is
+  ;; a local invariant even for loops. Include the implicit entry and all
+  ;; exceptional edges, independently of the ordinary predecessor lists.
+  (let* ((count (hir-function-block-count function))
+         (restore (make-array count :initial-element nil))
+         (exit (make-array count :initial-element nil))
+         (entry (hir-function-entry function))
+         (initial (hir-function-environment function)))
+    (unless (or forward (eq initial (hir-block-environment entry)))
+      (setf (svref restore (hir-block-id entry)) t))
+    (dolist (target targets)
+      (setf (svref restore (hir-block-id (hir-target-block target))) t))
+    (dolist (block blocks)
+      (let ((active (if (and forward (eq block entry)) initial
+                        (native-environment-root (hir-block-environment block) function 32))))
+        ;; Normal Lisp calls and polls return in the caller's dynamic
+        ;; extent. Binding cells can change and the cache can be invalidated.
+        ;; A captured token changes the target stack, and reconstructing its
+        ;; context can overwrite a pinned local on a loop iteration.
+        (dolist (op (hir-block-instructions block))
+          (case (hir-instruction-opcode op)
+            (:dynamic-bind (setq active (hir-instruction-output op)))
+            (:environment-restore
+             (setq active (native-environment-root (first (hir-instruction-inputs op)) function 32)))
+            ((:block-enter :block-environment)
+             (when (hir-target-captured-p (first (hir-instruction-attributes op))) (setq active nil)))
+            ((:control-call :restart-signal) (setq active nil))))
+        (setf (svref exit (hir-block-id block)) active)
+        (dolist (next (hir-instruction-attributes (hir-block-terminator block)))
+          (unless (and active (eq active (native-environment-root (hir-block-environment next) function 32)))
+            (setf (svref restore (hir-block-id next)) t)))))
+    (cons restore exit)))
+
+(defun emit-native-exit-restore (block environment)
+  (when *wasm-dynamic-bindings*
+    (let ((active (svref (cdr *wasm-dynamic-bindings*) (hir-block-id block))))
+      (unless (and active (eq active (native-environment-root environment *wasm-current-function* 32)))
+        (emit-native-restore environment)))))
 
 (defun native-tail-calls (function)
   (declare (type simple-vector function))
@@ -5996,6 +6026,8 @@ An inverted endpoint pair denotes an empty intersection."
 
 (defun emit-native-block-operations (block regions)
   (let ((end (hir-block-terminator block)))
+    (when (and *wasm-dynamic-bindings* (svref (car *wasm-dynamic-bindings*) (hir-block-id block)))
+      (emit-native-restore (hir-block-environment block)))
     (when *wasm-location-builder* (setq *wasm-active-location* nil))
     (dolist (instruction (hir-block-instructions block))
       (emit-native-instruction instruction end))
@@ -6043,21 +6075,23 @@ An inverted endpoint pair denotes an empty intersection."
       (wasm-null) (wasm-call "native-cons"))
     (wasm-set (first (hir-block-parameters block)))))
 
-(defun native-dispatch-targets (function targets &optional (blocks (hir-function-blocks function)))
+(defun native-dispatch-targets (function targets blocks)
   (declare (type simple-vector function) (type list targets blocks))
-  ;; Most blocks are reached directly. Give only entry, backward and landing
-  ;; targets dense dispatch indices, retaining their block IDs for layout.
+  ;; Only entry, landings and edges to already placed blocks need dispatch.
+  ;; Label depths follow emission order. HIR IDs still govern polling.
   (let* ((indices (make-array (hir-function-block-count function) :initial-element nil))
          (depths nil) (count 0))
     (declare (type simple-vector indices) (type (unsigned-byte 32) count))
     (setf (svref indices (hir-block-id (hir-function-entry function))) t)
     (dolist (target targets) (setf (svref indices (hir-block-id (hir-target-block target))) t))
     (dolist (block blocks)
+      (unless (svref indices (hir-block-id block))
+        (setf (svref indices (hir-block-id block)) :placed))
       (dolist (successor (hir-instruction-attributes (hir-block-terminator block)))
-        (when (<= (hir-block-id successor) (hir-block-id block))
+        (when (svref indices (hir-block-id successor))
           (setf (svref indices (hir-block-id successor)) t))))
     (dotimes (id (length indices))
-      (when (svref indices id)
+      (when (eq t (svref indices id))
         (setf (svref indices id) count) (incf count) (push id depths)))
     (cons indices (nreverse depths))))
 
@@ -6082,16 +6116,15 @@ An inverted endpoint pair denotes an empty intersection."
   (declare (type simple-vector block from *wasm-next-blocks*))
   ;; The dispatcher's remaining nested labels already name every forward
   ;; block. Only backward edges need to reload the program counter.
-  (let ((distance (- (hir-block-id block) (hir-block-id from))))
-    (if (plusp distance)
-        (unless (eq block (svref *wasm-next-blocks* (the (unsigned-byte 32) (hir-block-id from))))
-          (wasm-byte #x0c)
-          (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id block))
-                       (svref *wasm-label-depths* (hir-block-id from)) 1)))
-        (progn
-          (wasm-integer (svref *wasm-dispatch-indices* (hir-block-id block)))
-          (wasm-byte #x21) (wasm-u32 2)
-          (wasm-byte #x0c) (wasm-u32 *wasm-dispatch-depth*)))))
+  (unless (eq block (svref *wasm-next-blocks* (the (unsigned-byte 32) (hir-block-id from))))
+    (let ((distance (- (svref *wasm-label-depths* (hir-block-id block))
+                       (svref *wasm-label-depths* (hir-block-id from)))))
+      (if (plusp distance)
+          (progn (wasm-byte #x0c) (wasm-u32 (1- distance)))
+          (progn
+            (wasm-integer (svref *wasm-dispatch-indices* (hir-block-id block)))
+            (wasm-byte #x21) (wasm-u32 2)
+            (wasm-byte #x0c) (wasm-u32 *wasm-dispatch-depth*))))))
 
 (defun emit-native-jump (block value from)
   (emit-native-jump-value block value)
@@ -6100,8 +6133,7 @@ An inverted endpoint pair denotes an empty intersection."
   (when (<= (hir-block-id block) (hir-block-id from))
     ;; Restore before yielding on a backedge. Forward transfers arrive at
     ;; the target's restore without an intervening call or scheduling point.
-    (when *wasm-dynamic-bindings*
-      (emit-native-restore (hir-block-environment block)))
+    (emit-native-exit-restore from (hir-block-environment block))
     (wasm-call "native-poll"))
   (emit-native-dispatch-target block from))
 
@@ -6213,7 +6245,7 @@ An inverted endpoint pair denotes an empty intersection."
     (cond
       ((or (eq yes next) (eq no next))
        (let ((target (if (eq yes next) no yes)))
-         (if (> (hir-block-id target) (hir-block-id block))
+         (if (> (svref *wasm-label-depths* (hir-block-id target)) depth)
              (emit-native-condition end (eq target yes)
                (- (svref *wasm-label-depths* (hir-block-id target)) depth 1))
              (progn
@@ -6225,8 +6257,8 @@ An inverted endpoint pair denotes an empty intersection."
                  (emit-native-dispatch-target target block))
                (wasm-byte #x0b)))))
       (t
-       (let ((target (cond ((> (hir-block-id no) (hir-block-id block)) no)
-                           ((> (hir-block-id yes) (hir-block-id block)) yes))))
+       (let ((target (cond ((> (svref *wasm-label-depths* (hir-block-id no)) depth) no)
+                           ((> (svref *wasm-label-depths* (hir-block-id yes)) depth) yes))))
          (if target
              (progn
                (emit-native-condition end (eq target yes)
@@ -6240,10 +6272,8 @@ An inverted endpoint pair denotes an empty intersection."
                (wasm-byte #x21) (wasm-u32 2)
                (wasm-byte #x0c) (wasm-u32 *wasm-dispatch-depth*))))))))
 
-(defun emit-native-return (value)
-
-  (when *wasm-dynamic-bindings*
-    (emit-native-restore *wasm-entry-environment*))
+(defun emit-native-return (value block)
+  (emit-native-exit-restore block *wasm-entry-environment*)
   (let ((locals (and *wasm-multiple-result-locals*
                      (native-value-slot *wasm-multiple-result-locals* value))))
     (cond (*wasm-multiple-result-count*
@@ -6280,8 +6310,8 @@ An inverted endpoint pair denotes an empty intersection."
 
 (defun emit-native-forward (blocks)
   (declare (type list blocks))
-  (let ((position 0) (depth 0))
-    (declare (type (unsigned-byte 32) position depth))
+  (let ((depth 0))
+    (declare (type (unsigned-byte 32) depth))
     ;; The innermost label names the next block, the next label the one after
     ;; it, and so on. Close a label just before emitting its block.
     (dotimes (i (svref *wasm-label-depths* (hir-block-id (car (last blocks)))))
@@ -6289,15 +6319,13 @@ An inverted endpoint pair denotes an empty intersection."
     (loop for tail on blocks for block = (car tail) for next = (cadr tail) do
       (let ((current (svref *wasm-label-depths* (hir-block-id block))))
         (unless (= current depth) (wasm-byte #x0b) (setq depth current)))
-      (when (and *wasm-dynamic-bindings* (not (zerop position)))
-        (emit-native-restore (hir-block-environment block)))
       (let* ((terminator (emit-native-block-operations block :forward)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)) (target (first successors)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))
           (:throw (emit-native-throw inputs))
           (:return
-           (emit-native-return (first inputs))
+           (emit-native-return (first inputs) block)
            (when next (wasm-byte #x0f)))
           ((:jump :block-return)
            (if (and (eq (hir-instruction-opcode terminator) :block-return) (not target))
@@ -6319,8 +6347,7 @@ An inverted endpoint pair denotes an empty intersection."
                      (- (svref *wasm-label-depths* (hir-block-id (if (eq no next) target no))) depth 1))
                    (unless (or (eq target next) (eq no next))
                      (wasm-byte #x0c)
-                     (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1)))))))))
-      (incf position))
+                     (wasm-u32 (- (svref *wasm-label-depths* (hir-block-id target)) depth 1))))))))))
     (wasm-byte #x0b)))
 
 (defun native-structured-target-depth (target)
@@ -6361,15 +6388,14 @@ An inverted endpoint pair denotes an empty intersection."
   (declare (type simple-vector target from))
   (when (and value (not *wasm-debug*) (native-value-slot *wasm-scalar-groups* value)
              (native-single-return-target-p target))
-    (emit-native-return value) (wasm-byte #x0f)
+    (emit-native-return value from) (wasm-byte #x0f)
     (return-from emit-native-structured-jump nil))
   (emit-native-jump-value target value)
   ;; The structured plan proves which targets are natural-loop headers.
   ;; Low numeric IDs also name ordinary lexical exits, which cannot cycle.
   (when (and (<= (hir-block-id target) (hir-block-id from))
              (svref *wasm-loop-regions* (hir-block-id target)))
-    (when *wasm-dynamic-bindings*
-      (emit-native-restore (hir-block-environment target)))
+    (emit-native-exit-restore from (hir-block-environment target))
     (wasm-call "native-poll"))
   (unless (eq target next) (wasm-byte #x0c) (wasm-u32 (native-structured-target-depth target))))
 
@@ -7352,13 +7378,11 @@ An inverted endpoint pair denotes an empty intersection."
           ;; backedge; there is no ordinary fallthrough from this region.
           (wasm-byte #x00))
         (progn
-          (when *wasm-dynamic-bindings*
-            (emit-native-restore (hir-block-environment block)))
           (let* ((end (emit-native-block-operations block *wasm-loop-regions*)) (inputs (hir-instruction-inputs end))
                  (successors (hir-instruction-attributes end)) (target (first successors)))
             (ecase (hir-instruction-opcode end)
               (:unreachable (wasm-byte #x00))
-              (:return (emit-native-return (first inputs)) (when (or next header) (wasm-byte #x0f)))
+              (:return (emit-native-return (first inputs) block) (when (or next header) (wasm-byte #x0f)))
               (:throw (emit-native-throw inputs))
               ((:jump :block-return)
                (if (and (eq (hir-instruction-opcode end) :block-return) (null target))
@@ -11276,10 +11300,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (declare (type simple-vector function))
   ;; Cache the lowering facts separately from the emitted literals, closure
   ;; objects and relocation offsets.
-  (let* ((targets (native-block-targets function))
-        (forward (unless targets (native-forward-blocks function)))
-        (blocks (or forward (native-reachable-blocks function targets)))
-        (structured (unless (or forward targets) (native-loop-plan function blocks)))
+  (multiple-value-bind (targets forward blocks) (native-reachable-blocks function)
+   (let* ((structured (unless (or forward targets) (native-loop-plan function blocks)))
         (direct (or forward structured))
         (*wasm-inline-constants* nil)
         (cell-write-p (multiple-value-bind (constants writes) (native-inline-constants function blocks)
@@ -11287,10 +11309,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                         writes))
         (*wasm-local-cells* (native-direct-cells function))
         (*wasm-dynamic-bindings*
-          (or targets (some (lambda (block)
-                              (some (lambda (instruction)
-                                      (eq (hir-instruction-opcode instruction) :dynamic-bind))
-                                    (hir-block-instructions block))) blocks)))
+          (when (or targets
+                    (some (lambda (block)
+                            (some (lambda (instruction)
+                                    (eq (hir-instruction-opcode instruction) :dynamic-bind))
+                                  (hir-block-instructions block))) blocks))
+            (native-block-environments function blocks targets forward)))
         (*wasm-entry-environment* (hir-function-environment function))
         ;; Keep early opcode selection and private callee admission conservative.
         ;; This audit changes only the caller's ordinary value transport.
@@ -11401,7 +11425,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; even when the entry's graph is acyclic. Price caches after local layout
     ;; so their actual index widths enter the static size estimate.
     (setq literals (native-loop-literals blocks
-                     (or forward (and targets (native-forward-blocks function)))
+                     (or forward (and targets (hir-forward-blocks function)))
                      (+ (if direct 2 3) raw-count wide-count count)
                      (and *wasm-direct-workers* (gethash function *wasm-direct-workers*))))
     (loop for tail on blocks do
@@ -11413,7 +11437,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             *wasm-scalar-groups* *wasm-single-calls* locals count literal-locals literals
             *wasm-tail-calls* (native-value-table function :unknown)
             dispatch (native-block-label-depths function blocks (cdr dispatch)) blocks next-blocks *wasm-branch-tests* structured reused *wasm-hoisted-values* prefixes raw-count unboxed wide-count tiered tiered-comparisons
-            snapshot-prefixes snapshot-operations *wasm-low-field* *wasm-full-groups* float-pairs)))
+            snapshot-prefixes snapshot-operations *wasm-low-field* *wasm-full-groups* float-pairs))))
 
 (defun emit-native-function-body (function)
   (let ((*wasm-checked-integer-activity*
@@ -11662,14 +11686,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (let ((current (svref *wasm-label-depths* (hir-block-id block))))
         (unless (= current depth)
           (wasm-byte #x0b) (decf *wasm-dispatch-depth*) (setq depth current)))
-      (when *wasm-dynamic-bindings*
-        (emit-native-restore (hir-block-environment block)))
       (let* ((terminator (emit-native-block-operations block nil)) (inputs (hir-instruction-inputs terminator))
              (successors (hir-instruction-attributes terminator)))
         (ecase (hir-instruction-opcode terminator)
           (:unreachable (wasm-byte #x00))
           (:throw (emit-native-throw inputs))
-          (:return (emit-native-return (first inputs)) (wasm-byte #x0f))
+          (:return (emit-native-return (first inputs) block) (wasm-byte #x0f))
           (:jump (emit-native-jump (first successors) (first inputs) block))
           (:block-return
            (if successors (emit-native-jump (first successors) (third inputs) block)
@@ -15052,7 +15074,12 @@ the named-entry format for hosts that translate individual Wasm workers."
   ;; The runtime kernel adapter translates one worker at a time; its complete
   ;; linked image uses the same pass through OUTLINE-WASM-MODULE instead.
   (let* ((count (length bodies)) (body-signatures (make-array count :initial-element '((:object :object) :object)))
-         (eligible (make-array count :initial-element nil)) (records nil))
+         (eligible (make-array count :initial-element nil)) (records nil)
+         (full-search *outlining-compiler-payload*)
+         ;; The compiler is outlined again after linking with the runtime.
+         ;; Small local wins there can displace larger cross-module ones.
+         (*native-outlining-minimum-saving*
+           (if *outlining-compiler-payload* 512 *native-outlining-minimum-saving*)))
     (dolist (function *native-functions*)
       (let ((index (gethash function *native-function-indices*)))
         (when index
@@ -15074,15 +15101,18 @@ the named-entry format for hosts that translate individual Wasm workers."
                      (* 4 (min (logand 3 (ash previous -2)) (logand 3 (ash policy -2))))
                      (* 16 (max (ash previous -4) (ash policy -4))))
                   policy))))))
-    ;; Store admission in the policy passed to the linker. The shipped
-    ;; payload can use the maximum-space search after the usual speed veto.
+    ;; Small interactive modules rarely repay the search. At the default
+    ;; policy, scan large modules once for long straight-line regions.
+    ;; Record admission for the linker after combining every owner's veto.
     (dotimes (index count)
       (let* ((policy (or (aref eligible index) 0))
              (space (logand 3 (ash policy -2))))
         (setf (aref eligible index)
-              (cond ((= space 3) policy)
-                    ((and *outlining-compiler-payload* (plusp space)
-                          (<= (logand policy 3) space))
+              (cond ((= space 3) (setq full-search t) policy)
+                    ((or (and *outlining-compiler-payload* (plusp space)
+                              (<= (logand policy 3) space))
+                         (and (>= count 64) (= space 2) (< (logand policy 3) space)
+                              (< (ash policy -4) 2)))
                      (logior policy 12))
                     (t 0)))))
     ;; These bodies and their permitted incoming edges are authenticated after
@@ -15115,11 +15145,19 @@ the named-entry format for hosts that translate individual Wasm workers."
               ;; helper signatures. Typed GC snapshots stay in their owner.
               (when (> (- position next) 1) (setf (aref eligible i) 0))
               (setq types (append types (make-list size :initial-element (list (aref body next)))))))
-          (push (list body (native-read-ops body) (coerce types 'vector) nil) records)))
+          ;; The pass copies excluded bodies verbatim. Their signatures
+          ;; still describe the stack effects of calls from eligible code.
+          (push (if (zerop (aref eligible i)) (list body)
+                    (list body (native-read-ops body) (coerce types 'vector) nil))
+                records)))
       (multiple-value-bind (replacements helpers)
           (native-outline-code (coerce (nreverse records) 'vector)
             (map 'vector #'signature (append (mapcar #'cdr *native-imports*) (coerce body-signatures 'list))) eligible
-            *native-outlining-budget* (and *wasm-location-builders* (native-import-position "native-site")))
+            (if full-search *native-outlining-budget* (min 500000 *native-outlining-budget*))
+            (when *wasm-location-builders*
+              (remove nil (list (native-import-position "native-site")
+                                (native-import-position "native-debug-close"))))
+            (not full-search))
         (when helpers
           (compiler-statistic :optimization/outlined-region nil (length helpers)))
         (let ((output (append replacements (mapcar #'first helpers))))

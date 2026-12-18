@@ -2,39 +2,27 @@
 (in-package :miricl-compiler)
 
 
-(defun hir-forward-blocks (function)
-  "A topological order of reachable blocks, or NIL for a cyclic graph."
-  (declare (type simple-vector function))
+(defun hir-forward-blocks (function &optional roots)
+  "Return a topological order or NIL on a cycle, reverse postorder and the
+visited set. ROOTS adds exceptional entries to the ordinary entry."
+  (declare (type simple-vector function) (type list roots))
+  ;; Each block schedules one finish marker and at most two edges. Only an
+  ;; edge to an unfinished ancestor closes a cycle. The second value also
+  ;; puts ordinary nested arms before their join in cyclic functions.
   (let ((seen (make-array (hir-function-block-count function) :initial-element nil))
-        (incoming (make-array (hir-function-block-count function) :initial-element 0))
-        (work (list (hir-function-entry function))) (count 0) (order nil))
-    (declare (type simple-vector seen incoming) (type list work order) (type (unsigned-byte 32) count))
+        (work (cons (hir-function-entry function) roots)) (order nil) (cyclic nil))
+    (declare (type simple-vector seen) (type list work order))
     (loop while work do
-      (let* ((block (pop work)) (id (hir-block-id block)))
+      (let* ((start (pop work)) (block (or start (pop work))) (id (hir-block-id block)))
         (declare (type simple-vector block) (type (unsigned-byte 32) id))
-        (unless (svref seen id)
-          (setf (svref seen id) t) (incf count)
-          (dolist (successor (hir-instruction-attributes (hir-block-terminator block)))
-            (let* ((next (hir-block-id successor)) (n (svref incoming next)))
-              ;; Verified HIR has at most two outgoing edges per block.
-              (declare (type (unsigned-byte 32) next) (type (unsigned-byte 33) n))
-              (setf (svref incoming next) (1+ n)))
-            (push successor work)))))
-    (setq work (when (zerop (the (unsigned-byte 33)
-                            (svref incoming (the (unsigned-byte 32) (hir-block-id (hir-function-entry function))))))
-                 (list (hir-function-entry function))))
-    (loop while work do
-      (let ((block (pop work)))
-        (declare (type simple-vector block))
-        (push block order)
-        (dolist (successor (reverse (hir-instruction-attributes (hir-block-terminator block))))
-          (let* ((id (hir-block-id successor)) (n (svref incoming id)))
-            (declare (type (unsigned-byte 32) id) (type (unsigned-byte 33) n))
-            (let ((next (1- n)))
-              (declare (type (unsigned-byte 33) next))
-              (setf (svref incoming id) next)
-              (when (zerop next) (push successor work)))))))
-    (when (= (length order) count) (nreverse order))))
+        (cond ((null start) (setf (svref seen id) t) (push block order))
+              ((eq (svref seen id) :active) (setq cyclic t))
+              ((null (svref seen id))
+               (setf (svref seen id) :active)
+               (push block work) (push nil work)
+               (dolist (target (hir-instruction-attributes (hir-block-terminator block)))
+                 (push target work))))))
+    (values (unless cyclic order) order seen)))
 
 (defun hir-optimization-barriers (unit &optional fuel)
   ;; Derive capture/landing facts from the graph, not client-maintained flags.
@@ -265,28 +253,14 @@
                (unless (gethash cell kills)
                  (setf (gethash cell immutable)
                    (first (hir-instruction-inputs (hir-value-producer cell)))))) cells)
-    ;; Nested arms can be allocated after their join. Visit in reverse
-    ;; postorder without changing block layout. Each block schedules one
-    ;; finish marker and at most two edges, even in cyclic graphs.
     (when (and (cdr blocks) (< (hash-table-count immutable) (hash-table-count cells)))
-      (let ((seen (make-array (hir-function-block-count function) :initial-element nil))
-            (work (list (hir-function-entry function))) (order nil) (rest nil))
-        (declare (type simple-vector seen) (type list work order rest))
-        (loop while work do
-          (let ((block (pop work)))
-            (if block
-                (let ((id (hir-block-id block)))
-                  (declare (type (unsigned-byte 32) id))
-                  (unless (svref seen id)
-                    (setf (svref seen id) t)
-                    (push block work) (push nil work)
-                    (dolist (target (hir-instruction-attributes (hir-block-terminator block)))
-                      (push target work))))
-                (push (pop work) order))))
+      (multiple-value-bind (forward order seen) (hir-forward-blocks function)
+        (declare (ignore forward) (type simple-vector seen) (type list order))
         ;; Reads in the rest of the inventory still count for dead stores.
-        (dolist (block blocks)
-          (unless (svref seen (the (unsigned-byte 32) (hir-block-id block))) (push block rest)))
-        (setq blocks (nconc order rest))))
+        (let ((rest nil))
+          (dolist (block blocks)
+            (unless (svref seen (the (unsigned-byte 32) (hir-block-id block))) (push block rest)))
+          (setq blocks (nconc order rest)))))
     (dolist (block blocks)
       (let* ((predecessors (unless (gethash block kills) (hir-block-predecessors block)))
              (state (car (gethash (first predecessors) out))))
@@ -392,12 +366,12 @@
 
 (defun hir-propagate-constants (function)
   (declare (type simple-vector function))
-  (let* ((blocks (hir-function-blocks function))
-         (forward (if (and (null (cdr blocks))
-                           (null (hir-instruction-attributes (hir-block-terminator (first blocks)))))
-                      blocks (hir-forward-blocks function)))
-         (order (or forward blocks))
-         (facts (make-array (hir-function-value-count function) :initial-element nil))
+  (multiple-value-bind (forward order)
+      (let ((blocks (hir-function-blocks function)))
+        (if (and (null (cdr blocks))
+                 (null (hir-instruction-attributes (hir-block-terminator (first blocks)))))
+            (values blocks blocks) (hir-forward-blocks function)))
+   (let ((facts (make-array (hir-function-value-count function) :initial-element nil))
         (live (make-array (hir-function-block-count function) :initial-element nil))
         (edges (make-array (hir-function-block-count function) :initial-element nil)) (changed t)
         (fuel (min 65536 (* 8 (the (unsigned-byte 32) (hir-function-value-count function))))))
@@ -471,7 +445,7 @@
                     (compiler-statistic :decision/constant-branch
                       (if (eq fact :unknown) :unknown-test :unresolved-test))))))))
     (compiler-statistic :decision-coverage/constant-branch :measured)
-    t))
+    t)))
 
 (defun hir-simplify-cfg (function)
   (declare (type simple-vector function))

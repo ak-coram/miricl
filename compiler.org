@@ -76,8 +76,10 @@ operations retain their implementations and descriptors. Each function
 in the sealed compiler group remains callable from outside it. The startup
 factory pairs closures with names in entry order. Bootstrap checks identity
 and order, distinguishes ordinary and SETF bindings and records namespaces
-for [[*Native installation][installation]]. The builder can omit source for private helpers used only
-after installation.
+for [[*Native installation][installation]]. With a passive local bootstrap graph, the builder can
+omit private compiler source when a unique library symbol matches the
+installed binding. Startup keeps the evaluator and record reader hooks
+and the runtime definitions used before installation.
 
 =ensure-compiler= prevents reentry and records success or failure. Cold
 first use installs all compiler definitions before reporting readiness.
@@ -289,19 +291,21 @@ their checks.
 
 *** Simplification
 
-Semantic simplification replaces reads of unwritten private cells with
-their initializers. For mutable private cells it visits blocks in reverse
-postorder so nested branches contribute their definitions before a join.
+Simplification and native layout share a traversal in reverse postorder.
+It places nested arms before their join and detects cycles. Reads of
+unwritten private cells can use their initializers. For mutable private
+cells the traversal propagates reaching definitions through each arm.
 All predecessors must supply the same SSA value. Unvisited backedges
 and lexical landing sites block this inference. Removing stores requires
 auditing every block for remaining reads.
 
-Constant propagation prunes proved unreachable edges. Empty blocks can
-forward control within the same dynamic environment. Identical branch
-targets reduce to a single jump while preserving effects of the condition.
-Bounded branch-tail sharing moves a matching suffix to a common successor
-when operands, effects and dynamic environments agree. Operand evaluation,
-scoped safety and observable transfers stay in order.
+Constant propagation prunes proved unreachable edges after one sweep
+over acyclic code or convergence within a work limit in cyclic code.
+Empty blocks can forward control within the same dynamic environment.
+Identical branch targets reduce to a single jump while preserving effects
+of the condition. Bounded branch-tail sharing moves a matching suffix to a
+common successor when operands, effects and dynamic environments agree.
+Operand evaluation, scoped safety and observable transfers stay in order.
 
 *** Inlining
 
@@ -664,12 +668,20 @@ runtime workers use ordinary returns.
 *** Frames and transfers
 
 Structured control handles acyclic regions and reducible natural loops.
-Irreducible control, captured landings or incomplete analysis use dense
-dispatch. Both preserve block arguments, dynamic environments and backedge
-checkpoints. Uncaptured BLOCK exits can avoid runtime targets. Native
-emission shares adjacent checked restores of the same environment. When
-packaging the linked runtime, the host also omits a restore if every
-incoming path proves that the captured or restored context is still active.
+The [[*Simplification][shared traversal]] identifies possible loop headers. Tracing
+reachable predecessors from each latch must stop at its header without
+reaching the entry by another path. Irreducible control, captured landings
+or incomplete analysis use dense dispatch. Only entry, landings and jumps
+to blocks already placed need dispatch indices. Both layouts preserve
+block arguments, dynamic environments and backedge checkpoints.
+
+Uncaptured BLOCK exits can avoid runtime targets. Native emission
+tracks the active dynamic roots through each block. A join can
+omit its restore when every incoming edge supplies the required context.
+Captured landings keep their restores. A backedge restores before polling
+when it leaves an extent, and a return restores the caller's context when
+needed. The host can also eliminate redundant checked restores in the
+linked runtime using local and global write information.
 
 Ordinary workers validate the primary result with the callee frame visible
 and restore dynamic scope on return or transfer. Call frames, interpreter
@@ -1266,17 +1278,23 @@ lower bound can suffice. Otherwise it computes full relocation cost.
 
 *** Outlining
 
-Under the [[*Compilation policy][compilation policy]], optional application outlining requires
-effective SPACE 3. Image emission also admits eligible compiler bodies.
-Local speed policy can veto sharing. Linked bodies respect the most
-restrictive owner.
+Under the [[*Compilation policy][compilation policy]], SPACE 3 enables outlining. Modules
+with at least 64 bodies also admit SPACE 2 functions when SPEED and
+COMPILATION-SPEED are lower. The default search makes one pass over long
+regions. SPACE 3 and compiler image emission also look for short repeated
+sequences. The compiler payload requires larger savings before linking,
+leaving smaller patterns available to share across the linked runtime.
+Linked bodies respect the most restrictive owner. Functions retaining
+native listings and bodies with authenticated private reference calls
+stay intact.
 
 =native-outline-code= shares straight-line regions after exact comparison
 of normalized instructions, local aliases and types. Live inputs become
 parameters and written locals return to the caller, including writes
 observed through backedges. No transfer or inherited stack operand can
-cross a region. At most one typed stack result can escape. Bounded
-discovery leaves uncertain sites unchanged. Nonoverlapping sites must
+cross a region. Source markers and their operands stay in the owning
+function. At most one typed stack result can escape. Bounded discovery
+leaves uncertain sites unchanged. Nonoverlapping sites must
 repay calls, helpers, signatures and section growth.
 
 *** Runtime kernels
@@ -1302,17 +1320,31 @@ and module fields. Numeric references constrain pruning and relocation.
 Compact import-free layouts favor frequent functions and globals while
 preserving observable indices, exported aliases and table order. Moving
 globals requires independent initializers and complete reference analysis.
+After assigning short indices, the packager groups movable functions
+with recent bodies sharing short byte sequences. This improves locality
+for standard gzip without changing the image format. Calls, REF.FUNC
+operands, active table entries and exports follow relocated definitions.
+References in global initializers pin their targets. A saved image
+records the resulting indices.
 
 At packaging SPACE 3, eligible stripped cores can pool immutable numeric
 and reference constants, share conversions and field reads, and outline
 repeated call suffixes or adjacent runtime calls. Exact encodings preserve
 reference nullability, concrete heap types, signed zero and NaN payloads.
-Helpers retain operand order, mutable observations, traps, handlers and
-tail behavior. Existing matching signatures can serve private helpers
-without changing recursive type groups.
+The packager works back from each direct call through nested calls,
+scalar operations and conversions. Already evaluated operands and
+interleaved local reads become typed helper parameters. Each site pays
+for its own reads and keeps its call or tail transfer. The helper
+preserves the order of mutable observations, traps and effects, then
+tail calls the original target. A nested call cannot move past a tail
+transfer that discards its handler. Existing matching signatures can
+serve private helpers without changing recursive type groups.
 
 Control cleanup removes unused scopes, reconstructs typed conditionals
-and shares exits, stores and loop continuations. A terminal sequence can
+and shares exits, stores and loop continuations. Null tests can pass
+the tested reference directly to a branch or its continuation. Identical
+straight-line prefixes of both arms can run after predicate evaluation
+if they leave the operand stack untouched. A terminal sequence can
 move to its sole incoming branch when it supplies its own operands and
 keeps the same handlers. Rewrites preserve stack operands at joins,
 branch and catch destinations, polls and exceptional visibility.
@@ -1320,7 +1352,9 @@ Exchanging arms requires an exact complement. Ordered float comparisons
 lack one in the presence of NaNs.
 
 Moving literals or unchanged local reads before a self-contained
-expression can keep its result on the stack. The linker recomputes
+expression can keep its result on the stack. After control cleanup,
+values can also stay on the stack across a conditional branch if the
+test and every branch argument are above them. The linker recomputes
 liveness before removing stores or sharing local slots. It preserves
 required reference clears and initialization. In bodies with handlers,
 liveness connects each call and throw to every local handler destination.
@@ -1329,8 +1363,9 @@ slots stay distinct.
 Unknown stack effects preclude dependent rewrites even when structural
 scanning can continue.
 
-Packaging evaluates savings on complete encoded modules and keeps the
-last accepted module on validation failure. Final [[*Executable permissions][executable checks]]
+After helper placement and relocation the packager repeats local and
+stack optimization. It evaluates savings on complete encoded modules and
+keeps the last accepted module on validation failure. Final [[*Executable permissions][executable checks]]
 apply to the rewritten entries.
 
 ** Runtime services
@@ -2141,7 +2176,11 @@ Docstrings follow DOCUMENTATION independently of location retention.
 DISASSEMBLE handles retained HIR. =disassemble-native= accepts the emitted
 bytes and actual function index without changing policy. HIR debugging
 uses live lexical cells, copied and checked frame metadata, checked writes
-and ordinary nonlocal cleanup. Named environment entries carry debugger names.
+and ordinary nonlocal cleanup. Adjacent sites in one function can share
+a checked scope description when bindings, targets, types and macro
+entries agree. Register and capture indices still select live values.
+Export and load each make a private copy. Named environment entries carry
+debugger names.
 Native Wasm provides listings and backtraces. Interactive stepping uses
 HIR and shared [[*Binding cells][binding cells]].
 

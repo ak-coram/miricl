@@ -442,16 +442,19 @@ Generate only source forms here; the compiler-free guest needs no contract table
                               `(miricl-debugger::%install-extension-metadata ',extension-signatures)))))
             (return
               (if compiler
-                  (let ((seeds (append (nreverse compiler-names) (nreverse private-names))))
+                  (let* ((private (nreverse private-names))
+                         (seeds (append (nreverse compiler-names) private)))
                     (values
                       (append library
                         (list (lower-runtime-library `(setq miricl-compiler::*native-compiler-seeds* ',seeds))))
-                      (compiler-image-kernel-ranges seeds groups)))
+                      (compiler-image-kernel-ranges seeds groups)
+                      private))
                   library)))))
 (defvar *compiler-image-kernel-ranges*)
+(defvar *compiler-image-private-names*)
 (defparameter *clos-library*
-  (multiple-value-bind (library ranges) (read-clos-library)
-    (setq *compiler-image-kernel-ranges* ranges)
+  (multiple-value-bind (library ranges private) (read-clos-library)
+    (setq *compiler-image-kernel-ranges* ranges *compiler-image-private-names* private)
     library))
 (defparameter *interpreter-library* (read-clos-library nil))
 (defun clos-library-symbols (forms)

@@ -27,6 +27,8 @@ const vm = await Miricl.instantiate(await fs.readFile(image), {
 });
 const evaluate = source => vm.evaluate(source, {eof: true}).output;
 const cases = [
+['adjacent lexical scopes survive export and reload',
+ await fs.readFile(new URL('./debugger-scopes.lisp', import.meta.url), 'utf8'), 'T\n'],
 ['captured nested RETURN-FROM targets retain values and cleanup', `(let* ((direct
  (miricl-compiler:compile-hir '(lambda (outerp)
   (let ((effects nil))

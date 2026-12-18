@@ -107,15 +107,14 @@
               (remove-if-not #'extension-metadata-p *clos-library*)))))))
 
 (defun compiler-image-private-functions (names)
-  ;; These file preparation and FASL writing helpers are first called after
-  ;; the native compiler factory is installed. The startup record reader,
-  ;; including %FASL-OBJECT-SLOW for numeric records, still needs source.
-  (loop for symbol in '(%compile-form %fasl-reference %fasl-dump
-                        %file-lexical-name %file-lexical-specials %file-lexical-bind
-                        %file-lexical-reference %file-code-cons %file-lexical-forms
-                        %file-lexical-function %file-lexical-call %file-lexical-form)
-        for name = (symbol-name symbol)
-        when (and (member (list nil name 1) names :test #'equal)
+  ;; Only the compiler's own private libraries run after installation.
+  ;; Shared runtime definitions can already be in use during CLOS startup.
+  ;; Retain the source evaluator's backquote hook and the passive record
+  ;; reader, including %FASL-OBJECT-SLOW for numeric literals.
+  (loop for symbol in *compiler-image-private-names*
+        for name = (and (symbolp symbol) (symbol-name symbol))
+        when (and name (not (member symbol '(%expand-backquote %fasl-object %fasl-object-slow)))
+                  (member (list nil name 1) names :test #'equal)
                   (eq symbol (find name *clos-library-symbols* :test #'string= :key #'symbol-name))
                   (= 1 (count name *clos-library-symbols* :test #'string= :key #'symbol-name)))
           collect symbol))

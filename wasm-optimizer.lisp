@@ -1081,9 +1081,7 @@
           (:lowering/wasm-input-bytes :lowering/wasm-output-bytes :size-units/wasm-body-optimization)
           (length bytes) (length result))
         (values result mapping)))))
-(defvar *native-outlining-budget* 1000000)
 (defvar *native-outlining-minimum-bytes* 0)
-(defvar *native-outlining-minimum-saving* 512)
 (defvar *native-outlining-helper-limit* 64)
 
 ;;;; Repeated straight-line Wasm regions. Records and signatures are private,
@@ -1237,7 +1235,7 @@
                 (return-from native-outline-local-roles :over-limit))))))))
   discovery)
 
-(defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*) site)
+(defun native-outline-code (records signatures eligible &optional (budget *native-outlining-budget*) markers long-only)
   "Share repeated regions in checked private body records.
 RECORDS contain bytes, decoded operations, local types and exact stack effects.
 SIGNATURES contain raw parameter/result types in final function-index order.
@@ -1248,12 +1246,12 @@ Return replacement bodies and (body parameters results) helper records."
         (candidates nil) (helpers nil)
         (base-call-width (1+ (wasm-u32-width (length signatures))))
         (helper-limit *native-outlining-helper-limit*)
-        (frequencies (make-hash-table :test 'eql)))
+        (frequencies (unless long-only (make-hash-table :test 'eql))))
     ;; Preserve large-region discovery, then count and discover short regions
     ;; from the other end of the module. Each phase has its own work/storage
     ;; bounds, so short candidates neither evict large groups nor spend their
     ;; scan budget. Frequency is only a discovery filter, never a match proof.
-    (dolist (phase '(nil :count :short))
+    (dolist (phase (if long-only '(nil) '(nil :count :short)))
       (let ((work budget) (short phase) (counting (eq phase :count)))
         (clrhash groups) (clrhash fingerprints) (setq group-count 0 occurrences 0)
         (dotimes (ordinal (length records))
@@ -1267,7 +1265,7 @@ Return replacement bodies and (body parameters results) helper records."
                      (policy (aref eligible function))
                      (space (logand 3 (ash policy -2)))
                      (minimum (max *native-outlining-minimum-bytes*
-                                   (case space (1 256) (2 128) (otherwise (if short 6 64)))))
+                                   (case space (1 256) (2 128) (otherwise (if short 6 48)))))
                      (function-work (case (ash policy -4) (0 200000) (1 100000) (2 25000) (otherwise 4000)))
                      (*native-module-stack-effects* (fourth record)))
                 ;; A moved store must remain visible if a handler in this activation
@@ -1284,9 +1282,17 @@ Return replacement bodies and (body parameters results) helper records."
                         (loop for end from start below (min (length ops) (+ start (if short 16 128)))
                               for op = (aref ops end) for code = (native-op-code op) do
                           (decf work) (decf function-work)
-                          ;; Keep source markers at their owner's instruction
-                          ;; boundaries for the final liveness and index audit.
-                          (when (and site (= code #x10) (= (native-op-argument op) site)) (return))
+                          ;; A region could end with the owner as its one
+                          ;; stack result. Keep the entire LOCAL.GET 0,
+                          ;; I32.CONST, CALL triple in the inspected body.
+                          (when (and markers
+                                     (or (and (= code #x10) (member (native-op-argument op) markers))
+                                         (and (= code #x20) (zerop (native-op-argument op))
+                                              (< (+ end 2) (length ops))
+                                              (let ((call (aref ops (+ end 2))))
+                                                (and (= (native-op-code call) #x10)
+                                                     (member (native-op-argument call) markers))))))
+                            (return))
                           ;; Control, tails, REF.FUNC and unknown operations are
                           ;; barriers. Regions neither consume an outside operand
                           ;; nor introduce a new branch or retained recursive frame.
@@ -1326,7 +1332,7 @@ Return replacement bodies and (body parameters results) helper records."
                           ;; unique literal combinations would otherwise consume
                           ;; the group cap before common small helpers are found.
                           (when (and (not (eq discovery :over-limit))
-                                     (>= (- end start) (if short 2 15)) (<= depth 1)
+                                     (>= (- end start) (if short 2 12)) (<= depth 1)
                                      (>= (- (native-op-end op) start-byte) minimum)
                                      (or counting
                                          (and (or (null short)

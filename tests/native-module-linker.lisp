@@ -7,6 +7,34 @@
                   (progn (miricl::native-compiler-image-from-manifest manifest) nil)
                 (miricl-compiler::compiler-input-error () t))))))
 
+;; Outlining may expose the first operand of a marker as the single result
+;; of a helper. Both the site and closure must still belong to the caller.
+(let* ((markers 32)
+       (wat (with-output-to-string (out)
+              (write-string "(module
+                  (import \"m\" \"site\" (func $site (param externref i32)))
+                  (import \"m\" \"debug-close\" (func $debug (param externref externref i32) (result externref)))
+                  (import \"m\" \"hook\" (func $hook (param externref i32)))
+                  (func (param externref)" out)
+              (dotimes (i markers)
+                (dotimes (j 3) (format out " local.get 0 i32.const ~D call $hook" j))
+                (format out " local.get 0 i32.const ~D call $site" (1+ i))
+                (write-string " local.get 0" out)
+                (dotimes (j 3) (format out " local.get 0 i32.const ~D call $hook" j))
+                (format out " local.get 0 i32.const ~D call $debug drop" i))
+              (write-string "))" out)))
+       (bytes (wasmtime:wat-to-wasm wat))
+       (miricl-compiler::*native-outlining-minimum-saving* 16)
+       (shared (coerce (miricl-compiler::outline-wasm-module bytes 100000 29)
+                       '(simple-array (unsigned-byte 8) (*))))
+       (owners (make-array markers :initial-element nil))
+       (body (miricl-compiler::native-disassembly-body shared 3)))
+  (wasmtime:with-engine (engine) (miricl::native-link-validate engine shared))
+  (assert (< (length shared) (length bytes)))
+  (assert (equal (reverse (miricl-compiler::native-body-locations body 0 1 owners))
+                 (loop for i from 1 to markers collect i)))
+  (assert (every #'identity owners)))
+
 ;; A public HIR entry need not begin with its arity check. A long valid entry
 ;; must consume the scope proof budget before callers can repeatedly rescan it.
 (let* ((unit (miricl-compiler:compile-to-hir '(lambda () nil)))
@@ -233,7 +261,7 @@
               (wasmtime::wasmtime-module-delete module)))))))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage" "linked-restores"
                      "linked-constants" "linked-gc-reads" "linked-gc-conversions"
-                     "linked-call-suffixes" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
+                     "linked-call-suffixes" "linked-call-chains" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
                      "linked-tails" "linked-operands"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
@@ -333,9 +361,13 @@
                           (let* ((policies (miricl-compiler::linked-module-function-policies named))
                                  (single (miricl-compiler::module-reconstruct-linked-ifs
                                            bytes policies :single-arm-p t)))
-                            ;; Check inversion and each reconstruction pass independently.
+                            ;; Check prefix sharing, inversion and reconstruction independently.
                             (dolist (candidate
                                      (list single
+                                           (miricl-compiler::module-rewrite-policy-bodies
+                                             bytes policies #'miricl-compiler::module-common-if-prefixes)
+                                           (miricl-compiler::module-rewrite-policy-bodies
+                                             bytes policies #'miricl-compiler::module-non-null-branches)
                                            (miricl-compiler::rewrite-linked-wasm-control
                                              bytes #'miricl-compiler::module-invert-ifs)
                                            (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
@@ -355,15 +387,22 @@
                                                     bytes policies :single-arm-p single-arm-p)))))
                             (setf packaged (miricl::compact-packaged-runtime-code engine named nil))
                             single))
-                         ((string= fixture "linked-call-suffixes")
+                         ((member fixture '("linked-call-suffixes" "linked-call-chains") :test #'string=)
                           (let ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal)))
                             (labels ((pack () (miricl::compact-packaged-runtime-code engine named nil))
                                      (disabled ()
                                        (let ((miricl-compiler::*native-outlining-budget* 0)) (pack))))
                               (let ((enabled (pack)))
                                 (assert (< (length enabled) (length (disabled))))
-                                ;; A protected callee must retain every original incoming edge.
-                                (setf (gethash "loop" miricl-compiler::*wasm-outline-policies*) 0)
+                                ;; Protect the inner call or the final target.
+                                (if (string= fixture "linked-call-chains")
+                                    (setf (gethash "next" miricl-compiler::*wasm-outline-policies*) 0)
+                                    (progn
+                                      ;; Mixed operands must still pay for their helper
+                                      ;; without any constant-only suffixes to share.
+                                      (setf (gethash "loop" miricl-compiler::*wasm-outline-policies*) 0)
+                                      (assert (< (length (pack)) (length (disabled))))
+                                      (setf (gethash "mix" miricl-compiler::*wasm-outline-policies*) 0)))
                                 (assert (equalp (disabled) (pack)))
                                 enabled))))
                          ((member fixture '("linked-constants" "linked-gc-reads"
@@ -402,9 +441,10 @@
          (compact (merge-pathnames "helper-layout-compact.wasm" directory))
          (combined (merge-pathnames "helper-layout-combined.wasm" directory))
          (first-helper 128)
-         ;; Only $cold can give up a short index. The other functions are
-         ;; held in the tables or referenced as values by a global or a body.
-         (padding (loop for i below (- first-helper 6) collect (format nil "$pad~D" i)))
+         ;; Place the frequently called helper and the function used by
+         ;; REF.FUNC beyond the short slots occupied by table entries.
+         ;; A separate global initializer holds a function reference too.
+         (padding (loop for i below (- first-helper 5) collect (format nil "$pad~D" i)))
          (explicit-entries (list* "$table-entry" "$call" "$tail" (rest padding)))
          (wat (with-output-to-string (out)
                 (format out "(module
@@ -417,7 +457,6 @@
                   (global $minimum (export \"minimum\") i64 (i64.const -9223372036854775808))
                   (func $table-entry (result i32) i32.const 77)
                   (func $held (result i32) i32.const 88)
-                  (func $taken (export \"taken\") (result i32) i32.const 99)
                   (func $cold (export \"cold\") (result i32) i32.const 17)
                   (export \"minimumAlias\" (global $minimum))
                   (export \"coldAlias\" (func $cold))
@@ -438,6 +477,7 @@
                 (dolist (name padding) (format out " (func ~A)" name))
                 (write-string "
                   (func $helper (param i32) (result i32) local.get 0 i32.const 3 i32.add)
+                  (func $taken (export \"taken\") (result i32) i32.const 99)
                   (func (export \"reference\") (result funcref) ref.func $taken)
                   (func $keep (param externref) (result externref) local.get 0)
                   (func (export \"nullGet\") (param $ref externref) (result i32 externref)

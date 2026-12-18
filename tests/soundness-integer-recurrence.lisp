@@ -149,6 +149,26 @@
       (assert (equal (multiple-value-list (funcall worker '(nil t nil t)))
                      '(4 ((:skip :seed) (1 1) (:skip 1) (3 1))))))))
 
+;; A cycle with two entries has no single dominating header. Entering at
+;; STEP bypasses RESET's integer assignment, including on the very first use.
+(let ((worker (compile-native
+                '(lambda (skip initial limit)
+                   (let ((value initial) (i 0))
+                     (tagbody
+                        (when skip (go step))
+                      reset
+                        (setq value i)
+                      step
+                        (incf value)
+                        (incf i)
+                        (when (< i limit) (go reset)))
+                     (values value i))))))
+  (assert (equal (multiple-value-list (funcall worker nil :unused 3)) '(3 3)))
+  (assert (equal (multiple-value-list (funcall worker t most-positive-fixnum 1))
+                 (list (1+ most-positive-fixnum) 1)))
+  (assert (handler-case (progn (funcall worker t :bad 2) nil) (type-error () t)))
+  (assert (equal (multiple-value-list (funcall worker t 40 2)) '(2 2))))
+
 ;; A store's mask bounds the next accumulator value. The preceding product
 ;; still needs exact promotion when it exceeds the target's signed range.
 (let ((worker (compile-native

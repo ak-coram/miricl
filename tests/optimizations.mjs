@@ -23,6 +23,10 @@ try {
     await fs.readFile(new URL('./mixed-return-groups.lisp', import.meta.url), 'utf8'));
   check('native joins preserve exact arity, operand order and saved values',
     '(progn (load "/mixed-return-groups.lisp") (check-mixed-return-groups))');
+  await vm.mountFile('/native-dynamic-joins.lisp',
+    await fs.readFile(new URL('./native-dynamic-joins.lisp', import.meta.url), 'utf8'));
+  check('native joins preserve dynamic extents across loops and captured exits',
+    '(progn (load "/native-dynamic-joins.lisp") (check-native-dynamic-joins))');
   define('optimization-tail-count', `(lambda (n acc) ${policy}
     (if (zerop n) (values acc nil :done)
       (optimization-tail-count (1- n) (1+ acc))))`);

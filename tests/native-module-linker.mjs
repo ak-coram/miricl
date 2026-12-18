@@ -1400,6 +1400,31 @@ if (mode === 'prepare') {
         end
       end
       local.get $first local.get $saved)
+    (func (export "keepAcross") (param i32 i32) (result i32) (local $saved i32)
+      block $done (result i32)
+        i32.const 45 local.set $saved
+        local.get 0 local.get 1 br_if $done
+        drop local.get $saved
+      end)
+    ;; An older operand supplies a branch argument, even though the saved
+    ;; local has the same type. A retained operand must never obscure it.
+    (func (export "olderArgument") (param i32 i32) (result i32) (local $saved i32)
+      block $done (result i32)
+        local.get 0 i32.const 45 local.set $saved
+        local.get 1 br_if $done
+        local.get $saved i32.add
+      end)
+    (func (export "olderReference") (param i32 externref) (result i32 externref) (local $saved i32)
+      block $done (result i32 externref)
+        local.get 0 i32.const 29 local.set $saved
+        local.get 1 br_on_non_null $done
+        local.get $saved i32.add ref.null extern
+      end)
+    (func (export "writtenOperand") (param i32 i32) (result i32 i32) (local i32)
+      i32.const 7 local.tee 0 i32.const 8 i32.add local.set 2
+      local.get 0 local.get 2 i32.sub
+      i32.const 13 local.tee 0 i32.const 2 i32.mul local.set 2
+      local.get 1 local.get 2 i32.sub)
     (func (export "merge") (param i32 externref externref) (result externref)
       local.get 0 if
         local.get 0 i32.const 1 i32.eq if
@@ -1606,6 +1631,13 @@ if (mode === 'prepare') {
     const value = {};
     assert.deepEqual(entries.retain(0, value), [value, value]);
     assert.deepEqual(entries.retain(1, value), [null, value]);
+    assert.equal(entries.keepAcross(9, 0), 45);
+    assert.equal(entries.keepAcross(9, 1), 9);
+    assert.equal(entries.olderArgument(9, 0), 54);
+    assert.equal(entries.olderArgument(9, 1), 9);
+    assert.deepEqual(entries.olderReference(9, null), [38, null]);
+    assert.deepEqual(entries.olderReference(9, value), [9, value]);
+    assert.deepEqual(entries.writtenOperand(77, 11), [-8, -15]);
     const replacement = {};
     assert.equal(entries.merge(0, value, replacement), value);
     assert.equal(entries.merge(1, value, replacement), null);
@@ -1717,6 +1749,37 @@ if (mode === 'prepare') {
     }
   }
   console.log('Native module optimizer: pooled constants preserve integer values, i31 representation, signed zero, and NaN bits.');
+} else if (mode === 'prepare-linked-call-chains') {
+  const operands = 'local.get 0 call $next local.get 1';
+  await fs.writeFile(pathname, `(module
+    (tag $fail (param i32))
+    (global $count (export "count") (mut i32) (i32.const 0))
+    (func $next (param i32) (result i32 i32)
+      global.get $count i32.const 1 i32.add global.set $count
+      local.get 0 i32.const 0 i32.lt_s if local.get 0 throw $fail end
+      local.get 0 local.get 0 i32.const 2 i32.add)
+    (func $combine (param i32 i32 i32) (result i32)
+      local.get 0 local.get 1 i32.sub local.get 2 i32.add)
+    (func (export "nested") (param i32 i32) (result i32)
+      ${(`${operands} call $combine drop\n`).repeat(suffixCallCount)}
+      ${operands} return_call $combine)
+    ;; NEXT can throw before the tail transfer leaves this handler.
+    (func (export "caught") (param i32 i32) (result i32)
+      block $caught (result i32)
+        try_table (catch $fail $caught)
+          ${operands} return_call $combine
+        end unreachable
+      end i32.const 100 i32.add))`);
+} else if (mode === 'verify-linked-call-chains') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance} = await WebAssembly.instantiate(await fs.readFile(file));
+    const {nested, caught, count} = instance.exports;
+    assert.equal(nested(7, 17), 15);
+    assert.equal(count.value, suffixCallCount + 1);
+    assert.equal(caught(13, 9), 7);
+    assert.equal(caught(-3, 5), 97);
+    assert.equal(count.value, suffixCallCount + 3);
+  }
 } else if (mode === 'prepare-linked-call-suffixes') {
   const suffix = `global.get $counter i32.const 314 ref.i31
     ref.null eq extern.convert_any global.get $argument any.convert_extern ref.as_non_null`;
@@ -1728,6 +1791,17 @@ if (mode === 'prepare') {
     (func $step (param i32) (result i32)
       global.get $counter i32.const 1 i32.add global.set $counter
       local.get 0 i32.const 1 i32.sub)
+    ;; No constant suffix on its own. Alternate caller slots while keeping
+    ;; the same argument types, including repeated reads and a mutable load.
+    (func $mix (param i32 i32 i32 i32 i32) (result i32)
+      local.get 0 local.get 1 i32.mul local.get 2 i32.add
+      local.get 3 i32.sub local.get 4 i32.add)
+    (func $mixed (export "mixed") (param i32 i32) (result i32)
+      i32.const 1 global.set $counter
+      ${Array.from({length: suffixCallCount}, (_, i) => `
+        i32.const 1234 local.get ${i % 2} global.get $counter local.get ${1 - i % 2}
+        local.get ${i % 2} call $mix global.set $counter`).join('\n')}
+      i32.const 1234 local.get 1 global.get $counter local.get 0 local.get 1 return_call $mix)
     (func $loop (param (ref $box) i32 i32 (ref i31) externref (ref any)) (result i32 i32 externref)
       local.get 4 ref.is_null i32.eqz if unreachable end
       local.get 1 i32.const 0 i32.lt_s if local.get 2 throw $fail end
@@ -1748,7 +1822,10 @@ if (mode === 'prepare') {
 } else if (mode === 'verify-linked-call-suffixes') {
   for (const file of [pathname, optimizedPath]) {
     const {instance} = await WebAssembly.instantiate(await fs.readFile(file));
-    const {normal, direct, fail, argument} = instance.exports;
+    const {normal, direct, fail, argument, mixed} = instance.exports;
+    let expected = 1;
+    for (let i = 0; i < suffixCallCount; i++) expected += i % 2 ? 1235 * 5 - 2 : 1235 * 2 - 5;
+    assert.equal(mixed(2, 5), expected + 1235 * 5 - 2);
     // The suffix must trap before the callee can throw its exception.
     assert.throws(() => normal(9, -1), WebAssembly.RuntimeError);
     const reference = {};
@@ -1888,9 +1965,46 @@ if (mode === 'prepare') {
     (func (export "oneArmSurplus") (param i32) (result i32)
       i32.const 77
       block i32.const 5 local.get 0 br_if 0 unreachable end return)
+    (func (export "firstReference") (param externref externref) (result externref) (local externref)
+      block $result (result externref)
+        block
+          local.get 0 local.tee 2 ref.is_null i32.eqz if local.get 2 br $result end
+        end
+        local.get 1
+      end)
+    (func (export "testReference") (param externref) (result i32)
+      block $done
+        local.get 0 ref.is_null i32.eqz if
+          local.get 0 ref.is_null if unreachable end
+          ;; This branch discards the extra reference.
+          local.get 0 ref.is_null i32.eqz if local.get 0 br $done end
+        end
+        i32.const 11 return
+      end
+      i32.const 17)
     (func $maybe (param i32)
       global.get $calls i32.const 1 i32.add global.set $calls
       local.get 0 if i32.const 43 throw $exception end)
+    ;; Evaluate the test before the shared effects. A transfer from the
+    ;; prefix still lands in the enclosing handler and sees the local write.
+    (func (export "prefix") (param i32 i32) (result i32)
+      block $caught (result i32)
+        try_table (catch $exception $caught)
+          local.get 0 if (result i32)
+            i32.const 5 local.set 0 local.get 1 call $maybe i32.const 11
+          else
+            i32.const 5 local.set 0 local.get 1 call $maybe i32.const 17
+          end return
+        end unreachable
+      end local.get 0 i32.add)
+    ;; The common SET consumes the IF parameter. Hoisting it would consume
+    ;; the predicate instead, which has exactly the same Wasm type.
+    (func (export "prefixInput") (param i32) (result i32)
+      i32.const 7 local.get 0 if (param i32) (result i32)
+        local.set 0 local.get 0 i32.const 1 i32.add
+      else
+        local.set 0 local.get 0 i32.const 2 i32.add
+      end)
     (func (export "nested") (param i32 i32) (result i32 i32)
       block $done (result i32 i32)
         local.get 0 i32.eqz if (result i32 i32)
@@ -1941,6 +2055,11 @@ if (mode === 'prepare') {
 } else if (mode === 'verify-linked-ifs') {
   for (const file of [pathname, optimizedPath]) {
     const {instance: {exports: entries}} = await WebAssembly.instantiate(await fs.readFile(file));
+    for (const value of [null, 0, false, undefined, {}]) {
+      const fallback = {};
+      assert.equal(entries.firstReference(value, fallback), value === null ? fallback : value);
+      assert.equal(entries.testReference(value), value === null ? 11 : 17);
+    }
     for (const [left, right] of [[NaN, 1], [1, NaN], [0, -0], [-Infinity, Infinity]]) {
       assert.deepEqual(entries.pair(left, right, 0), left < right ? [29, 0] : [17, -0]);
       assert.deepEqual(entries.pair(left, right, 1), [43, 1]);
@@ -1953,6 +2072,11 @@ if (mode === 'prepare') {
     }
     assert.equal(entries.calls.value - before, 3);
     for (const test of [0, 1, -3]) {
+      const count = entries.calls.value;
+      assert.equal(entries.prefix(test, 0), test ? 11 : 17);
+      assert.equal(entries.prefix(test, 1), 48);
+      assert.equal(entries.calls.value - count, 2);
+      assert.equal(entries.prefixInput(test), test ? 8 : 9);
       if (test) assert.equal(entries.oneArmSurplus(test), 77);
       else assert.throws(() => entries.oneArmSurplus(test), WebAssembly.RuntimeError);
       for (const other of [0, -2]) {
