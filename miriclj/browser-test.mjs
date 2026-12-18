@@ -8,6 +8,7 @@ import os from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
 import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-bridge-fixture.mjs';
 import {examples} from './examples.mjs';
+import {readForms} from './tests/nrepl/wire.mjs';
 import {checkOrangutan} from '../tests/helpers/chess-example.mjs';
 import {checkProjectWorksheet} from '../tests/helpers/worksheet-project.mjs';
 
@@ -156,6 +157,10 @@ try {
   await submit('(defn post-transfer [books _] (assoc books :audit :frozen))');
   assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
   assert.equal(await submit('(try (throw (ex-info "Caught" {:count 4})) (catch Exception e (get (ex-data e) :count)))'), '4');
+  const promises = await readForms('../js-modules.clj');
+  await submit(promises['async-definitions']);
+  assert.equal(await submit(promises['promise-chain']), '[43 true]');
+  assert.equal(await submit(promises['async-errors']), '[42 [true "clean"] true 43]');
   const expected = {
     dispatch: '[[:night "N7" ["Bath" "Cardiff" 2] ["Asha" ["Ren" "Sol"]]] [:shuttle "standby" ["York" "Leeds" 1] ["Kit" []]]]',
     edges: '[[10 12 11] 22]',

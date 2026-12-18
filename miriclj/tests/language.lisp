@@ -515,7 +515,7 @@
     (check "[#?(:other #\"[\\d\\\"]+\" :default 1) #_#?@(:default [2 3]) 4]" "[1 3 4]")
     (check "(let [p #\"a|ab\"] [(identical? p (re-pattern p)) (re-matches p \"ab\")
                (vec (re-seq #\"\" \"😀\")) (re-matches #\".\" \"😀\")])"
-           "[true \"ab\" [\"\" \"\" \"\"] \"😀\"]")
+           "[true \"ab\" [\"\" \"\"] \"😀\"]")
     (check "(clojure.string/replace \"😀\" #\"(.)\"
               (clojure.string/re-quote-replacement \"$1\"))" "\"$1\"")
     (check "(let [p #\"([A-Z]+)-([0-9]+)\" s \"xAB-12 ZZ-3!\" m (re-matcher p s)]
@@ -551,12 +551,26 @@
     (reject "(loop [i 0] (inc (recur i)))")
     (reject "(loop [i 0] (recur))")
     (reject "(f 1 2)")
-    (check "(let [s \"x😁y\" hi (nth s 1) lo (get s 2)]
-              [(count s) (char? hi) (int hi) (int lo) (= s (str \"x\" hi lo \"y\"))
-               (clojure.string/escape s {hi \"H\" lo \"L\"})
-               (clojure.string/starts-with? \"😁\" (str hi))
-               (clojure.string/ends-with? \"😁\" (str lo))
-               (= \"😁\" \"\\ud83d\\ude01\")])" "[4 true 55357 56833 true \"xHLy\" true true true]")
+    (check "(let [s \"x😁y\" c (nth s 1)]
+              [(count s) (char? c) (int c) (= c \\😁 (char 128513)) (= s (str \"x\" c \"y\"))
+               (clojure.string/escape s {c \"face\"})
+               (clojure.string/starts-with? \"😁\" (str c))
+               (clojure.string/ends-with? \"😁\" (str c))
+               (= \"😁\" \"\\ud83d\\ude01\" (subs s 1 2) (re-find #\"\\ud83d\\ude01\" s))])"
+           "[3 true 128513 true true \"xfacey\" true true true]")
+    (check "(let [s \"😁a\" a (char-array s) b (aclone a)]
+              (aset a 1 (char 128575))
+              [(alength a) (string? a) (int (aget a 0)) (int (aget a 1))
+               (= s (apply str b)) (= s (apply str (seq s)))])"
+           "[2 false 128513 128575 true true]")
+    (check "[(int (char 1114111)) (int (char 0)) (subs \"😁a\" 1)
+             (pos? (compare \"😁\" \"\\ue000\")) (clojure.string/reverse \"a😁b\")]"
+           "[1114111 0 \"a\" true \"b😁a\"]")
+    (dolist (source '( "\"\\ud800\"" "\"\\udfff\"" "\"\\ud83dx\"" "\"\\ud83d\\u0061\""
+                       "\\ud800" "#\"\\udc00\"" "#\"\\ud800\\u0041\""
+                       "(char 55296)" "(char 57343)" "(char 1114112)" "(char -1)"
+                       "(char 18446744073709551616N)" "(subs \"😁\" 0 2)"))
+      (reject source))
     (check "(let [whole (keyword nil \"a/b\") qualified (keyword \"a/b\")]
               [(name whole) (namespace whole) (name qualified) (namespace qualified)
                (= whole qualified) (get {whole 1 qualified 2} whole)
@@ -565,17 +579,17 @@
            "[\"a/b\" nil \"b\" \"a\" false 1 true true 1]")
     (check "[(clojure.string/upper-case \"Straße\") (clojure.string/lower-case \"ΟΣ\")
              (clojure.string/capitalize \"𐐨Y\") (clojure.string/blank? false)]"
-           "[\"STRASSE\" \"ος\" \"𐐨y\" true]")
-    (check "(let [s \"😁x😿y\" half (subs s 1 4)]
-              [(count s) (int (first s)) (int (nth s 4)) (int (get s 5)) (nth s 6 :missing)
-               (int (first half)) (int (nth half 2)) (contains? half 3)
+           "[\"STRASSE\" \"ος\" \"𐐀y\" true]")
+    (check "(let [s \"😁x😿y\" part (subs s 1 3)]
+              [(count s) (int (first s)) (int (nth s 2)) (int (get s 3)) (nth s 4 :missing)
+               (int (first part)) (int (nth part 1)) (contains? part 2)
                (int (get s 4294967296))
                (try (nth s 4294967296 :missing) (catch ArithmeticException e :overflow))])"
-           "[6 55357 56895 121 :missing 56833 55357 false 55357 :overflow]")
-    (check "(let [half (subs \"😁\" 0 1)]
-              (= half (with-out-str
+           "[4 128513 128575 121 :missing 120 128575 false 128513 :overflow]")
+    (check "(let [face (subs \"😁\" 0 1)]
+              (= face (with-out-str
                 (let [outer *out*]
-                  (with-out-str (binding [*out* outer] (print half)))))))" "true")
+                  (with-out-str (binding [*out* outer] (print face)))))))" "true")
     (check "(binding [*print-readably* false] (pr-str [\"a\"]))" "\"[a]\"")
     (check "(format \"%2$s %1$04d %% %<x\" 31 \"pear\")" "\"pear 0031 % 1f\"")
     (reject "(format \"%2$d\" 7)")

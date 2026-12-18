@@ -5,7 +5,10 @@ import {createMaxima} from '../scripts/maxima.mjs';
 import {examples} from '../maxima/examples.mjs';
 const image = process.argv[2] ?? 'miricl.wasm';
 const core = process.argv[3] ?? 'build/maxima/maxima-optimized.wasm';
-const session = await createMaxima(fs.readFileSync(image), fs.readFileSync(core));
+let prompt = text => assert.fail(`Unexpected Maxima prompt: ${text}`);
+const session = await createMaxima(fs.readFileSync(image), fs.readFileSync(core), {
+  onPrompt: text => prompt(text),
+});
 try {
   assert.equal(session.vm.evaluate(`(and (compiled-function-p #'maxima::meval)
     (plusp (miricl-compiler::compiler-primitive 26 #'maxima::meval))
@@ -25,5 +28,24 @@ try {
   assert.equal((await session.evaluate('%+1;')).results.at(-1).text, '50');
   assert.equal(session.vm.evaluate('(probe-file "/maxima/share/lapack/lapack.mac")').output, 'NIL\n');
   assert.equal(session.vm.evaluate('miricl-compiler::*compiler-origin*').output, ':IMAGE\n');
+  if (session.vm.threads) {
+    let prompts = 0;
+    prompt = () => {
+      if (++prompts === 1) session.answer('40');
+      else setImmediate(() => session.answer('2;'));
+    };
+    const sum = await session.evaluate('read("First") + read("Second");');
+    assert.equal(sum.results.at(-1)?.text, '42');
+    assert.equal(prompts, 2);
+
+    const asked = Promise.withResolvers();
+    prompt = asked.resolve;
+    const pending = session.evaluate('read("Cancelled");');
+    await Promise.race([asked.promise, pending.then(() => assert.fail('Missing Maxima prompt'))]);
+    await assert.rejects(session.evaluate('1;'), /already evaluating/u);
+    session.close();
+    await assert.rejects(pending, /closed/iu);
+    session.answer('late reply');
+  }
   console.log('Maxima core: manual examples, definitions and session state pass without a source filesystem.');
 } finally {session.close();}

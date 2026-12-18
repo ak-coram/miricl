@@ -2,7 +2,7 @@
 (defpackage #:miricl-ide-services
   (:use #:cl)
   (:export #:*call-with-references* #:make-session #:session-package #:session-readtable #:session-live-p
-           #:session-worker-alive-p #:close-session #:submit #:cancel #:result
+           #:session-worker-alive-p #:join-session-worker #:close-session #:submit #:cancel #:result
            #:forget-result #:request-id #:request-state #:request-values
            #:request-output #:request-printed-values #:request-condition #:request-diagnostics
            #:request-package #:request-start-package #:request-compilation #:request-operation
@@ -78,10 +78,17 @@
                  :compile-evaluations miricl-compiler:*compile-evaluations*))
 (defun session-worker-alive-p (session)
   (check-type session session)
+  (miricl-threads:without-interrupts
+    (let ((worker (session-worker session)))
+      (cond ((null worker) nil)
+            ((miricl-threads:thread-alive-p worker) t)
+            (t (setf (session-worker session) nil) nil)))))
+(defun join-session-worker (session)
+  "Join the current worker, including its cleanup. Close SESSION first to prevent new submissions."
+  (check-type session session)
   (let ((worker (session-worker session)))
-    (cond ((null worker) nil)
-          ((miricl-threads:thread-alive-p worker) t)
-          (t (setf (session-worker session) nil) nil))))
+    (when worker (miricl-threads:join-thread worker)))
+  (values))
 (defun result (session id)
   (check-type session session) (check-type id (integer 1 *))
   (cdr (assoc id (session-results session))))

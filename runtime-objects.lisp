@@ -264,6 +264,13 @@
         collect `(field ,(ecase name (:hash '$hash) (:car '$car) (:cdr '$cdr))
                         (mut ,(ecase type (:i32 'i32) (:eq '(ref null eq)))))))
 
+;; The JS adapter constructs simple strings using these same canonical
+;; WasmGC types. Keep both declarations independent of larger rec groups.
+(define-runtime-section packed-vector-types-wat ()
+  #@(type $array-blocks (array (mut v128)))
+  #@(type $packed-vector (struct (field $hash (mut i32)) (field $dimension i32)
+    (field $kind i32) (field $blocks (ref $array-blocks)))))
+
 (define-runtime-section object-runtime-wat (&key wasi)
   ;; Minimal recursive groups are part of the compiled-code ABI. A module
   ;; declaring DIGITS, OBJ and CONS shares these identities across modules.
@@ -277,11 +284,7 @@
   #@(type $cons (sub (struct ,@(cons-layout-fields))))
   #@(type $compiled-form (sub final $cons (struct ,@(cons-layout-fields) (field $flags i32))))
   #@(type $objects (array (mut (ref null eq))))
-  ;; Specialized numeric payloads are private arrays, never Lisp objects.
-  ;; Keep them independent of the minimal DIGITS/OBJ compiled-code groups.
-  #@(type $array-blocks (array (mut v128)))
-  #@(type $packed-vector (struct (field $hash (mut i32)) (field $dimension i32)
-    (field $kind i32) (field $blocks (ref $array-blocks))))
+  (packed-vector-types-wat)
   ;; Source lexical environments retain the actual name object. Transient
   ;; gensyms are deliberately absent from the global symbol-ID registry.
   #@(type $environment-binding (sub final $obj (struct

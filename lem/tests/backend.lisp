@@ -69,6 +69,34 @@
 
 (defun check-popups ()
   "Check real public cleanup and browser binding/validation without DOM startup."
+  ;; A notification before parking must survive. With an empty inbox a
+  ;; subsequent STOP must release a fresh wait without a popup deadline.
+  (let* ((browser (make-instance 'lem-browser:browser))
+         (ready (miricl-threads:make-semaphore)))
+    (lem-browser::enqueue-input browser '(:key "x" nil nil nil nil))
+    (let ((child
+            (miricl-threads:make-thread
+             (lambda ()
+               (lem-browser::wait-for-input browser)
+               (assert (eq :key (first (lem-browser::next-input browser))))
+               (miricl-threads:signal-semaphore ready)
+               (lem-browser::wait-for-input browser)
+               (lem-browser::next-input browser)))))
+      (miricl-threads:with-timeout (2)
+        (miricl-threads:wait-on-semaphore ready)
+        (lem-browser::request-stop browser)
+        (assert (equal '(:stop) (miricl-threads:join-thread child)))))
+    (let* ((other (make-instance 'lem-browser:browser))
+           (child (miricl-threads:make-thread
+                    (lambda ()
+                      (catch 'cancel
+                        (miricl-threads:signal-semaphore ready)
+                        (lem-browser::wait-for-input other)
+                        :unexpected)))))
+      (miricl-threads:with-timeout (2)
+        (miricl-threads:wait-on-semaphore ready)
+        (miricl-threads:interrupt-thread child (lambda () (throw 'cancel :cancelled)))
+        (assert (eq :cancelled (miricl-threads:join-thread child))))))
   (dolist (timeout '(nil 0 1/2 5 86400))
     (assert (eql timeout (lem-browser::validate-popup-timeout timeout))))
   (dolist (timeout '(-1 86401 #c(1 2) :invalid "2"))
@@ -98,9 +126,8 @@
                                                        bt2:*default-special-bindings*)))))
                          t)
                        :name "LEM browser binding check")))
-          (loop repeat 200 while (bt2:thread-alive-p child) do (sleep 0.01))
-          (assert (not (bt2:thread-alive-p child)))
-          (assert (bt2:join-thread child)))
+          (assert (miricl-threads:with-timeout (2) (bt2:join-thread child)))
+          (assert (not (bt2:thread-alive-p child))))
         ;; Inactive ownership is rejected before genuine popup construction.
         (assert (rejected-p (lambda () (lem:display-popup-message "inactive" :timeout nil))))))
     (assert (eq bindings bt2:*default-special-bindings*))

@@ -213,12 +213,14 @@ jobs:
       - name: Check Node and WASI implementation behavior
         run: |
           npm ci --ignore-scripts
-          node tests/implementation.mjs miricl.wasm miricl-repl.wasm
+          node --unhandled-rejections=strict tests/implementation.mjs miricl.wasm miricl-repl.wasm
           node tests/implementation/js-dependencies.mjs
       - name: Check module loading on a page and in a worker
         env:
           CHROMIUM: google-chrome
-        run: node tests/implementation/js-modules.mjs miricl-interpreter.wasm --browser
+        run: |
+          node tests/implementation/js-modules.mjs miricl-interpreter.wasm --browser
+          node tests/implementation/js-interop.mjs miricl.wasm --browser
       - name: Check Quicklisp installation and offline reuse
         run: node tests/quicklisp.mjs
       - uses: actions/upload-artifact@v7

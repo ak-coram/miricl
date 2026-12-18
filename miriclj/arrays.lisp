@@ -1,11 +1,13 @@
 ;;;; Clojure arrays use mutable Common Lisp vectors; primitive element types
 ;;;; survive saving an image and cloning an array.
+;;;; Character arrays store scalar codes in unsigned 32-bit slots so their
+;;;; mutable array type stays distinct from a string and a signed int array.
 (in-package :miriclj)
 
 (defun array-language-value (array index)
   (let ((value (aref array index)))
     (cond ((bit-vector-p array) (clj-bool (= value 1)))
-          ((equal (array-element-type array) '(unsigned-byte 16)) (code-unit-character value))
+          ((equal (array-element-type array) '(unsigned-byte 32)) (checked-code-char value))
           (t value))))
 
 (defun array-language-seq (array index)
@@ -32,9 +34,9 @@
   (cond ((eq type t) value)
         ((eq type 'bit)
          (cond ((eq value t) 1) ((eq value :false) 0) (t (raise-clj :type "Expected a boolean array element"))))
-        ((equal type '(unsigned-byte 16))
-         (unless (clj-character-p value) (raise-clj :type "Expected a character array element"))
-         (clj-character-code value))
+        ((equal type '(unsigned-byte 32))
+         (unless (characterp value) (raise-clj :type "Expected a character array element"))
+         (char-code value))
         ((eq type 'double-float) (number-double-value value))
         ((eq type 'single-float)
          (let ((d (number-double-value value)))
@@ -53,7 +55,7 @@
          (size (cond (sequence-input (value-count items)) (supplied (checked-int-argument size-or-seq))
                      (t (number-int-value size-or-seq))))
          (fill (and supplied (cond ((eq type 'bit) (or (eq init :false) (eq init t)))
-                                   ((equal type '(unsigned-byte 16)) (clj-character-p init))
+                                   ((equal type '(unsigned-byte 32)) (characterp init))
                                    (t (clj-number-p init))))))
     (unless (<= 0 size (1- array-dimension-limit)) (raise-clj :bounds "Invalid array size ~D" size))
     (let ((array (make-array size :element-type type
@@ -77,7 +79,7 @@
 (define-primitive-array "long-array" (signed-byte 64))
 (define-primitive-array "float-array" single-float)
 (define-primitive-array "double-array" double-float)
-(define-primitive-array "char-array" (unsigned-byte 16))
+(define-primitive-array "char-array" (unsigned-byte 32))
 (define-primitive-array "boolean-array" bit)
 
 (defcore "bytes" (1 1) (value)
@@ -91,7 +93,7 @@
   value)
 
 (defparameter *primitive-component-types*
-  '((:primitive-boolean . bit) (:primitive-char . (unsigned-byte 16))
+  '((:primitive-boolean . bit) (:primitive-char . (unsigned-byte 32))
     (:primitive-byte . (signed-byte 8)) (:primitive-short . (signed-byte 16))
     (:primitive-int . (signed-byte 32)) (:primitive-long . (signed-byte 64))
     (:primitive-float . single-float) (:primitive-double . double-float)))
@@ -99,15 +101,15 @@
 (defun into-primitive-element (type value)
   (cond ((or (equal type '(signed-byte 64)) (eq type 'double-float))
          ;; Reflective stores into long[] and double[] permit unboxing and widening.
-         (when (clj-character-p value) (setf value (clj-character-code value)))
+         (when (characterp value) (setf value (char-code value)))
          (unless (or (integerp value) (and (eq type 'double-float) (floatp value)))
            (raise-clj :type "Incompatible primitive array element"))
          (primitive-array-value type value))
         ((and (consp type) (eq (car type) 'signed-byte))
          (let ((bound (ash 1 (1- (second type)))))
            (checked-fixed-integer value (- bound) (1- bound) t)))
-        ((equal type '(unsigned-byte 16))
-         (clj-character-code (funcall (core-function "char") value)))
+        ((equal type '(unsigned-byte 32))
+         (char-code (funcall (core-function "char") value)))
         ((eq type 'single-float) (funcall (core-function "float") value))
         (t (primitive-array-value type value))))
 

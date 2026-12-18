@@ -7,14 +7,19 @@ export class Acl2Books extends DevFilesystem {
   constructor(vm, url) {
     super(vm, new URL('.', url).href);
     this.archiveURL = new URL(url);
+    // Readers share the archive. Closing the provider cancels the download,
+    // while interrupting one reader leaves the others alone.
+    this.download = new AbortController();
     this.date = Math.floor(Date.now() / 1000) + 2208988800;
   }
 
   async load() {
     if (!this.loading) this.loading = (async () => {
-      const response = await fetch(this.archiveURL);
+      const {signal} = this.download;
+      const response = await fetch(this.archiveURL, {signal});
       if (!response.ok) throw new Error(`Unable to load math books: HTTP ${response.status}.`);
       const source = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+      signal.throwIfAborted();
       const files = new Map(), directories = new Set(['acl2/books']);
       for (const [absolute, bytes] of decodeFilesystem(source)) {
         if (!absolute.startsWith('/acl2/books/') || /(?:^|\/)\.{1,2}(?:\/|$)/u.test(absolute))
@@ -27,6 +32,11 @@ export class Acl2Books extends DevFilesystem {
       this.files = files; this.directories = directories;
     })().catch(error => {this.loading = null; throw error;});
     await this.loading;
+  }
+
+  close() {
+    super.close();
+    this.download.abort();
   }
 
   async stat(name) {

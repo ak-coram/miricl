@@ -52,8 +52,9 @@
                :later (swap! seen conj :later)}
           false
           (catch :default e (= [:first :bad] @seen))))
-   (let [value #js {"\ud800" \x :high (nth "\ud800" 0)}]
-     (and (= "x" (aget value "\ud800")) (= "\ud800" (.-high value))))
+   (let [value #js {"\ud83d\ude00" \x :face (nth "😀" 0)}]
+     (and (= "x" (aget value "😀")) (= "😀" (.-face value))))
+   (try (js/String.fromCharCode 55296) false (catch js/TypeError e true))
    (= 42 (.callWithForty obj callback))
    (.callWithForty obj integer?)
    (let [id #uuid "ABCDEF01-2345-4678-9ABC-DEF012345678"

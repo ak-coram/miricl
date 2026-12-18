@@ -159,7 +159,8 @@
           (if (stringp bootstrap)
               ;; Only the operator is generated. Keep operand occurrences.
               (derived-form form :list
-                (cons (derived-form (car (form-value form)) :symbol bootstrap)
+                (cons (derived-form (car (form-value form)) :symbol bootstrap
+                                    (form-meta (car (form-value form))))
                       (cdr (form-value form))) (form-meta form))
               (invoke-language-macro var form lexical-names)))))))
 
@@ -175,7 +176,7 @@
                (step (begin-expansion (named-value-text op) nil :macro))
                (result
                  (if (stringp (clj-var-macro-p var))
-                     (cons-value (%name :symbol (clj-var-macro-p var)) (seq-tail cursor))
+                     (cons-value (%name :symbol (clj-var-macro-p var) (value-meta op)) (seq-tail cursor))
                      (let ((*expanding-macro* (var-value var)))
                        (apply-values *expanding-macro* value nil (seq-tail cursor))))))
           ;; A computed expansion can be a lazy sequence. Do not read it

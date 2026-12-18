@@ -20,8 +20,7 @@
 (defmacro query-unprintable () (make-instance 'unprintable-expansion))
 
 (defun await-request (session request)
-  (loop repeat 3000 while (miricl-ide-services:session-worker-alive-p session)
-        do (sleep 0.01))
+  (miricl-threads:with-timeout (30) (miricl-ide-services:join-session-worker session))
   (assert (not (miricl-ide-services:session-worker-alive-p session)))
   (assert (member (miricl-ide-services:request-state request) '(:ok :error :cancelled)))
   request)
@@ -88,7 +87,7 @@
                (assert (equal '(42) (miricl-ide-services:request-values request))))
              t)
         (miricl-ide-services:close-session session)
-        (loop repeat 3000 while (miricl-ide-services:session-worker-alive-p session) do (sleep 0.01))
+        (miricl-threads:with-timeout (30) (miricl-ide-services:join-session-worker session))
         (assert (not (miricl-ide-services:session-worker-alive-p session)))))))
 
 (defvar *region-warning* nil)

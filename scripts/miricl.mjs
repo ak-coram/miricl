@@ -15,17 +15,27 @@ function hostBridge(parameters, results) {
 }
 const serviceBridge = hostBridge([i32, f64], [f64]);
 const javascriptBridge = hostBridge([i32, externref, externref, externref, i32], [externref]);
+const rawBridge = hostBridge([i32, i32, externref, externref, externref, externref, externref, i32], [externref]);
+const typeCodes = {__proto__: null, undefined: 0, object: 1, boolean: 2, number: 3,
+  bigint: 4, string: 5, symbol: 6, function: 7};
+const testBridge = new WebAssembly.Instance(hostBridge([i32, externref, externref], [i32]), {
+  host: {service: (op, a, b) => op === 48 ? a === b : typeCodes[typeof a]}
+}).exports.service;
+const waitBridge = hostBridge([externref, externref], [externref]);
 const nativeCompilerBridge = hostBridge([externref, externref, externref], [externref]);
 
 // JSPI preserves the evaluator's native Wasm stack while the common scheduler
 // runs another Lisp thread. No Lisp objects leave this WebAssembly instance.
 const threadBridge = hostBridge([], []);
+const guestSave = Symbol();
 
 class GreenThreads {
   constructor(owner) {
     this.owner = owner;
     this.vm = owner.vm;
     this.waiting = new Map();
+    this.providers = new Set();
+    this.wakes = [];
     this.running = false;
     this.initialized = false;
     const dispatch = () => { this.scheduled = false; if (!this.closed) this.pump(); };
@@ -42,6 +52,10 @@ class GreenThreads {
       host: {service: new WebAssembly.Suspending(() => this.suspend())}
     });
     this.vm['thread-services'].set(0, bridge.exports.service);
+    const eager = new WebAssembly.Instance(threadBridge, {host: {
+      service: () => this.begin(this.vm['thread-current-id'](), this.prefixJob)
+    }});
+    this.vm['javascript-prefix-services'].set(0, eager.exports.service);
     this.run = WebAssembly.promising(this.vm['thread-run']);
     this.evaluateSource = WebAssembly.promising(this.vm['evaluate-source']);
   }
@@ -67,17 +81,32 @@ class GreenThreads {
   }
   suspend() {
     const id = this.vm['thread-current-id']();
-    this.endSegment();
-    this.flushOutput();
-    return new Promise(resolve => {
-      this.waiting.set(id, resolve);
-      this.schedule();
-    });
+    if (!this.prefixJob) {
+      this.endSegment();
+      this.flushOutput();
+    }
+    if (this.owner.closed) throw Error('The interpreter was closed.');
+    const pending = Promise.withResolvers();
+    this.waiting.set(id, pending);
+    this.schedule();
+    return pending.promise;
+  }
+  wake(token) {
+    if (this.owner.closed) return;
+    this.wakes.push(token);
+    this.schedule();
   }
   close() {
     this.closed = true;
     clearTimeout(this.timer);
+    // A suspended JSPI stack can keep the entire VM alive. Reject the
+    // suspending import so each stack unwinds out of Wasm without running
+    // another Lisp instruction. Only Lisp transfers use the guest tag.
+    for (const pending of this.waiting.values()) pending.reject(Error('The interpreter was closed.'));
+    this.wakes.length = 0;
     this.waiting.clear();
+    for (const provider of [...this.providers].reverse()) provider.close();
+    this.providers.clear();
     this.channel?.port1.close();
     this.channel?.port2.close();
   }
@@ -91,7 +120,10 @@ class GreenThreads {
     }
   }
   pump() {
-    if (this.running) return;
+    if (this.running || this.owner.closed) return;
+    for (const token of this.wakes) this.vm['thread-wake'](token);
+    this.wakes.length = 0;
+    this.owner.javascript?.dispatch();
     const id = this.vm['thread-next']();
     if (id < 0) {
       const delay = this.vm['thread-delay']();
@@ -101,30 +133,38 @@ class GreenThreads {
     this.vm['thread-enter'](id);
     this.vm['thread-active'].value = 1;
     this.startSegment();
-    const resume = this.waiting.get(id);
-    if (resume) {
+    const pending = this.waiting.get(id);
+    if (pending) {
       this.waiting.delete(id);
-      resume();
-    } else {
-      this.run(id).then(() => {
-        this.endSegment();
-        this.flushOutput();
-        this.vm['thread-retire'](id);
-        this.schedule();
-      }, error => {
-        this.endSegment();
-        this.vm['thread-active'].value = 0;
-        const failure = this.owner.failure(error);
+      pending.resolve();
+    } else this.begin(id);
+  }
+  begin(id, job) {
+    const run = this.run(id);
+    // JSPI executes synchronously until suspension. An immediate child
+    // that finishes without suspending never owns the parent's segment.
+    const inline = job && !this.waiting.has(id);
+    const finish = error => {
+      if (this.owner.closed) return;
+      if (!inline) this.endSegment();
+      let failure;
+      if (error && inline) {
+        this.owner.javascript.jobs.delete(job);
+        job.reject(error);
+      } else if (error) {
+        failure = this.owner.failure(error);
         this.vm['thread-failed'](id);
-        this.flushOutput();
-        this.vm['thread-retire'](id);
-        this.schedule();
-        this.owner.onThreadError?.(failure);
-      });
-    }
+      }
+      if (!inline) this.flushOutput();
+      this.vm['thread-retire'](id);
+      this.owner.javascript?.retired(id);
+      this.schedule();
+      if (failure) this.owner.onThreadError?.(failure);
+    };
+    run.then(() => finish(), error => finish(error));
   }
   async evaluate(source, options = {}, restart = false) {
-    if (this.closed) throw new Error("The interpreter has been closed.");
+    if (this.owner.closed) throw new Error("The interpreter has been closed.");
     if (this.main) throw new Error("An evaluation is already running.");
     if (this.owner.javascript?.depth > 0) throw new Error("Cannot start an evaluation inside a Lisp callback.");
     this.main = true;
@@ -136,17 +176,22 @@ class GreenThreads {
       const length = this.owner.prepareInput(source, options);
       this.startSegment();
       try {
-        return this.owner.evaluationResult(await this.evaluateSource(restart ? -1 : length));
+        const result = await this.evaluateSource(restart ? -1 : length);
+        if (this.owner.closed) throw Error('The interpreter was closed.');
+        return this.owner.evaluationResult(result);
       } catch (error) {
+        if (this.owner.closed) throw Error('The interpreter was closed.');
         this.vm["thread-active"].value = 0;
         throw error instanceof MiriclError ? error : this.owner.failure(error);
-      } finally { this.endSegment(); }
+      } finally { if (!this.closed) this.endSegment(); }
     } finally {
-      this.vm["thread-save"]();
-      this.vm["thread-main-state"](1);
-      this.vm["thread-active"].value = 0;
       this.main = false;
-      this.schedule();
+      if (!this.closed) {
+        this.vm["thread-save"]();
+        this.vm["thread-main-state"](1);
+        this.vm["thread-active"].value = 0;
+        this.schedule();
+      }
     }
   }
 }
@@ -368,7 +413,7 @@ function reflectPath(value, path, describe, entry) {
   const names = new Set();
   for (const object of prototypes(value)) {
     for (const name of Object.getOwnPropertyNames(object)) {
-      if (name.length <= 4096 && !/[\uD800-\uDFFF]/u.test(name)) names.add(name);
+      if (name.length <= 4096 && name.isWellFormed()) names.add(name);
       if (names.size >= 4096) return [...names].sort();
     }
   }
@@ -389,7 +434,7 @@ function nodeModule(value) {
   if (value != null && ['object', 'function'].includes(typeof value) && !isProxy(value)) {
     for (const name of Object.keys(value)) {
       if (names.has(name)) continue;
-      if (/[\uD800-\uDFFF]/u.test(name)) throw new TypeError('Invalid JavaScript export name.');
+      if (!name.isWellFormed()) throw new TypeError('Invalid JavaScript export name.');
       if (!esm) Object.defineProperty(namespace, name, {get: () => value[name], enumerable: true});
       names.set(name, metadata);
     }
@@ -422,9 +467,58 @@ function nodeModuleNames(project, names) {
   }
 }
 
+const callJS = Function.prototype.call.bind(Function.prototype.call);
+const applyJS = Reflect.apply, constructJS = Reflect.construct;
+const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
+const fromCodePoint = String.fromCodePoint;
+// The raw development adapter and engines that leave the string imports
+// unresolved use the linear-memory bridge. The packaged helper has no
+// host imports when JS string built-ins are enabled.
+function compileStringModule(bytes) {
+  if (!bytes) return;
+  const module = new WebAssembly.Module(new Uint8Array(bytes), {builtins: ['js-string']});
+  if (!WebAssembly.Module.imports(module).length) return module;
+}
+const stringModule = compileStringModule(import.meta.miriclStringModule);
+function stringReader() {
+  if (!stringModule) return;
+  // Node inlines individual code-unit reads. The bulk entry avoids a
+  // per-character engine call in browsers which do not inline them.
+  const {direct, bulk} = new WebAssembly.Instance(stringModule, {}).exports;
+  return builtin ? direct : bulk;
+}
+const resolvePromise = Promise.resolve.bind(Promise);
+const isTransfer = Function.prototype.call.bind(WebAssembly.Exception.prototype.is);
+
+// Keep the observer outside the host. A forever-pending promise may keep
+// the cell, but after detach it has no path to a VM through the reaction.
+async function observePromise(promise, cell) {
+  try { cell.value = await promise; cell.status = 0; }
+  catch (error) { cell.value = error; cell.status = 1; }
+  for (const wait of cell.waiters) wait.driver.wake(wait.token);
+}
+
+// Only the revocable gate and an opaque key escape into retained listeners.
+function makeListener(gate, key, async) {
+  return function (...args) {
+    const host = gate.target;
+    if (!host || host.owner.closed) {
+      const error = Error('The interpreter was closed.');
+      if (async) return Promise.reject(error);
+      throw error;
+    }
+    const entry = host.listeners.get(key);
+    if (async) return host.enqueue(entry, this, args);
+    return host.enter(entry, this, args);
+  };
+}
+
 // The bridge retains GC references directly. No integer object registry or
 // finalization protocol is needed, including for retained Lisp callbacks.
 class JavaScriptHost {
+  #codePoints = [];
+  #readString = stringReader();
+
   get depth() { return this.vm['javascript-depth'].value; }
   set depth(value) { this.vm['javascript-depth'].value = value; }
 
@@ -434,16 +528,20 @@ class JavaScriptHost {
     this.imports = imports;
     this.modules = modules;
     this.moduleDirectory = moduleDirectory;
-    this.callbacks = new WeakMap();
-    this.bindings = new WeakMap();
     this.weakHashTables = new WeakHashTables(this);
     this.depth = 0;
     this.void = Symbol('void');
     this.null = this.link(4);
     this.undefined = this.link(5);
     this.true = this.link(6);
+    this.vm['javascript-undefined'].value = undefined;
     const bridge = new WebAssembly.Instance(javascriptBridge, {host: {service: this.invoke.bind(this)}});
     this.vm['javascript-services'].set(0, bridge.exports.service);
+    const raw = new WebAssembly.Instance(rawBridge, {host: {service: this.raw.bind(this)}});
+    this.vm['javascript-raw-services'].set(0, raw.exports.service);
+    this.vm['javascript-tests'].set(0, testBridge);
+    const wait = new WebAssembly.Instance(waitBridge, {host: {service: this.wait.bind(this)}});
+    this.vm['javascript-waits'].set(0, wait.exports.service);
   }
 
   link(op, a = null, b = null) { return this.vm['javascript-link'](op, a, b); }
@@ -462,27 +560,62 @@ class JavaScriptHost {
   }
 
   text(value) {
-    const [start, length] = this.vm['javascript-data'](value), view = this.view();
+    const [start, length] = this.vm['javascript-data'](value);
+    if (!length) return '';
+    const view = this.view();
+    // Short strings fit in a single packed block. Pass the words directly.
+    if (length <= 4) {
+      const a = view.getUint32(start, true);
+      if (length === 1) return fromCodePoint(a);
+      const b = view.getUint32(start + 4, true);
+      if (length === 2) return fromCodePoint(a, b);
+      const c = view.getUint32(start + 8, true);
+      if (length === 3) return fromCodePoint(a, b, c);
+      return fromCodePoint(a, b, c, view.getUint32(start + 12, true));
+    }
+    // Fill one bounded argument list per VM. Only the captured intrinsics
+    // consume these numbers, synchronously, before returning to user code.
+    const codes = this.#codePoints;
     let result = '';
     for (let i = 0; i < length;) {
-      const codes = [], end = Math.min(i + 4096, length);
-      for (; i < end; i++) codes.push(view.getUint32(start + i * 4, true));
-      result += String.fromCodePoint(...codes);
+      const count = Math.min(4096, length - i);
+      for (let j = 0; j < count; ++j, ++i) codes[j] = view.getUint32(start + i * 4, true);
+      if (codes.length > count) codes.length = count;
+      result += applyJS(fromCodePoint, undefined, codes);
     }
     return result;
   }
 
-  makeData(op, sign, data) {
-    if (data.length > 0x3fffffff) throw new RangeError('JavaScript conversion is too large.');
-    const start = this.vm['javascript-buffer'](data.length * 4), view = this.view();
-    for (let i = 0; i < data.length; i++) view.setUint32(start + i * 4, data[i], true);
-    return this.vm['javascript-make'](op, sign, data.length, 0);
+  reserveWords(length) {
+    if (length > 0x3fffffff) throw new RangeError('JavaScript conversion is too large.');
+    return this.vm['javascript-buffer'](length * 4);
   }
 
-  makeText(value) {
-    const codes = [];
-    for (const c of value) codes.push(c.codePointAt(0));
-    return this.makeData(2, 0, codes);
+  textViaMemory(value) {
+    // UTF-16 length bounds the scalar count. Write directly into scratch.
+    // Wasm checks the scalars while copying them into the packed string.
+    const start = this.reserveWords(value.length), view = this.view();
+    let length = 0;
+    for (let i = 0; i < value.length;) {
+      const code = codePointAt(value, i);
+      view.setUint32(start + length++ * 4, code, true);
+      i += code > 0xffff ? 2 : 1;
+    }
+    const text = this.vm['javascript-make'](2, 0, length, 0);
+    if (text !== null) return text;
+    return value.search(/[\uD800-\uDFFF]/u);
+  }
+
+  makeText(value, guest = false) {
+    // Both converters return a packed string or the offending UTF-16
+    // index. A TypeError thrown by user JS is a separate condition.
+    const text = this.#readString ? this.#readString(value) : this.textViaMemory(value);
+    if (text === null) throw new RangeError('JavaScript conversion is too large.');
+    if (typeof text !== 'number') return text;
+    const error = new TypeError('JavaScript string contains an unpaired surrogate at index ' + text + '.');
+    if (!guest) throw error;
+    this.vm['javascript-status'].value = 3;
+    return error;
   }
 
   makeInteger(value) {
@@ -490,7 +623,9 @@ class JavaScriptHost {
     let magnitude = value < 0n ? -value : value;
     const digits = [];
     do { digits.push(Number(magnitude & 32767n)); magnitude >>= 15n; } while (magnitude);
-    return this.makeData(3, sign, digits);
+    const start = this.reserveWords(digits.length), view = this.view();
+    for (let i = 0; i < digits.length; i++) view.setUint32(start + i * 4, digits[i], true);
+    return this.vm['javascript-make'](3, sign, digits.length, 0);
   }
 
   integer(value) {
@@ -533,32 +668,105 @@ class JavaScriptHost {
       case 'boolean': return this.bool(value);
       case 'number': return this.number(value);
       case 'bigint': return this.makeInteger(value);
-      case 'string':
-        // A lone UTF-16 surrogate has no corresponding Lisp character.
-        return /[\uD800-\uDFFF]/u.test(value) ? original ?? this.wrap(value) : this.makeText(value);
+      case 'string': return this.makeText(value, true);
       default: return original ?? this.wrap(value);
     }
   }
 
-  // Inspect a wrapper preserved by FROM-JS. Reuse it as the local marker
-  // for opaque intermediate results, avoiding temporary Wasm wrappers.
-  referenceInfo(original) {
-    const value = this.unwrap(original);
-    if (typeof value === 'string') return this.true;
-    if (typeof value !== 'object' || value === null) return null;
-    const temporal = globalThis.Temporal;
-    if (this.fromJS(temporal, original) !== original) return null;
-    const instant = temporal.Instant;
-    if (typeof instant !== 'function') return null;
-    const key = globalThis.Symbol.hasInstance;
-    const test = Reflect.apply(instant[key], instant, [value]);
-    // Only JS false becomes Lisp NIL. A matching prototype can be forged,
-    // so read the epoch through the current realm's getter with VALUE as THIS.
-    if (this.fromJS(test, original) === null) return null;
-    const reflect = globalThis.Reflect, prototype = instant.prototype;
-    const nanos = Reflect.apply(reflect.get, reflect, [prototype, 'epochNanoseconds', value]);
-    const converted = this.fromJS(nanos, original);
-    return typeof nanos === 'bigint' ? converted : null;
+  rawValue(value) {
+    if (value === this.null) return null;
+    if (value === this.undefined) return undefined;
+    if (this.kind(value) === 47) return this.unwrap(value);
+    throw new TypeError('Expected a JS value.');
+  }
+
+  raw(op, count, fn, receiver, x, y, z, depth) {
+    try {
+      if (op === 41) return fn[receiver];
+      if (op === 42) { fn[receiver] = x; return; }
+      if (op === 43) {
+        switch (count) {
+          case 0: return new fn();
+          case 1: return new fn(x);
+          case 2: return new fn(x, y);
+          case 3: return new fn(x, y, z);
+          default: return constructJS(fn, this.list(x, value => this.rawValue(value)));
+        }
+      }
+      let value;
+      switch (count) {
+        case 0: value = callJS(fn, receiver); break;
+        case 1: value = callJS(fn, receiver, x); break;
+        case 2: value = callJS(fn, receiver, x, y); break;
+        case 3: value = callJS(fn, receiver, x, y, z); break;
+        default: value = applyJS(fn, receiver, this.list(x, value => this.rawValue(value)));
+      }
+      return op === 44 ? this.observe(value) : value;
+    } catch (error) { return this.thrown(error, depth); }
+  }
+
+  // Conversion codes are fixed by JS-FFI::%CONVERSION.
+  box(type, value) {
+    const tag = this.kind(value);
+    switch (type) {
+      case 0:
+        if (value === null || value === this.true) return value !== null;
+        break;
+      case 1:
+        if (tag === 3 || tag === 4) return this.toJS(value);
+        if (tag === 1) {
+          const integer = this.toJS(value);
+          if (typeof integer === 'number') return integer;
+          const n = Number(integer);
+          if (Number.isFinite(n) && BigInt(n) === integer) return n;
+        }
+        break;
+      case 2:
+        if (tag === 1) return BigInt(this.toJS(value));
+        break;
+      case 3:
+        if (this.vm['javascript-info'](3, value)) return this.text(value);
+        break;
+    }
+    throw new TypeError('Cannot box this Lisp value.');
+  }
+
+  unbox(type, value) {
+    if (type === 0 && typeof value === 'boolean') return this.bool(value);
+    if (type === 1 && typeof value === 'number') return this.number(value);
+    if (type === 2 && typeof value === 'bigint') return this.makeInteger(value);
+    if (type === 3 && typeof value === 'string') return this.makeText(value, true);
+    throw new TypeError('Incompatible JS value.');
+  }
+
+  observe(value) {
+    const records = this.records ??= new WeakMap();
+    if (records.has(value)) return value;
+    const promise = resolvePromise(value);
+    if (!records.has(promise)) {
+      const cell = {status: 2, waiters: new Set()};
+      records.set(promise, cell);
+      observePromise(promise, cell);
+    }
+    return promise;
+  }
+
+  wait(request, token) {
+    const {cell} = request;
+    if (token === null) {
+      cell.waiters.delete(request);
+      this.waits.delete(request);
+      return;
+    }
+    if (request.token && cell.status !== 2) {
+      this.vm['javascript-status'].value = cell.status;
+      return cell.value;
+    }
+    request.token = token;
+    (this.waits ??= new Set()).add(request);
+    if (cell.status === 2) cell.waiters.add(request);
+    else request.driver.wake(token);
+    this.vm['javascript-status'].value = 2;
   }
 
   list(value, convert = x => this.toJS(x)) {
@@ -567,45 +775,126 @@ class JavaScriptHost {
     return result;
   }
 
-  callback(function_) {
-    let callback = this.callbacks.get(function_);
-    if (callback) return callback;
-    callback = (...args) => {
-      const depth = this.depth;
-      const nested = depth > 0;
-      const parked = !nested && this.owner.threads?.initialized && this.vm['thread-callback-enter']
-        ? this.vm['thread-callback-enter']() : null;
-      this.depth = depth + 1;
-      let result, outputText;
-      try {
-        let arguments_ = null;
-        for (let i = args.length - 1; i >= 0; i--) arguments_ = this.link(2, this.wrap(args[i]), arguments_);
-        result = this.toJS(this.link(3, function_, arguments_));
-        if (!nested && this.owner.onOutput) {
-          const output = this.link(8);
-          if (output !== null) outputText = this.text(output);
-        }
-      } catch (cause) {
-        if (nested) throw cause;
-        throw this.owner.failure(cause);
-      } finally {
-        this.depth = depth;
-        if (parked !== null) this.vm['thread-enter'](parked);
-      }
-      if (outputText) this.owner.onOutput(outputText);
-      return result;
-    };
-    this.callbacks.set(function_, callback);
-    return callback;
+  callback(fn, passThis = false, flags = 0) {
+    this.callbacks ??= new WeakMap();
+    let modes = this.callbacks.get(fn);
+    if (!modes) this.callbacks.set(fn, modes = []);
+    const mode = (flags << 1) | Number(passThis);
+    if (!modes[mode]) {
+      const key = {};
+      (this.listeners ??= new WeakMap()).set(key, {fn, passThis, raw: flags & 2, immediate: flags & 4});
+      modes[mode] = makeListener(this.gate ??= {target: this}, key, flags & 1);
+    }
+    return modes[mode];
   }
 
-  // Keep the receiver-aware wrapper stable for listener removal. The
-  // ordinary callback still handles nesting, exceptions and conversions.
-  withReceiver(callback) {
-    this.methods ??= new WeakMap();
-    if (!this.methods.has(callback))
-      this.methods.set(callback, function (...args) { return callback(this, ...args); });
-    return this.methods.get(callback);
+  enter(entry, receiver, args, job) {
+    const depth = this.depth;
+    // An external microtask can run between JSPI returning and the driver
+    // collecting the result. Preserve that segment's actual state too.
+    if (!depth && this.owner.threads?.running) this.vm['thread-save']();
+    const parked = !depth && this.owner.threads?.initialized ? this.vm['thread-callback-enter']() : null;
+    this.depth = depth + 1;
+    let result, outputText;
+    try {
+      let list = null;
+      for (let i = args.length - 1; i >= 0; i--) list = this.link(2, this.wrap(args[i]), list);
+      if (entry.passThis) list = this.link(2, this.wrap(receiver), list);
+      if (job) return this.link(entry.immediate ? 10 : 9, this.link(2, entry.fn, list), this.wrap(job));
+      const value = this.link(3, entry.fn, list);
+      result = entry.raw ? this.rawValue(value) : this.toJS(value);
+      if (!depth && this.owner.onOutput) {
+        const output = this.link(8);
+        if (output !== null) outputText = this.text(output);
+      }
+    } catch (cause) {
+      if (depth) throw cause;
+      throw this.owner.failure(cause);
+    } finally {
+      this.depth = depth;
+      if (parked !== null) {
+        this.vm['thread-enter'](parked);
+        // An external event listener can signal a Lisp semaphore while
+        // every thread is parked. There may be no timer to run the pump.
+        if (!job && this.owner.threads.waiting.size) this.owner.threads.schedule();
+      }
+    }
+    if (outputText) this.owner.onOutput(outputText);
+    return result;
+  }
+
+  enqueue(entry, receiver, args) {
+    return new Promise((resolve, reject) => {
+      if (!this.owner.threads) throw Error('Async callbacks require JSPI.');
+      const job = {resolve, reject, raw: entry.raw};
+      (this.jobs ??= new Set()).add(job);
+      if (entry.immediate) {
+        const driver = this.owner.threads, outer = driver.prefixJob;
+        driver.prefixJob = job;
+        try {
+          this.initialize();
+          this.enter(entry, receiver, args, job);
+        } catch (error) { this.jobs.delete(job); reject(error); }
+        finally { driver.prefixJob = outer; }
+        return;
+      }
+      (this.queue ??= []).push({entry, receiver, args, job});
+      this.owner.threads.schedule();
+    });
+  }
+
+  initialize() {
+    if (!this.owner.threads.initialized) {
+      this.vm['thread-save']();
+      this.vm['thread-main-state'](1);
+      this.owner.threads.initialized = true;
+    }
+  }
+
+  dispatch() {
+    if (!this.queue?.length) return;
+    this.initialize();
+    const queue = this.queue;
+    this.queue = undefined;
+    for (const {entry, receiver, args, job} of queue) {
+      if (this.owner.closed) return;
+      try { this.enter(entry, receiver, args, job); }
+      catch (error) { this.jobs.delete(job); job.reject(error); }
+    }
+  }
+
+  complete(job, result, failure) {
+    if (!this.jobs?.has(job)) return null;
+    let value;
+    try {
+      value = failure === 2 ? Error(this.text(result))
+        : job.raw || failure ? this.rawValue(result) : this.toJS(result);
+    } catch (error) { failure = 1; value = error; }
+    (this.completions ??= new Map()).set(this.vm['thread-current-id'](), {job, failure, value});
+    return null;
+  }
+
+  retired(id) {
+    // Promise resolution can synchronously invoke a then getter. Restore
+    // the main context and retire the callback thread before handing off.
+    const completion = this.completions?.get(id);
+    if (!completion) return;
+    this.completions.delete(id);
+    const {job, failure, value} = completion;
+    if (this.jobs.delete(job)) (failure ? job.reject : job.resolve)(value);
+  }
+
+  get busy() { return !!(this.waits?.size || this.jobs?.size); }
+
+  close() {
+    if (this.gate) this.gate.target = null;
+    if (this.waits) for (const request of this.waits) this.wait(request, null);
+    if (this.jobs) {
+      for (const job of this.jobs) job.reject(Error('The interpreter was closed.'));
+      this.jobs.clear();
+      this.completions?.clear();
+    }
+    this.queue = undefined;
   }
 
   subclass(base, pairs) {
@@ -675,7 +964,7 @@ class JavaScriptHost {
       if (error instanceof WebAssembly.Exception || error instanceof WebAssembly.RuntimeError) throw error;
       return this.makeText(error?.code === 'ERR_REQUIRE_ASYNC_MODULE'
         ? 'This module needs top-level await. Preload it with import() or --prepare-deps.'
-        : String(error?.message ?? error));
+        : String(error?.message ?? error).toWellFormed());
     }
     this.modules ??= new Map();
     this.modules.set(name, entry);
@@ -723,25 +1012,26 @@ class JavaScriptHost {
   }
 
   importCall(descriptor, arguments_, scope) {
-    let binding = this.bindings.get(descriptor);
+    const cache = this.bindings ??= new WeakMap();
+    let binding = cache.get(descriptor);
     if (!binding) {
       const [namespace, name, parameters, result] = this.list(descriptor, x => x);
-      const moduleName = this.text(namespace), memberName = this.text(name);
-      const entry = this.moduleEntry(moduleName, scope === null ? null : this.text(scope));
-      if (typeof entry === 'string') throw new TypeError(entry);
-      if (!entry && scope !== null && this.modules?.has(moduleName))
-        throw new TypeError('Missing JavaScript module ' + moduleName + ' for system ' + this.text(scope));
-      const receiver = entry ? entry.namespace
-        : Object.hasOwn(this.imports, moduleName) ? this.imports[moduleName]
-        : moduleName === '' ? globalThis : globalThis[moduleName];
-      const function_ = entry && !(entry.exports.has(memberName) && Object.hasOwn(receiver, memberName))
-        ? undefined : receiver?.[memberName];
-      if (typeof function_ !== 'function') throw new TypeError(`Missing JavaScript import ${moduleName}.${memberName}.`);
       const symbolName = x => this.text(this.link(7, x));
-      binding = {receiver, function_, parameters: this.list(parameters, symbolName), result: symbolName(result)};
-      // A prepared module can replace a live binding between two calls.
-      if (!entry) this.bindings.set(descriptor, binding);
+      binding = {module: this.text(namespace), name: this.text(name),
+        parameters: this.list(parameters, symbolName), result: symbolName(result)};
+      cache.set(descriptor, binding);
     }
+    const {module, name} = binding;
+    let receiver;
+    if (scope === this.true) {
+      if (Object.hasOwn(this.imports, module)) receiver = this.imports[module];
+    } else {
+      const entry = this.moduleEntry(module, scope === null ? null : this.text(scope));
+      if (typeof entry === 'string') throw new TypeError(entry);
+      if (entry?.exports.has(name)) receiver = entry.namespace;
+    }
+    const fn = receiver != null && Object.hasOwn(receiver, name) ? receiver[name] : undefined;
+    if (typeof fn !== 'function') throw new TypeError('Missing JavaScript import ' + module + '.' + name);
     const args = this.list(arguments_, x => x);
     if (args.length !== binding.parameters.length) throw new TypeError('Wrong JavaScript import arity.');
     for (let i = 0; i < args.length; i++) {
@@ -749,7 +1039,8 @@ class JavaScriptHost {
       const numeric = ['NUMBER', 'F32', 'F64'].includes(type) && [1, 2, 3, 4].includes(this.kind(args[i]));
       args[i] = this.check(type, numeric ? this.vm['javascript-info'](1, args[i]) : this.toJS(args[i]));
     }
-    const value = Reflect.apply(binding.function_, binding.receiver, args);
+    const value = applyJS(fn, receiver, args);
+    if (binding.result === 'PROMISE') return this.wrap(this.observe(value));
     if (binding.result === 'VOID') return this.void;
     const checked = this.check(binding.result, value);
     if (binding.result === 'VALUE') return this.wrap(checked);
@@ -766,14 +1057,18 @@ class JavaScriptHost {
       if (value !== this.void) return value;
       this.vm['javascript-status'].value = 2;
       return null;
-    } catch (cause) {
-      // Wasm restores depth on normal return. A transfer bypasses that code.
-      try {
-        if (cause instanceof WebAssembly.Exception || cause instanceof WebAssembly.RuntimeError) throw cause;
-        this.vm['javascript-status'].value = 1;
-        return cause;
-      } finally { this.depth = depth; }
-    }
+    } catch (cause) { return this.thrown(cause, depth); }
+  }
+
+  thrown(cause, depth) {
+    this.depth = depth;
+    // Test only the VM's actual exception tag. A thrown JS proxy, even
+    // a revoked one, must never be inspected via instanceof or toString.
+    let transfer = false;
+    try { transfer = isTransfer(cause, this.vm['native-transfer']); } catch {}
+    if (transfer) throw cause;
+    this.vm['javascript-status'].value = 1;
+    return cause;
   }
 
   service(op, a, b, c) {
@@ -784,20 +1079,16 @@ class JavaScriptHost {
         if (!Reflect.set(this.toJS(a), this.toJS(b), this.toJS(c))) throw new TypeError('JavaScript property is not writable.');
         return c;
       }
-      case 5: return this.wrap(Reflect.apply(this.toJS(a), this.toJS(b), this.list(c)));
-      case 6: {
-        const receiver = this.toJS(a);
-        return this.wrap(Reflect.apply(receiver[this.toJS(b)], receiver, this.list(c)));
+      case 5: case 39: {
+        const result = applyJS(this.toJS(a), this.toJS(b), this.list(c));
+        return this.wrap(op === 39 ? this.observe(result) : result);
       }
       case 7: return this.wrap(Reflect.construct(this.toJS(a), this.list(c)));
       case 8: return this.kind(a) === 47 ? a : this.wrap(this.toJS(a));
       case 9: return this.fromJS(this.unwrap(a), a);
       case 10: return this.makeText(typeof this.toJS(a));
       case 11: return this.bool(this.toJS(a) === this.toJS(b));
-      case 12: {
-        const callback = this.callback(a);
-        return this.wrap(b === null ? callback : this.withReceiver(callback));
-      }
+      case 12: return this.wrap(this.callback(a, b !== null, c ?? 0));
       case 13: return this.wrap(this.list(a));
       case 14: return this.importCall(a, b, c);
       case 15: return this.weakHashTables.create(a, b);
@@ -826,7 +1117,13 @@ class JavaScriptHost {
         });
         return a;
       }
-      case 36: return this.referenceInfo(a);
+      case 38: {
+        const promise = this.observe(a);
+        return {driver: this.owner.threads, cell: this.records.get(promise)};
+      }
+      case 45: return this.wrap(this.box(a, b));
+      case 46: return this.unbox(a, b);
+      case 51: return this.complete(this.unwrap(a), b, c);
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }
   }
@@ -2629,7 +2926,7 @@ function bindNativeLocations(owner, imports) {
       return null;
     } catch (error) {
       if (error instanceof WebAssembly.Exception) throw error;
-      return owner.javascript.makeText(String(error.message).slice(0, 256));
+      return owner.javascript.makeText(String(error.message).slice(0, 256).toWellFormed());
     }
   }}}).exports.service);
 }
@@ -4142,7 +4439,7 @@ export class Miricl {
           // Translate rejected serialized metadata into an ordinary guest
           // condition, so HANDLER-CASE and subsequent loads keep working.
           if (this.javascript)
-            return this.vm['native-module-error'](this.javascript.makeText(String(error.message).slice(0, 1024)));
+            return this.vm['native-module-error'](this.javascript.makeText(String(error.message).slice(0, 1024).toWellFormed()));
           throw error;
         } finally {
           this.vm['javascript-depth'].value = depth;
@@ -4159,7 +4456,7 @@ export class Miricl {
     if (this.vm['javascript-services'])
       this.javascript = new JavaScriptHost(this, {...imports, ...debuggerImports, miriclCore: {
         saveImage: filename => {
-          try { (this.writeImage ?? this.mountFile).call(this, filename, this.saveImage()); return ''; }
+          try { (this.writeImage ?? this.mountFile).call(this, filename, this.saveImage(guestSave)); return ''; }
           catch (error) {return error.message;}
         },
       }}, moduleRegistry, moduleDirectory);
@@ -4227,14 +4524,22 @@ export class Miricl {
     } catch (error) { filesystem?.close(); throw error; }
   }
 
-  saveImage() {
+  saveImage(origin) {
+    if (this.closed) throw Error('The interpreter has been closed.');
     if (!this.imageBase) throw new Error('Saving a Miricl image requires the original Wasm bytes.');
+    if (origin === guestSave ? this.javascript.depth !== 1 :
+      this.threads?.main || this.activeStart !== null || this.javascript?.depth)
+      throw Error('Saving a Miricl image requires an idle main thread.');
+    if (this.javascript?.busy || this.threads?.waiting.size ||
+        (this.threads && [...this.threads.providers].some(provider => provider.requests.size)))
+      throw Error('Cannot save a Miricl image with waiting threads or queued callbacks.');
     if (!this.vm['core-checkpoint-safe']())
       throw new Error('Saving a Miricl image requires a single Lisp thread and no live sockets.');
     return captureCore(this.vm, this.imageBase, this.javascript?.weakHashTables, this.#nameRecords, this.#coldSize);
   }
 
   prepareInput(source, {source: name, revision, line = 1, column = 1, start = 0, eof = false}) {
+    if (typeof source !== 'string') throw new TypeError('Expected source text.');
     const bridge = this.javascript;
     const valid = (value, min) => Number.isSafeInteger(value) && value >= min && value <= 0x3fffffff;
     if (!valid(line, 1) || !valid(column, 1) || !valid(start, 0) ||
@@ -4242,14 +4547,29 @@ export class Miricl {
         (revision != null && (typeof revision === "string"
           ? revision.length > 256 || [...revision].length > 128 : !valid(revision, 0))))
       throw new TypeError("Invalid source name, revision or starting position.");
-    this.vm["diagnostic-request"](name == null ? null : bridge.makeText(name),
-      revision == null ? null : typeof revision === "string" ? bridge.makeText(revision) : bridge.makeInteger(BigInt(revision)),
-      start, line, column, eof ? 1 : 0);
-    const bytes = this.encoder.encode(source), extra = bytes.length - this.vm.memory.buffer.byteLength;
-    if (extra > 0) this.vm.memory.grow(Math.ceil(extra / 65536));
-    new Uint8Array(this.vm.memory.buffer).set(bytes);
+    // Convert metadata before using scratch for source. Publish the
+    // request only after the entire input has passed validation.
+    const label = name == null ? null : bridge.makeText(name);
+    const version = revision == null ? null : typeof revision === 'string'
+      ? bridge.makeText(revision) : bridge.makeInteger(BigInt(revision));
+    const memory = this.vm.memory;
+    let {read, written} = this.encoder.encodeInto(source, new Uint8Array(memory.buffer));
+    // Replacing an unpaired surrogate writes three bytes for one JS unit.
+    // No character contributes a negative difference. A partial write
+    // says nothing about the unread suffix, so check the original then too.
+    if ((read !== source.length || written - read >= 2) && !source.isWellFormed())
+      throw new TypeError('Expected source text without unpaired surrogates.');
+    if (read < source.length) {
+      // READ counts UTF-16 units and stops before a partial character.
+      // Size the remaining bytes exactly and refresh the view after growth.
+      const tail = this.encoder.encode(source.slice(read));
+      memory.grow(Math.ceil((written + tail.length - memory.buffer.byteLength) / 65536));
+      new Uint8Array(memory.buffer, written, tail.length).set(tail);
+      written += tail.length;
+    }
+    this.vm['diagnostic-request'](label, version, start, line, column, eof ? 1 : 0);
     this.vm.error.value = 0;
-    return bytes.length;
+    return written;
   }
 
   diagnostic(warnings = false) {
@@ -4490,11 +4810,18 @@ export class Miricl {
   }
 
   close() {
-    for (const entry of this.debugSessions.values()) entry.pending?.reject(new Error('The interpreter was closed.'));
-    this.debugSessions.clear();
-    this.dev?.close();
-    this.downloads?.close();
-    this.threads?.close();
+    if (this.closed) return;
+    this.closed = true;
+    const dispose = () => {
+      this.javascript?.close();
+      this.threads?.close();
+      for (const entry of this.debugSessions.values()) entry.pending?.reject(new Error('The interpreter was closed.'));
+      this.debugSessions.clear();
+      this.dev?.close();
+    };
+    // Let synchronous JS and Wasm frames return before removing services.
+    if (this.javascript?.depth || this.activeStart !== null) queueMicrotask(dispose);
+    else dispose();
   }
 
   evaluateAsync(source, options) {
@@ -4502,6 +4829,7 @@ export class Miricl {
   }
 
   evaluate(source, options = {}, restart = false) {
+    if (this.closed) throw Error('The interpreter has been closed.');
     if (this.javascript?.depth > 0) throw new Error("Use a Lisp callback to reenter an active interpreter.");
     if (this.threads?.main) throw new Error("An asynchronous evaluation is already running.");
     if (this.threads?.initialized) this.vm["thread-enter"](0);

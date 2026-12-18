@@ -1,11 +1,18 @@
 ;; Run the same bridge checks in Node, a browser page and a dedicated worker.
-(js:define-import module-reading ("clock" "reading") () :i32)
+(js:define-import module-reading ("clock" "reading") () :i32 :system nil)
 (js:define-import host-answer ("app" "answer") () :i32)
+(js:define-import absent-host ("clock" "reading") () :i32)
+(js:define-import absent-module ("app" "answer") () :i32 :module t)
+(js:define-import absent-global ("Math" "ceil") (:number) :i32)
 
 (defun check-module-registry ()
   (assert (equal (js:modules) '("clock" "host" "watch")))
   (assert (js:strict-equal (js:require-module "host") (js:module "host")))
   (assert (js:strict-equal (js:require-module "clock") (js:module "clock")))
+  ;; A failed lookup must not try the other namespace or globalThis.
+  (assert (handler-case (progn (absent-host) nil) (js:javascript-error () t)))
+  (assert (handler-case (progn (absent-module) nil) (js:javascript-error () t)))
+  (assert (handler-case (progn (absent-global 1) nil) (js:javascript-error () t)))
   (assert (js:strict-equal (js:module-export "clock" "reads") 0))
   (assert (equal (js:exports "host") '("Use" "danger" "use")))
   (assert (null (js:describe-export "host" "USE")))

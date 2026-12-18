@@ -2,29 +2,51 @@ import {loadMiricl} from './miricl-loader.mjs';
 const status = document.getElementById('status');
 const launchButton = document.getElementById('launch');
 const container = document.getElementById('lem-desktop');
+let firstFrame;
 const fail = error => {
+  firstFrame?.reject(error);
   globalThis.lemReady = false;
   console.error(error);
   status.textContent = error.message ?? String(error);
   status.className = 'error';
   globalThis.lemFailure = {message: status.textContent, backtrace: error.backtrace};
 };
-new MutationObserver(() => {
+function updateState() {
   const state = container.dataset.lemState;
   if (state === 'failed') fail(new Error('LEM frontend failed; inspect the reported Lisp condition.'));
   if (state === 'stopped') {globalThis.lemReady = false; status.textContent = 'Stopped';}
   if (state === 'closing') {globalThis.lemReady = false; status.textContent = 'Stopping LEM…';}
+  if (state === 'closing' || state === 'stopping' || state === 'stopped')
+    firstFrame?.reject(new Error('LEM stopped before rendering its first frame.'));
   if (state === 'starting') {
     globalThis.lemReady = false;
     globalThis.lemFailure = undefined;
     status.textContent = 'Starting LEM…';
   }
   if (state === 'ready') {
+    firstFrame?.resolve();
     globalThis.lemReady = true;
     status.textContent = 'Ready — physical keyboard input';
     status.className = '';
   }
-}).observe(container, {attributes: true, attributeFilter: ['data-lem-state']});
+}
+new MutationObserver(updateState).observe(container, {attributes: true, attributeFilter: ['data-lem-state']});
+
+async function waitForFirstFrame() {
+  if (globalThis.lemFailure) throw new Error(globalThis.lemFailure.message);
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      firstFrame = {resolve, reject};
+      timer = setTimeout(() => reject(new Error('LEM did not render its first frame.')), 30000);
+      // The editor can render before the startup evaluation returns.
+      updateState();
+    });
+  } finally {
+    clearTimeout(timer);
+    firstFrame = undefined;
+  }
+}
 document.getElementById('restart').addEventListener('click', () => location.reload());
 try {
   const response = await fetch('./miricl-lem.wasm.gz');
@@ -37,19 +59,11 @@ try {
   app.evaluate('(setq miricl-compiler:*compile-evaluations* nil) (values)');
   const launch = async () => {
     launchButton.disabled = true;
+    globalThis.lemFailure = undefined;
     try {
       await app.evaluateAsync('(lem-browser:start-editor) (values)', {eof: true});
-      const deadline = performance.now() + 30000;
-      while (container.dataset.lemState !== 'ready') {
-        if (globalThis.lemFailure) throw new Error(globalThis.lemFailure.message);
-        if (container.dataset.lemState === 'failed') throw new Error('LEM startup failed; inspect the Lisp diagnostic.');
-        if (performance.now() > deadline) throw new Error('LEM did not render its first frame.');
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      status.textContent = 'Ready — physical keyboard input';
-      status.className = '';
-      globalThis.lemReady = true;
-    } catch (error) {fail(error);}
+      await waitForFirstFrame();
+    } catch (error) {if (!globalThis.lemFailure) fail(error);}
     finally {launchButton.disabled = false;}
   };
   launchButton.addEventListener('click', launch);

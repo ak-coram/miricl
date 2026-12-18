@@ -67,7 +67,7 @@
     (local.get $function) (ref.null eq) (ref.null eq)
     (i32.const 0) ,(thread-context-constructor t) (i32.const 0) (i32.const 0)
     (i32.const 0) (ref.null eq) (ref.null eq) (f64.const -1) (i32.const 0)
-    (i32.const 0) (i32.const 0)))
+    (i32.const 0) (i32.const 0) (ref.null eq)))
   #@(global.set $threads (call $cons (local.get $thread) (global.get $threads)))
   #@(local.get $thread))
 
@@ -173,12 +173,17 @@
   #@(global.set $javascript-depth (i32.const 1))
   #@(local.get $id))
 
-(define-runtime-function $thread-switch () ()
+(define-runtime-function $thread-check-switch () ()
   (wat-fail-when #@(i32.or (i32.eqz (global.get $thread-active))
     (ref.is_null (table.get $thread-services (i32.const 0)))) :unsupported)
-  (wat-fail-when #@(global.get $javascript-depth) :unsupported)
+  (wat-fail-when #@(global.get $javascript-depth) :unsupported))
+
+(define-runtime-function $thread-switch () ()
+  #@(call $thread-check-switch)
   #@(call $thread-save)
-  #@(call_indirect $thread-services (type $thread-service-type) (i32.const 0)))
+  #@(global.set $suspended-threads (i32.add (global.get $suspended-threads) (i32.const 1)))
+  #@(call_indirect $thread-services (type $thread-service-type) (i32.const 0))
+  #@(global.set $suspended-threads (i32.sub (global.get $suspended-threads) (i32.const 1))))
 
 (define-runtime-function $thread-checkpoint () ()
   (miricl-cross::thread-checkpoint-wat))
@@ -302,6 +307,35 @@
   #@(call $restore-values (local.get $secondary) (local.get $tertiary)
     (local.get $values) (local.get $count)))
 
+;; Every check-and-park gets a fresh identity, including retries after a
+;; returning interrupt. A delayed host notification carries only this token.
+(define-runtime-function $thread-arm () (externref)
+  (:locals ($token :nullable-object))
+  #@(local.set $token (array.new_default $digits (i32.const 0)))
+  #@(struct.set $green-thread $park (call $thread-current) (local.get $token))
+  #@(extern.convert_any (local.get $token)))
+
+(define-runtime-function $thread-disarm () ()
+  #@(struct.set $green-thread $park (call $thread-current) (ref.null eq)))
+
+(define-runtime-function $thread-notify (($thread (ref $green-thread)) ($token :nullable-object)) ()
+  #@(if (i32.and (i32.eq (struct.get $green-thread $state (local.get $thread)) (i32.const 1))
+          (i32.and (ref.eq (local.get $token) (struct.get $green-thread $park (local.get $thread)))
+                   (i32.eqz (ref.is_null (local.get $token)))))
+    (then (struct.set $green-thread $state (local.get $thread) (i32.const 0)))))
+
+(define-runtime-function $thread-wake (($token externref)) ()
+  (:export-raw "thread-wake")
+  (:locals ($scan :nullable-object) ($identity :nullable-object))
+  ;; Check this instance's live threads. Neither numeric ID reuse nor
+  ;; another instance sharing the same WasmGC types grants wake authority.
+  #@(if (i32.eqz (ref.test (ref $digits) (any.convert_extern (local.get $token)))) (then (return)))
+  #@(local.set $identity (ref.cast (ref $digits) (any.convert_extern (local.get $token))))
+  #@(local.set $scan (global.get $threads))
+  (wat-list-loop ($scan)
+    #@(call $thread-notify (ref.cast (ref $green-thread) (call $car (local.get $scan)))
+                           (local.get $identity))))
+
 (define-runtime-function $thread-park (($milliseconds f64)) ()
   (:locals ($thread (ref $green-thread)) ($mask i32))
   #@(local.set $thread (call $thread-current))
@@ -311,6 +345,7 @@
       (else (f64.add (call $host-service (i32.const 1) (f64.const 0)) (local.get $milliseconds)))))
   #@(call $thread-switch)
   ;; A pending interrupt can park this same thread in a different wait.
+  #@(call $thread-disarm)
   #@(struct.set $green-thread $waiting-loopback (local.get $thread) (i32.const 0))
   ;; Internal critical sections allow delivery after a wait, before rechecking
   ;; its predicate. Explicit WITHOUT-INTERRUPTS scopes continue to defer it.
@@ -431,7 +466,8 @@
     :cleanup #@(global.set $thread-mask (local.get $mask))))
 
 (define-runtime-function $thread-operation (($operation i32) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
-  (:locals ($thread (ref $green-thread)) ($old i32) ($scan :nullable-object) ($result :nullable-object))
+  (:locals ($thread (ref $green-thread)) ($old i32) ($scan :nullable-object) ($result :nullable-object)
+           ($milliseconds f64))
   #@(if (i32.eq (local.get $operation) (i32.const 0)) (then (return (call $thread-current))))
   #@(if (i32.eq (local.get $operation) (i32.const 16))
     (then (struct.set $green-thread $started (call $thread-current) (i32.const 1))
@@ -443,8 +479,11 @@
   #@(if (i32.eq (local.get $operation) (i32.const 4))
     (then (call $thread-switch) (return (ref.null eq))))
   #@(if (i32.eq (local.get $operation) (i32.const 5))
-    (then (call $thread-park (if (result f64) (ref.is_null (local.get $a)) (then (f64.const -1))
+    (then (local.set $milliseconds (if (result f64) (ref.is_null (local.get $a)) (then (f64.const -1))
       (else (f64.mul (call $coerce-float (ref.as_non_null (local.get $a)) (i32.const 4)) (f64.const 1000)))))
+      (call $thread-check-switch)
+      (struct.set $green-thread $park (call $thread-current) (local.get $b))
+      (call $thread-park (local.get $milliseconds))
       (return (ref.null eq))))
   #@(if (i32.eq (local.get $operation) (i32.const 13))
     (then (local.set $old (global.get $thread-mask))
@@ -473,9 +512,7 @@
   #@(if (i32.eq (local.get $operation) (i32.const 3))
     (then (return (struct.get $green-thread $public (local.get $thread)))))
   #@(if (i32.eq (local.get $operation) (i32.const 6))
-    (then (if (i32.eq (struct.get $green-thread $state (local.get $thread)) (i32.const 1))
-      (then (struct.set $green-thread $state (local.get $thread) (i32.const 0))))
-      (return (ref.null eq))))
+    (then (call $thread-notify (local.get $thread) (local.get $b)) (return (ref.null eq))))
   #@(if (i32.eq (local.get $operation) (i32.const 7))
     (then (return (call $bool (i32.lt_u (struct.get $green-thread $state (local.get $thread)) (i32.const 2))))))
   #@(if (i32.eq (local.get $operation) (i32.const 8))
@@ -513,7 +550,9 @@
     (field $state (mut i32)) (field $context (mut (ref null $thread-context)))
     (field $memory-offset (mut i32)) (field $capacity (mut i32)) (field $memory-bytes (mut i32))
     (field $public (mut (ref null eq))) (field $interrupts (mut (ref null eq))) (field $deadline (mut f64)) (field $started (mut i32))
-    (field $waiting-loopback (mut i32)) (field $waiting-events (mut i32)))))
+    (field $waiting-loopback (mut i32)) (field $waiting-events (mut i32))
+    (field $park (mut (ref null eq))))))
+  #@(global $suspended-threads (mut i32) (i32.const 0))
   #@(type $thread-scratch-block (struct (field $offset i32) (field $capacity i32)
     (field $next (mut (ref null $thread-scratch-block)))))
   #@(global $thread-free-blocks (mut (ref null $thread-scratch-block)) (ref.null $thread-scratch-block))
@@ -541,9 +580,9 @@
   #@(global $thread-pending (mut (ref null eq)) (ref.null eq))
   #@(global $thread-slice-deadline (mut f64) (f64.const 0))
   ($thread-find) ($thread-create) ($thread-current) ($thread-free-scratch) ($thread-allocate-scratch) ($thread-save) ($thread-enter) ($thread-callback-enter)
-  ($thread-switch) ($thread-checkpoint) ($thread-checkpoint-service)
+  ($thread-check-switch) ($thread-switch) ($thread-checkpoint) ($thread-checkpoint-service)
   ($poll-epoch-advance) ($native-poll-token) ($poll-epoch-token)
   ($thread-work-range-error) ($native-work-limit) ($native-work-complete) ($native-loop-limit)
-  ($thread-park) ($thread-next) ($thread-delay)
+  ($thread-arm) ($thread-disarm) ($thread-notify) ($thread-wake) ($thread-park) ($thread-next) ($thread-delay)
   ($thread-run) ($thread-failed) ($thread-id) ($thread-main-state) ($thread-retire)
   ($thread-interrupt-scope) ($thread-operation))

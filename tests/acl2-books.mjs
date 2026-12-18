@@ -78,5 +78,18 @@ try {
   assert.equal(downloads, 1);
   assert.ok((await vm.readFile('/acl2/books/math/answer.wasm')).length > 8);
   assert.equal(result.quit, false);
+  books.close();
+
+  const started = Promise.withResolvers();
+  globalThis.fetch = (_, {signal}) => new Promise((resolve, reject) => {
+    started.resolve(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+  });
+  new Acl2Books(vm, books.archiveURL);
+  const pending = vm.evaluateAsync('(probe-file "/acl2/books/other.lisp")');
+  const signal = await Promise.race([started.promise, pending.then(() => assert.fail('Missing book request'))]);
+  vm.close();
+  await assert.rejects(pending, /closed/iu);
+  assert.ok(signal.aborted, 'VM disposal must cancel the shared books download.');
 } finally {books.close(); vm.close(); globalThis.fetch = originalFetch;}
 console.log(`ACL2 books: ${manifest.books.length} math roots, source-only archive, 2 MB limit and transitive exclusions; lazy download, real Lisp file access, on-demand compilation and writable overlay pass.`);

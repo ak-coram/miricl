@@ -753,6 +753,14 @@ independently enter service. Service preserves ambient values, delivers
 queued work in order and checks a monotonic deadline at exhaustion. The
 nominal 4 ms slice uses host suspension and thread switching.
 
+File I/O, JavaScript waits and Lisp synchronization identify each park
+with a fresh object. The driver queues host notifications. Wasm checks
+the identity against the current park of a live thread before waking it.
+Resume clears that identity before delivering interrupts, so an outer
+completion cannot release a nested wait. A returning handler leads to a
+fresh readiness check. Snapshot admission checks suspended continuations,
+including the main thread alone, pending callbacks and outstanding I/O.
+
 Generated modules query a bounded allowance and report completed units
 through checked imports. A query reserves nothing. Work must fit between
 required observations. After service, workers resume from committed logical
@@ -1775,12 +1783,66 @@ park the requesting Lisp thread through the asynchronous file service.
 Images retain code and Lisp data. Host-provided namespaces and Node's
 module cache remain external to the saved graph.
 
-The synchronous JavaScript bridge returns one reference. A separate
-status distinguishes a void result or an exception from one Lisp
-value, including NIL. The host publishes the status after nested
-callbacks finish. Wasm consumes it before Lisp can run again. Wasm
-restores the previous call depth on return and the host restores it
-when a transfer unwinds past the call.
+The =js-ffi= primitives take opaque JS values or the portable null and
+undefined symbols. Wasm validates and unwraps operands before calling
+the typed host services. The four-slot native entry passes a function,
+receiver and up to two arguments, or a constructor and up to three
+arguments, directly. Larger calls use the checked list convention.
+Type and equality tests use a scalar service. The =js= layer adds
+conversion and method syntax. Its method macro reads the function before
+evaluating arguments and retains the original receiver. Typed imports
+cache conversion descriptors and resolve live bindings in the selected
+host or module namespace. Global property access is explicit.
+
+Wrapped JS strings pass through unchanged. For conversion to Lisp the
+embedded adapter uses Wasm JS string built-ins and the runtime's packed
+vector types. Node reads UTF-16 units directly. Browsers copy them in
+bulk into a private WasmGC array, reused for short strings within a VM.
+The reader checks four units at a time until a block needs surrogate
+decoding. It combines pairs into scalars and trims the backing array if
+the result needs fewer blocks. Only complete, independently mutable
+strings reach Lisp.
+
+The source adapter and engines without the built-ins use linear memory
+for scratch space. Wasm validates the incoming scalars while copying
+them into packed blocks. Both paths report the first unpaired surrogate's
+UTF-16 offset in the underlying JS =TypeError=. For outbound strings of
+up to four characters, the adapter passes scalars directly to
+=String.fromCodePoint=. Longer strings reuse a bounded argument array
+private to the VM.
+
+The source reader takes UTF-8. The adapter uses =encodeInto= to fill
+linear memory directly. Replacing an unpaired surrogate adds two
+bytes relative to the JS unit count. A complete write with a smaller
+difference proves the input was well-formed. Otherwise the adapter
+checks the original string with =isWellFormed()= before publishing
+the request. When memory fills, the encoder stops at a character
+boundary. The adapter encodes the suffix and grows memory to fit.
+
+The synchronous bridge returns one reference. A separate status
+distinguishes a void result, a JS exception and a decoding error. The host
+publishes status after nested callbacks finish. Wasm consumes it before
+Lisp can run again. Wasm restores the previous call depth on return and
+the host restores it when a transfer unwinds past the call.
+
+=start= observes a normalized promise before returning it to Lisp.
+Each VM weakly associates promises with outcomes. An =await= caller
+subscribes until completion or unwind and parks through JSPI even for
+a settled outcome. The observer publishes the original value or reason
+and queues wakes. Only the waiting thread returns a wrapper or signals
+a Lisp condition. Synchronous callbacks cannot suspend. Async callbacks
+enter as new green threads and hand off results after retirement. For
+miriclj's =^:async= functions an immediate entry starts a nested JSPI
+stack. It saves the caller's live state separately from any parked
+context and restores both when the child first suspends or exits.
+
+The JS engine can keep a suspended Wasm stack and its VM alive while a
+promise is pending. On =vm.close()= the scheduler rejects the internal
+promise for each parked thread. This releases the stack even if the
+external operation never finishes. Closing also revokes listeners,
+detaches subscriptions and rejects pending host requests. Lisp cleanup
+forms run on ordinary interruption and error unwinding. Applications
+that need them must stop and join their threads before closing the VM.
 
 The external Node launcher includes terminal support. The WASI terminal
 component provides a Wasmtime relay and carries the Node compiler image
@@ -1923,9 +1985,11 @@ Keyword, symbol and map calls share lookup with =get=. Built-in
 collections handle it directly. Records and user types dispatch through
 the current =ILookup= method for the requested arity.
 
-String positions count UTF-16 code units. A lookup reads a stored
-unit directly or scans a character string only up to the requested
-unit. Either half of a surrogate pair can be the result. Numeric
+Miriclj uses miricl strings and characters. String positions count
+Unicode scalar values. Length and lookup use =length= and =char=.
+Decoding JS text or escaped source combines valid UTF-16 pairs and
+rejects isolated surrogates. Mutable character arrays store scalar
+codes in unsigned 32-bit slots to distinguish them from strings. Numeric
 =get= keys use 32-bit narrowing, while =nth= checks the index range.
 
 Single-input =map= and =filter= defer work until a caller requests a

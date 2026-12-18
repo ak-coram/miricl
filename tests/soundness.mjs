@@ -3218,10 +3218,13 @@ try {
     (function_, args) => vm.javascript.link(0, vm.vm['native-call'](null, function_, args)),
     (function_, args) => vm.vm['native-call-captured'](null, function_, args)[0],
   ];
+  // Use the synchronous callback entry so the foreign packet goes directly
+  // through native ingress and the caller receives the primary value.
+  const callSyncCallback = (function_, args) => vm.javascript.link(3, function_, args);
   for (const call of [
     ...nativePacketCalls,
     (function_, args) => vm.vm['native-tail-call'](function_, args),
-    (function_, args) => vm.javascript.link(9, function_, args),
+    callSyncCallback,
   ]) {
     // Repeat the same call so the escaped context also comes from a warm
     // mode19-eligible cache path (one required dispatch position, wide call).
@@ -3790,7 +3793,7 @@ try {
     args => vm.javascript.link(0, vm.vm['native-call'](null, initialized, args)),
     args => vm.vm['native-primary-call'](null, initialized, args),
     args => vm.vm['native-tail-call'](initialized, args),
-    args => vm.javascript.link(9, initialized, args),
+    args => callSyncCallback(initialized, args),
     args => initializedEntry(initialized, args),
   ]) {
     const initializerPacket = packets.wide(originalFirst, later, originalOperands[2],

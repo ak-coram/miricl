@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
-import {clojureEntries, runPreparation, readPreparedJs} from './js-project.mjs';
+import {clojureEntries, runPreparation, projectPreparation, readPreparedJs} from './js-project.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
@@ -327,7 +327,10 @@ export async function runMiricl(asset) {
     let starting = Boolean(embedded || hasCommand);
     const argv = commandArgs ?? programArgs;
     const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
-    let command = false, status, preparing = false;
+    let command = false, status;
+    const prepare = projectPreparation(runPreparation, () => {
+      if (!filesystem.closed) filesystem.refresh();
+    });
     const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
       jsBundle,
       moduleDirectory: options.directory,
@@ -336,22 +339,13 @@ export async function runMiricl(asset) {
           if (!embedded || clojure || options.bundle || options.optimize) throw Error('No dependency service.');
           return prepareDeps ? 'command' : 'interactive';
         },
-        prepareProject(entries, missing, update, key, system) {
+        async prepareProject(entries, missing, update, key, system) {
           this.dependencyMode();
           const rows = entries.map(([specifier, version, system, kind, visibility]) =>
             ({specifier, version, source: 'ASDF system ' + system, tool: kind === 'tool', private: visibility === 'private'}));
-          if (preparing) return {done: true, error: 'Another preparation is running.'};
-          preparing = true;
-          const request = {done: false};
           if (!missing) rows.push(...dependencies);
-          runPreparation(asset, options.directory, rows, {update, key, system, definition: !!missing})
-            .then(file => {
-              filesystem.refresh();
-              if (prepareDeps && !missing) console.log(file ?? 'No JavaScript modules selected.');
-            })
-            .catch(error => { request.error = String(error.message || error); })
-            .finally(() => { request.done = true; preparing = false; });
-          return request;
+          const file = await prepare(asset, options.directory, rows, {update, key, system, definition: !!missing});
+          if (prepareDeps && !missing && !filesystem.closed) console.log(file ?? 'No JavaScript modules selected.');
         },
         prepare() { command = true; },
         argc() { return 1 + argv.length; },

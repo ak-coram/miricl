@@ -477,6 +477,16 @@
   (and (browser-services browser)
        (miricl-ide-services:session-worker-alive-p
         (lem-lisp-mode/connection:connection-session (browser-services browser)))))
+(defmethod wait-browser-services ((browser browser))
+  ;; CLOSE-SESSION has closed admission but cancellation may still be
+  ;; running user cleanup. Wait for the worker itself before releasing it.
+  (when (browser-services browser)
+    (handler-case
+        (miricl-ide-services:join-session-worker
+          (lem-lisp-mode/connection:connection-session (browser-services browser)))
+      (miricl-threads:abnormal-exit (condition)
+        (record-failure browser :service condition))))
+  (values))
 (defmethod release-browser-services ((browser browser))
   (when (browser-services-live-p browser)
     (error "The local Lisp service is still stopping."))

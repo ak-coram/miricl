@@ -36,20 +36,36 @@ export async function clojureEntries(vm, root = '.') {
   return entries;
 }
 
-// Each preparation gets its own module cache. In particular a long-running
-// REPL must release the old Rolldown native binding before a tool update.
+// Each preparation gets its own JS module cache. On Windows prepare-js
+// also accounts for native bindings that outlive the worker.
 export async function runPreparation(asset, directory, declarations, {definition = false, update = false, key, system} = {}) {
   const worker = new Worker(asset('npm').toString(), {
     eval: true, execArgv: [], workerData: {directory, declarations, definition, update, key, system}
   });
   return new Promise((resolve, reject) => {
-    let reply;
+    let reply, failure;
     worker.once('message', value => { reply = value; });
-    worker.once('error', reject);
+    worker.once('error', error => { failure = error; });
     worker.once('exit', code => {
-      if (code || !reply) reject(Error('JavaScript preparation worker stopped (' + code + ').'));
+      if (failure) reject(failure);
+      else if (code || !reply) reject(Error('JavaScript preparation worker stopped (' + code + ').'));
       else if (reply.error) reject(Error(reply.error));
       else resolve(reply.result);
     });
   });
+}
+
+// An interrupt detaches the Lisp waiter. The worker still owns the project
+// until it exits, even when it fails after writing part of the installation.
+export function projectPreparation(prepare, refresh) {
+  let busy = false;
+  return async function (...args) {
+    if (busy) throw Error('Another preparation is running.');
+    busy = true;
+    try { return await prepare(...args); }
+    finally {
+      busy = false;
+      refresh();
+    }
+  };
 }

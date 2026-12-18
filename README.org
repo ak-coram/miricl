@@ -401,13 +401,20 @@ for a JavaScript host.
 
 Use =(js:global)= for =globalThis= or pass a name to look up a global.
 =js:property= reads a field or array index and works with =setf=.
+=js:ref= accepts a path of one or more keys. For example,
+=(setf (js:ref user "roles" 0) "admin")= updates the first role.
+Create objects with alternating keys and values, as in
+=(js:object "roles" (js:array "guest"))=.
 Use =(js:define-data-property object key value)= to define an own property
 without calling an inherited setter. The property is writable, enumerable
 and configurable. The function returns =object= and signals
 =js:javascript-error= if JavaScript refuses the definition.
-=js:new= calls a constructor. =js:invoke= calls a method with its object
-as ~this~. For a function you already have, use =(js:call fn arg)= or
-=(js:call-with-this fn receiver arg)=.
+=js:new= calls a constructor. The =js:invoke= macro evaluates its object
+and key once, reads the method before evaluating the arguments, then
+calls it with the original object as ~this~. For a function you already
+have, use =(js:call fn arg)= or =(js:call-with-this fn receiver arg)=.
+For a dynamic list of arguments, use
+=(apply #'js:call-with-this (js:ref object key) object args)=.
 
 *** Prepare npm dependencies
 
@@ -438,6 +445,8 @@ ASDF selects the dependency graph. Quicklisp installs missing Lisp
 libraries in the shared =deps/quicklisp/= directory. The launcher's
 embedded Arborist installs npm packages and Rolldown under
 =deps/my-app-npm-modules/= with a dedicated =package-lock.json=.
+On Windows the launcher loads Rolldown's native binding from a verified
+copy in the user's temporary directory so the project files stay writable.
 The installer skips lifecycle scripts and ignores npm configuration files.
 The project's optional =package.json= can provide version ranges.
 Omit =:js-build-tools= to let the installer select Rolldown.
@@ -545,11 +554,18 @@ convert it. Even a wrapped =false= is true in a Lisp conditional.
 | Number, including whole numbers    | Double float                  |
 | BigInt                             | Integer                       |
 | String without unpaired surrogates | Lisp string                   |
-| String with an unpaired surrogate  | Stays wrapped                 |
+| String with an unpaired surrogate  | Signals =js:decoding-error=   |
 | Object, array, function or symbol  | Stays wrapped                 |
 
 Use =js:typeof= for the JavaScript type string and =js:strict-equal=
 for JavaScript strict equality.
+
+A JavaScript string can contain half of a UTF-16 pair, for example
+after ="😀".slice(0, 1)=. Miricl strings hold Unicode scalar values.
+Converting that half to a Lisp string signals =js:decoding-error=,
+a subtype of =js:javascript-error=. To pass the exact value back to
+JavaScript, keep it wrapped. JavaScript methods such as =charCodeAt=
+still work on the wrapped value.
 
 #+begin_src lisp
 (js:from-js (js:to-js nil))                ; => NIL
@@ -585,18 +601,71 @@ Lisp functions. Methods always receive the instance first. An optional
 ="constructor"= runs after the base constructor with the same arguments.
 See the [[file:gocl/app.lisp][React component in gocl]].
 
+*** Start and await JavaScript work
+
+Ordinary calls return a wrapped result immediately, even when that result
+is a promise. =js:start-call= and =js:start-invoke= start observing the
+result before returning a wrapped promise. Use these when other work
+can run before you wait, so an early rejection always has a handler.
+
+#+begin_src lisp
+(let ((pending (js:start-invoke (js:global "Promise") "resolve" 42)))
+  (js:from-js (js:await pending)))
+;; => 42.0d0
+#+end_src
+
+=js:await-call= and =js:await-invoke= start and wait in one step.
+Waiting suspends the current Lisp thread. A rejection signals
+=js:javascript-error= with the original reason. On a JavaScript host,
+check =(js:can-await-p)= before waiting in a synchronous context,
+where waiting would signal =js:cannot-await=. Embedders should use
+=evaluateAsync=. Use =(js:callback function :async t)= to return a
+promise to JavaScript and run the callback in a Lisp thread that can wait.
+Keep DOM event cancellation and reads of =event.currentTarget= in a
+synchronous listener. The queued callback runs after that listener has
+returned.
+
+Several threads can wait on the same promise. Interrupting one waiter
+leaves the others subscribed. The operation itself continues unless the
+application cancels it, for example with an =AbortController=. Save the
+image once the VM is idle and release retained JavaScript values first.
+
+=vm.close()= stops the VM immediately, rejects pending evaluations
+and callback promises, and revokes callbacks handed to JavaScript.
+Suspended Lisp threads cannot run =unwind-protect= cleanup after
+the VM closes. If cleanup matters, interrupt and join those threads
+before calling =close()=.
+
+*** Work with explicit JavaScript values
+
+The =MIRICL-JS-FFI= package, nicknamed =JS-FFI=, takes wrapped operands,
+including property keys. It also accepts =js:+null+= and =js:+undefined+=.
+Both packages share the same wrappers. Pass the receiver explicitly to
+=js-ffi:call= and =js-ffi:start=. A =js-ffi:callback= receives the
+receiver first and returns a JavaScript value. Returning zero Lisp
+values produces JavaScript =undefined=. Use =:async t= to queue a
+callback. With =:async :immediate= the function starts synchronously on
+its own Lisp thread and returns a promise at its first suspension or
+exit. Both modes allow =js-ffi:await= in the body.
+
+#+begin_src lisp
+(let* ((math (js-ffi:ref (js-ffi:global) (js-ffi:box :string "Math")))
+       (ceil (js-ffi:ref math (js-ffi:box :string "ceil"))))
+  (js-ffi:unbox :number (js-ffi:call ceil math (js-ffi:box :number 3.5d0))))
+;; => 4.0d0
+#+end_src
+
+=js-ffi:typeof= returns a keyword such as =:function=. Use =js-ffi:box=
+and =js-ffi:unbox= with =:boolean=, =:number=, =:bigint= or =:string=.
+Unboxing a string with an unpaired surrogate signals =js-ffi:decoding-error=.
+An integer must be exactly representable to
+box as =:number=. Convert to a double float first to allow rounding.
+
 *** Define typed imports
 
 =js:define-import= defines a Lisp function with argument and result
-conversions. The two strings name the object and its method.
-
-#+begin_src lisp
-(js:define-import round-up ("Math" "ceil") (:number) :i32)
-(round-up 7/2)
-;; => 4
-#+end_src
-
-To expose your own functions, pass an =imports= object to =loadMiricl=.
+conversions. By default the two strings name a host namespace supplied
+in =imports= and a function in that namespace.
 
 #+begin_src javascript
 const lisp = await loadMiricl("./miricl.wasm", {
@@ -610,15 +679,24 @@ const lisp = await loadMiricl("./miricl.wasm", {
 ;; => "Hello, Ada!"
 #+end_src
 
-Miricl checks registered modules and =imports= before looking for a
-global such as =Math=. A host import and a module cannot share a name.
-Use an empty object name for =globalThis=. Give one type per argument
-in the parameter list and one result type after it.
+Use =:module t= to import a live export from a registered module.
+This captures the value of =js:*default-system*= at macro expansion.
+An explicit =:system= also selects the module registry, including
+=:system nil= for an unqualified lookup.
+
+#+begin_src lisp
+(js:define-import greet-user ("./view.mjs" "greet") (:string) :string :module t)
+#+end_src
+
+Each import searches only its selected namespace. Access globals
+explicitly, as in =(js:invoke (js:global "Math") "ceil" 7/2)=.
+Give one type per argument in the parameter list and one result type
+after it.
 
 | Type              | Lisp argument              | JavaScript receives       | Lisp result          |
 |-------------------+----------------------------+---------------------------+----------------------|
 | =:value=          | Any input listed above     | Ordinary conversion       | Wrapped =js:value=   |
-| =:string=         | String                     | String                    | As with =js:from-js= |
+| =:string=         | String                     | String                    | Lisp string          |
 | =:boolean=        | =T= or =NIL=               | Boolean                   | =T= or =NIL=         |
 | =:number=, =:f64= | Real                       | Finite Number             | Double float         |
 | =:f32=            | Real                       | Number rounded to 32 bits | Single float         |
@@ -626,11 +704,14 @@ in the parameter list and one result type after it.
 | =:u32=            | Integer from 0 to 2³²−1    | Number                    | Integer              |
 | =:i64=            | Integer from −2⁶³ to 2⁶³−1 | BigInt                    | Integer              |
 | =:bigint=         | Any integer                | BigInt                    | Integer              |
+| =:promise=        | Result only                |                           | Observed JS promise  |
 | =:void=           | Result only                |                           | No Lisp values       |
 
 Arguments can also be wrapped JavaScript values of the required type.
 For typed results, return the corresponding JavaScript type. =:value=
 accepts any JavaScript result and =:void= discards it.
+A =:string= result must be well-formed UTF-16. Use =:value= to receive
+the original JavaScript string even if it contains an unpaired surrogate.
 Integer types accept a BigInt or a safe integer Number in either
 direction and enforce the declared range. Floating-point types convert
 even large Lisp integers to Number, which can lose precision. The

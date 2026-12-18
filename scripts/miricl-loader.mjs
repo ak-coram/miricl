@@ -80,7 +80,7 @@ export function extractComponentCore(bytes, section, source = 'Wasm component') 
 }
 
 const jsSection = 'miricl.js.gz';
-const validText = text => typeof text === 'string' && !/[\uD800-\uDFFF]/u.test(text);
+const validText = text => typeof text === 'string' && text.isWellFormed();
 function checkSpecifier(name) {
   if (!validText(name) || !name.length || name.length > 4096 || /[\x00-\x1f\x7f]/u.test(name))
     throw new TypeError('Invalid JavaScript module specifier.');

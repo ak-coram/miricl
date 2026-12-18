@@ -167,6 +167,7 @@
                      (when (eq window (popup-entry-window entry))
                        (invalidate-popup-entry entry) t))
                    (browser-popups browser)))
+  (wake-bridge browser)
   (values))
 (defun popup-entry-live-p (browser entry)
   (let ((window (popup-entry-window entry)) (frame (popup-entry-frame entry)))
@@ -216,6 +217,7 @@
                          (+ (get-internal-real-time) (* timeout internal-time-units-per-second)))
              :state (if (browser-generation browser) :pending :inactive))
             (browser-popups browser))
+      (when timeout (wake-bridge browser))
       window)))
 (defmethod lem-core/popup-message-interface:delete-popup-message
     ((messenger browser-popup-messenger) window)
@@ -235,16 +237,58 @@
         (when (eq window (lem:frame-message-window frame))
           (setf (lem:frame-message-window frame) nil))
         (lem:redraw-display)))))
+;; Reserve the last of the 64 forwarding slots for a drain notification.
+(defconstant +forward-limit+ 63)
 (defun enqueue-popup-expirations (browser)
   (prune-popups browser)
   (dolist (entry (browser-popups browser))
-    (when (and (< (lem:event-queue-length) 64)
+    (when (and (< (lem:event-queue-length) +forward-limit+)
                (eq :pending (popup-entry-state entry)) (popup-entry-deadline entry)
                (<= (popup-entry-deadline entry) (get-internal-real-time))
                (popup-entry-authorized-p browser entry))
       (setf (popup-entry-state entry) :queued)
       (let ((entry entry)) (lem:send-event (lambda () (expire-popup-entry entry))))))
   (values))
+
+(defun next-popup-delay (browser)
+  (let ((deadline nil))
+    (dolist (entry (browser-popups browser))
+      (let ((time (popup-entry-deadline entry)))
+        (when (and time (eq :pending (popup-entry-state entry))
+                   (or (null deadline) (< time deadline))
+                   (popup-entry-authorized-p browser entry))
+          (setq deadline time))))
+    (when deadline
+      (max 0 (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))))
+
+(defun wait-for-input (browser)
+  (let* ((delay (next-popup-delay browser))
+         (work (and (member (browser-state browser) '(:starting :ready :close-requested))
+                    (or (plusp (browser-pending browser)) (plusp (browser-overflow browser))
+                        (and delay (zerop delay))))))
+    (cond ((browser-draining browser) (setq delay nil))
+          (work
+           (let ((size (lem:event-queue-length)))
+             (cond ((< size +forward-limit+) (return-from wait-for-input))
+                   ((= size +forward-limit+)
+                    (setq delay nil)
+                    (setf (browser-draining browser) t)
+                    (lem:send-event (lambda ()
+                                      (setf (browser-draining browser) nil)
+                                      (wake-bridge browser))))
+                   ;; Other LEM producers can occupy even the reserved slot.
+                   ;; Only retry while work is blocked by that external queue.
+                   (t (setq delay 1/100))))))
+    ;; The semaphore retains early signals. Keep an idle wait interruptible.
+    (miricl-threads:wait-on-semaphore (browser-wakeup browser) :timeout delay)))
+
+(defun watch-editor (browser editor)
+  ;; The editor can exit without invoking the normal finalizer. Join its
+  ;; actual thread so the bridge can park indefinitely when idle.
+  (unwind-protect
+       (handler-case (bt2:join-thread editor)
+         (bt2:abnormal-exit (condition) (record-failure browser :editor condition)))
+    (wake-bridge browser)))
 
 (defun cleanup-browser (browser)
   (when (editor-live-p browser)
@@ -286,10 +330,13 @@
   (values))
 (defun bridge-input (browser)
   (unwind-protect
-       (loop while (editor-live-p browser)
+       (loop with editor = (browser-editor browser)
+             with watcher = (miricl-threads:make-thread
+                              (lambda () (watch-editor browser editor)) :name "LEM editor exit")
+             while (editor-live-p browser)
              do (enqueue-popup-expirations browser)
                 (when (and (member (browser-state browser) '(:starting :ready :close-requested))
-                           (< (lem:event-queue-length) 64))
+                           (< (lem:event-queue-length) +forward-limit+))
                   (let ((overflow (input-overflow browser)))
                   (when (plusp overflow)
                     (lem:send-event (lambda ()
@@ -299,7 +346,7 @@
                 ;; second backlog in LEM's concurrent queue.
                 (loop repeat 64
                       while (member (browser-state browser) '(:starting :ready :close-requested))
-                      while (< (lem:event-queue-length) 64)
+                      while (< (lem:event-queue-length) +forward-limit+)
                       do (let ((record (next-input browser)))
                            (unless record (return))
                            (handler-case (deliver-input browser record)
@@ -307,7 +354,8 @@
                              (let ((description (princ-to-string condition)))
                                (lem:send-event (lambda ()
                                                  (lem:editor-error "Browser input rejected: ~A" description))))))))
-                (sleep 0.01))
+                (wait-for-input browser)
+             finally (miricl-threads:join-thread watcher))
     (cond ((editor-live-p browser)
            ;; An input bridge failure must not erase authority over a live
            ;; editor. Retain its handles; STOP-EDITOR can still request exit.
@@ -316,7 +364,7 @@
            ;; A cancelled worker may still be unwinding user cleanup. Keep the
            ;; old lifecycle and its handles until it actually exits.
            (close-browser-services browser)
-           (loop while (browser-services-live-p browser) do (sleep 0.01))
+           (wait-browser-services browser)
            (if (and (eq :stopping (browser-state browser)) (null (browser-failure browser)))
                (set-state browser :stopped)
                (ignore-errors

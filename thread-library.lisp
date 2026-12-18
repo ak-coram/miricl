@@ -25,7 +25,7 @@
    (thread :initarg :thread :reader abnormal-exit-thread)))
 (defun %error (message) (error 'thread-error :message message))
 
-(defstruct (thread (:constructor %new-thread (native name))) native name joiners)
+(defstruct (thread (:constructor %new-thread (native name))) native name joiners callback)
 (defun threadp (object) (thread-p object))
 (defun current-thread () (%thread 3 (%thread 0)))
 (defun thread-alive-p (thread) (check-type thread thread) (%thread 7 (thread-native thread)))
@@ -60,8 +60,21 @@
     (%finish thread outcome)))
 (defun %finish (thread outcome)
   (%critical
+    ;; The normal thread exit path also covers destruction, failed initial
+    ;; bindings and unhandled conditions. A callback has exactly one owner.
+    (when (thread-callback thread)
+      (let ((job (thread-callback thread)) (condition (cdr outcome)))
+        (cond ((typep condition 'js:javascript-error)
+               (miricl::%%javascript 51 job (js:javascript-error-value condition) 1))
+              (condition
+               (miricl::%%javascript 51 job
+                 (handler-case (princ-to-string condition)
+                   (serious-condition () "JavaScript callback failed.")) 2))
+              (t (miricl::%%javascript 51 job
+                   (if (car outcome) (caar outcome) js:+undefined+) nil))))
+      (setf (thread-callback thread) nil))
     (%thread 8 (thread-native thread) outcome)
-    (dolist (waiter (thread-joiners thread)) (%thread 6 (thread-native waiter)))
+    (dolist (waiter (thread-joiners thread)) (%thread 6 (car waiter) waiter))
     (setf (thread-joiners thread) nil))
   nil)
 (defun %host-failed (thread)
@@ -72,20 +85,29 @@
   (setq name (or name "Anonymous thread"))
   (check-type name string)
   (unless (%thread 14) (%error "This host must enter the asynchronous green-thread driver first."))
+  (%start-thread function name initial-bindings nil))
+(defun %async-entry (function arguments job)
+  ;; Only the async driver admits jobs here.
+  (thread-native
+    (%start-thread (lambda () (apply function arguments))
+                   "JavaScript callback" *default-special-bindings* job)))
+(defun %start-thread (function name initial-bindings job)
   (%critical
     (let* ((thread (%new-thread nil name))
            (native (%thread 1 (lambda () (%entry thread function initial-bindings)))))
-      (setf (thread-native thread) native)
+      (setf (thread-native thread) native (thread-callback thread) job)
       (%thread 2 native thread))))
 (defun join-thread (thread)
   (check-type thread thread)
   (when (eq thread (current-thread)) (%error "A thread cannot join itself."))
   (%critical
-    (unwind-protect
-        (loop while (thread-alive-p thread) do
-          (pushnew (current-thread) (thread-joiners thread))
-          (%thread 5))
-      (setf (thread-joiners thread) (remove (current-thread) (thread-joiners thread)))))
+    ;; A notification belongs to a particular park. The same thread may
+    ;; already be inside another wait in an interrupt handler.
+    (loop while (thread-alive-p thread) do
+      (let ((waiter (list (%thread 0))))
+        (unwind-protect
+            (progn (push waiter (thread-joiners thread)) (%thread 5 nil waiter))
+          (setf (thread-joiners thread) (remove waiter (thread-joiners thread)))))))
   (let ((condition (%thread 10 (thread-native thread))))
     (when condition
       (error 'abnormal-exit :thread thread :condition condition :message "The joined thread exited abnormally.")))
@@ -150,10 +172,11 @@
         (when (eq (lock-owner lock) me) (%error "The current thread already owns this nonrecursive lock."))
         (unless wait-p (return nil))
         (when (and deadline (zerop (%remaining deadline))) (return nil))
-        (unwind-protect
-            (progn (setf (lock-waiters lock) (append (lock-waiters lock) (list me)))
-              (%thread 5 (%remaining deadline)))
-          (setf (lock-waiters lock) (remove me (lock-waiters lock))))))))
+        (let ((waiter (list (thread-native me))))
+          (unwind-protect
+              (progn (push waiter (lock-waiters lock))
+                (%thread 5 (%remaining deadline) waiter))
+            (setf (lock-waiters lock) (remove waiter (lock-waiters lock)))))))))
 (defun release-lock (lock)
   (check-type lock (satisfies lockp))
   (%release-lock lock))
@@ -163,7 +186,7 @@
     (setf (lock-depth lock) (1- (lock-depth lock)))
     (when (zerop (lock-depth lock))
       (setf (lock-owner lock) nil)
-      (dolist (waiter (lock-waiters lock)) (%thread 6 (thread-native waiter)))))
+      (dolist (waiter (lock-waiters lock)) (%thread 6 (car waiter) waiter))))
   lock)
 (defun acquire-recursive-lock (lock &key (wait t) timeout)
   (check-type lock recursive-lock)
@@ -192,12 +215,12 @@
     (%critical
       (unless (and (eq (lock-owner lock) me) (= (lock-depth lock) 1))
         (%error "CONDITION-WAIT requires a lock held exactly once by the calling thread."))
-      (let ((waiter (cons me nil)))
+      (let ((waiter (list (thread-native me))))
         (setf (condition-variable-waiters condition-variable)
           (append (condition-variable-waiters condition-variable) (list waiter)))
         (release-lock lock)
         (unwind-protect
-            (progn (%thread 5 (%remaining deadline)) (setq notified (cdr waiter)))
+            (progn (%thread 5 (%remaining deadline) waiter) (setq notified (cdr waiter)))
           (setf (condition-variable-waiters condition-variable)
             (remove waiter (condition-variable-waiters condition-variable)))
           (acquire-lock lock :wait t))))
@@ -208,7 +231,7 @@
     (let ((waiter (car (condition-variable-waiters condition-variable))))
       (setf (condition-variable-waiters condition-variable)
         (cdr (condition-variable-waiters condition-variable)))
-      (when waiter (setf (cdr waiter) t) (%thread 6 (thread-native (car waiter))))))
+      (when waiter (setf (cdr waiter) t) (%thread 6 (car waiter) waiter))))
   nil)
 (defun condition-broadcast (condition-variable)
   (check-type condition-variable condition-variable)
@@ -225,18 +248,23 @@
 (defun signal-semaphore (semaphore &key (count 1))
   (check-type semaphore semaphore)
   (check-type count (integer 0 *))
-  (with-lock-held ((semaphore-lock semaphore))
-    (setf (semaphore-count semaphore) (+ (semaphore-count semaphore) count))
-    (condition-broadcast (semaphore-condition semaphore)))
+  ;; A synchronous host callback may signal a semaphore, but cannot park
+  ;; waiting for its lock. Never yield with the private lock held.
+  (%critical
+    (with-lock-held ((semaphore-lock semaphore))
+      (setf (semaphore-count semaphore) (+ (semaphore-count semaphore) count))
+      (condition-broadcast (semaphore-condition semaphore))))
   t)
 (defun wait-on-semaphore (semaphore &key timeout)
   (check-type semaphore semaphore)
   (let ((deadline (%deadline timeout)))
-    (with-lock-held ((semaphore-lock semaphore))
-      (loop while (zerop (semaphore-count semaphore)) do
-        (when (and deadline (zerop (%remaining deadline))) (return-from wait-on-semaphore nil))
-        (condition-wait (semaphore-condition semaphore) (semaphore-lock semaphore) :timeout (%remaining deadline)))
-      (setf (semaphore-count semaphore) (1- (semaphore-count semaphore))) t)))
+    (%critical
+      (with-lock-held ((semaphore-lock semaphore))
+        (loop while (zerop (semaphore-count semaphore)) do
+          (when (and deadline (zerop (%remaining deadline))) (return-from wait-on-semaphore nil))
+          (condition-wait (semaphore-condition semaphore) (semaphore-lock semaphore)
+            :timeout (%remaining deadline)))
+        (setf (semaphore-count semaphore) (1- (semaphore-count semaphore))) t))))
 
 ;; A Wasm32 counter. Scheduling is suppressed across read/modify/write;
 ;; Lisp objects still live in the common WasmGC heap, without shared memory.

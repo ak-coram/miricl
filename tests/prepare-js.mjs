@@ -1,11 +1,14 @@
 // Real project-local installs. Run on each supported Node platform.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
 import {clojureEntries, runPreparation, readPreparedJs} from '../scripts/js-project.mjs';
 import {npmWorker} from '../scripts/build-launcher.mjs';
+import {windowsRolldownBindings} from '../scripts/prepare-js.mjs';
 
 const worker = await npmWorker();
 const prepareJs = (root, entries = [], update = false) => runPreparation(() => worker, root, entries, {update});
@@ -22,6 +25,40 @@ const tools = version => ({...entry('rolldown', version), tool: true});
 // Exercise alternative ranges without any CLI parsing.
 const react = [entry('react', '>=19 <20 || 19.x'), entry('react-dom/client', '^19')];
 const absent = async file => assert.rejects(fs.stat(file), {code: 'ENOENT'});
+
+// Exercise the Windows resolver on every platform. Only map the real native
+// binary after checking replacement and rejection with disposable bytes.
+async function checkBinding(root, deps) {
+  const modules = path.join(deps, 'node_modules'), cache = path.join(root, 'cache');
+  await fs.mkdir(cache);
+  await save(root, 'outside.node', 'outside');
+  await save(modules, 'binding.node', 'first');
+  const project = createRequire(path.join(deps, 'package.json'));
+  const resolve = () => project.resolve('./node_modules/binding.node');
+  const hook = windowsRolldownBindings(modules, cache);
+  try {
+    const first = resolve();
+    assert.equal(path.dirname(first), cache);
+    assert.equal(await fs.readFile(first, 'utf8'), 'first');
+    assert.equal(resolve(), first);
+    await save(modules, 'binding.node', 'second');
+    const second = resolve();
+    assert.notEqual(second, first);
+    assert.equal(await fs.readFile(second, 'utf8'), 'second');
+    await fs.writeFile(second, 'forged');
+    assert.throws(resolve, /Invalid cached Rolldown binding/u);
+    assert.throws(() => project.resolve(path.join(root, 'outside.node')), /must be inside/u);
+  } finally { hook.deregister(); }
+
+  const directory = process.platform === 'win32' ? await fs.realpath(os.tmpdir()) : cache;
+  const native = windowsRolldownBindings(modules, directory);
+  try {
+    const {parseSync} = await import(pathToFileURL(project.resolve('rolldown/utils')));
+    assert.ok(Object.keys(project.cache).some(file => file.endsWith('.node') && path.dirname(file) === directory));
+    await fs.rm(modules, {recursive: true});
+    assert.deepEqual(parseSync('example.js', 'export const n = 1;').errors, []);
+  } finally { native.deregister(); }
+}
 
 async function check(root) {
   const project = name => fs.mkdir(path.join(root, name)).then(() => path.join(root, name));
@@ -197,6 +234,7 @@ async function check(root) {
   }
   const found = await clojureEntries({clojureFunction: () => (text, source) => [source]}, overridden);
   assert.deepEqual(found.map(row => row.specifier).sort(), ['src/source.cljc', 'test.clj']);
+  await checkBinding(await fs.realpath(root), await fs.realpath(path.join(overridden, 'deps/@entries-npm-modules')));
   console.log(`Verified local and npm module preparation, conflicts, restoration and offline bundling on ${process.platform}/${process.arch}.`);
 }
 

@@ -169,7 +169,7 @@
           (:map (if (simple-vector-p storage) :cursor
                     (and (typep storage '(or fset:wb-map fset:ch-map)) storage)))
           (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))
-      (when (or (vectorp (array-elements coll)) (unit-string-p coll)) :cursor)))
+      (when (vectorp (array-elements coll)) :cursor)))
 
 (defun reduce-interval (block first stop init)
   ;; A completed prefix leaves I = STOP. On a miss return the observed

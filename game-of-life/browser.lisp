@@ -12,7 +12,7 @@
 (defun number-property (object name) (js:from-js (js:property object name)))
 
 (defun stop ()
-  (when *timer* (js:call (js:global "clearInterval") *timer*))
+  (when *timer* (js:invoke (js:global) "clearInterval" *timer*))
   (setf *timer* nil)
   (text "run" "Run")
   (js:invoke (dom "run") "setAttribute" "aria-pressed" "false"))
@@ -57,7 +57,7 @@
         (text "run" "Pause")
         (js:invoke (dom "run") "setAttribute" "aria-pressed" "true")
         (setf *timer*
-          (js:call (js:global "setInterval")
+          (js:invoke (js:global) "setInterval"
             (js:callback (lambda ()
               (handler-case (tick) (error (condition) (report-error condition)))
               js:+undefined+)) 300)))))

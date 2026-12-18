@@ -3,6 +3,17 @@
 (defvar *js-compiles* 0)
 (defvar *js-loads* 0)
 
+(js:define-import preparing ("miriclCommand" "started") () :promise)
+
+(defun interrupt-install ()
+  (let ((worker (miricl-threads:make-thread
+                  (lambda ()
+                    (catch 'stop (miricl-asdf:prepare-deps "js-study") :unexpected)))))
+    (js:await (preparing))
+    (miricl-threads:interrupt-thread worker (lambda () (throw 'stop :detached)))
+    (assert (eq :detached (miricl-threads:join-thread worker))))
+  (values))
+
 (defun discover-study ()
   (miricl-asdf:prepare-deps "js-study")
   (assert (member :js-fixture-enabled *features*))

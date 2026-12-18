@@ -28,6 +28,7 @@
 (defvar *bind-loop-call* nil)
 (defvar *bind-captured-call* nil)
 (defvar *javascript-this* nil)
+(defvar *async-function* nil)
 (defvar *definition-name* nil)
 (defvar *evaluation-mode* nil)
 (defvar *evaluation-depth* 0)
@@ -728,7 +729,12 @@
                 (decf room)))
             (when scope (miriclj.hir::hir-read-variable (caar scope) scope))))))))
 
+(defun async-hint-p (form)
+  (and form (form-meta form) (truthy-p (value-get (form-meta form) (keyword-value "async")))))
+
 (defun lower-arity (name params body environment &optional callback)
+  (when (async-hint-p params)
+    (compile-error-at params "Place ^:async on fn or the function name, not a parameter vector"))
   (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
     (when (> count 20) (syntax-error-at :arity params "A function accepts at most 20 required parameters"))
     (let* ((*diagnostic-arity* (format nil "~D~A" count (if rest "+" "")))
@@ -756,6 +762,9 @@
                    (recurrent-body patterns
                      (loop for i below (length parameters) collect (miriclj.hir::argument i))
                      environment (lambda (env) (lower-body (function-body-forms params body) env t))))))))
+      ;; Wrap each entry before installing it so direct, variadic and Var
+      ;; calls use the same async boundary. RECUR stays inside the worker.
+      (when *async-function* (setq worker (named-hir 'async-worker worker)))
       (values (if callback
                   (named-hir 'private-callback callback (constant-hir name) worker (constant-hir (not (null receiver))))
                   (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
@@ -792,8 +801,16 @@
     (setf (miricl-compiler::hir-binding-assigned-p (cdar scope)) t)
     scope))
 
-(defun lower-fn (form args environment &optional callback)
-  (let* ((self (and args (eq (form-kind (first args)) :symbol) (binding-name (pop args))))
+(defun lower-fn (form args environment &optional callback definition)
+  (when (async-hint-p form)
+    (compile-error-at form "Place ^:async on fn or the function name, not the whole form"))
+  (when (and definition (async-hint-p (car (form-value form))))
+    (compile-error-at form "Place ^:async on the function name after defn"))
+  (let* ((head (car (form-value form)))
+         (local (and args (eq (form-kind (first args)) :symbol) (pop args)))
+         (self (and local (binding-name local)))
+         (*async-function* (or (async-hint-p definition) (async-hint-p local)
+                               (and (token-is head :symbol "fn*") (async-hint-p head))))
          (name (or self *definition-name* (symbol-key "<fn>")))
          (*diagnostic-role* :user)
          (*diagnostic-form* form)
@@ -817,6 +834,8 @@
                     (lower-arity entry-name (car args) (cdr args) environment)))
                  (t (let ((entries nil) (counts nil) (variadic nil))
                       (dolist (signature args)
+                        (when (async-hint-p signature)
+                          (compile-error-at signature "Place ^:async on fn or the function name for all arities"))
                         (unless (and (eq (form-kind signature) :list) (form-value signature))
                           (compile-error-at signature "Invalid function signature"))
                         (let ((parts (form-value signature)))
@@ -1175,7 +1194,7 @@
             (let ((var (constant-hir qualified))
                   (meta (lower-definition-metadata form attributes environment functionp)))
               (if body
-                  (let ((value (if functionp (lower-fn form body environment)
+                  (let ((value (if functionp (lower-fn form body environment nil name)
                                    (lower-expression (first body) environment nil))))
                     (cond ((and functionp *building-core-library* (equal *current-namespace* "clojure.core"))
                            (named-hir 'install-core-function var meta value))
@@ -1373,10 +1392,10 @@
         (miriclj.hir::conditional selected
           (lambda () (miriclj.hir::invoke selected arguments)) ordinary)))))
 
-(defun lower-invocation (items op environment as-test)
+(defun lower-invocation (items op environment as-test &optional awaited)
   ;; A plain lexical operator cannot expand. Its private worker observes
   ;; the original argument list and preserves live Vars and error timing.
-  (when (and *bind-captured-call* op (not *debug-region*) (not (form-meta (car items)))
+  (when (and (not awaited) *bind-captured-call* op (not *debug-region*) (not (form-meta (car items)))
              (< *expansion-depth* 128))
     (let* ((selector (case (length (cdr items))
                        (1 'unary-callable) (2 'binary-callable) (3 'ternary-callable)))
@@ -1401,7 +1420,7 @@
                            invoke-value-3 invoke-value-4 invoke-value-5
                            invoke-value-6 invoke-value-7 invoke-value-8))))
       (flet ((ordinary ()
-               (apply #'named-hir (or invoker 'invoke-value) callable arguments))
+               (apply #'named-hir (if awaited 'invoke-for-await (or invoker 'invoke-value)) callable arguments))
              (positional ()
                (if (or (integerp worker) (eq worker t)) (constant-hir worker)
                    (miriclj.hir::call-named worker arguments))))
@@ -1424,7 +1443,7 @@
                (if (cdr arguments)
                    (named-hir 'lookup-three (first arguments) callable (second arguments))
                    (named-hir 'lookup-two (first arguments) callable)))
-              ((and invoker *bind-loop-call* (not *debug-region*))
+              ((and (not awaited) invoker *bind-loop-call* (not *debug-region*))
                (lower-loop-call callable arguments #'ordinary))
               (t (ordinary)))))))
 
@@ -1493,10 +1512,14 @@
                   (lambda (test) (setq normalized t) test))))
     (if normalized value (lower-test value))))
 
-(defun lower-call (form environment tail &optional restarts as-test)
+(defun lower-call (form environment tail &optional restarts as-test awaited)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
       ((null items) (emit-data :list nil))
+      ((and *async-function* (equal op "await") (not (lexical-binding op environment))
+            (equal (resolve-qualified op) "clojure.core/await"))
+       (check-arity form args 1)
+       (named-hir 'await-javascript (lower-expression (car args) environment nil nil nil nil nil t)))
       ((equal op "quote") (check-arity form args 1) (lower-quotation (car args) environment))
       ((equal op "if")
        (check-arity form args 2 3)
@@ -1557,7 +1580,7 @@
                (named-hir 'signal-condition-value condition
                           (constant-hir (eq canonical 'miriclj.user::|clojure.core/error|)) restarts)
                (named-hir 'invoke-protected-signaller callable condition restarts)))))
-      ((dot-name-p op) (lower-dot form environment))
+      ((dot-name-p op) (lower-dot form environment awaited))
       ((or (equal op "new") (constructor-name-p op)) (lower-construction form args environment))
       ((equal op "set!")
        (let* ((place (first args)) (binding (mutable-field-place place environment)))
@@ -1571,9 +1594,9 @@
                 (named-hir 'set-bound-var (lower-var-object place)
                            (lower-expression (second args) environment nil)))
                (t (lower-foreign-set form args environment)))))
-      ((js-name-p op) (lower-foreign-global-call form op args environment))
+      ((js-name-p op) (lower-foreign-global-call form op args environment awaited))
       ((direct-index-chain-p op args environment) (lower-index-chain form op args environment))
-      (t (lower-invocation items op environment as-test)))))
+      (t (lower-invocation items op environment as-test awaited)))))
 
 (defun expanded-expression (form environment)
   ;; Preserve the actual condition and its restarts. LANGUAGE-EXPAND binds
@@ -1649,7 +1672,7 @@
                         (debug-site-description *diagnostic-form* expanded))))
     (miriclj.hir::at-origin description environment emitter *native-disassembly*)))
 
-(defun lower-expression (form environment tail &optional expanded restarts as-test callback)
+(defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (*diagnostic-steps* *diagnostic-steps*)
@@ -1699,7 +1722,7 @@
                     (not (form-meta (second value)))
                     (null (form-value (second value))))
                (lower-fn expanded (cdr value) environment callback)
-               (lower-call expanded environment tail restarts (unless *debug-region* as-test))))
+               (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited)))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
            (let ((collection (emit-data kind (exprs value environment))))
@@ -1712,6 +1735,7 @@
         (*diagnostic-form* form) (*diagnostic-phase* :compile-syntax-check)
         (*diagnostic-name* nil) (*diagnostic-arity* nil) (*diagnostic-role* :toplevel)
         (*recurrence* nil) (*definition-name* nil) (*pending-names* nil) (*javascript-this* nil)
+        (*async-function* nil)
         (*predeclared-vars* nil) (*pending-protocols* nil) (*pending-class-names* nil)
         (*expansion-depth* 0) (*macro-expansions-left* 4096)
         (*debug-region* debug) (*debug-requested* nil)

@@ -188,6 +188,9 @@
   (install-var "clojure.test" "use-fixtures" #'suite-use-fixtures)
   (install-var "clojure.core-test.portability" "lazy-seq?" #'suite-lazy-seq-p)
   (install-var "clojure.core-test.portability" "big-int?" #'suite-big-int-p)
+  ;; Upstream SUBS offers only UTF-8 byte or UTF-16 indices. All its
+  ;; fixtures use BMP characters, so the latter have the scalar offsets
+  ;; they exercise. CHECK-LANGUAGE also tests supplementary characters.
   (install-var "clojure.core-test.portability" "string-encoding" (lambda () (keyword-value "utf16")))
   (install-var "clojure.core-test.portability" "sleep" (lambda (ms) (sleep (/ ms 1000)) nil))
   (install-var "clojure.core-test.portability" "temp-filename" #'suite-temp-filename)

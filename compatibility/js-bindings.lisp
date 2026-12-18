@@ -60,7 +60,7 @@
          ;; Check all conflicts first and allow repeated loads of the same
          ;; mapping. Never overwrite an unrelated package's definitions.
          (when (member target (list (find-package "COMMON-LISP") (find-package "KEYWORD")
-                                    (find-package "MIRICL-JS")))
+                                    (find-package "MIRICL-JS") (find-package "MIRICL-JS-FFI")))
            (error "JavaScript bindings require a separate package, not ~S." ,name))
          (dolist (pair bindings)
            (multiple-value-bind (symbol status) (find-symbol (first pair) target)

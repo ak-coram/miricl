@@ -294,9 +294,12 @@ The optional =miricl-ide-services= system in =compatibility/ide-services/=
 has no LEM dependency and supplies reusable evaluation/compilation sessions.
 Requests run serially on a lazily created green thread. The editor only submits
 requests and receives ordinary events, so yielding Lisp work can run while the
-editor processes input. Cancellation targets an exact request and preserves
-already executed effects; arbitrary user code and custom printers are not
-guaranteed to yield. Physical browser =Ctrl+g= during a busy editor command is a
+editor processes input. To shut down a session from another thread, call
+=miricl-ide-services:close-session= to stop submissions and request cancellation,
+then =miricl-ide-services:join-session-worker= to wait for cleanup.
+Cancellation targets an exact request and preserves already executed effects.
+Arbitrary user code and custom printers can run without yielding.
+Physical browser =Ctrl+g= during a busy editor command is a
 separate frontend limitation.
 
 Evaluation reads forms sequentially in a validated package. Package/readtable

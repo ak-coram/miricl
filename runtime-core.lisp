@@ -548,7 +548,8 @@
                      (return (i32.const ,(if (member name excluded :test #'string-equal) -1 id))))))
             (i32.const -1))
           (func (export "core-checkpoint-safe") (result i32)
-            (i32.and (ref.is_null (call $cdr (global.get $threads))) (i32.eqz (call $loopback-active))))
+            (i32.and (i32.eqz (global.get $suspended-threads))
+              (i32.and (ref.is_null (call $cdr (global.get $threads))) (i32.eqz (call $loopback-active)))))
           ,@(loop for (array global type-export copy-export) in
                   '(($native-bytes $core-native-bytes-type "core-native-bytes-type" "core-native-code")
                     ($digits $core-digits-type "core-digits-type" "core-digits-from-bytes"))

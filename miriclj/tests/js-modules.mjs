@@ -21,11 +21,82 @@ const host = {
   useState(x) {return x + 1;},
   inc(x) {return x + 10;},
   notify(callback) {return callback(8);},
+  slice(end) {return Promise.resolve('😀'.slice(0, end));},
   method() {return this === host ? 'receiver' : this === undefined ? 'detached' : 'other';},
   fail() {throw new Error('module failure');},
 };
 const metadata = {kind: 'function', signature: '[value]', documentation: 'Return the next value.', source: 'client.mjs'};
 const options = {modules: {[specifier]: host}, moduleMetadata: {[specifier]: {useState: metadata}}};
+
+async function checkAsync(vm, evaluate) {
+  for (const name of ['async-arg-vector', 'async-mixed-arities', 'async-list'])
+    await assert.rejects(evaluate(name), /async/iu, name);
+  await assert.rejects(evaluate('async-await-arity'), /await/iu);
+  await assert.rejects(evaluate('await-outside'), /agent/iu);
+  assert.equal(await evaluate('js-await-core'), '[42 42 42 2 true true]');
+  await evaluate('async-definitions');
+  assert.equal(await evaluate('async-text'), '["invalid" "😀" 1 128512]');
+  assert.equal(await evaluate('async-interop'), '[40 42 43 44 45 46 42 43 46 10 42]');
+  assert.equal(await evaluate('promise-chain'), '[43 true]');
+  assert.equal(await evaluate('async-errors'), '[42 [true "clean"] true 43]');
+  assert.equal(await evaluate('async-scope'), '[42 41 43]');
+
+  const get = name => vm.clojureFunction('sample.logic/' + name);
+  const add = get('plus-two'), method = get('add-offset');
+  const events = [];
+  const started = get('mark-start')(x => events.push(x), 42);
+  assert.deepEqual(events, ['start']);
+  assert.equal(await started, 42);
+  assert.deepEqual(events, ['start', 'finish']);
+
+  // Resolve the receiver and method once, even across a suspended argument.
+  const order = [], target = {
+    get add() {
+      order.push('get');
+      return function (n) { order.push('call'); return this === target ? n + 2 : -1; };
+    },
+  };
+  const result = await get('ordered-call')({
+    get target() { order.push('receiver'); return target; },
+    argument() {
+      order.push('argument');
+      Object.defineProperty(target, 'add', {value: () => -2});
+      return Promise.resolve(40);
+    },
+  });
+  assert.equal(result, 42);
+  assert.deepEqual(order, ['receiver', 'get', 'argument', 'call']);
+
+  const p = add(38), q = add(38);
+  assert.ok(p instanceof Promise && q instanceof Promise && p !== q);
+  assert.deepEqual(await Promise.all([p.then(add), q.then(add)]), [42, 42]);
+  const gate = Promise.withResolvers(), joined = Promise.withResolvers();
+  let waiting = 0;
+  const value = {then(resolve) {
+    if (++waiting === 2) joined.resolve();
+    gate.promise.then(resolve);
+  }};
+  const a = method.call({offset: 2}, value);
+  const b = method.call({offset: 3}, value);
+  await joined.promise;
+  gate.resolve(40);
+  assert.deepEqual(await Promise.all([a, b]), [42, 43]);
+
+  const reason = new TypeError('expected rejection');
+  const rejected = get('reject-with')(reason);
+  assert.ok(rejected instanceof Promise);
+  await assert.rejects(rejected, error => error === reason);
+  // Returning a promise inside try adopts its outcome outside that catch.
+  const passed = get('pass-through')(rejected);
+  await assert.rejects(passed, error => error === reason);
+  const echo = get('pass-through');
+  for (const text of ['😀'[0], '😀'[1], 'a\ud800b']) {
+    await assert.rejects(vm.evaluateClojure('"' + text + '"'), /surrogate/iu);
+    await assert.rejects(async () => echo(text), /surrogate/iu);
+    assert.equal(await echo('😀'), '😀');
+  }
+  assert.equal(await Promise.resolve(40).then(add), 42);
+}
 
 // Completion should not pick up a sibling package from node_modules, or
 // a missing project dependency which Node could resolve from its parent.
@@ -60,6 +131,9 @@ async function checkEditor(vm, project) {
       assert.ok(!replies.some(r => r.status?.includes('error')), JSON.stringify(replies));
       return replies.at(-1);
     }
+    const result = await peer.request({op: 'eval', code: forms['js-await-repl']});
+    assert.deepEqual(result.filter(r => 'value' in r).map(r => r.value), ['42'], JSON.stringify(result));
+    assert.equal((await query('lookup', {sym: 'js-await'})).info.ns, 'clojure.core');
     for (const [prefix, name] of [['r/use', 'r/useState'], ['use', 'useState']]) {
       for (const op of ['completions', 'cider/complete']) {
         const {completions} = await query(op, {prefix, options: {'extra-metadata': ['docs', 'arglists']}});
@@ -156,6 +230,7 @@ try {
     await assert.rejects(evaluate('missing-export'), /@sample\/tools\/client.*absent/iu);
     assert.equal(await evaluate('invalid-arguments'), '[true true true]');
     assert.match(await evaluate('interop'), /^\[true(?: true)*\]$/u);
+    await checkAsync(vm, evaluate);
     assert.equal(await evaluate('explicit'), '[true true true]');
     assert.equal(await evaluate('malformed-subclass'), '[true true true true true]');
     assert.equal(await evaluate('subclass'), '[true true true true true true true true true]');
@@ -192,6 +267,8 @@ const restored = await loadMiricl(saved, options);
 try {
   assert.equal((await restored.evaluateClojure(forms.observe)).value, '[[9 9 13 21] 9]');
   assert.equal(restored.clojureFunction('sample.logic/active-receiver').call({id: 8}, 1), 8);
+  assert.equal(await Promise.resolve(40).then(restored.clojureFunction('sample.logic/plus-two')), 42);
+  assert.equal((await restored.evaluateClojure(forms['js-await-repl'])).value, '42');
   assert.equal(getters, 1);
   await assert.rejects(restored.evaluateClojure(forms.unavailable), /node:miriclj-missing/iu);
   await assert.rejects(restored.evaluateClojure(forms['malformed-default']), /referred name/iu);

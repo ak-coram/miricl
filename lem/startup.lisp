@@ -28,7 +28,11 @@
       ;; on failure so another START cannot create an orphaned duplicate.
       (when (editor-live-p *browser*)
         (lem:send-event #'lem:exit-editor)
-        (loop repeat 100 while (editor-live-p *browser*) do (sleep 0.01)))
+        (handler-case
+            (miricl-threads:with-timeout (1)
+              (bt2:join-thread (browser-editor *browser*)))
+          (miricl-threads:timeout () nil)
+          (bt2:abnormal-exit () nil)))
       (unless (or (editor-live-p *browser*)
                   (and (browser-bridge *browser*)
                        (bt2:thread-alive-p (browser-bridge *browser*))))

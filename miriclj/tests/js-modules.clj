@@ -32,6 +32,32 @@
 ;; duplicate
 (ns bad (:require ["@sample/tools/client" :as r :as s]))
 
+;; async-arg-vector
+(defn invalid-async ^:async [x] x)
+
+;; async-mixed-arities
+(fn ([] 0) (^:async [x] x))
+
+;; async-list
+^:async (fn [x] x)
+
+;; async-await-arity
+(^:async fn [x] (await x x))
+
+;; await-outside
+(await (.resolve js/Promise 42))
+
+;; js-await-core
+(let [wait js-await
+      p (js/Promise.resolve 42)]
+  [(js-await p) (clojure.core/js-await p) (wait p)
+   (let [js-await dec] (js-await 3))
+   (try (js-await) false (catch :default _ true))
+   (try (js-await p p) false (catch :default _ true))])
+
+;; js-await-repl
+(js-await (sample.logic/plus-two 40))
+
 ;; invalid-arguments
 [(try (miriclj/js-exports :wrong) false (catch :default _ true))
  (try (miriclj/js-module) false (catch :default _ true))
@@ -63,6 +89,103 @@ r/absent
 (defn via-macro [n] (use-it n))
 
 (ns sample.logic)
+
+;; async-definitions
+(defn ^:async plus-two [n]
+  (+ 2 (await (.resolve js/Promise n))))
+
+(defn ^:async add-offset [p]
+  (this-as self
+    (let [n (await p)]
+      (+ n (.-offset self)))))
+
+(defn ^:async plus-many
+  ([] 42)
+  ([n] (await (plus-two n)))
+  ([x y & more] (+ (await x) (await y) (reduce + 0 more))))
+
+(defn ^:async reject-with [reason]
+  (await (.reject js/Promise reason)))
+
+(defn ^:async pass-through [p]
+  (try p (catch :default e 0)))
+
+(defn ^:async mark-start [observer p]
+  (observer "start")
+  (let [n (await p)]
+    (observer "finish")
+    n))
+
+(defn ^:async ordered-call [obj]
+  (await (.add (.-target obj) (await (.argument obj)))))
+
+;; async-text
+(let [f (^:async fn [n]
+          (try
+            (await (r/slice n))
+            (catch js/TypeError e "invalid")))]
+  [(js-await (f 1)) (js-await (f 2)) (count "😀") (int (first "😀"))])
+
+;; promise-chain
+(let [finished (atom false)
+      p (-> (js/Promise. (fn [resolve _] (resolve 40)))
+            (.then plus-two)
+            (.then (fn [x] (js/Promise.reject x)))
+            (.catch (fn [x] (+ x 1)))
+            (.finally (fn [] (reset! finished true))))]
+  [(js-await p) @finished])
+
+;; async-interop
+(let [p (.resolve js/Promise 40)
+      host #js {:offset 3 :add add-offset}
+      f (^:async fn [x] (+ 4 (await x)))
+      named (fn ^:async compute [x] (+ 5 (await x)))
+      outer (^:async fn [x]
+              (let [inner (^:async fn [y] (+ (await y) (await x)))]
+                (await (inner 6))))]
+  [(js-await p)
+   (js-await (plus-two p))
+   (js-await (.add host p))
+   (js-await (f p))
+   (js-await (named p))
+   (js-await (outer p))
+   (js-await (plus-many))
+   (js-await (plus-many 41))
+   (js-await (plus-many p 1 2 3))
+   (js-await (r/notify plus-two))
+   (js-await (.then p plus-two))])
+
+;; async-errors
+(let [events (atom [])
+      reason (js/Error. "expected")
+      guarded (^:async fn []
+                (try
+                  (await (.reject js/Promise reason))
+                  (catch js/Error e
+                    (swap! events conj (identical? e reason))
+                    (await (plus-two 40)))
+                  (finally
+                    (swap! events conj (await (.resolve js/Promise "clean"))))))
+      cause (^:async fn []
+              (try (await (reject-with reason))
+                   (catch :default e (identical? reason (ex-cause e)))))]
+  [(js-await (guarded)) @events
+   (js-await (cause))
+   (js-await (plus-two 41))])
+
+;; async-scope
+(let [a (agent 40)
+      f (^:async fn []
+          (send a clojure.core/inc)
+          (when (nil? (clojure.core/await a))
+            (send a clojure.core/inc)
+            (when (nil? ((fn [] (await a))))
+              (+ (await (.resolve js/Promise @a))
+                 (let [await dec] (await 1))))))
+      shadow (^:async fn [await] (await 40))]
+  [(js-await (f))
+   (js-await (shadow clojure.core/inc))
+   (do (send a clojure.core/inc) (await a) @a)])
 
 ;; interop
 [(= 1 (let [useState dec] (useState 2)))
@@ -281,6 +404,9 @@ costly
 
 ;; wasi
 (when (empty? (miriclj/js-available-modules)) (try (require '["node:path"]) :unexpected-js-result (catch :default e :no-javascript-modules)))
+
+;; wasi-await
+(try (js-await 42) :unexpected-js-result (catch :default _ :no-js-await))
 
 ;; inspect
 [(miriclj/js-bundle-modules "/test.js.gz")

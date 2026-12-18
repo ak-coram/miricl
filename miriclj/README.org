@@ -344,6 +344,42 @@ the browser worksheet. =(js-available?)= returns =true= on both.
 The worksheet runs in a worker. For DOM access through
 =js/document=, embed miriclj in the page's main thread.
 
+Miriclj uses miricl strings and characters. String indices, slicing
+and regex positions count Unicode scalar values. For example,
+=(count "😀")= returns =1= and =(subs "😀x" 1)= returns ="x"=.
+JavaScript and JVM Clojure count two UTF-16 units for that emoji,
+so offsets can differ. The reader accepts paired Unicode escapes.
+An unpaired surrogate in an escape or a JavaScript string raises
+an error during decoding.
+
+** JavaScript promises
+
+Use [[https://clojurescript.org/reference/async-functions][ClojureScript async function syntax]] to return a JavaScript promise.
+Put =^:async= on the function name or the =fn= symbol. Every arity
+shares that choice. A call starts immediately and can suspend at =await=.
+A nested function needs its own annotation.
+
+#+begin_src clojure
+(defn ^:async plus-two [p]
+  (+ 2 (await p)))
+
+(-> (js/Promise.resolve 40)
+    (.then plus-two)
+    (.then (^:async fn [n] (js/console.log (await n)))))
+#+end_src
+
+The result works with =.then=, =.catch=, =.finally= and =js/Promise.all=.
+Inside =try=, use =await= to catch a rejection there. Returning the promise
+directly lets the caller handle it. Use =catch js/Error= for JavaScript
+errors or =ex-cause= on a =:default= exception to inspect the original
+reason. Values cross the usual JavaScript interop boundary.
+
+At a suspendable REPL, =(js-await (plus-two 40))= yields =42=.
+The ordinary function =clojure.core/js-await= also works in functions
+entered through the asynchronous driver. Outside annotated functions,
+=await= waits for agents. Use =clojure.core/await= for agents in either context.
+Clojure promises and futures use their existing APIs.
+
 ** Prepare and require modules
 
 See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications. The
@@ -354,6 +390,8 @@ See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj
 Select additional entries with =--js-entry= or =miricl.entries=.
 The Node launcher includes Arborist and needs no npm executable. It
 keeps packages and the lockfile under =deps/@entries-npm-modules/=.
+On Windows it loads Rolldown's native binding from a verified copy in
+the user's temporary directory so the project files stay writable.
 Run =miriclj --update-deps= to update packages within the declared ranges.
 
 The Node launcher preloads =deps/@entries-modules.js.gz=. In browser

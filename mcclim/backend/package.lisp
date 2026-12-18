@@ -15,6 +15,7 @@
   ((root :reader browser-root)
    (incoming :initform nil :accessor incoming-events)
    (outgoing :initform nil :accessor outgoing-events)
+   (waiters :initform nil :accessor browser-event-waiters)
    (focus-delivery-token :initform nil :accessor focus-delivery-token)
    (modifiers :initform 0 :accessor browser-modifiers)
    (stack :initform 0 :accessor browser-stack))
@@ -51,7 +52,12 @@
       (if (and (eq (first event) :configure) (eq (first last) :configure)
                (eq (second event) (second last)))
           (setf (first (incoming-events port)) event)
-          (push event (incoming-events port)))))
+          (push event (incoming-events port))))
+    ;; Frames share a port. Wake every current consumer to recheck its
+    ;; predicate and the queues, without banking signals for future waits.
+    (dolist (waiter (browser-event-waiters port))
+      (miricl-threads:signal-semaphore waiter))
+    (setf (browser-event-waiters port) nil))
   ;; This is also the last form of DOM callbacks. Do not return the Lisp
   ;; queue: JS callbacks can return only values supported by the interop.
   (values))

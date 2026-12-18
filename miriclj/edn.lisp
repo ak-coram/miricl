@@ -4,7 +4,7 @@
 
 (defun parse-uuid-value (text)
   (require-text text)
-  (when (and (stringp text) (= 36 (length text))
+  (when (and (= 36 (length text))
              (loop for i below 36 for c = (char text i) always
                (if (member i '(8 13 18 23)) (char= c #\-)
                    (and (< (char-code c) 128) (digit-char-p c 16)))))
@@ -146,7 +146,7 @@
   (let* ((spec (quoted-value (required-form r)))
          (meta (cond ((map-value-p spec) spec)
                      ((and (named-value-p spec) (eq :keyword (named-value-kind spec))) (make-data :map (list spec t)))
-                     ((or (clj-string-p spec) (named-value-p spec)) (make-data :map (list (keyword-value "tag") spec)))
+                     ((or (stringp spec) (named-value-p spec)) (make-data :map (list (keyword-value "tag") spec)))
                      (t (reader-issue r :reader "Expected metadata map, symbol, string or keyword"))))
          (target (required-form r))
          (value (quoted-value target))

@@ -13,6 +13,8 @@
    (observer :initform nil :accessor browser-observer)
    (editor :initform nil :accessor browser-editor)
    (bridge :initform nil :accessor browser-bridge)
+   (wakeup :initform (miricl-threads:make-semaphore) :reader browser-wakeup)
+   (draining :initform nil :accessor browser-draining)
    (state :initform :new :accessor browser-state)
    (failure :initform nil :accessor browser-failure)
    (incoming :initform nil :accessor browser-incoming)
@@ -64,9 +66,11 @@
 ;; Optional local IDE providers retain their own worker authority through STOP.
 (defgeneric close-browser-services (browser))
 (defgeneric browser-services-live-p (browser))
+(defgeneric wait-browser-services (browser))
 (defgeneric release-browser-services (browser))
 (defmethod close-browser-services ((browser t)) (declare (ignore browser)) (values))
 (defmethod browser-services-live-p ((browser t)) (declare (ignore browser)) nil)
+(defmethod wait-browser-services ((browser t)) (declare (ignore browser)) (values))
 (defmethod release-browser-services ((browser t)) (declare (ignore browser)) (values))
 
 (defmacro with-browser-messenger ((browser) &body body)
@@ -119,15 +123,24 @@ work; print depth/length and truncation do not bound their execution time."
         (set-state browser :failed description))))
   (values))
 
+(defun wake-bridge (browser)
+  ;; Coalesce notifications, including ones sent before the bridge parks.
+  ;; Protect the count check and signal as a single operation.
+  (miricl-threads:without-interrupts
+    (let ((wakeup (browser-wakeup browser)))
+      (when (zerop (miricl-threads:semaphore-count wakeup))
+        (miricl-threads:signal-semaphore wakeup)))))
+
 (defun enqueue-input (browser record)
-  ;; No lock, wait, evaluator entry or editor command is allowed in DOM callbacks.
+  ;; DOM callbacks never wait, enter the evaluator or run editor commands.
   (miricl-threads:without-interrupts
     ;; Input after an explicit close request belongs to the closed lifecycle.
     (unless (member (browser-state browser) '(:close-requested :closing :stopping :stopped :failed))
       (if (< (browser-pending browser) +inbox-limit+)
           (progn (push record (browser-incoming browser))
                  (incf (browser-pending browser)))
-          (incf (browser-overflow browser)))))
+          (incf (browser-overflow browser)))
+      (wake-bridge browser)))
   (values))
 (defun request-stop (browser)
   (miricl-threads:without-interrupts
@@ -139,7 +152,8 @@ work; print depth/length and truncation do not bound their execution time."
       (setf (browser-generation browser) nil
             (browser-state browser) :close-requested)
       (push (list :stop) (browser-incoming browser))
-      (incf (browser-pending browser))))
+      (incf (browser-pending browser))
+      (wake-bridge browser)))
   (values))
 (defun next-input (browser)
   (miricl-threads:without-interrupts

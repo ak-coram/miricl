@@ -9,11 +9,21 @@
   (:report (lambda (condition stream)
              (declare (ignore condition))
              (write-string "JavaScript operation failed." stream))))
+(define-condition decoding-error (javascript-error) ()
+  (:report (lambda (condition stream)
+             (declare (ignore condition))
+             (write-string "JavaScript string contains an unpaired surrogate." stream))))
 (define-condition javascript-unavailable (error) ()
   (:report (lambda (condition stream)
              (declare (ignore condition))
              (write-string "This host does not provide JavaScript." stream))))
+(define-condition cannot-await (error) ()
+  (:report (lambda (condition stream)
+             (declare (ignore condition))
+             (write-string "Cannot await JavaScript in this synchronous context." stream))))
+(defun %cannot-await () (error 'cannot-await))
 (defun %raise-error (value) (error 'javascript-error :value value))
+(defun %decoding-error (value) (error 'decoding-error :value value))
 (defun %unavailable () (error 'javascript-unavailable))
 
 (defun available-p () (miricl::%%javascript 0 nil nil nil))
@@ -21,27 +31,54 @@
 (defun global (&optional name) (miricl::%%javascript 2 name nil nil))
 (defun property (object name) (miricl::%%javascript 3 object name nil))
 (defun (setf property) (value object name) (miricl::%%javascript 4 object name value))
+(defmacro ref (object name &rest path)
+  "Read successive properties or use the final property as a SETF place."
+  (dolist (key (cons name path) object)
+    (setq object (list 'property object key))))
 (defun define-data-property (object name value)
   "Define an enumerable, writable, configurable own data property and return OBJECT."
   (miricl::%%javascript 35 object name value))
 (defun call (function &rest arguments) (miricl::%%javascript 5 function +undefined+ arguments))
 (defun call-with-this (function receiver &rest arguments)
   (miricl::%%javascript 5 function receiver arguments))
-(defun invoke (object name &rest arguments) (miricl::%%javascript 6 object name arguments))
 (defun new (constructor &rest arguments) (miricl::%%javascript 7 constructor nil arguments))
 (defun to-js (object) (miricl::%%javascript 8 object nil nil))
 (defun from-js (object) (miricl::%%javascript 9 object nil nil))
-;; For wrappers preserved by FROM-JS, return T for a lone-surrogate string,
-;; epoch nanoseconds for a current-realm instant, or NIL for an opaque value.
-(defmacro %reference-info (object)
-  (list 'miricl::%%javascript 36 object nil nil))
 (defun typeof (object) (miricl::%%javascript 10 object nil nil))
 (defun strict-equal (a b) (miricl::%%javascript 11 a b nil))
-(defun callback (function &key pass-this)
+(defun callback (function &key pass-this async)
   "Wrap FUNCTION for JavaScript. With PASS-THIS, pass the caller's JavaScript
-receiver as the first argument, followed by the ordinary arguments."
+receiver first. With ASYNC, queue a Lisp thread and return a JS promise."
   (check-type function function)
-  (miricl::%%javascript 12 function pass-this nil))
+  (miricl::%%javascript 12 function pass-this (when async 1)))
+(defun can-await-p () (miricl::%%javascript 37 nil nil nil))
+(defun %check-await ()
+  (unless (can-await-p) (if (available-p) (%cannot-await) (%unavailable))))
+(defun await (value)
+  (miricl::%%javascript 38 (to-js value) nil nil))
+(defun start-call (function &rest arguments)
+  (miricl::%%javascript 39 function +undefined+ arguments))
+(defun await-call (function &rest arguments)
+  (%check-await)
+  (await (miricl::%%javascript 39 function +undefined+ arguments)))
+;; Save the receiver before evaluating the key. A getter can throw, mutate
+;; the receiver or reenter Lisp before any argument expression is evaluated.
+(defun %method-form (object name arguments mode)
+  (let* ((receiver (gensym))
+         (target (list 'property receiver name))
+         (call (if (eq mode :call)
+                   (list* 'call-with-this target receiver arguments)
+                   (list 'miricl::%%javascript 39 target receiver (cons 'list arguments)))))
+    (list 'let (list (list receiver object))
+          (if (eq mode :await)
+              (list 'progn (list '%check-await) (list 'await call))
+              call))))
+(defmacro invoke (object name &rest arguments)
+  (%method-form object name arguments :call))
+(defmacro start-invoke (object name &rest arguments)
+  (%method-form object name arguments :start))
+(defmacro await-invoke (object name &rest arguments)
+  (%method-form object name arguments :await))
 (defun subclass (base &rest methods)
   "Extend BASE with alternating JS names and Lisp functions taking THIS first.
 The optional constructor method initializes the instance after super(...args)."
@@ -57,6 +94,13 @@ The optional constructor method initializes the instance after super(...args)."
              (push (callback function :pass-this t) pairs))
     (miricl::%%javascript 34 base (nreverse pairs) nil)))
 (defun array (&rest elements) (miricl::%%javascript 13 elements nil nil))
+
+(defun object (&rest pairs)
+  "Create an ordinary JS object with alternating keys and values as own data properties."
+  (unless (evenp (length pairs)) (error "Expected JavaScript property key/value pairs."))
+  (let ((object (new (global "Object"))))
+    (loop for (key value) on pairs by #'cddr do (define-data-property object key value))
+    object))
 
 ;; Keep CHECK-TYPE and its correction restarts off the native lookup path.
 (defun %module-string (value)
@@ -161,37 +205,79 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
   (check-type table hash-table)
   (case (miricl::%%javascript 16 table nil nil) (1 :key) (2 :value)))
 
-;; These literal descriptors survive COMPILE/COMPILE-FILE. The adapter caches
-;; a resolved function, receiver, and conversion plan by descriptor identity.
+;; These literal descriptors survive COMPILE/COMPILE-FILE. Only module
+;; imports capture *DEFAULT-SYSTEM*. Host services have a separate namespace.
 (defun %import-type-p (type resultp)
   (or (member type '(:value :string :boolean :number :bigint :i32 :u32 :i64 :f32 :f64))
-      (and resultp (eq type :void))))
-(defmacro define-import (name binding parameter-types result-type &key (system *default-system*))
-  (setq system (%system-name system))
+      (and resultp (member type '(:void :promise)))))
+(defmacro define-import (name binding parameter-types result-type
+                         &key module (system *default-system* system-p))
+  "Import a typed host function. :MODULE T or an explicit :SYSTEM selects a live module export."
   (unless (and (symbolp name) name (not (keywordp name))
-               (listp binding) (= (length binding) 2) (every #'stringp binding)
-               (listp parameter-types) (every (lambda (type) (%import-type-p type nil)) parameter-types)
+               (listp binding) (eql (list-length binding) 2) (every #'stringp binding)
+               (listp parameter-types) (list-length parameter-types)
+               (every (lambda (type) (%import-type-p type nil)) parameter-types)
                (%import-type-p result-type t))
     (error 'program-error))
   (let ((parameters (mapcar (lambda (type) (declare (ignore type)) (gensym)) parameter-types)))
     (list 'defun name parameters
       (list 'miricl::%%javascript 14
         (list 'quote (list (first binding) (second binding) parameter-types result-type))
-        (cons 'list parameters) system))))
+        (cons 'list parameters) (if (or module system-p) (%system-name system) t)))))
 
 ;; Public symbols have distinct host identities while the packed bootstrap
 ;; initially creates private, uninterned guest symbols. Import those identities
 ;; only after the library is defined, just as other private bootstrap libraries.
 (let ((package (make-package "MIRICL-JS" :nicknames '("JS") :use '("CL")))
-      (symbols '(available-p value valuep global property define-data-property call call-with-this invoke new
-                 to-js from-js typeof strict-equal callback array +null+ +undefined+
+      (symbols '(available-p value valuep global property ref define-data-property call call-with-this invoke new
+                 to-js from-js typeof strict-equal callback array object +null+ +undefined+
+                 await start-call start-invoke await-call await-invoke can-await-p cannot-await
                  subclass
                  *default-system* module require-module module-export modules available-modules
                  bundle-modules load-module-bundle load-module
                  exports describe-export members describe-path
-                 javascript-error javascript-error-value javascript-unavailable define-import
+                 javascript-error javascript-error-value javascript-unavailable decoding-error define-import
                  make-weak-hash-table hash-table-weakness)))
-  (shadowing-import '(%reference-info %system-name) package)
+  (shadowing-import '(%system-name %check-await) package)
   (shadowing-import symbols package)
   (export symbols package))
 (miricl::%boot-class 'value (list (find-class t)) (find-class 'built-in-class))
+
+(in-package #:miricl-js-ffi)
+
+(defun global () (miricl-js:global))
+(defun valuep (x)
+  (or (eq x +undefined+) (eq x +null+) (miricl-js:valuep x)))
+(defun typeof (x)
+  (case (miricl::%%javascript 47 x nil nil)
+    (0 :undefined) (1 :object) (2 :boolean) (3 :number)
+    (4 :bigint) (5 :string) (6 :symbol) (7 :function)))
+(defun strict-equal (a b)
+  (miricl::%%javascript 48 a b nil))
+(defun %conversion (kind)
+  (ecase kind (:boolean 0) (:number 1) (:bigint 2) (:string 3)))
+(defun box (kind x)
+  (miricl::%%javascript 45 (%conversion kind) x nil))
+(defun unbox (kind x)
+  (miricl::%%javascript 46 (%conversion kind) x nil))
+(defun call (function receiver &rest arguments)
+  (miricl::%%javascript 40 function receiver arguments))
+(defun ref (object key) (miricl::%%javascript 41 object key nil))
+(defun (setf ref) (value object key) (miricl::%%javascript 42 object key value))
+(defun new (constructor &rest arguments)
+  (miricl::%%javascript 43 constructor nil arguments))
+(defun start (function receiver &rest arguments)
+  (miricl::%%javascript 44 function receiver arguments))
+(defun await (value) (miricl::%%javascript 38 value nil nil))
+(defun callback (function &key async)
+  "Pass the receiver first. ASYNC T queues a new thread. ASYNC :IMMEDIATE
+starts that thread now and returns a promise at the first suspension or exit."
+  (check-type function function)
+  (miricl::%%javascript 12 function t (cond ((eq async :immediate) 7) (async 3) (t 2))))
+
+(let ((package (make-package "MIRICL-JS-FFI" :nicknames '("JS-FFI") :use '("CL")))
+      (symbols '(available-p value valuep +null+ +undefined+ global typeof strict-equal
+                 box unbox ref call new callback start await can-await-p cannot-await
+                 javascript-error javascript-error-value javascript-unavailable decoding-error)))
+  (shadowing-import symbols package)
+  (export symbols package))

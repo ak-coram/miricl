@@ -30,7 +30,7 @@
     (then (call $host-file-error (local.get $operation) (local.get $path))))
   #@(call_indirect $filesystem-services (type $filesystem-service-type)
     (local.get $operation) (extern.convert_any (local.get $path))
-    (extern.convert_any (call $thread-current)) (local.get $slot))
+    (ref.null extern) (local.get $slot))
   #@(local.set $status)
   #@(local.set $value)
   #@(if (i32.eq (local.get $status) (i32.const 1))
@@ -39,13 +39,17 @@
       (local.set $thrown (i32.const 1))
       (block $failed
         (try_table (catch $transfer $failed)
-          (loop $wait
-            (call $thread-park (f64.const -1))
-            (call_indirect $filesystem-services (type $filesystem-service-type)
-              (i32.const -1) (extern.convert_any (local.get $path)) (local.get $request) (local.get $slot))
-            (local.set $status) (local.set $value)
-            (br_if $wait (i32.eq (local.get $status) (i32.const 1))))
+          (block $ready
+            (loop $wait
+              ;; Check readiness and replace the park token in one host call.
+              (call_indirect $filesystem-services (type $filesystem-service-type)
+                (i32.const -1) (call $thread-arm) (local.get $request) (local.get $slot))
+              (local.set $status) (local.set $value)
+              (br_if $ready (i32.ne (local.get $status) (i32.const 1)))
+              (call $thread-park (f64.const -1))
+              (br $wait)))
           (local.set $thrown (i32.const 0))))
+      (call $thread-disarm)
       ;; Cancel before a nonlocal exit can retire the waiting thread.
       (call_indirect $filesystem-services (type $filesystem-service-type)
         (i32.const -2) (extern.convert_any (local.get $path)) (local.get $request) (local.get $slot))
@@ -54,12 +58,6 @@
   #@(if (i32.ne (local.get $status) (i32.const 0))
     (then (call $host-file-error (local.get $operation) (local.get $path))))
   #@(ref.cast (ref null eq) (any.convert_extern (local.get $value))))
-
-(define-runtime-function $filesystem-wake (($thread (ref $green-thread))) ()
-  (:export-raw "filesystem-wake")
-  ;; Retain the native thread object, since numeric thread ids can be reused.
-  #@(if (i32.eq (struct.get $green-thread $state (local.get $thread)) (i32.const 1))
-    (then (struct.set $green-thread $state (local.get $thread) (i32.const 0)))))
 
 (define-runtime-function $filesystem-file
     (($path :nullable-object) ($length i32) ($date f64)) (:nullable-object)
@@ -182,6 +180,6 @@
 (define-runtime-section file-host-runtime-wat ()
   #@(type $filesystem-service-type (func (param i32 externref externref) (result externref i32)))
   #@(table $filesystem-services (export "filesystem-services") 3 3 funcref)
-  ($host-file-error) ($host-file) ($filesystem-wake) ($filesystem-file)
+  ($host-file-error) ($host-file) ($filesystem-file)
   ($filesystem-name) ($filesystem-mount) ($filesystem-local-data)
   ($filesystem-pair) ($filesystem-path) ($filesystem-result) ($filesystem-data) ($filesystem-entry-data) ($source-file-p))

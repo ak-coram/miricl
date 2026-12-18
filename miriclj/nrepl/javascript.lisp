@@ -84,7 +84,7 @@
       (case (miriclj::form-kind form)
         (:symbol (or (js-hint form) (js-symbol-target value ns locals)))
         (:literal
-         (let ((class (cond ((miriclj::clj-string-p value) "String")
+         (let ((class (cond ((stringp value) "String")
                             ((realp value) "Number") ((member value '(t :false)) "Boolean"))))
            (when class (js-target nil (list class "prototype") (concatenate 'string "js/" class)))))
         (:js-array (js-target nil '("Array" "prototype") "js/Array"))

@@ -104,6 +104,11 @@
         (incf local-count count)
         (when (and effects collect-locals-p) (dotimes (j count) (push type locals)))))
     (labels ((u () (module-uleb input))
+             (memarg ()
+               (let ((alignment (u)))
+                 (when (logbitp 6 alignment) (u))
+                 (unless (< alignment 128) (unsupported-wasm-optimization))
+                 (u)))
              (label-depth ()
                (let* ((start (wasm-input-position input)) (depth (u)))
                  (when observe-label
@@ -157,10 +162,7 @@
              (setq argument (u)) (setq effect (case code (#x23 (cons 0 1)) (#x24 (cons 1 0))
                                       (#x25 (cons 1 1)) (#x26 (cons 2 0)))))
             ((<= #x28 code #x3e)
-             (let ((alignment (u)))
-               (when (logbitp 6 alignment) (u))
-               (unless (< alignment 128) (unsupported-wasm-optimization))
-               (u))
+             (memarg)
              (setq effect (if (<= code #x35) (cons 1 1) (cons 2 0))))
             ((member code '(#x3f #x40)) (u) (setq effect (cons (if (= code #x40) 1 0) 1)))
             ((member code '(#x41 #x42)) (setq argument (module-sleb input) effect (cons 0 1)))
@@ -213,10 +215,10 @@
                  ((26 27 28 29 30) (setq effect (cons 1 1)))
                  (otherwise (unsupported-wasm-optimization)))))
             ((and (= code #xfd) (null effects))
-             ;; Register-only SIMD has no labels or relocatable indices. Report
-             ;; one instruction spanning its immediates to adjacency observers.
+             ;; Report one instruction spanning its immediates to adjacency observers.
              ;; Effect-dependent passes still decline the entire body.
              (typecase (u)
+               ((or (integer 0 #x0b) (integer #x5c #x5d)) (memarg))
                ((integer #x0c #x0d) (module-span input 16)) ; const, shuffle
                ((integer #x15 #x22) (module-byte input))   ; extract/replace lane
                ((or (integer #x0e #x14) (integer #x23 #x53) (integer #x5e #x99)

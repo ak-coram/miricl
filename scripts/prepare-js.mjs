@@ -1,11 +1,13 @@
 // The Node launcher plans one browser-compatible dependency graph in the
 // application directory. Neither the loader nor the VM needs npm or Rolldown.
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {once} from 'node:events';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
-import {createRequire, isBuiltin} from 'node:module';
+import {createRequire, isBuiltin, registerHooks} from 'node:module';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Worker} from 'node:worker_threads';
 import {gzipSync} from 'node:zlib';
 import {installPackages, readProject} from './npm-install.mjs';
@@ -81,15 +83,60 @@ export async function notices(root, files) {
   return text;
 }
 
-export async function bundleJs(root, deps, specifiers, packages) {
+// A native binding can stay mapped after its worker exits. Windows then
+// prevents updating or deleting the project. Load a byte-checked copy from
+// the user's temp directory, shared only by identical builds of the binding.
+function cachedBinding(source, directory) {
+  const bytes = fsSync.readFileSync(source);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const file = path.join(fsSync.realpathSync(directory), `miricl-rolldown-${digest}.node`);
+  if (!fsSync.existsSync(file)) {
+    const temp = file + '.' + randomUUID();
+    try {
+      fsSync.writeFileSync(temp, bytes, {flag: 'wx', mode: 0o600});
+      try { fsSync.renameSync(temp, file); }
+      catch (error) {
+        // A concurrent preparation may already have loaded the same file.
+        if (!fsSync.existsSync(file)) throw error;
+      }
+    } finally { fsSync.rmSync(temp, {force: true}); }
+  }
+  const stat = fsSync.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== bytes.length || !fsSync.readFileSync(file).equals(bytes))
+    throw Error(`Invalid cached Rolldown binding ${file}.`);
+  return file;
+}
+
+// Keep Rolldown's platform selection. Restrict its imports to this install,
+// including any fallback if a native dependency is missing.
+export function windowsRolldownBindings(modules, directory = tmpdir()) {
+  return registerHooks({
+    resolve(id, context, next) {
+      const result = next(id, context);
+      if (!result.url.startsWith('file:')) return result;
+      const file = fsSync.realpathSync(fileURLToPath(result.url));
+      requireUnder(modules, file);
+      if (!file.endsWith('.node')) return result;
+      return {...result, url: pathToFileURL(cachedBinding(file, directory)).href};
+    }
+  });
+}
+
+async function loadRolldown(deps) {
+  const modules = path.join(deps, 'node_modules');
   const project = createRequire(path.join(deps, 'package.json'));
   const local = async name => {
     const file = project.resolve(name);
-    requireUnder(path.join(deps, 'node_modules', 'rolldown'), file);
+    requireUnder(path.join(modules, 'rolldown'), file);
     return import(pathToFileURL(file));
   };
-  const {rolldown} = await local('rolldown');
-  const {parseSync, Visitor} = await local('rolldown/utils');
+  const hook = process.platform === 'win32' ? windowsRolldownBindings(modules) : undefined;
+  try { return [await local('rolldown'), await local('rolldown/utils')]; }
+  finally { hook?.deregister(); }
+}
+
+export async function bundleJs(root, deps, specifiers, packages) {
+  const [{rolldown}, {parseSync, Visitor}] = await loadRolldown(deps);
   // Keep the synthetic entry out of the application's filename space.
   const entry = '\0miricl-entry.mjs';
   const ids = new Map(), exports = new Map();

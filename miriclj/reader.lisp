@@ -175,34 +175,55 @@
       (reader-issue r :reader "Invalid character in EDN token"))
     (subseq text start pos)))
 
-(defun digit-code (r n base)
+(defun combine-surrogate-pair (high low)
+  (when (and (<= #xd800 high #xdbff) (<= #xdc00 low #xdfff))
+    (+ #x10000 (ash (- high #xd800) 10) (- low #xdc00))))
+
+(defun read-hex-escape (r)
   (let ((code 0))
-    (dotimes (i n)
+    (dotimes (i 4)
       (let ((char (take-source r)))
-        (unless char (reader-issue r :incomplete "Unterminated character escape"))
-        (let ((digit (digit-char-p char base)))
-          (unless digit (reader-issue r :reader "Invalid character escape"))
-          (setf code (+ (* code base) digit)))))
+        (unless char (reader-issue r :incomplete "Unterminated Unicode escape"))
+        (let ((digit (and (< (char-code char) 128) (digit-char-p char 16))))
+          (unless digit (reader-issue r :reader "Expected a hex digit in Unicode escape"))
+          (setf code (+ (* code 16) digit)))))
     code))
 
+(defun escaped-character (r code)
+  ;; Consume paired escapes before constructing a character so neither
+  ;; half can enter a guest string.
+  (cond ((<= #xd800 code #xdbff)
+         (unless (and (eql (peek-source r) #\\) (take-source r) (eql (take-source r) #\u))
+           (reader-issue r :reader "High surrogate U+~4,'0X requires a low surrogate escape" code))
+         (let* ((low (read-hex-escape r)) (scalar (combine-surrogate-pair code low)))
+           (unless scalar
+             (reader-issue r :reader "Expected low surrogate after U+~4,'0X, got U+~4,'0X" code low))
+           (code-char scalar)))
+        ((<= #xdc00 code #xdfff)
+         (reader-issue r :reader "Isolated low surrogate U+~4,'0X" code))
+        (t (code-char code))))
+
 (defun read-string-body (r)
-  (let ((start (source-reader-index r)) (units nil))
-    (loop for c = (take-source r) do
-      (cond ((null c) (reader-issue r :incomplete "Unterminated string"))
-            ((char= c #\")
-             (return (if units (text-from-units units)
-                         (subseq (source-reader-text r) start (1- (source-reader-index r))))))
-            ((char= c #\\)
-             (unless units
-               (setf units (text-units (subseq (source-reader-text r) start (1- (source-reader-index r))))))
-             (let ((escape (take-source r)))
-               (vector-push-extend
-                (case escape
-                  (#\n 10) (#\t 9) (#\r 13) (#\b 8) (#\f 12)
-                  (#\u (digit-code r 4 16)) ((#\" #\\) (char-code escape))
-                  ((nil) (reader-issue r :incomplete "Unterminated string escape"))
-                  (t (reader-issue r :reader "Unsupported string escape ~A" escape))) units)))
-            (units (push-code-units (char-code c) units))))))
+  (let ((start (source-reader-index r)) (text (source-reader-text r)))
+    (flet ((scan ()
+             (loop for c = (take-source r) do
+               (unless c (reader-issue r :incomplete "Unterminated string"))
+               (when (or (char= c #\") (char= c #\\)) (return c)))))
+      (if (char= (scan) #\")
+          (subseq text start (1- (source-reader-index r)))
+          (with-output-to-string (out)
+            (write-string text out :start start :end (1- (source-reader-index r)))
+            (loop for escape = (take-source r) do
+              (write-char
+               (case escape
+                 (#\n #\Newline) (#\t #\Tab) (#\r #\Return) (#\b #\Backspace) (#\f #\Page)
+                 (#\u (escaped-character r (read-hex-escape r))) ((#\" #\\) escape)
+                 ((nil) (reader-issue r :incomplete "Unterminated string escape"))
+                 (t (reader-issue r :reader "Unsupported string escape ~A" escape))) out)
+              (setq start (source-reader-index r))
+              (let ((delimiter (scan)))
+                (write-string text out :start start :end (1- (source-reader-index r)))
+                (when (char= delimiter #\") (return)))))))))
 
 (defparameter *character-names*
   '(("newline" . #\Newline) ("space" . #\Space) ("tab" . #\Tab)
@@ -212,15 +233,17 @@
     (unless first (reader-issue r :incomplete "Expected character after backslash"))
     (let* ((text (if (delimiter-p first) (string first) (token-text r start)))
            (code (cond ((and (= 5 (length text)) (char= #\u (char text 0))
-                             (every (lambda (c) (digit-char-p c 16)) (subseq text 1)))
+                             (every (lambda (c) (and (< (char-code c) 128) (digit-char-p c 16))) (subseq text 1)))
                         (parse-integer text :start 1 :radix 16))
                        ((and (<= 2 (length text) 4) (char= #\o (char text 0))
                              (every (lambda (c) (digit-char-p c 8)) (subseq text 1)))
                         (parse-integer text :start 1 :radix 8)))))
-      (or (when (and (= 1 (length text)) (<= (char-code first) #xffff)) first)
+      (or (when (= 1 (length text)) first)
           (cdr (assoc text *character-names* :test #'string=))
           (and code (or (char/= (char text 0) #\o) (<= code #o377))
-               (<= code #xffff) (not (<= #xd800 code #xdfff)) (code-char code))
+               (prog1 (escaped-character r code)
+                 (unless (delimiter-p (peek-source r))
+                   (reader-issue r :reader "Unexpected suffix on character literal"))))
           (reader-issue r :reader "Invalid character literal \\~A" text)))))
 
 (defun parse-clj-number (r text)
@@ -603,11 +626,7 @@
 
 (defun write-clj-string (value s)
   (write-char #\" s)
-  (if (unit-string-p value)
-      (loop for unit across (unit-string-units value) do
-        (if (<= #xd800 unit #xdfff) (format s "\\u~4,'0X" unit)
-            (write-escaped-character (code-char unit) s)))
-      (loop for c across value do (write-escaped-character c s)))
+  (loop for c across value do (write-escaped-character c s))
   (write-char #\" s))
 
 (defun write-clj-decimal (value s)
@@ -652,20 +671,15 @@
         ((eq :js-undefined value) (write-string "#js/undefined" s))
         ((eq t value) (write-string "true" s))
         ((eq :false value) (write-string "false" s))
-        ((clj-string-p value)
-         (let* ((text (if (unit-string-p value) (unit-string-units value) value))
-                (truncated (and preview (> (length text) 256))))
-           (when truncated
-             (setf value (if (unit-string-p value) (make-unit-string (subseq text 0 256)) (subseq text 0 256))))
-           (if readably (write-clj-string value s) (write-output-text value s))
+        ((stringp value)
+         (let ((truncated (and preview (> (length value) 256))))
+           (when truncated (setf value (subseq value 0 256)))
+           (if readably (write-clj-string value s) (write-string value s))
            (when truncated (write-string "..." s))))
         ((clj-pattern-p value) (print-regex value s))
         ((clj-uuid-p value) (format s "#uuid \"~A\"" (clj-uuid-text value)))
         ((clj-conditional-p value) (write-string (clj-conditional-text value) s))
         ((clj-instant-p value) (write-instant value s t))
-        ((surrogate-p value)
-         (if readably (format s "\\u~4,'0X" (surrogate-code value))
-             (write-output-text (scalar-text-value value) s)))
         ((characterp value)
          (if readably
              (progn (write-char #\\ s) (princ (or (car (rassoc value *character-names*)) value) s))

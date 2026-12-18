@@ -144,13 +144,13 @@
          (row (js:invoke button "getBoundingClientRect")))
     (when (focus-requested view)
       (setf (focus-requested view) nil)
-      (js:invoke button "focus" (props "preventScroll" t)))
+      (js:invoke button "focus" (js:object "preventScroll" t)))
     (when (or (< (property row "top") (property box "top"))
               (< (property row "left") (property box "left"))
               (> (property row "bottom") (property box "bottom"))
               (> (property row "right") (property box "right")))
       (js:invoke button "scrollIntoView"
-        (props "block" "nearest" "inline" "nearest" "container" "nearest")))))
+        (js:object "block" "nearest" "inline" "nearest" "container" "nearest")))))
 
 ;;; Commands and focus
 

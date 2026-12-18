@@ -2,7 +2,7 @@
 (assert (js:strict-equal (js:module-export "widget" "version") 1))
 (let ((js:*default-system* "app"))
   (eval '(js:define-module "widget" :package :app-widget))
-  (eval '(js:define-import widget-version ("widget" "getVersion") () :i32)))
+  (eval '(js:define-import widget-version ("widget" "getVersion") () :i32 :module t)))
 
 (defun check-system-modules ()
   (assert (equal (js:modules) '("unique" "widget")))

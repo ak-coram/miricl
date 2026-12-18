@@ -5,9 +5,12 @@
   (make-condition 'clj-error :category :javascript :message "JavaScript operation failed" :cause cause))
 
 (defun raise-foreign-error (condition)
-  (if (typep condition 'js:javascript-unavailable)
-      (raise-clj :javascript-unavailable "This host does not provide JavaScript")
-      (error (javascript-exception (js:javascript-error-value condition)))))
+  (cond ((typep condition 'js:javascript-unavailable)
+         (raise-clj :javascript-unavailable "This host does not provide JavaScript"))
+        ((typep condition 'js:decoding-error)
+         (error 'clj-error :category :javascript :message (princ-to-string condition)
+                :cause (js:javascript-error-value condition)))
+        (t (error (javascript-exception (js:javascript-error-value condition))))))
 
 (defmacro with-foreign-errors (&body body)
   `(handler-case (progn ,@body)
@@ -20,10 +23,10 @@
   #-sbcl (js:valuep value))
 
 (defun foreign-function-p (value)
-  (and (foreign-value-p value) (string= "function" (js:typeof value))))
+  (and (foreign-value-p value) (eq :function (js-ffi:typeof value))))
 
 (defun foreign-identical-p (a b)
-  (and (foreign-value-p a) (foreign-value-p b) (js:strict-equal a b)))
+  (and (foreign-value-p a) (foreign-value-p b) (js-ffi:strict-equal a b)))
 
 (defun foreign-instance-p (constructor value)
   ;; Test references in the current realm without converting a Clojure
@@ -35,7 +38,7 @@
              (test (if (member (js:from-js hook) (list js:+null+ js:+undefined+))
                        (js:property (js:property (js:global "Function") "prototype") key)
                        hook)))
-        (js:from-js (js:call (js:global "Boolean") (js:call-with-this test constructor value)))))))
+        (js:from-js (js:call (js:global "Boolean") (js-ffi:call test constructor value)))))))
 
 (defun foreign-throw (value)
   (when (and (foreign-value-p value)
@@ -65,32 +68,29 @@
          (instant (and (foreign-value-p temporal) (js:property temporal "Instant"))))
     (and (foreign-function-p instant) instant)))
 
-(defun from-foreign-reference (value)
-  ;; Only preserved wrappers need this handler. Lisp callback exits and
-  ;; errors in subsequent UTF-16 reads must propagate to the caller.
-  (let ((info (handler-case (js::%reference-info value)
-                (js:javascript-error () nil))))
-    (cond ((null info) value)
-          ((eq info t)
-           (let* ((size (truncate (js:from-js (js:property value "length"))))
-                  (units (make-array size)))
-             (dotimes (i size)
-               (setf (aref units i) (truncate (js:from-js (js:invoke value "charCodeAt" i)))))
-             (text-from-units units)))
-          ((instant-nanos-p info) (make-clj-instant info))
-          (t value))))
+(defun from-foreign-object (value)
+  ;; Only the current realm's Instant getter can validate the receiver.
+  ;; Ignore JS failures during this optional probe, preserving Lisp exits.
+  (handler-case
+      (let ((instant (temporal-instant-constructor)))
+        (when (and instant (js:from-js (js:invoke instant (js:property (js:global "Symbol") "hasInstance") value)))
+          (let ((nanos (js:invoke (js:global "Reflect") "get" (js:property instant "prototype")
+                                  "epochNanoseconds" value)))
+            (when (eq :bigint (js-ffi:typeof nanos))
+              (let ((n (js-ffi:unbox :bigint nanos)))
+                (when (instant-nanos-p n) (return-from from-foreign-object (make-clj-instant n))))))))
+    (js:javascript-error () nil))
+  value)
 
 (defun from-foreign (wrapped)
-  (let ((value (js:from-js wrapped)))
-    (cond ((null value) :false)
-          ((eq value js:+null+) nil)
-          ((eq value js:+undefined+) :js-undefined)
-          ;; The Lisp bridge returns a double for Number and an integer for
-          ;; BigInt. Preserve even small BigInts through callbacks.
-          ((floatp value) (foreign-number value))
-          ((integerp value) (make-bigint value))
-          ((eq value wrapped) (from-foreign-reference value))
-          (t value))))
+  (case (js-ffi:typeof wrapped)
+    (:undefined :js-undefined)
+    (:boolean (or (js-ffi:unbox :boolean wrapped) :false))
+    (:number (foreign-number (js-ffi:unbox :number wrapped)))
+    (:bigint (make-bigint (js-ffi:unbox :bigint wrapped)))
+    (:string (js-ffi:unbox :string wrapped))
+    (:object (unless (js-ffi:strict-equal wrapped js:+null+) (from-foreign-object wrapped)))
+    (otherwise wrapped)))
 
 (defvar *foreign-callbacks* nil)
 (defvar *pending-receiver* nil)
@@ -108,9 +108,9 @@
     ;; Borrowed JS methods need their original receiver and arguments.
     (when (and (not (clj-function-p target)) (foreign-function-p target))
       (return-from invoke-callback
-        (with-foreign-errors (apply #'js:call-with-this target self wrapped))))
+        (with-foreign-errors (apply #'js-ffi:call target self wrapped))))
     (let ((args (mapcar #'from-foreign wrapped)))
-      (to-foreign
+      (foreign-operand
         (if arities
             (let* ((n (length args))
                    (arity (cond ((assoc n (clj-function-fixed target)) n)
@@ -131,7 +131,7 @@
                 (invoke-callback callable self wrapped))))))
 
 (defun foreign-callback (callable)
-  (js:callback (callback-adapter callable) :pass-this t))
+  (js-ffi:callback (callback-adapter callable)))
 
 (defun checked-callback-adapter (callable)
   (unless (truthy-p (funcall (core-function "ifn?") callable))
@@ -152,35 +152,33 @@
         (handler-case (apply #'js:subclass (first args) methods)
           (simple-error (condition) (raise-clj :argument "~A" condition)))))))
 
-(defun foreign-unit-string (units)
-  ;; JS strings can contain unmatched surrogates. Pass bounded groups of UTF-16
-  ;; units, even for long strings whose length exceeds the host argument limit.
-  (let ((parts (js:array)) (constructor (js:global "String")))
-    (loop for start from 0 below (length units) by 256 do
-      (js:invoke parts "push"
-        (apply #'js:invoke constructor "fromCharCode"
-               (coerce (subseq units start (min (+ start 256) (length units))) 'list))))
-    (js:invoke parts "join" "")))
-
 (defun foreign-instant (value)
   (let ((instant (temporal-instant-constructor)))
     (unless instant
       (raise-clj :javascript-unavailable "This host does not provide Temporal.Instant"))
-    (js:invoke instant "fromEpochNanoseconds"
-               (js:call (js:global "BigInt") (clj-instant-nanos value)))))
+    (js:invoke instant "fromEpochNanoseconds" (js-ffi:box :bigint (clj-instant-nanos value)))))
 
 (defun to-foreign (value)
   (cond ((or (stringp value) (foreign-value-p value) (realp value) (eq value t)) value)
         ((null value) js:+null+)
         ((eq value :false) nil)
         ((eq value :js-undefined) js:+undefined+)
-        ((clj-bigint-p value) (js:call (js:global "BigInt") (clj-bigint-integer value)))
+        ((clj-bigint-p value) (js-ffi:box :bigint (clj-bigint-integer value)))
         ((clj-uuid-p value) (clj-uuid-text value))
         ((clj-instant-p value) (foreign-instant value))
-        ((unit-string-p value) (foreign-unit-string (unit-string-units value)))
-        ((clj-character-p value) (to-foreign (scalar-text-value value)))
+        ((characterp value) (string value))
         ((or (clj-function-p value) (clj-multifn-p value) (functionp value)) (foreign-callback value))
         (t (raise-clj :type "Value requires explicit conversion before passing to JavaScript"))))
+
+(defun foreign-operand (value)
+  ;; TO-FOREIGN also supplies portable literals to the compiler. Allocate
+  ;; wrappers only where a raw JS operation or callback needs an operand.
+  (let ((x (if (or (eq value js:+null+) (eq value js:+undefined+)) value (to-foreign value))))
+    (cond ((or (eq x t) (null x)) (js-ffi:box :boolean x))
+          ((stringp x) (js-ffi:box :string x))
+          ((integerp x) (js-ffi:box (if (< -9007199254740992 x 9007199254740992) :number :bigint) x))
+          ((realp x) (js-ffi:box :number (float x 1d0)))
+          (t x))))
 
 (defun foreign-root (name)
   (with-foreign-errors
@@ -275,20 +273,61 @@
 
 (defun foreign-get (receiver key)
   (with-foreign-errors
-    (from-foreign (js:property (to-foreign receiver) (to-foreign key)))))
+    (from-foreign (js-ffi:ref (foreign-operand receiver) (foreign-operand key)))))
 
 (defun foreign-set (receiver key value)
   (with-foreign-errors
-    (setf (js:property (to-foreign receiver) (to-foreign key)) (to-foreign value))
+    (setf (js-ffi:ref (foreign-operand receiver) (foreign-operand key)) (foreign-operand value))
     value))
 
 (defun foreign-call-list (callee receiver args)
   (with-foreign-errors
-    (from-foreign (apply #'js:call-with-this (to-foreign callee) (to-foreign receiver)
-                         (mapcar #'to-foreign args)))))
+    (from-foreign (apply #'js-ffi:call (foreign-operand callee) (foreign-operand receiver)
+                         (mapcar #'foreign-operand args)))))
 
 (defun foreign-call (callee receiver &rest args)
   (foreign-call-list callee receiver args))
+
+;; Capture the Lisp arguments directly. Sending them to JS and back would
+;; lose opaque Clojure values and force conversion before the body runs.
+(defun async-worker (worker)
+  (lambda (&rest arguments)
+    (let ((receiver *pending-receiver*) (bindings *var-bindings*)
+          (namespace *current-namespace*) (mode *evaluation-mode*))
+      (setq *pending-receiver* nil)
+      (flet ((run (this)
+               (declare (ignore this))
+               (let ((*pending-receiver* receiver)
+                     (*var-bindings* bindings) (*conveyed-bindings* bindings)
+                     (*current-namespace* namespace) (*evaluation-mode* mode))
+                 (handler-case (foreign-operand (apply worker arguments))
+                   (clj-error (condition)
+                     ;; Forward an uncaught JS rejection unchanged.
+                     (if (eq :javascript (clj-error-category condition))
+                         (error 'js:javascript-error :value (clj-error-cause condition))
+                         (error condition)))))))
+        (with-foreign-errors
+          (js-ffi:start (js-ffi:callback #'run :async :immediate) js:+undefined+))))))
+
+;; For immediate calls inside await, observe the result before converting
+;; it to a Clojure value or giving another thread a chance to run.
+(defun start-foreign-call (callee receiver &rest args)
+  (with-foreign-errors
+    (apply #'js-ffi:start (foreign-operand callee) (foreign-operand receiver)
+           (mapcar #'foreign-operand args))))
+
+(defun invoke-for-await (callee &rest args)
+  (if (foreign-value-p callee)
+      (apply #'start-foreign-call callee :js-undefined args)
+      (apply #'invoke-value callee args)))
+
+(defun await-javascript (value)
+  (unless (and (javascript-available-p) (js-ffi:can-await-p))
+    (raise-clj :javascript-unavailable "await requires a suspendable JavaScript host"))
+  (with-foreign-errors
+    (from-foreign (js-ffi:await (foreign-operand value)))))
+
+(defcore "js-await" (1 1) (value) (await-javascript value))
 
 (defun interop-new (constructor &rest args)
   (let ((type (gethash constructor *concrete-types*)))
@@ -299,7 +338,7 @@
           ((member constructor '(:exception-class :runtime-exception-class))
            (when (cddr args) (raise-clj :arity "Exception accepts at most a message and a cause"))
            (destructuring-bind (&optional message cause) args
-             (unless (and (or (null message) (clj-string-p message)
+             (unless (and (or (null message) (stringp message)
                               (and (null (cdr args)) (typep message 'clj-error)))
                           (or (null cause) (typep cause 'clj-error)))
                (raise-clj :type "Expected an exception message and optional cause"))
@@ -307,19 +346,19 @@
                              :message (if (typep message 'clj-error) (princ-to-string message) message)
                              :cause (if (typep message 'clj-error) message cause))))
           (t (with-foreign-errors
-               (from-foreign (apply #'js:new (to-foreign constructor) (mapcar #'to-foreign args))))))))
+               (from-foreign (apply #'js-ffi:new (foreign-operand constructor) (mapcar #'foreign-operand args))))))))
 
 (defun foreign-array (&rest elements)
   (with-foreign-errors (apply #'js:array (mapcar #'to-foreign elements))))
 
 (defun foreign-object ()
-  (with-foreign-errors (js:new (js:global "Object"))))
+  (with-foreign-errors (js:object)))
 
 (defun foreign-constant-object (fields)
   ;; Only the scalar operands are shared. Construction and each own
   ;; property definition can enter JavaScript, even for a quoted object.
   (with-foreign-errors
-    (let ((object (js:new (js:global "Object"))))
+    (let ((object (js:object)))
       (loop for i from 0 below (length fields) by 2 do
         (js:define-data-property object (svref fields i) (svref fields (1+ i))))
       object)))
@@ -367,16 +406,17 @@
   (reduce (lambda (owner member) (named-hir 'foreign-get owner (constant-hir member)))
           (rest path) :initial-value (named-hir 'foreign-root (constant-hir (first path)))))
 
-(defun lower-foreign-invocation (callee receiver args environment)
-  (apply #'named-hir 'foreign-call callee receiver (exprs args environment)))
+(defun lower-foreign-invocation (callee receiver args environment awaited)
+  (apply #'named-hir (if awaited 'start-foreign-call 'foreign-call)
+         callee receiver (exprs args environment)))
 
-(defun lower-foreign-global-call (form name args environment)
+(defun lower-foreign-global-call (form name args environment awaited)
   (let ((path (js-path form name)))
     (if (rest path)
         (let* ((receiver (lower-foreign-path (butlast path)))
                (callee (named-hir 'foreign-get receiver (constant-hir (car (last path))))))
-          (lower-foreign-invocation callee receiver args environment))
-        (lower-foreign-invocation (lower-foreign-path path) (constant-hir :js-undefined) args environment))))
+          (lower-foreign-invocation callee receiver args environment awaited))
+        (lower-foreign-invocation (lower-foreign-path path) (constant-hir :js-undefined) args environment awaited))))
 
 (defun dot-name-p (name)
   (and (stringp name) (plusp (length name)) (char= (char name 0) #\.)))
@@ -399,7 +439,7 @@
         (compile-error-at form "Invalid member access ~A" member))
       (values receiver key field arguments))))
 
-(defun lower-dot (form environment)
+(defun lower-dot (form environment awaited)
   (multiple-value-bind (target key field args) (dot-parts form)
     (when (and (not field) (null args) (equal key "getTime"))
       (return-from lower-dot (named-hir 'interop-get-time (lower-expression target environment nil))))
@@ -408,12 +448,12 @@
     (let* ((object (lower-expression target environment nil))
            (receiver (if field object (named-hir 'foreign-method-receiver object)))
            (value (named-hir 'interop-member receiver (constant-hir key) (constant-hir field))))
-      (if field value (lower-foreign-invocation value receiver args environment)))))
+      (if field value (lower-foreign-invocation value receiver args environment awaited)))))
 
 (defun foreign-method-receiver (object)
   ;; Look up the method and bind its this value on the same JS object.
   (if (foreign-value-p object) object
-      (with-foreign-errors (js:to-js (to-foreign object)))))
+      (with-foreign-errors (foreign-operand object))))
 
 (defun interop-get-time (receiver)
   (if (clj-instant-p receiver) (clj-instant-millis receiver)
@@ -465,7 +505,7 @@
   (let ((seen (empty-set-storage)) (prototype-seen nil))
     (loop for (key) on pairs by #'cddr
              for spelling = (form-value key) do
-         (unless (or (and (eq (form-kind key) :literal) (clj-string-p spelling))
+         (unless (or (and (eq (form-kind key) :literal) (stringp spelling))
                      (and (eq (form-kind key) :keyword) (not (namespace-separator spelling))))
            (return "JavaScript literal keys must be strings or unqualified keywords"))
          (let ((original (quoted-value key)))

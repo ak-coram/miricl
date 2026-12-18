@@ -1528,7 +1528,7 @@
                       (ecase minimum
                         (1 '(0 (:null) (:null)))
                         (2 '(0 1 (:null)))
-                        (3 (if (equal name '(setf miricl-js:property)) '(1 2 0) '(0 1 2))))))))
+                        (3 (if (consp name) '(1 2 0) '(0 1 2))))))))
 
 (defun short-primitive-entries ()
   ;; Sealed kernel imports cover a few additional bootstrap operations. Keep

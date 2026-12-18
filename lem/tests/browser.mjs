@@ -176,9 +176,11 @@ try {
     await lisp(`(lem:send-event (lambda () ${form} (lem:redraw-display) (setf *browser-test-event-sequence* ${expected}))) (values)`);
     await wait(async()=>await lisp(`(>= *browser-test-event-sequence* ${expected})`)==='T\n','Queued editor operation did not finish');
   };
+  // The saved image has no worker threads. A baseline sampled after startup
+  // would also contain the editor exit watcher, which must stop too.
+  const noWorkers = async () => await lisp(
+    '(equal (miricl-threads:all-threads) (list (miricl-threads:current-thread)))') === 'T\n';
   await lisp(`(defparameter *browser-test-source* (lem:current-window))
-    (defparameter *browser-test-threads* (set-difference (bt2:all-threads)
-      (list (lem-browser::browser-editor lem-browser:*browser*) (lem-browser::browser-bridge lem-browser:*browser*))))
     (defparameter *browser-test-popup* nil) (defparameter *browser-test-popup-view* nil)
     (defparameter *browser-test-new-popup* nil) (defparameter *browser-test-split* nil) (values)`);
   const show = (text, timeout = 'nil', style = "'(:gravity :follow-cursor :background-color \"#314159\" :cursor-invisible t)") =>
@@ -598,7 +600,7 @@ try {
     (null (lem-browser::view-canvas *browser-test-old-view*))
     (null (lem-browser::view-backing *browser-test-old-view*))
     (null (lem-browser::view-context *browser-test-old-view*)) t)`),'T\n');
-  await wait(async()=>await lisp('(null (set-exclusive-or *browser-test-threads* (bt2:all-threads) :test #\'eq))')==='T\n','Owned editor/message threads remained after STOP');
+  await wait(noWorkers, 'Owned editor/message threads remained after STOP');
   assert.equal(await lisp('(string= (lem:buffer-text *browser-test-stopped-buffer*) "abc\ndA!λzptqvS")'), 'T\n');
   await lisp('(lem-browser:start-editor) (values)');
   stage='restart';
@@ -624,7 +626,7 @@ try {
   observations.push({stopRestartRejectsStaleExpirations:true});
   await lisp('(lem-browser:stop-editor) (values)');
   await wait(async () => await lisp('(getf (lem-browser:editor-status) :state)') === ':STOPPED\n', 'Restarted editor did not stop');
-  await wait(async()=>await lisp('(null (set-exclusive-or *browser-test-threads* (bt2:all-threads) :test #\'eq))')==='T\n','Restart left owned threads');
+  await wait(noWorkers, 'Restart left owned threads');
   assert.equal(await js('document.querySelectorAll(".lem-editor").length'),0);
   assert.equal(await lisp('(and (null (lem:get-frame lem-browser:*browser*)) (null (lem-browser::browser-popups lem-browser:*browser*)) (null (lem-browser::browser-views lem-browser:*browser*)) t)'),'T\n');
   assert.deepEqual(exceptions, []);

@@ -12,6 +12,8 @@ const files = new Map([
 // A cached image can skip the build that normally creates this directory.
 await fs.mkdir(new URL('../build/', import.meta.url), {recursive: true});
 const backend = ['package', 'port', 'input', 'windows', 'medium', 'fonts', 'bitmaps'];
+const abandonBitmap = await fs.readFile(new URL('abandon-bitmap.lisp', import.meta.url), 'utf8');
+const inputWait = await fs.readFile(new URL('input-wait.lisp', import.meta.url), 'utf8');
 for (const name of backend) files.set(`/${name}.lisp`, await fs.readFile(new URL(`../backend/${name}.lisp`, import.meta.url)));
 const frame = `(in-package :cl-user)
   (dolist (case '(((0 3 8 10) (4 0 12 9) (4 3 8 9))
@@ -119,6 +121,22 @@ try {
  for (const name of backendPresent && !${process.argv.includes('--source-backend')} ? [] : ${JSON.stringify(backend)}) {
    app.mountFile('/'+name+'.lisp', await (await fetch('./'+name+'.lisp')).text());
    await app.evaluateAsync('(load "/'+name+'.lisp") (values)', {eof:true});
+ }
+ await app.evaluateAsync(${JSON.stringify(inputWait)}, {eof:true});
+ const decode = globalThis.createImageBitmap;
+ const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+ globalThis.bitmapStarted = started.promise;
+ globalThis.createImageBitmap = () => { started.resolve(); return delayed.promise; };
+ try {
+   await app.evaluateAsync(${JSON.stringify(abandonBitmap)}, {eof:true});
+   const bitmap = await decode.call(globalThis, new ImageData(1, 1));
+   delayed.resolve(bitmap);
+   // The worker installed its cleanup reaction before the join returned.
+   await delayed.promise;
+   if (bitmap.width !== 0) throw Error('Interrupted decoder retained an open bitmap');
+ } finally {
+   globalThis.createImageBitmap = decode;
+   delete globalThis.bitmapStarted;
  }
  await app.evaluateAsync(${JSON.stringify(frame)}, {eof:true});
  globalThis.ready = true;

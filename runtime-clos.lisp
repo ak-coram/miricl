@@ -62,7 +62,11 @@
     (miricl-js:define-data-property %%js-define-data-property 35 3 3)
     (miricl-js:call %%js-call 5 1 nil)
     (miricl-js:call-with-this %%js-call-with-this 5 2 nil)
-    (miricl-js:invoke %%js-invoke 6 2 nil)
+    (miricl-js-ffi:call %%js-ffi-call 40 2 nil)
+    (miricl-js-ffi:ref %%js-ffi-ref 41 2 2)
+    ((setf miricl-js-ffi:ref) %%js-ffi-set 42 3 3)
+    (miricl-js-ffi:new %%js-ffi-new 43 1 nil)
+    (miricl-js-ffi:start %%js-ffi-start 44 2 nil)
     (miricl-js:new %%js-new 7 1 nil)
     (miricl-js:to-js %%js-to-js 8 1 1)
     (miricl-js:from-js %%js-from-js 9 1 1)
@@ -228,7 +232,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (or (member symbol *mop-symbols*)
         (and package
              (member (package-name package)
-                     '("MIRICL-JS" "MIRICL-THREADS" "MIRICL-DEBUGGER" "MIRICL-CORE"
+                     '("MIRICL-JS" "MIRICL-JS-FFI" "MIRICL-THREADS" "MIRICL-DEBUGGER" "MIRICL-CORE"
                        "MIRICL-BUNDLE" "MIRICL-COMPILER" "MIRICL-NET") :test #'equal)
              (eq (nth-value 1 (find-symbol (symbol-name symbol) package)) :external)))))
 

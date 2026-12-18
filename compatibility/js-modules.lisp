@@ -181,23 +181,24 @@
 
 (js:define-import dependency-mode ("miriclCommand" "dependencyMode") () :string)
 (js:define-import prepare-project ("miriclCommand" "prepareProject")
-  (:value :string :boolean :string :string) :value)
+  (:value :string :boolean :string :string) :promise)
 
 (defun preparation-mode ()
+  (unless (js:can-await-p) (error 'js:cannot-await))
   (or (and (js:available-p)
            (handler-case (dependency-mode) (js:javascript-error () nil)))
       (error "Dependency preparation requires the Node launcher. Run miricl --prepare-deps SYSTEM.")))
 
 (defun submit-dependencies (root update &optional (definition ""))
-  (let* ((rows (js:array))
-         (request (progn
-                    (dolist (entry (js-dependencies root))
-                      (js:invoke rows "push" (apply #'js:array entry)))
-                    (prepare-project rows definition update (js-project-key root) (asdf:component-name root)))))
-    ;; SLEEP parks this green thread while Node resolves the worker promise.
-    (loop until (js:from-js (js:property request "done")) do (sleep 0.02))
-    (let ((message (js:from-js (js:property request "error"))))
-      (when (stringp message) (error "Dependency preparation failed: ~A" message)))))
+  (let ((rows (js:array)))
+    (dolist (entry (js-dependencies root))
+      (js:invoke rows "push" (apply #'js:array entry)))
+    (handler-case
+        (js:await (prepare-project rows definition update (js-project-key root) (asdf:component-name root)))
+      (js:javascript-error (condition)
+        (let ((reason (js:javascript-error-value condition)))
+          (error "Dependency preparation failed: ~A"
+                 (js:from-js (js:call (js:global "String") reason))))))))
 
 (defmethod asdf:perform :before ((operation update-deps-op) (root asdf:system))
   ;; UPDATE-DEPS refreshes earlier so definition-time prerequisites see

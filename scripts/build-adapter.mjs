@@ -5,12 +5,13 @@ import path from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {rolldown} from 'rolldown';
 
-async function bundle(input, {plugins, inline = false, node = false} = {}) {
+async function bundle(input, {plugins, define, inline = false, node = false} = {}) {
   const build = await rolldown({
     input: path.resolve(import.meta.dirname, input),
     platform: 'neutral',
     external: /^node:/u,
     plugins,
+    transform: {define},
     onLog(level, log, handler) {
       if (log.code === 'UNRESOLVED_IMPORT') throw new Error(log.message);
       handler(level, log);
@@ -48,8 +49,10 @@ export function clojureAdapterSource(source) {
   }]});
 }
 
-export function adapterSource({terminal = true} = {}) {
-  return terminal ? bundle('repl.mjs', {node: true}) : bundle('miricl.mjs');
+export function adapterSource({terminal = true, stringModule} = {}) {
+  // The host builds the reader with the same packed vector layout as the image.
+  const define = {'import.meta.miriclStringModule': stringModule ? JSON.stringify([...stringModule]) : 'undefined'};
+  return bundle(terminal ? 'repl.mjs' : 'miricl.mjs', {node: terminal, define});
 }
 
 export function loaderSource() {
@@ -63,14 +66,15 @@ export async function inlineLoaderSource() {
 }
 
 if (import.meta.main) {
-  const [option, file] = process.argv.slice(2);
+  const [option, file, helper] = process.argv.slice(2);
   if (option === '--inline-loader') {
     process.stdout.write(await inlineLoaderSource());
   } else {
     const embedded = option === '--embedded';
     const output = path.resolve(embedded ? file ?? 'miricl-adapter.gz' : option ?? 'miricl.js');
     await fs.mkdir(path.dirname(output), {recursive: true});
-    const text = await adapterSource({terminal: !embedded});
+    const stringModule = embedded && helper ? await fs.readFile(helper) : undefined;
+    const text = await adapterSource({terminal: !embedded, stringModule});
     await fs.writeFile(output, embedded ? compressedAdapter(text) : text);
     if (!embedded)
       await fs.writeFile(path.join(path.dirname(output), 'miricl-loader.mjs'), await loaderSource());

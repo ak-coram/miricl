@@ -9,8 +9,9 @@ import {HostFilesystem} from '../../scripts/host-filesystem.mjs';
 import {enableCompilationStatistics, disableCompilationStatistics, readCompilationStatistics,
   collectCompilationStatistics} from '../../scripts/compilation-statistics.mjs';
 
+const filesystemTest = {advanceDate() { unixTime++; }};
 const vm = await Miricl.instantiate(fs.readFileSync(process.argv[2] ?? 'miricl.wasm'), {
-  imports: {filesystemTest: {advanceDate() { unixTime++; }}},
+  imports: {filesystemTest},
 });
 const fetch = globalThis.fetch;
 const encoder = new TextEncoder();
@@ -60,6 +61,72 @@ globalThis.fetch = async (url, {signal}) => {
 };
 
 let provider;
+async function checkWaitLifetime() {
+  const untilTurn = () => new Promise(resolve => setImmediate(resolve));
+  const clock = vm.hostService.bind(vm);
+  let now = clock(1);
+  vm.hostService = (op, argument) => op === 1 ? now : clock(op, argument);
+  let request;
+  const gate = () => {
+    const started = Promise.withResolvers(), response = Promise.withResolvers();
+    request = {started, response};
+    return request;
+  };
+  provider = new DevFilesystem(vm);
+  provider.operation = (_op, name, signal) => {
+    request.started.resolve({name, signal});
+    return request.response.promise;
+  };
+  const stat = {kind: 5, date: 3908988800};
+  let resumed, asleep, finished;
+  filesystemTest.sleeping = () => asleep.resolve();
+  filesystemTest.finished = () => finished.resolve();
+  filesystemTest.resumed = () => { resumed = true; };
+  await vm.evaluateAsync(fs.readFileSync(new URL('./dev-file-interrupt.lisp', import.meta.url), 'utf8'));
+  for (const kind of ['file', 'join', 'lock', 'semaphore']) {
+    const outer = gate();
+    asleep = Promise.withResolvers();
+    finished = Promise.withResolvers();
+    resumed = false;
+    const pending = vm.evaluateAsync(`(test-interrupt-wait :${kind})`);
+    await Promise.race([Promise.all([asleep.promise, finished.promise]), pending.then(() => {
+      throw Error(`The ${kind} wait returned before both notifications.`);
+    })]);
+    if (kind === 'file') assert.match((await outer.started.promise).name, /^\/?outer$/u);
+    outer.response.resolve(stat);
+    // Let the worker complete and a scheduler turn run with time frozen.
+    await untilTurn();
+    await untilTurn();
+    assert.equal(resumed, false, `A ${kind} notification must not resume the interrupt handler’s sleep.`);
+    now += 60001;
+    vm.threads.schedule();
+    assert.equal((await pending).output, 'T\n');
+    assert.ok(resumed);
+  }
+  vm.hostService = clock;
+
+  const parked = gate();
+  const read = vm.evaluateAsync('(pathnamep (probe-file "parked"))');
+  await parked.started.promise;
+  assert.throws(() => vm.saveImage(), /idle|parked|wait/iu);
+  parked.response.resolve(stat);
+  await Promise.resolve();
+  assert.throws(() => vm.saveImage(), /idle|parked|wait/iu);
+  assert.equal((await read).output, 'T\n');
+  assert.ok(vm.saveImage().length);
+
+  const last = gate();
+  const closed = vm.evaluateAsync('(probe-file "closing")');
+  const {signal} = await last.started.promise;
+  vm.close();
+  vm.close();
+  await assert.rejects(closed, /closed/iu);
+  assert.ok(signal.aborted);
+  last.response.resolve(stat);
+  await untilTurn();
+  await assert.rejects(vm.evaluateAsync('42'), /closed/iu);
+  assert.throws(() => vm.evaluate('42'), /closed/iu);
+}
 const check = async (source, expected = 'T') => {
   provider?.refresh();
   assert.equal((await vm.evaluateAsync(source, {eof: true})).output, expected + '\n', source);
@@ -180,6 +247,12 @@ try {
     provider.close();
     fs.rmSync(directory, {recursive: true, force: true});
   }
+  let watchdog;
+  try {
+    await Promise.race([checkWaitLifetime(), new Promise((_, reject) => {
+      watchdog = setTimeout(() => reject(Error('File wait did not finish.')), 20000);
+    })]);
+  } finally { clearTimeout(watchdog); }
   console.log('Compiler statistics: async host files, preserved counters, failed-read recovery, and collection lifecycle pass.');
   console.log('Development files: normal file APIs, Unicode/binary data, nested LOAD, directories, overlay writes, async waits, and cancellation pass.');
 } finally {

@@ -4337,7 +4337,7 @@
 (define-runtime-function $short-primitive-apply
     (($name :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($ready i32)) (:nullable-object)
-  (:locals ($op i32)
+  (:locals ($op i32) ($raw i32)
            ($scope-snapshot (ref $objects))
            ($thrown i32) ($backtrace-depth i32) ($backtrace-slot i32)
            ($backtrace-frame :nullable-object) ($result :nullable-object))
@@ -4353,13 +4353,31 @@
     (br_if $ordinary (ref.test (ref $native-function) (local.get $name)))
     (local.set $op (i32.sub (call $native-function-header-code (local.get $name))
       (i32.const ,+clos-primitive-base+)))
-    (br_if $ordinary (i32.ne (i32.and (call $short-primitive-layout (local.get $op)) (i32.const 7))
-                             (local.get $count)))
-    (return ,(wat-apply-frame #@(block (result (ref null eq))
+    ;; Variable arity JS primitives fit the existing four scalar slots.
+    ;; Select against the actual captured function, including FUNCALL.
+    (if (i32.ne (i32.and (call $short-primitive-layout (local.get $op)) (i32.const 7))
+                (local.get $count))
+      (then
+        ,@(loop for (nil name operation minimum) in *native-javascript-functions*
+                when (member operation '(40 43 44)) collect
+                `(if (i32.and (i32.eq (local.get $op) (i32.const ,(clos-primitive-op name)))
+                              (i32.ge_u (local.get $count) (i32.const ,minimum)))
+                   (then (local.set $raw (i32.const ,operation)))))
+        (br_if $ordinary (i32.eqz (local.get $raw)))))
+    (return ,(wat-apply-frame #@(block $primitive-result (result (ref null eq))
       (if (global.get $thread-active)
         (then (call $native-check-scalar-inputs (local.get $count)
           (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
           (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (ref.null extern))))
+      (if (local.get $raw)
+        (then
+          (if (i32.eq (local.get $raw) (i32.const 43))
+            (then (br $primitive-result (call $javascript-fixed (local.get $raw)
+              (i32.sub (local.get $count) (i32.const 1))
+              (local.get $a) (ref.null eq) (local.get $b) (local.get $c) (local.get $d)))))
+          (br $primitive-result (call $javascript-fixed (local.get $raw)
+            (i32.sub (local.get $count) (i32.const 2))
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d) (ref.null eq)))))
       (call $short-primitive-invoke (local.get $op)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))
   #@(return_call $apply0-ready (local.get $name) (call $native-tail-arguments

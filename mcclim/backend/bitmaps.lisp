@@ -1,16 +1,5 @@
 (in-package #:mcclim-browser)
 
-(defun await-browser-promise (promise)
-  ;; Promise callbacks only publish a result. SLEEP yields the Lisp process
-  ;; until the browser settles it, allowing painting and input to continue.
-  (let ((done nil) (result nil) (failed nil))
-    (js:invoke promise "then"
-      (js:callback (lambda (value) (setq result value done t) (values)))
-      (js:callback (lambda (value) (setq result value failed t done t) (values))))
-    (loop until done do (sleep 0.01))
-    (when failed (error 'js:javascript-error :value result))
-    result))
-
 (defun browser-octets (octets)
   (let ((data (js:new (js:global "Uint8Array") (length octets))))
     (loop for start from 0 below (length octets) by 4096 do
@@ -43,17 +32,32 @@
       (read-sequence bytes stream) bytes)))
 
 (defun decode-browser-bitmap (octets)
-  (let* ((blob (js:new (js:global "Blob") (js:array (browser-octets octets))))
-         (bitmap (handler-case
-                     (await-browser-promise (js:call (js:global "createImageBitmap") blob))
-                   (js:javascript-error () (error 'climi::unsupported-bitmap-format)))))
+  (unless (js:can-await-p) (error 'js:cannot-await))
+  (let ((blob (js:new (js:global "Blob") (js:array (browser-octets octets))))
+        (pending nil) (bitmap nil))
     (unwind-protect
-        (let ((canvas (element "canvas")))
-          (setf (js:property canvas "width") (js-field bitmap "width")
-                (js:property canvas "height") (js-field bitmap "height"))
-          (js:invoke (js:invoke canvas "getContext" "2d") "drawImage" bitmap 0 0)
-          (values (canvas-image-array canvas) nil))
-      (js:invoke bitmap "close"))))
+        (progn
+          (handler-case
+              (progn
+                (miricl-threads:without-interrupts
+                  (setq pending (js:start-invoke (js:global) "createImageBitmap" blob)))
+                (setq bitmap (js:await pending)))
+            (js:javascript-error ()
+              (setq pending nil)
+              (error 'climi::unsupported-bitmap-format)))
+          (let ((canvas (element "canvas")))
+            (setf (js:property canvas "width") (js-field bitmap "width")
+                  (js:property canvas "height") (js-field bitmap "height"))
+            (js:invoke (js:invoke canvas "getContext" "2d") "drawImage" bitmap 0 0)
+            (values (canvas-image-array canvas) nil)))
+      (cond (bitmap (js:invoke bitmap "close"))
+            (pending
+             ;; An interrupted wait leaves the decode running. Give JS the
+             ;; native closer, with no retained Lisp callback or VM state.
+             (let* ((noop (js:ref (js:global "Function") "prototype"))
+                    (close (js:ref (js:global "ImageBitmap") "prototype" "close"))
+                    (dispose (js:invoke (js:ref noop "call") "bind" close)))
+               (js:start-invoke pending "then" dispose noop)))))))
 
 (defun browser-read-bitmap (pathname)
   (decode-browser-bitmap (bitmap-file-octets pathname)))
@@ -110,13 +114,11 @@
     destination))
 
 (defun preview-file (pathname)
-  (let* ((options (js:new (js:global "Object")))
-         (ignored (setf (js:property options "type") "image/svg+xml"))
+  (let* ((options (js:object "type" "image/svg+xml"))
          (blob (js:new (js:global "Blob") (js:array (browser-octets (bitmap-file-octets pathname))) options))
          (url (js:invoke (js:global "URL") "createObjectURL" blob))
          (dialog (element "dialog" (js:property (js:global "document") "body")))
          (button (element "button" dialog)) (image (element "img" dialog)))
-    (declare (ignore ignored))
     (setf (js:property button "textContent") "Close preview"
           (js:property image "src") url
           (js:property image "alt") (namestring pathname))

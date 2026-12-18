@@ -4,13 +4,17 @@ const lispString = text => '"' + text.replaceAll('\\', '\\\\').replaceAll('"', '
 
 export async function createMaxima(image, core, {progress = () => {}, onPrompt, ...host} = {}) {
   const results = [];
-  let answer;
+  let reply, busy = false;
   const vm = await loadMiricl(image, {...host, imports: {...host.imports,
     maxima: {
       result(label, text) {results.push({label, text});},
-      prompt(text) {answer = undefined; onPrompt(text);},
-      hasAnswer() {return answer !== undefined;},
-      takeAnswer() {const text = answer; answer = undefined; return text;},
+      prompt(text) {
+        return new Promise(resolve => {
+          // A Node client can answer synchronously from onPrompt.
+          reply = resolve;
+          onPrompt(text);
+        });
+      },
     }}});
   try {
     vm.mountFile('/maxima.core', core);
@@ -33,13 +37,10 @@ export async function createMaxima(image, core, {progress = () => {}, onPrompt, 
       (values)
       (js:define-import maxima-browser-result ("maxima" "result") (:string :string) :void)
       ${onPrompt && vm.threads ? `
-        (js:define-import maxima-browser-prompt ("maxima" "prompt") (:string) :void)
-        (js:define-import maxima-browser-answer-p ("maxima" "hasAnswer") () :boolean)
-        (js:define-import maxima-browser-answer ("maxima" "takeAnswer") () :string)
+        (js:define-import maxima-browser-prompt ("maxima" "prompt") (:string) :promise)
         (defun maxima-browser-await-input (question)
-          (maxima-browser-prompt question)
-          (loop until (maxima-browser-answer-p) do (sleep 0.02))
-          (make-string-input-stream (maxima-browser-answer)))
+          (unless (js:can-await-p) (error 'js:cannot-await))
+          (make-string-input-stream (js:from-js (js:await (maxima-browser-prompt question)))))
         (let ((original (symbol-function 'maxima::retrieve)))
           (setf (symbol-function 'maxima::retrieve)
             (lambda (message flag &optional subject)
@@ -91,14 +92,23 @@ export async function createMaxima(image, core, {progress = () => {}, onPrompt, 
     progress('Ready');
     return {
       vm, startup: startup.output,
-      answer(text) {answer = /[;$]\s*$/.test(text) ? text : text + ';';},
+      answer(text) {
+        if (!reply) return;
+        const resolve = reply;
+        reply = undefined;
+        resolve(/[;$]\s*$/.test(text) ? text : text + ';');
+      },
       async evaluate(source, {answers = ''} = {}) {
+        if (busy) throw new Error('Maxima is already evaluating an input.');
+        busy = true;
         results.length = 0;
         const start = performance.now();
-        const {output} = await evaluate(`(progn (maxima-browser-evaluate ${lispString(source)} ${lispString(answers)}) (values))`);
-        return {results: [...results], output, milliseconds: Math.round(performance.now() - start)};
+        try {
+          const {output} = await evaluate(`(progn (maxima-browser-evaluate ${lispString(source)} ${lispString(answers)}) (values))`);
+          return {results: [...results], output, milliseconds: Math.round(performance.now() - start)};
+        } finally {reply = undefined; busy = false;}
       },
-      close() {vm.close();},
+      close() {reply = undefined; vm.close();},
     };
   } catch (error) {vm.close(); throw error;}
 }

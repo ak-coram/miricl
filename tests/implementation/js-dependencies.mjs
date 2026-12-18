@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {HostFilesystem} from '../../scripts/host-filesystem.mjs';
+import {runPreparation, projectPreparation} from '../../scripts/js-project.mjs';
 import {gzipSync} from 'node:zlib';
 import {quicklispDist} from '../quicklisp-fixture.mjs';
 
@@ -32,16 +33,28 @@ async function prepare(revision) {
 
 async function check(prepared) {
   const rows = [];
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), finished = Promise.withResolvers();
+  let blocked = false, failure;
+  const submit = projectPreparation(async entries => {
+    if (failure) throw failure;
+    if (blocked) {
+      started.resolve();
+      await release.promise;
+    }
+    rows.push(...entries);
+  }, () => {
+    if (blocked) finished.resolve();
+  });
   const vm = await loadMiricl(image, {
     imports: {miriclCommand: {
       dependencyMode: () => 'interactive',
+      started: () => started.promise,
       prepareProject(entries, missing, update, key, system) {
         assert.equal(missing, '');
         assert.equal(update, false);
         assert.equal(key, 'js-study');
         assert.equal(system, 'js-study');
-        rows.push(...entries);
-        return {done: true};
+        return submit(entries);
       }
     }}
   });
@@ -62,11 +75,22 @@ async function check(prepared) {
   try {
     vm.mountFile('/miricl-asdf.wasm', library);
     await run(fixture('test.lisp').toString());
+    assert.equal(vm.evaluate('(handler-case (discover-study) (js:cannot-await () t))').output, 'T\n');
     await assert.rejects(run('(miricl-asdf:prepare-deps :js-study/bad)'), /Invalid .*NPM-DEPENDS-ON.*js-study\/bad/iu);
     assert.deepEqual(rows, []);
     await discover();
     await run('(check-no-app-load)');
     if (!prepared) {
+      blocked = true;
+      await run('(interrupt-install)');
+      await assert.rejects(run('(discover-study)'), /Another preparation is running/u);
+      release.resolve();
+      await finished.promise;
+      blocked = false;
+      failure = Error('cannot fetch @scope/ticks');
+      await assert.rejects(run('(discover-study)'), /cannot fetch @scope\/ticks/u);
+      failure = undefined;
+      await discover();
       await assert.rejects(run('(load-study)'), /widget\/client.*--prepare-deps/u);
       await run('(check-no-app-load)');
       await discover();
@@ -86,6 +110,8 @@ async function check(prepared) {
 }
 
 try {
+  await assert.rejects(runPreparation(() => 'throw Error("worker startup failed")', directory, []),
+    /worker startup failed/u);
   const local = path.join(directory, 'deps/quicklisp/local-projects/js-selected');
   await fs.mkdir(local, {recursive: true});
   await fs.writeFile(path.join(local, 'js-selected.asd'), fixture('js-selected.asd'));

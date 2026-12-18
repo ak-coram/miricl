@@ -36,14 +36,26 @@
   (:shadow #:array)
   (:nicknames #:js)
   (:export #:available-p #:value #:valuep #:global #:property #:define-data-property #:call #:call-with-this
-           #:invoke #:new #:to-js #:from-js #:typeof #:strict-equal #:callback #:array
+           #:ref #:invoke #:new #:to-js #:from-js #:typeof #:strict-equal #:callback #:array #:object
+           #:start-call #:start-invoke #:await-call #:await-invoke #:await #:can-await-p #:cannot-await
            #:subclass
            #:+null+ #:+undefined+ #:javascript-error #:javascript-error-value
-           #:javascript-unavailable #:define-import
+           #:javascript-unavailable #:decoding-error #:define-import
            #:*default-system* #:module #:require-module #:module-export #:modules #:available-modules
            #:bundle-modules #:load-module-bundle #:load-module
            #:exports #:describe-export #:members #:describe-path
            #:make-weak-hash-table #:hash-table-weakness))
+
+(defpackage #:miricl-js-ffi
+  (:nicknames #:js-ffi)
+  (:use #:cl)
+  (:import-from #:miricl-js #:available-p #:value #:+null+ #:+undefined+
+                #:javascript-error #:javascript-error-value #:javascript-unavailable #:decoding-error
+                #:can-await-p #:cannot-await)
+  (:export #:available-p #:value #:valuep #:+null+ #:+undefined+ #:global
+           #:typeof #:strict-equal #:box #:unbox #:ref #:call #:new #:callback
+           #:start #:await #:can-await-p #:cannot-await
+           #:javascript-error #:javascript-error-value #:javascript-unavailable #:decoding-error))
 
 (defpackage #:miricl-threads
   (:use #:cl)

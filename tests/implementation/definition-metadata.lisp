@@ -90,6 +90,8 @@
                  '("&REST" "ARGUMENTS" "&KEY" "WEAKNESS" "&ALLOW-OTHER-KEYS")))
   (assert (equal (mapcar #'symbol-name (miricl-debugger:function-signature 'js:invoke))
                  '("OBJECT" "NAME" "&REST" "ARGUMENTS")))
+  (assert (equal (mapcar #'symbol-name (miricl-debugger:function-signature 'js-ffi:call))
+                 '("FUNCTION" "RECEIVER" "&REST" "ARGUMENTS")))
   (assert (equal (mapcar #'symbol-name (miricl-debugger:function-signature '(setf js:property)))
                  '("VALUE" "OBJECT" "NAME")))
   (assert (equal (mapcar #'symbol-name (miricl-debugger:function-signature 'miricl-core:save-image))

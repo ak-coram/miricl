@@ -11,6 +11,26 @@ function moduleOperation(op) {
   return op === INSPECT_MODULES || op === LOAD_MODULES || op === LOAD_RESIDENT;
 }
 
+// Keep a late reaction independent of the provider once its request leaves.
+function observe(request, operation) {
+  const finish = (result, failed) => {
+    if (request.ready) return;
+    request.result = result;
+    request.failed = failed;
+    request.ready = true;
+    if (request.token) request.scheduler.wake(request.token);
+  };
+  operation.then(result => finish(result, false), () => finish(null, true));
+}
+
+function cancel(request) {
+  const pending = !request.ready;
+  request.ready = request.failed = true;
+  request.scheduler = request.token = request.path = request.name = request.result = null;
+  if (pending) request.controller.abort();
+  request.controller = null;
+}
+
 // Re-export host.service as a typed Wasm function for the service table.
 // (i32, externref, externref) -> (externref, i32)
 const serviceName = [7, ...new TextEncoder().encode('service')];
@@ -43,6 +63,7 @@ export class DevFilesystem {
     this.slot = slot;
     this.previous = this.vm['filesystem-services'].get(slot);
     this.vm['filesystem-services'].set(slot, this.serviceFunction);
+    interpreter.threads.providers.add(this);
   }
 
   refresh() { this.cache = new Map(); }
@@ -175,11 +196,6 @@ export class DevFilesystem {
     return list;
   }
 
-  wake(request) {
-    this.vm['filesystem-wake'](request.thread);
-    this.interpreter.threads.schedule();
-  }
-
   argument(op, path) {
     // A module request carries a file entry and an optional specifier.
     if (moduleOperation(op)) return path;
@@ -189,26 +205,29 @@ export class DevFilesystem {
 
   service(op, path, value) {
     if (op === CANCEL) {
-      value.cancelled = true;
-      value.controller.abort();
+      cancel(value);
       this.requests.delete(value);
       if (this.closed && this.requests.size === 0) this.detach();
       return [null, DONE];
     }
     if (op === POLL) {
-      if (!value.ready) return [value, WAITING];
-      if (value.error) return [null, FAILED];
+      // POLL passes the current park identity in the path slot.
+      if (!value.ready) {
+        value.token = path;
+        return [value, WAITING];
+      }
+      if (value.failed) return [null, FAILED];
       try {
         this.currentCache();
         if (value.op === STAT) this.cache.set(`stat:${value.name}`, value.result);
         if (value.op === READ && value.result)
           this.cache.set(`stat:${value.name}`, {kind: FILE_KIND, date: value.result.date});
-        return [this.convert(value.op, path, value.result), DONE];
+        return [this.convert(value.op, value.path, value.result), DONE];
       }
       catch { return [null, FAILED]; }
     }
     if (this.closed) return [null, DONE];
-    const request = {op, thread: value, controller: new AbortController()};
+    const request = {op, path, scheduler: this.interpreter.threads, controller: new AbortController()};
     this.requests.add(request);
     try {
       const name = this.argument(op, path);
@@ -218,15 +237,7 @@ export class DevFilesystem {
         return [this.convert(op, path, this.cache.get(`stat:${name}`)), DONE];
       }
       request.name = name;
-      const finish = (result, error) => {
-        if (request.cancelled || request.ready) return;
-        request.result = result;
-        request.error = error;
-        request.ready = true;
-        this.wake(request);
-      };
-      this.operation(op, name, request.controller.signal, this.cache)
-        .then(finish, error => finish(undefined, error));
+      observe(request, this.operation(op, name, request.controller.signal, this.cache));
     } catch {
       this.requests.delete(request);
       return [null, FAILED];
@@ -243,6 +254,7 @@ export class DevFilesystem {
   }
 
   detach() {
+    this.interpreter.threads.providers.delete(this);
     if (this.vm['filesystem-services'].get(this.slot) === this.serviceFunction)
       this.vm['filesystem-services'].set(this.slot, this.previous);
   }
@@ -250,11 +262,10 @@ export class DevFilesystem {
   close() {
     this.closed = true;
     for (const request of this.requests) {
-      request.error = new Error('Development filesystem closed.');
-      request.ready = true;
-      request.controller.abort();
-      this.wake(request);
+      if (request.token) this.interpreter.threads.wake(request.token);
+      cancel(request);
     }
+    if (this.interpreter.closed) this.requests.clear();
     if (this.requests.size === 0) this.detach();
     this.cache.clear();
   }

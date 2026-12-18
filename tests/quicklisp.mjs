@@ -39,9 +39,8 @@ try {
     const prepared = [];
     const vm = await loadMiricl(image, {imports: {miriclCommand: {
       dependencyMode: () => 'interactive',
-      prepareProject(...args) {
+      async prepareProject(...args) {
         prepared.push(args);
-        return {done: true};
       }
     }}});
     const mount = new HostFilesystem(vm, directory, writable);

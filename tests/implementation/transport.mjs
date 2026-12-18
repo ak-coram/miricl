@@ -17,6 +17,21 @@ const interpreter = await WebAssembly.compile(await fs.readFile(path.join(path.d
 assert.deepEqual(WebAssembly.Module.imports(interpreter), []);
 const bare = new WebAssembly.Instance(interpreter).exports;
 bare.initialize();
+// The Wasm boundary must also reject out-of-range words, which a real
+// JavaScript string cannot supply to codePointAt. Retry after each error.
+for (const count of [1, 4, 7]) {
+  const start = bare['javascript-buffer'](count * 4);
+  const words = new DataView(bare.memory.buffer, start, count * 4);
+  for (let i = 0; i < count; ++i) words.setUint32(i * 4, 0x10ffff, true);
+  for (let i = 0; i < count; ++i) {
+    for (const bad of [0xd800, 0xdfff, 0x110000, 0xffffffff]) {
+      words.setUint32(i * 4, bad, true);
+      assert.equal(bare['javascript-make'](2, 0, count, 0), null);
+    }
+    words.setUint32(i * 4, 0x10ffff, true);
+    assert.notEqual(bare['javascript-make'](2, 0, count, 0), null);
+  }
+}
 const source = new TextEncoder().encode(`(and (not (js:available-p))
   (handler-case (js:global "Math") (js:javascript-unavailable () t))
   (handler-case (progn (js:define-data-property nil "name" 42) nil) (js:javascript-unavailable () t))
@@ -46,6 +61,18 @@ const vm = await Miricl.instantiate(module, {imports: {transport: fixture}, onOu
 const other = await Miricl.instantiate(bytes);
 const check = source => assert.equal(vm.evaluate(source, {eof: true}).output, 'T\n', source);
 try {
+  // Only two bytes of the four-byte character would fit in the old memory.
+  const capacity = vm.vm.memory.buffer.byteLength;
+  const padding = ' '.repeat(capacity - 3);
+  // The prefix is ASCII, so the byte count cannot expose the invalid tail.
+  await assert.rejects(vm.evaluateAsync(padding + '"😀\ud800"', {source: 'bad.lisp'}), /unpaired surrogate/u);
+  const boundary = padding + '"😀λ"';
+  assert.equal(vm.evaluate(boundary, {eof: true}).output, '"😀λ"\n');
+  assert.ok(vm.vm.memory.buffer.byteLength > capacity);
+  for (const text of ['ASCII', 'λ', 'λλ', '☃', '😀', '\ufffd', '\uFEFF🦉']) {
+    const literal = '"' + text + '"';
+    assert.equal((await vm.evaluateAsync(literal, {eof: true})).output, literal + '\n');
+  }
   other.evaluate(`(setq miricl-compiler:*compile-evaluations* nil)
     (defparameter *transport-saved-graph*
       (let ((counter 40) (literal (list :shared)))
@@ -183,13 +210,24 @@ try {
   const large = (1n << 100n) + 17n;
   for (const [value, predicate] of [
     ['λ\0🙂', 'stringp'], ['λ\0🙂'.repeat(16384) + '終', 'stringp'], ['', 'stringp'],
-    ['λ\0🙂\ud800', 'js:valuep'], ['\udfff', 'js:valuep'],
     [large, 'integerp'], [-large, 'integerp'],
   ]) {
     fixture.value = value;
     check(`(let* ((original (transport-current)) (converted (js:from-js original)))
       (and (${predicate} converted)
         (js:strict-equal original (js:to-js converted))))`);
+  }
+  for (const value of ['λ\0🙂\ud800', '\udfff']) {
+    fixture.value = value;
+    assert.throws(() => vm.evaluate('"' + value + '"'), /unpaired surrogate/u);
+    await assert.rejects(vm.evaluateAsync('"' + value + '"'), /unpaired surrogate/u);
+    check(`(let ((raw (transport-current)))
+      (and (js:strict-equal (transport-identity raw) raw)
+           (handler-case (progn (js:from-js raw) nil)
+             (js:decoding-error (condition)
+               (search "unpaired surrogate"
+                 (js:from-js (js:ref (js:javascript-error-value condition) "message")))))
+           (equal (js:from-js (js:to-js "🙂")) "🙂")))`);
   }
   check(`(let ((cleaned nil))
     (and (handler-case (unwind-protect (transport-fail) (setf cleaned t))

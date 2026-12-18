@@ -133,14 +133,34 @@
              (:wheel (list :button (if (minusp delta-y) +pointer-wheel-up+ +pointer-wheel-down+)
                            :delta-x (/ delta-x 40) :delta-y (/ delta-y 40))))))))))
 
+(defun wait-for-browser-event (port deadline wait-function)
+  (let ((waiter (miricl-threads:make-semaphore)))
+    (unwind-protect
+         (progn
+           ;; A DOM callback or another frame can run after the probe in
+           ;; PROCESS-NEXT-EVENT. Register atomically with the second probe.
+           (miricl-threads:without-interrupts
+             (when (or (outgoing-events port) (incoming-events port))
+               (return-from wait-for-browser-event nil))
+             (push waiter (browser-event-waiters port)))
+           (let ((remaining (when deadline
+                              (max 0 (/ (- deadline (get-internal-real-time))
+                                        internal-time-units-per-second)))))
+             ;; Only an arbitrary predicate lacks a notification source.
+             ;; Browser input can still end this bounded wait immediately.
+             (miricl-threads:wait-on-semaphore waiter
+               :timeout (if wait-function (min 1/100 (or remaining 1/100)) remaining))))
+      (miricl-threads:without-interrupts
+        (setf (browser-event-waiters port)
+              (delete waiter (browser-event-waiters port)))))))
+
 (defmethod process-next-event ((port browser-port) &key wait-function timeout)
   (let ((deadline (when timeout (+ (get-internal-real-time) (* timeout internal-time-units-per-second)))))
     (loop
       (when (and wait-function (funcall wait-function))
         (return (values nil :wait-function)))
-      ;; Claim and distribute under the port lock. The initial check lets
-      ;; idle frames poll without acquiring it. NEXT-BROWSER-EVENT rechecks
-      ;; the queues inside the lock in case another frame claimed the input.
+      ;; Claim and distribute under the port lock. NEXT-BROWSER-EVENT
+      ;; rechecks the queues in case another frame claimed the input.
       (when (and (or (outgoing-events port) (incoming-events port))
                  (climi::with-port-locked (port)
                    (let ((input (next-browser-event port)))
@@ -157,4 +177,4 @@
         (return t))
       (when (and deadline (>= (get-internal-real-time) deadline))
         (return (values nil :timeout)))
-      (sleep 0.01))))
+      (wait-for-browser-event port deadline wait-function))))

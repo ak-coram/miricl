@@ -325,11 +325,12 @@ Other threads may wait for terminal input; resolve this session to give them the
             has-result (apply #'js:array result-values) result-output (or result-error ""))
           (js:callback (lambda (text)
             (setf (car pending) (js:from-js text))
-            (miricl-threads::%thread 6 thread) js:+undefined+)))
+            (miricl-threads::%thread 6 thread (cdr pending)) js:+undefined+)))
         ;; A host reply can arrive at any scheduler yield. Keep the pending
         ;; check and park together so a reply cannot wake us before we park.
         (miricl-threads::%critical
-          (loop until (car pending) do (miricl-threads::%thread 5)))
+          (loop until (car pending) do
+            (miricl-threads::%thread 5 nil (setf (cdr pending) (list nil)))))
         (let ((text (car pending)))
           (setf (car pending) nil)
           (miricl::%%debugger 10 nil)

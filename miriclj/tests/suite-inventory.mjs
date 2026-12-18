@@ -202,6 +202,9 @@ function inventoryForms(roots, file, auditAssertions) {
 // already supplied by its author. The ordinary reader and primary run always
 // use :miriclj / :default. Only a separate comparison reads this source view.
 const referenceCases = {
+  'clojure/core_test/char.cljc': [
+    [19, 12, ':default', ':jank', '(= (first "𐅧") (char 65895))', 'Characters include supplementary Unicode scalars.'],
+  ],
   'clojure/core_test/inc.cljc': [
     [28, 7, ':default', ':phel', '(is (not (= (inc max-int) (+ 2 max-int))))', 'Promote the maximum integer on increment.'],
   ],

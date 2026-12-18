@@ -12,12 +12,10 @@
   (declare (ignore props))
   (let* ((state (react:use-state *clicks*))
          (update (js:property state 1))
-         (attributes (js:new (js:global "Object"))))
-    (setf (js:property attributes "onClick")
-          (js:callback (lambda (event)
-                         (declare (ignore event))
-                         (js:call update (incf *clicks*)))))
-    (react:create-element "button" attributes (js:property state 0))))
+         (click (js:callback (lambda (event)
+                               (declare (ignore event))
+                               (js:call update (incf *clicks*))))))
+    (react:create-element "button" (js:object "onClick" click) (js:property state 0))))
 
 (defun redraw ()
   (when *root*

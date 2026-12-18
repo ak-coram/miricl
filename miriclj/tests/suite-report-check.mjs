@@ -31,7 +31,8 @@ assert.ok(checkCatch('Unknown function').some(p => p.type === 'unexpected-primar
 
 // Each alternate is selected at exactly one site in the pinned source.
 // The independent inventory must still require the other active assertions.
-for (const [op, feature, overflowLines] of [
+for (const [op, feature, nonThrowingLines] of [
+  ['char', ':jank', [19]],
   ['plus', ':lpy', [94, 95]], ['minus', ':lpy', [115, 116]],
   ['star', ':lpy', [106, 107, 108, 109]], ['inc', ':phel', [32]], ['dec', ':phel', [30]],
 ]) {
@@ -43,11 +44,11 @@ for (const [op, feature, overflowLines] of [
   assert.equal(sites[0].feature, feature);
   const selected = inventory.conditionals.filter((s, i) => s.selected !== entry.conditionals[i].selected);
   assert.deepEqual(selected.map(s => [s.line, s.column, s.selected]), [[sites[0].line, sites[0].column, feature]]);
-  const rawEvents = entry.assertionSites.map(({line, column, name}) => overflowLines.includes(line)
+  const rawEvents = entry.assertionSites.map(({line, column, name}) => nonThrowingLines.includes(line)
     ? ['failure', line, column, name, '/' + file, 'false'] : ['pass', line, column, name, '/' + file]);
   const diagnostics = rawEvents.filter(e => e[0] === 'failure').map(([type, line, column, name, file, detail]) =>
     ({type, line, column, name, file, detail}));
-  assert.deepEqual(diagnostics.map(d => d.line), overflowLines);
+  assert.deepEqual(diagnostics.map(d => d.line), nonThrowingLines);
   const check = (events, diagnostics) => primaryReferenceProblems(entry, events, {loaded: true, problems: [], diagnostics});
   assert.deepEqual(check(rawEvents, diagnostics), []);
   const comparison = inventory.guards.filter(g => g.active).map(({line, column, name}) =>
@@ -65,7 +66,7 @@ for (const [op, feature, overflowLines] of [
   const omitted = comparison.filter(e => !(['asserting', 'pass'].includes(e[0]) && e[1] === first[1] && e[2] === first[2]));
   assert.ok(account(inventory, omitted).problems.some(p => p.type === 'assertion-site-coverage'));
   assert.ok(check(rawEvents.slice(1), diagnostics).some(p => p.type === 'assertion-site-coverage'));
-  assert.ok(check(rawEvents, diagnostics.slice(1)).some(p => p.type === 'missing-promotion-failure'));
+  assert.ok(check(rawEvents, diagnostics.slice(1)).some(p => p.type === 'missing-expected-failure'));
   const unrelated = {...diagnostics[0], type: 'assertion-error', category: 'TYPE', detail: 'Expected a number'};
   assert.ok(check(rawEvents, [unrelated, ...diagnostics.slice(1)]).some(p => p.type === 'unexpected-primary-diagnostic'));
   assert.ok(check(rawEvents, [{...diagnostics[0], line: 1}, ...diagnostics.slice(1)])

@@ -13,8 +13,7 @@ const quote = text => '"' + text.replace(/["\\]/gu, '\\$&') + '"';
 const classSites = (file, sites) => "'(" + sites.map(({line, column}) =>
   '(' + quote('/' + file) + ' ' + line + ' ' + column + ')').join(' ') + ')';
 let receive = event => process.send({event});
-globalThis.miricljSuite = {event: event => receive(event)};
-const session = await openNodeSession({site});
+const session = await openNodeSession({site, imports: {miricljSuite: {event: event => receive(event)}}});
 process.once('disconnect', () => session.close());
 const evaluate = async text => (await session.vm.evaluateAsync(text, {eof: true})).output.trim();
 session.vm.mountFile('/suite.lisp', Buffer.from(suite));

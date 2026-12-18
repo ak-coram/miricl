@@ -5,16 +5,9 @@
 
 ;; Keep React's exact property spellings. Evaluate the tag, each property
 ;; value and each child once, from left to right, for HTML, SVG and classes.
-(defmacro props (&rest attributes)
-  (unless (evenp (length attributes)) (error "Expected property/value pairs."))
-  (let ((object (gensym)))
-    `(let ((,object (js:new (js:global "Object"))))
-       ,@(loop for (name value) on attributes by #'cddr
-               collect `(setf (js:property ,object ,name) ,value))
-       ,object)))
-
 (defmacro el (type attributes &body children)
-  `(react:create-element ,type ,(if attributes `(props ,@attributes) 'js:+null+)
+  (unless (evenp (length attributes)) (error "Expected property/value pairs."))
+  `(react:create-element ,type ,(if attributes `(js:object ,@attributes) 'js:+null+)
                          ,@children))
 
 ;; Dynamic children are passed as one array. Each element supplies a key.
