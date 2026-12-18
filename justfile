@@ -63,7 +63,7 @@ build: _js-tools
 
 # Build tooling is local to this checkout. Applications install their own copies.
 _js-tools:
-    @if [[ ! -f node_modules/rolldown/package.json || ! -f node_modules/chess.js/package.json ]]; then npm ci --ignore-scripts; fi
+    @if [[ ! -f node_modules/rolldown/package.json || ! -f node_modules/chess.js/package.json || ! -f node_modules/@npmcli/arborist/package.json ]]; then npm ci --ignore-scripts; fi
 
 # Report the base images and any optional libraries present in the same directory.
 size: build image-sizes
@@ -88,10 +88,10 @@ build-nrepl:
 build-editors: build-swank build-slynk build-nrepl
 
 # Package single-file Node commands from existing matching runtime and editor images.
-build-launcher:
+build-launcher: _js-tools
     {{ quote(node) }} scripts/build-launcher.mjs {{ quote(build_dir) }}
 
-build-miriclj-launcher:
+build-miriclj-launcher: _js-tools
     {{ quote(node) }} scripts/build-miriclj-launcher.mjs {{ quote(build_dir) }} {{ quote(clojure_dir / 'site') }}
 
 test-launcher shell='sh':
@@ -186,15 +186,15 @@ dev-goclj:
 build-gocl: setup-gocl
     mkdir -p build/gocl/site
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm
-    cp gocl/{index.html,go.css,miricl-loader.mjs,miricl.wasm,study.wasm} gocl/node_modules/.miricl/miricl.js.gz build/gocl/site/
-    cd gocl && cat LICENSE node_modules/{react,react-dom,scheduler}/LICENSE > ../build/gocl/site/LICENSES.txt
+    cp gocl/{index.html,go.css,miricl-loader.mjs,miricl.wasm,study.wasm} build/gocl/site/
+    cd gocl && cat LICENSE deps/gocl-npm-modules/node_modules/{react,react-dom,scheduler}/LICENSE > ../build/gocl/site/LICENSES.txt
     {{ quote(node) }} scripts/package-go.mjs build/gocl/site miricl.wasm
 
 build-goclj: setup-goclj
     mkdir -p build/goclj/site
     cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
-    cp goclj/{index.html,go.css,miricl-loader.mjs,miriclj-image.wasm.gz,study.wasm} goclj/node_modules/.miricl/miricl.js.gz build/goclj/site/
-    cd goclj && cat LICENSE ../build/miriclj/site/DEPENDENCY-LICENSES.txt node_modules/{react,react-dom,scheduler}/LICENSE > ../build/goclj/site/LICENSES.txt
+    cp goclj/{index.html,go.css,miricl-loader.mjs,miriclj-image.wasm.gz,study.wasm} build/goclj/site/
+    cd goclj && cat LICENSE ../build/miriclj/site/DEPENDENCY-LICENSES.txt deps/@entries-npm-modules/node_modules/{react,react-dom,scheduler}/LICENSE > ../build/goclj/site/LICENSES.txt
     {{ quote(node) }} scripts/package-go.mjs build/goclj/site miriclj-image.wasm.gz
 
 test-gocl: build-gocl

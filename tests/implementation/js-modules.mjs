@@ -202,6 +202,42 @@ async function checkVirtualBundles() {
   } finally { vm.close(); delete globalThis.miriclPairLoads; }
 }
 
+async function checkScopedBundles() {
+  const graph = (system, version) => ({system, standalone: true, modules: [['widget', ['version', 'getVersion']]],
+    code: `export const version = ${version}; export function getVersion() { return version; }`});
+  const first = graph('app', 1), second = graph('app/other', 2);
+  const unique = {system: 'extra', standalone: true, modules: [['unique', ['answer']]],
+    code: 'export const answer = 42;'};
+  const hidden = {system: 'private', standalone: true, modules: [['unique', ['answer'], true]],
+    code: 'export const answer = 7;'};
+  let vm = await loadMiricl(image, {jsBundle: pack(first, unique, hidden)});
+  try {
+    vm.mountFile('/bindings.lisp', await readFile(new URL('../../compatibility/js-bindings.lisp', import.meta.url)));
+    vm.mountFile('/scoped.lisp', await fixture('js-system-modules.lisp'));
+    await vm.evaluateAsync('(load "/bindings.lisp") (load "/scoped.lisp")', {eof: true});
+    for (const [bytes, reason] of [
+      [pack(graph('', 1)), /Invalid/u],
+      [pack(graph(null, 1)), /Invalid/u],
+      [pack(second, second), /Duplicate/u],
+      [pack({...hidden, system: undefined}), /Invalid/u],
+      [pack({...hidden, modules: [['unique', ['answer'], 'yes']]}), /Invalid/u],
+      [pack(graph('app', 2)), /Conflicting/u],
+    ]) {
+      vm.mountFile('/invalid.gz', bytes);
+      await assert.rejects(vm.loadModuleBundle('/invalid.gz'), reason);
+    }
+    vm.mountFile('/other.gz', pack(second));
+    await vm.loadModuleBundle('/other.gz');
+    await vm.loadModuleBundle('/other.gz');
+    assert.throws(() => vm.evaluate('(js:module "widget")'), /Ambiguous.*widget.*app, app\/other/u);
+    assert.equal(vm.evaluate('(check-system-modules)').output, 'T\n');
+    const saved = vm.saveImage();
+    vm.close();
+    vm = await loadMiricl(saved);
+    assert.equal(vm.evaluate('(check-system-modules)').output, 'T\n');
+  } finally { vm.close(); }
+}
+
 if (process.argv.includes('--browser')) {
   // Transfer all inputs over the debug pipe. This also covers file-free
   // restore and the single-page builder's inline-loader environment.
@@ -234,6 +270,7 @@ if (process.argv.includes('--browser')) {
     code: 'export function then() { throw Error("export invoked during load"); }'});
   await checkNode(new Blob([standalone]));
   await checkVirtualBundles();
+  await checkScopedBundles();
   const wasi = process.argv[3];
   if (wasi) {
     const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',

@@ -4,16 +4,19 @@
 (defvar *js-loads* 0)
 
 (defun discover-study ()
-  (asdf::report-js-dependencies "js-study")
+  (miricl-asdf:prepare-deps "js-study")
   (assert (member :js-fixture-enabled *features*))
   (values))
 
 (defun check-no-app-load ()
+  (assert (null (js:modules :system "js-study")))
   (assert (zerop *js-compiles*))
   (assert (zerop *js-loads*)))
 
 (defun load-study ()
   (asdf:load-system "js-study")
+  (assert (null js:*default-system*))
+  (assert (= 1 (js:from-js (js:module-export "./widget.mjs" "revision" :system "js-study"))))
   (assert (plusp *js-compiles*))
   (assert (plusp *js-loads*))
   (values))

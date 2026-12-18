@@ -12,9 +12,7 @@
 <script type="module">
   import {loadMiricl} from './miricl-loader.mjs';
 
-  const vm = await loadMiricl('./miriclj-image.wasm.gz', {
-    jsBundle: './node_modules/.miricl/miricl.js.gz'
-  });
+  const vm = await loadMiricl('./miriclj-image.wasm.gz');
   const bundle = await fetch('./study.wasm');
   if (!bundle.ok) throw new Error('Cannot load study.wasm: ' + bundle.status);
   vm.mountFile('/study.wasm', await bundle.arrayBuffer());

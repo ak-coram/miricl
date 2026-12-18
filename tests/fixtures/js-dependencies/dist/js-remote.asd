@@ -1,3 +1,4 @@
 (asdf:defsystem "js-remote"
+  :class "miricl-asdf:system"
   :js-build-tools (("rolldown" ">=1.0.0"))
-  :components ((:npm-module "tick-source")))
+  :npm-depends-on ("tick-source"))

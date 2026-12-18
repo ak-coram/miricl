@@ -6,14 +6,11 @@ import {versionAssets} from './version-assets.mjs';
 import {writeCompressedVariants} from './wasm-size.mjs';
 
 const [site, runtime] = process.argv.slice(2);
-const payloads = [runtime, 'miricl.js.gz', 'study.wasm'];
+const payloads = [runtime, 'study.wasm'];
 for (const file of payloads) writeCompressedVariants(path.join(site, file));
 
 const read = file => fs.readFile(path.join(site, file));
-// Pages serves the React bundle at the site root, outside node_modules.
-let page = (await read('index.html')).toString()
-  .replace('./node_modules/.miricl/miricl.js.gz', './miricl.js.gz');
-await fs.writeFile(path.join(site, 'index.html'), page);
+let page = (await read('index.html')).toString();
 for (const [file, type] of [['go.css', 'text/css'], ['miricl-loader.mjs', 'text/javascript'],
   ...payloads.map(file => [file, 'application/octet-stream'])]) {
   const bytes = await read(file === 'miricl.wasm' ? file + '.gz' : file);

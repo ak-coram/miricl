@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {HostFilesystem} from '../../scripts/host-filesystem.mjs';
-import {prepareJs, readPreparedJs} from '../../scripts/prepare-js.mjs';
+import {gzipSync} from 'node:zlib';
 import {quicklispDist} from '../quicklisp-fixture.mjs';
 
 const root = path.resolve(process.argv[2] ?? '.');
@@ -22,17 +22,28 @@ const original = globalThis.fetch;
 const requests = [];
 
 async function prepare(revision) {
-  await fs.writeFile(path.join(directory, 'widget.mjs'), `export const revision = ${revision};`);
-  return prepareJs(directory, [{specifier: './widget.mjs', source: 'js-study'}]);
+  const file = path.join(directory, 'deps/js-study-modules.js.gz');
+  const modules = ['widget/client', './widget.mjs', '@scope/ticks/MixedCase', 'tick-source'];
+  const graph = {system: 'js-study', modules: modules.map(name => name === 'widget/client' ? [name, [], true] : [name, []]),
+    code: `export default [{}, {revision: ${revision}}, {}, {}];`};
+  await fs.writeFile(file, gzipSync(JSON.stringify([graph])));
+  return file;
 }
 
 async function check(prepared) {
   const rows = [];
-  const modules = {'@scope/ticks/MixedCase': {}, 'tick-source': {}};
-  if (prepared) modules['widget/client'] = {};
   const vm = await loadMiricl(image, {
-    modules, jsBundle: await readPreparedJs(directory),
-    imports: {miriclCommand: {dependency(...args) { rows.push(args); }}}
+    imports: {miriclCommand: {
+      dependencyMode: () => 'interactive',
+      prepareProject(entries, missing, update, key, system) {
+        assert.equal(missing, '');
+        assert.equal(update, false);
+        assert.equal(key, 'js-study');
+        assert.equal(system, 'js-study');
+        rows.push(...entries);
+        return {done: true};
+      }
+    }}
   });
   const mount = new HostFilesystem(vm, directory, true);
   const run = text => vm.evaluateAsync(text, {eof: true});
@@ -45,11 +56,14 @@ async function check(prepared) {
       ['@scope/ticks/MixedCase', '~2.3', 'js-selected'], ['tick-source', '', 'js-remote']
     ]) assert.ok(rows.some(row => row[0] === name && row[1] === version && row[2] === system && row[3] === kind),
       `Missing ${name} from ${system} in ${JSON.stringify(rows)}`);
+    assert.deepEqual(rows.filter(row => row[4] === 'private').map(row => row[0]), ['widget/client']);
     assert.ok(!rows.some(([name]) => ['excluded', 'wrong-project'].includes(name)));
   }
   try {
     vm.mountFile('/miricl-asdf.wasm', library);
     await run(fixture('test.lisp').toString());
+    await assert.rejects(run('(miricl-asdf:prepare-deps :js-study/bad)'), /Invalid .*NPM-DEPENDS-ON.*js-study\/bad/iu);
+    assert.deepEqual(rows, []);
     await discover();
     await run('(check-no-app-load)');
     if (!prepared) {
@@ -72,7 +86,7 @@ async function check(prepared) {
 }
 
 try {
-  const local = path.join(directory, 'quicklisp/local-projects/js-selected');
+  const local = path.join(directory, 'deps/quicklisp/local-projects/js-selected');
   await fs.mkdir(local, {recursive: true});
   await fs.writeFile(path.join(local, 'js-selected.asd'), fixture('js-selected.asd'));
   for (const file of ['js-study.asd', 'app.lisp']) await fs.writeFile(path.join(directory, file), fixture(file));

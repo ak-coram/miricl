@@ -223,17 +223,30 @@
         (then (call $file-unlink (local.get $entry)))))))
 
 (define-runtime-function $filesystem-native (($mode i32) ($path :nullable-object) ($value :nullable-object)) (:nullable-object)
-  (:locals ($entry :nullable-object) ($date f64))
+  (:locals ($entry :nullable-object) ($date f64) ($buffer (ref $text-stream)))
+  ;; Install application resources only in the virtual overlay.
+  #@(if (i32.eq (local.get $mode) (i32.const 11))
+    (then
+      (if (i32.eqz (i32.and (call $stringp-native (local.get $path)) (call $stringp-native (local.get $value))))
+        (then (call $file-error (local.get $path))))
+      (local.set $value (call $string-contents (local.get $value)))
+      (local.set $entry (call $new-source-file (local.get $path) (ref.null eq)))
+      (local.set $buffer (call $file-buffer (local.get $entry)))
+      (struct.set $text-stream $data (local.get $buffer) (call $simple-string-digits (local.get $value)))
+      (struct.set $text-stream $length (local.get $buffer) (call $simple-string-length (local.get $value)))
+      (call $file-unlink (call $local-source-file (local.get $path)))
+      (global.set $source-files (call $cons (local.get $entry) (global.get $source-files)))
+      (return (local.get $path))))
   ;; Read through the same overlay and provider as OPEN. Pass the resolved
   ;; file to the asynchronous JavaScript service without mounting a copy.
-  #@(if (i32.or (i32.eq (local.get $mode) (i32.const 9)) (i32.eq (local.get $mode) (i32.const 10)))
+  #@(if (i32.or (i32.eq (local.get $mode) (i32.const 9)) (i32.or (i32.eq (local.get $mode) (i32.const 10)) (i32.eq (local.get $mode) (i32.const 12))))
     (then
       (if (i32.eqz (call $stringp-native (local.get $path))) (then (call $file-error (local.get $path))))
       (if (i32.eqz (i32.or (ref.is_null (local.get $value)) (call $stringp-native (local.get $value))))
         (then (call $file-error (local.get $path))))
       (local.set $entry (call $source-file (local.get $path)))
       (if (ref.is_null (local.get $entry)) (then (call $file-error (local.get $path))))
-      (return (call $host-file (i32.add (local.get $mode) (i32.const 1))
+      (return (call $host-file (i32.add (local.get $mode) (i32.ne (local.get $mode) (i32.const 12)))
         (call $cons (local.get $entry) (local.get $value))))))
   ;; Install the completed HTTPS response in the overlay only on success.
   #@(if (i32.eq (local.get $mode) (i32.const 8))

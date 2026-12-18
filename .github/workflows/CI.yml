@@ -987,7 +987,9 @@ jobs:
         run: node miriclj/tests/launcher.mjs build/launchers pwsh
       - name: Exercise local npm and Rolldown on Windows
         if: env.LAUNCHER == 'miricl'
-        run: node tests/prepare-js.mjs
+        run: |
+          npm ci --ignore-scripts
+          node tests/prepare-js.mjs
       - name: Prepare the counter with PowerShell
         id: counter
         run: node tests/js-counter.mjs pwsh --prepare-only --language $env:LAUNCHER
@@ -1027,7 +1029,9 @@ jobs:
         with:
           name: miriclj-nrepl
       - name: Check project-local installs and offline reuse
-        run: node tests/prepare-js.mjs
+        run: |
+          npm ci --ignore-scripts
+          node tests/prepare-js.mjs
       - name: Prepare both counters on Apple Silicon
         if: runner.os == 'macOS'
         run: node tests/js-counter.mjs sh --prepare-only
@@ -1043,7 +1047,6 @@ jobs:
       - name: Check both editors and restore the React counters offline
         if: runner.os == 'Linux'
         run: |
-          npm ci --ignore-scripts
           node tests/js-counter.mjs
       - name: Build and exercise both Go studies
         if: runner.os == 'Linux'

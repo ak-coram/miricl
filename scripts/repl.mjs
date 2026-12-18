@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
-import {clojureEntries, definitionBundle, prepareJs, readPreparedJs} from './prepare-js.mjs';
+import {clojureEntries, runPreparation, readPreparedJs} from './js-project.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from './repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
@@ -29,10 +29,10 @@ export async function runMiricl(asset) {
     ? [['-e', 'eval'], ['--eval', 'eval'], ['-i', 'init'], ['--init', 'init'], ['-m', 'main'], ['--main', 'main']]
     : [['--eval', 'eval'], ['--load', 'load']]);
   let sources, directLinking;
-  let prepareDeps = false, dependencySystem;
+  let prepareDeps = false, updateDeps = false, dependencySystem;
   const dependencies = [];
   async function prepareModules() {
-    const file = await prepareJs(options.directory, dependencies);
+    const file = await runPreparation(asset, options.directory, dependencies, {update: updateDeps});
     console.log(file ?? 'No JavaScript modules selected.');
   }
   const linkingModes = new Map([['core', ':core'], ['all', 't'], ['off', 'nil']]);
@@ -56,11 +56,12 @@ export async function runMiricl(asset) {
     if (arg === '--version') { version = true; continue; }
     if (arg === '--help' || arg === '-h') { help = true; continue; }
     const name = arg.split('=', 1)[0];
-    if (asset && name === '--prepare-deps') {
-      if (prepareDeps) throw new Error('Specify --prepare-deps only once.');
+    if (asset && (name === '--prepare-deps' || name === '--update-deps')) {
+      if (prepareDeps) throw new Error('Specify only one of --prepare-deps or --update-deps.');
+      updateDeps = name === '--update-deps';
       prepareDeps = true;
       if (clojure) {
-        if (arg !== name) throw new Error('miriclj --prepare-deps takes no system name.');
+        if (arg !== name) throw new Error(`miriclj ${name} takes no system name.`);
       } else if (arg !== name || (args[i + 1] !== undefined && !args[i + 1].startsWith('-'))) {
         dependencySystem = arg !== name ? arg.slice(name.length + 1) : args[++i];
         if (!dependencySystem || dependencySystem.startsWith('-')) throw new Error('Expected an ASDF system name.');
@@ -143,12 +144,13 @@ export async function runMiricl(asset) {
   const embedded = image === undefined ? asset : null;
   const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
   const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
-  if (dependencies.length && !prepareDeps) throw new Error('--js-entry requires --prepare-deps.');
+  const dependencyCommand = updateDeps ? '--update-deps' : '--prepare-deps';
+  if (dependencies.length && !prepareDeps) throw new Error('--js-entry requires --prepare-deps or --update-deps.');
   if (prepareDeps && !clojure && !dependencySystem && !dependencies.length)
-    throw new Error('--prepare-deps requires an ASDF system or at least one --js-entry.');
+    throw new Error(`${dependencyCommand} requires an ASDF system or at least one --js-entry.`);
   if (prepareDeps && (!embedded || hasCommand || commandArgs || browserRepl || options.devServer ||
       options.tcpBridge || options.bundle || options.optimize || options.editorPorts.length))
-    throw new Error('--prepare-deps requires the embedded image without other commands or servers.');
+    throw new Error(`${dependencyCommand} requires the embedded image without other commands or servers.`);
   if (hasCommand && (browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize || commandArgs))
     throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
   if (batch && servers.size) throw new Error('Automatic editor servers require a REPL.');
@@ -234,8 +236,9 @@ export async function runMiricl(asset) {
   ,details                   Show the last local reports until the next input
 
   ${!asset ? '' : `--prepare-deps${clojure ? '             Read module entries from Clojure ns forms' : ' [SYSTEM]    Read ASDF entries or use --js-entry alone'}
-                             Prepare node_modules/.miricl/miricl.js.gz with project npm dependencies
-  --js-entry SPECIFIER       Add an entry to --prepare-deps (repeatable)
+                             Prepare the JavaScript bundle under deps/
+  --update-deps${clojure ? '              Refresh npm dependencies within project ranges' : ' [SYSTEM]     Refresh Quicklisp distributions and npm dependencies'}
+  --js-entry SPECIFIER       Add an entry to either dependency command (repeatable)
   `}${clojure ? `--bundle FILE.clj ...      Compile Clojure sources in order (requires --output, optional --native)
   --direct-linking MODE      Clojure linking policy: core (default), all or off
   ` : ''}--bundle SYSTEM            Compile one ASDF system and its dependencies, then exit
@@ -267,23 +270,10 @@ export async function runMiricl(asset) {
     const bridge = await startReplBridge(embedded?.('bridge') ?? image ?? 'miricl-repl.wasm', options);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => bridge.close());
   } else {
-    // A definition-time ASDF dependency can need JavaScript before its
-    // dependent .asd can be read. Retry in a fresh VM only on new entries.
-    // Do not load a potentially stale or damaged bundle during discovery.
-    const explicit = dependencies.length, prerequisites = new Map(), supplied = new Set();
-    let jsBundle = embedded && !prepareDeps ? await readPreparedJs(options.directory) : undefined;
-    for (;;) {
-      const missing = await terminal(jsBundle);
-      if (!missing) break;
-      const selected = dependencies.splice(explicit);
-      if (supplied.has(missing) || !selected.some(row => !row.tool && row.specifier === missing))
-        throw Error(`Could not satisfy JavaScript definition dependency ${missing}.`);
-      for (const row of selected) {
-        if (!row.tool) supplied.add(row.specifier);
-        prerequisites.set(JSON.stringify(row), row);
-      }
-      jsBundle = await definitionBundle(options.directory, prerequisites.values());
-    }
+    // Only unnamed explicit entries and Clojure projects have a startup graph.
+    // Named systems select their graph through ASDF.
+    const preload = embedded && !prepareDeps && (sources || !(options.bundle || options.optimize));
+    await terminal(preload ? await readPreparedJs(options.directory) : undefined);
   }
 
   async function terminal(jsBundle) {
@@ -337,16 +327,31 @@ export async function runMiricl(asset) {
     let starting = Boolean(embedded || hasCommand);
     const argv = commandArgs ?? programArgs;
     const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
-    let command = false, status, definition;
+    let command = false, status, preparing = false;
     const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
       jsBundle,
       moduleDirectory: options.directory,
       imports: {miriclCommand: {
-        dependency(specifier, version, system, kind) {
-          if (!prepareDeps || clojure || !['module', 'tool', 'definition'].includes(kind))
-            throw new Error('Unexpected JavaScript dependency declaration.');
-          if (kind === 'definition') { definition = specifier; return; }
-          dependencies.push({specifier, version, source: 'ASDF system ' + system, tool: kind === 'tool'});
+        dependencyMode() {
+          if (!embedded || clojure || options.bundle || options.optimize) throw Error('No dependency service.');
+          return prepareDeps ? 'command' : 'interactive';
+        },
+        prepareProject(entries, missing, update, key, system) {
+          this.dependencyMode();
+          const rows = entries.map(([specifier, version, system, kind, visibility]) =>
+            ({specifier, version, source: 'ASDF system ' + system, tool: kind === 'tool', private: visibility === 'private'}));
+          if (preparing) return {done: true, error: 'Another preparation is running.'};
+          preparing = true;
+          const request = {done: false};
+          if (!missing) rows.push(...dependencies);
+          runPreparation(asset, options.directory, rows, {update, key, system, definition: !!missing})
+            .then(file => {
+              filesystem.refresh();
+              if (prepareDeps && !missing) console.log(file ?? 'No JavaScript modules selected.');
+            })
+            .catch(error => { request.error = String(error.message || error); })
+            .finally(() => { request.done = true; preparing = false; });
+          return request;
         },
         prepare() { command = true; },
         argc() { return 1 + argv.length; },
@@ -379,6 +384,8 @@ export async function runMiricl(asset) {
     if (nativePaths) {
       const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
       await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
+    } else if (command) {
+      await interpreter.evaluateAsync('(setq *default-pathname-defaults* (pathname "/")) (values)', {eof: true});
     }
     const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
     if (embedded) {
@@ -432,14 +439,14 @@ export async function runMiricl(asset) {
       try {
         if (clojure) {
           for (const entry of await clojureEntries(interpreter, options.directory)) dependencies.push(entry);
+          await prepareModules();
         } else {
-          const result = await interpreter.evaluateAsync(`(asdf::report-js-dependencies ${lispString(dependencySystem)})`, {eof: true});
+          const operation = updateDeps ? 'update-deps' : 'prepare-deps';
+          const result = await interpreter.evaluateAsync(`(progn (miricl-asdf:${operation} ${lispString(dependencySystem)}) (values))`, {eof: true});
           if (result.output) process.stdout.write(result.output);
           warnings(result);
           await filesystem.publish();
-          if (definition) return definition;
         }
-        await prepareModules();
       } catch (error) { report(error); process.exitCode = 1; }
       finally { filesystem.close(); interpreter.close(); }
     } else if (completed) {

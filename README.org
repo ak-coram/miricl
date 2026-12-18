@@ -139,7 +139,7 @@ In =local-example.lisp=, define both functions.
 *** Install dependencies and reload changes
 
 Start =miricl= beside =local-example.asd=. Enter each form separately.
-Quicklisp installs dependencies in =quicklisp/= under the working
+Quicklisp installs dependencies in =deps/quicklisp/= under the working
 directory.
 
 #+begin_src lisp
@@ -225,9 +225,9 @@ and connects your terminal to the browser REPL over WebSocket.
 
 *** Prepare the project directory
 
-Run =(ql:quickload :local-example)= in a local =miricl= session once to
-install dependencies, then exit with =:quit=. Keep =quicklisp/= beside
-the three project files. Add matching downloads from the same build.
+Run =miricl --prepare-deps local-example= once to install dependencies.
+Keep =deps/quicklisp/= in the project directory. Add matching downloads
+from the same build.
 
 | File | Purpose |
 |------+---------|
@@ -331,7 +331,7 @@ directory for deployment with just =miricl-loader.mjs=, =miricl.wasm=,
 
 Serve that directory over HTTP and open =index.html=. Check that the
 heading displays the same result with the development bridge stopped.
-The page needs no ASDF image, editor libraries or =quicklisp/= directory.
+The page needs no ASDF image, editor libraries or =deps/= directory.
 
 *** Development server flags
 :PROPERTIES:
@@ -367,8 +367,9 @@ set the page's =dev.url= to match, for example
 Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/][Wasmtime 51 C API]]
 shared library. Make the library discoverable by your system loader.
 Set =QUICKLISP_SETUP= if Quicklisp is outside =~/quicklisp/setup.lisp=.
-The source build uses npm for Rolldown and the browser REPL's chess.js
-example. The launchers include all preparation and loading code.
+The source build uses npm to install the versions of Arborist, semver,
+Rolldown and chess.js recorded in =package-lock.json=. The distributed
+launchers include the dependency installer and run with Node.js alone.
 
 #+begin_src sh
 git -c core.autocrlf=false clone --recurse-submodules https://github.com/ak-coram/miricl.git
@@ -410,15 +411,84 @@ as ~this~. For a function you already have, use =(js:call fn arg)= or
 
 *** Prepare npm dependencies
 
-Declare =:npm-module= components in [[file:gocl/gocl.asd][ASDF]] and run =miricl --prepare-deps SYSTEM=.
-The launcher creates any missing local npm files and installs
-=rolldown@latest= unless =package.json= or =:js-build-tools= selects a
-version. Use =--js-entry= for additional entry points. The launcher and
-the browser REPL in =?dev= mode preload =node_modules/.miricl/miricl.js.gz=.
-Repeat preparation and restart after changing dependencies. See [[file:gocl/README.org][gocl]]
-and [[file:goclj/README.org][goclj]] for development and offline builds.
+The launcher and =miricl-asdf.wasm= include the =miricl-asdf= extension.
+Declare npm imports and version ranges in your system definition, as in
+[[file:gocl/gocl.asd][gocl]]. Local JavaScript entries start with =./=.
+
+#+begin_src lisp
+(defsystem "my-app"
+  :defsystem-depends-on ("miricl-asdf")
+  :class "miricl-asdf:system"
+  :npm-depends-on (("react" "^19") ("react-dom/client" "^19")
+                   ("./view.mjs" :private t))
+  :js-build-tools (("rolldown" "^1"))
+  :components ((:static-file "config.json")
+               (:file "app")))
+#+end_src
+
+Run =miricl --prepare-deps my-app= from the project directory. You can
+also prepare and load the system directly in the Node REPL.
+
+#+begin_src lisp
+(miricl-asdf:prepare-deps :my-app)
+(asdf:load-system :my-app)
+#+end_src
+
+ASDF selects the dependency graph. Quicklisp installs missing Lisp
+libraries in the shared =deps/quicklisp/= directory. The launcher's
+embedded Arborist installs npm packages and Rolldown under
+=deps/my-app-npm-modules/= with a dedicated =package-lock.json=.
+The installer skips lifecycle scripts and ignores npm configuration files.
+The project's optional =package.json= can provide version ranges.
+Omit =:js-build-tools= to let the installer select Rolldown.
+
+Repeat preparation when declarations or local imports change. To refresh
+the project's subscribed Quicklisp distributions and update npm packages
+within their declared ranges, run =miricl --update-deps my-app= or
+=(miricl-asdf:update-deps :my-app)=. Restart an existing session to pick
+up changed JavaScript.
+
+On Node and in browser development, =asdf:load-system= initializes
+=deps/my-app-modules.js.gz= before compiling or loading application code.
+Preparation runs on Node. Secondary systems have independent paths,
+for example =deps/my-app@tests-modules.js.gz= for =my-app/tests=.
+
+Both =--bundle= and =--optimize= package the prepared JavaScript and
+the application system's selected =:static-file= components. Loading the
+Wasm bundle populates the virtual filesystem at the same relative paths
+and initializes JavaScript automatically. The deployment page needs
+only the usual application loader. See [[file:gocl/README.org][gocl]] and [[file:goclj/README.org][goclj]] for examples.
+
+Use =--js-entry= to add individual imports. With no system name,
+=miricl --prepare-deps --js-entry ./view.mjs= prepares
+=deps/@entries-modules.js.gz=, which the Node launcher preloads at startup.
 
 *** JavaScript modules
+
+Unqualified lookups such as =(js:module "react")= work when a single
+loaded graph exposes the module publicly. If several applications expose it,
+choose one explicitly or bind =js:*default-system*=.
+
+#+begin_src lisp
+(js:module "react" :system "my-app")
+(js:module-export "react" "useState" :system :my-app)
+(let ((js:*default-system* :my-app))
+  (js:exports "react"))
+#+end_src
+
+System designators follow ASDF conventions. Strings keep their case,
+symbols including keywords are downcased, and ASDF system objects work
+when ASDF is loaded. Pass =:system nil= for an unqualified lookup even
+inside a binding. The extension binds the application system during
+compilation and loading. =js:define-module= captures the selected system
+so generated bindings keep working when another graph is loaded.
+
+An entry such as =("react" "^19" :private t)= or
+=("./view.mjs" :private t)= stays out of unqualified lookups. Code in the
+owning system can use it through the default binding or an explicit
+=:system=. For instance, =(js:module "./view.mjs" :system :my-app)=
+works from any caller. Privacy controls name resolution only. If another
+declaration in the same graph makes the entry public, it remains public.
 
 - =js:module= and =js:module-export= read live bindings. =js:require-module=
   also resolves synchronous Node modules on Node. =js:modules= lists the
@@ -430,13 +500,16 @@ and [[file:goclj/README.org][goclj]] for development and offline builds.
   for [[file:editor.org::*Complete JavaScript bindings][SLIME and SLY]]. Choose =:kebab= or =:exact= with =:naming=, override
   names with =:rename=, and select =:error= or =:skip= with =:on-collision=.
 - =loadMiricl= accepts host namespaces in =modules=, optional =moduleMetadata=
-  and a prepared =jsBundle=. Use =dev.jsBundle= to preload a project.
+  and a prepared =jsBundle=. Set =dev.jsBundle= to =true= to preload
+  the unnamed =deps/@entries-modules.js.gz= in a browser development session.
   From the virtual filesystem, =js:load-module= loads a self-contained
   ES module, as in the [[file:app-common/repl-modules.mjs][worksheet loader]] for the [[file:scripts/examples/chess.lisp][chess.js example]].
   See its [[file:scripts/build-repl-modules.mjs][standalone Rolldown command]].
   =js:bundle-modules= inspects a prepared bundle and =js:load-module-bundle=
   registers it. Use =evaluateAsync= for these file operations.
 - Load only trusted code. Saved images retain the loaded bundles.
+  Restoration initializes their JavaScript before the Lisp entry point
+  runs. Mutable JavaScript state starts fresh.
   Supply host namespaces again and repeat any Node-only imports on
   restart. Recreate callbacks and other live JS objects.
 

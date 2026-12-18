@@ -352,8 +352,16 @@ See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj
 =miriclj --prepare-deps= reads string imports from =ns= forms in
 =.clj= and =.cljc= files and uses the project's =package.json=.
 Select additional entries with =--js-entry= or =miricl.entries=.
-The launcher preloads =node_modules/.miricl/miricl.js.gz=. Repeat
-preparation and restart after changing dependencies.
+The Node launcher includes Arborist and needs no npm executable. It
+keeps packages and the lockfile under =deps/@entries-npm-modules/=.
+Run =miriclj --update-deps= to update packages within the declared ranges.
+
+The Node launcher preloads =deps/@entries-modules.js.gz=. In browser
+development set =dev.jsBundle= to =true= to preload this file. Repeat
+preparation and restart after changing dependencies. The =--bundle=
+command embeds the JavaScript in the compiled library, so loading the
+library initializes its imports without a separate download. Restoring
+a saved image initializes the modules again with fresh JavaScript state.
 
 String imports accept =:as=, =:refer= and =:default=. Exports are live
 and case-sensitive. At the REPL, =require= accepts a quoted vector and

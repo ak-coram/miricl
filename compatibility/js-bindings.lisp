@@ -14,12 +14,12 @@
                (write-char #\- out))
              (write-char (if (char= char #\_) #\- (char-upcase char)) out))))
 
-(defun %module-bindings (module naming rename on-collision)
+(defun %module-bindings (module naming rename on-collision system)
   (unless (member naming '(:kebab :exact))
     (error "Expected :KEBAB or :EXACT for :NAMING."))
   (unless (member on-collision '(:error :skip))
     (error "Expected :ERROR or :SKIP for :ON-COLLISION."))
-  (let ((keys (exports module)) (bindings nil))
+  (let ((keys (exports module :system system)) (bindings nil))
     (unless (and (listp rename) (list-length rename)
                  (every (lambda (pair)
                           (and (consp pair) (consp (cdr pair)) (null (cddr pair))
@@ -39,11 +39,13 @@
                       module (second duplicate) key name)))))
     (nreverse bindings)))
 
-(defmacro define-module (module &key package (naming :kebab) rename (on-collision :error))
+(defmacro define-module (module &key package (naming :kebab) rename (on-collision :error)
+                                     (system *default-system*))
   "Export live symbol macros and detached call wrappers in a dedicated package."
   (check-type module string)
+  (setq system (%system-name system))
   (let ((name (if package (string package) (string-upcase module)))
-        (bindings (%module-bindings module naming rename on-collision)))
+        (bindings (%module-bindings module naming rename on-collision system)))
     `(eval-when (:compile-toplevel :load-toplevel :execute)
        ;; A compiled file can meet a different namespace on load. Validate
        ;; every export before creating a package or interning any symbols.
@@ -51,7 +53,7 @@
                 (mapcar (lambda (pair)
                           (let ((key (second pair)))
                             (list (first pair) key
-                                  (or (describe-export ,module key)
+                                  (or (describe-export ,module key :system ,system)
                                       (error "Missing JavaScript export ~S in ~S." key ,module)))))
                         ',bindings))
               (target (or (find-package ,name) (make-package ,name :use nil))))
@@ -64,20 +66,20 @@
            (multiple-value-bind (symbol status) (find-symbol (first pair) target)
              (when (and status
                         (or (not (eq (symbol-package symbol) target))
-                            (not (equal (get symbol 'module-export) (list ,module (second pair))))))
+                            (not (equal (get symbol 'module-export) (list ,module (second pair) ,system)))))
                (error "JavaScript binding conflicts with ~S in ~S." symbol ,name))))
          (dolist (pair bindings)
            (let* ((key (second pair))
                   (symbol (intern (first pair) target))
                   (info (third pair)))
              (export symbol target)
-             (setf (get symbol 'module-export) (list ,module key))
-             (eval (list 'define-symbol-macro symbol (list 'module-export ,module key)))
+             (setf (get symbol 'module-export) (list ,module key ,system))
+             (eval (list 'define-symbol-macro symbol (list 'module-export ,module key :system ,system)))
              ;; Even an accessor of unknown kind can return a function. Do
              ;; not read it until a live value or call has been requested.
              (setf (symbol-function symbol)
                    (lambda (&rest arguments)
-                     (apply #'call (module-export ,module key) arguments)))
+                     (apply #'call (module-export ,module key :system ,system) arguments)))
              (let ((text (format nil "JavaScript export ~A.~A~@[ ~A~]~@[~%~A~]~@[~%~A~]"
                                  ,module key (getf info :signature)
                                  (getf info :documentation) (getf info :source))))

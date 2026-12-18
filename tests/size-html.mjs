@@ -173,7 +173,6 @@ try {
     fs.mkdirSync(path.join(root, 'site'), {recursive: true});
     for (const file of ['index.html', 'go.css', 'miricl-loader.mjs', 'LICENSES.txt'])
       fs.writeFileSync(path.join(root, 'site', file), app + ' ' + file);
-    fs.writeFileSync(path.join(root, 'site', 'miricl.js.gz'), gzipSync('React'));
     fs.writeFileSync(path.join(root, 'site', 'study.wasm'), repeatedSections);
     if (app === 'gocl') fs.writeFileSync(path.join(root, 'site', 'miricl.wasm'), repeatedSections);
     else fs.writeFileSync(path.join(root, 'site', 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));

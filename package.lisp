@@ -40,7 +40,7 @@
            #:subclass
            #:+null+ #:+undefined+ #:javascript-error #:javascript-error-value
            #:javascript-unavailable #:define-import
-           #:module #:require-module #:module-export #:modules #:available-modules
+           #:*default-system* #:module #:require-module #:module-export #:modules #:available-modules
            #:bundle-modules #:load-module-bundle #:load-module
            #:exports #:describe-export #:members #:describe-path
            #:make-weak-hash-table #:hash-table-weakness))
@@ -71,7 +71,7 @@
 
 (defpackage #:miricl-bundle
   (:use #:cl)
-  (:export #:initialize #:dump-system))
+  (:export #:initialize #:dump-system #:package-files #:load-js-file #:install-resource))
 
 (defpackage #:miricl-core
   (:use #:cl)

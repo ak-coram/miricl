@@ -92,7 +92,7 @@ async function decodeBundle(bytes) {
     .decode(await gunzip(bytes, 32 * 1024 * 1024, jsSection));
   const graphs = JSON.parse(json);
   if (!Array.isArray(graphs) || !graphs.length) throw new TypeError('Invalid ' + jsSection + ' manifest.');
-  const names = new Set();
+  const names = new Map();
   for (const graph of graphs) validateGraph(graph, names);
   return graphs;
 }
@@ -100,15 +100,16 @@ async function decodeBundle(bytes) {
 function validateGraph(bundle, names) {
   if (!validText(bundle?.code) || !bundle.code.length ||
       !Array.isArray(bundle.modules) || !bundle.modules.length ||
-      Object.keys(bundle).some(key => !['code', 'modules', 'standalone'].includes(key)) ||
+      Object.keys(bundle).some(key => !['code', 'modules', 'standalone', 'system'].includes(key)) ||
       (Object.hasOwn(bundle, 'standalone') && (bundle.standalone !== true || bundle.modules.length !== 1)))
     throw new TypeError('Invalid ' + jsSection + ' manifest.');
+  if (bundle.system !== undefined) checkSpecifier(bundle.system);
   for (const row of bundle.modules) {
-    if (!Array.isArray(row) || row.length !== 2) throw new TypeError('Invalid JavaScript module entry.');
+    if (!Array.isArray(row) || !(row.length === 2 || (row.length === 3 && row[2] === true && bundle.system))) throw new TypeError('Invalid JavaScript module entry.');
     const [name, keys] = row;
     checkSpecifier(name);
-    if (names.has(name)) throw new Error('Duplicate JavaScript module ' + name);
-    names.add(name);
+    if (conflicts(names, name, bundle.system)) throw new Error('Duplicate JavaScript module ' + name);
+    register(names, name, bundle.system, null);
     if (!Array.isArray(keys) || !keys.every(validText) || new Set(keys).size !== keys.length)
       throw new TypeError('Invalid JavaScript exports for ' + name);
   }
@@ -159,16 +160,32 @@ function indexModule(name, namespace, declared = []) {
   return {namespace, exports};
 }
 
-function checkName(registry, imports, name) {
-  if (registry?.has(name) || Object.hasOwn(imports, name) || name === 'miriclCore' || name === 'miriclDebugger')
+// Host imports and standalone entries retain exclusive names. Two named
+// graphs may share a specifier when they belong to different systems.
+function conflicts(registry, name, system) {
+  if (!registry?.has(name)) return false;
+  const systems = registry.get(name)?.systems;
+  return !systems || system === undefined || systems.has(system);
+}
+
+function register(registry, name, system, entry) {
+  if (system === undefined) registry.set(name, entry);
+  else {
+    if (!registry.has(name)) registry.set(name, {systems: new Map()});
+    registry.get(name).systems.set(system, entry);
+  }
+}
+
+function checkName(registry, imports, name, system) {
+  if (conflicts(registry, name, system) || Object.hasOwn(imports, name) || name === 'miriclCore' || name === 'miriclDebugger')
     throw new Error('Conflicting JavaScript module ' + name);
 }
 
 function prepareRegistry({modules = {}, moduleMetadata = {}, imports}, graphs = []) {
   const registry = new Map();
-  function reserve(name, entry) {
-    checkName(registry, imports, name);
-    registry.set(name, entry);
+  function reserve(name, entry, system) {
+    checkName(registry, imports, name, system);
+    register(registry, name, system, entry);
   }
   for (const [name, namespace] of moduleEntries(modules, 'modules')) {
     checkSpecifier(name);
@@ -188,11 +205,11 @@ function prepareRegistry({modules = {}, moduleMetadata = {}, imports}, graphs = 
       entry.exports.set(key, metadata);
     }
   }
-  for (const graph of graphs) for (const [name] of graph.modules) reserve(name, null);
+  for (const graph of graphs) for (const [name] of graph.modules) reserve(name, null, graph.system);
   return registry;
 }
 
-async function initializeModules(registry, {code, modules, standalone}) {
+async function initializeModules(registry, {code, modules, standalone, system}) {
   // Hosts cache ESM by URL. Import one fresh graph for each VM, keeping all
   // references inside the graph shared. A wrapper also prevents a standalone
   // export named "then" from being called by dynamic import's promise.
@@ -211,50 +228,59 @@ async function initializeModules(registry, {code, modules, standalone}) {
   });
   if (!Array.isArray(namespaces) || namespaces.length !== modules.length)
     throw new TypeError('JavaScript entry does not match the module manifest.');
-  modules.forEach(([name, keys], i) => registry.set(name, indexModule(name, namespaces[i], keys)));
+  modules.forEach(([name, keys, hidden], i) => {
+    const entry = indexModule(name, namespaces[i], keys);
+    if (hidden) entry.private = true;
+    register(registry, name, system, entry);
+  });
 }
 
-// Each prepared graph has its own private imports. A session can load several
-// graphs, but its saved image always has one bounded, validated JS section.
-async function installGraphs(vm, bytes, graphs, signal) {
+// The VM restores application graphs from its own files. Retain the bytes of
+// explicit host loads separately, since those files need not survive a save.
+async function installGraphs(vm, bytes, graphs, signal, resident, initialized) {
   const host = vm.javascript, image = vm.imageBase;
   if (!host || !image) throw new Error('JavaScript bundles require a saveable JavaScript runtime.');
   const bounds = {};
   const [previous] = customSections(image, jsSection, bounds);
   const current = previous ? await decodeBundle(previous) : [];
   const known = new Set(current.map(graph => JSON.stringify(graph)));
-  const fresh = graphs.filter(graph => !known.has(JSON.stringify(graph)));
+  const fresh = graphs.filter(graph => !known.has(JSON.stringify(graph)) && !initialized.has(JSON.stringify(graph)));
   if (!fresh.length) return;
-  const names = fresh.flatMap(graph => graph.modules.map(([name]) => name));
   const check = () => {
     signal?.throwIfAborted();
-    for (const name of names) checkName(host.modules, host.imports, name);
+    for (const graph of fresh) for (const [name] of graph.modules)
+      checkName(host.modules, host.imports, name, graph.system);
   };
   check();
-  if (previous || !bytes) {
+  if (!resident && (previous || !bytes)) {
     const data = new TextEncoder().encode(JSON.stringify([...current, ...fresh]));
     if (data.length > 32 * 1024 * 1024) throw new RangeError(jsSection + ' exceeds 32 MiB.');
     const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'));
     bytes = new Uint8Array(await new Response(stream).arrayBuffer());
   }
-  const next = putBundle(image, bytes, bounds);
+  const next = resident ? image : putBundle(image, bytes, bounds);
   const staged = new Map();
   for (const graph of fresh) {
-    check();
+    signal?.throwIfAborted();
     await initializeModules(staged, graph);
   }
   // A concurrent explicit Node require may have claimed a name during
   // import. Publish the entire registry change and the new image together.
   check();
   host.modules ??= new Map();
-  for (const [name, entry] of staged) host.modules.set(name, entry);
+  for (const [name, entry] of staged) {
+    if (entry.systems) for (const [system, value] of entry.systems) register(host.modules, name, system, value);
+    else host.modules.set(name, entry);
+  }
   host.bindings = new WeakMap();
+  if (resident) for (const graph of fresh) initialized.add(JSON.stringify(graph));
   vm.imageBase = next;
 }
 
 function bundleService() {
+  const initialized = new Set();
   let pending = Promise.resolve();
-  return async function (bytes, {execute, specifier, signal}) {
+  return async function (bytes, {execute, specifier, signal, resident}) {
     let graphs;
     if (specifier !== undefined) {
       // An explicitly named, self-contained ES module needs no manifest.
@@ -266,11 +292,11 @@ function bundleService() {
       bytes = undefined;
     } else graphs = await decodeBundle(bytes);
     if (execute) {
-      const request = pending.then(() => installGraphs(this, bytes, graphs, signal));
+      const request = pending.then(() => installGraphs(this, bytes, graphs, signal, resident, initialized));
       pending = request.catch(() => {});
       await request;
     }
-    return graphs.flatMap(graph => graph.modules.map(([name]) => name)).sort();
+    return [...new Set(graphs.flatMap(graph => graph.modules.map(([name]) => name)))].sort();
   };
 }
 
@@ -282,7 +308,7 @@ async function projectBundle({filesystem = true}) {
   if (!['http:', 'https:'].includes(base.protocol))
     throw new TypeError('The development filesystem URL must use http: or https:.');
   if (!base.pathname.endsWith('/')) base.pathname += '/';
-  const path = 'node_modules/.miricl/' + jsSection;
+  const path = 'deps/@entries-modules.js.gz';
   const response = await fetch(new URL('__miricl__/fs/read/' + path, base),
     {cache: 'no-store', credentials: 'same-origin', redirect: 'error'});
   if (response.status === 404) return;

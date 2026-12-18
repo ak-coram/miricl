@@ -22,6 +22,16 @@ combining bundles flattens their sections. The writer belongs to optional
 UIOP. The base interpreter's `load` reads individual FASLs and bundles without
 ASDF, keeping each unit's object graph, package and readtable bindings separate.
 
+The preloaded `miricl-asdf` extension lives in
+[`compatibility/js-modules.lisp`](../../compatibility/js-modules.lisp).
+Its system subclass accepts `:npm-depends-on` and `:js-build-tools`.
+ASDF preparation actions depend on `miricl-asdf:load-js-op` to initialize
+the selected graph before compilation and source loading. Downloading
+packages remains explicit through `miricl-asdf:prepare-deps` or
+`miricl-asdf:update-deps` on Node. The extension's `bundle-op` packages
+the monolithic FASL with the application's static files and prepared
+JavaScript. These extensions require no npm-specific ASDF or UIOP patch.
+
 Keep implementation-specific UIOP changes here. Fix Common Lisp conformance
 issues in the interpreter itself. Remove patches as equivalent support is
 accepted upstream, updating the submodule revision and tests together.

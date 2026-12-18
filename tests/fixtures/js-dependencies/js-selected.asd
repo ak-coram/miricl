@@ -1,3 +1,4 @@
 (asdf:defsystem "js-selected"
+  :class "miricl-asdf:system"
   :depends-on ("js-remote")
-  :components ((:npm-module "@scope/ticks/MixedCase" :version "~2.3")))
+  :npm-depends-on (("@scope/ticks/MixedCase" "~2.3")))

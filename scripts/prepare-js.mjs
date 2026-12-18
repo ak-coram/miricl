@@ -10,31 +10,9 @@ import {Worker} from 'node:worker_threads';
 import {gzipSync} from 'node:zlib';
 import {installPackages, readProject} from './npm-install.mjs';
 
-const prepared = 'node_modules/.miricl/miricl.js.gz';
+import {prepared, readPreparedJs} from './js-project.mjs';
+export {readPreparedJs, clojureEntries} from './js-project.mjs';
 const utf8 = new TextDecoder('utf-8', {fatal: true});
-
-export async function readPreparedJs(root = '.') {
-  try { return await fs.readFile(path.join(root, prepared)); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-}
-
-export async function clojureEntries(vm, root = '.') {
-  const discover = vm.clojureFunction('miriclj.internal/javascript-modules');
-  const entries = [];
-  async function visit(relative) {
-    for (const file of await fs.readdir(path.join(root, relative), {withFileTypes: true})) {
-      const source = relative + file.name;
-      if (file.isDirectory() && !['build', 'node_modules', '.git'].includes(file.name))
-        await visit(source + '/');
-      if (file.isFile() && /\.cljc?$/iu.test(source)) {
-        const text = utf8.decode(await fs.readFile(path.join(root, source)));
-        for (const specifier of discover(text, source)) entries.push({specifier, source});
-      }
-    }
-  }
-  await visit('');
-  return entries;
-}
 
 function packageName(specifier) {
   const invalid = () => Error(`Invalid JavaScript module specifier ${JSON.stringify(specifier)}.`);
@@ -84,7 +62,7 @@ async function standalone(root, name) {
 
 // Inline package notices alongside the legal comments retained by Rolldown.
 // Consider only the packages that actually contributed code to this chunk.
-async function notices(root, files) {
+export async function notices(root, files) {
   const packages = new Set();
   for (const file of files) {
     const parts = path.relative(root, file).split(path.sep);
@@ -103,11 +81,11 @@ async function notices(root, files) {
   return text;
 }
 
-export async function bundleJs(root, specifiers, packages) {
-  const project = createRequire(path.join(root, 'package.json'));
+export async function bundleJs(root, deps, specifiers, packages) {
+  const project = createRequire(path.join(deps, 'package.json'));
   const local = async name => {
     const file = project.resolve(name);
-    requireUnder(path.join(root, 'node_modules', 'rolldown'), file);
+    requireUnder(path.join(deps, 'node_modules', 'rolldown'), file);
     return import(pathToFileURL(file));
   };
   const {rolldown} = await local('rolldown');
@@ -129,13 +107,16 @@ export async function bundleJs(root, specifiers, packages) {
         if (!importer && id === entry) return entry;
         if (isBuiltin(id) || /\.node$/iu.test(id)) throw Error(`Unsupported browser dependency ${id} in ${importer}.`);
         const selected = id.split('/').slice(0, id.startsWith('@') ? 2 : 1).join('/');
-        if (importer !== entry && !packages.has(selected)) return;
-        const from = importer === entry ? path.join(root, 'package.json') : importer;
+        const bare = !id.startsWith('.') && !path.isAbsolute(id) && !id.startsWith('\0');
+        const local = importer === entry || (importer && path.isAbsolute(importer) && !importer.startsWith(deps + path.sep));
+        if (importer !== entry && !bare) return;
+        const from = bare && local ? path.join(deps, 'package.json')
+          : importer === entry ? path.join(root, 'package.json') : importer;
         const resolved = await this.resolve(id, from, {...options, skipSelf: true});
         if (!resolved || resolved.external) throw Error(`Cannot resolve ${id} in ${importer}.`);
         // A selected peer must have one project-local identity throughout
         // the graph, including importers with nested node_modules directories.
-        if (packages.has(selected)) requireUnder(path.join(root, 'node_modules', selected), resolved.id);
+        if (bare) requireUnder(path.join(deps, 'node_modules', packages.has(selected) ? selected : ''), resolved.id);
         if (importer === entry) ids.set(id, resolved.id);
         return resolved;
       },
@@ -178,7 +159,20 @@ export async function bundleJs(root, specifiers, packages) {
   } finally { await build.close(); }
 }
 
-async function buildBundle(root, declarations, projectEntries) {
+async function buildBundle(root, key, declarations, projectEntries, update, system) {
+  if (system !== undefined && (typeof system !== 'string' || !system.length || !system.isWellFormed() ||
+      system.length > 4096 || /[\x00-\x1f\x7f]/u.test(system)))
+    throw Error('Invalid ASDF system name.');
+  const folder = path.join(root, 'deps');
+  const deps = path.join(folder, (key ?? '@entries') + '-npm-modules');
+  // Don't install into another project's tree through a redirected output.
+  for (const target of [folder, deps, ...['package.json', 'package-lock.json', 'node_modules',
+      'node_modules/.package-lock.json'].map(file => path.join(deps, file))]) {
+    try {
+      if ((await fs.lstat(target)).isSymbolicLink())
+        throw Error('Unexpected symlink in generated dependency path: ' + target);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const project = await readProject(root);
   const extra = projectEntries ? project?.miricl?.entries ?? [] : [];
   if (!Array.isArray(extra)) throw Error('Expected an array in package.json miricl.entries.');
@@ -206,31 +200,31 @@ async function buildBundle(root, declarations, projectEntries) {
   if (specifiers.length === 1 && !packages.size && !tools.length) manifest = await standalone(root, specifiers[0]);
   if (!manifest) {
     packages.set('rolldown', tools);
-    await installPackages(root, project, packages);
-    manifest = await bundleJs(root, specifiers, packages);
+    await installPackages(deps, project, packages, update);
+    manifest = await bundleJs(root, deps, specifiers, packages);
   }
-  // A prepared project contributes one graph. The image writer can keep
-  // several independently prepared graphs together in its single section.
+  if (system !== undefined) {
+    manifest.system = system;
+    const hidden = new Set(declarations.filter(row => row.private).map(row => row.specifier));
+    // A public declaration anywhere in the selected graph exposes the entry.
+    for (const row of declarations) if (!row.private) hidden.delete(row.specifier);
+    for (const name of extra) hidden.delete(name);
+    for (const row of manifest.modules) if (hidden.has(row[0])) row.push(true);
+  }
   const bytes = Buffer.from(JSON.stringify([manifest]));
   if (bytes.length > 32 * 1024 * 1024) throw Error('JavaScript bundle exceeds 32 MiB.');
   return gzipSync(bytes, {level: 9});
 }
 
-// Only the prerequisite systems run during definition discovery. Keep
-// their graph in memory until ASDF has selected the complete application.
-export async function definitionBundle(directory = '.', declarations) {
-  return buildBundle(await fs.realpath(directory), declarations, false);
-}
-
-export async function prepareJs(directory = '.', declarations = []) {
-  const root = await fs.realpath(directory), file = path.join(root, prepared);
-  const compressed = await buildBundle(root, declarations, true);
+export async function prepareJs(directory = '.', declarations = [], update = false, key, system = key, definition = false) {
+  const root = await fs.realpath(directory), file = path.join(root, prepared(key));
+  const compressed = await buildBundle(root, key, declarations, !definition, update, system);
   if (!compressed) {
     // Selecting no modules on a later run must not preload a stale bundle.
     await fs.rm(file, {force: true});
     return;
   }
-  if (!(await readPreparedJs(root))?.equals(compressed)) {
+  if (!(await readPreparedJs(root, key))?.equals(compressed)) {
     await fs.mkdir(path.dirname(file), {recursive: true});
     const temp = file + '.' + randomUUID();
     try {

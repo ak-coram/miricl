@@ -1,8 +1,9 @@
 (asdf:defsystem "gocl"
+  :class "miricl-asdf:system"
+  :defsystem-depends-on ("miricl-asdf")
   :description "A two-player Go study in Common Lisp and React"
   :serial t
-  :components ((:npm-module "react" :version "^19")
-               (:npm-module "react-dom/client" :version "^19")
-               (:file "model")
+  :npm-depends-on (("react" "^19") ("react-dom/client" "^19"))
+  :components ((:file "model")
                (:file "dom")
                (:file "app")))

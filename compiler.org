@@ -1756,14 +1756,22 @@ when it separates the graph from the executable bytes.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
 the same adapter.
 
-The loader initializes optional JavaScript module graphs before image
-restart. One =miricl.js.gz= section contains the compressed list of
-self-contained ES entries and their export manifests. The loader bounds
+The optional =miricl-asdf= extension attaches a JavaScript load action to
+the system's preparation actions. Its bundle operation prepends ordinary
+effectful FASL units to a monolithic bundle. They mount binary resources
+in the VM's overlay, preserving application-relative names, and initialize
+the prepared graph before the first application unit runs. A snapshot
+retains these files and their initialization order. Restart imports the
+graphs before calling the saved entry point. Explicit host-supplied and
+standalone module loads use a separate =miricl.js.gz= section.
+
+The loader bounds
 decompression and validates names and uniqueness before importing a graph.
 Each instance gets a fresh module URL per graph and a registry shared by
-its Lisp bindings, typed imports and descriptor queries. Filesystem loads
+its Lisp bindings, typed imports and descriptor queries. Named graphs
+scope their exports by ASDF system. Unqualified lookup skips private
+entries and signals ambiguity for multiple public providers. Filesystem loads
 park the requesting Lisp thread through the asynchronous file service.
-New entries and the replacement image section become visible together.
 Images retain code and Lisp data. Host-provided namespaces and Node's
 module cache remain external to the saved graph.
 

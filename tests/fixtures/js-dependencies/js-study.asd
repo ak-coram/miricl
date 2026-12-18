@@ -1,10 +1,13 @@
 (asdf:defsystem "js-study"
-  :defsystem-depends-on ("js-definitions")
+  :class "miricl-asdf:system"
+  :defsystem-depends-on ("miricl-asdf" "js-definitions")
   :depends-on ((:feature :js-fixture-enabled "js-selected")
                (:feature (:not :js-fixture-enabled) "missing-project"))
   :js-build-tools (("rolldown" "^1"))
   :serial t
-  :components ((:npm-module "widget/client" :version "^4")
-               (:npm-module "./widget.mjs")
-               (:npm-module "excluded" :if-feature (:not :js-fixture-enabled))
-               (:file "app")))
+  :npm-depends-on (("widget/client" "^4" :private t) "./widget.mjs")
+  :components ((:file "app")))
+
+(asdf:defsystem "js-study/bad"
+  :class "miricl-asdf:system"
+  :npm-depends-on (("widget/client" "^4" :private :maybe)))

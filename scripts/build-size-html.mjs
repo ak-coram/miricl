@@ -76,7 +76,7 @@ const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
 const goStudies = ['gocl', 'goclj'].map(name => {
   const image = `build/${name}/site/study.wasm`;
   const runtime = name === 'gocl' ? 'miricl.wasm' : 'miriclj-image.wasm.gz';
-  const site = ['index.html', 'go.css', 'miricl-loader.mjs', runtime, 'miricl.js.gz', 'LICENSES.txt'].map(file => `build/${name}/site/${file}`);
+  const site = ['index.html', 'go.css', 'miricl-loader.mjs', runtime, 'LICENSES.txt'].map(file => `build/${name}/site/${file}`);
   return [
     {file: name + '/', kind: 'application', files: [...site, image],
       description: name + ' — Go study with its page, styles, runtime, loader, React and notices'},

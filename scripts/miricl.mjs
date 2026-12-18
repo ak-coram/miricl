@@ -646,9 +646,20 @@ class JavaScriptHost {
     return this.projectDirectory ??= builtin('node:path').resolve(this.moduleDirectory ?? '.');
   }
 
+  moduleEntry(name, system) {
+    const entry = this.modules?.get(name);
+    if (!entry?.systems) return system == null ? entry : undefined;
+    if (system != null) return entry.systems.get(system);
+    const visible = [...entry.systems].filter(([, value]) => !value.private);
+    if (visible.length <= 1) return visible[0]?.[1];
+    return 'Ambiguous JavaScript module ' + name + '. Specify :system from ' +
+      visible.map(([key]) => key).sort().join(', ') + '.';
+  }
+
   requireModule(specifier) {
     const name = this.toJS(specifier);
-    const registered = this.modules?.get(name);
+    const registered = this.moduleEntry(name);
+    if (typeof registered === 'string') return this.makeText(registered);
     if (registered) return this.wrap(registered.namespace);
     if (!builtin) return this.makeText('Supply this module to the loader or run --prepare-deps. Dynamic require needs Node.js.');
     if (!name || name.length > 4096 || /[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(name))
@@ -673,13 +684,16 @@ class JavaScriptHost {
     return this.wrap(entry.namespace);
   }
 
-  moduleOperation(op, specifier, key) {
+  moduleOperation(op, specifier, key, scope) {
+    const system = scope === null ? null : this.text(scope);
     const list = names => names.reduceRight((rest, name) =>
       this.link(2, name == null ? null : this.makeText(name), rest), null);
     // Operations 25–29 use a module name. Editor queries 30 and 31 also
     // accept a JavaScript receiver or NIL for the global object.
     if (op === 26 || op === 33) {
       const names = new Set(this.modules?.keys());
+      for (const name of names)
+        if (!this.moduleEntry(name, system)) names.delete(name);
       if (op === 33 && builtin) nodeModuleNames(this.nodeProject(), names);
       return list([...names].sort());
     }
@@ -687,7 +701,8 @@ class JavaScriptHost {
     if (specifier === null) root = globalThis;
     else if (this.kind(specifier) === 47) root = this.unwrap(specifier);
     else {
-      entry = this.modules?.get(this.toJS(specifier));
+      entry = this.moduleEntry(this.toJS(specifier), system);
+      if (typeof entry === 'string') return this.makeText(entry);
       if (!entry) return op < 30 ? this.undefined : null;
       root = entry.namespace;
     }
@@ -707,12 +722,15 @@ class JavaScriptHost {
     return answer ? list(answer) : null;
   }
 
-  importCall(descriptor, arguments_) {
+  importCall(descriptor, arguments_, scope) {
     let binding = this.bindings.get(descriptor);
     if (!binding) {
       const [namespace, name, parameters, result] = this.list(descriptor, x => x);
       const moduleName = this.text(namespace), memberName = this.text(name);
-      const entry = this.modules?.get(moduleName);
+      const entry = this.moduleEntry(moduleName, scope === null ? null : this.text(scope));
+      if (typeof entry === 'string') throw new TypeError(entry);
+      if (!entry && scope !== null && this.modules?.has(moduleName))
+        throw new TypeError('Missing JavaScript module ' + moduleName + ' for system ' + this.text(scope));
       const receiver = entry ? entry.namespace
         : Object.hasOwn(this.imports, moduleName) ? this.imports[moduleName]
         : moduleName === '' ? globalThis : globalThis[moduleName];
@@ -781,7 +799,7 @@ class JavaScriptHost {
         return this.wrap(b === null ? callback : this.withReceiver(callback));
       }
       case 13: return this.wrap(this.list(a));
-      case 14: return this.importCall(a, b);
+      case 14: return this.importCall(a, b, c);
       case 15: return this.weakHashTables.create(a, b);
       case 16: {
         const mode = this.weakHashTables.mode(a);
@@ -798,7 +816,7 @@ class JavaScriptHost {
       case 22: return this.weakHashTables.list(a);
       case 23: return this.weakHashTables.iterator(a);
       case 24: return this.weakHashTables.next(a);
-      case 25: case 26: case 27: case 28: case 29: case 30: case 31: case 33: return this.moduleOperation(op, a, b);
+      case 25: case 26: case 27: case 28: case 29: case 30: case 31: case 33: return this.moduleOperation(op, a, b, c);
       case 32: return this.requireModule(a);
       case 34: return this.wrap(this.subclass(this.toJS(a), this.list(b)));
       case 35: {

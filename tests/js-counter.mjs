@@ -39,15 +39,18 @@ async function prepare(language) {
   await assert.rejects(bundle(), e => e.code === 1 && /react.*--prepare-deps/isu.test(e.stderr + e.stdout),
     'Missing preparation');
   await launch('--prepare-deps', ...(clj ? [] : ['counter']));
+  const key = clj ? '@entries' : 'counter';
   for (const name of ['react', 'react-dom']) {
-    const {version} = JSON.parse(await read(path.join(cwd, 'node_modules', name, 'package.json')));
+    const {version} = JSON.parse(await read(path.join(cwd, 'deps', key + '-npm-modules', 'node_modules', name, 'package.json')));
     assert.match(version, /^19\./u);
     release.add(version);
   }
   await bundle();
-  const jsBundle = await fs.readFile(path.join(cwd, 'node_modules/.miricl/miricl.js.gz'));
+  const jsBundle = await fs.readFile(path.join(cwd, 'deps', key + '-modules.js.gz'));
   const library = await fs.readFile(path.join(cwd, 'counter.wasm'));
-  return {clj, library, jsBundle};
+  const jsPath = '/deps/' + key + '-modules.js.gz';
+  await fs.rm(path.join(cwd, 'deps'), {recursive: true});
+  return {clj, library, jsBundle, jsPath};
 }
 
 async function editors(vm, clj) {
@@ -77,13 +80,14 @@ async function editors(vm, clj) {
   }
 }
 
-async function check({clj, library, jsBundle}) {
+async function check({clj, library, jsBundle, jsPath}) {
   const image = await fs.readFile(clj ? 'build/miriclj/site/miriclj-image.wasm.gz' : 'miricl.wasm');
-  const vm = await loadMiricl(image, {jsBundle});
+  const vm = await loadMiricl(image);
   try {
-    await vm.evaluateAsync(await read('tests/fixtures/js-counter/reflect.lisp'), {eof: true});
     vm.mountFile('/counter.wasm', library);
     await vm.evaluateAsync('(progn (load "/counter.wasm") (delete-file "/counter.wasm") (values))', {eof: true});
+    assert.deepEqual(Buffer.from(await vm.readFile(jsPath)), jsBundle);
+    await vm.evaluateAsync(await read('tests/fixtures/js-counter/reflect.lisp'), {eof: true});
     await editors(vm, clj);
   } finally {vm.close();}
 
@@ -99,7 +103,7 @@ async function check({clj, library, jsBundle}) {
       document.body.innerHTML = '<div id="app"></div>';
       const {loadMiricl} = await import(${JSON.stringify(loader)});
       const app = document.querySelector('#app');
-      let vm = await loadMiricl(${bytes(image)}, {jsBundle:${bytes(jsBundle)}});
+      let vm = await loadMiricl(${bytes(image)});
       vm.mountFile('/counter.wasm', ${bytes(library)});
       await vm.evaluateAsync('(progn (load "/counter.wasm") (delete-file "/counter.wasm") (values))', {eof:true});
       const mount = () => ${clj ? "vm.clojureFunction('counter/mount!')(app)" : "vm.evaluateAsync('(counter:mount)')"};
@@ -108,6 +112,8 @@ async function check({clj, library, jsBundle}) {
         await unmount();
         if (app.childNodes.length) throw Error('Counter still mounted.');
         const saved = vm.saveImage();
+        if (WebAssembly.Module.customSections(new WebAssembly.Module(saved), 'miricl.js.gz').length)
+          throw Error('Snapshot stored the application bundle twice.');
         vm.close();
         vm = await loadMiricl(saved);
         await mount();

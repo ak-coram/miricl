@@ -77,6 +77,9 @@ Top-level forms execute in the build image. DIRECT-LINKING accepts :CORE, T or N
                                   (lambda (var) (clj-bool (not (unbound-root-p (clj-var-root (require-var var)))))))
                      (install-var "miriclj.internal" "assertion-failed" #'assertion-failed)
                      (install-var "miriclj.internal" "with-decimal-context" #'with-decimal-context)))))
+          (unless *building-core-library*
+            (let ((bundle (probe-file "deps/@entries-modules.js.gz")))
+              (when bundle (emit (miricl-bundle::resource-initializer "deps/@entries-modules.js.gz" bundle t)))))
           (dolist (source sources)
             (let ((reader (make-source-reader "" (namestring source)))
                   (*debug-region* :namespace) (*native-disassembly* :namespace))

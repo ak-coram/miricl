@@ -1,7 +1,7 @@
 ;; Restoring the terminal image must relocate the project-specific paths.
 (let ((root (truename *default-pathname-defaults*)))
-  (assert (equal ql:*quicklisp-home* (merge-pathnames "quicklisp/" root)))
-  (assert (member (merge-pathnames "quicklisp/local-projects/" root)
+  (assert (equal ql:*quicklisp-home* (merge-pathnames "deps/quicklisp/" root)))
+  (assert (member (merge-pathnames "deps/quicklisp/local-projects/" root)
                   ql:*local-project-directories* :test #'equal))
   (assert (uiop:subpathp asdf:*user-cache* (merge-pathnames ".cache/" root))))
 

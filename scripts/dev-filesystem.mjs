@@ -3,12 +3,12 @@
 
 // Service operations and reply statuses from runtime-file-host.lisp.
 const CANCEL = -2, POLL = -1, STAT = 0, READ = 1, DIRECTORY = 2, HTTPS_GET = 4;
-const RENAME = 9, INSPECT_MODULES = 10, LOAD_MODULES = 11;
+const RENAME = 9, INSPECT_MODULES = 10, LOAD_MODULES = 11, LOAD_RESIDENT = 12;
 const DONE = 0, WAITING = 1, FAILED = 2;
 const DIRECTORY_KIND = 2, FILE_KIND = 5;
 
 function moduleOperation(op) {
-  return op === INSPECT_MODULES || op === LOAD_MODULES;
+  return op === INSPECT_MODULES || op === LOAD_MODULES || op === LOAD_RESIDENT;
 }
 
 // Re-export host.service as a typed Wasm function for the service table.
@@ -129,7 +129,7 @@ export class DevFilesystem {
         const [start, length] = this.vm['filesystem-entry-data'](entry);
         const bytes = new Uint8Array(this.vm.memory.buffer, start, length).slice();
         return await this.interpreter.moduleBundle(bytes, {
-          execute: op === LOAD_MODULES,
+          execute: op !== INSPECT_MODULES, resident: op === LOAD_RESIDENT,
           specifier: specifier === null ? undefined : this.js.text(specifier),
           signal,
         });

@@ -63,17 +63,30 @@ The optional constructor method initializes the instance after super(...args)."
   (check-type value string)
   value)
 
+(defvar *default-system* nil)
+;; Mirror ASDF:COERCE-NAME even when a deployed application omits ASDF.
+(defun %system-name (system)
+  (typecase system
+    (null nil)
+    (string system)
+    (symbol (string-downcase system))
+    (t (let ((package (find-package "ASDF")))
+         (if package (funcall (find-symbol "COERCE-NAME" package) system)
+             (error 'type-error :datum system :expected-type '(or symbol string)))))))
+
 ;; The host returns +UNDEFINED+ for an absent module, NIL for an absent
 ;; export, and a wrapped value (even for JS undefined) for a live binding.
-(defun %module-query (operation module name name-p)
+(defun %module-query (operation module name name-p system)
   (unless (stringp module) (setq module (%module-string module)))
   (when name-p
     (unless (stringp name) (setq name (%module-string name))))
-  (let ((answer (miricl::%%javascript operation module name nil)))
+  (setq system (%system-name system))
+  (let ((answer (miricl::%%javascript operation module name system)))
+    (when (stringp answer) (error "~A" answer))
     (when (eq answer +undefined+)
-      (error "Missing JavaScript module ~S. Run --prepare-deps and restart." module))
+      (error "Missing JavaScript module ~S~@[ for system ~S~]. Run --prepare-deps and restart." module system))
     answer))
-(defun module (specifier) (%module-query 25 specifier nil nil))
+(defun module (specifier &key (system *default-system*)) (%module-query 25 specifier nil nil system))
 (defun require-module (specifier)
   (check-type specifier string)
   (unless (available-p)
@@ -81,7 +94,9 @@ The optional constructor method initializes the instance after super(...args)."
   (let ((result (miricl::%%javascript 32 specifier nil nil)))
     (when (stringp result) (error "Cannot require JavaScript module ~S. ~A" specifier result))
     result))
-(defun modules () (miricl::%%javascript 26 nil nil nil))
+(defun modules (&key system)
+  (setq system (%system-name system))
+  (miricl::%%javascript 26 nil nil system))
 (defun available-modules () (when (available-p) (miricl::%%javascript 33 nil nil nil)))
 (defun %bundle (op path &optional specifier)
   (unless (available-p) (%unavailable))
@@ -99,29 +114,35 @@ The optional constructor method initializes the instance after super(...args)."
   "Import a self-contained JavaScript module from PATH under SPECIFIER."
   (check-type specifier string)
   (%bundle 10 path specifier)
-  (module specifier))
-(defun exports (specifier) (%module-query 27 specifier nil nil))
+  (module specifier :system nil))
+(defun exports (specifier &key (system *default-system*)) (%module-query 27 specifier nil nil system))
 (defun %description (specifier name info)
   (when info
     (list :module specifier :name name :kind (first info)
           :signature (second info) :documentation (third info) :source (fourth info))))
-(defun describe-export (specifier name)
-  (%description specifier name (%module-query 28 specifier name t)))
-(defun module-export (specifier name)
-  (or (%module-query 29 specifier name t)
+(defun describe-export (specifier name &key (system *default-system*))
+  (%description specifier name (%module-query 28 specifier name t system)))
+(defun module-export (specifier name &key (system *default-system*))
+  (or (%module-query 29 specifier name t system)
       (error "JavaScript module ~S has no export ~S." specifier name)))
 
 ;; For editor queries, follow data properties only. NIL starts at globalThis,
 ;; a string at a registered module, and a JS value at an explicit receiver.
 (defun %path-query (operation root path)
   (check-type root (or null string value))
-  (dolist (name path) (check-type name string))
-  (miricl::%%javascript operation root path nil))
-(defun members (root &rest path) (%path-query 30 root path))
+  (let ((system *default-system*))
+    (when (and (cdr path) (eq :system (car (last path 2))))
+      (setq system (car (last path)) path (butlast path 2)))
+    (setq system (%system-name system))
+    (dolist (name path) (check-type name string))
+    (let ((answer (miricl::%%javascript operation root path system)))
+      (when (stringp answer) (error "~A" answer))
+      (values answer (car (last path))))))
+(defun members (root &rest path) (values (%path-query 30 root path)))
 (defun describe-path (root name &rest path)
-  (let ((keys (cons name path)))
-    (%description (and (stringp root) root) (car (last keys))
-                  (%path-query 31 root keys))))
+  (check-type name string)
+  (multiple-value-bind (info key) (%path-query 31 root (cons name path))
+    (%description (and (stringp root) root) key info)))
 
 (defun make-weak-hash-table (&rest arguments &key weakness &allow-other-keys)
   "Make a JavaScript-hosted weak hash table, using the ordinary CL hash API.
@@ -145,7 +166,8 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
 (defun %import-type-p (type resultp)
   (or (member type '(:value :string :boolean :number :bigint :i32 :u32 :i64 :f32 :f64))
       (and resultp (eq type :void))))
-(defmacro define-import (name binding parameter-types result-type)
+(defmacro define-import (name binding parameter-types result-type &key (system *default-system*))
+  (setq system (%system-name system))
   (unless (and (symbolp name) name (not (keywordp name))
                (listp binding) (= (length binding) 2) (every #'stringp binding)
                (listp parameter-types) (every (lambda (type) (%import-type-p type nil)) parameter-types)
@@ -155,7 +177,7 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
     (list 'defun name parameters
       (list 'miricl::%%javascript 14
         (list 'quote (list (first binding) (second binding) parameter-types result-type))
-        (cons 'list parameters) nil))))
+        (cons 'list parameters) system))))
 
 ;; Public symbols have distinct host identities while the packed bootstrap
 ;; initially creates private, uninterned guest symbols. Import those identities
@@ -164,12 +186,12 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
       (symbols '(available-p value valuep global property define-data-property call call-with-this invoke new
                  to-js from-js typeof strict-equal callback array +null+ +undefined+
                  subclass
-                 module require-module module-export modules available-modules
+                 *default-system* module require-module module-export modules available-modules
                  bundle-modules load-module-bundle load-module
                  exports describe-export members describe-path
                  javascript-error javascript-error-value javascript-unavailable define-import
                  make-weak-hash-table hash-table-weakness)))
-  (shadowing-import '%reference-info package)
+  (shadowing-import '(%reference-info %system-name) package)
   (shadowing-import symbols package)
   (export symbols package))
 (miricl::%boot-class 'value (list (find-class t)) (find-class 'built-in-class))

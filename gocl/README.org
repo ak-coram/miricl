@@ -5,7 +5,7 @@ explore variations on 9×9, 13×13 and 19×19 boards.
 
 * Set up
 
-Use Node.js 26, npm and [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] on your =PATH=.
+Use Node.js 26 and [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] on your =PATH=.
 Run the commands below in your copy of =gocl/=.
 
 Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]
@@ -15,7 +15,10 @@ into this directory.
 miricl --prepare-deps gocl
 #+end_src
 
-Repeat this step after changing dependencies.
+The launcher reads [[file:gocl.asd][gocl.asd]] and installs packages in
+=deps/gocl-npm-modules/=. ASDF loads =deps/gocl-modules.js.gz= when
+you load the system. Repeat preparation after changing dependencies.
+Use =miricl --update-deps gocl= to refresh packages within their ranges.
 
 * Develop locally
 
@@ -34,12 +37,12 @@ game. Reload the page to start over.
 miricl --bundle gocl --output study.wasm
 #+end_src
 
-Rebuild after editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server
-to try the compiled game.
+The build embeds the prepared JavaScript in =study.wasm=. Rebuild after
+editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server to try the compiled game.
 
 For static hosting, keep =index.html=, =go.css=, =miricl-loader.mjs=,
-=miricl.wasm=, =study.wasm= and =node_modules/.miricl/miricl.js.gz=
-at their current relative paths. Include the license notices.
+=miricl.wasm= and =study.wasm= at their current relative paths.
+Include the license notices.
 
 * Try a variation
 

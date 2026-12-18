@@ -1,36 +1,138 @@
 ;;;; Included in the optional ASDF library, after the Quicklisp client.
-(in-package #:asdf/interface)
+(defpackage #:miricl-asdf
+  (:use #:cl)
+  (:export #:system #:npm-depends-on #:js-build-tools #:js-dependencies
+           #:load-js-op #:prepare-deps-op #:update-deps-op #:bundle-op
+           #:prepare-deps #:update-deps #:bundle-files))
+(in-package #:miricl-asdf)
 
-;; Loading an application uses only the synchronously available registry.
-;; A prepared bundle is the common input stamp, including for package
-;; subpaths, transitive JavaScript imports and local entries.
-(defun prepared-js-input-files ()
-  (let ((bundle (probe-file "node_modules/.miricl/miricl.js.gz")))
-    (when bundle (list bundle))))
+(asdf:register-preloaded-system "miricl-asdf")
 
-(defmethod input-files ((operation compile-op) (component npm-module))
-  (prepared-js-input-files))
+(defclass system (asdf:system)
+  ((npm-depends-on :initarg :npm-depends-on :initform nil :reader npm-depends-on)
+   (js-build-tools :initarg :js-build-tools :initform nil :reader js-build-tools)))
 
-;; LOAD-OP inherits COMPILE-OP's inputs. LOAD-SOURCE-OP skips compilation.
-(defmethod input-files ((operation load-source-op) (component npm-module))
-  (prepared-js-input-files))
+(defun declarations (system kind)
+  (let* ((name (asdf:component-name system))
+         (tools (eq kind :js-build-tools))
+         (items (if tools (js-build-tools system) (npm-depends-on system))))
+    (unless (and (listp items) (list-length items))
+      (error "Malformed ~S for ~A." kind name))
+    (loop for item in items
+          collect
+          (let* ((parts (if (stringp item) (list item) item))
+                 (version (and (consp parts) (consp (cdr parts)) (stringp (second parts))
+                               (second parts)))
+                 (options (when (consp parts) (if version (cddr parts) (cdr parts)))))
+            (unless (and (consp parts) (stringp (first parts)) (plusp (length (first parts)))
+                         (or (not version) (plusp (length version)))
+                         (if tools (and version (null options))
+                             (or (null options) (equal options '(:private t))
+                                 (equal options '(:private nil)))))
+              (error "Invalid ~S declaration in system ~A." kind name))
+            (append (list (first parts) (or version "") name (if tools "tool" "module"))
+                    (when (second options) (list "private")))))))
 
-;; ASDF loads :DEFSYSTEM-DEPENDS-ON systems before the dependent definition
-;; is available. Only launcher discovery can suspend at this boundary.
-(defvar *preparing-js-dependencies* nil)
+;; A secondary system belongs to its own tree even when it shares an ASD
+;; file. Escape literal @ and ~ as well as unsafe pathname characters.
+(defun js-project-key (system)
+  (with-output-to-string (stream)
+    (loop for ch across (asdf:coerce-name system)
+          do (cond ((char= ch #\/) (write-char #\@ stream))
+                   ((or (char<= #\a ch #\z) (char<= #\0 ch #\9)
+                        (find ch "-_+.")) (write-char ch stream))
+                   (t (format stream "~~~D~~" (char-code ch)))))))
 
-(defun load-npm-module (component)
-  (when (and *preparing-js-dependencies*
-             (not (member (component-name component) (js:modules) :test #'equal)))
-    (throw 'js-definition-dependency component))
-  (js:module (component-name component))
+(defun bundle-name (system)
+  (format nil "deps/~A-modules.js.gz" (js-project-key system)))
+
+(defun bundle-files (designator)
+  "Collect the application's JS and selected static resources with their virtual names."
+  (let* ((root (asdf:find-system designator))
+         (base (asdf:component-pathname root))
+         (name (bundle-name root))
+         (bundle (and (typep root 'system) (probe-file name))))
+    (append (when bundle (list (list name bundle t)))
+            (loop for file in (asdf:required-components root :keep-component 'asdf:static-file)
+                  for path = (asdf:component-pathname file)
+                  for relative = (uiop:subpathp path base)
+                  unless relative do (error "Static file ~A is outside ~A." path base)
+                  collect (list (uiop:unix-namestring relative) path)))))
+
+(defclass bundle-op (asdf:non-propagating-operation) ())
+
+(defmethod asdf:component-depends-on ((op bundle-op) (root asdf:system))
+  (append (when (typep root 'system) (list (list 'load-js-op root)))
+          (list (list 'asdf:monolithic-compile-bundle-op root))
+          (call-next-method)))
+
+(defmethod asdf:input-files ((op bundle-op) (root asdf:system))
+  (append (asdf:output-files 'asdf:monolithic-compile-bundle-op root)
+          (mapcar #'second (bundle-files root))))
+
+(defmethod asdf:output-files ((op bundle-op) (root asdf:system))
+  (let ((file (first (asdf:output-files 'asdf:monolithic-compile-bundle-op root))))
+    (if file
+        (values (list (make-pathname :name (concatenate 'string (pathname-name file) "-app")
+                                     :defaults file)) t)
+        (list (asdf:system-relative-pathname root (format nil "~A-app.wasm" (js-project-key root)))))))
+
+(defmethod asdf:perform ((op bundle-op) (root asdf:system))
+  (miricl-bundle:package-files (when (asdf:output-files 'asdf:monolithic-compile-bundle-op root)
+                                 (first (asdf:input-files op root)))
+                               (asdf:output-file op root) (bundle-files root)))
+
+;; IMAGE-OP and PROGRAM-OP snapshot a live VM. Its JavaScript has already
+;; been loaded by the normal ASDF actions, but static files have no LOAD-OP.
+(defmethod asdf:perform :before ((op asdf:image-op) (root system))
+  (loop for (name source javascript) in (bundle-files root)
+        unless javascript do
+          (miricl-bundle:install-resource name (miricl-bundle::resource-bytes source) nil)))
+
+;; One graph per top-level application, including its transitive systems.
+(defvar *application* nil)
+(defvar *preparing* nil)
+(defvar *loaded-js-files* nil)
+
+(defmethod asdf:operate :around ((op asdf:operation) (root system) &rest keys &key &allow-other-keys)
+  (declare (ignore keys))
+  (if (typep op '(or asdf:load-op asdf:compile-op asdf:load-source-op asdf:build-op bundle-op
+                     asdf:test-op asdf:basic-compile-bundle-op asdf:load-bundle-op asdf:image-op))
+      (let ((*application* root)
+            (js:*default-system* (asdf:component-name root)))
+        (call-next-method))
+      (call-next-method)))
+
+;; Both ordinary compilation and source loading need the same action before
+;; any child is processed. Explicit preparation is the only network operation.
+(defclass load-js-op (asdf:non-propagating-operation) ())
+
+(defmethod asdf:component-depends-on ((op asdf:prepare-op) (root system))
+  (cons (list 'load-js-op root) (call-next-method)))
+
+(defmethod asdf:component-depends-on ((op asdf:prepare-source-op) (root system))
+  (cons (list 'load-js-op root) (call-next-method)))
+
+(defmethod asdf:input-files ((op load-js-op) (root system))
+  (let ((file (probe-file (bundle-name (or *application* root)))))
+    (when file (list file))))
+
+(defmethod asdf:perform ((op load-js-op) (root system))
+  (let* ((application (or *application* root))
+         (name (asdf:component-name application))
+         (path (first (asdf:input-files op root))))
+    (when (and path (or (not *preparing*)
+                        (and (member name (cdr *preparing*) :test #'equal)
+                             (not (js:modules :system name))))
+               (not (member path *loaded-js-files* :test #'equal)))
+      (miricl-bundle:load-js-file (bundle-name application) path)
+      (push path *loaded-js-files*))
+    (dolist (row (declarations root :npm-depends-on))
+      (let ((module (first row)))
+        (when (and *preparing* (not (member module (js:modules :system name) :test #'equal)))
+          (throw 'js-definition-dependency (cons application module)))
+        (js:module module :system name))))
   (values))
-
-(defmethod perform ((operation load-op) (component npm-module))
-  (load-npm-module component))
-
-(defmethod perform ((operation load-source-op) (component npm-module))
-  (load-npm-module component))
 
 (defun install-js-project-dependency (name)
   ;; ASDF's ordinary search, including local projects and installed releases,
@@ -42,79 +144,95 @@
     (unless system (error 'ql:system-not-found :name name))
     (ql-dist:ensure-installed system)))
 
-(defun selected-js-components (root)
-  ;; REQUIRED-COMPONENTS traverses dependency actions in a new session
-  ;; even when LOAD-SYSTEM would skip already satisfied actions. Also visit
-  ;; systems ASDF recorded as prerequisites while reading the definitions.
-  (let ((pending (list root)) (seen (make-hash-table)) (components nil))
-    (loop while pending do
-      (let ((system (pop pending)))
-        (unless (gethash system seen)
-          (dolist (component (adjoin system (required-components system :other-systems t
-                                               :keep-component '(or system npm-module))))
-            (unless (gethash component seen)
-              (setf (gethash component seen) t)
-              (push component components)
-              (when (typep component 'system)
-                (dolist (action (asdf/system:definition-dependency-list component))
-                  (when (typep (cdr action) 'system)
-                    (push (cdr action) pending)))))))))
-    (nreverse components)))
-
-(defun js-project-components (name)
+(defun call-with-project-system (name function)
   ;; Retry inside the same ASDF resolution, including :DEFSYSTEM-DEPENDS-ON.
   ;; A missing file component or a version conflict is not an install request.
   (let ((attempted nil))
     (handler-bind
-        ((missing-dependency
+        ((asdf:missing-dependency
            (lambda (condition)
-             (let ((missing (missing-requires condition))
-                   (retry (find-restart 'retry condition)))
+             (let ((missing (asdf/find-component:missing-requires condition))
+                   (retry (find-restart 'asdf:retry condition)))
                (when (and retry
-                          (not (typep condition 'missing-dependency-of-version))
-                          (typep (missing-required-by condition) '(or null system))
+                          (not (typep condition 'asdf:missing-dependency-of-version))
+                          (typep (asdf/find-component:missing-required-by condition) '(or null asdf:system))
                           (stringp missing)
                           (not (member missing attempted :test #'equal)))
                  (push missing attempted)
                  (install-js-project-dependency missing)
                  (invoke-restart retry))))))
-      (let ((root (or (find-system name nil)
-                      (progn (install-js-project-dependency name) (find-system name)))))
-        (selected-js-components root)))))
+      (let ((root (or (asdf:find-system name nil)
+                      (progn (install-js-project-dependency name) (asdf:find-system name)))))
+        (funcall function root)))))
 
-(defun js-dependencies (system)
-  "Select JS requirements without performing the application's load actions.
-Each entry names the specifier, npm version range (or empty string), ASDF
-system and requirement kind."
-  (let ((requirements nil))
-    (dolist (component (js-project-components (coerce-name system)))
-      (let ((origin (component-name (component-system component))))
-        (etypecase component
-          (npm-module
-            (push (list (component-name component) (or (component-version component) "")
-                        origin "module") requirements))
-          (system
-            (let ((tools (asdf/system::system-js-build-tools component)))
-              (unless (and (listp tools) (list-length tools))
-                (error "Malformed :JS-BUILD-TOOLS for ~A." origin))
-              (dolist (tool tools)
-                (unless (and (consp tool) (consp (cdr tool)) (null (cddr tool))
-                             (every #'stringp tool) (plusp (length (second tool))))
-                  (error "Invalid JavaScript build tool for ~A. Expected (name version)." origin))
-                (push (list (first tool) (second tool) origin "tool") requirements)))))))
-    (nreverse requirements)))
+(defun js-dependencies (designator)
+  "Select the runtime graph using ASDF's actual feature and dependency rules."
+  (call-with-project-system (asdf:coerce-name designator)
+    (lambda (root)
+      (loop for component in (adjoin root (asdf:required-components root :other-systems t
+                                            :keep-component 'system))
+            when (typep component 'system)
+              append (append (declarations component :npm-depends-on)
+                             (declarations component :js-build-tools))))))
 
-(js:define-import report-js-dependency ("miriclCommand" "dependency")
-  (:string :string :string :string) :void)
+(defclass prepare-deps-op (asdf:non-propagating-operation) ())
+(defclass update-deps-op (prepare-deps-op) ())
+(defmethod asdf:operation-done-p ((op prepare-deps-op) (root asdf:system)) nil)
 
-(defun report-js-dependencies (system)
-  (let* ((result (catch 'js-definition-dependency
-                   (let ((*preparing-js-dependencies* t))
-                     (when (probe-file "systems.lisp") (load "systems.lisp"))
-                     (js-dependencies system))))
-         (prerequisite (when (typep result 'npm-module) (component-system result))))
-    (dolist (entry (if prerequisite (js-dependencies prerequisite) result))
-      (apply #'report-js-dependency entry))
-    (when prerequisite
-      (report-js-dependency (component-name result) "" (component-name prerequisite) "definition")))
-  (values))
+(js:define-import dependency-mode ("miriclCommand" "dependencyMode") () :string)
+(js:define-import prepare-project ("miriclCommand" "prepareProject")
+  (:value :string :boolean :string :string) :value)
+
+(defun preparation-mode ()
+  (or (and (js:available-p)
+           (handler-case (dependency-mode) (js:javascript-error () nil)))
+      (error "Dependency preparation requires the Node launcher. Run miricl --prepare-deps SYSTEM.")))
+
+(defun submit-dependencies (root update &optional (definition ""))
+  (let* ((rows (js:array))
+         (request (progn
+                    (dolist (entry (js-dependencies root))
+                      (js:invoke rows "push" (apply #'js:array entry)))
+                    (prepare-project rows definition update (js-project-key root) (asdf:component-name root)))))
+    ;; SLEEP parks this green thread while Node resolves the worker promise.
+    (loop until (js:from-js (js:property request "done")) do (sleep 0.02))
+    (let ((message (js:from-js (js:property request "error"))))
+      (when (stringp message) (error "Dependency preparation failed: ~A" message)))))
+
+(defmethod asdf:perform :before ((operation update-deps-op) (root asdf:system))
+  ;; UPDATE-DEPS refreshes earlier so definition-time prerequisites see
+  ;; the update. A direct ASDF:OPERATE must also refresh distributions.
+  (unless *preparing*
+    (preparation-mode)
+    (ql:update-all-dists :prompt nil)))
+
+(defmethod asdf:perform ((operation prepare-deps-op) (root asdf:system))
+  (preparation-mode)
+  (submit-dependencies root (typep operation 'update-deps-op)))
+
+(defun prepare-deps (system &key update)
+  "Prepare the selected system in the Node launcher's project directory."
+  (preparation-mode)
+  (let ((attempted nil))
+    (when update (ql:update-all-dists :prompt nil))
+    (loop
+      (let ((missing
+              (catch 'js-definition-dependency
+                (let ((*preparing* (cons t attempted)))
+                  (when (probe-file "systems.lisp") (load "systems.lisp"))
+                  (call-with-project-system (asdf:coerce-name system)
+                    (lambda (root)
+                      (asdf:operate (if update 'update-deps-op 'prepare-deps-op) root))))
+                nil)))
+        (unless missing (return t))
+        ;; A definition-time helper has its own graph, available before ASDF
+        ;; can even resolve the application. Retry once per missing helper.
+        (let ((name (asdf:component-name (car missing))))
+          (when (member name attempted :test #'equal)
+            (error "Could not satisfy JavaScript definition dependency ~A." name))
+          (push name attempted)
+          (submit-dependencies (car missing) update (cdr missing)))))))
+
+(defun update-deps (system)
+  "Refresh subscribed project Quicklisp distributions and resolve npm ranges again."
+  (prepare-deps system :update t))

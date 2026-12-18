@@ -12,7 +12,7 @@
 <script type="module">
   import {loadMiricl} from './miricl-loader.mjs';
 
-  const dev = {jsBundle: true};
+  const dev = {};
   const port = new URLSearchParams(location.search).get('ws');
   if (port) dev.url = 'ws://127.0.0.1:' + Number(port) + '/repl';
   const element = document.getElementById('app');

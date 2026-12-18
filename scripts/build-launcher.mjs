@@ -3,9 +3,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipSync} from 'node:zlib';
+import {rolldown} from 'rolldown';
+import {isBuiltin} from 'node:module';
+import {notices} from './prepare-js.mjs';
 import {extractComponentCore, loadMiricl} from './miricl-loader.mjs';
 
 export async function writeLauncher(directory, name, files, notice = '') {
+  files = {...files, npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
   // avoid embedded double quotes in Windows PowerShell native arguments.
   const bootstrap = [
@@ -67,4 +71,30 @@ if (import.meta.main) {
     bridge: extractComponentCore(await read('miricl-repl.wasm'), 'miricl.repl-bridge'),
   }, (await Promise.all(['editor/NOTICE', 'LICENSE'].map(file =>
     fs.readFile(new URL('../' + file, import.meta.url), 'utf8')))).join('\n\n'));
+}
+
+// Keep npm out of the default runtime and load it only on an explicit request.
+// The worker runs as CommonJS so Arborist can use Node builtins directly.
+export async function npmWorker() {
+  const root = path.resolve(import.meta.dirname, '..');
+  const build = await rolldown({input: path.join(root, 'scripts/npm-worker.mjs'), platform: 'node',
+    // Optional integrations probed by debug and proxy-agent-negotiate.
+    // Never resolve dependencies of the worker from the user's project.
+    plugins: [{
+      name: 'optional-npm-integrations',
+      resolveId(id) { if (id === 'supports-color' || id === 'kerberos') return '\0' + id; },
+      load(id) { if (id === '\0supports-color' || id === '\0kerberos') return 'throw Error("Unavailable optional npm integration")'; }
+    }],
+    onwarn(warning, next) {
+      if (warning.code === 'UNRESOLVED_IMPORT') throw Error(warning.message);
+      next(warning);
+    }});
+  try {
+    const {output} = await build.generate({format: 'cjs', codeSplitting: false, minify: true});
+    const [chunk] = output;
+    if (output.length !== 1 || chunk.type !== 'chunk' ||
+        [...chunk.imports, ...chunk.dynamicImports].some(id => !isBuiltin(id)))
+      throw Error('Expected a standalone Node dependency worker.');
+    return chunk.code + await notices(root, Object.keys(chunk.modules));
+  } finally { await build.close(); }
 }

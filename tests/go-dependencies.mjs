@@ -8,13 +8,15 @@ import {readPreparedJs} from '../scripts/prepare-js.mjs';
 const releases = new Set();
 for (const app of ['gocl', 'goclj']) {
   const json = async file => JSON.parse(await readFile(app + '/' + file, 'utf8'));
-  const project = await json('package.json');
-  const lock = await json('package-lock.json');
+  const key = app === 'gocl' ? 'gocl' : undefined;
+  const deps = 'deps/' + (key ?? '@entries') + '-npm-modules/';
+  const project = await json(deps + 'package.json');
+  const lock = await json(deps + 'package-lock.json');
   const versions = {};
   for (const name of ['react', 'react-dom', 'rolldown']) {
     const group = name === 'rolldown' ? 'devDependencies' : 'dependencies';
     const location = 'node_modules/' + name;
-    const installed = await json(location + '/package.json');
+    const installed = await json(deps + location + '/package.json');
     assert.equal(installed.name, name);
     assert.ok(project[group][name]);
     assert.equal(lock.packages[''][group][name], project[group][name]);
@@ -22,7 +24,7 @@ for (const app of ['gocl', 'goclj']) {
     versions[name] = installed.version;
     if (name !== 'rolldown') releases.add(installed.version);
   }
-  const graphs = JSON.parse(gunzipSync(await readPreparedJs(app)));
+  const graphs = JSON.parse(gunzipSync(await readPreparedJs(app, key)));
   assert.equal(graphs.length, 1);
   // The Common Lisp class comes from JS:SUBCLASS. Neither demo needs a bridge entry.
   assert.deepEqual(graphs[0].modules.map(([name]) => name), ['react', 'react-dom/client']);

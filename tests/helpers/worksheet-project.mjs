@@ -7,9 +7,9 @@ import {waitFor} from '../repl-bridge-fixture.mjs';
 // Use a disposable project on the live development server. Both worksheets
 // must prefer the project's chess.js over the bundled example.
 export async function checkProjectWorksheet({command, evaluate}, directory, url, form) {
-  const cache = path.join(directory, 'node_modules', '.miricl');
+  const cache = path.join(directory, 'deps');
   await fs.mkdir(cache, {recursive: true});
-  const prepare = code => fs.writeFile(path.join(cache, 'miricl.js.gz'),
+  const prepare = code => fs.writeFile(path.join(cache, '@entries-modules.js.gz'),
     gzipSync(JSON.stringify([{standalone: true, code, modules: [['chess.js', []]]}])));
   await prepare('throw "broken project dependency";');
   await command('Page.navigate', {url});

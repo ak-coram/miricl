@@ -2,7 +2,7 @@
 ;;;; Operations: 0 stat -> (kind . date), 1 read -> source entry,
 ;;;; 2 directory -> ((path . directory-p) ...), 3 publish, 4 HTTPS GET,
 ;;;; 5 write, 6 unlink, 7 mkdir, 8 rmdir, 9 rename, 10 inspect JS bundle,
-;;;; 11 load JS bundle, -1 poll, -2 cancel.
+;;;; 11 load JS bundle, 12 load image-resident JS bundle, -1 poll, -2 cancel.
 ;;;; Service results carry status 0 (done), 1 (waiting) or 2 (file error).
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)

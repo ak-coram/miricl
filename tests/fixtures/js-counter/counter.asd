@@ -1,5 +1,5 @@
 (asdf:defsystem "counter"
+  :class "miricl-asdf:system"
   :serial t
-  :components ((:npm-module "react" :version "^19")
-               (:npm-module "react-dom/client" :version "^19")
-               (:file "counter")))
+  :npm-depends-on (("react" "^19") ("react-dom/client" "^19"))
+  :components ((:file "counter")))

@@ -25,7 +25,7 @@ export async function runtimeInputKey({workspace = root, execute = run} = {}) {
   const scripts = new Set(['build-wasm.lisp', 'html-builder.lisp', 'build-runtime-pages.lisp', 'runtime-cache-host-inputs.lisp',
     'runtime-image-cache.mjs', 'build-asdf.mjs', 'prepare-compiler-image.mjs', 'compiler-image-bootstrap.lisp',
     'build-adapter.mjs', 'miricl.mjs', 'dev-repl.mjs', 'dev-status.mjs', 'dev-filesystem.mjs', 'loopback.mjs',
-    'repl.mjs', 'host-filesystem.mjs', 'host-loopback.mjs',
+    'repl.mjs', 'npm-worker.mjs', 'host-filesystem.mjs', 'host-loopback.mjs',
     'terminal-debugger.mjs', 'repl-bridge.mjs', 'compilation-statistics.mjs', 'version-assets.mjs', 'compress-images.mjs',
     'miricl-loader.mjs']);
   for (const name of tracked.filter(name => /^scripts\/(?:repl[^/]*\.lisp|ports\/.*\.lisp)$/.test(name)))

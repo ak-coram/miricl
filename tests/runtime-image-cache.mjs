@@ -10,7 +10,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
   try {
     await fs.cp(new URL('../scripts/', import.meta.url), path.join(workspace, 'scripts'), {recursive: true});
     const tracked = ['miricl.asd', 'compiler.lisp', 'lem/provider.lisp', 'patches/asdf/series',
-      'patches/asdf/0006-js-modules.patch', 'scripts/ports/runtime.lisp',
+      'patches/asdf/0005-images.patch', 'scripts/ports/runtime.lisp',
       'scripts/repl-loopback.lisp', 'editor/transport.lisp', 'miriclj/nrepl/jobs.lisp'];
     const files = [...tracked, '.github/actions/setup-miricl/action.yml',
       'package.json', 'package-lock.json', 'compatibility/js-modules.lisp', 'compatibility/js-bindings.lisp',
@@ -47,8 +47,8 @@ test('runtime cache follows compiler and host dependencies independently of appl
     await fs.writeFile(dependency, 'changed host library');
     let previous = await key(); assert.notEqual(previous, compilerChanged, 'Host dependency bytes invalidate the distribution');
     for (const file of ['package.json', 'package-lock.json', 'compatibility/js-modules.lisp',
-      'compatibility/js-bindings.lisp', 'patches/asdf/0006-js-modules.patch',
-      'scripts/prepare-js.mjs', 'scripts/npm-install.mjs',
+      'compatibility/js-bindings.lisp', 'patches/asdf/0005-images.patch',
+      'scripts/js-project.mjs', 'scripts/npm-worker.mjs', 'scripts/prepare-js.mjs', 'scripts/npm-install.mjs',
       'scripts/miricl.mjs', 'scripts/repl-diagnostics.mjs', 'scripts/compiler-image-bootstrap.lisp',
       'scripts/loopback.mjs', 'scripts/host-loopback.mjs', 'scripts/dev-status.mjs', 'scripts/repl-loopback.lisp',
       'vendor/asdf/asdf.lisp', 'compatibility/quicklisp.lisp', 'vendor/quicklisp-client/asdf.lisp', 'libwasmtime.so']) {

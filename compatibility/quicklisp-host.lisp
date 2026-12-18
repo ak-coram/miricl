@@ -1,7 +1,7 @@
 ;;;; Host interfaces for the portable Quicklisp client.
 (in-package #:ql-setup)
 (defparameter *client-notices* "@CLIENT-NOTICES@")
-(defvar *quicklisp-home* (merge-pathnames "quicklisp/" (truename *default-pathname-defaults*)))
+(defvar *quicklisp-home* (merge-pathnames "deps/quicklisp/" (truename *default-pathname-defaults*)))
 (defun qmerge (pathname) (merge-pathnames pathname *quicklisp-home*))
 (defun qenough (pathname) (enough-namestring pathname *quicklisp-home*))
 

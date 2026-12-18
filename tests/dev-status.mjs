@@ -54,9 +54,9 @@ try {
   // The next tab should see local dependencies prepared while the first
   // one was open. The live VM continues with its original registry.
   const code = await fs.readFile(new URL('./fixtures/js-module-graph.mjs', import.meta.url), 'utf8');
-  const output = directory + '/node_modules/.miricl';
+  const output = directory + '/deps';
   await fs.mkdir(output, {recursive: true});
-  await fs.writeFile(output + '/miricl.js.gz', gzipSync(JSON.stringify([{code,
+  await fs.writeFile(output + '/@entries-modules.js.gz', gzipSync(JSON.stringify([{code,
     modules: [['clock', ['reading']], ['watch', ['clock']]]}])));
   const waiting = await open('?dev&modules');
   await waiting.wait('statuses.includes("disconnected")');

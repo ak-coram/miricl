@@ -34,6 +34,7 @@ created, and an explicit :HASH-FUNCTION overrides the registered hash."
   ;; against the restored class and slot definitions.
   (miricl-threads::%thread 2 (miricl-threads::%thread 0)
     (miricl-threads::%new-thread (miricl-threads::%thread 0) "Main thread"))
+  (miricl-bundle::restore-graphs)
   (let ((function (car *image-toplevel*)))
     (setf (car *image-toplevel*) nil)
     (when function (funcall function)))
