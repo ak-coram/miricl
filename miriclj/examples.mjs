@@ -50,6 +50,8 @@ const groups = {
       note: 'Raise the dock capacity. Compare each transfer receipt with the remaining cargo and dock inventory.'},
     {id: 'greenhouse', file: 'examples/greenhouse.clj', category: 'Green threads', title: 'Fan out a sensor batch', manual: 'agents#_futures',
       note: 'Two futures wait for the same promise. Edit the delivered batch and compare the minimum, maximum and spread.'},
+    {id: 'inspection', file: 'examples/inspection.clj', category: 'JavaScript values', title: 'Explore a live departure board', manual: 'java_interop',
+      note: 'Find the train that appears twice on the Kőbánya-Kispest board. Change :start to compare both departures.'},
     {id: 'query', file: 'examples/query.clj', category: 'JavaScript interop', title: 'Edit a map link with the host URL API', manual: 'java_interop',
       note: 'Add a third tag. The JavaScript iterator calls a Clojure function for each query parameter.'},
     {id: 'chess', file: 'examples/chess.clj', category: 'JavaScript modules', title: 'Play the Orangutan Opening with chess.js',

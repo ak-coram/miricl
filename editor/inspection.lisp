@@ -40,6 +40,22 @@
       (with-string-stream (stream :length 512)
         (prin1 object stream)))))
 
+;; Count whole entries in the client's range. A memoizing LCONS would
+;; retain every previously visited child even after its handle expires.
+;; The ordinary :VALUE path owns all selections, including map keys.
+(defmethod emacs-inspect ((object js:value))
+  (lambda (start end)
+    (if (= start end)
+        (values nil start)
+        (destructuring-bind (header rows more count) (js::%page object start (- end start))
+          (values
+           (append (when (zerop start) (list header '(:newline)))
+                   (loop for (key label preview child) in rows
+                         append (list (if (js:valuep key) (list :value key label) label)
+                                      "  " (if child (list :value child preview) preview)
+                                      '(:newline))))
+           (or count (if more (1+ end) (+ start (length rows)))))))))
+
 #+miricl-slynk-build
 (defun list-through-first-cycle (list)
   ;; The back edge need not point at the first cons.

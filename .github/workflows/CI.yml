@@ -110,6 +110,7 @@ jobs:
           CHROMIUM: google-chrome
         run: |
           node tests/browser-repl-modules.mjs miricl.html
+          node tests/browser-inspector.mjs miricl.html
           node tests/browser-todo.mjs todo.html
           node tests/session-sharing.mjs
           node tests/browser-session-sharing.mjs miricl.html

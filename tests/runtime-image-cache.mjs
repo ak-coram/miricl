@@ -49,7 +49,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
     for (const file of ['package.json', 'package-lock.json', 'compatibility/js-modules.lisp',
       'compatibility/js-bindings.lisp', 'patches/asdf/0005-images.patch',
       'scripts/js-project.mjs', 'scripts/npm-worker.mjs', 'scripts/prepare-js.mjs', 'scripts/npm-install.mjs',
-      'scripts/miricl.mjs', 'scripts/repl-diagnostics.mjs', 'scripts/compiler-image-bootstrap.lisp',
+      'scripts/miricl.mjs', 'scripts/javascript-inspection.mjs', 'scripts/repl-diagnostics.mjs', 'scripts/compiler-image-bootstrap.lisp',
       'scripts/loopback.mjs', 'scripts/host-loopback.mjs', 'scripts/dev-status.mjs', 'scripts/repl-loopback.lisp',
       'vendor/asdf/asdf.lisp', 'compatibility/quicklisp.lisp', 'vendor/quicklisp-client/asdf.lisp', 'libwasmtime.so']) {
       await fs.appendFile(path.join(workspace, file), '\nchanged input');

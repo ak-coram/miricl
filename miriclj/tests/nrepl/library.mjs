@@ -5,12 +5,13 @@ import {loadMiricl} from '../../../scripts/miricl-loader.mjs';
 import {HostLoopback} from '../../../scripts/host-loopback.mjs';
 import {waitFor} from '../../../tests/repl-bridge-fixture.mjs';
 import {editorPort} from './application.mjs';
-import {connect} from './wire.mjs';
+import {connect, readForms} from './wire.mjs';
 
 const [image = 'build/miriclj/miriclj-image.wasm', library = 'miriclj-nrepl.wasm',
   asdf = 'miricl-asdf.wasm'] = process.argv.slice(2);
 const payload = await readFile(library);
 const fixture = await readFile(new URL('library.lisp', import.meta.url));
+const inspector = await readForms('cider-inspect.clj');
 const file = '/miriclj-nrepl.wasm';
 const call = '(miriclj/load-library "/miriclj-nrepl.wasm")';
 const query = '(nrepl.version/version :version-string)';
@@ -33,6 +34,13 @@ async function exerciseSave(guest, run) {
     assert.deepEqual(binding.filter(r => 'value' in r).map(r => r.value), [':blue', ':red']);
     assert.equal(await run('*color*'), ':green');
     assert.equal((await peer.request({op: 'eval', code: '*color*'}))[0].value, ':blue');
+    // Leave a live JS graph solely in the session inspector. Stopping the
+    // server must release it before the guest image can be saved.
+    const page = await peer.request({op: 'eval', session, code: inspector['js-sparse'], inspect: 'true'});
+    assert.ok(page.some(r => r.value?.includes('#<hole>')));
+    await peer.request({op: 'eval', session, code: inspector['js-clear-history']});
+    const push = await peer.request({op: 'cider/inspect-push', session, idx: 0});
+    assert.ok(push.some(r => r.value?.includes('JS undefined')));
     const read = peer.send({op: 'eval', session, code: '(def shared-answer 42) (read-line)'});
     await peer.expect(read, reply => reply.status?.includes('need-input'));
     assert.throws(() => guest.saveImage(), /socket|thread/iu);

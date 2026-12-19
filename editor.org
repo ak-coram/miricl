@@ -74,6 +74,35 @@ Evaluate a revised definition of =gocl:move-label= and call
 =(gocl:redraw)=. Hover over a history node to see the new tooltip.
 Saving the source file alone leaves the view unchanged.
 
+*** Inspect JavaScript values
+
+On Node or in a connected browser, try the following form in =M-x slime-inspect=
+or =M-x sly-inspect=.
+
+#+begin_src lisp
+(js:object "cheeses" (js:array "Saras del Fen" "Çuç di Mont"))
+#+end_src
+
+Press =RET= on =Array(2)= to see its elements. Select ="Çuç di Mont"= to
+inspect the wrapped string. Use =l= to go back, =n= to go forward, =g=
+to refresh and =q= to close. Follow =[--more--]= for the next page.
+You can select symbol and map keys separately from their values.
+
+Each button refers to the live child shown when the page loaded. If the
+application replaces the property, the old button still opens the original
+child. Refresh the parent to see the replacement. Handles belong to the
+connection and expire when refreshed, closed or evicted from its bounded
+history. JavaScript inspection is read-only. Array holes and accessors have
+no value button. Both =null= and =undefined= are selectable.
+
+In the terminal, =(describe object)= displays one level and =(inspect object)=
+starts a prompt. Try =(:get "cheeses")=, then =(:get 1)=. String keys are
+case-sensitive. Use =(:row 0)= to follow the first displayed value, or
+=(:key 0)= for a symbol or map key. Rows start at zero on each page.
+Use =:next= and =:prev= to change pages, =:refresh= to reread the current
+page and =:up= to return to the parent. Type =:help= for commands or
+=:quit= to finish. Ordinary Lisp objects still support =:set=.
+
 *** Start Swank and Slynk on page load
 
 For the [[file:README.org][browser example]], put =miricl-swank.wasm= and
@@ -162,6 +191,13 @@ Var searches.
 - Tracing changes live Var roots across the application. Inlined and
   directly linked calls bypass those roots. Use =M-x cider-untrace-all=
   to remove traces. Closing a connection ends its subscriptions.
+
+In CIDER, inspect =#js {"cheeses" #js ["Saras del Fen" "Çuç di Mont"]}=.
+Follow the array to browse its entries. Use the usual parent, sibling,
+page and refresh commands. As in [[*Inspect JavaScript values][the Common Lisp inspectors]], selections
+refer to the displayed JavaScript children. Accessors and holes have no
+child. Define and tap apply miriclj's normal interop conversions, so
+JavaScript =null= becomes =nil= and =undefined= stays =#js/undefined=.
 
 *** Completion and help for JavaScript exports
 
@@ -318,7 +354,8 @@ nREPL directly in the guest.
   and lets SLY manage multiple REPL channels and their prompts.
 - =0005= isolates inspector actions, REPL history and presentations by
   connection. Bounded tables expire old handles even on hosts without
-  weak references.
+  weak references. A JavaScript inspector requests a range directly so
+  that paging does not retain every previously displayed child.
 - =0006= allows nested requests while a worker waits for Emacs input.
   It matches callbacks to their request and bounds traversal of replies.
 - =0007= uses the actual class and structure bindings for package edits,

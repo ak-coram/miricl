@@ -38,7 +38,7 @@
   (:export #:available-p #:value #:valuep #:global #:property #:define-data-property #:call #:call-with-this
            #:ref #:invoke #:new #:to-js #:from-js #:typeof #:strict-equal #:callback #:array #:object
            #:start-call #:start-invoke #:await-call #:await-invoke #:await #:can-await-p #:cannot-await
-           #:subclass
+           #:subclass #:pretty-print #:pp
            #:+null+ #:+undefined+ #:javascript-error #:javascript-error-value
            #:javascript-unavailable #:decoding-error #:define-import
            #:*default-system* #:module #:require-module #:module-export #:modules #:available-modules

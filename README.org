@@ -401,10 +401,14 @@ for a JavaScript host.
 
 Use =(js:global)= for =globalThis= or pass a name to look up a global.
 =js:property= reads a field or array index and works with =setf=.
-=js:ref= accepts a path of one or more keys. For example,
-=(setf (js:ref user "roles" 0) "admin")= updates the first role.
-Create objects with alternating keys and values, as in
-=(js:object "roles" (js:array "guest"))=.
+Create objects with alternating keys and values. Use =js:ref= with a
+path of one or more keys to read or update nested values.
+
+#+begin_src lisp
+(let ((platter (js:object "cheeses" (js:array "Saras del Fen"))))
+  (setf (js:ref platter "cheeses" 0) "Çuç di Mont"))
+#+end_src
+
 Use =(js:define-data-property object key value)= to define an own property
 without calling an inherited setter. The property is writable, enumerable
 and configurable. The function returns =object= and signals
@@ -512,8 +516,7 @@ declaration in the same graph makes the entry public, it remains public.
   and a prepared =jsBundle=. Set =dev.jsBundle= to =true= to preload
   the unnamed =deps/@entries-modules.js.gz= in a browser development session.
   From the virtual filesystem, =js:load-module= loads a self-contained
-  ES module, as in the [[file:app-common/repl-modules.mjs][worksheet loader]] for the [[file:scripts/examples/chess.lisp][chess.js example]].
-  See its [[file:scripts/build-repl-modules.mjs][standalone Rolldown command]].
+  ES module. See the [[file:app-common/repl-modules.mjs][worksheet loader]] and [[file:scripts/build-repl-modules.mjs][standalone Rolldown command]].
   =js:bundle-modules= inspects a prepared bundle and =js:load-module-bundle=
   registers it. Use =evaluateAsync= for these file operations.
 - Load only trusted code. Saved images retain the loaded bundles.
@@ -572,6 +575,74 @@ still work on the wrapped value.
 (typep (js:from-js (js:to-js 42)) 'double-float) ; => T
 (js:typeof (js:to-js (expt 2 60)))         ; => "bigint"
 #+end_src
+
+*** Print and inspect JavaScript values
+
+Ordinary printing shows a one-line summary, even inside a collection or
+a debugger's locals. Use =describe= for one level and =inspect= to browse
+live children. In the browser debugger, click a local to open the same
+inspector. Quitting the inspector returns you to the paused frame.
+
+=js:pp= and =js:pretty-print= write a trailing newline and return zero
+values. Use =:stream= to redirect output from =*standard-output*=.
+
+#+begin_src lisp
+(list (js:to-js "hello") (js:array 1 2 3))
+;; => (#<JS:VALUE String(5)> #<JS:VALUE Array(3)>)
+(js:pp (js:array "Saras del Fen" "Çuç di Mont") :start 1)
+;; #<JS:VALUE (Array ... "Çuç di Mont")>
+#+end_src
+
+| Option           | Default | Meaning                                            |
+|------------------+---------+----------------------------------------------------|
+| =:level=         |       3 | Expansion depth, with 1 opening only the root      |
+| =:length=        |      20 | Entries per container                              |
+| =:start=         |       0 | Offset in the root container                        |
+| =:string-length= |     128 | UTF-16 code units per string before escaping       |
+| =:width=         |      80 | Preferred line width                               |
+| =:hidden=        |     nil | Include non-enumerable own properties              |
+| =:prototype=     |     nil | Show prototype information separately              |
+| =:full=          |     nil | Stream the graph without implicit truncation       |
+
+Use nonnegative integers up to 9007199254740991, with a positive width.
+Omitted level, length and width use non-nil bindings of =*print-level*=,
+=*print-length*= and =*print-right-margin*=. Normal output also bounds
+total work and text. =:full t= bypasses those budgets and inherited depth
+and length limits. Explicit limits still apply in either keyword order.
+The printer marks omissions with =...=, shows the original length after
+a shortened string and escapes lone surrogates. Labels such as ~#1=~ and
+~#1#~ show sharing and cycles. This diagnostic text cannot recreate JS
+values. Readable printing signals =print-not-readable=.
+
+Inspection and printing use own enumerable properties by default.
+They show accessors without calling them. Node skips detected proxies.
+In browsers, reflection can run proxy traps. Finding the keys of an
+ordinary object can allocate the entire key list even for a short page.
+Arrays and typed arrays are paged by index.
+
+*** Navigate the terminal inspector and debugger
+
+At the inspector's =>= prompt, enter a numbered row, starting at zero.
+=U= goes up one level, =R= refreshes the current object, =Q= or =E=
+quits and =H=, =?= or =HELP= shows commands. Other forms run with
+=miricl:*inspected*= bound to the current object. Use =:next= and =:prev=
+to change pages. =(:get "cheeses")= and =(:get 0)= follow displayed
+keys or indices. =(:key 0)= follows a symbol or map key. Each selection
+refers to the child shown until you refresh. JavaScript navigation is
+read-only. Hole and accessor rows have no child. A bound =*query-io*=
+can supply commands and capture output instead of the interactive UI.
+
+In the Node debugger the number before =]= selects a frame. Type =L=
+to list locals, =U= or =D= to move toward newer or older calls, =B=
+to go to the oldest inspectable call, and =F n= to select frame =n=.
+Use =P= for the current frame, =SO= for source and =BA 5= for up to five
+frames. Enter a Lisp form directly, including =(inspect obj)=. Use
+=EVAL form= if the input would be recognized as a command. =E= shows
+the condition and restarts. Enter a restart number or name, or use
+=RESTART name (list value)= to pass arguments. At a step stop use =S=,
+=N= and =O= to step into, over and out. =H= and =?= show the full list.
+
+See [[file:editor.org::*Inspect JavaScript values][editor inspection]] for SLIME, SLY and CIDER.
 
 *** Pass arrays and callbacks
 

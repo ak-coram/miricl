@@ -1,5 +1,5 @@
 // Debugger dialog shared by the REPLs.
-export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, onFrame, diagnosticUI, editor}) {
+export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, onFrame, diagnosticUI, editor, inspectLocals}) {
   let debuggerState;
   const debuggerSessions = new Map();
   const debuggerPane = document.getElementById('debugger');
@@ -31,8 +31,18 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
     const frame = debuggerState?.frames.find(frame => frame.inspectable && frame.id === Number(debugFrame.value));
     onFrame?.(frame);
     document.getElementById('debug-form').textContent = frame?.form ?? '';
-    document.getElementById('debug-locals').textContent = frame
-      ? frame.locals.map(({name, value}) => `  ${name} = ${value}`).join('\n') : '';
+    const locals = document.getElementById('debug-locals');
+    const state = debuggerState;
+    locals.replaceChildren(...(frame?.locals ?? []).flatMap(({name, value}, index) => {
+      const line = `  ${name} = ${value}`;
+      if (!inspectLocals || frame.language) return [line, '\n'];
+      const button = document.createElement('button');
+      button.textContent = line;
+      button.title = 'Inspect ' + name;
+      button.disabled = !!debugView().command;
+      button.onclick = () => state === debuggerState && debugCommand({op: 'inspect', frame: frame.id, index});
+      return [button, '\n'];
+    }));
     if (diagnosticUI) {
       if (!frame) frameSite.replaceChildren();
       frameSite.hidden = !frame || !diagnosticUI.render(frameSite, debuggerState.diagnostic, {editor, frame});
@@ -58,7 +68,7 @@ export function createReplDebugger({send, onStatus, isBusy, preferredLanguage, o
   }
   function updateDebugControls() {
     const waiting = !!debugView().command;
-    for (const button of document.querySelectorAll('#debug-restarts button, [data-debug], #debug-abort'))
+    for (const button of document.querySelectorAll('#debug-restarts button, #debug-locals button, [data-debug], #debug-abort'))
       button.disabled = waiting;
     document.getElementById('debug-evaluate').disabled = waiting || !debuggerState.frames.some(frame => frame.inspectable);
   }

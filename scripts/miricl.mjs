@@ -1,6 +1,8 @@
 // Browser and Node adapter. Lisp reading, evaluation and printing run in Wasm.
 // An exported, typed import wrapper can be placed in the core's service table.
 // This leaves the core import-free and lets other hosts install native services.
+import {javascriptInspection} from './javascript-inspection.mjs';
+
 const i32 = 0x7f, f64 = 0x7c, externref = 0x6f, funcref = 0x70;
 function hostBridge(parameters, results) {
   const service = [7, ...new TextEncoder().encode('service')];
@@ -518,6 +520,9 @@ function makeListener(gate, key, async) {
 class JavaScriptHost {
   #codePoints = [];
   #readString = stringReader();
+  #inspection = javascriptInspection(isProxy, error => isTransfer(error, this.vm['native-transfer']));
+  #printers = new WeakMap();
+  #inspectors = new Map();
 
   get depth() { return this.vm['javascript-depth'].value; }
   set depth(value) { this.vm['javascript-depth'].value = value; }
@@ -888,6 +893,8 @@ class JavaScriptHost {
 
   close() {
     if (this.gate) this.gate.target = null;
+    for (const controller of this.#inspectors.values()) controller.abort();
+    this.#inspectors.clear();
     if (this.waits) for (const request of this.waits) this.wait(request, null);
     if (this.jobs) {
       for (const job of this.jobs) job.reject(Error('The interpreter was closed.'));
@@ -1011,6 +1018,57 @@ class JavaScriptHost {
     return answer ? list(answer) : null;
   }
 
+  inspectionPage(value, start, length) {
+    if (!Number.isSafeInteger(start) || start < 0 ||
+        !Number.isSafeInteger(length) || length < 1 || length > 4096)
+      throw new RangeError('Invalid JavaScript inspection range.');
+    const {header, rows, more, count} = this.#inspection.page(value, start, length);
+    const list = items => items.reduceRight((rest, x) => this.link(2, x, rest), null);
+    const entries = rows.map(row => {
+      const {key, label, preview, kind} = row;
+      // Map and symbol keys are identities, even when their printed labels
+      // coincide. Long or ill-formed keys remain selectable by row number.
+      const selector = kind === 'map' || typeof key === 'symbol' ? this.wrap(key)
+        : typeof key === 'number' ? this.makeInteger(BigInt(key))
+        : typeof key === 'string' && key.length <= 4096 && key.isWellFormed() ? this.makeText(key)
+        : key === null ? null : this.wrap(key);
+      return list([selector, this.makeText(label), this.makeText(preview),
+        Object.hasOwn(row, 'value') ? this.wrap(row.value) : null, this.makeText(kind)]);
+    });
+    return list([this.makeText(header), list(entries), this.bool(more),
+      count == null ? null : this.makeInteger(BigInt(count))]);
+  }
+
+  prettyText(value, settings) {
+    // Read exactly the fixed option record supplied by JS::%PRETTY-PRINT.
+    // A malformed or circular record cannot start an unbounded traversal.
+    const take = () => {
+      if (settings === null) throw new TypeError('Missing JavaScript printing option.');
+      const v = this.toJS(this.link(0, settings));
+      settings = this.link(1, settings);
+      return v;
+    };
+    const limit = () => {
+      const n = take();
+      if (n === false) return Infinity;
+      if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('Invalid JavaScript printing limit.');
+      return n;
+    };
+    const options = {level: limit(), length: limit(), start: limit(), stringLength: limit(),
+      width: limit(), hidden: take(), prototype: take(), full: take(), clj: take()};
+    if (settings !== null || !Number.isFinite(options.start) || !Number.isFinite(options.width) ||
+        typeof options.full !== 'boolean' || typeof options.clj !== 'boolean' ||
+        typeof options.hidden !== 'boolean' || typeof options.prototype !== 'boolean')
+      throw new TypeError('Invalid JavaScript printing options.');
+    const chunks = this.#inspection.pretty(value, options);
+    if (!options.full) return this.makeText([...chunks].join(''));
+    // Only the guest request holds the cursor alive. UNWIND-PROTECT
+    // releases it immediately, even when a write aborts or reenters Lisp.
+    const cursor = this.wrap(null);
+    this.#printers.set(cursor, chunks);
+    return cursor;
+  }
+
   importCall(descriptor, arguments_, scope) {
     const cache = this.bindings ??= new WeakMap();
     let binding = cache.get(descriptor);
@@ -1123,7 +1181,39 @@ class JavaScriptHost {
       }
       case 45: return this.wrap(this.box(a, b));
       case 46: return this.unbox(a, b);
+      case 49: return this.makeText(this.#inspection.summary(this.unwrap(a), b !== null));
+      case 50: return this.prettyText(this.unwrap(a), b);
       case 51: return this.complete(this.unwrap(a), b, c);
+      case 52: {
+        const chunk = this.#printers.get(a).next();
+        return chunk.done ? null : this.makeText(chunk.value);
+      }
+      case 53: {
+        const chunks = this.#printers.get(a);
+        this.#printers.delete(a);
+        chunks?.return();
+        return null;
+      }
+      case 54: return this.inspectionPage(this.unwrap(a), this.toJS(b), this.toJS(c));
+      case 55: {
+        if (!this.owner.onInspect) return null;
+        const handle = this.wrap(null);
+        this.#inspectors.set(handle, new AbortController());
+        return handle;
+      }
+      case 56: {
+        const {signal} = this.#inspectors.get(a);
+        const [header, entries, start, more, parent, message, display] = this.unwrap(b);
+        const rows = entries.map(([label, preview, selectable, keySelectable]) =>
+          ({label, preview, selectable, keySelectable}));
+        return this.wrap(this.observe(this.owner.onInspect({signal, header, rows, start, more, parent, message, display})));
+      }
+      case 57: {
+        const controller = this.#inspectors.get(a);
+        this.#inspectors.delete(a);
+        controller?.abort();
+        return null;
+      }
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }
   }
@@ -1152,6 +1242,7 @@ class DebuggerStop {
     return Promise.resolve(frame.locals);
   }
   evaluate(frameId, source) { return this.#owner.debugCommand(this, {op: 'eval', frame: frameId, source}); }
+  inspect(frameId, index) { return this.#owner.debugCommand(this, {op: 'inspect', frame: frameId, index}); }
   invokeRestart(restartId, {argumentsSource = '', frameId} = {}) {
     return this.#owner.debugCommand(this, {op: 'restart', frame: restartId, source: argumentsSource, frameId});
   }
@@ -4362,7 +4453,7 @@ export class Miricl {
   #nameRecords;
   #coldSize;
 
-  constructor(instance, {imports = {}, onOutput, onThreadError, onDebugger, moduleRegistry, moduleDirectory, moduleBundle} = {}, payload, imageBase) {
+  constructor(instance, {imports = {}, onOutput, onThreadError, onDebugger, onInspect, moduleRegistry, moduleDirectory, moduleBundle} = {}, payload, imageBase) {
     this.moduleBundle = moduleBundle;
     this.vm = instance.exports;
     // Keep actual Wasm functions and tags, shared by every native module and
@@ -4374,6 +4465,7 @@ export class Miricl {
     this.onOutput = onOutput;
     this.onThreadError = onThreadError;
     this.onDebugger = onDebugger;
+    this.onInspect = onInspect;
     this.debugSessions = new Map();
     this.encoder = new TextEncoder();
     this.decoder = new TextDecoder('utf-8', {fatal: true});
@@ -4449,6 +4541,8 @@ export class Miricl {
     }
     if (onDebugger !== undefined && typeof onDebugger !== 'function')
       throw new TypeError('onDebugger must be a function.');
+    if (onInspect !== undefined && typeof onInspect !== 'function')
+      throw new TypeError('onInspect must be a function.');
     const debuggerImports = onDebugger ? {miriclDebugger: {
       stop: (data, reply) => this.debugStopped(data, reply),
       close: sessionId => this.debugClosed(sessionId),
@@ -4781,15 +4875,21 @@ export class Miricl {
     return entry;
   }
 
-  async debugCommand(stop, {op, frame = 0, source = '', frameId}) {
+  async debugCommand(stop, {op, frame = 0, source = '', frameId, index}) {
     const entry = this.assertDebugStop(stop);
-    if (!['eval', 'restart', 'abort', 'into', 'over', 'out', 'resume'].includes(op))
+    if (!['eval', 'inspect', 'restart', 'abort', 'into', 'over', 'out', 'resume'].includes(op))
       throw new TypeError('Unknown debugger command.');
     if (!Number.isSafeInteger(frame) || frame < 0 || typeof source !== 'string')
       throw new TypeError('Debugger commands require a nonnegative frame index and a source string.');
     if (['into', 'over', 'out', 'resume'].includes(op) && !stop.canStep)
       throw new Error('This stop cannot resume without invoking an available restart.');
-    if (op === 'eval') {
+    if (op === 'inspect') {
+      const target = stop.frames.find(f => f.id === frame);
+      if (!this.onInspect || !target?.inspectable || target.language ||
+          !Number.isSafeInteger(index) || index < 0 || index >= target.locals.length)
+        throw new Error('Choose a local in an inspectable Common Lisp frame.');
+    }
+    if (op === 'eval' || op === 'inspect') {
       if (!entry.indices.has(frame)) throw new Error('This frame has no interpreter debugging information.');
       frame = entry.indices.get(frame);
     }
@@ -4804,7 +4904,7 @@ export class Miricl {
     const quoted = `"${source.replace(/["\\]/g, '\\$&')}"`;
     const result = new Promise((resolve, reject) => {entry.pending = {resolve, reject, op};});
     entry.reply = null;
-    try { reply(`(:${op} ${frame} ${quoted}${selected})`); this.threads.schedule(); }
+    try { reply(`(:${op} ${frame} ${op === 'inspect' ? index : quoted}${selected})`); this.threads.schedule(); }
     catch (error) {entry.pending.reject(error);}
     return result;
   }

@@ -19,6 +19,11 @@ miriclj
 
 Try =(+ 20 22)= at the prompt. You should see =42=.
 
+After an error the terminal prints a diagnostic and returns to the
+prompt. Use =(miriclj.repl/trace)= for the last failure or
+=(miriclj.repl/trace :all)= for the full trace. In the browser debugger,
+select a live Clojure frame to evaluate expressions using its locals.
+
 Use =(clojure-version)= to identify the miricl runtime in this image.
 For a clean build it returns =0.0.0-= followed by the full Git hash.
 Read the hash directly with =(:qualifier *clojure-version*)=. If the
@@ -333,10 +338,6 @@ same =estimate-cable= handler can supply a price through this interface.
 ;; => 12
 #+end_src
 
-The worksheet example [[file:examples/restarts.clj][Set a missing price or waive the charge]]
-offers both versions of the same sale. Evaluate =(sale-with-conditions)=
-or =(sale-with-try)= and choose a restart for the missing cable price.
-
 * JavaScript interop
 
 Try these ClojureScript-style forms in the =miriclj= terminal REPL or
@@ -374,6 +375,11 @@ directly lets the caller handle it. Use =catch js/Error= for JavaScript
 errors or =ex-cause= on a =:default= exception to inspect the original
 reason. Values cross the usual JavaScript interop boundary.
 
+The scheduler can yield between calls in a chain. If an operation
+can reject immediately, use =await= directly on the call inside =try=.
+For a promise you resolve yourself, attach rejection handlers before
+triggering the work.
+
 At a suspendable REPL, =(js-await (plus-two 40))= yields =42=.
 The ordinary function =clojure.core/js-await= also works in functions
 entered through the asynchronous driver. Outside annotated functions,
@@ -382,8 +388,7 @@ Clojure promises and futures use their existing APIs.
 
 ** Prepare and require modules
 
-See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications. The
-[[https://ak-coram.github.io/miricl/miriclj/][browser worksheet]] preloads =chess.js= for the [[file:examples/chess.clj][chess example]].
+See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications.
 
 =miriclj --prepare-deps= reads string imports from =ns= forms in
 =.clj= and =.cljc= files and uses the project's =package.json=.
@@ -448,6 +453,57 @@ Object keys can be strings or unqualified keywords. Use =aget= and
   [(aget cart key 1) (alength (.-items cart))])
 ;; => ["apple" 2]
 #+end_src
+
+** Print and inspect JavaScript values
+
+The REPL, debugger and ordinary printers show a one-line summary for each
+JavaScript reference. They leave converted values such as strings,
+=false= and =42N= in Clojure notation.
+
+#+begin_src clojure
+(def platter #js {:cheeses #js ["Saras del Fen" "Çuç di Mont"]})
+[platter (.-cheeses platter) (js/Uint8Array. 4096) js/Math.sqrt]
+;; => [#object[js/Object] #object[js/Array 2] #object[js/Uint8Array 4096] #object[js/Function]]
+(js-pp platter)
+;; #js {"cheeses" #js ["Saras del Fen" "Çuç di Mont"]}
+;; => nil
+(js-pretty-print (.-cheeses platter) :start 1)
+;; #js [... "Çuç di Mont"]
+#+end_src
+
+=js-pp= and =js-pretty-print= write to =*out*= and return =nil=.
+Pass keyword/value pairs or a single options map. Use =with-out-str=
+to capture the output.
+
+#+begin_src clojure
+(js-pp platter :full true :level 2)
+(with-out-str (js-pp platter {:width 40 :length 8}))
+#+end_src
+
+| Option           | Default | Meaning                                         |
+|------------------+---------+-------------------------------------------------|
+| =:level=         |       3 | Expansion depth, 1 opens only the root          |
+| =:length=        |      20 | Entries per container                           |
+| =:start=         |       0 | Zero-based offset in the root container         |
+| =:string-length= |     128 | UTF-16 code units per string before escaping    |
+| =:width=         |      80 | Preferred line width                            |
+| =:hidden=        |   false | Include non-enumerable own properties           |
+| =:prototype=     |   false | Show prototype information separately           |
+| =:full=          |   false | Remove the default limits on traversal and text |
+
+Use nonnegative integers up to 9007199254740991, with a positive width.
+Explicit limits override =:full true= in either order. The printer marks
+omitted entries with =...= and reports a shortened string's original
+length after the closing quote. It preserves surrogate pairs and escapes
+lone surrogates. References such as ~#1#~ point to an earlier label
+such as ~#1=~. This display is for diagnosis and may contain forms the
+reader cannot read.
+
+By default the printer visits enumerable own properties and shows
+accessors without calling them. Node skips detected proxies. Browser
+reflection can run proxy traps. Use the [[file:../editor.org][CIDER inspector]] to follow
+individual children or refresh a page after a change. In a stopped
+debugger frame, evaluate =(js-pp obj)= to see a local's contents.
 
 ** Clojure to JavaScript
 

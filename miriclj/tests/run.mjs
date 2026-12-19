@@ -8,15 +8,32 @@ import {checkReduce} from './reduce.mjs';
 import {checkDiagnostics} from './diagnostics.mjs';
 import './suite-report-check.mjs';
 import {enableCompilationStatistics, disableCompilationStatistics, readCompilationStatistics} from '../../scripts/compilation-statistics.mjs';
+import {TerminalDebugger} from '../../scripts/terminal-debugger.mjs';
 import {openNodeSession} from '../node.mjs';
+import {readForms} from './nrepl/wire.mjs';
 
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
   : new URL('../../build/miriclj/site/', import.meta.url);
 const fixture = file => fs.readFile(new URL(file, import.meta.url));
+const jsPrint = await readForms('../js-print.clj');
 
 async function checkJavaScript(session, mode) {
   const calls = [];
+  function forbidden() {calls.push('inspection hook'); throw new Error('unexpected inspection hook');}
+  const shared = {label: 'shared-leaf'};
+  const graph = Object.defineProperties({
+    home: shared, work: shared, sparse: [, undefined, null], odd: '\ud800',
+    map: new Map([['key', new Uint8Array([1, 2])]]), toJSON: forbidden, [Symbol.toPrimitive]: forbidden,
+  }, {
+    hidden: {value: 'non-enumerable'},
+    accessor: {enumerable: true, get: forbidden}, constructor: {get: forbidden},
+    [Symbol.toStringTag]: {get: forbidden},
+  });
+  graph.self = graph;
+  const long = 'a'.repeat(20000) + 'string-end';
   const host = {
+    graph,
+    inventory: [{one: {two: {three: 'depth-end'}}, long}, ...Array(24).fill(0), 'inventory-end'],
     get sum() {
       calls.push('get');
       return function (value) {
@@ -52,6 +69,38 @@ async function checkJavaScript(session, mode) {
     const file = 'js-interop.clj';
     const result = await session.evaluate((await fixture(file)).toString('utf8'), {file, mode});
     assert.match(result.value, /^\[true(?: true)*\]$/u, mode + ' JavaScript interop');
+    const evaluate = name => session.evaluate(jsPrint[name], {file: 'js-print.clj', mode});
+    const summary = (await evaluate('summaries')).value;
+    for (const kind of ['String', 'Symbol', 'Error', 'Object']) assert.ok(summary.includes(kind), summary);
+    assert.doesNotMatch(summary, /private-|shared-leaf|accessor/u);
+    async function pretty(name) {
+      const {output, value} = await evaluate(name);
+      assert.equal(value, 'nil', name);
+      return output;
+    }
+    const visible = await pretty('graph');
+    assert.doesNotMatch(visible, /non-enumerable/u);
+    const hidden = await pretty('hidden');
+    assert.match(hidden, /non-enumerable/u);
+    for (const text of [visible, hidden]) {
+      for (const token of ['#js/Map', '#js/Uint8Array', '#<getter>', '#<hole>', 'undefined', 'null', '\\uD800'])
+        assert.ok(text.includes(token), text);
+      assert.equal(text.match(/shared-leaf/gu)?.length, 1, text);
+      assert.ok(text.match(/#\d+#/gu)?.length >= 2, text);
+    }
+    assert.match(await pretty('numbers'), /#js \[null undefined true false 42n -0 NaN Infinity\]/u);
+    assert.match(await pretty('cut'), /#js.*"A" #<truncated, length 4>/u);
+    assert.match(await pretty('width'), /"first"[\s\S]*\n[\s\S]*"third"/u);
+    const short = await pretty('short');
+    assert.match(short, /#<truncated, length \d+>/u);
+    assert.doesNotMatch(short, /string-end|depth-end|inventory-end/u);
+    const full = await pretty('full');
+    assert.ok(full.includes(long));
+    assert.match(full, /depth-end[\s\S]*inventory-end/u);
+    assert.doesNotMatch(await pretty('entries'), /inventory-end/u);
+    const shallow = await pretty('depth');
+    assert.doesNotMatch(shallow, /depth-end|string-end/u);
+    assert.match(shallow, /inventory-end/u);
     assert.deepEqual(calls, ['get', 'argument', 'call']);
     const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
     const uuid = 'abcdef01-2345-4678-9abc-def012345678';
@@ -162,6 +211,30 @@ async function checkClojureDebugger(session, events) {
     assert.ok(useTotal, 'Clojure restart is visible to the MIRICL debugger');
     await stop.invokeRestart(useTotal.id, {frameId: frame('price-line').id, argumentsSource: '[(* quantity 4)]'});
     assert.equal((await running).value, '12');
+
+    running = session.evaluate(jsPrint.debug, {file: 'js-print.clj'});
+    stop = await nextStop(running);
+    let display = '';
+    const terminal = new TerminalDebugger({write: text => {display += text;}});
+    terminal.handle({type: 'stopped', stop});
+    await terminal.command('frame ' + frame('inspect-js-local').id);
+    display = '';
+    await terminal.command('locals');
+    assert.match(display, /obj = #object\[js\/Object\]/u);
+    assert.doesNotMatch(display, /visible-on-demand/u);
+    async function frameEval(source) {
+      display = '';
+      const response = await terminal.command('eval ' + source);
+      stop = await nextStop(running);
+      terminal.handle({type: 'stopped', stop});
+      return response;
+    }
+    assert.deepEqual((await frameEval(jsPrint.bare)).values, ['#object[js/Object]']);
+    assert.doesNotMatch(display, /visible-on-demand/u);
+    assert.match((await frameEval(jsPrint.details)).output, /visible-on-demand/u);
+    assert.match(display, /visible-on-demand/u);
+    assert.deepEqual((await frameEval(jsPrint.converted)).values, ['"visible-on-demand"']);
+    await returnToRepl(stop, running);
 
     const file = 'debug-scope.clj';
     await uninterrupted((await fixture(file)).toString('utf8'), {file});

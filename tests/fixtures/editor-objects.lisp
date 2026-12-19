@@ -1,7 +1,7 @@
 ;;;; Ordinary application objects shared with the two live inspectors.
 (defpackage #:editor-inspection
   (:use #:cl)
-  (:export #:fixture #:reset #:sample #:payload #:marker #:touch #:item))
+  (:export #:fixture #:reset #:sample #:payload #:marker #:touch #:item #:replace-cheeses))
 (in-package #:editor-inspection)
 
 (defclass fixture ()
@@ -35,7 +35,24 @@
   :samples-ready)
 
 (defun sample (server key)
-  (getf (gethash server *samples*) key))
+  ;; Only the live inspector should retain these foreign objects.
+  (case key
+    (:javascript
+     (let ((platter (js:object "cheeses" (js:array "Saras del Fen" (string server)))))
+       (js:invoke (js:global "Object") "defineProperty" platter "price"
+                  (js:object "get" (js:global "Date") "enumerable" t))
+       platter))
+    (:javascript-array
+     (let ((array (js:new (js:global "Array") 610)))
+       (setf (js:ref array 609) "last-page")
+       array))
+    (otherwise (getf (gethash server *samples*) key))))
+
+(defun replace-cheeses (platter)
+  (let ((old (js:ref platter "cheeses")))
+    (setf (js:ref platter "cheeses") (js:array "Çuç di Mont")
+          (js:ref old 0) "changed-original")
+    t))
 
 (defun inspect-custom (object)
   (incf (touch object))

@@ -525,10 +525,27 @@ export async function runMiricl(asset) {
       let pending = '', submission = 0, quit = false, ended = false, evaluating = false, finished = false;
       const lines = [];
       const commands = new Set();
+      const inspections = [];
+      interpreter.onInspect = page => new Promise(resolve => {
+        const request = {page, resolve};
+        const cancel = () => {
+          const index = inspections.indexOf(request);
+          if (index >= 0) inspections.splice(index, 1);
+          resolve('q');
+          pump();
+        };
+        request.cancel = cancel;
+        page.signal.addEventListener('abort', cancel, {once: true});
+        inspections.push(request);
+        // Let the running form flush its output when it suspends.
+        queueMicrotask(pump);
+      });
       let finish;
       const done = new Promise(resolve => {finish = resolve;});
       function prompt() {
-        if (ended || finished) return;
+        if (ended || finished || inspections.length) return;
+        const stop = debuggerUI.active;
+        if (stop ? !debuggerUI.ready || commands.has(stop.stopId) : evaluating) return;
         const debugPrompt = debuggerUI.ready ? debuggerUI.prompt() : '';
         if (terminal) { input.setPrompt(debugPrompt || (pending ? '...> ' : 'miricl> ')); input.prompt(); }
         else if (debugPrompt) process.stdout.write(debugPrompt);
@@ -554,6 +571,31 @@ export async function runMiricl(asset) {
       }
       function pump() {
         if (finished) return;
+        // An inspector can own stdin inside a pending debugger evaluation.
+        // Only hand it one line until the guest requests another page.
+        if (inspections.length) {
+          const request = inspections[0];
+          const {header, rows, more, display, message, signal} = request.page;
+          if (!request.shown) {
+            request.shown = true;
+            if (display) {
+              console.log(diagnosticUI.escape(header));
+              rows.forEach(({label, preview}, i) =>
+                console.log(`  ${i}. ${label ? diagnosticUI.escape(label) + '  ' : ''}${diagnosticUI.escape(preview)}`));
+              if (more) console.log('  ...');
+            }
+            if (message) process.stdout.write(diagnosticUI.trace(message));
+            if (terminal && !ended) {input.setPrompt('> '); input.prompt();}
+            else process.stdout.write('> ');
+          }
+          if (lines.length || ended) {
+            inspections.shift();
+            signal.removeEventListener('abort', request.cancel);
+            request.resolve(lines.shift() ?? 'q');
+            if (inspections.length) pump();
+          }
+          return;
+        }
         const stop = debuggerUI.active;
         if (stop) {
           const local = /^(sessions?|threads|help|\?)\b/i.test(lines[0] ?? '');
@@ -561,7 +603,12 @@ export async function runMiricl(asset) {
           const line = lines.length ? lines.shift() : ended ? 'abort' : undefined;
           if (line === undefined) return;
           commands.add(stop.stopId);
-          debuggerUI.command(line).finally(() => {commands.delete(stop.stopId); pump(); prompt();});
+          debuggerUI.command(line).finally(() => {
+            commands.delete(stop.stopId);
+            // A replacement or closed stop already ran onReady. Local
+            // commands such as LIST-LOCALS stay on the original stop.
+            if (debuggerUI.sessions.get(stop.sessionId) === stop) {pump(); prompt();}
+          });
           return;
         }
         if (evaluating) return;
@@ -587,7 +634,8 @@ export async function runMiricl(asset) {
       input.on('line', line => {lines.push(line); pump();});
       input.on('close', () => {ended = true; pump();});
       input.on('SIGINT', () => {
-        if (debuggerUI.active) {lines.unshift('abort'); pump();}
+        if (inspections.length) {lines.unshift('q'); pump();}
+        else if (debuggerUI.active) {lines.unshift('abort'); pump();}
         else if (pending) {pending = ''; process.stdout.write('\n'); prompt();}
         else {quit = true; input.close();}
       });

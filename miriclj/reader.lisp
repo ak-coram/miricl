@@ -721,6 +721,7 @@
          (format s "#object[Unbound: #'~A]" (unbound-root-qualified-name value)))
         ((and (fboundp 'clj-var-p) (clj-var-p value))
          (format s "#'~A" (clj-var-qualified-name value)))
+        ((foreign-value-p value) (write-string (js::%summary value t) s))
         (t (let ((name (language-class-name value)))
              (write-string (if (and preview name (> (length name) 256))
                                "#<name>" (or name "#<object>")) s)))))

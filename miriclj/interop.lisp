@@ -380,6 +380,56 @@
 
 (defcore "js-available?" (0 0) () (clj-bool (javascript-available-p)))
 
+(defun js-print-options (options)
+  ;; Normalize both calling conventions before converting even the root.
+  ;; Never intern an arbitrary argument as a Common Lisp keyword.
+  (let ((plist nil))
+    (flet ((add (key value)
+             (unless (and (named-value-p key) (eq :keyword (named-value-kind key)))
+               (raise-clj :argument "js-pp expects keyword/value pairs or a single map"))
+             (let* ((name (named-value-text key))
+                    (option (cdr (assoc name '(("level" . :level) ("length" . :length)
+                                               ("start" . :start) ("string-length" . :string-length)
+                                               ("width" . :width) ("hidden" . :hidden)
+                                               ("prototype" . :prototype) ("full" . :full))
+                                        :test #'equal))))
+               (unless option (raise-clj :argument "Unknown js-pp option :~A" name))
+               (push option plist)
+               (push (case option
+                       ((:hidden :prototype :full)
+                        (unless (member value '(t :false))
+                          (raise-clj :argument "js-pp :~A requires true or false" name))
+                        (eq value t))
+                       (t
+                        (let ((minimum (if (eq option :width) 1 0)))
+                          (unless (and (clj-integer-p value)
+                                       (<= minimum (integer-magnitude value) 9007199254740991))
+                            (raise-clj :argument "js-pp :~A requires an integer from ~D to 9007199254740991"
+                                       name minimum))
+                          (integer-magnitude value))))
+                     plist))))
+      (if (and (null (cdr options)) (map-value-p (car options)))
+          (loop for cursor = (seq-value (car options)) then (seq-next cursor)
+                while cursor for entry = (seq-first cursor)
+                do (add (value-get entry 0) (value-get entry 1)))
+          (loop for tail on options by #'cddr do
+            (unless (cdr tail) (raise-clj :argument "Missing js-pp option value"))
+            (add (car tail) (cadr tail)))))
+    (nreverse plist)))
+
+(defcore "js-pretty-print" (1 nil) (value &rest options)
+  (let ((plist (js-print-options options)) (out (clj-output-stream)))
+    (with-foreign-errors
+      (js::%pretty-print (js:to-js (to-foreign value)) out plist t)))
+  nil)
+
+(let ((printer (core-function "js-pretty-print"))
+      (meta (assoc-pair nil (keyword-value "doc")
+               "Print a JavaScript value to *out* and return nil. Pass keyword/value pairs or one map with :level, :length, :start, :string-length, :width, :hidden, :prototype or :full.")))
+  (setf (gethash "js-pp" *core-functions*) printer)
+  (dolist (name '("js-pretty-print" "js-pp"))
+    (install-core-function (qualified-name "clojure.core" name) meta printer)))
+
 (defun foreign-random-uuid ()
   (when (javascript-available-p)
     (with-foreign-errors

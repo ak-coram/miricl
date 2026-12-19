@@ -23,6 +23,27 @@
    (= "after" (.-label data))
    (= 2 (.-length (.-items data)) (alength (.-items data)))
    (= 3 (aget data "items" 1))
+   (= "[#object[js/Object] #object[js/Array 2] #object[js/Uint8Array 4096] #object[js/Function]]"
+      (pr-str [data (.-items data) (js/Uint8Array. 4096) js/Math.sqrt]))
+   (= "[nil false 42N #js/undefined \"after\"]"
+      (pr-str [(.echo obj nil) (.echo obj false) (.echo obj 42N) (.-missing data) (.-label data)]))
+   (let [pp js-pp
+         written (with-out-str (pp data :width 60))
+         doc (:doc (meta #'js-pp))]
+     (and (string? doc) (= doc (:doc (meta #'js-pretty-print)))
+          (= written (with-out-str (clojure.core/js-pretty-print data {:width 60N})))
+          (clojure.string/includes? written "\"after\"")
+          (clojure.string/includes? written "#js [2 3]")))
+   (try (js-pp) false (catch :default e true))
+   (try (js-pp [1 2]) false (catch :default e true))
+   (every? (fn [options]
+             (try (apply js-pp data options) false
+                  (catch :default e (string? (ex-message e)))))
+           [[:level] ["width" 80] [:width 0] [:level -1] [:length 2.5]
+            [:hidden nil] [:full 1] [:prototype "true"] [:string-length -1]
+            [:start 9007199254740992N] [:stream *out*] [:bogus 2]
+            [{:length true}] [{:width 80} :full true]])
+   (clojure.string/includes? (with-out-str (js-pp (.-items data) :start 1)) "... 3")
    (let [make (fn [] #js {:label "before" "label" "after" :seen false :value nil})
          left (make) right (make)
          field (js/Object.getOwnPropertyDescriptor right "label")]

@@ -129,18 +129,22 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  
  (defun prepare-range (istate start end)
 -  (let* ((range (content-range (istate.content istate) start end))
-+  (unless (and (integerp start) (integerp end) (<= 0 start end) (<= start 1048576))
-+    (error "Invalid inspector range ~S to ~S." start end))
-+  (let* ((end (min end (+ start 500)))
-+         (range (content-range (istate.content istate) start end))
-          (ps (loop for part in range append (prepare-part part istate))))
-     (list ps
+-         (ps (loop for part in range append (prepare-part part istate))))
+-    (list ps
 -          (if (< (length ps) (- end start))
 -              (+ start (length ps))
-+          (if (< (length range) (- end start))
-+              (+ start (length range))
-               (+ end 1000))
-           start end)))
+-              (+ end 1000))
+-          start end)))
++  (unless (and (integerp start) (integerp end) (<= 0 start end) (<= start 1048576))
++    (error "Invalid inspector range ~S to ~S." start end))
++  (let ((end (min end (+ start 500))) (content (istate.content istate)))
++    (multiple-value-bind (range total)
++        (if (functionp content) (funcall content start end) (content-range content start end))
++      (list (loop for part in range append (prepare-part part istate))
++            (or total (if (< (length range) (- end start))
++                          (+ start (length range))
++                          (+ end 1000)))
++            start end))))
  
 @@ -3466,14 +3466,12 @@
  (defun action-part (label lambda refreshp actions)

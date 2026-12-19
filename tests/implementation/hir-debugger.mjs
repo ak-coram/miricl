@@ -15,10 +15,15 @@ for (const file of [image, path.join(path.dirname(image), 'miricl-interpreter.wa
   } finally {guest.close();}
 }
 const stops = [];
+const inspections = [];
 let pendingStop;
 const nextStop = () => stops.length ? Promise.resolve(stops.shift())
   : new Promise(resolve => {pendingStop = resolve;});
 const vm = await Miricl.instantiate(await fs.readFile(image), {
+  onInspect(page) {
+    inspections.push(page);
+    return 'q';
+  },
   onDebugger(event) {
     if (event.type !== 'stopped') return;
     if (pendingStop) {const resolve = pendingStop; pendingStop = null; resolve(event.stop);}
@@ -360,6 +365,20 @@ try {
     assert.deepEqual(await inspect('(values x (funcall shared))'), ['40', '40']);
     assert.deepEqual(await inspect('(incf x)'), ['41']);
     assert.deepEqual(await inspect('(values x (funcall shared))'), ['41', '41']);
+    const paused = stop;
+    const bindings = await paused.locals(frame.id);
+    const index = bindings.findIndex(({name}) => name === 'X');
+    assert.ok(index >= 0);
+    for (const invalid of [-1, 0.5, '0', bindings.length])
+      await assert.rejects(paused.inspect(frame.id, invalid), /local/u);
+    assert.equal(inspections.length, 0);
+    await paused.inspect(frame.id, index);
+    stop = await nextStop();
+    assert.equal(inspections.length, 1);
+    assert.match(inspections[0].header, /\b41\b/u);
+    assert.ok(inspections[0].signal.aborted);
+    await assert.rejects(paused.inspect(frame.id, index), /no longer active/u);
+    assert.deepEqual(await inspect('x'), ['41']);
     const restart = stop.restarts.find(restart => restart.name === 'CONTINUE');
     assert.ok(restart, 'BREAK supplies CONTINUE.');
     await stop.invokeRestart(restart.id);

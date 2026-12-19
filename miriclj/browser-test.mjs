@@ -175,6 +175,13 @@ try {
     await selectExample(id);
     assert.equal(await submit(), value, id);
   }
+  await selectExample('inspection');
+  assert.equal(await submit(), 'true');
+  const board = await js(`Array.from(document.querySelectorAll('#history li:last-child pre:not(.input)'),
+    entry => entry.textContent).join('\\n')`);
+  assert.match(board, /#object\[js\/Object\].*Kőbánya-Kispest.*Cegléd.*Szolnok/su);
+  assert.match(board, /Later departures.*\.\.\..*Szolnok/su);
+  assert.doesNotMatch(board.split('Later departures').at(-1), /Cegléd/u);
   await selectExample('chess');
   const opening = await js(byId('source') + '.value');
   for (const move of ['Nf6', 'Nc6']) {
@@ -256,6 +263,22 @@ try {
     }
   }
   await js("window.history.replaceState(null, '', location.pathname)");
+  const jsPrint = await readForms('../js-print.clj');
+  await setSource(jsPrint.debug);
+  await click('evaluate');
+  await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Stopped to inspect a JS local')`, true);
+  assert.match(await content('debug-locals'), /obj = #object\[js\/Object\]/u);
+  assert.doesNotMatch(await content('debug-locals'), /visible-on-demand/u);
+  async function frameResult(source) {
+    await js(`${byId('debug-expression')}.value = ${JSON.stringify(source)}`);
+    await click('debug-evaluate');
+    await until(`!${byId('debug-evaluate')}.disabled`, true);
+    return js("document.querySelector('#debug-result .debug-evaluation:last-child pre:last-child').textContent");
+  }
+  assert.equal(await frameResult(jsPrint.bare), '#object[js/Object]');
+  assert.match(await frameResult(jsPrint.details), /visible-on-demand[\s\S]*nil/u);
+  assert.equal(await frameResult(jsPrint.converted), '"visible-on-demand"');
+  await abortToRepl();
   await selectExample('invoice');
   await click('evaluate');
   await until(`${byId('debugger')}.open && ${byId('debug-condition')}.textContent.includes('Missing unit price')`, true);

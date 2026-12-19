@@ -60,33 +60,108 @@ assert.notEqual(editor.begin(input.value).file, whole.file);
 link.onclick(); assert.equal(input.selected, undefined);
 assert.equal(editor.lookup(range), undefined);
 
-let written = '', evaluated;
+let written = '', evaluated, invoked;
 const terminal = new TerminalDebugger({write: text => {written += text;}});
-terminal.handle({type: 'stopped', stop: {
+const stop = {
   sessionId: 3, stopId: 4, threadId: 1, level: 1, threadName: 'user\u001b',
-  diagnostic, restarts: [{id: 0, name: 'use', description: 'restart\u001b'}],
-  frames: [{...diagnostic.frames[1], inspectable: true, form: 'total'}],
+  diagnostic: {...diagnostic, frames: [...diagnostic.frames, {id: 9, name: 'caller'}, {id: 11, name: 'oldest'}]},
+  restarts: [{id: 0, name: 'use', description: 'restart\u001b'},
+    {id: 1, name: 'CL-USER::USE-TOTAL', description: 'replacement'}],
+  frames: [{...diagnostic.frames[1], inspectable: true, form: 'total'},
+    {id: 8, name: 'helper', inspectable: false},
+    {id: 9, name: 'caller', inspectable: true, form: 'invoice'},
+    {id: 11, name: 'oldest', inspectable: true, form: 'checkout'}],
   evaluate: (id, expression) => {evaluated = {id, expression};},
-}});
+  invokeRestart: (id, options) => {invoked = {id, options};},
+};
+terminal.handle({type: 'stopped', stop});
+assert.equal(terminal.prompt(), '7] ');
 await terminal.command('bt');
 assert.match(written, /2: adapter/u);
 assert.doesNotMatch(written, /\u001b/u);
 await terminal.command('frame 2');
 assert.match(written, /inspectable/u);
-await terminal.command('frame 7');
+assert.equal(terminal.prompt(), '7] ');
+await terminal.command(':d');
+assert.equal(terminal.prompt(), '9] ');
+written = '';
+await terminal.command('ba 1');
+assert.match(written, /9: caller/u);
+assert.doesNotMatch(written, /invoice|oldest/u);
+await terminal.command('B');
+assert.equal(terminal.prompt(), '11] ');
+await terminal.command('CL-USER:up');
+assert.equal(terminal.prompt(), '9] ');
+terminal.handle({type: 'stopped', stop: {...stop, sessionId: 5, stopId: 6, parentSessionId: 3, level: 2}});
+assert.equal(terminal.prompt(), '7[2] ');
+terminal.handle({type: 'closed', sessionId: 5, parentSessionId: 3});
+assert.equal(terminal.prompt(), '9] ');
+await terminal.command('F');
+assert.match(terminal.prompt(), /frame/iu);
+await terminal.command('7');
+assert.equal(terminal.prompt(), '7] ');
+written = '';
+await terminal.command('P');
+assert.match(written, /7: invoice/u);
+written = '';
+await terminal.command('so');
+assert.match(written, /total/u);
+assert.match(written, /cost\.clj:4:4/u);
+written = '';
+await terminal.command('E');
+assert.match(written, /Unknown name/u);
+assert.match(written, /USE-TOTAL/u);
 await terminal.command('eval total');
 assert.deepEqual(evaluated, {id: 7, expression: 'total'});
+written = '';
+terminal.handle({type: 'stopped', stop: {...stop, stopId: 7, result: {output: 'output\n', values: ['value']}}});
+assert.match(written, /output\nvalue/u);
+await terminal.command('restart');
+assert.match(written, /USE-TOTAL/u);
+await terminal.command('us');
+assert.match(written, /ambiguous/iu);
+assert.equal(invoked, undefined);
+assert.ok(terminal.ready);
+await terminal.command('restart Use-T');
+assert.deepEqual(invoked, {id: 1, options: {argumentsSource: '', frameId: 7}});
 terminal.handle({type: 'closed', sessionId: 3});
 assert.equal(terminal.active, undefined);
 
+for (const [command, mode] of [['S', 'into'], ['N', 'over'], ['O', 'out'], ['stop', 'resume']]) {
+  let action;
+  terminal.handle({type: 'stopped', stop: {...stop, canStep: true,
+    step: value => {action = value;}, resume: () => {action = 'resume';}}});
+  await terminal.command(command);
+  assert.equal(action, mode);
+  terminal.handle({type: 'closed', sessionId: stop.sessionId});
+}
+
+// Exercise the real frame reader, captured output, restart argument
+// evaluation in the caller, and the CONTINUE restart supplied by BREAK.
+const runTerminal = async (input, ...options) => {
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)),
+    process.argv[2] ?? 'miricl.wasm', ...options], {
+    input: await readFile(new URL(input, import.meta.url)), encoding: 'utf8', timeout: 60000,
+  });
+  if (cli.error) throw cli.error;
+  assert.equal(cli.status, 0, cli.stderr);
+  return cli;
+};
+const debug = await runTerminal('../fixtures/terminal-debug.lisp');
+assert.match(debug.stdout, /SKU = :CABLE/u);
+assert.match(debug.stdout, /QUANTITY = 7/u);
+assert.equal(debug.stdout.match(/Error: invalid frame input/gu)?.length, 1, 'Report a failed evaluation once.');
+assert.match(debug.stdout, /checked caller\n7\n8\n/u);
+assert.match(debug.stdout, /ambiguous/iu);
+assert.match(debug.stdout, /^42$/mu);
+assert.match(debug.stdout, /^99$/mu);
+assert.match(debug.stdout, /^100$/mu);
+assert.doesNotMatch(debug.stdout, /^101$/mu);
+assert.match(debug.stdout, /^102$/mu);
+
 // A warning burst can fill the report history between a stop and the
 // corresponding abort. The debugger already displayed this occurrence.
-const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)),
-  process.argv[2] ?? 'miricl.wasm', '--full-trace'], {
-  input: await readFile(new URL('terminal-diagnostics.lisp', import.meta.url)), encoding: 'utf8', timeout: 60000,
-});
-if (cli.error) throw cli.error;
-assert.equal(cli.status, 0, cli.stderr);
+const cli = await runTerminal('terminal-diagnostics.lisp', '--full-trace');
 assert.match(cli.stdout, /Warning: check order 47/u);
 assert.match(cli.stdout, /^error \[.*\] +order failed/mu);
 assert.doesNotMatch(cli.stderr, /^error \[.*\] +order failed/mu);

@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {openBrowser} from '../editor-browser.mjs';
 
 const [image = 'miricl.wasm', option] = process.argv.slice(2);
-const source = await fs.readFile(new URL('../fixtures/js-interop.lisp', import.meta.url), 'utf8');
+const source = (await Promise.all(['js-interop.lisp', 'js-inspect.lisp'].map(file =>
+  fs.readFile(new URL('../fixtures/' + file, import.meta.url), 'utf8')))).join('\n');
 const images = [path.join(path.dirname(image), 'miricl-interpreter.wasm'), image];
 
 async function exercise(load, binary, source, compile, ForeignPromise) {
@@ -48,6 +50,30 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
   const probe = {
     identity, symbol: Symbol('key'), poison: new Proxy({}, {get: poison, getPrototypeOf: poison}),
     revoked: proxy, receiver() { return this; },
+    inspection() {
+      class Record {}
+      const graph = {};
+      graph.self = graph;
+      graph.home = graph.work = {city: 'London'};
+      const data = {Name: 'Platter', cheeses: ['Saras del Fen', 'Çuç di Mont'], [this.symbol]: true};
+      Object.defineProperties(data, {
+        price: {get: poison, enumerable: true}, weight: {set: poison, enumerable: true},
+        constructor: {get: poison}, [Symbol.toStringTag]: {get: poison},
+        [Symbol.toPrimitive]: {value: poison}, toJSON: {value: poison}, secret: {value: 42},
+      });
+      const typed = Uint8Array.of(1, 2, 3, 4);
+      return {data, graph, typed, buffer: typed.buffer, map: new Map([[graph, data]]),
+        set: new Set([1, 2]), symbol: this.symbol, f: identity, box: Object(42),
+        class: new Record(), error: new TypeError('secret'), regexp: /secret/g, date: new Date(0),
+        sparse: [, undefined], numbers: [null, undefined, true, false, NaN, -0, Infinity, -Infinity, 9007199254740993n],
+        malformed: {'\ud800': '\udc02\n'}, revoked: proxy,
+        throwing: new Proxy({}, {ownKeys() { throw proxy; }, get: poison})};
+    },
+    largeGraph() {
+      let nested = 'end-of-graph';
+      for (let i = 0; i < 2048; ++i) nested = [nested];
+      return [...Array(24).fill('a😀'.repeat(1600)), nested];
+    },
     child(value) { return Object.assign(Object.create({get inherited() { return this.member; }}), {member: value}); },
     reason: {toString: poison}, trap: new WebAssembly.RuntimeError('user error'), surrogates: '\udc02\x00\ud801',
     checkText(convert) {
@@ -153,6 +179,8 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
     require(vm.evaluate('(check-cannot-await)').output === 'T\n', 'synchronous context');
     await check('check-scalar-interop');
     await check('check-method-interop');
+    await check('check-js-printing');
+    await check('check-js-inspect');
     reads = 0;
     await check('check-promises');
     require(reads === 1, 'thenable adopted ' + reads + ' times');
@@ -188,6 +216,7 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
     vm.mountFile('/interop.lisp', source);
     if (compile) await evaluate('(setq miricl-compiler:*compile-evaluations* nil) (values)');
     await evaluate('(load "/interop.lisp") (values)');
+    await check('check-js-full-printing');
     await run();
     if (compile) {
       await evaluate('(compile-file "/interop.lisp" :output-file "/interop.wasm") (load "/interop.wasm") (values)');
@@ -319,16 +348,42 @@ async function browserCases() {
 }
 
 async function nodeCases() {
+  await import('./javascript-inspection.mjs');
   // Check that an unrelated rejection still fails under the same runtime.
   const negative = spawnSync(process.execPath, ['--unhandled-rejections=strict', '-e',
     'Promise.reject(Error("unobserved control"))'], {encoding: 'utf8'});
   if (negative.error) throw negative.error;
   assert.notEqual(negative.status, 0);
   assert.match(negative.stderr, /unobserved control/u);
+  const debug = await fs.readFile(new URL('../fixtures/js-debugger.lisp', import.meta.url), 'utf8');
+  const terminal = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)), image],
+    {encoding: 'utf8', timeout: 60000,
+     input: [debug, 'l', 'obj', '(inspect obj)', '0', 'u', 'q', '(js:pp obj)', '(js:valuep obj)', 'continue', ':quit', ''].join('\n')});
+  if (terminal.error) throw terminal.error;
+  assert.equal(terminal.status, 0, terminal.stderr);
+  const [before, after] = terminal.stdout.split(/\n?JS Object\n/u);
+  assert.match(before, /OBJ = #<JS:VALUE Object>.*#<JS:VALUE Object>/su);
+  assert.doesNotMatch(before, /only-on-demand/u);
+  assert.match(after, /"detail"\s+"only-on-demand".*JS String/su);
+  assert.match(terminal.stdout, /#<JS:VALUE \(Object "detail" "only-on-demand"\)>.*\bT\b.*exited/su);
+  const example = await fs.readFile(new URL('../../scripts/examples/inspection.lisp', import.meta.url), 'utf8');
   for (const [index, filename] of images.entries()) {
     console.log('Checking JavaScript interop in ' + filename);
     const binary = await fs.readFile(filename);
     await exercise(loadMiricl, binary, source, !!index, runInNewContext('Promise'));
+    // Closing a VM with a question outstanding must release its UI even
+    // when the application never responds to the prompt.
+    const question = Promise.withResolvers();
+    const inspecting = await loadMiricl(binary, {
+      onInspect(page) {question.resolve(page); return new Promise(() => {});}
+    });
+    const evaluation = inspecting.evaluateAsync(example);
+    const page = await Promise.race([question.promise, evaluation]);
+    assert.equal(page.signal.aborted, false);
+    const closed = assert.rejects(evaluation, /closed/iu);
+    inspecting.close();
+    await closed;
+    assert.ok(page.signal.aborted);
     const suspending = WebAssembly.Suspending;
     try {
       WebAssembly.Suspending = undefined;
@@ -343,11 +398,12 @@ async function nodeCases() {
   if (option) {
     const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',
       ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', option],
-      {input: '(js-ffi:can-await-p)\n(handler-case (js:await js:+null+) (js:javascript-unavailable () :unavailable))\n(+ 20 22)\n:quit\n',
+      {input: '(js-ffi:can-await-p)\n(handler-case (js:await js:+null+) (js:javascript-unavailable () :unavailable))\n' +
+         "(inspect '(:platform :train))\n1\nmiricl:*inspected*\nu\ne\n(+ 20 22)\n:quit\n",
        encoding: 'utf8', timeout: 30000});
     if (result.error) throw result.error;
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /NIL.*:UNAVAILABLE.*42/su);
+    assert.match(result.stdout, /NIL.*:UNAVAILABLE.*1\. :TRAIN.*> :TRAIN.*42/su);
   }
 }
 

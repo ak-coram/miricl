@@ -127,12 +127,16 @@ r/absent
   [(js-await (f 1)) (js-await (f 2)) (count "😀") (int (first "😀"))])
 
 ;; promise-chain
-(let [finished (atom false)
-      p (-> (js/Promise. (fn [resolve _] (resolve 40)))
+;; The scheduler can yield between method calls. Arm the whole chain
+;; before starting it so its intentional rejection always has a handler.
+(let [start (atom nil)
+      finished (atom false)
+      p (-> (js/Promise. (fn [resolve _] (reset! start resolve)))
             (.then plus-two)
             (.then (fn [x] (js/Promise.reject x)))
             (.catch (fn [x] (+ x 1)))
             (.finally (fn [] (reset! finished true))))]
+  (@start 40)
   [(js-await p) @finished])
 
 ;; async-interop
@@ -407,6 +411,9 @@ costly
 
 ;; wasi-await
 (try (js-await 42) :unexpected-js-result (catch :default _ :no-js-await))
+
+;; wasi-pp
+(try (js-pp 42) :unexpected-js-result (catch :default _ :no-js-printer))
 
 ;; inspect
 [(miriclj/js-bundle-modules "/test.js.gz")

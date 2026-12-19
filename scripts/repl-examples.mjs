@@ -8,7 +8,8 @@ const exampleSources = {
   debugger: `;; Debug 3 keeps these definitions in the interpreter.
 ;; Press Evaluate. Each pause opens the debugger dialog.
 ;; 1. Pause a worker thread with BREAK. The main thread keeps running.
-;;    Select its tab, inspect MESSAGE, or evaluate (string-upcase message).
+;;    Click the MESSAGE local to inspect it. Quit to return to this frame.
+;;    Try evaluating (string-upcase message).
 ;;    Click CONTINUE to let the worker finish.
 (defun debug-worker ()
   (declare (optimize (debug 3)))
@@ -112,6 +113,9 @@ const exampleGroups = {
       "Body/f_disass.htm"],
   ],
   "Browser": [
+    ["inspection", "JAVASCRIPT VALUES", "Explore a live departure board",
+      "Open departures and select a train. Go back to the board and compare the next train. Quit to see the printed graph.",
+      "Body/f_inspec.htm"],
     ["chess", "JAVASCRIPT MODULES", "Play the Orangutan Opening with chess.js",
       "Follow the bishops to b4 and e5. Change Black’s last move from Nf6 to Nc6 and compare the boards.",
       "https://github.com/jhlywa/chess.js#readme"],

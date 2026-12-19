@@ -102,6 +102,61 @@ The optional constructor method initializes the instance after super(...args)."
     (loop for (key value) on pairs by #'cddr do (define-data-property object key value))
     object))
 
+;; The ordinary CL printer calls the same summary service directly. A page
+;; holds (header rows more count), each row (key label preview child kind).
+;; Even null and undefined have wrappers. NIL means no selectable child.
+(defun %summary (object clj) (miricl::%%javascript 49 object clj nil))
+(defun %page (object start length)
+  (check-type object value)
+  (check-type start (integer 0 9007199254740991))
+  (check-type length (integer 1 4096))
+  (miricl::%%javascript 54 object start length))
+
+(defun %pretty-print (object stream options clj)
+  (check-type object value)
+  (let ((size (list-length options)))
+    (unless (and size (evenp size))
+      (error "Expected JavaScript printing options in keyword/value pairs.")))
+  (loop for (key option) on options by #'cddr do
+    (unless (case key
+              ((:level :length :string-length :start) (typep option '(integer 0 9007199254740991)))
+              (:width (typep option '(integer 1 9007199254740991)))
+              ((:hidden :prototype :full) (or (null option) (eq option t)))
+              (:stream (not clj))
+              (otherwise (error "Unknown JavaScript printing option ~S." key)))
+      (error "Invalid JavaScript printing option ~S for ~S." option key)))
+  (setq stream (getf options :stream stream))
+  (setq stream (if (eq stream t) *terminal-io* (or stream *standard-output*)))
+  (unless (miricl::%output-stream-p stream)
+    (error 'type-error :datum stream :expected-type '(satisfies miricl::%output-stream-p)))
+  ;; Only omitted limits inherit printer controls. FULL leaves the preferred
+  ;; width intact and uses NIL for each unspecified, unbounded limit.
+  (let* ((full (getf options :full))
+         (settings
+           (list (getf options :level (unless full (or (and (not clj) *print-level*) 3)))
+                 (getf options :length (unless full (or (and (not clj) *print-length*) 20)))
+                 (getf options :start 0)
+                 (getf options :string-length (unless full 128))
+                 (getf options :width (or (and (not clj) *print-right-margin*) 80))
+                 (getf options :hidden) (getf options :prototype) full clj))
+         (result (miricl::%%javascript 50 object settings nil)))
+    (if full
+        (unwind-protect
+            (loop for text = (miricl::%%javascript 52 result nil nil)
+                  while text do (write-string text stream))
+          (miricl::%%javascript 53 result nil nil))
+        (write-string result stream))
+    (terpri stream))
+  (values))
+
+(defun pretty-print (object &rest options)
+  "Write a wrapped JavaScript graph to :STREAM (default *STANDARD-OUTPUT*).
+:LEVEL, :LENGTH, :START, :STRING-LENGTH and :WIDTH control the display.
+:FULL removes implicit truncation. :HIDDEN includes non-enumerable properties
+and :PROTOTYPE shows the prototype. Never invoke getters. Return no values."
+  (%pretty-print object *standard-output* options nil))
+(setf (fdefinition 'pp) #'pretty-print)
+
 ;; Keep CHECK-TYPE and its correction restarts off the native lookup path.
 (defun %module-string (value)
   (check-type value string)
@@ -232,16 +287,18 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
       (symbols '(available-p value valuep global property ref define-data-property call call-with-this invoke new
                  to-js from-js typeof strict-equal callback array object +null+ +undefined+
                  await start-call start-invoke await-call await-invoke can-await-p cannot-await
-                 subclass
+                 subclass pretty-print pp
                  *default-system* module require-module module-export modules available-modules
                  bundle-modules load-module-bundle load-module
                  exports describe-export members describe-path
                  javascript-error javascript-error-value javascript-unavailable decoding-error define-import
                  make-weak-hash-table hash-table-weakness)))
-  (shadowing-import '(%system-name %check-await) package)
+  (shadowing-import '(%system-name %check-await %summary %pretty-print %page) package)
   (shadowing-import symbols package)
   (export symbols package))
 (miricl::%boot-class 'value (list (find-class t)) (find-class 'built-in-class))
+(defmethod describe-object ((object value) stream)
+  (miricl::%describe-js-page (%page object 0 20) stream))
 
 (in-package #:miricl-js-ffi)
 

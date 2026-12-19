@@ -67,11 +67,15 @@
                 (with-current-buffer buffer (string-match-p text (buffer-string))))))
        "pretty-printed inspector part"))))
 
-(defun miricl-inspector-close ()
-  (let* ((old (current-buffer))
-         (id (if miricl-slime (get-text-property 1 'slime-part-number)
-               (car (button-get (button-at 1) 'part-args)))))
+(defun miricl-inspector-title-id ()
+  (let ((id (if miricl-slime (get-text-property 1 'slime-part-number)
+              (car (button-get (button-at 1) 'part-args)))))
     (unless (integerp id) (error "No inspector title handle"))
+    id))
+
+(defun miricl-inspector-close ()
+  (let ((old (current-buffer))
+        (id (miricl-inspector-title-id)))
     (if miricl-slime (slime-inspector-quit) (sly-inspector-quit t))
     (miricl-wait (lambda () (not (buffer-live-p old))) "closed inspector buffer")
     (switch-to-buffer miricl-repl)
@@ -102,12 +106,37 @@
             (insert (format "#v%d:%d" entry value))))
         (miricl-check-output (miricl-submit ") :same-object)") ":SAME-OBJECT")))))
 
+(defun miricl-inspector-javascript ()
+  (miricl-inspect-sample "javascript" "JS Object" "\"cheeses\"" "Array(2)" "getter")
+  ;; Replace the property and mutate the old child. Following the displayed
+  ;; button must inspect the original live child, even if a copy looked alike.
+  (let ((id (miricl-inspector-title-id)))
+    (cl-assert
+     (if miricl-slime
+         (slime-eval `(editor-inspection:replace-cheeses (swank:inspector-nth-part ,id)))
+       (sly-eval `(editor-inspection:replace-cheeses (slynk:inspector-nth-part ,id))))))
+  (miricl-inspector-follow "Array(2)" "JS Array(2)" "changed-original"
+                           (if miricl-slime "SWANK" "SLYNK"))
+  (miricl-inspector-render (if miricl-slime #'slime-inspector-pop #'sly-inspector-pop)
+                           "JS Object" "\"cheeses\"")
+  (miricl-inspector-render (if miricl-slime #'slime-inspector-reinspect #'sly-inspector-reinspect)
+                           "Array(1)")
+  (miricl-inspector-follow "Array(1)" "Çuç di Mont")
+  (miricl-inspector-follow "Çuç di Mont" "JS String" "Çuç di Mont")
+  (miricl-inspect-sample "javascript-array" "JS Array(610)" "[--more--]")
+  (miricl-inspector-render (if miricl-slime #'slime-inspector-fetch-all #'sly-inspector-fetch-all)
+                           "[609]" "last-page")
+  (miricl-inspector-follow "last-page" "JS String" "last-page")
+  (miricl-inspector-close))
+
 (defun miricl-check-inspector ()
   (miricl-check-output
    (miricl-submit (format "(editor-inspection:reset :%s)" (if miricl-slime "swank" "slynk")))
    ":SAMPLES-READY")
   (miricl-inspector-presentations)
   (save-window-excursion
+    (when (if miricl-slime (slime-eval '(js:available-p)) (sly-eval '(js:available-p)))
+      (miricl-inspector-javascript))
     (miricl-inspect-sample "root" "Class:" "MISSING" "#<unbound>" ":BEFORE-REFRESH")
     (miricl-inspector-follow "STANDARD-CLASS" "Direct Slots" "Effective Slots" "ITEM FIXTURE")
     (miricl-inspector-follow "ITEM FIXTURE" "generic function" "Specializers:" "Method function:")

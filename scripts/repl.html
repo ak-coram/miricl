@@ -5,10 +5,44 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#9999cc">
 <link rel="icon" href="data:,">
-<meta name="description" content="A standalone Common Lisp REPL with a debugger, saved sessions and examples, running locally in WebAssembly.">
+<meta name="description" content="A standalone Common Lisp REPL with a debugger, object inspector, saved sessions and examples, running locally in WebAssembly.">
 <title>Common Lisp / miricl</title>
 <style>
 @@MIRICL_WORKSHEET_CSS@@
+  #inspector {width:min(760px,calc(100vw - 28px));max-height:90dvh;padding:0;color:var(--ink)}
+  #inspector[open] {display:flex;flex-direction:column}
+  #inspector::backdrop {background:rgb(0 0 0 / 35%)}
+  #inspector .titlebar {gap:7px;flex-wrap:wrap}
+  #inspector kbd {font:inherit;color:#555}
+  #inspector button:disabled {cursor:default}
+  #inspect-page {overflow:auto;overscroll-behavior:contain;min-height:5em;scrollbar-color:#9999cc var(--paper)}
+  #inspect-header {padding:14px;margin:0;color:#004b50;font-size:14px}
+  #inspect-rows {list-style:none;padding:0;margin:0}
+  #inspect-rows li {display:flex;align-items:center;border-top:1px solid #dddda8}
+  #inspect-rows .part {flex:1;min-width:0;display:grid;align-items:baseline;gap:10px;
+    grid-template-columns:3ch minmax(0,27%) minmax(0,1fr) 1ch;
+    border:0;padding:9px 14px;text-align:left;overflow-wrap:anywhere;white-space:pre-wrap}
+  #inspect-rows .part:enabled::after {content:"›";font-weight:bold;color:#005580}
+  #inspect-rows .part:enabled :nth-child(2) {color:#005580;text-decoration:underline;text-underline-offset:3px}
+  #inspect-rows .part:enabled:hover,#inspect-rows .part:focus-visible {background:var(--select)}
+  #inspect-rows .part:disabled {opacity:1;color:#666}
+  #inspect-rows .part :first-child {color:#666;text-align:right;font-size:12px}
+  #inspect-rows .part :nth-child(2):last-child {grid-column:2/-2}
+  #inspect-rows .key {margin:4px 10px 4px 0;font-size:12px}
+  #inspect-rows .part:focus-visible,#inspect-page:focus-visible {outline-offset:-3px}
+  #inspect-pages,#inspect-form {display:flex;align-items:center;gap:10px;padding:9px 12px;border-top:1px solid #aaa97b}
+  #inspect-pages {justify-content:space-between;font-size:12px}
+  #inspect-message {margin:0;max-height:22dvh;overflow:auto;background:var(--select)}
+  #inspect-message:not(:empty) {padding:9px 12px;border-top:1px solid #aaa97b}
+  #inspect-form {background:#eeeecc}
+  #inspect-command {min-width:0;flex:1;padding:5px 8px;border:1px solid #777;background:#fffff4}
+  @media(max-width:500px) {
+    #inspector .titlebar {padding:7px;gap:5px}
+    #inspector .handle,#inspector kbd {display:none}
+    #inspect-rows .part {grid-template-columns:3ch minmax(0,1fr) 1ch;gap:2px 8px;padding:8px}
+    #inspect-rows .part :last-child {grid-column:2}
+    #inspect-rows .part:enabled::after {grid-column:3;grid-row:1}
+  }
 </style>
 </head>
 <body>
@@ -66,6 +100,29 @@
       <details id="debug-stack-details"><summary>Stack trace and expansion details</summary><pre id="debug-stack"></pre></details>
     </div>
   </dialog>
+  <dialog id="inspector" class="window" aria-label="Lisp inspector">
+    <div class="titlebar">
+      <span class="handle" aria-hidden="true"></span><span>inspector</span>
+      <button id="inspect-up" class="right" data-command="u" aria-keyshortcuts="U" title="Return to the parent (U)">Up</button>
+      <button id="inspect-refresh" data-command="r" aria-keyshortcuts="R" title="Read this page again (R)">Refresh</button>
+      <button id="inspect-quit" data-command="q" aria-keyshortcuts="Escape Q">Quit <kbd>Esc</kbd></button>
+    </div>
+    <div id="inspect-page" tabindex="0" role="region" aria-label="Object and parts" autofocus>
+      <pre id="inspect-header" aria-live="polite"></pre>
+      <ol id="inspect-rows" aria-label="Parts" start="0"></ol>
+    </div>
+    <nav id="inspect-pages" aria-label="Inspector pages" hidden>
+      <button id="inspect-prev" data-command=":prev">Previous</button>
+      <span id="inspect-range" role="status"></span>
+      <button id="inspect-next" data-command=":next">Next</button>
+    </nav>
+    <pre id="inspect-message" role="status"></pre>
+    <form id="inspect-form">
+      <label for="inspect-command">Command</label>
+      <input id="inspect-command" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder=":help" required>
+      <button>Run</button>
+    </form>
+  </dialog>
   <footer><span>Common Lisp · miricl / Wasm</span><span>Runs entirely in your browser, including offline. Restart starts fresh; Resume restores saved inputs.</span><span><a href="todo.html">CLOS TODO example</a> · <a href="ansi-results.html">Full ANSI test results</a></span></footer>
 </main>
 <noscript>This REPL needs JavaScript and WebAssembly.</noscript>
@@ -77,6 +134,30 @@
 
 let interpreter;
 const debuggerStops = new Map();
+// INSPECT owns all live values in the worker. Use a single lifetime for
+// each invocation and a new request ID for every turn, even on refresh.
+const inspectorIds = new WeakMap(), inspectorQuestions = new Map();
+let nextQuestion = 0;
+function onInspect({signal, header, rows, start, more, parent, message}) {
+  if (signal.aborted) return Promise.resolve('q');
+  const id = ++nextQuestion;
+  let sessionId = inspectorIds.get(signal);
+  if (!sessionId) {
+    sessionId = id;
+    inspectorIds.set(signal, sessionId);
+    signal.addEventListener('abort', () => {
+      inspectorQuestions.get(sessionId)?.resolve('q');
+      inspectorQuestions.delete(sessionId);
+      self.postMessage({type: 'inspect-close', sessionId});
+    }, {once: true});
+  }
+  const parts = rows.map(({label, preview, selectable, keySelectable}) =>
+    ({label, preview, selectable, keySelectable}));
+  return new Promise(resolve => {
+    inspectorQuestions.set(sessionId, {id, resolve});
+    self.postMessage({type: 'inspect', sessionId, id, header, rows: parts, start, more, parent, message});
+  });
+}
 function reportFields(error) {
   // Host exceptions can contain unclonable Wasm objects. Keep their
   // description distinct from the guest report and Lisp backtrace.
@@ -97,6 +178,7 @@ self.onmessage = async ({data}) => {
           onStatus: state => self.postMessage({type: 'development', state})},
         onOutput: output => self.postMessage({type: 'output', output}),
         onThreadError: error => self.postMessage({type: 'thread-error', ...reportFields(error)}),
+        onInspect,
         onDebugger: event => {
           if (event.type === 'stopped') {
             debuggerStops.set(event.stop.sessionId, event.stop);
@@ -109,6 +191,12 @@ self.onmessage = async ({data}) => {
       });
       await loadChessExample(interpreter, () => Uint8Array.from(atob('@@MIRICL_CHESS@@'), c => c.charCodeAt(0)));
       self.postMessage({type: 'ready'});
+    } else if (data.type === 'inspect-command') {
+      const question = inspectorQuestions.get(data.sessionId);
+      if (question && question.id === data.id && typeof data.command === 'string') {
+        inspectorQuestions.delete(data.sessionId);
+        question.resolve(data.command);
+      }
     } else if (data.type === 'debug-command') {
       const stop = debuggerStops.get(data.sessionId);
       if (!stop || stop.stopId !== data.stopId) throw new Error('This debugger stop has expired.');
@@ -134,6 +222,7 @@ self.onmessage = async ({data}) => {
 @@MIRICL_REPL_EXAMPLES@@
 @@MIRICL_REPL_DIAGNOSTICS@@
 @@MIRICL_REPL_DEBUGGER@@
+@@MIRICL_REPL_INSPECTOR@@
 @@MIRICL_DEV_STATUS@@
 @@MIRICL_REPL_DEVELOPMENT@@
 @@MIRICL_REPL_CLIENT@@

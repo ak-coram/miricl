@@ -66,6 +66,62 @@ export async function ciderInspect(port) {
     assert.match(await inspect('last-exception', {index: 0}), /outer/u);
     assert.match(await inspect('last-exception', {index: 1, 'ex-data': 'true'}), /:cause/u);
 
+    const define = () => inspect('def-current-value', {ns: 'user', 'var-name': 'inspected-value'});
+    const child = idx => inspect('push', {idx});
+    assert.match(value(await run('js-nested', page)), /\(:value "#object\[js\/Object\]" 0\)/u);
+    const object = await child(0);
+    assert.match(object, /roles.*\(:value "Array\(5\)" 0\)/u);
+    assert.match(object, /email.*#<getter>/u);
+    assert.ok((await action('push', {idx: 1})).some(r => r.status?.includes('error')));
+
+    // A clone owns its own view. Holes don't allocate a selectable child.
+    const other = (await peer.request({op: 'clone', session}))[0]['new-session'];
+    assert.ok((await action('refresh', {session: other})).some(r => r.status?.includes('error')));
+    const sparse = value(await run('js-sparse', {...page, session: other}));
+    assert.match(sparse, /#<hole>.*\(:value "undefined" 0\)/u);
+    assert.match(await inspect('next-page', {session: other}), /last/u);
+    await peer.request({op: 'close', session: other});
+    assert.ok((await action('refresh', {session: other})).some(r => r.status?.includes('unknown-session')));
+
+    // Selection keeps the displayed identity even after property replacement.
+    assert.equal(value(await run('js-replace')), '#object[js/Array 1]');
+    assert.match(await child(0), /first-child.*\(:value "null" 1\)/u);
+    await define();
+    assert.equal(value(await run('js-old')), 'true');
+    await run('js-listen');
+    assert.equal(await inspect('tap-indexed', {idx: 0}), 'true');
+    assert.match(await child(1), /JS null/u);
+    await define();
+    assert.equal(value(await run('saved')), 'nil');
+    assert.match(await inspect('next-sibling'), /JS undefined/u);
+    await define();
+    assert.equal(value(await run('saved')), '#js/undefined');
+    assert.match(await inspect('next-sibling'), /JS Boolean false/u);
+    assert.equal(await inspect('tap-current-value'), 'true');
+    assert.equal(value(await run('js-received')), '["first-child" false]');
+    assert.match(await inspect('pop'), /\[2\].*undefined/u);
+    assert.match(await inspect('prev-page'), /first-child/u);
+    assert.match(await inspect('next-page'), /false/u);
+    assert.match(await inspect('next-page'), /42n/u);
+    assert.match(await child(0), /JS BigInt 42n/u);
+    await define();
+    assert.equal(value(await run('saved')), '42N');
+    await inspect('pop');
+    await inspect('pop');
+    assert.equal(value(await run('js-change')), '#object[js/Array 2]');
+    assert.match(await inspect('refresh'), /roles.*Array\(2\)/u);
+    assert.match(await child(0), /new-child.*after-pop/u);
+
+    assert.match(value(await run('js-keys', page)), /inspection-key.*Map\(1\)/u);
+    await child(0);
+    await define();
+    assert.equal(value(await run('js-key')), 'true');
+    assert.match(await inspect('next-sibling'), /JS Map\(1\)/u);
+    await child(0);
+    await define();
+    assert.equal(value(await run('js-map-key')), 'true');
+    assert.equal((await run('js-finish')).filter(r => 'value' in r).at(-1).value, '0');
+
     const channel = peer.send({op: 'cider/out-subscribe', session});
     await peer.expect(channel);
     assert.equal(value((await run('deferred')).slice(-2)), ':started');

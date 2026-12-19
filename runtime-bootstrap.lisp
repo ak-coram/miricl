@@ -540,3 +540,5 @@
   '(miricl-runtime::packet-length miricl-runtime::packet-ref)))
 (pushnew '*trap-floating-point-overflow* *extension-symbols*)
 (setf *runtime-symbols* (append *runtime-symbols* '(*trap-floating-point-overflow*)))
+(pushnew '*inspected* *extension-symbols*)
+(setf *runtime-symbols* (append *runtime-symbols* '(*inspected*)))

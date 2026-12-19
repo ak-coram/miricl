@@ -182,6 +182,10 @@
   #@(local.set $op (call $natural-count (call $car (local.get $args))))
   #@(local.set $a (call $car (call $cdr (local.get $args))))
   #@(local.set $b (call $car (call $cdr (call $cdr (local.get $args)))))
+  ;; Only the main WASI thread owns the terminal's input subscription.
+  #@(if (i32.eq (local.get $op) (i32.const 30))
+    (then (return (call $bool (i32.and (i32.eqz (call $thread-id))
+      (i32.eqz (ref.is_null (table.get $debug-terminal-services (i32.const 0)))))))))
   #@(if (i32.le_u (i32.sub (local.get $op) (i32.const 28)) (i32.const 1))
     (then (return_call $function-attribute (local.get $a) (local.get $b)
             (i32.sub (local.get $op) (i32.const 26)))))

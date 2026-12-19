@@ -199,10 +199,10 @@
 (defun %frame-details (frame)
   (let ((handler (and *frame-frontend* (funcall *frame-frontend* frame))))
     (if handler (funcall handler :describe frame nil)
-        (values (%text (frame-name frame)) (%text (frame-form frame))
-                (mapcar (lambda (binding) (cons (%text (car binding)) (%text (cdr binding))))
-                        (frame-locals frame))
-                nil))))
+        (let ((locals (frame-locals frame)))
+          (values (%text (frame-name frame)) (%text (frame-form frame))
+                  (mapcar (lambda (binding) (cons (%text (car binding)) (%text (cdr binding)))) locals)
+                  nil locals)))))
 
 (defun %frame-input (frame source operation)
   (let ((handler (and frame *frame-frontend* (funcall *frame-frontend* frame))))
@@ -215,88 +215,179 @@
                 (:restart (%restart-arguments (if frame (eval-in-frame form frame) (eval form)))))))))))
 
 (defun %frame-description (frame depth)
-  (multiple-value-bind (name form bindings language) (%frame-details frame)
-    (js:array (- depth (svref frame 5)) name form
-      (apply #'js:array (mapcar (lambda (pair) (js:array (car pair) (cdr pair))) bindings)) language)))
+  (multiple-value-bind (name form bindings language locals) (%frame-details frame)
+    ;; Keep the displayed bindings on the paused thread. The UI can select
+    ;; one by position even if two bindings have the same printed name.
+    (cons (js:array (- depth (svref frame 5)) name form
+            (apply #'js:array (mapcar (lambda (pair) (js:array (car pair) (cdr pair))) bindings)) language)
+          locals)))
+
+;; Parse only command words here. A frame's reader consumes an expression
+;; exactly once, including reader macros and restart argument forms.
+(defun %terminal-split (line)
+  (let* ((space '(#\Space #\Tab #\Return #\Newline))
+         (text (string-trim space line))
+         (i (position-if (lambda (ch) (member ch space)) text))
+         (word (string-upcase (subseq text 0 i)))
+         (colon (position #\: word :from-end t)))
+    (values (if (and colon (< (1+ colon) (length word))
+                     (loop for j below colon for ch = (char word j)
+                           always (or (alphanumericp ch) (find ch "._-:"))))
+                (subseq word (1+ colon)) word)
+            (if i (string-left-trim space (subseq text i)) ""))))
+
+(defun %terminal-number (text)
+  (and (plusp (length text)) (every #'digit-char-p text)
+       (if (> (length text) 16) (error "Number too large.") (parse-integer text))))
+
+(defun %terminal-lookup (word restarts &optional restart-only)
+  (let ((number (%terminal-number word)) (exact nil) (partial nil))
+    (when number
+      (return-from %terminal-lookup
+        (or (and (< number (length restarts)) (nth number restarts))
+            (error "No restart with that number."))))
+    (flet ((prefix (name)
+             (and (<= (length word) (length name))
+                  (string= word name :end2 (length word)))))
+      (unless restart-only
+        (let ((alias (assoc word '(("?" . :help) ("H" . :help) ("U" . :up) ("D" . :down)
+                                    ("B" . :bottom) ("F" . :frame) ("P" . :print) ("E" . :error)
+                                    ("S" . :step) ("N" . :next) ("O" . :out)
+                                    ("BT" . :details) ("DETAILS" . :details)
+                                    ("L" . :list-locals) ("LOCALS" . :list-locals)
+                                    ("INTO" . :step) ("OVER" . :next) ("RESUME" . :stop))
+                            :test #'equal)))
+          (when alias (return-from %terminal-lookup (cdr alias))))
+        (dolist (command '(:help :up :down :bottom :frame :backtrace :print :source
+                           :list-locals :eval :error :restart :restarts :step :next :out
+                           :stop :toplevel :top :abort))
+          (let ((name (symbol-name command)))
+            (when (equal word name) (return-from %terminal-lookup command))
+            (when (prefix name) (push command partial)))))
+      (dolist (restart restarts)
+        (let ((symbol (restart-name restart)))
+          (when symbol
+            (let ((name (string-upcase (symbol-name symbol)))
+                  (full (string-upcase (%text symbol))))
+              (cond ((or (equal word name) (equal word full)) (push restart exact))
+                    ((or (prefix name) (prefix full)) (push restart partial))))))))
+    (let ((matches (or exact partial)))
+      (cond ((cdr matches) (error "Ambiguous command or restart. Use a longer name or a restart number."))
+            ((and restart-only (null matches)) (error "No restart with that name."))
+            (t (first matches))))))
 
 (defun %terminal (condition hook)
   (declare (ignore hook))
   (let* ((%debugger-level (1+ %debugger-level))
          (thread (miricl::%%debugger 9))
          (stack (miricl::%%debugger 3)) (depth (miricl::%%debugger 8))
-         (event (miricl::%%debugger 24))
-         (restarts (compute-restarts condition)) (selected (first (frames)))
-         (message (format nil "~%Debugger: thread #~D, level ~D~%~A~%"
-                    thread %debugger-level (or (getf event :text) (%text condition t)))))
+         (event (miricl::%%debugger 24)) (calls (getf event :frames))
+         (restarts (compute-restarts condition)) (live (frames)) (selected (first live)))
     (miricl-threads::%critical
       (unless %terminal-lock (setq %terminal-lock (miricl-threads:make-recursive-lock :name "Debugger terminal"))))
     ;; Like a terminal's foreground session, only one stopped thread reads
     ;; input at a time. The lock is recursive for nested debugger entries.
     (miricl-threads:with-recursive-lock-held (%terminal-lock)
-      (let ((previous (miricl::%%debugger 13 thread)))
-        (unwind-protect
-          (loop
-            (let* ((line (miricl::%%debugger 12
-                     (concatenate 'string message
-                       (format nil "debug[~D:~D]> " thread %debugger-level))))
-                   (command nil))
-              (setq message "")
-              (miricl::%%debugger 10 nil)
-              (handler-case
-                (progn
-                  (setq command (read-from-string (concatenate 'string "(" line ")")))
-                  (when command
-                    (let* ((head (car command))
-                           (name (and (symbolp head) (string-upcase (symbol-name head))))
-                           (index (if (integerp head) head (second command))))
-                      (cond
-                        ((member name '("HELP" "?") :test #'equal)
-                         (setq message "bt | frame N | locals | eval FORM | restarts | restart N [LIST-FORM] | into | next | out | resume | abort
-Other threads may wait for terminal input; resolve this session to give them the foreground.
-"))
-                        ((equal name "BT")
-                         (setq message (if (getf event :frames)
-                                           (format nil "~A~%" (format-diagnostic event t)) stack)))
-                        ((equal name "FRAME")
-                         (setq selected (find index (frames) :key (lambda (frame) (- depth (svref frame 5)))))
-                         (unless selected (error 'control-error))
-                         (setq message (with-output-to-string (out)
-                           (format out "  ~2D: ~A~%      ~A~%" index (%text (frame-name selected)) (%text (frame-form selected)))
-                           (let ((site (getf (find index (getf event :frames)
-                                               :key (lambda (item) (getf item :id))) :site)))
-                             (when site (%show-site site out t) (terpri out))))))
-                        ((equal name "LOCALS")
-                         (unless selected (error 'control-error))
-                         (setq message (with-output-to-string (out)
-                           (dolist (binding (frame-locals selected))
-                             (format out "      ~A = ~A~%" (%text (car binding)) (%text (cdr binding)))))))
-                        ((equal name "RESTARTS")
-                         (setq message (with-output-to-string (out)
-                           (loop for restart in restarts for number from 0 do
-                             (format out "  ~2D: ~A — ~A~%" number (%text (restart-name restart)) (%text restart t))))))
-                        ((or (integerp head) (equal name "RESTART"))
-                         (unless (and (integerp index) (<= 0 index) (< index (length restarts))) (error 'control-error))
-                         (apply #'invoke-restart (nth index restarts)
-                           (%restart-arguments
-                             (when (third command) (if selected (eval-in-frame (third command) selected) (eval (third command)))))))
-                        ((equal name "ABORT") (miricl::%%debugger 4 nil) (return nil))
-                        ((member name '("INTO" "STEP" "NEXT" "OVER" "OUT" "RESUME") :test #'equal)
-                         (unless (typep condition 'step-condition) (error 'control-error))
-                         (miricl::%%debugger 4
-                           (cond ((member name '("INTO" "STEP") :test #'equal) 0)
-                                 ((member name '("NEXT" "OVER") :test #'equal) (+ 2 (miricl::%%debugger 6)))
-                                 ((equal name "OUT") (and selected (1+ (svref selected 3))))))
-                         (invoke-restart 'continue))
-                        (t
-                         (unless selected (error 'control-error))
-                         (setq message (with-output-to-string (out)
-                           (let ((*standard-output* out))
-                             (dolist (value (multiple-value-list
-                                 (eval-in-frame (if (equal name "EVAL") (second command) (read-from-string line)) selected)))
-                               (format out "~A~%" (%text value)))))))))))
-                (error (error) (setq message (format nil "Error: ~A~%" (%text error t)))))
-              (miricl::%%debugger 10 t)))
-          (miricl::%%debugger 13 previous))))))
+      (labels ((id (frame) (- depth (svref frame 5)))
+               (show-error (out &optional restarts-only)
+                 (unless restarts-only
+                   (write-line (or (getf event :text) (%plain (%text condition t))) out))
+                 (write-line (if restarts "restarts (invokable by number or by name):"
+                                 "No restarts are available.") out)
+                 (loop for restart in restarts for number from 0 do
+                   (format out "  ~2D: [~A] ~A~%" number (%plain (%text (restart-name restart)))
+                           (%plain (%text restart t)))))
+               (show-frame (out &optional source-only)
+                 (let* ((index (id selected))
+                        (site (getf (find index calls :key (lambda (item) (getf item :id))) :site)))
+                   (unless source-only
+                     (format out "  ~2D: ~A~%" index (%plain (%text (frame-name selected)))))
+                   (format out "      source: ~A~%" (%plain (%text (frame-form selected))))
+                   (when site (%show-site site out t) (terpri out))))
+               (show-stack (out arg full)
+                 (cond ((and full (zerop (length arg)))
+                        (if calls (write-line (format-diagnostic event t) out) (write-string stack out)))
+                       (t
+                        (let* ((n (if (zerop (length arg)) depth
+                                      (or (%terminal-number arg)
+                                          (error "Use BACKTRACE [n] with a nonnegative frame count."))))
+                               (from (id selected))
+                               (tail (member from calls :key (lambda (item) (getf item :id)))))
+                          (if tail
+                              (loop for frame in tail repeat n do
+                                (format out "  ~2D: ~A" (getf frame :id) (%plain (getf frame :name)))
+                                (when (getf frame :site)
+                                  (write-char #\Space out) (%show-site (getf frame :site) out nil))
+                                (terpri out))
+                              (with-input-from-string (input stack)
+                                (loop for line = (read-line input nil) for i from -1
+                                      while (and line (< i (+ from n)))
+                                      when (>= i from) do (write-line line out))))))))
+               (execute (line out)
+                 (multiple-value-bind (word arg) (%terminal-split line)
+                   (when (plusp (length word))
+                     (let ((command (%terminal-lookup word restarts)))
+                       (when (and (eq command :restart) (plusp (length arg)))
+                         (multiple-value-setq (word arg) (%terminal-split arg))
+                         (setq command (%terminal-lookup word restarts t)))
+                       (case command
+                         (:help
+                          (write-line "Commands can be abbreviated. Other input is evaluated in the selected frame.
+  UP, DOWN, BOTTOM (U, D, B) | FRAME n | BACKTRACE [n] | BT
+  PRINT (P) | SOURCE | LIST-LOCALS (L) | EVAL form | ERROR (E) | RESTARTS
+  RESTART name/number [list-form] | STEP, NEXT, OUT (S, N, O) | STOP | TOPLEVEL (TOP) | ABORT
+Other threads waiting for terminal input resume when this session exits." out))
+                         ((:error :restart :restarts) (show-error out (not (eq command :error))))
+                         ((:backtrace :details) (show-stack out arg (eq command :details)))
+                         ((:frame :up :down :bottom)
+                          (when (and (eq command :frame) (zerop (length arg)))
+                            (setq arg (string-trim '(#\Space #\Tab #\Return #\Newline)
+                                                   (miricl::%%debugger 12 "Frame number: "))))
+                          (let* ((pos (position selected live :test #'eq))
+                                 (frame (case command
+                                          (:frame (find (%terminal-number arg) live :key #'id))
+                                          (:up (and (plusp pos) (nth (1- pos) live)))
+                                          (:down (nth (1+ pos) live))
+                                          (:bottom (car (last live))))))
+                            (unless frame (error "Choose an inspectable frame from the backtrace."))
+                            (setq selected frame)
+                            (show-frame out)))
+                         ((:print :source) (show-frame out (eq command :source)))
+                         (:list-locals
+                          (dolist (binding (frame-locals selected))
+                            (format out "      ~A = ~A~%" (%plain (%text (car binding))) (%plain (%text (cdr binding))))))
+                         ((:abort :toplevel :top) (miricl::%%debugger 4 nil) (return-from %terminal nil))
+                         ((:step :next :out :stop)
+                          (unless (typep condition 'step-condition) (error 'control-error))
+                          (miricl::%%debugger 4
+                            (case command (:step 0) (:next (+ 2 (miricl::%%debugger 6)))
+                                          (:out (1+ (svref selected 3)))))
+                          (invoke-restart 'continue))
+                         ((nil :eval)
+                          (let ((*standard-output* out))
+                            (dolist (value (%frame-input selected (if command arg line) :eval))
+                              (write-line (%plain value) out))))
+                         (otherwise
+                          (apply #'invoke-restart command
+                            (when (plusp (length arg)) (%frame-input selected arg :restart))))))))))
+        (let ((previous (miricl::%%debugger 13 thread)))
+          (unwind-protect
+            (let ((message (with-output-to-string (out)
+                             (format out "~%debugger invoked on ~A in thread #~D, level ~D~%"
+                                     (%plain (%text (type-of condition))) thread %debugger-level)
+                             (show-error out)
+                             (write-line "Type HELP for debugger help, or TOPLEVEL to return to the REPL." out)
+                             (show-frame out))))
+              (loop
+                (let* ((prompt (if (> %debugger-level 1)
+                                   (format nil "~D[~D] " (id selected) %debugger-level)
+                                   (format nil "~D] " (id selected))))
+                       (line (miricl::%%debugger 12 (concatenate 'string message prompt))))
+                  (miricl::%%debugger 10 nil)
+                  (setq message (handler-case (with-output-to-string (out) (execute line out))
+                                  (error (c) (format nil "Error: ~A~%" (%plain (%text c t))))))
+                  (miricl::%%debugger 10 t))))
+            (miricl::%%debugger 13 previous)))))))
 
 (defun %interactive (condition hook)
   (declare (ignore hook))
@@ -307,6 +398,7 @@ Other threads may wait for terminal input; resolve this session to give them the
          (public-thread (miricl-threads::%thread 3 thread))
          (thread-name (if public-thread (miricl-threads:thread-name public-thread) "Main thread"))
          (pending (list nil))
+         (descriptions nil)
          (stack (miricl::%%debugger 3)) (stack-depth (miricl::%%debugger 8))
          (message (or (getf (miricl::%%debugger 24) :message) (%text condition t)))
          (restarts (compute-restarts condition))
@@ -315,10 +407,11 @@ Other threads may wait for terminal input; resolve this session to give them the
     ;; have distinct IDs and retain their parent's pending command.
     (unwind-protect
       (loop
+        (setq descriptions (mapcar (lambda (frame) (%frame-description frame stack-depth)) (frames)))
         (%host-stop
           (js:array session (miricl-threads::%critical (incf %stop-counter))
             (miricl::%%debugger 9) thread-name %debugger-level parent (%text (type-of condition)) message stack
-            (apply #'js:array (mapcar (lambda (frame) (%frame-description frame stack-depth)) (frames)))
+            (apply #'js:array (mapcar #'car descriptions))
             (apply #'js:array (mapcar (lambda (restart)
               (js:array (%text (restart-name restart)) (%text restart t))) restarts))
             (not (null (typep condition 'step-condition)))
@@ -341,6 +434,11 @@ Other threads may wait for terminal input; resolve this session to give them the
                      (frame (and (integerp index) (<= 0 index) (nth index (frames)))))
                 (case op
                   (:abort (miricl::%%debugger 4 nil) (return nil))
+                  (:inspect
+                   (let ((binding (and frame (typep source 'unsigned-byte)
+                                       (nth source (cdr (nth index descriptions))))))
+                     (unless binding (error 'control-error))
+                     (inspect (cdr binding))))
                   (:eval
                    (unless frame (error 'control-error))
                    (setq result-output

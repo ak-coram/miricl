@@ -1,0 +1,6 @@
+(setq miricl-compiler:*compile-evaluations* :interpreted)
+(defun js-debugger-frame (obj)
+  (declare (optimize (debug 3)))
+  (break "Inspect the JS local")
+  (js:valuep obj))
+(js-debugger-frame (js:object "detail" "only-on-demand"))

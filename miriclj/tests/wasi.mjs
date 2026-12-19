@@ -28,7 +28,7 @@ const input = [
   '(let [x 1) x)',
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
-  modules.wasi, modules['wasi-await'],
+  modules.wasi, modules['wasi-await'], modules['wasi-pp'],
   '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(inc',
@@ -70,6 +70,7 @@ assert.match(output, /user=> :standalone-wasi/u);
 assert.match(output, /user=> :caught-unavailable-js/u);
 assert.match(output, /user=> :no-javascript-modules/u);
 assert.match(output, /user=> :no-js-await/u);
+assert.match(output, /user=> :no-js-printer/u);
 assert.match(output, /user=> \[:resumed 42\]/u);
 assert.match(output, /\{:cash 17 :rail 4\}/u);
 assert.equal(output.match(/error \[incomplete\]/giu)?.length, 1, output);

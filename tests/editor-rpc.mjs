@@ -111,6 +111,16 @@ async function handles(client, server) {
   assert.equal(await part(client, right), 'nil');
   await rpc(client, `(${server}::inspector-reinspect)`);
   assert.equal(await part(client, left), 'nil');
+  if (await rpc(client, '(js:available-p)') === 't') {
+    const array = await rpc(client, `(${server}::init-inspector "(js:array (js:object))")`);
+    const child = array.match(/\(:value "Object" (\d+)\)/u)?.[1];
+    assert.ok(child, array);
+    assert.equal(await rpc(client, `(js:valuep (${server}::inspector-nth-part ${child}))`), 't');
+    assert.equal(await part(other, child), 'nil');
+    await rpc(client, `(${server}::inspector-reinspect)`);
+    assert.equal(await part(client, child), 'nil');
+    await rpc(client, `(${server}::quit-inspector)`);
+  }
   assert.equal(await part(other, right), 't');
   await rpc(other, `(${server}::quit-inspector)`);
   assert.equal(await part(other, right), 'nil');
