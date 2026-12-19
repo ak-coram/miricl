@@ -2,12 +2,12 @@
 (in-package :miriclj)
 
 (defstruct clj-protocol name doc methods metadata-p extensions interface)
-(defstruct protocol-interface name)
+(defstruct protocol-interface name owner)
 (defvar *generated-class-names* (make-hash-table :test 'equal))
 (defun generated-class-name (qualified)
   (substitute #\. #\/ (substitute #\_ #\- qualified)))
 (defstruct protocol-method name doc arities entries)
-(defstruct concrete-type fields owners kind hints mutable methods)
+(defstruct concrete-type fields owners kind hints mutable methods (superclass :object-class))
 (defvar *concrete-types* (make-hash-table :test 'eq))
 
 (defun find-protocol-method (protocol name)
@@ -71,7 +71,8 @@
         ((equal owner "clojure.lang.Comparable") *comparable-interface*)
         ((equal owner "clojure.lang.Object") *object-methods*)
         (t (let* ((var (find-var owner)) (root (and var (clj-var-root var))))
-             (when (clj-protocol-p root) root)))))
+             (cond ((clj-protocol-p root) root)
+                   ((protocol-interface-p root) (protocol-interface-owner root)))))))
 
 (defun protocol-owner-p (owner) (not (null (protocol-owner owner))))
 
@@ -87,8 +88,16 @@
   (and type protocol
        (member (protocol-identity protocol) (concrete-type-owners type) :key #'protocol-identity)))
 
+(defun method-object (receiver)
+  ;; A proxy of Exception is itself a throwable condition. Its reified
+  ;; object holds the method closures, which still receive the condition.
+  (if (typep receiver 'clj-error) (or (clj-error-proxy receiver) receiver) receiver))
+
+(defun receiver-type (receiver)
+  (gethash (class-of (method-object receiver)) *concrete-types*))
+
 (defun implements-protocol-p (receiver protocol)
-  (directly-implements-p (gethash (class-of receiver) *concrete-types*) protocol))
+  (directly-implements-p (receiver-type receiver) protocol))
 
 (defun implements-owner-p (receiver owner)
   (implements-protocol-p receiver (protocol-owner owner)))
@@ -113,7 +122,7 @@
 
 (defun dispatch-protocol (protocol method args)
   (let* ((arity (length args)) (receiver (car args))
-         (type (gethash (class-of receiver) *concrete-types*))
+         (type (receiver-type receiver))
          (worker (direct-method type method arity)))
     ;; Generated classes have fixed implementations. A hit includes both
     ;; ownership and arity checks, even through a captured dispatcher.
@@ -162,7 +171,7 @@
 (defun protocol-dispatcher (protocol method)
   (lambda (&rest args) (dispatch-protocol protocol method args)))
 
-(defun install-protocol (qualified methods doc method-metadata metadata-p source)
+(defun install-protocol (qualified methods doc method-metadata metadata-p source interface-p)
   (let* ((namespace (definition-namespace qualified))
          (local (subseq qualified (1+ (length namespace))))
          (descriptors nil))
@@ -181,9 +190,9 @@
         (raise-clj :compile "Invalid method declaration in protocol ~A" qualified))
       (validate-unique-items (cdr declaration) #'eql "method arities")
       (let ((meta (cdr (assoc (car declaration) method-metadata :test #'equal))))
-        (unless meta (raise-clj :compile "Missing protocol method metadata for ~A" (car declaration)))
+        (unless (or interface-p meta) (raise-clj :compile "Missing protocol method metadata for ~A" (car declaration)))
         (push (make-protocol-method :name (car declaration) :arities (copy-list (cdr declaration))
-                                    :doc (value-get meta (keyword-value "doc")))
+                                    :doc (and meta (value-get meta (keyword-value "doc"))))
               descriptors)))
     (validate-unique-items (mapcar #'protocol-method-name descriptors) #'equal "protocol method names")
     (let* ((previous (protocol-owner qualified))
@@ -191,7 +200,11 @@
                                         :extensions (when previous (clj-protocol-extensions previous)))))
       (let* ((name (generated-class-name qualified)) (interface (make-protocol-interface :name name)))
         (setf (clj-protocol-interface protocol) interface
-              (gethash name *generated-class-names*) interface))
+              (gethash name *generated-class-names*) interface)
+        (when interface-p
+          (setf (protocol-interface-owner interface) protocol)
+          (define-var qualified source interface)
+          (return-from install-protocol interface)))
       (define-var qualified (if doc (assoc-pair source (keyword-value "doc") doc) source) protocol)
       (dolist (method descriptors)
         (let ((name (protocol-method-name method)))
@@ -259,7 +272,8 @@
           (push (cons arity function) (cdr entry)))))
     methods))
 
-(defun make-language-class (name kind fields hints mutable owners signatures functions)
+(defun make-language-class (name kind fields hints mutable owners signatures functions
+                            &optional (superclass :object-class))
   (let ()
     (unless (and (descriptor-list-p fields) (every #'local-name-p fields)
                  (descriptor-list-p owners) (every #'stringp owners)
@@ -274,7 +288,7 @@
                         (type-implementations name (mapcar #'cons owners protocols) signatures functions)))
            (slots (mapcar (lambda (name) (cons name (make-symbol name))) fields))
            (type (make-concrete-type :fields slots :owners protocols :kind kind :hints hints
-                                     :mutable mutable :methods methods))
+                                     :mutable mutable :methods methods :superclass superclass))
            (callable (member *invocation-interface* protocols))
            (base (case kind (:record (find-class 'clj-record)) (:reify (find-class 'clj-reified))))
            (class (miricl-mop:ensure-class name
@@ -392,33 +406,38 @@
           (field-input type name input))))
 
 (defun object-string-method-p (value)
-  (direct-method (gethash (class-of value) *concrete-types*)
+  (direct-method (receiver-type value)
                  (find-protocol-method *object-methods* "toString") 1))
 
 (defun reified-method-worker (index)
   (lambda (receiver &rest args)
-    (apply (nth index (reified-workers receiver)) receiver args)))
+    (apply (nth index (reified-workers (method-object receiver))) receiver args)))
 
 (defvar *reified-classes* (make-hash-table :test 'eq))
 
-(defun make-reified-object (site owners signatures meta &rest workers)
+(defun make-reified-object (site owners signatures meta parent &rest workers)
   ;; A source occurrence retains its class across evaluations. Each value carries
   ;; its own closures, including a with-meta copy created after the lexical call.
-  (let* ((class (gethash site *reified-classes*)) (type (gethash class *concrete-types*)))
+  (unless (or (null parent) (typep parent 'clj-error))
+    (raise-clj :compile "Invalid proxy superclass"))
+  (let* ((class (gethash site *reified-classes*)) (type (gethash class *concrete-types*))
+         (superclass (if parent (language-class parent) :object-class)))
     ;; Rebinding an alias can permute the same set of owners. Worker indices
     ;; follow their source order, so check the corresponding owners in order.
-    (unless (and type
+    (unless (and type (eq superclass (concrete-type-superclass type))
+                 (= (length owners) (length (concrete-type-owners type)))
                  (every (lambda (owner installed)
                           (let ((current (protocol-owner owner)))
                             (and current (eq (protocol-identity current) (protocol-identity installed)))))
                         owners (concrete-type-owners type)))
       (multiple-value-setq (class type)
         (make-language-class (gensym "REIFY") :reify nil nil nil owners signatures
-                             (loop for index below (length workers) collect (reified-method-worker index))))
+                             (loop for index below (length workers) collect (reified-method-worker index))
+                             superclass))
       (setf (gethash site *reified-classes*) class))
     (let ((object (construct-type class type nil)))
       (setf (reified-workers object) workers (object-meta object) meta)
-      object)))
+      (if parent (progn (setf (clj-error-proxy parent) object) parent) object))))
 
 (defparameter *builtin-type-names*
   ;; Only the nominal relationships represented in this guest appear here.

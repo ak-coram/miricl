@@ -495,22 +495,43 @@
       (return-from lower-dot (named-hir 'interop-get-time (lower-expression target environment nil))))
     (when (and (not field) (null args) (equal key "close"))
       (return-from lower-dot (named-hir 'close-resource (lower-expression target environment nil))))
-    (let* ((object (lower-expression target environment nil))
-           (receiver (if field object (named-hir 'foreign-method-receiver object)))
-           (value (named-hir 'interop-member receiver (constant-hir key) (constant-hir field))))
-      (if field value (lower-foreign-invocation value receiver args environment awaited)))))
+    (let ((object (lower-expression target environment nil)))
+      (if field
+          (named-hir 'interop-field object (constant-hir key))
+          (let* ((receiver (named-hir 'method-receiver object))
+                 (method (named-hir 'interop-method receiver (constant-hir key))))
+            (apply #'named-hir 'invoke-member method receiver (constant-hir awaited)
+                   (exprs args environment)))))))
 
-(defun foreign-method-receiver (object)
+(defun method-receiver (object)
   ;; Look up the method and bind its this value on the same JS object.
-  (if (foreign-value-p object) object
+  (if (or (foreign-value-p object) (receiver-type object)) object
       (with-foreign-errors (foreign-operand object))))
 
-(defun interop-get-time (receiver)
-  (if (clj-instant-p receiver) (clj-instant-millis receiver)
-      (foreign-call (foreign-get receiver "getTime") receiver)))
+(defun interop-method (receiver key)
+  ;; A JS getter runs before the arguments. Guest methods are selected
+  ;; from the receiver's declared interfaces by name and arity.
+  (if (foreign-value-p receiver) (foreign-get receiver key) key))
 
-(defun interop-member (receiver key field)
-  (if (and field (gethash (class-of receiver) *concrete-types*))
+(defun invoke-member (method receiver awaited &rest args)
+  (when (foreign-value-p receiver)
+    (return-from invoke-member
+      (if awaited (apply #'start-foreign-call method receiver args)
+          (foreign-call-list method receiver args))))
+  (let ((arity (1+ (length args))))
+    (dolist (owner (concrete-type-owners (receiver-type receiver)))
+      (let ((descriptor (find-protocol-method owner method)))
+        (when (and descriptor (member arity (protocol-method-arities descriptor)))
+          (return-from invoke-member (dispatch-protocol owner descriptor (cons receiver args)))))))
+  (raise-clj :protocol "Unknown method ~A with ~D argument~:P" method (length args)))
+
+(defun interop-get-time (receiver)
+  (cond ((clj-instant-p receiver) (clj-instant-millis receiver))
+        ((receiver-type receiver) (invoke-member "getTime" receiver nil))
+        (t (foreign-call (foreign-get receiver "getTime") receiver))))
+
+(defun interop-field (receiver key)
+  (if (gethash (class-of receiver) *concrete-types*)
       (type-field receiver key)
       (foreign-get receiver key)))
 

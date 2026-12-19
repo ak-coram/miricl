@@ -192,6 +192,7 @@
         ((implements-owner-p resource "clojure.lang.Closeable")
          (call-interface "clojure.lang.Closeable" "close" resource)
          nil)
+        ((receiver-type resource) (invoke-member "close" resource nil))
         ((foreign-value-p resource) (foreign-call (foreign-get resource "close") resource))
         (t (raise-clj :type "Resource has no close method"))))
 

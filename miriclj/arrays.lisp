@@ -87,16 +87,59 @@
         ((and (vectorp value) (equal (array-element-type value) '(signed-byte 8))) value)
         (t (raise-clj :type "Expected a byte array"))))
 
-(defun checked-reference-element (component value)
-  (unless (or (clj-nil-p value) (builtin-instance-p component value))
-    (raise-clj :type "Array element is incompatible with ~A" component))
-  value)
-
 (defparameter *primitive-component-types*
   '((:primitive-boolean . bit) (:primitive-char . (unsigned-byte 32))
     (:primitive-byte . (signed-byte 8)) (:primitive-short . (signed-byte 16))
     (:primitive-int . (signed-byte 32)) (:primitive-long . (signed-byte 64))
     (:primitive-float . single-float) (:primitive-double . double-float)))
+
+;; Nested arrays retain the component type even for an empty row. A row
+;; can be replaced by another array of a different length, but its element
+;; class must still be compatible. Primitive arrays are invariant.
+(defun array-component-class (array)
+  (cond ((reference-array-p array) (reference-array-component array))
+        ((and (vectorp array) (not (stringp array)))
+         (let ((type (array-element-type array)))
+           (cond ((eq type t) :object-class)
+                 ((eq type 'fixnum) :primitive-long)
+                 (t (car (rassoc type *primitive-component-types* :test #'equal))))))))
+
+(defun compatible-component-p (actual expected)
+  (cond ((consp expected)
+         (and (consp actual) (compatible-component-p (cdr actual) (cdr expected))))
+        ((assoc actual *primitive-component-types*) (eq actual expected))
+        ((consp actual) (eq expected :object-class))
+        (t (nominal-subclass-p actual expected))))
+
+(defun checked-reference-element (component value)
+  (unless (or (clj-nil-p value)
+              (if (consp component)
+                  (compatible-component-p (array-component-class value) (cdr component))
+                  (builtin-instance-p component value)))
+    (raise-clj :type "Array element is incompatible with ~A" component))
+  value)
+
+(defcore "make-array" (2 nil) (component size &rest more)
+  (unless (language-class-p component) (raise-clj :type "Expected an array component class"))
+  (when (>= (length more) 255) (raise-clj :bounds "Too many array dimensions"))
+  (let ((dimensions (mapcar #'checked-int-argument (cons size more)))
+        (primitive (cdr (assoc component *primitive-component-types*)))
+        (element component))
+    ;; Check every dimension before allocating, including those after a zero.
+    (loop for n in dimensions for width = n then (* width n) sum width into total
+          unless (and (<= 0 n) (< n array-dimension-limit) (< total array-total-size-limit))
+            do (raise-clj :bounds "Invalid array dimensions ~A" dimensions))
+    (loop repeat (length more) do (setf element (cons :array element)))
+    (labels ((allocate (type dims)
+               (let ((n (car dims)))
+                 (if (and primitive (null (cdr dims)))
+                     (make-primitive-array primitive n nil nil)
+                     (let ((storage (make-array n :initial-element nil)))
+                       (when (cdr dims)
+                         (dotimes (i n)
+                           (setf (aref storage i) (allocate (cdr type) (cdr dims)))))
+                       (if (eq type :object-class) storage (make-reference-array type storage)))))))
+      (allocate element dimensions))))
 
 (defun into-primitive-element (type value)
   (cond ((or (equal type '(signed-byte 64)) (eq type 'double-float))

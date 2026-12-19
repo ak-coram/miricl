@@ -688,6 +688,19 @@
                        (do (xf nil) (sequence (deref outputs))))))]
      (advance input))))
 
+(defmacro condp [pred expr & clauses]
+  (let [p `pred# value `value#
+        branch (fn branch [xs]
+                 (cond
+                   (nil? xs) `(throw (ex-info (str "No matching clause: " ~value) {:value ~value}))
+                   (nil? (next xs)) (first xs)
+                   (and (= :>> (second xs)) (nnext xs))
+                   `(if-let [match# (~p ~(first xs) ~value)]
+                      (~(first (nnext xs)) match#)
+                      ~(branch (next (nnext xs))))
+                   :else `(if (~p ~(first xs) ~value) ~(second xs) ~(branch (nnext xs)))))]
+    `(let [~p ~pred ~value ~expr] ~(branch clauses))))
+
 (defmacro case [expr & clauses]
   ;; Only the constants enter the lookup table. The balanced dispatch keeps
   ;; each result expression in tail position and emits it once per clause.
@@ -746,6 +759,9 @@
 
 (defn set [coll]
   (if (set? coll) (with-meta coll nil) (persistent! (reduce conj! (transient #{}) coll))))
+
+(defn vary-meta [obj f & args]
+  (with-meta obj (apply f (meta obj) args)))
 
 (defn select-keys [m ks]
   (loop [s (seq ks) result {}]
@@ -835,6 +851,9 @@
                (lazy-seq (cons node (when (branch? node) (mapcat walk (children node))))))]
     (walk root)))
 
+(defn flatten [x]
+  (remove sequential? (rest (tree-seq sequential? seq x))))
+
 (defmacro for [bindings body]
   (when-not (and (vector? bindings) (seq bindings) (even? (count bindings)))
     (throw (ex-info "for requires binding pairs" {:bindings bindings})))
@@ -883,6 +902,16 @@
       last-value)))
 
 (ns clojure.core)
+(defn every-pred [p & ps]
+  (let [preds (cons p ps) many? (seq (drop 3 preds))]
+    (fn [& args]
+      ;; As in some-fn, test the fixed arguments in predicate order.
+      (let [head (take 3 args) tail (drop 3 args)]
+        (and (every? (fn [pred] (every? pred head)) preds)
+             (if many?
+               (every? (fn [pred] (every? pred tail)) preds)
+               (every? (fn [x] (every? (fn [pred] (pred x)) preds)) tail)))))))
+
 (defn some-fn [p & ps]
   (let [preds (cons p ps) many? (seq (drop 3 preds))]
     (fn [& args]
@@ -957,6 +986,15 @@
   `(miriclj.internal/add-method ~multi ~dispatch (fn ~@fn-tail)))
 
 (ns clojure.set)
+
+(defn intersection
+  ([s] s)
+  ([s other]
+   (if (> (count s) (count other))
+     (intersection other s)
+     (reduce (fn [result x] (if (contains? other x) result (disj result x))) s s)))
+  ([s other & more]
+   (reduce intersection (intersection s other) more)))
 
 (defn difference
   ([s] s)

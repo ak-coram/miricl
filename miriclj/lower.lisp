@@ -1551,6 +1551,8 @@
       ((equal op "miriclj.internal/defn") (lower-def form args environment t))
       ((equal op "miriclj.internal/defmacro") (lower-language-macro form environment))
       ((equal op "miriclj.internal/defprotocol") (lower-protocol form args))
+      ((equal op "miriclj.internal/definterface") (lower-interface form args))
+      ((equal op "miriclj.internal/proxy") (lower-proxy form args environment))
       ((equal op "miriclj.internal/deftype") (lower-type form args :type))
       ((equal op "miriclj.internal/defrecord") (lower-type form args :record))
       ((equal op "miriclj.internal/reify") (lower-reify form args environment))

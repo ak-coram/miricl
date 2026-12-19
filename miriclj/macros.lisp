@@ -254,6 +254,8 @@
 (install-frontend-macro "defn" "miriclj.internal/defn")
 (install-frontend-macro "defmacro" "miriclj.internal/defmacro")
 (install-frontend-macro "defprotocol" "miriclj.internal/defprotocol")
+(install-frontend-macro "definterface" "miriclj.internal/definterface")
+(install-frontend-macro "proxy" "miriclj.internal/proxy")
 (install-frontend-macro "deftype" "miriclj.internal/deftype")
 (install-frontend-macro "defrecord" "miriclj.internal/defrecord")
 (install-frontend-macro "reify" "miriclj.internal/reify")

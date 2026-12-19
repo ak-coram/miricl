@@ -15,7 +15,9 @@
                (asdf:parent-component (mapc #'source-files (asdf:component-children component)))
                (asdf:component nil)))
            (visit (name)
-             (when (uiop:string-prefix-p "ironclad/" name)
+             ;; Internal edges name systems directly. The :feature clauses
+             ;; select external libraries for specific Lisp hosts.
+             (when (and (stringp name) (uiop:string-prefix-p "ironclad/" name))
                (let ((system (asdf:find-system name)))
                  (unless (gethash system seen)
                    (setf (gethash system seen) t)

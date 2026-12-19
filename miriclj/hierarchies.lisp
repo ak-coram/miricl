@@ -20,6 +20,7 @@
 (defun language-class (value)
   (cond ((clj-nil-p value) nil)
         ((clj-object-p value) :object-class)
+        ((and (typep value 'clj-error) (clj-error-proxy value)) (class-of (clj-error-proxy value)))
         ((typep value 'clj-error)
          (case (clj-error-category value)
            (:transient-access :illegal-access-error-class)
@@ -68,12 +69,12 @@
   (let ((type (gethash class *concrete-types*)))
     (cond (type
            (remove-duplicates
-             (cons :object-class
+             (cons (concrete-type-superclass type)
                    (append (when (eq (concrete-type-kind type) :record) '(:record-interface :map-interface))
                            (loop for owner in (concrete-type-owners type)
                                  for base = (or (clj-protocol-interface owner)
                                                 (builtin-class-key (clj-protocol-name owner)))
-                                 when base collect base)))))
+                                 when (and base (not (eq base :object-class))) collect base)))))
           ((typep class 'class) (list :object-class))
           (t (cdddr (builtin-class-entry class))))))
 

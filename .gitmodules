@@ -144,7 +144,7 @@
 	url = https://github.com/sharplispers/ironclad
 [submodule "miriclj/upstream"]
 	path = miriclj/upstream
-	url = https://github.com/jank-lang/clojure-test-suite.git
+	url = https://github.com/clojurenative/clojure-test-suite.git
 [submodule "benchmarks/cl-bench"]
 	path = benchmarks/cl-bench
 	url = https://gitlab.common-lisp.net/ansi-test/cl-bench

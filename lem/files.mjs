@@ -118,8 +118,7 @@ function patchSources(files, revision) {
     files.set(name, Buffer.from(text));
   };
   patch('/deps/trivial-features/trivial-features.asd', [
-    ['#-(or sbcl clisp allegro openmcl mcl mkcl lispworks ecl cmu scl cormanlisp abcl xcl mocl clasp mezzano genera dotcl cl-amiga bliss)',
-     '#-(or miricl sbcl clisp allegro openmcl mcl mkcl lispworks ecl cmu scl cormanlisp abcl xcl mocl clasp mezzano genera dotcl cl-amiga bliss)'],
+    ['#-(or sbcl clisp', '#-(or miricl sbcl clisp'],
     ['(:file "tf-mezzano" :if-feature :mezzano)',
      '(:file "tf-mezzano" :if-feature :mezzano)\n     (:file "tf-miricl" :if-feature :miricl)']
   ]);

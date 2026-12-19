@@ -2,6 +2,13 @@
 (assert (= held-instant #inst "2023-11-14T22:13:20.123456789Z"))
 (assert (= 1700000000123456789N (.-epochNanoseconds held-instant)))
 (assert (= [:before :after] [(linked-user-result) (user-result)]))
+(assert (= 9 (.detail (failure 9))))
+(assert (try (throw saved-error)
+             (catch RuntimeException e
+               (and (instance? Detail e) (identical? saved-error (.owner e))
+                    (= 7 (.detail e)) (= "7" (ex-message e))))))
+(assert (try (aset saved-grid 0 (int-array 1)) false (catch Exception _ true)))
+(assert (= [42 0] [(aget saved-grid 0 0) (aget saved-grid 1 0)]))
 (let [offset (swap! cursor-offset inc)]
   (doseq [[xs alias tail] held-cursors]
     (assert (identical? tail (rest xs)))

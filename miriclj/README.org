@@ -217,6 +217,12 @@ The aliases do not provide Java APIs. If you throw a
 =java.lang.RuntimeException=, nREPL error responses and CIDER stack
 traces identify it as =clojure.lang.RuntimeException=.
 
+=definterface= declares methods by name and arity. A =proxy= can
+implement these interfaces and capture local bindings in its methods.
+The default superclass is =Object=. For a throwable proxy, put
+=Exception= or =RuntimeException= first in the type vector and pass
+its constructor arguments in the second vector.
+
 #+begin_src clojure
 [(type 42) (class "text") (type #inst "1970-01-01")]
 ;; => [clojure.lang.Long clojure.lang.String clojure.lang.Instant]

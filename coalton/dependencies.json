@@ -37,12 +37,12 @@
   {
     "name": "trivial-features",
     "url": "https://github.com/trivial-features/trivial-features",
-    "revision": "828246a1c1efdcad94c1ba2f2a210bb9cb4cde3e"
+    "revision": "a0cac2580de8e4a129485ccf08276a996958fdc0"
   },
   {
     "name": "trivial-garbage",
     "url": "https://github.com/trivial-garbage/trivial-garbage",
-    "revision": "f0663f7b0c900ed78ac19f6db306e7c6cac999fd"
+    "revision": "888b2d64a1c615b3e8dcaee0de244374641a0357"
   },
   {
     "name": "trivial-gray-streams",

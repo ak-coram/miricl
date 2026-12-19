@@ -19,6 +19,15 @@
 (deftype Saved [v] Stored (stored [_] v) clojure.lang.IFn (invoke [_] v))
 (def saved-object (->Saved 13))
 
+(definterface Detail (owner []) (detail []))
+(defn failure [n]
+  (proxy [RuntimeException Detail] [(str n)]
+    (owner [] this)
+    (detail [] n)))
+(def saved-error (failure 7))
+(def saved-grid (make-array Long/TYPE 2 3))
+(aset saved-grid 0 (long-array [42]))
+
 ;; Only the guest function survives in a Var. Each invocation constructs fresh
 ;; host objects, including after the image is restored in a fresh JS realm.
 (defn saved-callback [x & args] (+ x 2))
