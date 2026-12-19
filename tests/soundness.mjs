@@ -3467,6 +3467,16 @@ try {
     const apply = packetFunction("#'apply");
     const tail = vm.vm['native-list2'](elements[0], null);
     const directApply = vm.vm['native-ieee-apply'];
+    // Both result modes must reject a private packet returned by the
+    // selected worker and restore the caller before the next application.
+    for (const primary of [0, 1]) {
+      const invoke = () => directApply(badResult, tail, null, null, (2 << 2) | primary);
+      rawResult.value = packets.empty();
+      rejectPacketOperation(invoke);
+      rawResult.value = elements[0];
+      if (primary) assert.equal(invoke(), elements[0]);
+      else assert.deepEqual(vm.javascript.list(invoke(), item => item), [elements[0]]);
+    }
     // The width occupies the bits above the two result flags.
     for (const flags of [1 << 2, 5 << 2, (2 << 2) | 3, -1])
       rejectPacketOperation(() => directApply(copied, tail, null, null, flags));
@@ -7564,6 +7574,9 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
            (= (funcall (svref graph 0) 0) 42)
            (eq (svref graph 3) (funcall (svref graph 4) :arguments)))))`;
   check(graphCheck);
+  vm.mountFile('/soundness-instances.lisp',
+    await fs.readFile(new URL('./soundness-fasl-instances.lisp', import.meta.url), 'utf8'));
+  check('(load (compile-file "/soundness-instances.lisp" :verbose nil))');
   // The image loader feeds current binary record descriptions directly from
   // a byte-valued string; decoding must preserve records and the input string.
   check(`(let* ((text (map 'string #'code-char

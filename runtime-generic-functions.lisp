@@ -636,9 +636,8 @@
   #@(local.set $count (i32.add (local.get $bound) (i32.const 1)))
   #@(local.set $worker (call $callback-entry (local.get $name) (local.get $count)))
   #@(if (i32.eqz (ref.is_null (local.get $worker)))
-    (then (return (ref.cast (ref null eq) (any.convert_extern
-      (call $native-direct-apply-ready (ref.as_non_null (local.get $worker))
-        (local.get $context) (local.get $x) (local.get $y) (local.get $z) (i32.const 0)))))))
+    (then (return_call $native-direct-full (ref.as_non_null (local.get $worker))
+        (local.get $context) (local.get $x) (local.get $y) (local.get $z))))
   #@(return_call $apply0-ready (local.get $name) (call $generic-recent-small-packet
     (local.get $count) (local.get $context) (local.get $x) (local.get $y) (local.get $z))))
 
@@ -875,11 +874,11 @@
       (then (return_call $method-bound-call (ref.cast (ref $direct-function) (local.get $body)) (local.get $context)
         (ref.as_non_null (local.get $packet)))))
     (if (i32.eqz (ref.is_null (local.get $direct)))
-      (then (return (ref.cast (ref null eq) (any.convert_extern (call $native-direct-apply-ready
-        (ref.as_non_null (local.get $direct)) (local.get $context) (local.get $a) (local.get $b) (local.get $c) (i32.const 0)))))))
-    (return (ref.cast (ref null eq) (any.convert_extern (call $native-scalar-apply-ready (ref.as_non_null (local.get $scalar))
+      (then (return_call $native-direct-full
+        (ref.as_non_null (local.get $direct)) (local.get $context) (local.get $a) (local.get $b) (local.get $c))))
+    (return_call $native-scalar-full (ref.as_non_null (local.get $scalar))
       (i32.add (local.get $count) (i32.const 1)) (local.get $context)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0))))))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
   #@(if (ref.is_null (local.get $packet))
     (then (local.set $packet (call $generic-recent-small-packet (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
@@ -1270,17 +1269,13 @@
       (then (return_call $method-wide-worker (ref.as_non_null (local.get $direct)) (local.get $context)
         (local.get $args) (ref.as_non_null (local.get $wide)))))
     (if (i32.eqz (ref.is_null (local.get $direct)))
-      (then (return (ref.cast (ref null eq) (any.convert_extern
-        (call $native-direct-apply-ready (ref.as_non_null (local.get $direct)) (local.get $context)
+      (then (return_call $native-direct-full (ref.as_non_null (local.get $direct)) (local.get $context)
           ,@(loop for index below 3 collect
-              `(call $native-packed-argument (local.get $args) (i32.const ,index)))
-          (i32.const 0)))))))
-    (return (ref.cast (ref null eq) (any.convert_extern
-      (call $native-scalar-apply-ready (ref.as_non_null (local.get $worker))
+              `(call $native-packed-argument (local.get $args) (i32.const ,index))))))
+    (return_call $native-scalar-full (ref.as_non_null (local.get $worker))
         (i32.add (local.get $count) (i32.const 1)) (local.get $context)
         ,@(loop for index below 4 collect
-            `(call $native-packed-argument (local.get $args) (i32.const ,index)))
-        (i32.const 0))))))
+            `(call $native-packed-argument (local.get $args) (i32.const ,index)))))
   #@(return_call $apply (local.get $body)
     (call $native-prepend-argument (local.get $context) (local.get $args))))
 
@@ -2284,12 +2279,11 @@
 (define-runtime-function $generic-variable-invoke
     (($gf :nullable-object) ($plan (ref $generic-variable-plan)) ($count i32) ($a :nullable-object)
      ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)) (:nullable-object)
-  #@(ref.cast (ref null eq) (any.convert_extern
-    (call $native-scalar-apply-ready (struct.get $generic-variable-plan $body (local.get $plan))
+  #@(return_call $native-scalar-full (struct.get $generic-variable-plan $body (local.get $plan))
       (i32.add (local.get $count) (i32.const 1))
       (call $generic-variable-context (local.get $gf) (local.get $plan) (local.get $count)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0)))))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
 
 ;; Check the target against the same ownership and native-entry requirements
 ;; as fixed selection. The method's ordinary property root and value cell
@@ -3696,6 +3690,21 @@
         (return (local.get $plan) (i32.const 0))))
   #@(ref.null eq) #@(i32.const 0))
 
+;; A full-value caller can consume a completed accessor here or transfer
+;; directly to the selected method. Only a miss resumes ordinary dispatch.
+;; Keep selection and commitment together, without a callback or checkpoint.
+(defun generic-recent-transfer-wat (name &key unary (validate '(i32.const 0)))
+  (let ((args `((local.get ,name)
+                ,(if unary '(i32.const 1) '(local.get $count)) (local.get $a)
+                ,@(if unary '((ref.null eq) (ref.null eq) (ref.null eq))
+                      '((local.get $b) (local.get $c) (local.get $d))))))
+    (runtime-wat-sequence
+      #@(call $generic-recent-plan-ready ,@args ,validate (i32.const 0) (i32.const 0))
+      #@(local.set $hit) #@(local.set $result)
+      #@(if (local.get $hit) (then (return (local.get $result))))
+      #@(if (i32.eqz (ref.is_null (local.get $result)))
+        (then (return_call $generic-recent-invoke-ready ,@args (local.get $result)))))))
+
 (define-runtime-function $generic-recent-call-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($validate i32)) (:nullable-object i32)
@@ -3758,9 +3767,8 @@
   #@(local.set $context (call $generic-recent-context (local.get $gf)
     (local.get $plan) (local.get $count)
     (local.get $a) (local.get $b) (local.get $c)))
-  #@(ref.cast (ref null eq) (any.convert_extern
-    (call $native-direct-apply-ready (ref.as_non_null (local.get $body)) (local.get $context)
-      (local.get $a) (local.get $b) (local.get $c) (i32.const 0)))))
+  #@(return_call $native-direct-full (ref.as_non_null (local.get $body)) (local.get $context)
+      (local.get $a) (local.get $b) (local.get $c)))
 
 ;; The first positional slot carries the invocation's lexical context.
 ;; The separate shared packet entry interprets its own argument usage mask.
@@ -4126,12 +4134,7 @@
             (then (local.set $c (local.get $metadata))) (else (local.set $d (local.get $metadata))))))))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
       (local.set $scan (call $cdr (local.get $scan))) (br $argument)))
-    (call $generic-recent-call-ready (local.get $gf) (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0))
-    (local.set $hit) (local.set $result)
-    ;; Preserve the committed method's complete value group, including zero
-    ;; values. Scalar metadata/slot plans clear their own transient values.
-    (if (local.get $hit) (then (return (local.get $result)))))
+    ,(generic-recent-transfer-wat '$gf))
   #@(local.set $activation (call $argument-context (local.get $args)))
   #@(local.set $args (call $argument-context-arguments (local.get $activation)))
   #@(local.set $function ,(wat-generic-property '$gf :discriminating-function))

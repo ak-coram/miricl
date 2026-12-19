@@ -1189,12 +1189,18 @@
           (when before
             (setq body (cons 'progn (append
               (%map (lambda (method) (list 'call-method method)) before) (list body)))))
-          (if around
-              (list '%around-plan (%quote gf) (%quote around)
-                (%quote (%compile-effective-function gf
-                          (list 'lambda '(%effective-context) (%expand-effective-form gf body))))
-                '%effective-context)
-              body))
+          (cond ((null around) body)
+                ;; Without auxiliary work at the boundary, the least specific
+                ;; around method's next method is exactly the first primary.
+                ;; Share CALL-METHOD's lexical continuations, including when
+                ;; a method calls the next one repeatedly or after returning.
+                ((not (or before after))
+                 (list 'call-method (car around) (append (cdr around) primary)))
+                (t
+                 (list '%around-plan (%quote gf) (%quote around)
+                   (%quote (%compile-effective-function gf
+                             (list 'lambda '(%effective-context) (%expand-effective-form gf body))))
+                   '%effective-context))))
         (list '%around (%quote gf) (%quote (%qualified methods :around)) (%quote methods) '%effective-context))))
 (defun %around-plan (gf methods primary args)
   (if methods

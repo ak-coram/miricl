@@ -550,8 +550,12 @@ entries, storage, worker, arity and argument usage. A mask update replaces
 the affected descriptor. After service the current attachment and mask
 govern invocation. Unknown usage requires every operand.
 
-Ordinary non-tail calls pass up to four operands directly. For five to
-eight, a compact adapter validates the target, count, operands and padding.
+Ordinary non-tail calls pass up to four operands directly. Where the
+result convention permits, selection and argument adapters tail-transfer
+to the worker that owns the callee frame. It checks the result before
+restoring dynamic scope and either forwards the full group or delivers
+the requested external result. For five to eight operands, a compact
+adapter validates the target, count, operands and padding.
 When the application checkpoint cannot service work, the adapter can pass
 the operands directly to a fixed worker or a resident five-slot binder.
 One runtime activation owns the callee frame and result handling. Misses
@@ -578,7 +582,9 @@ lists and Lisp vectors keep their identity. APPLY rejects dotted or
 cyclic input with the original list in the error. Packet-based APPLY
 checks every element and snapshots the arguments before the callee
 checkpoint. Up to four arguments can stay in locals when no service
-intervenes.
+intervenes. In this interval APPLY and a selected native callee can
+share a dynamic scope snapshot and cleanup while retaining both
+backtrace entries. A pending interrupt keeps separate activations.
 The shared-list route reads the live spine after that checkpoint and can
 supply indexed arguments to an ordinary boxed native entry. Where a binder
 retains a shared spine, arity, presence and positional reads observe it
@@ -1537,8 +1543,11 @@ reconstructs the argument list from that snapshot. Calls with a shared
 list retain the original spine.
 
 Each committed CALL-METHOD reads that method's current function at its
-stage. Straight-line combinations save the primary's complete results
-across after methods. Other effective forms use the general compiler.
+stage. In standard combination without before or after methods, around
+methods and primaries share one next-method chain. Otherwise the innermost
+around method continues into the complete before, primary and after
+sequence. The primary's complete results survive the after methods.
+Other effective forms use the general compiler.
 MAKE-METHOD bodies receive the arguments supplied to the synthesized
 method. An omitted next-method list forbids CALL-NEXT-METHOD. An explicit
 empty list invokes NO-NEXT-METHOD on exhaustion.
@@ -1744,6 +1753,13 @@ Compact units place NIL first when live and arrange their own runs.
 Compact ranges and repeated descriptions must stay in bounds. Explicit
 elements bound copied elements. Repeated vector descriptions create
 distinct arrays with the same element type and edges.
+
+The loader walks creation and initialization dependencies depth first.
+Each pending recipe holds its index and remaining references, so chains
+of saved instances do not retain a Lisp call per link. Creation publishes
+the instance before initialization follows its slot values. Back edges
+can share that identity. An initialization waiting for an unfinished
+creation or a partially filled literal graph is retried after construction.
 
 =compile-native-bundle= emits initializer closures. Creation and
 initializer entries can share a module with separate function instances

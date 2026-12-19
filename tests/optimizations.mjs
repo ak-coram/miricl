@@ -320,6 +320,11 @@ try {
     (list 25 *optimization-cnm-object* :cnm))`);
   console.log('Optimizations: native next-method replacements retain applicability, live protocols and complete values.');
 
+  vm.mountFile('/around-recursion.lisp', await fs.readFile(new URL('around-recursion.lisp', import.meta.url)));
+  const around = await vm.evaluateAsync(`(let ((miricl-compiler:*compile-evaluations* t))
+    (load "/around-recursion.lisp") (check-around-recursion))`, {eof: true});
+  assert.equal(around.output, 'T\n', 'Recursive around and primary methods retain dynamic bindings and values.');
+
   evaluate(`(defgeneric optimization-generic-three (n acc token))
     (funcall (miricl-compiler:compile-native '(lambda ()
       (defmethod optimization-generic-three ((n integer) acc token) ${policy}

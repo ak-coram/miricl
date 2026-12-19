@@ -2791,8 +2791,8 @@
     (($function :nullable-object) ($raw externref)) (:nullable-object)
   #@(return_call $native-apply-packet (local.get $function) (local.get $raw) (i32.const 1)))
 
-(defun native-packet-apply-wat (&optional (apply '$native-apply-snapshot))
-  `(call ,apply (call $native-checked-designator (local.get $function)) (local.get $args)))
+(defun native-packet-apply-wat ()
+  '(call $native-apply-snapshot (call $native-checked-designator (local.get $function)) (local.get $args)))
 
 (define-runtime-function $native-call
     (($environment externref) ($function externref) ($args externref)) (externref)
@@ -2807,7 +2807,8 @@
   (:export-raw "native-primary-call")
   ;; Keep ordinary application checks and frames, but discard secondary values
   ;; without constructing a result list for a primary-only consumer.
-  #@(extern.convert_any ,(native-packet-apply-wat '$native-primary-apply-snapshot)))
+  #@(return_call $native-primary-apply-snapshot
+    (call $native-checked-designator (local.get $function)) (local.get $args)))
 
 ;; The selector and public adapter expire before arbitrary guest execution.
 ;; A nonnegative mask commits one nonservicing entry observation. A null
@@ -3605,9 +3606,9 @@
   #@(if (i32.ge_s (local.get $slot) (i32.const 0))
     (then (return (extern.convert_any (call $checked-vector-value
       (array.get $vector (ref.cast (ref $vector) (local.get $data)) (local.get $slot)))))))
-  #@(extern.convert_any (call $native-primary-apply
+  #@(return_call $native-primary-apply-external
     (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'svref)) (i32.const 0))
-    (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq)))))
+    (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq))))
 
 (define-runtime-function $native-set-svref
     (($value externref) ($vector externref) ($index externref)) (externref)
@@ -3622,9 +3623,9 @@
     (then
       (array.set $vector (ref.cast (ref $vector) (local.get $data)) (local.get $slot) (local.get $element))
       (return (local.get $value))))
-  #@(extern.convert_any (call $native-primary-apply
+  #@(return_call $native-primary-apply-external
     (call $canonical-builtin-function (i32.const ,(runtime-symbol-id 'svref)) (i32.const 1))
-    (call $cons (local.get $element) (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq))))))
+    (call $cons (local.get $element) (call $cons2 (local.get $data) (local.get $subscript) (ref.null eq)))))
 
 (define-runtime-function $native-vector-ref (($vector externref) ($index externref)) (externref)
   (:export-raw "native-vector-ref")
@@ -4190,21 +4191,26 @@
   #@(extern.convert_any (call $bool (i32.eq
     (call $tag ,(native-object '(local.get $value))) (i32.const 1)))))
 
-(defun native-primary-apply-wat (apply)
+(defun native-primary-apply-wat (apply &optional external)
   (runtime-wat-sequence
     #@(local.set $value (call ,apply (local.get $function) (local.get $args)))
     #@(call $clear-values)
-    #@(local.get $value)))
+    (if external #@(extern.convert_any (local.get $value)) #@(local.get $value))))
 
 (define-runtime-function $native-primary-apply
     (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($value :nullable-object))
   (native-primary-apply-wat '$apply))
 
-(define-runtime-function $native-primary-apply-snapshot
-    (($function :nullable-object) ($args externref)) (:nullable-object)
+(define-runtime-function $native-primary-apply-external
+    (($function :nullable-object) ($args :nullable-object)) (externref)
   (:locals ($value :nullable-object))
-  (native-primary-apply-wat '$native-apply-snapshot))
+  (native-primary-apply-wat '$apply t))
+
+(define-runtime-function $native-primary-apply-snapshot
+    (($function :nullable-object) ($args externref)) (externref)
+  (:locals ($value :nullable-object))
+  (native-primary-apply-wat '$native-apply-snapshot t))
 
 (define-runtime-function $native-builtin-id (($function :nullable-object)) (i32)
   (:locals ($header (ref $obj)) ($kind i32))
@@ -4331,7 +4337,7 @@
       (then ,@(ecase result
                 (:primary `((local.set $direct-result ,call) (call $clear-values)
                             (return (extern.convert_any (local.get $direct-result)))))
-                (:full `((return ,call)))
+                (:full `((return_call ,@(cdr call))))
                 (:external `((return (extern.convert_any ,call))))))))))
 
 (define-runtime-function $short-primitive-apply
@@ -4906,10 +4912,10 @@
 
 (define-runtime-function $native-direct-apply
     (($name (ref $native-function)) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($d :nullable-object) ($primary i32)) (externref)
+     ($c :nullable-object) ($d :nullable-object)) (externref)
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   #@(return_call $native-direct-apply-ready
-    (local.get $name) (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $primary)))
+    (local.get $name) (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
 
 (define-runtime-function $native-check-scalar-inputs
     (($count i32) ($a externref) ($b externref) ($c externref) ($d externref) ($e externref)) ()
@@ -5033,11 +5039,6 @@
     (i32.and (i32.const 1) (i32.shr_u (struct.get $native-scalar-function $slot (local.get $name))
       (i32.add (local.get $count) (i32.const 6))))))
 
-(defun native-held-return-wat (full invocation)
-  (if full
-      `(return (ref.cast (ref null eq) (any.convert_extern ,invocation)))
-      `(return_call ,@(cdr invocation))))
-
 (defun native-held-scalar-wat (arguments ready full)
   (let ((count (length arguments)))
     (wat-fragment #@(block $miss
@@ -5050,12 +5051,11 @@
       ;; Keep the CALL and APPLY observations. A due service takes the ordinary
       ;; path before any debit or Lisp effects. CALL0 only enters APPLY.
       ,(native-bounded-work-debit-wat `(i32.const ,(if (or ready (zerop count)) 1 2)))
-      ,(native-held-return-wat full
-         `(call $native-scalar-apply-ready (ref.cast (ref $native-scalar-function) (local.get $held))
-            (i32.const ,count)
-            ,@(loop for val in '($arg0 $arg1 $arg2 $arg3) for i from 0
-                    collect (if (< i count) `(local.get ,val) '(ref.null eq)))
-            (ref.null eq) (i32.const ,(if full 0 1))))))))
+      (return_call ,(if full '$native-scalar-full '$native-scalar-apply-ready)
+        (ref.cast (ref $native-scalar-function) (local.get $held)) (i32.const ,count)
+        ,@(loop for val in '($arg0 $arg1 $arg2 $arg3) for i from 0
+                collect (if (< i count) `(local.get ,val) '(ref.null eq)))
+        (ref.null eq) ,@(unless full '((i32.const 1))))))))
 
 (defun native-held-call-wat (arguments &key early-entry full (target '(any.convert_extern (local.get $function))))
   (let ((arity (+ 2 (length arguments)))
@@ -5090,46 +5090,64 @@
         ;; Base descriptors carry an untrusted hint. The ready adapter checks
         ;; the runtime-owned certificate and falls back to the framed worker.
         (if (i32.eqz (ref.is_null (local.get $entry)))
-          (then ,(native-held-return-wat full
-                   `(call $native-ordinary-apply (local.get $held) (local.get $direct)
-                      (local.get $entry) ,@slots (i32.const ,(if full 0 1))))))
-        ,(native-held-return-wat full
-           `(call $native-direct-apply-ready (local.get $held) ,@slots (i32.const ,(if full 0 1))))))))
+          (then (return_call ,(if full '$native-ordinary-full '$native-ordinary-apply)
+            (local.get $held) (local.get $direct) (local.get $entry) ,@slots
+            ,@(unless full '((i32.const 1))))))
+        (return_call ,(if full '$native-direct-full '$native-direct-apply-ready)
+          (local.get $held) ,@slots)))))
+
+;; A framed call returns either a full internal value group or an external
+;; primary / value list. Match that result type at the cleanup owner so
+;; selection and argument adapters need not remain on the Wasm stack.
+(defun native-ieee-result-wat ()
+  (runtime-wat-sequence
+    #@(if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))
+      (then (local.set $result (call $value-list (local.get $result)))))
+    #@(call $clear-values)
+    #@(extern.convert_any (local.get $result))))
+
+(defun native-framed-worker-wat (invoke &optional internal-result outer)
+  (runtime-wat-sequence
+    ;; Admit the worker result before releasing the frame and dynamic roots.
+    #@(drop ,(wat-apply-frame #@(call $native-checked-value ,(wat-fragment invoke)) '$name outer))
+    (if internal-result #@(local.get $result) (native-ieee-result-wat))))
 
 ;; The caller owns the checkpoint and has not called Lisp or polled since
-;; checking the selected entry. Keep frame and dynamic cleanup in one body.
+;; checking the selected entry. A leaf must have a runtime-owned certificate.
+(defun native-direct-ready-wat (full)
+  (let ((leaf '(call_ref $native-direct-entry (extern.convert_any (local.get $name))
+                 (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+                 (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))
+                 (call $native-narrow-entry (local.get $name) (local.get $direct)))))
+    (runtime-wat-sequence
+      #@(local.set $direct (ref.as_non_null (struct.get $native-function $direct (local.get $name))))
+      #@(local.set $proof (struct.get $native-direct-code $call-proof (local.get $direct)))
+      #@(if (i32.and (i32.ne (local.get $proof) (i32.const 0))
+            (i32.and (i32.eqz (global.get $debug-evaluating))
+              (i32.eqz (ref.test (ref $native-debug-function) (local.get $name)))))
+        (then
+          (if ,(wat-fragment (native-call-proof-wat))
+            ;; The audited worker cannot poll, signal or change dynamic roots.
+            ;; Its final RETURN1 normalizes exactly one value.
+            (then ,(if full
+                       `(return (ref.cast (ref null eq) (any.convert_extern ,leaf)))
+                       `(return_call_ref ,@(cdr leaf)))))))
+      #@(return_call ,(if full '$native-ordinary-full '$native-ordinary-apply)
+        (local.get $name) (local.get $direct) (ref.null $native-direct-entry)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+        ,@(unless full '((i32.const 1)))))))
+
 (define-runtime-function $native-direct-apply-ready
     (($name (ref $native-function)) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($d :nullable-object) ($primary i32)) (externref)
+     ($c :nullable-object) ($d :nullable-object)) (externref)
   (:locals ($direct (ref $native-direct-code)) ($proof i32))
-  #@(local.set $direct (ref.as_non_null (struct.get $native-function $direct (local.get $name))))
-  #@(local.set $proof (struct.get $native-direct-code $call-proof (local.get $direct)))
-  #@(if (i32.and (i32.ne (local.get $proof) (i32.const 0))
-        (i32.and (i32.eqz (global.get $debug-evaluating))
-          (i32.eqz (ref.test (ref $native-debug-function) (local.get $name)))))
-    (then
-      (if ,(wat-fragment (native-call-proof-wat))
-        (then
-          ;; The audited worker cannot observe or change dynamic roots, poll,
-          ;; trap or signal, and its final RETURN1 normalizes exactly one value.
-          (return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
-              (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
-              (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))
-              (call $native-narrow-entry (local.get $name) (local.get $direct)))))))
-  #@(return_call $native-ordinary-apply (local.get $name) (local.get $direct)
-    (ref.null $native-direct-entry) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
-    (local.get $primary)))
+  (native-direct-ready-wat nil))
 
-(defun native-framed-worker-wat (invoke &optional internal-result)
-  (runtime-wat-sequence
-  ;; Admit the result before releasing the frame and dynamic cleanup owner.
-  #@(drop ,(wat-apply-frame #@(call $native-checked-value ,(wat-fragment invoke))))
-  ;; Clear only after successful scope/frame restoration and transfer handling.
-  ;; Full consumers retain the complete group until their own capture boundary.
-  (if internal-result #@(local.get $result)
-      (runtime-wat-sequence
-        #@(if (local.get $primary) (then (call $clear-values)))
-        #@(extern.convert_any (local.get $result))))))
+(define-runtime-function $native-direct-full
+    (($name (ref $native-function)) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object)) (:nullable-object)
+  (:locals ($direct (ref $native-direct-code)) ($proof i32))
+  (native-direct-ready-wat t))
 
 (defun native-packet-slots-wat (width)
   (loop for index below width collect
@@ -5159,27 +5177,35 @@
         (local.get $usage) (ref.as_non_null (local.get $entry)))))
     t))
 
-(define-runtime-function $native-ordinary-apply
+(defmacro define-native-workers (external full paired parameters invoke)
+  (let ((locals '(:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+                          ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))))
+    `(progn
+       (define-runtime-function ,external (,@parameters ($flags i32)) (externref)
+         ,locals (native-framed-worker-wat ,invoke))
+       (define-runtime-function ,full ,parameters (:nullable-object)
+         ,locals (native-framed-worker-wat ,invoke t))
+       (define-runtime-function ,paired (,@parameters ($outer :nullable-object) ($flags i32)) (externref)
+         (,@locals ($inner-slot i32) ($inner-frame :nullable-object))
+         (native-framed-worker-wat ,invoke nil '$outer)))))
+
+(define-native-workers $native-ordinary-apply $native-ordinary-full $native-ordinary-spread
     (($name (ref $native-function)) ($direct (ref $native-direct-code)) ($entry (ref null $native-direct-entry))
-     ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object) ($primary i32)) (externref)
-  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
-           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  (native-framed-worker-wat #@(call_ref $native-direct-entry (extern.convert_any (local.get $name))
+     ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
+  #@(call_ref $native-direct-entry (extern.convert_any (local.get $name))
     (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
     (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))
     (block $selected (result (ref $native-direct-entry))
       (br_on_non_null $selected (local.get $entry))
-      (call $native-narrow-entry (local.get $name) (local.get $direct))))))
+      (call $native-narrow-entry (local.get $name) (local.get $direct)))))
 
-(define-runtime-function $native-scalar-apply-ready
+(define-native-workers $native-scalar-apply-ready $native-scalar-full $native-scalar-spread
     (($name (ref $native-scalar-function)) ($count i32) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($d :nullable-object) ($e :nullable-object) ($primary i32)) (externref)
-  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
-           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  (native-framed-worker-wat #@(call_ref $native-scalar-entry (extern.convert_any (local.get $name))
+     ($c :nullable-object) ($d :nullable-object) ($e :nullable-object))
+  #@(call_ref $native-scalar-entry (extern.convert_any (local.get $name))
     (local.get $count) (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
     (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (extern.convert_any (local.get $e))
-    (struct.get $native-scalar-function $worker (local.get $name)))))
+    (struct.get $native-scalar-function $worker (local.get $name))))
 
 (define-runtime-function $native-set-argument-usage (($function externref) ($usage i32)) (externref)
   (:export-raw "native-set-argument-usage")
@@ -5386,8 +5412,7 @@
                        (return_call ,(if ready '$native-direct-apply-ready '$native-direct-apply) ,native-fn
                          ,@(loop for index below 4 collect (if (< index arity)
                            (if arguments (nth index arguments)
-                             (native-object (list 'local.get (nth index names)))) '(ref.null eq)))
-                         (i32.const 1)))))))
+                             (native-object (list 'local.get (nth index names)))) '(ref.null eq)))))))))
     (if checked direct
       (wat-fragment #@(if (ref.test (ref $native-function) ,fn)
         (then (if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) ,fn)) (f64.const ,(+ arity 2)))
@@ -5424,8 +5449,7 @@
       (br_if $symbol-miss (ref.is_null (local.get $direct-result)))
       (return_call $native-direct-apply-ready
         (ref.cast (ref $native-function) (local.get $direct-result))
-        ,@(loop for index below 4 collect (if (< index arity) (nth index arguments) '(ref.null eq)))
-        (i32.const 1))))))
+        ,@(loop for index below 4 collect (if (< index arity) (nth index arguments) '(ref.null eq))))))))
 
 (defun native-generic-fast-call-wat (arity &optional ready
                                     (function-object '(call $native-checked-designator (local.get $function)))
@@ -5763,7 +5787,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
      ($c :nullable-object) ($d :nullable-object) ($count i32) ($generic-probe i32)) (:nullable-object)
   (:locals ($body (ref $native-function)) ($args :nullable-object)
            ($result :nullable-object) ($id i32) ($hit i32))
-  #@(block $called
+  #@(block (result (ref null eq))
     (block $known-generic
       ;; The fixed call adapter already identified the actual generic.
       (if (i32.eq (local.get $generic-probe) (i32.const 3))
@@ -5780,18 +5804,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (then
             (if (i32.and (ref.is_null (struct.get $native-function $direct (local.get $body)))
                   (call $native-scalar-owner-p (ref.cast (ref $native-scalar-function) (local.get $body))))
-              (then (return (ref.cast (ref null eq) (any.convert_extern
-                (call $native-scalar-apply-ready (ref.cast (ref $native-scalar-function) (local.get $body))
+              (then (return_call $native-scalar-full (ref.cast (ref $native-scalar-function) (local.get $body))
                   (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
-                  (ref.null eq) (i32.const 0)))))))))
+                  (ref.null eq))))))
         (br_if $direct-miss (ref.test (ref $native-debug-function) (local.get $body)))
         (br_if $direct-miss (f64.ne (struct.get $obj $f (local.get $body))
           (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
         (br_if $direct-miss (ref.is_null (struct.get $native-function $direct (local.get $body))))
-        (local.set $result (ref.cast (ref null eq) (any.convert_extern
-          (call $native-direct-apply-ready (local.get $body)
-            (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0)))))
-        (br $called))
+        (return_call $native-direct-full (local.get $body)
+          (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
       (local.set $id (call $native-builtin-id (local.get $name))))
     (block $generic-miss
       ;; 0 needs validation, 1 can retry with a materialized operand, 2
@@ -5799,12 +5820,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br_if $generic-miss (i32.eq (local.get $generic-probe) (i32.const 2)))
       (br_if $generic-miss (global.get $debug-evaluating))
       (br_if $generic-miss (i32.ne (local.get $id) (i32.const 2147483644)))
-      (call $generic-recent-call-ready (local.get $name) (local.get $count)
-        (local.get $a) (local.get $b) (local.get $c) (local.get $d)
-        (i32.ne (local.get $generic-probe) (i32.const 1)))
-      (local.set $hit) (local.set $result)
-      (br_if $generic-miss (i32.eqz (local.get $hit)))
-      (br $called))
+      ,(generic-recent-transfer-wat '$name :validate '(i32.ne (local.get $generic-probe) (i32.const 1))))
     ,(short-primitive-call-wat '(local.get $name) '(local.get $count)
        '((local.get $a) (local.get $b) (local.get $c) (local.get $d)) :full :ready t)
     ,(native-bit-predicates-wat '(local.get $id) '(local.get $a) '(local.get $b)
@@ -5821,10 +5837,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
     ;; Debugger calls keep ordinary entry handling. Other callers already
     ;; own the checkpoint.
-    (local.set $result (if (result (ref null eq)) (global.get $debug-evaluating)
-      (then (call $apply (local.get $name) (local.get $args)))
-      (else (call $apply0-ready (local.get $name) (local.get $args))))))
-  #@(local.get $result))
+    (if (global.get $debug-evaluating)
+      (then (return_call $apply (local.get $name) (local.get $args))))
+    (return_call $apply0-ready (local.get $name) (local.get $args))))
 
 (defun native-fixed-call-wat (captured)
   ;; Validate every raw operand, including padding, independently of proofs.
@@ -5892,8 +5907,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (native-direct-call-wat 0)
   (native-generic-fast-call-wat 0)
   (native-fixed-vector-call-wat 0)
-  #@(extern.convert_any (call $native-primary-apply
-    ,(native-object '(local.get $function)) (ref.null eq))))
+  #@(return_call $native-primary-apply-external
+    ,(native-object '(local.get $function)) (ref.null eq)))
 
 (define-runtime-function $native-call-values1-ready
     (($function externref) ($value externref)) (:nullable-object)
@@ -5918,36 +5933,29 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $function-object (call $native-checked-designator (local.get $function)))
   #@(local.set $a (call $native-checked-value (local.get $value)))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  #@(block $called
+  #@(block (result (ref null eq))
     (if (ref.test (ref $native-function) (local.get $function-object))
       (then
         (local.set $native-function (ref.cast (ref $native-function) (local.get $function-object)))
         (if (f64.eq (struct.get $obj $f (local.get $native-function)) (f64.const 3))
           (then
             (if (ref.is_null (struct.get $native-function $direct (local.get $native-function)))
-              (then (local.set $result (call $apply (local.get $function-object)
+              (then (return_call $apply (local.get $function-object)
                 (array.new_fixed $objects 1 (local.get $a)))))
-              (else (local.set $result (ref.cast (ref null eq) (any.convert_extern
-                (call $native-direct-apply-ready (local.get $native-function)
-                  (local.get $a) (ref.null eq) (ref.null eq) (ref.null eq) (i32.const 0)))))))
-            (br $called)))))
+            (return_call $native-direct-full (local.get $native-function)
+              (local.get $a) (ref.null eq) (ref.null eq) (ref.null eq))))))
     (local.set $id (call $native-builtin-id (local.get $function-object)))
     (if (i32.eq (local.get $id) (i32.const 2147483644))
       (then
         ;; The checked selector owns the live generic metadata and can
         ;; admit positive EQL hits on this full-value path.
-        (call $generic-recent-call-ready (local.get $function-object) (i32.const 1)
-          (local.get $a) (ref.null eq) (ref.null eq) (ref.null eq) (i32.const 0))
-        (local.set $hit) (local.set $result)
-        (if (local.get $hit) (then (br $called)))))
+        ,(generic-recent-transfer-wat '$function-object :unary t)))
     ,(fixed-character-call-wat 1 :full)
     ,(short-primitive-call-wat '(local.get $function-object) '(i32.const 1) '((local.get $a)) :full)
 
     ,(fixed-structure-call-wat '(local.get $function-object) '(i32.const 1) 1)
     ,(fixed-symbol-predicate-wat '$function-object 1 :full)
-    (local.set $result (call $apply (local.get $function-object)
-      ,(native-fixed-fallback-arguments-wat 1))))
-  #@(local.get $result))
+    (return_call $apply (local.get $function-object) ,(native-fixed-fallback-arguments-wat 1))))
 
 (defun native-capture-result-wat (capture &optional check-components check-primary-and-count)
   (runtime-wat-sequence
@@ -6035,8 +6043,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (defun native-unary-apply-ready-wat ()
   (runtime-wat-sequence
     (native-direct-call-wat 1 t '(local.get $function-object) '((local.get $a)) '(local.get $native-function) t)
-    #@(return (extern.convert_any (call $native-primary-apply
-      (local.get $function-object) (array.new_fixed $objects 1 (local.get $a)))))))
+    #@(return_call $native-primary-apply-external
+      (local.get $function-object) (array.new_fixed $objects 1 (local.get $a)))))
 
 (define-runtime-function $native-literal-call1-int64
     (($owner externref) ($index i32) ($bits i64)) (externref)
@@ -6612,8 +6620,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i32.eqz))
     (call $clear-values)
     (return (extern.convert_any)))
-  #@(extern.convert_any (call $native-primary-apply (local.get $name)
-    (call $cons (local.get $a) (ref.null eq)))))
+  #@(return_call $native-primary-apply-external (local.get $name)
+    (call $cons (local.get $a) (ref.null eq))))
 
 (define-runtime-function $native-call1-ordinary (($function externref) ($value externref)) (externref)
   (:locals ($a :nullable-object) ($function-object :nullable-object)
@@ -6769,8 +6777,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (fixed-symbol-predicate-wat '$function-object 1 :external)
 
   (native-symbol-fixed-call-wat 1 '(local.get $function-object))
-  #@(extern.convert_any (call $native-primary-apply (local.get $function-object)
-    ,(native-fixed-fallback-arguments-wat 1))))
+  #@(return_call $native-primary-apply-external (local.get $function-object)
+    ,(native-fixed-fallback-arguments-wat 1)))
 
 ;; A canonical builtin and two actual i31 values prove these operations exact.
 ;; Signed i31 addition fits i32; INT retains promotion beyond the i31 range.
@@ -6952,8 +6960,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $native-function) (local.get $function-object))
     (then (if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) (local.get $function-object))) (f64.const 4))
       (then ,(native-direct-call-wat 2 t '(local.get $function-object) '((local.get $a) (local.get $b)) nil t)
-        (return (extern.convert_any (call $native-primary-apply
-        (local.get $function-object) (array.new_fixed $objects 2 (local.get $a) (local.get $b)))))))))
+        (return_call $native-primary-apply-external
+        (local.get $function-object) (array.new_fixed $objects 2 (local.get $a) (local.get $b)))))))
   (native-generic-fast-call-wat 2 t '(local.get $function-object) '((local.get $a) (local.get $b)))
   (wat-symbol-branch '(local.get $id) '(write-sequence write-string write-line)
     (wat-fragment
@@ -7101,8 +7109,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
   (native-fixed-integer-bits-wat 2)
   (native-symbol-fixed-call-wat 2 '(local.get $function-object))
-  #@(extern.convert_any (call $native-primary-apply (local.get $function-object)
-    ,(native-fixed-fallback-arguments-wat 2))))
+  #@(return_call $native-primary-apply-external (local.get $function-object)
+    ,(native-fixed-fallback-arguments-wat 2)))
 
 (define-runtime-function $fixed-deposit-apply
     (($function :nullable-object) ($id i32)
@@ -7317,9 +7325,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $native-function) ,(native-object '(local.get $function)))
     (then (if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) ,(native-object '(local.get $function)))) (f64.const 5))
       (then ,(native-direct-call-wat 3 t nil nil nil t)
-        (return (extern.convert_any (call $native-primary-apply
+        (return_call $native-primary-apply-external
         ,(native-object '(local.get $function)) (array.new_fixed $objects 3
-          ,(native-object '(local.get $a)) ,(native-object '(local.get $b)) ,(native-object '(local.get $c))))))))))
+          ,(native-object '(local.get $a)) ,(native-object '(local.get $b)) ,(native-object '(local.get $c))))))))
   (native-generic-fast-call-wat 3 t '(local.get $function-object)
     (mapcar (lambda (name) (native-object `(local.get ,name))) '($a $b $c)))
   (native-fixed-vector-call-wat 3)
@@ -7361,8 +7369,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
   (native-fixed-integer-bits-wat 3)
   (native-symbol-fixed-call-wat 3)
-  #@(extern.convert_any (call $native-primary-apply ,(native-object '(local.get $function))
-    ,(native-fixed-fallback-arguments-wat 3))))
+  #@(return_call $native-primary-apply-external ,(native-object '(local.get $function))
+    ,(native-fixed-fallback-arguments-wat 3)))
 
 (define-runtime-function $native-call4-dispatch
     (($function externref) ($a externref) ($b externref) ($c externref) ($d externref)) (externref)
@@ -7394,10 +7402,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.test (ref $native-function) ,(native-object '(local.get $function)))
     (then (if (f64.eq (struct.get $obj $f (ref.cast (ref $obj) ,(native-object '(local.get $function)))) (f64.const 6))
       (then ,(native-direct-call-wat 4 t nil nil nil t)
-        (return (extern.convert_any (call $native-primary-apply
+        (return_call $native-primary-apply-external
         ,(native-object '(local.get $function)) (array.new_fixed $objects 4
           ,(native-object '(local.get $a)) ,(native-object '(local.get $b))
-          ,(native-object '(local.get $c)) ,(native-object '(local.get $d))))))))))
+          ,(native-object '(local.get $c)) ,(native-object '(local.get $d))))))))
   (native-generic-fast-call-wat 4 t '(local.get $function-object)
     (mapcar (lambda (name) (native-object `(local.get ,name))) '($a $b $c $d)))
   (native-fixed-vector-call-wat 4)
@@ -7408,8 +7416,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (call $cons ,(native-object '(local.get $c)) (call $cons ,(native-object '(local.get $d)) (ref.null eq)))))))))
 
   (native-symbol-fixed-call-wat 4)
-  #@(extern.convert_any (call $native-primary-apply ,(native-object '(local.get $function))
-    ,(native-fixed-fallback-arguments-wat 4))))
+  #@(return_call $native-primary-apply-external ,(native-object '(local.get $function))
+    ,(native-fixed-fallback-arguments-wat 4)))
 
 ;; Fixed primary-value calls use exact standard identities independently of
 ;; inline expansion. The retained helpers are also suitable for NOTINLINE.
@@ -8645,13 +8653,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (then (call $thread-checkpoint)))
     #@(call $apply-mode (local.get $name) (local.get $args) (i32.const 1))))
 
-(defun native-ieee-result-wat ()
-  (runtime-wat-sequence
-    #@(if (i32.eqz (i32.and (local.get $flags) (i32.const 1)))
-      (then (local.set $result (call $value-list (local.get $result)))))
-    #@(call $clear-values)
-    #@(extern.convert_any (local.get $result))))
-
 (defun native-masked-local-slots-wat ()
   (loop for name in '($a $b $c $d) for index from 0 collect
         `(select (result (ref null eq)) (local.get ,name) (ref.null eq)
@@ -8668,24 +8669,25 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 ;; NIL padding. The caller has ruled out debugging and tested NAME's
 ;; physical type. Use only a resident owner so selection cannot call the
 ;; host. A due service leaves all checkpoints to the ordinary packet path.
-(defun native-resident-scalar-wat (count units)
+(defun native-resident-scalar-wat (count units &optional (result :external))
   (runtime-wat-sequence
     #@(local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
     #@(br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
     #@(br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
     (native-bounded-work-debit-wat `(i32.const ,units))
-    #@(ref.cast (ref null eq) (any.convert_extern
-      (call $native-scalar-apply-ready (local.get $scalar) (local.get ,count)
-        (local.get $a) (local.get $b) (local.get $c) (local.get $d) (ref.null eq) (i32.const 0))))))
+    #@(return_call ,(ecase result
+                      (:full '$native-scalar-full)
+                      (:spread '$native-scalar-spread)
+                      (:external '$native-scalar-apply-ready))
+      (local.get $scalar) (local.get ,count) (local.get $a) (local.get $b) (local.get $c)
+      (local.get $d) (ref.null eq)
+      ,@(when (eq result :spread) '((local.get $outer)))
+      ,@(unless (eq result :full) '((local.get $flags))))))
 
 ;; Primary callers know both their exact width and return demand. Keep a
 ;; single full-group path for all widths. Both enter the ordinary frame.
 (defun native-ieee-worker-wat (width)
-  (let* ((count (or width 4))
-         (invoke `(call $native-ordinary-apply (local.get $body) (local.get $code) (local.get $entry)
-                    ,@(subseq (native-masked-local-slots-wat) 0 count)
-                    ,@(make-list (- 4 count) :initial-element '(ref.null eq))
-                    (i32.const ,(if width 1 0)))))
+  (let ((count (or width 4)))
     (wat-fragment #@(block $miss
       (br_if $miss ,(if width '(i32.ne (local.get $flags) (i32.const 1)) '(local.get $flags)))
       (local.set $body (br_on_null $miss (call $callback-entry (local.get $name)
@@ -8704,9 +8706,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ;; Commit only when neither checkpoint can service work. The ordinary
       ;; frame still checks the worker result before cleanup.
       ,(native-bounded-work-debit-wat '(i32.const 2))
-      ,(if width
-           `(return_call ,@(cdr invoke))
-           `(br $ready (ref.cast (ref null eq) (any.convert_extern ,invoke))))))))
+      (return_call $native-ordinary-apply (local.get $body) (local.get $code) (local.get $entry)
+        ,@(subseq (native-masked-local-slots-wat) 0 count)
+        ,@(make-list (- 4 count) :initial-element '(ref.null eq))
+        (local.get $flags))))))
 
 ;; Check operands, then the designator, before validating FLAGS. A failed
 ;; primary probe passes the original checked locals without a partial debit.
@@ -8752,8 +8755,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
       (i32.const ,(1+ (runtime-symbol-id 'apply)))))
     ,(native-bounded-work-debit-wat '(i32.const 2))
-    (br $ready (call $native-ieee-apply-ready (local.get $name) (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))
+    (return_call $native-ieee-apply-ready (local.get $name) (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $flags)))))
 
 ;; A direct global CL:APPLY reference has no caller-owned symbol slot.
 ;; WIDTH occupies the bits above the ordinary exact IEEE result flags.
@@ -8761,7 +8764,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (($arg0 externref) ($arg1 externref) ($arg2 externref) ($arg3 externref) ($flags i32)) (externref)
   (:export-raw "native-ieee-apply")
   (:locals ($count i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
-           ($name :nullable-object) ($result :nullable-object))
+           ($name :nullable-object))
   #@(local.set $count (i32.shr_u (local.get $flags) (i32.const 2)))
   #@(local.set $flags (i32.and (local.get $flags) (i32.const 3)))
   (wat-fail-when #@(i32.or (i32.gt_u (i32.sub (local.get $count) (i32.const 2)) (i32.const 2))
@@ -8779,11 +8782,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(if (ref.is_null (local.get $name))
     (then (local.set $name (call $standard-function-code (i32.const ,(1+ (runtime-symbol-id 'apply)))))))
   #@(local.set $name (call $native-checked-designator (extern.convert_any (local.get $name))))
-  #@(local.set $result (block $ready (result (ref null eq))
-    ,(native-ieee-apply-wat)
-    (return_call $native-exact-ieee (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $name) (local.get $flags))))
-  (native-ieee-result-wat))
+  (native-ieee-apply-wat)
+  #@(return_call $native-exact-ieee (local.get $count)
+    (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $name) (local.get $flags)))
 
 (defun native-ieee-rounding-wat ()
   (assert (loop for f in '(floor ceiling truncate round ffloor fceiling ftruncate fround)
@@ -8845,7 +8846,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (block $miss
       (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
       (br_if $miss (i32.or (global.get $debug-evaluating) (i32.eq (local.get $flags) (i32.const 2))))
-      (br $ready ,(native-resident-scalar-wat '$count 2)))
+      ,(native-resident-scalar-wat '$count 2))
     ,(native-ieee-rounding-wat)
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
     ,(fixed-symbol-predicate-wat '$name 2 :ieee t)
@@ -9340,7 +9341,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-literal-slot) ($native-capture-slot)
   ($native-install) ($native-function) ($native-function-with-code) ($native-capture-count) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-cached-entries) ($native-close-scalar) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture-cell) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
   ($native-attach-scalar-root) ($native-scalar-owner) ($runtime-owner-remember) ($runtime-owner-p) ($native-scalar-owner-p) ($native-scalar-ignores-first-p)
-  ($native-scalar-apply-ready) ($native-check-scalar-inputs) ($native-scalar-ingress)
+  ($native-scalar-apply-ready) ($native-scalar-full) ($native-direct-full) ($native-ordinary-full) ($native-ordinary-spread) ($native-scalar-spread) ($native-check-scalar-inputs) ($native-scalar-ingress)
   #@(global $native-debug-descriptor (mut (ref null eq)) (ref.null eq))
   #@(global $native-debug-code (mut (ref null $obj)) (ref.null $obj))
   #@(global $native-debug-data (mut (ref null $native-bytes)) (ref.null $native-bytes))
@@ -9419,7 +9420,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-character-code-at64-inline)
   ($native-character-code-at-unboxed-inline)
   ($native-character-code-at64-unboxed-inline)
-  ($native-primary-apply) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-bit-checkpoints) ($fixed-call-checkpoints) ($native-frame-enter) ($native-frame-enter-ready) ($native-frame-leave)
+  ($native-primary-apply) ($native-primary-apply-external) ($native-builtin-id) ($native-poll) ($native-apply-checkpoints) ($native-bit-checkpoints) ($fixed-call-checkpoints) ($native-frame-enter) ($native-frame-enter-ready) ($native-frame-leave)
   ($native-file-entry) ($native-file-call-miss) ($native-same-entry)
   ($native-tail-enter) ($native-tail-direct) ($native-tail-call) ($native-generic-tail-call)
   ($native-symbol-fixed-function) ($native-fixed-apply-ready) ($native-fixed-call)
