@@ -584,7 +584,10 @@ checks every element and snapshots the arguments before the callee
 checkpoint. Up to four arguments can stay in locals when no service
 intervenes. In this interval APPLY and a selected native callee can
 share a dynamic scope snapshot and cleanup while retaining both
-backtrace entries. A pending interrupt keeps separate activations.
+backtrace entries. The shared frame authenticates a scalar worker before
+invocation. A cache miss can consult the runtime's weak identity set
+without retaining another frame. An unconfirmed worker falls back to
+the ordinary packet entry. A pending interrupt keeps separate activations.
 The shared-list route reads the live spine after that checkpoint and can
 supply indexed arguments to an ordinary boxed native entry. Where a binder
 retains a shared spine, arity, presence and positional reads observe it

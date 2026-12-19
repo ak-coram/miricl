@@ -5177,7 +5177,7 @@
         (local.get $usage) (ref.as_non_null (local.get $entry)))))
     t))
 
-(defmacro define-native-workers (external full paired parameters invoke)
+(defmacro define-native-workers (external full paired parameters invoke &key spread-check)
   (let ((locals '(:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
                           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))))
     `(progn
@@ -5187,7 +5187,7 @@
          ,locals (native-framed-worker-wat ,invoke t))
        (define-runtime-function ,paired (,@parameters ($outer :nullable-object) ($flags i32)) (externref)
          (,@locals ($inner-slot i32) ($inner-frame :nullable-object))
-         (native-framed-worker-wat ,invoke nil '$outer)))))
+         (native-framed-worker-wat ,(if spread-check `(,spread-check ,invoke) invoke) nil '$outer)))))
 
 (define-native-workers $native-ordinary-apply $native-ordinary-full $native-ordinary-spread
     (($name (ref $native-function)) ($direct (ref $native-direct-code)) ($entry (ref null $native-direct-entry))
@@ -5199,13 +5199,26 @@
       (br_on_non_null $selected (local.get $entry))
       (call $native-narrow-entry (local.get $name) (local.get $direct)))))
 
+;; Short APPLY has already checked and copied up to four operands. Authenticate
+;; inside the paired frame so even a displaced owner can use the same stack
+;; depth. An unauthenticated function gets only its ordinary packet entry,
+;; as in APPLY0-READY-MODE. Neither path owes another checkpoint or frame.
+(defun native-checked-spread-wat (invoke)
+  #@(if (result externref) (call $native-scalar-owner-p (local.get $name))
+    (then ,(wat-fragment invoke))
+    (else (call_ref $native-entry (extern.convert_any (local.get $name))
+      (extern.convert_any (call $generic-recent-small-packet (local.get $count)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+      (struct.get $native-function $entry (local.get $name))))))
+
 (define-native-workers $native-scalar-apply-ready $native-scalar-full $native-scalar-spread
     (($name (ref $native-scalar-function)) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($e :nullable-object))
   #@(call_ref $native-scalar-entry (extern.convert_any (local.get $name))
     (local.get $count) (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
     (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (extern.convert_any (local.get $e))
-    (struct.get $native-scalar-function $worker (local.get $name))))
+    (struct.get $native-scalar-function $worker (local.get $name)))
+  :spread-check native-checked-spread-wat)
 
 (define-runtime-function $native-set-argument-usage (($function externref) ($usage i32)) (externref)
   (:export-raw "native-set-argument-usage")
@@ -8667,13 +8680,14 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 ;; Exact computed calls and short APPLY have checked A..D and supplied
 ;; NIL padding. The caller has ruled out debugging and tested NAME's
-;; physical type. Use only a resident owner so selection cannot call the
-;; host. A due service leaves all checkpoints to the ordinary packet path.
-(defun native-resident-scalar-wat (count units &optional (result :external))
+;; physical type. Only the paired frame can defer authentication until
+;; both names are live. Selection itself must never call the host.
+(defun native-short-scalar-wat (count units &optional (result :external))
   (runtime-wat-sequence
     #@(local.set $scalar (ref.cast (ref $native-scalar-function) (local.get $name)))
     #@(br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
-    #@(br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
+    (if (eq result :spread) ""
+      #@(br_if $miss (i32.eqz ,(native-scalar-resident-p-wat))))
     (native-bounded-work-debit-wat `(i32.const ,units))
     #@(return_call ,(ecase result
                       (:full '$native-scalar-full)
@@ -8846,7 +8860,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (block $miss
       (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
       (br_if $miss (i32.or (global.get $debug-evaluating) (i32.eq (local.get $flags) (i32.const 2))))
-      ,(native-resident-scalar-wat '$count 2))
+      ,(native-short-scalar-wat '$count 2))
     ,(native-ieee-rounding-wat)
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
     ,(fixed-symbol-predicate-wat '$name 2 :ieee t)

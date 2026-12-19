@@ -319,7 +319,7 @@
         (if (ref.test (ref $native-scalar-function) (local.get $name))
           (then
             (br_if $miss (global.get $debug-evaluating))
-            ,(native-resident-scalar-wat '$index 1 (if paired :spread :full))))
+            ,(native-short-scalar-wat '$index 1 (if paired :spread :full))))
         (local.set $body (br_on_null $miss (call $callback-entry (local.get $name) (local.get $index))))
         ,(native-bounded-work-debit-wat '(i32.const 1))
         (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $body))))

@@ -1257,7 +1257,10 @@ private adapter's ingress. Exhausted work and unknown provenance prove nothing."
           (if (eq result :truth) "i32" "(ref null eq)"))
         (dotimes (i arity) (format out "local.get ~D~%" i))
         (dotimes (i (- (miricl-compiler::native-worker-width arity) arity)) (write-line "ref.null eq" out))
-        (format out "call ~A~%" (gethash selected-index *kernel-module-workers*))
+        ;; Only the truth adapter has work after the selected worker returns.
+        ;; Avoid retaining the entry wrapper across recursive Lisp callbacks.
+        (format out "~A ~A~%" (if (eq result :truth) "call" "return_call")
+          (gethash selected-index *kernel-module-workers*))
         (when (eq result :truth) (write-line "ref.is_null i32.eqz" out))
         (write-line ")" out)))))
 

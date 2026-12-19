@@ -874,7 +874,7 @@
   #@(local.set $output (call $map-sequence-result-cl (local.get $type) (local.get $inputs)))
   #@(if (call $try-packed-map (local.get $function) (local.get $inputs) (local.get $output))
     (then (call $clear-values) (return (local.get $output))))
-  #@(call $map-lists-native (local.get $function) (local.get $inputs)
+  #@(return_call $map-lists-native (local.get $function) (local.get $inputs)
     (select (i32.const 6) (i32.const 7) (i32.eqz (ref.is_null (local.get $type)))) (local.get $output)))
 
 (define-runtime-function $mapping-apply (($args :nullable-object) ($mode i32) ($finish i32)) (:nullable-object)
@@ -911,7 +911,7 @@
   #@(block $done (loop $validate (br_if $done (ref.is_null (local.get $scan)))
     (drop (call $proper-sequence-length (call $car (local.get $scan))))
     (local.set $scan (call $cdr (local.get $scan))) (br $validate)))
-  #@(call $map-lists-native (call $car (call $cdr (local.get $args)))
+  #@(return_call $map-lists-native (call $car (call $cdr (local.get $args)))
     (local.get $inputs) (i32.const 8) (local.get $output)))
 
 ;; KIND: MEMBER=0, ASSOC=1, RASSOC=2. MODE: item=0, IF=1, IF-NOT=2.

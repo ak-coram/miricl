@@ -3658,6 +3658,23 @@ try {
     rejectPacketOperation(() => scalar(owner, slots.length + 1, ...slots));
     assert.equal(scalar(owner, 1, ...slots), elements[0]);
     assert.equal(scalar(owner, 2, ...slots), null);
+    // Give the ordinary packet entry and scalar worker distinguishable
+    // results. After eviction, the worker requires independent confirmation.
+    const source = vm.vm['core-native-function'](rawEntries.entry, null, null, 0, null);
+    const attach = () => vm.vm['core-native-attach-scalar-root'](source, scalar);
+    const displaced = attach();
+    const spread = primary => vm.vm['native-ieee-apply'](
+      displaced, elements[0], null, null, (3 << 2) | primary);
+    assert.equal(spread(1), elements[0]);
+    for (let i = 0; i < 128; i++) attach();
+    const services = vm.vm['core-scalar-services'], authenticate = services.get(0);
+    try {
+      services.set(0, null);
+      assert.equal(spread(1), null);
+      assert.deepEqual(vm.javascript.list(spread(0), v => v), [null]);
+    } finally {services.set(0, authenticate);}
+    assert.deepEqual(vm.javascript.list(spread(0), v => v), [elements[0]]);
+    assert.equal(spread(1), elements[0]);
     // Both computed calls and runtime callbacks must observe an attachment
     // changed at application entry, even on a warm scalar worker.
     const computed = () => vm.vm['native-ieee1'](owner, elements[0], 1);

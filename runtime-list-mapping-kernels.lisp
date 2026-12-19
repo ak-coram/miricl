@@ -91,15 +91,6 @@
           finish)
          (if collect result first)))))
 
-(defun map-unary-list (function first limit mode)
-  ;; Modes 0..3 select element/tail arguments and fresh-list/effect results.
-  ;; The caller resolves the callback and validates the whole spine first.
-  (declare (type (integer 0 #x1ffffffe) limit)
-           (type (integer 0 3) mode)
-           (optimize (safety 0) (debug 0))
-           (inline = >= consp car cdr cons rplacd eq 1-))
-  (map-fixed-list-body))
-
 (defun mapped-list-limit (list limit)
   (declare (type (integer 0 #x1ffffffe) limit)
            (optimize (safety 0) (debug 0))
@@ -110,11 +101,14 @@
                        :expected-type (cons 'satisfies (cons 'list-length nil)))))))
 
 (defun map-unary-list-entry (function first mode)
+  ;; Validate the spine in the loop's own activation. A separate caller
+  ;; would stay live for every level of a recursively mapping callback.
   (declare (type (integer 0 3) mode)
            (optimize (safety 0) (debug 0))
-           (inline mapped-list-limit)
-           (notinline map-unary-list))
-  (values (map-unary-list function first (mapped-list-limit first #x1ffffffe) mode)))
+           (inline mapped-list-limit = >= consp car cdr cons rplacd eq 1-))
+  (let ((limit (mapped-list-limit first #x1ffffffe)))
+    (declare (type (integer 0 #x1ffffffe) limit))
+    (map-fixed-list-body)))
 
 (defun map-two-list-values (function first second limit mode)
   (declare (type (integer 0 #x1ffffffe) limit)
@@ -290,21 +284,21 @@
            (optimize (safety 0) (debug 0))
            (inline callable-value consp car cdr null < checked-path-car mapped-list-limit)
            (notinline map-two-list-values map-variable-inputs))
-  (values
-   (block done
-     (let ((function (callable-value function)))
-       (when (and (< mode 4) (consp inputs))
-         (let ((rest (cdr (the cons inputs))))
-           (when (and (consp rest) (null (cdr (the cons rest))))
-             (let* ((first (car (the cons inputs)))
-                    (limit (mapped-list-limit first #x1ffffffe))
-                    ;; Length validation may service an interrupt. Read
-                    ;; the second slot from the current argument spine.
-                    (second (checked-path-car (cdr (the cons inputs))))
-                    (limit (mapped-list-limit second limit)))
-               (return-from done
-                 (map-two-list-values function first second limit mode))))))
-       (map-variable-inputs function inputs mode output)))))
+  ;; Both loop workers already return exactly one value. Leave their calls
+  ;; in tail position even when the callback itself returns multiple values.
+  (let ((function (callable-value function)))
+    (when (and (< mode 4) (consp inputs))
+      (let ((rest (cdr (the cons inputs))))
+        (when (and (consp rest) (null (cdr (the cons rest))))
+          (let* ((first (car (the cons inputs)))
+                 (limit (mapped-list-limit first #x1ffffffe))
+                 ;; Length validation may service an interrupt. Read
+                 ;; the second slot from the current argument spine.
+                 (second (checked-path-car (cdr (the cons inputs))))
+                 (limit (mapped-list-limit second limit)))
+            (return-from map-list-values
+              (map-two-list-values function first second limit mode))))))
+    (map-variable-inputs function inputs mode output)))
 
 (defun map-sequence-result-value (type inputs)
   "Validate MAP inputs and allocate its result before invoking callbacks."
