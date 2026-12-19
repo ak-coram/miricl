@@ -74,6 +74,47 @@ terminal running =miricl --dev-server= and enter these forms.
 Return to the browser. C3 is still selected in History. Hover over the
 two branches to see “At A2” and “At C3”.
 
+* Edit a React component
+
+Try this in the same terminal to dim the grid while keeping the stones
+and coordinates at full brightness.
+
+#+begin_src lisp
+(defmethod react:render :around ((view gocl::board-grid))
+  (react:el "g" ("opacity" 0.4) (call-next-method)))
+
+(gocl:redraw)
+#+end_src
+
+Change the opacity and evaluate both forms again. The same component
+instances stay mounted and the current position and variations survive.
+Redefining the method alone takes effect the next time React renders
+that component. An explicit =gocl:redraw= also refreshes pure components
+whose ordinary props haven't changed.
+
+[[file:react.lisp][The React bridge]] maps each subclass of =react:component= or
+=react:pure-component= to a stable JavaScript class. Each React instance
+gets its own Lisp object. Define =react:render= on that class and use
+=react:el= with a quoted class name or an HTML or SVG tag string.
+Property names keep their JavaScript spelling. =react:prop= converts a
+property to Lisp, so JavaScript numbers arrive as double floats.
+=react:props= and =react:state= return the wrapped JavaScript objects.
+Use =react:set-state= for React state and ordinary slots for local data
+such as the board's tab stop.
+
+In React Developer Tools, select a =BOARD-INTERSECTION= in the Components
+tab and play on that point. Watch =stone= and =lastMove= change in its
+props. The State panel shows values set through React. Inspect Lisp slots
+and the notebook in the REPL, for example with =(inspect gocl::*book*)=.
+
+[[file:app.lisp][The history view]] uses =react:component-did-mount= and
+=react:component-did-update= to reveal the selected move after React
+updates the DOM. The update method receives the previous props, previous
+state and snapshot after the view argument. =react:component-will-unmount=
+handles cleanup. The grid, coordinates, star points and individual
+intersections use =react:pure-component= so ordinary moves can skip
+unchanged parts of the board.
+
 * Test and deploy from the checkout
 
 Run =just test-gocl= or build with =just build-gocl=. Open

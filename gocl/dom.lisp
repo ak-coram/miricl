@@ -1,14 +1,8 @@
 (in-package #:gocl)
 
-(js:define-module "react")
 (js:define-module "react-dom/client" :package :react-dom)
 
-;; Keep React's exact property spellings. Evaluate the tag, each property
-;; value and each child once, from left to right, for HTML, SVG and classes.
-(defmacro el (type attributes &body children)
-  (unless (evenp (length attributes)) (error "Expected property/value pairs."))
-  `(react:create-element ,type ,(if attributes `(js:object ,@attributes) 'js:+null+)
-                         ,@children))
+(import 'react:el)
 
 ;; Dynamic children are passed as one array. Each element supplies a key.
 (defmacro elements ((index count) &body body)

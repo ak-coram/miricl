@@ -670,7 +670,8 @@ and option preserves callback identity for removing listeners.
 =js:subclass= takes a base constructor and pairs of method names and
 Lisp functions. Methods always receive the instance first. An optional
 ="constructor"= runs after the base constructor with the same arguments.
-See the [[file:gocl/app.lisp][React component in gocl]].
+See how [[file:gocl/react.lisp][gocl connects React classes to CLOS]] and
+[[file:gocl/app.lisp][defines components with lifecycle methods]].
 
 *** Start and await JavaScript work
 

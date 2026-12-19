@@ -246,6 +246,28 @@ function setOffline(page, offline) {
     {offline, latency: 0, downloadThroughput: 0, uploadThroughput: 0});
 }
 
+async function checkComponents(page, host) {
+  await act(page, {action: 'size', arg: 19, expect: {size: 19, id: 0}});
+  await act(page, fork[0]);
+  await page.evaluate('globalThis.intersectionEvents = []');
+  const events = () => page.evaluate('intersectionEvents.splice(0)');
+  host.child.stdin.write(await fs.readFile('tests/gocl-components.lisp', 'utf8') + '\n');
+  await page.wait('!!document.querySelector("svg [data-edited] .grid")', 30000);
+  await expectPosition(page, fork[0].expect);
+  const redraw = await events();
+  assert.equal(new Set(redraw.filter(([e]) => e === 'update').map(([, p]) => p)).size, 361);
+  assert.ok(redraw.every(([e]) => e === 'render' || e === 'update'), 'Redraw kept existing peers');
+
+  await act(page, fork[1]);
+  const move = await events();
+  for (const phase of ['render', 'update'])
+    assert.deepEqual([...new Set(move.filter(([e]) => e === phase).map(([, p]) => p))].sort(), [0, 1]);
+  await act(page, {action: 'size', arg: 13, expect: {size: 13, id: 0}});
+  const resize = await events();
+  assert.equal(resize.filter(([e]) => e === 'unmount').length, 361);
+  assert.equal(resize.filter(([e]) => e === 'mount').length, 169);
+}
+
 async function development(browser) {
   const launcher = path.join('build/launchers', clojure ? 'miriclj' : 'miricl');
   const host = await startHost('launcher', launcher, 'dev-server', app);
@@ -267,6 +289,7 @@ async function development(browser) {
         if (step.action === 'size') break;
         await act(page, step);
       }
+      if (!clojure) await checkComponents(page, host);
       // A failure after connecting must close the bridge and show the error.
       const source = clojure ? 'app.clj' : 'dev.lisp';
       await page.command('Network.setBlockedURLs', {urls: ['*/' + source]});
