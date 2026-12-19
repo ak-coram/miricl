@@ -35,7 +35,7 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
   }
   const turn = () => new Promise(resolve => setTimeout(resolve, 0));
   const pending = [], errors = [];
-  let reads = 0, forbidden = 0, listener, frame;
+  let reads = 0, forbidden = 0, enumerations = 0, listener, frame;
   if (!ForeignPromise && globalThis.document) {
     frame = document.body.appendChild(document.createElement('iframe'));
     ForeignPromise = frame.contentWindow.Promise;
@@ -48,6 +48,9 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
   const {proxy, revoke} = Proxy.revocable({}, {});
   revoke();
   const probe = {
+    printOnce: new Proxy({observed: true}, {
+      ownKeys(target) { ++enumerations; return Reflect.ownKeys(target); }
+    }),
     identity, symbol: Symbol('key'), poison: new Proxy({}, {get: poison, getPrototypeOf: poison}),
     revoked: proxy, receiver() { return this; },
     inspection() {
@@ -179,7 +182,10 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
     require(vm.evaluate('(check-cannot-await)').output === 'T\n', 'synchronous context');
     await check('check-scalar-interop');
     await check('check-method-interop');
+    enumerations = 0;
     await check('check-js-printing');
+    require(enumerations === (globalThis.process?.versions?.node ? 0 : 1),
+      'Unexpected proxy enumeration count during pretty printing: ' + enumerations);
     await check('check-js-inspect');
     reads = 0;
     await check('check-promises');

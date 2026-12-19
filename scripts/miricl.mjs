@@ -522,6 +522,7 @@ class JavaScriptHost {
   #readString = stringReader();
   #inspection = javascriptInspection(isProxy, error => isTransfer(error, this.vm['native-transfer']));
   #printers = new WeakMap();
+  #prettyDocuments = new WeakMap();
   #inspectors = new Map();
 
   get depth() { return this.vm['javascript-depth'].value; }
@@ -1039,7 +1040,7 @@ class JavaScriptHost {
       count == null ? null : this.makeInteger(BigInt(count))]);
   }
 
-  prettyText(value, settings) {
+  prettyText(value, settings, startColumn) {
     // Read exactly the fixed option record supplied by JS::%PRETTY-PRINT.
     // A malformed or circular record cannot start an unbounded traversal.
     const take = () => {
@@ -1060,7 +1061,17 @@ class JavaScriptHost {
         typeof options.full !== 'boolean' || typeof options.clj !== 'boolean' ||
         typeof options.hidden !== 'boolean' || typeof options.prototype !== 'boolean')
       throw new TypeError('Invalid JavaScript printing options.');
-    const chunks = this.#inspection.pretty(value, options);
+    // A logical block holds the flat Lisp string until it chooses a column.
+    // Its lifetime also bounds the saved layout, including on nonlocal exits.
+    if (startColumn === null) {
+      const {flat, render} = this.#inspection.pretty(value, options, null);
+      const text = this.makeText(flat);
+      this.#prettyDocuments.set(text, render);
+      return text;
+    }
+    const column = this.toJS(startColumn);
+    if (!Number.isSafeInteger(column)) throw new RangeError('Invalid JavaScript printing column.');
+    const chunks = this.#inspection.pretty(value, options, Math.max(0, column));
     if (!options.full) return this.makeText([...chunks].join(''));
     // Only the guest request holds the cursor alive. UNWIND-PROTECT
     // releases it immediately, even when a write aborts or reenters Lisp.
@@ -1182,7 +1193,7 @@ class JavaScriptHost {
       case 45: return this.wrap(this.box(a, b));
       case 46: return this.unbox(a, b);
       case 49: return this.makeText(this.#inspection.summary(this.unwrap(a), b !== null));
-      case 50: return this.prettyText(this.unwrap(a), b);
+      case 50: return this.prettyText(this.unwrap(a), b, c);
       case 51: return this.complete(this.unwrap(a), b, c);
       case 52: {
         const chunk = this.#printers.get(a).next();
@@ -1213,6 +1224,12 @@ class JavaScriptHost {
         this.#inspectors.delete(a);
         controller?.abort();
         return null;
+      }
+      case 58: {
+        const column = this.toJS(b), prefix = this.toJS(c);
+        if (!Number.isSafeInteger(column) || !Number.isSafeInteger(prefix) || prefix < 0)
+          throw new RangeError('Invalid JavaScript printing column or prefix.');
+        return this.makeText(this.#prettyDocuments.get(a)(Math.max(0, column), prefix));
       }
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }

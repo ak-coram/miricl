@@ -13,6 +13,33 @@ function render(value, options, adapter = node) {
   return parts.join('');
 }
 
+const cycle = {first: 1, second: 2};
+cycle.self = cycle;
+// Width counts Lisp characters, even though string truncation uses UTF-16.
+const unicode = '#js ["😀" 2]';
+assert.equal(render(['😀', 2], {clj: true, width: [...unicode].length}), unicode);
+assert.equal(render(cycle, {width: 32}), `#<JS:VALUE
+  #1=(Object
+       "first" 1
+       "second" 2
+       "self" #1#)>`);
+assert.equal(render([cycle, cycle], {clj: true, width: 32}), `#js [#2=#js {"first" 1
+             "second" 2
+             "self" #2#}
+     #2#]`);
+const typed = new Uint8Array([100, 200, 255, 128, 150]);
+assert.equal(render(typed, {clj: true, width: 34}), `#js/Uint8Array [100
+                200
+                255
+                128
+                150]`);
+assert.equal(render(typed, {clj: true, width: 16}), `#js/Uint8Array [
+        100
+        200
+        255
+        128
+        150]`);
+
 let reads = 0;
 function forbidden() { reads++; throw new Error('unexpected user operation'); }
 const object = Object.create({get constructor() { return forbidden(); }});

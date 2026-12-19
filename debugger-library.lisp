@@ -186,7 +186,10 @@
 (defun %text (object &optional display)
   (handler-case
       (let ((*print-circle* t) (*print-level* 4) (*print-length* 12)
-            (*print-pretty* t) (*print-right-margin* 76) (*print-readably* nil))
+            (*print-pretty* t) (*print-right-margin* 76) (*print-readably* nil)
+            (*print-pprint-dispatch* (copy-pprint-dispatch)))
+        ;; Paused locals are summaries. Only inspect a JS graph on request.
+        (set-pprint-dispatch 'miricl-js:value nil)
         (if display (princ-to-string object) (prin1-to-string object)))
     (error () "#<unprintable>")))
 

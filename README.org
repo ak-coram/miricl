@@ -583,12 +583,22 @@ a debugger's locals. Use =describe= for one level and =inspect= to browse
 live children. In the browser debugger, click a local to open the same
 inspector. Quitting the inspector returns you to the paused frame.
 
-=js:pp= and =js:pretty-print= write a trailing newline and return zero
-values. Use =:stream= to redirect output from =*standard-output*=.
+=pprint= and =write= with =:pretty t= expand JavaScript values inline,
+including those inside Lisp lists and vectors. The initial pretty-print
+dispatch table has a =js:value= entry. Replace or remove it with
+=set-pprint-dispatch= on a copy of the table to customize this behavior.
+
+=js:pp= and =js:pretty-print= use the same formatter with additional
+options. They write a trailing newline and return zero values. Use
+=:stream= to redirect output from =*standard-output*=.
 
 #+begin_src lisp
 (list (js:to-js "hello") (js:array 1 2 3))
 ;; => (#<JS:VALUE String(5)> #<JS:VALUE Array(3)>)
+(let ((*print-right-margin* 30))
+  (pprint (list :items (js:array "red" "blue") :end)))
+;; (:ITEMS #<JS:VALUE
+;;           (Array "red" "blue")> :END)
 (js:pp (js:array "Saras del Fen" "Çuç di Mont") :start 1)
 ;; #<JS:VALUE (Array ... "Çuç di Mont")>
 #+end_src
@@ -606,9 +616,12 @@ values. Use =:stream= to redirect output from =*standard-output*=.
 
 Use nonnegative integers up to 9007199254740991, with a positive width.
 Omitted level, length and width use non-nil bindings of =*print-level*=,
-=*print-length*= and =*print-right-margin*=. Normal output also bounds
-total work and text. =:full t= bypasses those budgets and inherited depth
-and length limits. Explicit limits still apply in either keyword order.
+=*print-length*= and =*print-right-margin*=. Inline printing counts the
+enclosing Lisp objects toward the level limit. Each JavaScript graph
+tracks its own references even when =*print-circle*= is nil.
+Normal output also bounds total work and text. =:full t= bypasses those
+budgets and inherited depth and length limits. Explicit limits still
+apply in either keyword order.
 The printer marks omissions with =...=, shows the original length after
 a shortened string and escapes lone surrogates. Labels such as ~#1=~ and
 ~#1#~ show sharing and cycles. This diagnostic text cannot recreate JS

@@ -131,6 +131,7 @@
 (setf *clos-primitives* (append *clos-primitives* '(%%standard-class-precedence-list)))
 (setf *clos-primitives* (append *clos-primitives* '(%%argument-box %%pattern-arguments)))
 (setf *clos-primitives* (append *clos-primitives* *loop-primitives* '(%%loopback)))
+(setf *clos-primitives* (append *clos-primitives* '(%%javascript-pretty)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 

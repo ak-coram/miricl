@@ -270,7 +270,10 @@ export function javascriptInspection(isProxy, isTransfer) {
       const {name, kind} = info;
       const sequence = kind === indexed || kind === 'set' || kind === 'bytes';
       const tag = name === 'Object' || name === 'Array' ? '#js ' : '#js/' + name + ' ';
-      const group = {open: true, text: clj ? tag + (sequence ? '[' : '{') : '(' + name};
+      // Align #js entries just inside the delimiter and Lisp entries two
+      // columns past the opening parenthesis. Layout adds any reference label.
+      const group = {indent: clj ? columns(tag) + 1 : 2,
+        text: clj ? tag + (sequence ? '[' : '{') : '(' + name};
       // The opener itself can complete the next block of streaming output.
       if (depth < level && !info.opaque) {
         group.id = ++serial;
@@ -316,7 +319,7 @@ export function javascriptInspection(isProxy, isTransfer) {
       }
       yield {close: group, text: clj ? sequence ? ']' : '}' : ')'};
     }
-    const wrapper = {open: true, text: '#<JS:VALUE'};
+    const wrapper = {indent: 2, text: '#<JS:VALUE'};
     if (!clj) { yield wrapper; yield {soft: wrapper, text: ' '}; }
     const stack = [visit(root, 0)];
     while (stack.length) {
@@ -328,42 +331,90 @@ export function javascriptInspection(isProxy, isTransfer) {
     if (!clj) yield {close: wrapper, text: '>'};
   }
 
-  function pretty(value, options) {
+  function pretty(value, options, column = 0) {
     const {full, hidden, width} = options;
     const budget = {full, hidden, rows: full ? Infinity : 1024, chars: full ? Infinity : 32768,
       scan: full ? Infinity : 8192, keys: full ? Infinity : 8192};
-    return layout(walk(value, options, budget), budget, width);
+    const blocks = measure(walk(value, options, budget), budget);
+    if (column === null) {
+      if (full) throw new RangeError('Streaming output needs a starting column.');
+      return deferred(blocks.next().value, width);
+    }
+    return layout(blocks, width, column);
   }
   return {summary, page, pretty};
+}
+
+const chunk = 8192;
+// Lisp streams count Unicode scalars. String limits and chunk boundaries
+// still use UTF-16 offsets. All literal text has already been escaped.
+function columns(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; count++) i += text.codePointAt(i) > 0xffff ? 2 : 1;
+  return count;
 }
 
 // Measure a bounded block of tokens, then lay it out. Groups wider than
 // the block break across lines. Label every object emitted before the last
 // block because a future chunk may refer back to it. Short output needs
 // labels only for actual references. No second walk over live JS objects.
-function* layout(tokens, budget, width) {
-  const block = [], chunk = 8192;
-  let length = 0, column = 0;
-  function* flush(final) {
+function* measure(tokens, budget) {
+  let block = [], length = 0;
+  function finish(final) {
     let at = 0;
     for (const token of block) {
-      if (token.open) {
+      if (token.indent) {
         token.at = at;
-        if (token.id && (!final || token.shared)) token.text = '#' + token.id + '=' + token.text;
+        if (token.id && (!final || token.shared)) {
+          const label = '#' + token.id + '=';
+          token.indent += label.length;
+          token.text = label + token.text;
+        }
       }
-      at += token.text.length;
+      token.columns = columns(token.text);
+      at += token.columns;
       if (token.close) token.close.width = at - token.close.at;
     }
+    return block;
+  }
+  for (const part of tokens) {
+    const token = typeof part === 'string' ? {text: part} : part;
+    block.push(token);
+    length += token.text.length;
+    budget.chars -= token.text.length + (token.soft ? 33 : token.indent ? 8 : 0);
+    if (budget.full && length >= chunk) {
+      yield finish(false);
+      block = [];
+      length = 0;
+    }
+  }
+  yield finish(true);
+}
+
+// A surrounding Lisp logical block can move this fragment after measuring
+// it. Retain only the bounded tokens, never the iterator over live objects.
+function deferred(block, width) {
+  return {flat: block.map(token => token.text).join(''),
+    render: (column, prefix) => [...layout([block], width, column, prefix)].join('')};
+}
+
+function* layout(blocks, width, column, prefix = 0) {
+  for (const block of blocks) {
     let output = '';
     for (const token of block) {
-      if (token.open && !(token.width <= width - column))
-        token.newline = '\n' + ' '.repeat(Math.min(column + 2, 32, Math.floor(width / 2)));
-      if (token.text && token.soft?.newline) {
-        output += token.soft.newline;
-        column = token.soft.newline.length - 1;
+      if (token.indent) {
+        // The Lisp renderer supplies any per-line prefix itself.
+        token.target = token.width <= width - column ? undefined :
+          Math.max(prefix, Math.min(column + token.indent, 32, Math.floor(width / 2)));
+      }
+      // If indentation was capped, move the first #js entry down too.
+      const target = token.soft?.target;
+      if (target !== undefined && (token.text || column > target)) {
+        output += '\n' + ' '.repeat(target - prefix);
+        column = target;
       } else {
         output += token.text;
-        column += token.text.length;
+        column += token.columns;
       }
       while (output.length >= chunk) {
         const end = boundary(output, chunk);
@@ -372,14 +423,5 @@ function* layout(tokens, budget, width) {
       }
     }
     if (output) yield output;
-    block.length = length = 0;
   }
-  for (const part of tokens) {
-    const token = typeof part === 'string' ? {text: part} : part;
-    block.push(token);
-    length += token.text.length;
-    budget.chars -= token.text.length + (token.soft ? 33 : token.open ? 8 : 0);
-    if (budget.full && length >= chunk) yield* flush(false);
-  }
-  yield* flush(true);
 }

@@ -11,10 +11,15 @@
   #@(ref.as_non_null (local.get $table)))
 
 (define-runtime-function $pprint-initial-table () (:object)
+  ;; The JavaScript library loads after *PRINT-PPRINT-DISPATCH* is initialized.
+  ;; Keep its function name until dispatch, with the usual built-in priority.
   (wat-new-object :pprint-table :a
     #@(call $cons (call $node (i32.const 13) (i32.const 1)
       (call $symbol (i32.const ,(runtime-symbol-id 'cons)))
-      (call $fdefinition ,(clos-library-reference '%pprint-default)) (ref.null eq)) (ref.null eq))))
+      (call $fdefinition ,(clos-library-reference '%pprint-default)) (ref.null eq))
+      (call $cons (call $node (i32.const 13) (i32.const 1)
+        ,(clos-library-reference 'miricl-js:value)
+        ,(clos-library-reference 'miricl-js::%pprint-value) (ref.null eq)) (ref.null eq)))))
 
 (define-runtime-function $pprint-entry (($object :nullable-object) ($table :nullable-object)) (:nullable-object)
   (:locals ($scan :nullable-object) ($entry :nullable-object) ($best :nullable-object) ($better i32))
@@ -241,6 +246,23 @@
       (local.set $column (local.get $indent))))
   #@(local.get $column))
 
+(define-runtime-function $javascript-pretty
+    (($value :nullable-object) ($settings :nullable-object) ($stream :nullable-object) ($full i32)) (:nullable-object)
+  (:locals ($flat :nullable-object))
+  ;; The first circularity pass only discovers Lisp references. A JS graph
+  ;; owns its labels and must not be inspected during this discarded pass.
+  #@(if (i32.and (i32.eq (global.get $circle-phase) (i32.const 1))
+                 (ref.eq (local.get $stream) (global.get $circle-stream)))
+    (then (return (ref.null eq))))
+  #@(if (i32.and (i32.eqz (local.get $full)) (i32.eqz (ref.is_null (call $pretty-context (local.get $stream)))))
+    (then
+      (local.set $flat (call $javascript (i32.const 50) (local.get $value) (local.get $settings) (ref.null eq)))
+      (call $pretty-add (local.get $stream) (i32.const 12) (local.get $flat)
+        (call $int (call $simple-string-length (local.get $flat))))
+      (return (local.get $flat))))
+  #@(return_call $javascript (i32.const 50) (local.get $value) (local.get $settings)
+    (call $int (call $output-stream-column (local.get $stream)))))
+
 (define-runtime-function $pretty-render
     (($stream :nullable-object) ($column i32) ($parent-prefix :nullable-object)) (i32 i32)
   (:locals ($context :nullable-object) ($metadata :nullable-object) ($configuration :nullable-object)
@@ -249,28 +271,39 @@
     ($i i32) ($end i32) ($kind i32) ($base i32) ($indent i32) ($section i32) ($margin i32)
     ($miser i32) ($linear i32) ($break i32) ($broken i32) ($section-broken i32) ($stop i32)
     ($start i32) ($n i32) ($c i32))
-  #@(local.set $context (call $pretty-context (local.get $stream)))
-  #@(local.set $metadata (struct.get $obj $c (ref.cast (ref $obj) (local.get $context))))
-  #@(local.set $configuration (struct.get $obj $c (ref.cast (ref $obj) (local.get $metadata))))
-  #@(local.set $info (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $context)))))
-  #@(local.set $digits (struct.get $text-stream $data (ref.cast (ref $text-stream) (local.get $stream))))
-  #@(local.set $end (struct.get $text-stream $length (ref.cast (ref $text-stream) (local.get $stream))))
-  #@(local.set $margin (array.get $digits (local.get $info) (i32.const 2)))
+  ;; A nested document is either another logical block or a measured JS
+  ;; fragment. The latter has no Lisp events, only text and literal newlines.
   #@(local.set $prefix (local.get $parent-prefix))
-  #@(if (call $value-n (local.get $metadata))
-    (then (local.set $start (global.get $cursor))
-      (call $print-text (local.get $parent-prefix))
-      (call $format-repeat (i32.const 32) (i32.sub (local.get $column) (call $array-sequence-length (local.get $parent-prefix))))
-      (call $print-text (struct.get $obj $a (ref.cast (ref $obj) (local.get $configuration))))
-      (local.set $prefix (call $decode-text (local.get $start) (i32.sub (global.get $cursor) (local.get $start))))
-      (global.set $cursor (local.get $start))))
-  #@(local.set $base (i32.add (local.get $column) (array.get $digits (local.get $info) (i32.const 1))))
-  #@(local.set $indent (local.get $base)) #@(local.set $section (local.get $base))
-  #@(local.set $miser (i32.and (i32.ge_s (array.get $digits (local.get $info) (i32.const 3)) (i32.const 0))
-    (i32.le_s (i32.sub (local.get $margin) (local.get $base)) (array.get $digits (local.get $info) (i32.const 3)))))
-  #@(local.set $linear (i32.or (call $value-n (local.get $context))
-    (i32.gt_u (i32.add (local.get $column) (call $pretty-flat-width (local.get $digits) (i32.const 0) (local.get $end))) (local.get $margin))))
-  #@(local.set $events (struct.get $obj $a (ref.cast (ref $obj) (local.get $context))))
+  #@(local.set $digits (block $ready (result (ref $digits))
+    (if (i32.eq (call $tag (local.get $stream)) (i32.const 10))
+      (then
+        (local.set $text (call $javascript (i32.const 58) (local.get $stream) (call $int (local.get $column))
+          (call $int (call $array-sequence-length (local.get $prefix)))))
+        (local.set $digits (call $simple-string-digits (local.get $text)))
+        (local.set $end (array.len (local.get $digits)))
+        (br $ready (local.get $digits))))
+    (local.set $context (call $pretty-context (local.get $stream)))
+    (local.set $metadata (struct.get $obj $c (ref.cast (ref $obj) (local.get $context))))
+    (local.set $configuration (struct.get $obj $c (ref.cast (ref $obj) (local.get $metadata))))
+    (local.set $info (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $context)))))
+    (local.set $digits (struct.get $text-stream $data (ref.cast (ref $text-stream) (local.get $stream))))
+    (local.set $end (struct.get $text-stream $length (ref.cast (ref $text-stream) (local.get $stream))))
+    (local.set $margin (array.get $digits (local.get $info) (i32.const 2)))
+    (if (call $value-n (local.get $metadata))
+      (then (local.set $start (global.get $cursor))
+        (call $print-text (local.get $parent-prefix))
+        (call $format-repeat (i32.const 32) (i32.sub (local.get $column) (call $array-sequence-length (local.get $parent-prefix))))
+        (call $print-text (struct.get $obj $a (ref.cast (ref $obj) (local.get $configuration))))
+        (local.set $prefix (call $decode-text (local.get $start) (i32.sub (global.get $cursor) (local.get $start))))
+        (global.set $cursor (local.get $start))))
+    (local.set $base (i32.add (local.get $column) (array.get $digits (local.get $info) (i32.const 1))))
+    (local.set $indent (local.get $base)) (local.set $section (local.get $base))
+    (local.set $miser (i32.and (i32.ge_s (array.get $digits (local.get $info) (i32.const 3)) (i32.const 0))
+      (i32.le_s (i32.sub (local.get $margin) (local.get $base)) (array.get $digits (local.get $info) (i32.const 3)))))
+    (local.set $linear (i32.or (call $value-n (local.get $context))
+      (i32.gt_u (i32.add (local.get $column) (call $pretty-flat-width (local.get $digits) (i32.const 0) (local.get $end))) (local.get $margin))))
+    (local.set $events (struct.get $obj $a (ref.cast (ref $obj) (local.get $context))))
+    (local.get $digits)))
   #@(block $done (loop $render
     (block $characters (loop $events
       (br_if $characters (ref.is_null (local.get $events)))
@@ -433,4 +466,4 @@
 (define-runtime-section pprint-runtime-wat ()
   ($pretty-pop) ($pretty-next) ($pretty-list-body) ($pretty-list-pass) ($pretty-action) ($pretty-list-apply) ($require-pprint-table) ($pprint-initial-table) ($pprint-entry) ($pprint-apply)
   ($pretty-context) ($pretty-add) ($pretty-start) ($pretty-tab-size-cl) ($pretty-tab-size) ($pretty-event)
-  ($pretty-flat-width) ($pretty-line) ($pretty-render) ($pretty-finish) ($pretty-reference) ($pretty-call) ($object-identity))
+  ($pretty-flat-width) ($pretty-line) ($javascript-pretty) ($pretty-render) ($pretty-finish) ($pretty-reference) ($pretty-call) ($object-identity))

@@ -112,7 +112,7 @@ The optional constructor method initializes the instance after super(...args)."
   (check-type length (integer 1 4096))
   (miricl::%%javascript 54 object start length))
 
-(defun %pretty-print (object stream options clj)
+(defun %pretty-print (object stream options clj &optional inline)
   (check-type object value)
   (let ((size (list-length options)))
     (unless (and size (evenp size))
@@ -130,24 +130,36 @@ The optional constructor method initializes the instance after super(...args)."
   (unless (miricl::%output-stream-p stream)
     (error 'type-error :datum stream :expected-type '(satisfies miricl::%output-stream-p)))
   ;; Only omitted limits inherit printer controls. FULL leaves the preferred
-  ;; width intact and uses NIL for each unspecified, unbounded limit.
+  ;; width intact and uses NIL for each unspecified, unbounded limit. Lisp
+  ;; controls can exceed the range of exact JS indices.
   (let* ((full (getf options :full))
          (settings
-           (list (getf options :level (unless full (or (and (not clj) *print-level*) 3)))
-                 (getf options :length (unless full (or (and (not clj) *print-length*) 20)))
+           (list (getf options :level (unless full (min 9007199254740991 (or (and (not clj) *print-level*) 3))))
+                 (getf options :length (unless full (min 9007199254740991 (or (and (not clj) *print-length*) 20))))
                  (getf options :start 0)
                  (getf options :string-length (unless full 128))
-                 (getf options :width (or (and (not clj) *print-right-margin*) 80))
+                 (getf options :width (min 9007199254740991 (or (and (not clj) *print-right-margin*) 80)))
                  (getf options :hidden) (getf options :prototype) full clj))
-         (result (miricl::%%javascript 50 object settings nil)))
-    (if full
+         (result (miricl::%%javascript-pretty object settings stream full)))
+    (cond
+      ((null result)) ; Discarded circularity pass.
+      (full
         (unwind-protect
             (loop for text = (miricl::%%javascript 52 result nil nil)
                   while text do (write-string text stream))
-          (miricl::%%javascript 53 result nil nil))
-        (write-string result stream))
-    (terpri stream))
+          (miricl::%%javascript 53 result nil nil)))
+      (t (write-string result stream)))
+    (unless inline (terpri stream)))
   (values))
+
+;; Lisp dispatch owns the surrounding whitespace and the nesting depth.
+;; Only the remaining levels are available to the bounded JS traversal.
+(defun %pprint-value (stream object)
+  (when *print-readably* (error 'print-not-readable :object object))
+  (let ((*print-level* (and *print-level* (max 0 (- *print-level* miricl::%structure-print-depth)))))
+    (if (eql *print-level* 0)
+        (write-char #\# stream)
+        (%pretty-print object stream nil nil t))))
 
 (defun pretty-print (object &rest options)
   "Write a wrapped JavaScript graph to :STREAM (default *STANDARD-OUTPUT*).

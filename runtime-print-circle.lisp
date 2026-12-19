@@ -89,7 +89,10 @@
     (i32.eqz (ref.is_null (global.get $format-stream)))))
   #@(if (local.get $parent)
     (then (call $format-flush) (local.set $stream (global.get $format-stream)))
-    (else (local.set $stream (call $report-stream))))
+    (else (local.set $stream (call $report-stream))
+      ;; WRITE-TO-STRING and FORMAT NIL may already have emitted a prefix.
+      (if (i32.and (local.get $stream-first) (i32.const 1))
+        (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (call $format-line-column))))))
   #@(local.set $dynamic (global.get $dynamic-variables))
   #@(local.set $bindings (call $bind (ref.null eq)
     ,(clos-library-reference '%structure-print-depth) (call $int (local.get $depth))))
