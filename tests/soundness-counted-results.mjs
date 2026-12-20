@@ -55,27 +55,33 @@ export async function checkCountedResults(image) {
   };
 
   try {
-    const fixedCapture = vm.vm['native-fixed-call-captured'];
+    const ieeeCapture = vm.vm['native-ieee-captured'];
     const emptyResult = object('(lambda () (values))');
     const nilResult = object('(lambda () (values nil))');
     const fixedWorker = object('(lambda (left right) (values left nil right))');
     const fixedOperands = [fixedWorker, token, 3, null, null];
-    assert.deepEqual(fixedCapture(emptyResult, null, null, null, null, 0), [null, null, null, null, 0]);
-    assert.deepEqual(fixedCapture(nilResult, null, null, null, null, 0), [null, null, null, null, 1]);
-    for (const invalid of [{}, foreign.private()]) {
-      for (let index = 0; index < fixedOperands.length; ++index) {
-        const operands = fixedOperands.slice();
-        operands[index] = invalid;
-        reject(() => fixedCapture(...operands, 2));
+    for (const fixedCapture of [vm.vm['native-fixed-call-captured'], ieeeCapture]) {
+      assert.deepEqual(fixedCapture(emptyResult, null, null, null, null, 0), [null, null, null, null, 0]);
+      assert.deepEqual(fixedCapture(nilResult, null, null, null, null, 0), [null, null, null, null, 1]);
+      for (const invalid of [{}, foreign.private()]) {
+        for (let index = 0; index < fixedOperands.length; ++index) {
+          const operands = fixedOperands.slice();
+          operands[index] = invalid;
+          reject(() => fixedCapture(...operands, 2));
+        }
       }
+      for (const arity of [-1, 5, 8]) reject(() => fixedCapture(...fixedOperands, arity));
+      assert.deepEqual(fixedCapture(...fixedOperands, 2), [token, null, 3, null, 3]);
     }
-    for (const arity of [-1, 5, 8]) reject(() => fixedCapture(...fixedOperands, arity));
-    assert.deepEqual(fixedCapture(...fixedOperands, 2), [token, null, 3, null, 3]);
     // Supplied, ignored and padding slots all cross the same raw boundary.
     const compactCall = vm.vm['native-compact-call'];
     const compactCapture = vm.vm['native-compact-call-captured'];
     const compactTail = vm.vm['native-compact-tail'];
     const values = object("#'values");
+    for (const count of [0, 1, 2, 3]) {
+      for (let i = count; i < 4; i++)
+        reject(() => ieeeCapture(values, ...Array(4).fill(null).with(i, token), count));
+    }
     const firstOfFive = object("(miricl-compiler:compile-native '(lambda (a b c d e) (declare (ignore b c d e)) a))");
     const slots = [token, null, 3, null, token, null, null, null];
     for (const [call, flags] of [[compactCall, 5], [compactCall, 37], [compactCapture, 5], [compactTail, 5]]) {
@@ -118,6 +124,36 @@ export async function checkCountedResults(image) {
           (assert (equal (funcall project #'counted-results-eql :point) '(:point nil :third)))
           (assert (equal (funcall project #'counted-results-eql index) (list :ordinary index nil))))
         t))`), 'T\n');
+
+    // If a checked collector fails, the generated catch still owns the
+    // frame. Require exceptional cleanup to succeed before testing recovery.
+    const enter = vm.vm['native-frame-enter'], leave = vm.vm['native-frame-leave'];
+    const capture = vm.vm['native-frame-captured'];
+    const rejectedLeave = operation => reject(() => {
+      const [depth, saved] = enter(firstOfFive);
+      try {operation(depth, saved);}
+      catch (error) {
+        assert.equal(leave(null, depth, saved, 0), null);
+        throw error;
+      }
+    });
+    for (const collect of [capture, (p, d, s) => leave(p, d, s, 2)]) {
+      reject(() => collect(token, -1, null));
+      rejectedLeave((d, s) => collect(token, d + 1, s));
+      for (const bad of [{}, foreign.private(), ordinary]) {
+        rejectedLeave((d, s) => collect(bad, d, s));
+        rejectedLeave((d, s) => collect(token, d, bad));
+      }
+      rejectedLeave((d, s) => collect(vm.vm['native-return2'](token, foreign.private()), d, s));
+    }
+    rejectedLeave((d, s) => leave(token, d, s, 3));
+    const frames = Array.from({length: 73}, () => enter(firstOfFive));
+    return8(...slots, slots.length);
+    while (frames.length > 1) leave(null, ...frames.pop(), 0);
+    const group = capture(token, ...frames.pop());
+    assert.equal(group[4], slots.length);
+    assert.equal(project(group[3], 4, group[4]), token);
+    assert.deepEqual(capture(null, ...enter(firstOfFive)), [null, null, null, null, 1]);
 
     const legacy = list([null, null, token, null, null, null, token, null, null]);
     const cycle = object('(let ((x (list nil nil nil))) (setf (cdddr x) x) x)');
@@ -184,17 +220,38 @@ export async function checkCountedResults(image) {
       ])]),
     ]);
     const active = vm.vm['thread-active'], module = new WebAssembly.Module(bytes);
-    const captureAfterPublishing = observe => {
+    const captureAfterPublishing = (observe, call = worker => vm.vm['native-call-captured1'](worker, null)) => {
       const {entry} = new WebAssembly.Instance(module, {m: {return8, observe, active}}).exports;
       const worker = vm.vm['native-function'](entry, null, null, bytes.length);
       vm.vm['thread-enter'](0); vm.vm['thread-main-state'](0);
-      try { return vm.vm['native-call-captured1'](worker, null); }
+      try { return call(worker); }
       finally {
         active.value = 0;
         vm.vm['thread-save']();
         vm.vm['thread-main-state'](1);
       }
     };
+    // The packet entry has a valid primary and publishes an invalid secondary.
+    for (const collect of [
+      worker => ieeeCapture(worker, null, null, null, null, 1),
+      worker => vm.vm['native-call-captured1'](worker, null),
+      worker => vm.vm['native-call-values1'](worker, null),
+      worker => vm.vm['native-apply-captured-list'](worker, list([null])),
+    ]) {
+      for (const publish of [() => vm.vm['native-return2'](token, foreign.private()),
+                             () => vm.vm['native-return3'](token, null, foreign.private())]) {
+        let fired = false;
+        reject(() => captureAfterPublishing(() => {
+          fired = true;
+          publish();
+        }, collect));
+        assert.ok(fired);
+      }
+      const after = captureAfterPublishing(() => {}, collect);
+      assert.deepEqual(after.slice(0, 3), [11, 12, 13]);
+      assert.equal(after[4], 8);
+      assert.equal(project(after[3], 7, after[4]), 18);
+    }
     queueMarker();
     const [primary, second, third, storage, count] = captureAfterPublishing(vm.vm['native-poll']);
     assert.deepEqual([primary, second, third, count], [11, 12, 13, 8]);

@@ -5,18 +5,12 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 
 const sectionNames = ['custom', 'type', 'import', 'function', 'table', 'memory',
   'global', 'export', 'start', 'element', 'code', 'data', 'data-count', 'tag'];
 const componentSectionNames = ['custom', 'core-module', 'core-instance', 'core-type',
   'component', 'component-instance', 'alias', 'type', 'canonical', 'start', 'import', 'export'];
-
-// Smaller deflate blocks help some snapshots, so compare both zlib outputs.
-export function gzipSnapshot(bytes) {
-  const standard = gzipSync(bytes, {level: 9});
-  const smallerBlocks = gzipSync(bytes, {level: 9, memLevel: 6});
-  return smallerBlocks.length < standard.length ? smallerBlocks : standard;
-}
 
 function readPayload(file) {
   const download = fs.readFileSync(file);
@@ -43,7 +37,8 @@ function measureBytes(file, {bytes, download}, compression) {
     return {...sizes, gzipBytes: gzipInput ? download.length : publishedSize(base + '.gz', gunzipSync, bytes),
       brotliBytes: publishedSize(base + '.br', brotliDecompressSync, bytes)};
   }
-  const gzip = gzipInput ? download : gzipSync(bytes, {level: 9});
+  const gzip = gzipInput ? download :
+    file.endsWith('.wasm') && compression !== 'reference' ? gzipImage(bytes) : gzipSync(bytes, {level: 9});
   const brotli = brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}});
   if (compression === 'write') {
     if (!gzipInput) fs.writeFileSync(base + '.gz', gzip);
@@ -119,7 +114,7 @@ export function measureWasmImages(binary) {
   const companion = path.join(path.dirname(binary), 'miricl-repl.wasm');
   if (path.resolve(companion) !== path.resolve(binary) && fs.existsSync(companion)) files.push(companion);
   return files.map(file => {
-    const {sections, ...sizes} = measureWasm(file);
+    const {sections, ...sizes} = measureWasm(file, {compression: 'reference'});
     return sizes;
   });
 }

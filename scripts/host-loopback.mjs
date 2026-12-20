@@ -2,9 +2,11 @@
 import net from 'node:net';
 import {Loopback} from './loopback.mjs';
 
-export function checkPorts(editorPorts, active = []) {
-  if (!Array.isArray(editorPorts) || editorPorts.length > 8)
-    throw new RangeError('At most eight --editor-port options are allowed.');
+export function checkPorts(editorPorts, active = [], automatic = 0) {
+  if (!Number.isInteger(automatic) || automatic < 0 || automatic > 8)
+    throw new RangeError('The automatic listener count must be an integer from 0 to 8.');
+  if (!Array.isArray(editorPorts) || editorPorts.length + automatic > 8)
+    throw new RangeError('At most eight editor listeners are allowed.');
   const ports = [...active, ...editorPorts];
   for (const port of ports)
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -13,25 +15,32 @@ export function checkPorts(editorPorts, active = []) {
 }
 
 export class HostLoopback {
-  constructor(interpreter, ports) {
-    checkPorts(ports);
+  constructor(interpreter, ports, automatic = 0) {
+    checkPorts(ports, [], automatic);
     this.ports = new Set(ports);
+    this.automatic = automatic;
     this.resources = new Map();
     this.service = new Loopback(interpreter, this);
     if (!this.service.entry) throw new Error('Editor ports require asynchronous loopback support.');
   }
   listen(handle, port) {
-    if (!this.ports.has(port)) return -4;
+    if (port === 0) {
+      // Pending binds reserve slots too. Closing a listener releases its
+      // slot even when accepted connections are still alive.
+      let available = this.automatic;
+      for (const resource of this.resources.values()) if (resource.automatic) available--;
+      if (!available) return -6;
+    } else if (!this.ports.has(port)) return -4;
     const server = net.createServer({allowHalfOpen: true, highWaterMark: 16384},
       socket => this.accept(handle, socket));
-    this.resources.set(handle, {server});
     server.on('error', error => this.service.error(handle,
       error.code === 'EACCES' || error.code === 'EPERM' ? -4 : -5));
     server.listen(port, '127.0.0.1', () => {
       // Guest cancellation may precede the asynchronous bind completion.
-      if (this.resources.has(handle)) this.service.bound(handle);
+      if (this.resources.has(handle)) this.service.bound(handle, server.address().port);
       else server.close();
     });
+    this.resources.set(handle, {server, automatic: port === 0});
   }
   accept(listener, socket) {
     const handle = this.service.accept(listener);

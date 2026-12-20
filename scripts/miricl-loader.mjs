@@ -3,7 +3,7 @@ const coreHeader = [0,97,115,109,1,0,0,0];
 const componentHeader = [0,97,115,109,13,0,1,0];
 const headerIs = (bytes, header) => bytes.length >= 8 && header.every((value, i) => bytes[i] === value);
 
-async function imageBytes(source) {
+async function imageBytes(source, stream = false) {
   if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice();
   if (source instanceof ArrayBuffer) return new Uint8Array(source.slice(0));
   // Checking Response initializes Node's HTTP stack, even for local paths.
@@ -14,11 +14,73 @@ async function imageBytes(source) {
       return new Uint8Array(await readFile(name.startsWith('file:') ? new URL(name) : name));
     }
     source = await fetch(source);
-    if (!source.ok) throw new Error(`Cannot load image: ${source.status} ${source.statusText}`);
-  } else if (!(source instanceof Blob || source instanceof Response)) {
-    throw new TypeError('Expected image bytes, a Blob, a Response, a pathname or a URL.');
   }
-  return new Uint8Array(await source.arrayBuffer());
+  if (source instanceof Response) {
+    if (!source.ok) throw new Error(`Cannot load image: ${source.status} ${source.statusText}`);
+    source = source.body;
+  } else if (source instanceof Blob) source = source.stream();
+  if (!(source instanceof ReadableStream))
+    throw new TypeError('Expected image bytes, a byte stream, a Blob, a Response, a pathname or a URL.');
+  return stream ? source : new Uint8Array(await new Response(source).arrayBuffer());
+}
+
+const imageLimit = 512 * 1024 * 1024;
+
+async function imageData(source, compile) {
+  const data = await imageBytes(source, true);
+  if (!(data instanceof ReadableStream)) {
+    const gzip = data[0] === 0x1f && data[1] === 0x8b;
+    return [gzip ? await gunzip(data, imageLimit, 'Image') : data];
+  }
+  // Fetch may already have decoded Content-Encoding. Sniff both bytes
+  // of the gzip signature, even for files split after the first byte.
+  const reader = data.getReader();
+  const prefix = [];
+  let gzip = false;
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) throw new TypeError('Expected a byte stream.');
+      if (!value.byteLength) continue;
+      if (!prefix.length && value.length === 1 && value[0] === 0x1f) {
+        prefix.push(Uint8Array.of(0x1f));
+        continue;
+      }
+      gzip = prefix.length ? value[0] === 0x8b : value[0] === 0x1f && value[1] === 0x8b;
+      prefix.push(value);
+      break;
+    }
+  } finally {reader.releaseLock();}
+  let input = data.pipeThrough(new TransformStream({start(controller) {
+    for (const chunk of prefix) controller.enqueue(chunk);
+  }}));
+  if (gzip) input = input.pipeThrough(new DecompressionStream('gzip'));
+
+  // The compiler and the adapter must observe identical bytes, even if a
+  // caller reuses its buffers. Bound inflation before either reader sees it.
+  let length = 0;
+  const checked = input.pipeThrough(new TransformStream({transform(chunk, controller) {
+    if (!(chunk instanceof Uint8Array)) throw new TypeError('Expected a byte stream.');
+    if (gzip && (length += chunk.byteLength) > imageLimit) throw new RangeError('Image decompression limit exceeded.');
+    controller.enqueue(gzip ? chunk : new Uint8Array(chunk));
+  }}));
+  if (!compile || !WebAssembly.compileStreaming)
+    return [new Uint8Array(await new Response(checked).arrayBuffer())];
+  const [copy, wasm] = checked.tee();
+  const response = new Response(wasm, {headers: {'Content-Type': 'application/wasm'}});
+  const [bytes, compiled] = await Promise.all([
+    new Response(copy).arrayBuffer(),
+    WebAssembly.compileStreaming(response).catch(() => null),
+  ]);
+  return [new Uint8Array(bytes), compiled];
+}
+
+// Application bundles and filesystem archives are mounted as files. They
+// use the same streaming decoder, without compiling or executing the bytes.
+export async function readMiriclFile(source) {
+  const [bytes] = await imageData(source, false);
+  return bytes;
 }
 
 async function gunzip(bytes, limit, label) {
@@ -317,18 +379,22 @@ async function projectBundle({filesystem = true}) {
 }
 
 async function readImage(source, jsBundle, dev) {
-  let bytes = await imageBytes(source);
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = await gunzip(bytes, 512 * 1024 * 1024, 'Image');
-  if (headerIs(bytes, componentHeader)) bytes = extractComponentCore(bytes, 'miricl.node-compiler');
+  let [bytes, compiled] = await imageData(source, true);
+  if (headerIs(bytes, componentHeader)) {
+    bytes = extractComponentCore(bytes, 'miricl.node-compiler');
+    compiled = null;
+  }
   if (!headerIs(bytes, coreHeader)) throw new Error('Expected a core Wasm image.');
-  // Plain images can reuse the engine's compilation cache at instantiation.
-  // Saved images instantiate a different module without the graph. Validate
-  // the full image before importing JavaScript but avoid compiling it twice.
+  // Only successful streaming compilation validates the complete input.
+  // Components, buffered sources and failed streams use the ordinary check.
+  // A saved image instantiates a different module without the graph.
   let graph, repeated;
   try { [graph, repeated] = customSections(bytes, 'miricl.core'); }
   catch (error) { throw new WebAssembly.CompileError(error.message); }
-  if (!graph) await WebAssembly.compile(bytes);
-  else if (!WebAssembly.validate(bytes)) throw new WebAssembly.CompileError('Invalid Wasm image.');
+  if (!compiled) {
+    if (!graph) await WebAssembly.compile(bytes);
+    else if (!WebAssembly.validate(bytes)) throw new WebAssembly.CompileError('Invalid Wasm image.');
+  }
   if (repeated) throw new Error('Duplicate Miricl image sections.');
   const [compressed, duplicate] = customSections(bytes, 'miricl.adapter.gz');
   if (!compressed || duplicate) throw new Error('Expected one embedded MIRICL JavaScript adapter.');

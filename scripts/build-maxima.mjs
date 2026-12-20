@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {maximaProbeRevision} from './probe-maxima.mjs';
@@ -27,9 +28,10 @@ if (publishCompressed) {
 }
 await Promise.all([
   ...(publishCompressed ? [] : [
-    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
-    fs.writeFile(path.join(output, 'maxima.core.gz'), gzipSync(core, {level: 9})),
+    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipImage(image)),
+    fs.writeFile(path.join(output, 'maxima.core.gz'), gzipImage(core)),
   ]),
+  fs.copyFile(path.join(root, 'scripts/app-assets.mjs'), path.join(output, 'app-assets.mjs')),
   fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
   fs.copyFile(path.join(root, 'scripts/maxima.mjs'), path.join(output, 'maxima.mjs')),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name =>
@@ -44,6 +46,6 @@ for (const name of ['files.json', 'files.json.gz', 'doc', 'filesystem.bin.gz', '
   await fs.rm(path.join(output, name), {force: true, recursive: true});
 await Promise.all(['miricl.wasm', 'maxima.core'].map(name => fs.rm(path.join(output, name), {force: true})));
 report.assetVersion = await versionAssets(output, ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs',
-  'worker.mjs', 'miricl-loader.mjs', 'maxima.mjs', 'miricl.wasm.gz', 'maxima.core.gz']);
+  'worker.mjs', 'miricl-loader.mjs', 'app-assets.mjs', 'maxima.mjs', 'miricl.wasm.gz', 'maxima.core.gz']);
 await fs.writeFile(path.join(output, 'build.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(`Built Maxima browser distribution in ${output}`);

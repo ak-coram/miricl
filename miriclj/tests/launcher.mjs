@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {withLauncher} from '../../tests/launcher-fixture.mjs';
+import {readGzipOutput, withLauncher} from '../../tests/launcher-fixture.mjs';
 import {testPorts} from '../../tests/repl-bridge-fixture.mjs';
 import {connect} from './nrepl/wire.mjs';
 
 const port = 7888 + testPorts.tcp - 4005;
 await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(help, /--nrepl-port/u);
+  assert.match(help, /--nrepl\s/u);
   assert.doesNotMatch(help, /--swank-port|--slynk-port/u);
+  assert.match(await launch(['--nrepl-port=0'], undefined, 1), /1 to 65535/u);
+  assert.match(await launch(['--nrepl', '--nrepl-port=7888'], undefined, 1), /only one/u);
+  assert.match(await launch(['--nrepl', '--dev-server'], undefined, 1), /local terminal/u);
   const plain = await launch([], input => input.write("(resolve 'nrepl.server/start-server)\n(resolve 'editor)\n(+ 20 22)\n"));
   assert.match(plain, /user=> #'nrepl\.server\/start-server\s+user=> nil\s+user=> 42/u);
   for (const flag of ['--eval', '--init', '--main', '--repl']) assert.ok(help.includes(flag));
@@ -26,6 +30,8 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
     ["#'user/seed", '["two words" "--help"]', '["two words" "--help"] true']);
   assert.equal((await launch(['--main', 'launcher.say-hello', 'hi'])).trim(), '["hi"] true');
   assert.equal((await launch(['say.clj', 'hello', '-r'])).trim(), '"say.clj" ["hello" "-r"]');
+  assert.equal((await launch(['--node-arg=--no-warnings', 'say.clj', '--node-arg', '--version'])).trim(),
+    '"say.clj" ["--node-arg" "--version"]');
   assert.equal((await launch(['-', '42'], input => input.write('(println (first *command-line-args*))\n:unprinted\n'))).trim(), '42');
   assert.match(await launch([...init, '-r', 'arg'], input => input.write('[launcher.init/answer (first *command-line-args*)]\n')),
     /user=> \[42 "arg"\]/u);
@@ -33,6 +39,16 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(await launch(['-m', 'not.available'], undefined, 1), /not\.available/u);
   assert.match(await launch(['--eval', '(no-such-call)'], undefined, 1), /no-such-call/u);
   assert.match(await launch(['-i'], undefined, 1), /Missing value/u);
+  const savedSession = await launch([...init, '-r', 'original'], input => input.write(
+    '(miriclj/save-image nil)\n(miriclj/save-image "session.wasm.gz")\n(first *command-line-args*)\n'));
+  assert.match(savedSession, /nonempty guest filename/u);
+  assert.match(savedSession, /user=> true\s+user=> "original"/u);
+  await readGzipOutput(path.join(cwd, 'session.wasm.gz'));
+  assert.match(await launch(['session.wasm.gz'], input =>
+    input.write('[launcher.init/answer (first launcher.init/args) *command-line-args*]\n')),
+    /user=> \[42 "original" nil\]/u);
+  assert.match(await launch(['session.wasm.gz', '-r', 'next'], input => input.write('(first *command-line-args*)\n')),
+    /user=> "next"/u);
   const files = ['library-defs.clj', 'library-calls.clj', 'launcher-module.clj'];
   for (const file of files) await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
   await copy('launcher-module.mjs', 'local module.mjs');
@@ -42,8 +58,12 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(await launch(['--bundle', ...files], undefined, 1), /--output/u);
   assert.match(await launch(['--bundle', ...files, '--direct-linking=bad'], undefined, 1), /--direct-linking/u);
   const output = 'dist/shop library.wasm';
-  for (const [flags, expected] of [[[], 'second'], [['--native', '--direct-linking=all'], 'first']]) {
-    await launch(['--bundle', ...files, '--output', output, ...flags]);
+  for (const [flags, expected, target] of [
+    [[], 'second', output], [['--native', '--direct-linking=all'], 'first', output + '.gz']
+  ]) {
+    await launch(['--bundle', ...files, '--output', target, ...flags]);
+    if (target !== output)
+      await fs.writeFile(path.join(cwd, output), await readGzipOutput(path.join(cwd, target)));
     const result = await launch([], input => input.write(check));
     assert.ok(result.includes(`[:${expected} 42]`), result);
     assert.ok(result.includes('[[40 42 43 44] [5 10 15 20]]'), result);
@@ -51,14 +71,23 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   const saved = await fs.readFile(path.join(cwd, output));
   assert.match(await launch(['--bundle', 'absent.clj', '--output', output], undefined, 1), /absent\.clj/u);
   assert.deepEqual(await fs.readFile(path.join(cwd, output)), saved);
-  await launch(['--nrepl-port', String(port)], async (input, ready) => {
-    input.write('(def initial 40)\n');
-    await ready("#'user/initial");
-    const client = await connect(port);
-    try {
-      const result = await client.request({op: 'eval', code: '(+ user/initial 2)'});
-      assert.ok(result.some(message => message.value === '42'), JSON.stringify(result));
-    } finally {client.close();}
-    input.write('(nrepl.server/stop-server editor)\n');
-  });
+  async function checkServer(flags, checkPort) {
+    await launch(flags, async (input, ready) => {
+      input.write('(def initial 40)\n');
+      const listening = /nrepl listening on 127\.0\.0\.1:(\d+)\s/u;
+      const errors = await ready("#'user/initial", listening);
+      const bound = Number(listening.exec(errors)[1]);
+      assert.ok(bound > 0 && bound <= 65535);
+      const client = await connect(bound);
+      try {
+        const result = await client.request({op: 'eval', code: '[(+ user/initial 2) (:port user/editor)]'});
+        assert.ok(result.some(message => message.value === `[42 ${bound}]`), JSON.stringify(result));
+      } finally {client.close();}
+      await checkPort(bound);
+      input.write('(nrepl.server/stop-server editor)\n');
+    });
+  }
+  await checkServer(['--nrepl-port', String(port)], bound => assert.equal(bound, port));
+  await checkServer(['--nrepl'], first =>
+    checkServer(['--nrepl'], second => assert.notEqual(first, second)));
 });

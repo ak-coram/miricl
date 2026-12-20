@@ -715,6 +715,22 @@
   (runtime-function-definition '$map-unary-list-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$map-unary-list-cl 'miricl-runtime:map-unary-list-entry))))
 
+;; Snapshot the two argument slots before CALLABLE can run Lisp. Keep
+;; the source list live and publish NCONC links only after every callback.
+(defun map-one-list-wat ()
+  #@(block (result (ref null eq))
+    (local.set $result (call $map-unary-list-cl (call $callable (local.get $function))
+      (local.get $source) (ref.i31 (i32.and (local.get $mapping) (i32.const 3)))))
+    (if (i32.and (local.get $mapping) (i32.const 4))
+      (then (local.set $result (call $join-lists (local.get $result) (i32.const 0)))))
+    (local.get $result)))
+
+(define-runtime-function $map-one-list
+    (($function :nullable-object) ($source :nullable-object) ($mapping i32)) (:nullable-object)
+  (:locals ($result :nullable-object))
+  (map-one-list-wat)
+  #@(call $clear-values))
+
 (define-runtime-function $map-lists-native
     (($function :nullable-object) ($inputs :nullable-object) ($mode i32) ($output :nullable-object)) (:nullable-object)
   (:locals ($single (ref $cons)) ($second (ref $cons)) ($a :nullable-object) ($b :nullable-object)
@@ -750,17 +766,6 @@
       (ref.null eq) (local.get $function) (i32.eqz (local.get $all)) (i32.const 0)))
     (call $clear-values)
     (return (call $bool (i32.eq (local.get $all) (ref.is_null (local.get $miss))))))
-  #@(block $general
-    (br_if $general (i32.ge_u (local.get $mode) (i32.const 4)))
-    (br_if $general (i32.eqz (ref.test (ref $cons) (local.get $inputs))))
-    (local.set $single (ref.cast (ref $cons) (local.get $inputs)))
-    (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $single)))))
-    ;; Resolving a symbol designator may run Lisp. Recheck the argument
-    ;; spine and take the sole list from its live slot after that observation.
-    (local.set $function (call $callable (local.get $function)))
-    (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $single)))))
-    (return_call $map-unary-list-cl (local.get $function)
-      (struct.get $cons $car (local.get $single)) (call $int (local.get $mode))))
   #@(return_call $map-lists-cl (local.get $function) (local.get $inputs) (call $int (local.get $mode)) (local.get $output)))
 
 (defun $map-sequence-result-cl ()
@@ -879,15 +884,18 @@
 
 (define-runtime-function $mapping-apply (($args :nullable-object) ($mode i32) ($finish i32)) (:nullable-object)
   (:locals ($type :nullable-object) ($function :nullable-object) ($inputs :nullable-object)
-           ($result :nullable-object))
+           ($count i32) ($result :nullable-object))
   ;; Modes 0..5 take a designator followed by sources. MAP also takes a
   ;; result type. Only the argument slots are private; source sequences stay live.
-  #@(call $arity-count (call $checked-apply-count (local.get $args))
+  #@(call $arity-count (local.tee $count (call $checked-apply-count (local.get $args)))
     (select (i32.const 3) (i32.const 2) (i32.eq (local.get $mode) (i32.const 6))) (i32.const 2147483647))
   #@(if (i32.eq (local.get $mode) (i32.const 6))
     (then (local.set $type (call $car (local.get $args)))
           (local.set $args (call $cdr (local.get $args)))))
   #@(local.set $function (call $car (local.get $args)))
+  #@(if (i32.and (i32.eq (local.get $count) (i32.const 2)) (i32.lt_u (local.get $mode) (i32.const 4)))
+    (then (return_call $map-one-list (local.get $function) (call $car (call $cdr (local.get $args)))
+      (i32.or (local.get $mode) (i32.shl (local.get $finish) (i32.const 2))))))
   #@(local.set $inputs (call $copy-checked-spine (call $cdr (local.get $args))))
   #@(local.set $result (if (result (ref null eq)) (i32.eq (local.get $mode) (i32.const 6))
     (then (call $map-sequences-native (local.get $type) (local.get $function) (local.get $inputs)))
@@ -1667,7 +1675,7 @@
   ($make-list-bounded) ($make-list-native) ($list-tail-span) ($list-cycle-error) ($list-advance) ($nthcdr-native) ($public-nth-cl) ($list-last-region) ($last-native)
   ($butlast-native)
   ($copy-before-tail) ($tail-member-p) ($tail-difference)
-  ($list-length-native) ($public-list-length) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($mapping-scalar-kind) ($mapping-scalar-unary) ($mapping-scalar-binary) ($map-lists-cl) ($map-unary-list-cl) ($map-lists-native) ($map-sequence-result-cl) ($try-packed-map) ($map-sequences-native) ($mapping-apply) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
+  ($list-length-native) ($public-list-length) ($checked-compiler-list-length) ($pair-lists-onto) ($pairlis-native) ($callable) ($mapping-argument-cl) ($mapping-argument) ($mapping-scalar-kind) ($mapping-scalar-unary) ($mapping-scalar-binary) ($map-lists-cl) ($map-unary-list-cl) ($map-one-list) ($map-lists-native) ($map-sequence-result-cl) ($try-packed-map) ($map-sequences-native) ($mapping-apply) ($map-into-apply) ($bounded-index-cl) ($bounded-index)
   ($short-primitive-layout) ($short-primitive-invoke)
   ($sequence-character-kind) ($sequence-character-needle) ($simple-predicate-value) ($sequence-key-value) ($sequence-item-match)
   ($search-list-cl) ($canonical-list-search) ($native-search-list) ($search-list-native) ($list-exclusive-cl) ($list-exclusive-native) ($list-test-apply) ($list-set-values-cl) ($list-set-native) ($count-sequence-value-cl) ($count-sequence-native) ($list-copy-fixed) ($slot-operation-fixed) ($copy-list-native) ($slot-value-native) ($list-primitive))

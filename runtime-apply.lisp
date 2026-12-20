@@ -138,6 +138,45 @@
 (define-runtime-callback $callback3 $a $b $c)
 (define-runtime-callback $callback4 $a $b $c $d)
 
+;; Selection is private and bounded. Enter only if the existing checks
+;; on both slots still hold and no work can run before frame installation.
+(define-runtime-function $fixed-list-map-code
+    (($name :nullable-object) ($a :nullable-object) ($b :nullable-object) ($units i32)) (i32)
+  (:locals ($mapping i32) ($id i32))
+  #@(block $miss
+    (local.set $id (call $native-builtin-id (local.get $name)))
+    (br_if $miss (i32.lt_s (local.tee $mapping (call $list-map-code (local.get $id))) (i32.const 0)))
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name)
+      (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.shl (local.get $id) (i32.const 1))))))
+    (br_if $miss (i32.eqz (call $lisp-value-p (local.get $a))))
+    (br_if $miss (i32.eqz (call $lisp-value-p (local.get $b))))
+    (if (local.get $units) (then ,(native-bounded-work-debit-wat '(local.get $units))))
+    (return (local.get $mapping)))
+  #@(i32.const -1))
+
+(define-runtime-function $native-list-map
+    (($name :nullable-object) ($function :nullable-object) ($source :nullable-object) ($mapping i32)
+     ($flags i32)) (externref)
+  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+  #@(drop ,(wat-apply-frame (map-one-list-wat)))
+  #@(call $clear-values)
+  ;; A list mapper always returns exactly one value. A tail transfer
+  ;; therefore has the same transport as an ordinary primary demand.
+  #@(if (i32.eqz (local.get $flags))
+    (then (local.set $result (call $cons (local.get $result) (ref.null eq)))))
+  #@(extern.convert_any (local.get $result)))
+
+(define-runtime-function $native-list-map-full
+    (($name :nullable-object) ($function :nullable-object) ($source :nullable-object) ($mapping i32))
+    (:nullable-object)
+  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+  (wat-apply-frame (map-one-list-wat))
+  #@(call $clear-values))
+
 (define-runtime-function $fixed-byte-apply
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($b :nullable-object)) (externref)
   (:locals ($spec (ref $cons)) ($size :nullable-object) ($position :nullable-object)
@@ -325,7 +364,7 @@
         (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $body))))
         (local.set $usage (call $native-packet-usage (local.get $code) (local.get $index)))
         (return_call ,(if paired '$native-ordinary-spread '$native-ordinary-full)
-          (local.get $body) (local.get $code) (ref.null $native-direct-entry)
+          (local.get $body)
           ,@(native-masked-local-slots-wat) ,@(when paired '((local.get $outer) (local.get $flags)))))
       (if paired
           (runtime-wat-sequence
@@ -761,7 +800,7 @@
 (define-runtime-function $apply1-mode
     (($name :nullable-object) ($args :nullable-object) ($ieee i32))
     (:nullable-object)
-  (:locals ($code i32) ($id i32)
+  (:locals ($code i32) ($id i32) ($mapping i32)
            ($n i32)
            ($op i32)
            ($cmp i32)
@@ -892,6 +931,18 @@
             (br $bit-packet-next)))
         ;; The application frame already cleared secondary values.
         (return_call $int64 (local.get $bit-word)))
+      ;; The frame already owns the checkpoint. Validate both current
+      ;; slots and pass them by value before resolving a symbol callback.
+      (block $ordinary-map
+        (local.set $packet (ref.cast (ref $objects) (local.get $args)))
+        (br_if $ordinary-map (i32.ne (array.len (local.get $packet)) (i32.const 2)))
+        (local.set $mapping (call $fixed-list-map-code (local.get $name)
+          (array.get $objects (local.get $packet) (i32.const 0))
+          (array.get $objects (local.get $packet) (i32.const 1)) (i32.const 0)))
+        (br_if $ordinary-map (i32.lt_s (local.get $mapping) (i32.const 0)))
+        (return_call $map-one-list
+          (array.get $objects (local.get $packet) (i32.const 0))
+          (array.get $objects (local.get $packet) (i32.const 1)) (local.get $mapping)))
       ;; Source, remaining builtins and public MOP protocols consume Lisp lists.
       (local.set $args (call $native-arguments-list (local.get $args)))))
   ;; Source and direct closures need no builtin dispatch. Keep the checked
@@ -1185,6 +1236,7 @@
 
 (define-runtime-section apply-runtime-wat ()
   ($apply0) ($apply0-mode) ($apply0-ready) ($apply0-ready-mode) ($fixed-byte-apply) ($fixed-byte-apply-framed)
+  ($fixed-list-map-code) ($native-list-map) ($native-list-map-full)
   ($callback-entry) ($callback0) ($callback1) ($callback2) ($callback3) ($callback4)
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)

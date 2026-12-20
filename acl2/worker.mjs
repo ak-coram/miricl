@@ -1,18 +1,8 @@
 import {decodeFilesystem} from './filesystem-archive.mjs';
 import {createAcl2} from './acl2.mjs';
+import {compressedFile} from './app-assets.mjs';
 
 let session, starting = false;
-const resource = async name => {
-  const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`Unable to load ${name}: HTTP ${response.status}.`);
-  return response;
-};
-const bytes = async name => new Uint8Array(await new Response((await resource(name)).body
-  .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
-const image = () => bytes('miricl.wasm.gz');
-const decompress = async name => new Response((await resource(name)).body
-  .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-const filesystem = async () => decodeFilesystem(await decompress('filesystem.bin.gz'));
 onmessage = async ({data}) => {
   try {
     if (data.type === 'start') {
@@ -24,10 +14,10 @@ onmessage = async ({data}) => {
       const build = await manifest.json();
       if (!build.coreAvailable)
         throw new Error('The ACL2 core is not included in this frontend preview.');
-      const [module, core, files] = build.initializedWorld
-        ? [await bytes(`acl2-image.wasm.gz?v=${build.imageSha256}`), null, []]
-        : await Promise.all([image(), bytes('acl2.wasm.gz'), filesystem()]);
-      session = await createAcl2(module, core, files, {
+      const image = build.initializedWorld ? `acl2-image.wasm.gz?v=${build.imageSha256}` : 'miricl.wasm.gz';
+      const core = build.initializedWorld ? null : compressedFile('acl2.wasm.gz');
+      const files = build.initializedWorld ? [] : compressedFile('filesystem.bin.gz').then(decodeFilesystem);
+      session = await createAcl2(new URL(image, import.meta.url), core, files, {
         booksURL: new URL(`books/filesystem.bin.gz?v=${build.books.sha256}`, import.meta.url),
         progress: message => postMessage({type: 'status', message}),
         onOutput: output => postMessage({type: 'output', output}),

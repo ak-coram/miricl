@@ -14,7 +14,8 @@ await writeLauncher(output, 'miriclj', {
   command: await readFile(new URL('../miriclj/launcher-command.lisp', import.meta.url)),
   compiler: await readFile(new URL('../miriclj/load-core.lisp', import.meta.url)),
   image: await terminalImage(extractComponentCore(component, 'miricl.node-compiler'),
-    await readFile(path.join(runtime, 'miriclj-nrepl.wasm'))),
+    await readFile(path.join(runtime, 'miriclj-nrepl.wasm')),
+    new URL('../miriclj/launcher-image.lisp', import.meta.url)),
   bridge: extractComponentCore(component, 'miricl.repl-bridge'),
   startup: await readFile(new URL('../miriclj/nrepl/start.clj', import.meta.url)),
 }, notices.join('\n\n'));

@@ -38,10 +38,11 @@ export class Loopback {
     try { return this.transport.listen(handle, listener.port); }
     catch { return -5; }
   }
-  bound(handle) {
+  bound(handle, port) {
     const listener = this.handles.get(handle);
-    if (listener?.port && !listener.error) {
-      listener.bound = true;
+    if (listener?.queue && !listener.error) {
+      // The relay acknowledges a fixed port. Node reports the actual port.
+      listener.bound = port ?? listener.port;
       this.wake(handle, 2);
     }
   }
@@ -88,7 +89,7 @@ export class Loopback {
   }
   retire(handle, record, notify = true) {
     this.handles.delete(handle);
-    if (record.port) {
+    if (record.queue) {
       this.listeners--;
       for (const id of record.queue) this.retire(id, this.handles.get(id));
     }
@@ -100,10 +101,12 @@ export class Loopback {
   service(op, handle, pointer, count) {
     if (!op) return this.handles.size;
     if (op === 1) {
-      if (handle < 1 || handle > 65535) return -3;
-      for (const record of this.handles.values()) if (record.port === handle) return -5;
+      if (handle < 0 || handle > 65535) return -3;
+      if (handle) {
+        for (const record of this.handles.values()) if (record.port === handle) return -5;
+      } else if (!this.transport.automatic) return -4;
       if (this.listeners >= 8) return -6;
-      const listener = {port: handle, queue: []};
+      const listener = {port: handle, bound: 0, queue: []};
       const id = this.add(listener);
       if (id < 0) return id;
       const result = this.bind(id, listener);
@@ -120,11 +123,11 @@ export class Loopback {
     if (record.error) return record.error;
     if (op === 6) {
       if (count < 0 || count > 7) return -3;
-      return count & (record.port ? (record.bound ? 2 : 0) | (record.queue.length ? 1 : 0) :
+      return count & (record.queue ? (record.bound ? 2 : 0) | (record.queue.length ? 1 : 0) :
         (record.blocked ? 0 : 2) | (record.end ? 1 : record.eof ? 5 : 0));
     }
-    if (record.port) {
-      if (op === 2) return record.bound ? record.port : 0;
+    if (record.queue) {
+      if (op === 2) return record.bound;
       if (op === 3) {
         const peer = record.queue.shift();
         if (peer) this.handles.get(peer).pending = false;
@@ -166,15 +169,15 @@ export class Loopback {
   }
   disconnect() {
     for (const [handle, record] of this.handles) {
-      if (record.port) {
-        record.bound = false;
+      if (record.queue) {
+        record.bound = 0;
         record.queue.length = 0;
       } else this.retire(handle, record, false);
     }
   }
   reconnect() {
     for (const [handle, record] of this.handles) {
-      if (record.port && !record.error) {
+      if (record.queue && !record.error) {
         const code = this.bind(handle, record);
         if (code < 0) this.error(handle, code);
       }

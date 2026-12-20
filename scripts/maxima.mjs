@@ -1,11 +1,11 @@
 // Reusable browser/Node session. Algebra and parsing run entirely in MIRICL.
-import {loadMiricl} from './miricl-loader.mjs';
+import {loadApplication} from './app-assets.mjs';
 const lispString = text => '"' + text.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
 
-export async function createMaxima(image, core, {progress = () => {}, onPrompt, ...host} = {}) {
+export async function createMaxima(image, payload, {progress = () => {}, onPrompt, ...host} = {}) {
   const results = [];
   let reply, busy = false;
-  const vm = await loadMiricl(image, {...host, imports: {...host.imports,
+  const [vm, core] = await loadApplication(image, {...host, imports: {...host.imports,
     maxima: {
       result(label, text) {results.push({label, text});},
       prompt(text) {
@@ -15,7 +15,7 @@ export async function createMaxima(image, core, {progress = () => {}, onPrompt, 
           onPrompt(text);
         });
       },
-    }}});
+    }}}, payload);
   try {
     vm.mountFile('/maxima.core', core);
     const evaluate = source => vm.evaluateAsync(source, {eof: true});

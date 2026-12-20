@@ -4,6 +4,14 @@ import fs from 'node:fs/promises';
 import {writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {DevFilesystem} from './dev-filesystem.mjs';
+import {gzipImage} from './image-gzip.mjs';
+
+// Bundles can have a different guest name. Retention reports share the
+// publication channel, so check both the destination and the Wasm header.
+function outputBytes(filename, bytes) {
+  return /\.wasm\.gz$/iu.test(filename) && [0,97,115,109,1,0,0,0].every((b, i) => bytes[i] === b)
+    ? gzipImage(bytes) : bytes;
+}
 
 export class HostFilesystem extends DevFilesystem {
   constructor(interpreter, directory = '.', writable = false) {
@@ -13,7 +21,8 @@ export class HostFilesystem extends DevFilesystem {
       this.vm['filesystem-services'].set(2, this.serviceFunction);
       // SAVE-IMAGE runs synchronously inside the snapshot import.
       interpreter.writeImage = (name, bytes) => {
-        writeFileSync(this.resolve(name), bytes);
+        const filename = this.resolve(name);
+        writeFileSync(filename, outputBytes(filename, bytes));
         this.refresh();
       };
     }
@@ -88,7 +97,7 @@ export class HostFilesystem extends DevFilesystem {
     const filename = this.resolve(target);
     const bytes = await this.interpreter.readFile(name);
     await fs.mkdir(path.dirname(filename), {recursive: true});
-    await fs.writeFile(filename, bytes);
+    await fs.writeFile(filename, outputBytes(filename, bytes));
   }
   async publish() {
     for (const name of this.published ?? []) await this.publishFile(name);

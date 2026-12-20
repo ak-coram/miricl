@@ -25,6 +25,8 @@
 
 ;; 1 listen, 2 bound port, 3 accept, 4 read, 5 write, 6 probe, 7 close.
 ;; 8 is a blocking drain using the writable bit of the nonblocking probe.
+;; Only LISTEN takes a port instead of a handle. Zero requests an
+;; OS-assigned port on hosts that explicitly authorize it.
 (define-runtime-function $loopback
     (($op i32) ($handle i32) ($buffer :nullable-object) ($start i32) ($count i32) ($timeout :nullable-object))
     (:nullable-object)
@@ -32,7 +34,7 @@
            ($thread (ref $green-thread)) ($deadline f64) ($delay f64))
   #@(if (ref.is_null (table.get $loopback-services (i32.const 0)))
     (then (return (ref.i31 (i32.const -2)))))
-  #@(if (i32.or (i32.eqz (local.get $handle))
+  #@(if (i32.or (i32.and (i32.eqz (local.get $handle)) (i32.ne (local.get $op) (i32.const 1)))
       (i32.gt_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 7)))
     (then (return (ref.i31 (i32.const -3)))))
   #@(local.set $copy (i32.le_u (i32.sub (local.get $op) (i32.const 4)) (i32.const 1)))

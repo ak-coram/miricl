@@ -563,8 +563,11 @@ use a private packet built before service. Larger calls use packets.
 Fixed workers can read packet slots directly when validation and
 extraction share a callback-free interval. Computed IEEE calls can charge
 both checkpoints together and reuse an owned packet's validation if
-neither checkpoint can service work. Debugging and misses use ordinary
-application. Held primitives use their current operation
+neither checkpoint can service work. When only individual results are
+used, computed calls with up to four exact arguments can return the
+counted group directly to the caller's locals. For =multiple-value-call=,
+each argument group must provably supply one value. Debugging and misses
+use ordinary application. Held primitives use their current operation
 and conversions. A conversion that can service work requires fresh reads
 of later list arguments. Structure operations and [[*Generic function dispatch][generic dispatch]] can
 receive checked operands directly.
@@ -716,11 +719,13 @@ dynamic restoration can become a loop in fresh HIR. Each edge evaluates
 all arguments before rebinding private parameter cells and retains a
 checkpoint. Captured parameters and escaping exits prevent this rewrite.
 
-Remaining direct DEFUN calls can use the executing function's fixed worker.
-Non-tail primary calls retain frames and eligible tail calls replace them.
-A recursive singleton proof needs a concrete producer and agreement across
-call plans. Failed use or executable audits retry ordinary emission without
-dependent proofs.
+Remaining direct DEFUN and resolved lexical self calls can enter the
+executing function's fixed worker. Eligible tail calls replace the caller
+frame. Non-tail calls keep the callee frame visible while checking and
+collecting the primary value, the complete group or its requested
+components. A recursive singleton proof needs a concrete producer and
+agreement across call plans. Failed use or executable audits retry
+ordinary emission without dependent proofs.
 
 For small numeric bodies with one result, a fixed worker can store
 non-tail continuations and their live inputs in private chunks. This
@@ -1155,7 +1160,9 @@ strip's length. Other numeric types, callbacks and unsupported regions
 use ordinary traversal from the first unconsumed element.
 
 One or two inputs can pass elements or tails directly. Higher arities
-use APPLY. The list mapper's scalar prefix requires validated objects
+use APPLY. With one list, a fixed call can enter the shared mapper
+without building an argument list. The mapper follows the live list
+across callbacks. Its scalar prefix requires validated objects
 and inactive scheduling and debugging. A miss hands the snapshots,
 collector and cursors to ordinary invocation. MAPCAR collects primary
 values in fresh conses. MAPCAN and MAPCON concatenate destructively
@@ -1251,8 +1258,11 @@ mutable storage still require their own checks after callbacks or polls.
 
 =native-optimize-body= folds constants under Wasm semantics, simplifies
 branches and scopes, forwards copies, coalesces typed locals and replaces
-eligible joins with typed block results. Liveness includes loop backedges
-and exceptional exits. Stack reuse respects control and handler boundaries.
+eligible joins with typed block results. Liveness follows loop backedges
+and, in native bodies, links each protected call or throw to the innermost
+handler for runtime transfers. Unrecognized catches or an exhausted edge
+budget keep all locals live at calls and throws and disable slot sharing.
+Stack reuse respects control and handler boundaries.
 The encoder updates local indices, branch depths and relocations.
 
 A successful literal bit operation can establish that scheduling and
@@ -1556,9 +1566,13 @@ method. An omitted next-method list forbids CALL-NEXT-METHOD. An explicit
 empty list invokes NO-NEXT-METHOD on exhaustion.
 
 Lexical and escaped CALL-NEXT-METHOD retain their invocation's arguments
-and continuation. Replacement arguments must yield the same ordered set
-of applicable methods. A bounded check handles ordinary fixed cases and
-the live protocol handles the rest.
+and continuation. With no replacement arguments, a checked continuation
+can enter the next native body directly. The runtime verifies the live
+method function and packet and accounts for both checkpoints before
+sharing cleanup. Both backtrace entries remain visible. A serviceable
+checkpoint or a changed adapter takes the ordinary path. Replacement
+arguments must yield the same ordered set of applicable methods. A bounded
+check handles ordinary fixed cases and the live protocol handles the rest.
 
 A runtime-registered accessor can complete a bound read or proven write
 after checking the selected row, actual class, slot protocol, descriptor,
@@ -1804,17 +1818,27 @@ A saved image can omit cold library bodies and then requires a saved graph.
 
 *** Host adapters
 
+Image builds and Node launchers share a gzip encoder. It searches
+the preceding 32 KiB for matches, prices literals and references with
+block-local frequencies, and compares encoded block costs including
+Huffman headers and alignment. The encoder checks the chosen member
+by decoding it before publication. Browsers use native gzip decoding.
+The terminal selects this format for image and bundle destinations
+ending in =.wasm.gz=.
+
 Public compiler, cold and compiler-free images contain a gzip-compressed
 matching adapter in one =miricl.adapter.gz= custom section. =loadMiricl=
 from =miricl-loader.mjs= accepts image bytes and host source types, handles
 outer download compression, and instantiates with the embedded adapter.
 =getMiriclAdapter= exposes the checked bytes and adapter module.
 Before importing JavaScript the launcher checks the complete core module.
-It compiles plain images asynchronously so the engine can reuse compiled
-code at instantiation. For images carrying a =miricl.core= graph it
-validates the module synchronously. This blocks the calling thread during
-validation but avoids compiling a module that the adapter will discard
-when it separates the graph from the executable bytes.
+For streamed input it detects gzip from the incoming bytes, bounds
+decompression and feeds the same bytes to the browser's streaming Wasm
+compiler and the image reader. The reader retains the bytes for restoring
+and saving. An extracted component core needs its own check. For buffered
+input or if streaming compilation fails, the loader compiles plain images
+asynchronously. It checks saved images with =WebAssembly.validate= because
+the adapter separates the =miricl.core= graph from the executable bytes.
 =Miricl.instantiate= leaves adapter loading explicit. Saved images retain
 the same adapter.
 

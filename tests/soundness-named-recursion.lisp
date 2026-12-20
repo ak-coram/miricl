@@ -115,6 +115,51 @@
   (assert (eq *soundness-named-scope* :outside))
   (assert (= (funcall entry 5 0) 5)))
 
+;; A single worker can both project a recursive result and preserve the
+;; entire group. Reenter from a handler with the older frames still live.
+(let ((*compile-evaluations* t))
+  (eval '(defun soundness-named-project (n token seed all)
+           (declare (optimize (safety 1) (debug 1)))
+           (cond ((zerop n) (if seed (values (+ seed 0) token nil :four seed) (values)))
+                 (all (multiple-value-prog1 (soundness-named-project (1- n) token seed t)
+                        (+ n 0)))
+                 (t (multiple-value-bind (sum marker gap fourth original)
+                        (soundness-named-project (1- n) token seed nil)
+                      (values (+ n sum) marker gap fourth original)))))))
+(unwind-protect
+     (let ((fn #'soundness-named-project) (token (list :shared)))
+       (assert (compiled-function-p fn))
+       (assert (null (multiple-value-list (funcall fn 77 token nil t))))
+       (assert (equal (multiple-value-list (funcall fn 77 token 3 t))
+                      (list 3 token nil :four 3)))
+       (dolist (all '(nil t))
+         (assert (equal (multiple-value-list
+                          (catch 'project-exit
+                            (handler-bind
+                                ((type-error
+                                   (lambda (c)
+                                     (throw 'project-exit
+                                       (values (type-error-datum c)
+                                               (funcall fn 4 token 7 nil) nil token)))))
+                              (funcall fn 77 token :bad all))))
+                        (list :bad 17 nil token)))
+         (let ((group (multiple-value-list (funcall fn 5 token 9 nil))))
+           (assert (eq (second group) token))
+           (assert (equal group (list 24 token nil :four 9))))))
+  (fmakunbound 'soundness-named-project))
+
+;; Two instances of the same recursive worker must retain their own captures.
+(let* ((make (compile-native
+               '(lambda (token)
+                  (labels ((walk (n)
+                             (if (zerop n) (values 0 nil token)
+                                 (multiple-value-bind (sum gap marker) (walk (1- n))
+                                   (values (+ n sum) gap marker)))))
+                    #'walk))))
+       (left (funcall make :left)) (right (funcall make :right)))
+  (assert (equal (multiple-value-list (funcall left 10)) '(55 nil :left)))
+  (assert (equal (multiple-value-list (funcall right 9)) '(45 nil :right))))
+
 ;; A non-tail call must resume with the right input on each side of the
 ;; split. Exercise deep returns, checked promotion, and a transfer that
 ;; reenters the same function while the original frames remain live.

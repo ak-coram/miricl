@@ -59,6 +59,65 @@ Disconnect the client and stop its listener with =(swank:stop-server 4010)=
 or =(slynk:stop-server 4011)=. Stop all listeners and clients before
 saving the image. Start the server explicitly after restoring it.
 
+*** Start miricl from Emacs
+
+Install the [[file:README.org::*Develop locally with Node.js][single-file launcher]] and the Emacs package for SLIME or
+SLY. Check that =M-: (executable-find "miricl")= finds the launcher.
+Add the block for your editor to your Emacs init file.
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'slime
+  (add-to-list 'slime-lisp-implementations
+               '(miricl ("miricl" "--swank")
+                        :init (lambda (file _)
+                                (format "(swank:start-server %S :style :spawn)\n" file)))
+               t))
+#+end_src
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'sly
+  (add-to-list 'sly-lisp-implementations
+               '(miricl ("miricl" "--slynk")
+                        :init (lambda (file _)
+                                (format "(slynk:start-server %S :style :spawn)\n" file)))
+               t))
+#+end_src
+
+Evaluate the block with =M-x eval-region=. Use =M-- M-x slime= or
+=M-- M-x sly= and select =miricl=. Try =(values 42 43)= at the prompt.
+To make miricl the default, set =(setq slime-default-lisp 'miricl)=
+or =(setq sly-default-lisp 'miricl)=.
+
+Emacs launches miricl as a subprocess. Each flag loads the bundled
+Swank or Slynk and permits one listener on an OS-assigned port.
+Emacs sends the =:init= form over standard input to start the server.
+The server writes the bound port to Emacs's temporary file and Emacs
+connects over loopback. This skips compilation of the editor's Lisp
+sources. Leave =--directory= unset so miricl can reach the port file.
+
+Repeat the command to start another independent miricl. If SLIME asks
+whether to create an additional inferior Lisp, answer yes. Each process
+gets its own port. To end a session, disconnect and enter =:quit= in
+its inferior Lisp buffer.
+
+For [[file:README.org::*Pass options to Node.js][Node.js options]], put each flag before the server option in the
+command list. For example, the SLIME command can be
+
+#+begin_src emacs-lisp
+("miricl" "--node-arg" "--stack-size=1024"
+          "--node-arg" "--wasm-stack-switching-stack-size=1024"
+          "--swank")
+#+end_src
+
+For a plain REPL over standard input and output with no socket,
+evaluate the following forms in Emacs. This uses the built-in
+=inf-lisp= package and leaves the editor servers off.
+
+#+begin_src emacs-lisp
+(require 'inf-lisp)
+(run-lisp "miricl")
+#+end_src
+
 *** Complete JavaScript bindings
 
 In a [[file:README.org::*Prepare npm dependencies][prepared React project]], evaluate
@@ -142,8 +201,14 @@ skips =editor.lisp= and both editor libraries.
 
 ** Clojure
 
+Run =miriclj --nrepl= to start a terminal session with its own
+OS-assigned port. Use =M-x cider-connect-clj= with the loopback address
+and port printed at startup. Evaluate =(:port editor)= in the =user=
+namespace to look up the port again. Use =miriclj --nrepl-port 7888=
+for a fixed port.
+
 The [[file:miriclj/README.org][miriclj development page]] starts nREPL on =?dev= with either
-relay. For a standalone session use the Node terminal.
+relay. With separate downloads, start the Node terminal as follows.
 
 #+begin_src sh
 node miricl.js miriclj-repl.wasm --directory . --editor-port 7888

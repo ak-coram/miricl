@@ -192,8 +192,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
       (setf (hir-function-values *hir-function*)
         (delete-if (lambda (v) (gethash v removed))
                    (nconc values (nreverse (ldiff (hir-function-values *hir-function*) values)))))
-      (loop for value in (hir-function-values *hir-function*) for id from 0
-            do (setf (hir-value-id value) id)
+      (loop with id = 0 for value in (hir-function-values *hir-function*)
+            do (setf (hir-value-id value) id) (incf id)
             finally (setf (hir-function-value-count *hir-function*) id))
       (hir-refresh-predecessors *hir-function*))))
 

@@ -173,7 +173,7 @@ function reportFields(error) {
 self.onmessage = async ({data}) => {
   try {
     if (data.type === 'initialize') {
-      interpreter = await loadMiricl(data.bytes, {
+      interpreter = await loadMiricl(new Blob([data.bytes]), {
         dev: data.development && {...data.development,
           onStatus: state => self.postMessage({type: 'development', state})},
         onOutput: output => self.postMessage({type: 'output', output}),

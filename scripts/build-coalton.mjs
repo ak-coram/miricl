@@ -3,11 +3,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
 import {examples, documentationSource} from '../coalton/examples.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {versionAssets} from './version-assets.mjs';
-import {gzipSnapshot} from './wasm-size.mjs';
+import {gzipImage} from './image-gzip.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/coalton/coalton.wasm',
   output = 'build/coalton/site', ...options] = process.argv.slice(2);
@@ -51,15 +50,16 @@ await Promise.all([
   fs.writeFile(path.join(output, 'examples.mjs'),
     exampleSource.replaceAll('@@REVISION@@', revision)),
   ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
+  fs.copyFile(path.join(root, 'scripts/app-assets.mjs'), path.join(output, 'app-assets.mjs')),
   fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
   ...['coalton.mjs', 'repl-debugger.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   fs.copyFile(path.join(root, 'vendor/coalton/LICENSE.txt'), path.join(output, 'LICENSE.txt')),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE')),
 ]);
-const compressedCheckpoint = checkpoint && gzipSnapshot(checkpoint);
+const compressedCheckpoint = checkpoint && gzipImage(checkpoint);
 for (const name of ['miricl.wasm.gz', 'coalton.wasm.gz', 'coalton-image.wasm.gz']) {
   const data = name === 'coalton-image.wasm.gz' ? compressedCheckpoint
-    : checkpoint ? null : gzipSync(name === 'miricl.wasm.gz' ? image : core, {level: 9});
+    : checkpoint ? null : gzipImage(name === 'miricl.wasm.gz' ? image : core);
   if (data) await fs.writeFile(path.join(output, name), data);
   else await fs.rm(path.join(output, name), {force: true});
 }
@@ -76,7 +76,7 @@ for (const dependency of dependencies) {
 }
 await fs.writeFile(path.join(output, 'DEPENDENCY-LICENSES.txt'), notices.join('\n\n'));
 const assetVersion = await versionAssets(output, ['index.html', 'client.mjs', 'repl-debugger.mjs', 'app.mjs', 'worker.mjs', 'examples.mjs', 'session-store.mjs', 'coalton.mjs',
-  'miricl-loader.mjs', ...dataAssets]);
+  'miricl-loader.mjs', 'app-assets.mjs', ...dataAssets]);
 await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision, assetVersion, dependencies,
   imageSha256: sha256(image), coreSha256: sha256(core), coreBytes: core.length,
   backend: 'native-wasm', initializedImage: Boolean(checkpoint),

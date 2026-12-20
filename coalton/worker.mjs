@@ -1,13 +1,7 @@
 import {createCoalton} from './coalton.mjs';
+import {compressedFile} from './app-assets.mjs';
 let session, busy = false;
 const debuggerStops = new Map();
-const resource = async (name, options) => {
-  const response = await fetch(new URL(name, import.meta.url), options);
-  if (!response.ok) throw new Error(`Unable to load ${name}: ${response.status}`);
-  return response;
-};
-const bytes = async name => new Uint8Array(await new Response((await resource(name)).body
-  .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 onmessage = async ({data}) => {
   // Evaluation is suspended while a stop is open. Debugger commands must pass
   // through even though the ordinary evaluation request is still busy.
@@ -25,15 +19,12 @@ onmessage = async ({data}) => {
   busy = true;
   try {
     if (data.type === 'start') {
-      const build = await (await resource('build.json', {cache: 'no-store'})).json();
-      let image, core = null;
-      if (build.initializedImage) {
-        postMessage({type: 'status', message: 'Loading Coalton snapshot'});
-        image = await bytes(`coalton-image.wasm.gz?v=${build.snapshotSha256}`);
-      } else {
-        [image, core] = await Promise.all([bytes('miricl.wasm.gz'), bytes('coalton.wasm.gz')]);
-      }
-      session = await createCoalton(image, core, {
+      const manifest = await fetch(new URL('build.json', import.meta.url), {cache: 'no-store'});
+      if (!manifest.ok) throw new Error('The Coalton build manifest is unavailable.');
+      const build = await manifest.json();
+      const image = build.initializedImage ? `coalton-image.wasm.gz?v=${build.snapshotSha256}` : 'miricl.wasm.gz';
+      const core = build.initializedImage ? null : compressedFile('coalton.wasm.gz');
+      session = await createCoalton(new URL(image, import.meta.url), core, {
         replPackage: 'COMMON-LISP-USER',
         onDebugger: event => {
           if (event.type === 'stopped') {

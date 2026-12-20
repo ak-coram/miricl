@@ -1231,6 +1231,13 @@ class JavaScriptHost {
           throw new RangeError('Invalid JavaScript printing column or prefix.');
         return this.makeText(this.#prettyDocuments.get(a)(Math.max(0, column), prefix));
       }
+      case 59: {
+        // A browser origin has no bearing on the machine running Lisp.
+        let name;
+        try { name = builtin?.('node:os').hostname(); }
+        catch { return null; }
+        return name ? this.makeText(name) : null;
+      }
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }
   }

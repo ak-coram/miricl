@@ -220,24 +220,46 @@
         (#x0b (when scopes (setf (aref ends (pop scopes)) i)))))
     (values ends elses)))
 
-(defun native-op-flow (ops)
-  (declare (type simple-vector ops))
+(defun native-op-flow (ops &optional bytes)
+  (declare (type simple-vector ops) (type (or null vector) bytes))
+  ;; The first value keeps all handler barriers. The second requires
+  ;; all-live calls and distinct slots if any handler lacks precise edges.
   (multiple-value-bind (ends elses) (native-control-matches ops)
    (declare (type simple-vector ends elses))
-   (let ((size (length ops)) (scopes nil) (exceptions nil))
-    (declare (type (unsigned-byte 32) size) (type list scopes) (type boolean exceptions))
+   (let ((size (length ops)) (scopes nil) (exceptions nil) (fallback nil)
+         (handlers nil) (budget 8192))
+    (declare (type (unsigned-byte 32) size budget) (type list scopes handlers)
+             (type boolean exceptions fallback))
     (dotimes (i size)
       (declare (type (unsigned-byte 32) i))
       (let* ((op (aref ops i)) (code (native-op-code op)) (next (and (< (1+ i) size) (1+ i)))
              (successors (and next (list next))))
         (declare (type (or null (unsigned-byte 32)) next) (type list successors))
         (case code
-          ((#x02 #x03 #x1f) (push i scopes) (when (= code #x1f) (setq exceptions t)))
+          ((#x02 #x03) (push i scopes))
+          (#x1f
+           ;; Catch depth is relative to the enclosing scopes. All admitted
+           ;; tables catch the same tag, so only the innermost can receive it.
+           (setq exceptions t)
+           (let ((end (and bytes (not fallback) scopes (aref ends i)
+                           (eql (native-op-code (aref ops (car scopes))) #x02)
+                           (native-transfer-catch-p bytes op) (aref ends (car scopes)))))
+             (if (and end (< (1+ end) size))
+                 (push (cons (aref ends i) (1+ end)) handlers)
+                 (setq fallback t handlers nil)))
+           (push i scopes))
           (#x04 (push (if (aref elses i) (1+ (aref elses i)) (aref ends i)) successors)
                 (push i scopes))
           (#x05 (setq successors (list (aref ends (first scopes)))))
-          (#x0b (pop scopes))
-          ((#x00 #x08 #x0f #x12) (setq successors nil))
+          (#x0b (when (and handlers (= i (caar handlers))) (pop handlers))
+                (pop scopes))
+          ((#x00 #x0f) (setq successors nil))
+          ((#x08 #x10 #x12)
+           (unless (= code #x10) (setq successors nil))
+           (when handlers
+             (if (plusp budget)
+                 (progn (decf budget) (push (cdar handlers) successors))
+                 (setq fallback t handlers nil))))
           ((#x0c #x0d)
            (unless (= code #x0d) (setq successors nil))
            (let ((target (native-op-target (native-op-argument op) scopes ends ops)))
@@ -248,7 +270,7 @@
              (let ((target (native-op-target depth scopes ends ops)))
                (when (and target (< target size)) (pushnew target successors))))))
         (setf (native-op-successors op) successors)))
-    exceptions)))
+    (values exceptions fallback))))
 
 (defun native-liveness-blocks (ops)
   (declare (type simple-vector ops))
@@ -291,9 +313,8 @@
 (defun native-op-liveness-lisp (ops total exceptions &optional blocks)
   (declare (type simple-vector ops) (type (unsigned-byte 32) total)
            (type (or null simple-vector) blocks))
-  ;; Handler-bearing functions conservatively read every local at each call.
-  ;; This protects landing-pad state even though exceptional edges are not
-  ;; represented in the normal CFG. Those functions are not coalesced.
+  ;; If exceptional edges are incomplete, conservatively read every local
+  ;; at each call and throw. Those functions are not coalesced.
   (let ((all (1- (ash 1 total))) (blocks (or blocks (native-liveness-blocks ops)))
         (cyclic nil) (changed t))
     (declare (type (integer 0 *) all) (type simple-vector blocks) (type boolean cyclic changed))
@@ -515,9 +536,8 @@
         (let ((local (native-op-argument op)))
           (declare (type (unsigned-byte 32) local))
           (incf (aref uses local))
-          ;; Exceptional successors conservatively forbid sharing, so their
-          ;; interference graph cannot affect the allocation. Avoid building
-          ;; its dense call-site cliques just to assign distinct colors below.
+          ;; The all-live fallback forbids sharing. Avoid building dense
+          ;; call-site cliques just to assign distinct colors below.
           (when (and (not exceptions) (member (native-op-code op) '(#x21 #x22)))
             (let* ((bit (ash 1 local)) (live (logandc2 (native-op-live-out op) bit)))
               (declare (type (integer 0 *) bit live))
@@ -1001,21 +1021,23 @@
     (setq ops (native-simplify-ops ops bytes))
     (native-forward-locals ops (+ offset count) offset local-types)
     (native-result-blocks ops bytes offset local-types)
-    (let ((exceptions (native-op-flow ops))
+    (let ((exceptions nil) (fallback nil)
           (relocations (and *wasm-function-relocations*
                            (gethash *wasm-current-function* *wasm-function-relocations*)))
           (new-relocations nil) (blocks nil) (mapping nil) (second-mapping nil))
-      (setq blocks (native-op-liveness ops (+ offset count) exceptions))
+      (multiple-value-setq (exceptions fallback)
+        (native-op-flow ops (unless *native-module-stack-effects* bytes)))
+      (setq blocks (native-op-liveness ops (+ offset count) fallback))
       (native-stackify-ops ops exceptions local-types (+ offset count))
       ;; Recompute liveness after eliminating stores, then color the CFG.
-      (native-op-liveness ops (+ offset count) exceptions blocks)
+      (native-op-liveness ops (+ offset count) fallback blocks)
       (multiple-value-setq (count local-types mapping)
-        (native-coalesce-ops ops offset count exceptions local-types))
+        (native-coalesce-ops ops offset count fallback local-types))
       (native-fold-locals ops)
-      (native-op-liveness ops (+ offset count) exceptions blocks)
+      (native-op-liveness ops (+ offset count) fallback blocks)
       (native-stackify-ops ops exceptions local-types (+ offset count))
       (multiple-value-setq (count local-types second-mapping)
-        (native-coalesce-ops ops offset count exceptions local-types))
+        (native-coalesce-ops ops offset count fallback local-types))
       (when decoded-ops
         (dotimes (i (length mapping))
           (when (aref mapping i) (setf (aref mapping i) (aref second-mapping (aref mapping i))))))

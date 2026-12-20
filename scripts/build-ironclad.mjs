@@ -4,7 +4,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {collectCompilationStatistics} from './compilation-statistics.mjs';
@@ -75,8 +75,8 @@ await fs.copyFile(applicationLoaderPath(imageFile), path.join(output, 'miricl-lo
 await fs.copyFile(path.join(upstream, 'benchmark/benchmark-implementation.lisp'), path.join(output, 'upstream-benchmarks.lisp'));
 await fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'IRONCLAD-LICENSE'));
 await fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE'));
-const runtimeGzip = gzipSync(image, {level: 9});
-const coreGzip = gzipSync(core, {level: 9});
+const runtimeGzip = gzipImage(image);
+const coreGzip = gzipImage(core);
 await fs.writeFile(path.join(output, 'miricl.wasm.gz'), runtimeGzip);
 await fs.writeFile(path.join(output, 'ironclad.wasm.gz'), coreGzip);
 await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({

@@ -460,23 +460,27 @@
   (wat-fail-when #@(i32.ne (call $tag (call $car (call $property-cell (local.get $properties)
                   ,(clos-library-reference :function)))) (i32.const 8)) :malformed-form))
 
-;; Read the three live operands of a primary method together. A failure
-;; goes through the normal complete walk for properness and arity errors.
-(define-runtime-function $checked-method-triple
-    (($data :nullable-object)) (:nullable-object :nullable-object :nullable-object)
-  (:locals ($cell (ref $cons)) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
-  #@(block $invalid
+;; Read the three live operands of a primary method together. A failed
+;; probe keeps the ordinary complete walk for properness and arity errors.
+(defun read-method-triple-wat (failure)
+  (wat-fragment #@(block $complete
     (block $not-cons (result (ref null eq))
       ,@(loop for name in '($method $rest $next)
               for cursor = '(local.get $data) then '(struct.get $cons $cdr (local.get $cell))
               append
               `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,cursor))
                 (local.set ,name (struct.get $cons $car (local.get $cell)))
-                (br_if $invalid (i32.eqz (call $lisp-value-p (local.get ,name))))))
-      (if (ref.is_null (struct.get $cons $cdr (local.get $cell)))
-        (then (return (local.get $method) (local.get $rest) (local.get $next))))
-      (br $invalid))
-    (drop))
+                (br_if ,failure (i32.eqz (call $lisp-value-p (local.get ,name))))))
+      (br_if $complete (ref.is_null (struct.get $cons $cdr (local.get $cell))))
+      (br ,failure))
+    (br ,failure))))
+
+(define-runtime-function $checked-method-triple
+    (($data :nullable-object)) (:nullable-object :nullable-object :nullable-object)
+  (:locals ($cell (ref $cons)) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object))
+  #@(block $invalid
+    ,(read-method-triple-wat '$invalid)
+    (return (local.get $method) (local.get $rest) (local.get $next)))
   (wat-arity 3 3 #@(call $checked-apply-count (local.get $data)))
   #@(unreachable))
 
@@ -773,7 +777,7 @@
            ($root :nullable-object) ($live (ref null $cons)) ($cell (ref $cons)) ($adapter (ref $direct-function))
            ($slot i32) ($plan (ref $method-worker)) ($wide (ref $native-wide-entry))
            ($body (ref $obj)) ($scalar (ref null $native-scalar-function)) ($direct (ref null $native-function))
-           ($context :nullable-object))
+           ($context (ref null $method-context)))
   #@(local.set $mode (struct.get $direct-function $mode (local.get $entry)))
   #@(local.set $method (struct.get $direct-function $slot (local.get $entry)))
   #@(if (i32.eq (local.get $mode) (i32.const 9))
@@ -831,8 +835,8 @@
           (local.set $wide ,(method-wide-entry-wat))
           (call $native-validate-packet (ref.as_non_null (local.get $packet)))
           ,(native-bounded-work-debit-wat '(i32.const 1))
-          (return_call $method-wide-worker (ref.as_non_null (local.get $direct)) (local.get $context)
-            (ref.as_non_null (local.get $packet)) (local.get $wide)))
+          (return_call $method-wide-worker (local.get $context) (local.get $wide)
+            (ref.as_non_null (local.get $direct))))
         ;; Service, debugger and changed attachment use the captured body
         ;; and the same lexical context through the ordinary APPLY entry.
         (return_call $apply (local.get $body)
@@ -1217,27 +1221,168 @@
     (return_call $method-sequence-step (local.get $next) (ref.cast (ref $objects) (local.get $arguments))))
   #@(return_call $apply (local.get $next) (array.new_fixed $objects 1 (local.get $context))))
 
-;; The checked packet has 4..15 actuals. Pass every one of them with the
-;; lexical context, padding only beyond the supplied count. The mutable
-;; packet adapter usage hint does not apply to a positional call.
-(define-runtime-function $method-wide-worker
-    (($name (ref $native-function)) ($context :nullable-object) ($packet (ref $objects))
-     ($entry (ref $native-wide-entry))) (:nullable-object)
-  (:locals ($usage i32) ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
-           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  #@(local.set $usage (i32.sub (i32.shl (i32.const 1) (array.len (local.get $packet))) (i32.const 1)))
-  (native-framed-worker-wat
-    #@(call_ref $native-wide-entry (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
+;; Pad missing positions without consulting the mutable usage hint.
+(defun method-packet-slots-wat (width &optional (start 0))
+  (loop for index from start below width collect
+        `(extern.convert_any (call $native-packed-argument (local.get $packet) (i32.const ,index)))))
+
+;; Every caller builds a fresh lexical context with the original checked
+;; packet. Its argument field is immutable. No service or guest code
+;; separates selection from these reads.
+(define-runtime-function $method-selected-body
+    (($context (ref null $method-context)) ($entry (ref null $native-wide-entry)) ($name (ref $native-function)))
+    (externref)
+  (:locals ($packet (ref $objects)))
+  #@(local.set $packet (ref.cast (ref $objects) (struct.get $method-context $args (local.get $context))))
+  ;; Only a checked wide attachment with 4..15 actuals supplies ENTRY.
+  #@(if (i32.eqz (ref.is_null (local.get $entry)))
+    (then (return_call_ref $native-wide-entry
+      (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
       ,@(loop for index below 4 collect
           `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
-      ,@(nthcdr 4 (native-packet-slots-wat 15))
-      (local.get $entry))
-    t))
+      ,@(method-packet-slots-wat 15 4)
+      (ref.as_non_null (local.get $entry)))))
+  #@(if (ref.is_null (struct.get $native-function $direct (local.get $name)))
+    (then (return_call_ref $native-scalar-entry (extern.convert_any (local.get $name))
+      (i32.add (array.len (local.get $packet)) (i32.const 1)) (extern.convert_any (local.get $context))
+      ,@(method-packet-slots-wat 4)
+      (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name))))))
+  #@(return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
+    (extern.convert_any (local.get $context)) ,@(method-packet-slots-wat 3)
+    (call $native-narrow-entry (local.get $name)
+      (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
+
+;; The private primitive made no dynamic bindings of its own. Share its
+;; snapshot and cleanup while retaining both backtrace entries, including
+;; during result admission and transfers. Match each caller's result ABI.
+(defmacro define-method-worker (name demand &key paired)
+  `(define-runtime-function ,name
+       (($context (ref null $method-context)) ($entry (ref null $native-wide-entry))
+        ($name (ref $native-function))
+        ,@(when paired '(($outer :nullable-object)))
+        ,@(when (eq demand :external) '(($flags i32))))
+       ,(ecase demand
+          (:full '(:nullable-object))
+          (:external '(externref))
+          (:capture '(externref externref externref externref i32)))
+     (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+              ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object)
+              ,@(when paired '(($inner-slot i32) ($inner-frame :nullable-object))))
+     (native-framed-worker-wat
+       #@(call $method-selected-body (local.get $context) (local.get $entry) (local.get $name))
+       ,(not (eq demand :external)) ',(and paired '$outer))
+     ,@(when (eq demand :capture) (list '#@(return_call $native-fixed-captured-result)))))
+
+(define-method-worker $method-next-worker :full :paired t)
+(define-method-worker $method-next-fixed :external :paired t)
+(define-method-worker $method-next-captured :capture :paired t)
+(define-method-worker $method-wide-worker :full)
+(define-method-worker $method-fixed :external)
+(define-method-worker $method-captured :capture)
+
+;; The generic selector or a lexical continuation supplies the committed
+;; method program. Validate the packet, descriptor and the live :FUNCTION
+;; cell in one callback-free interval. Every body owes one application
+;; checkpoint. Continuations also owe METHOD-SEQUENCE-STEP's checkpoint.
+(define-runtime-function $method-select
+    (($selected :nullable-object) ($args :nullable-object) ($units i32))
+    ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
+  (:locals ($step (ref $direct-function)) ($packet (ref $objects)) ($count i32)
+           ($data :nullable-object) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
+           ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body :nullable-object)
+           ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
+           ($scalar (ref null $native-scalar-function)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (block $not-object (result (ref null eq))
+      (local.set $step (br_on_cast_fail $not-object (ref null eq) (ref $direct-function) (local.get $selected)))
+      (br_if $miss (i32.ne ,(wat-header-kind '(local.get $step)) (i32.const 8)))
+      (br_if $miss (struct.get $obj $n (local.get $step)))
+      (br_if $miss (i32.gt_u (i32.sub (struct.get $direct-function $mode (local.get $step)) (i32.const 8)) (i32.const 1)))
+      (local.set $packet (br_on_cast_fail $not-object (ref null eq) (ref $objects) (local.get $args)))
+      (br_if $miss (i32.gt_u (local.tee $count (array.len (local.get $packet))) (i32.const 15)))
+      (local.set $data (struct.get $direct-function $slot (local.get $step)))
+      (if (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 9))
+        (then ,(read-method-triple-wat '$miss))
+        (else (local.set $method (local.get $data))))
+      (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $method))))
+      (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $method))) (i32.const 23)))
+      (local.set $cell (br_on_null $miss (call $standard-method-function-cell
+        (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))))
+      (local.set $adapter (br_on_cast_fail $not-object (ref null eq) (ref $direct-function)
+        (struct.get $cons $car (local.get $cell))))
+      (br_if $miss (i32.ne (struct.get $direct-function $mode (local.get $adapter)) (i32.const 18)))
+      (local.set $body (struct.get $direct-function $slot (local.get $adapter)))
+      (local.set $direct (call $callback-entry (local.get $body) (i32.add (local.get $count) (i32.const 1))))
+      (if (ref.is_null (local.get $direct))
+        (then
+          (br_if $miss (i32.gt_u (local.get $count) (i32.const 4)))
+          (local.set $scalar (br_on_cast_fail $not-object (ref null eq) (ref $native-scalar-function) (local.get $body)))
+          (br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
+          (br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
+          (local.set $direct (local.get $scalar)))
+        (else (if (i32.ge_u (local.get $count) (i32.const 4))
+          (then (local.set $entry ,(method-wide-entry-wat))))))
+      (br_if $miss (i32.eqz (call $native-valid-packet-p (local.get $packet))))
+      ,(native-bounded-work-debit-wat '(local.get $units))
+      (return (struct.new $method-context (call $allocate-object-tag (i32.const 53))
+        (i32.const 0) (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
+        (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))
+        (local.get $entry) (local.get $direct)))
+    (drop))
+  #@(ref.null $method-context) #@(ref.null $native-wide-entry) #@(ref.null $native-function))
+
+;; The entry checkpoint has already run. Check the two trailing padding
+;; slots as well as the empty replacement list before skipping APPLY.
+(define-runtime-function $method-select-next
+    (($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
+    ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
+  (:locals ($context (ref $method-context)))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $method-context) (local.get $a))))
+    ,@(loop for slot in '($b $c $d) collect
+        `(br_if $miss (i32.eqz (ref.is_null (local.get ,slot)))))
+    (br_if $miss (i32.eqz (call $lisp-value-p (local.get $a))))
+    (local.set $context (ref.cast (ref $method-context) (local.get $a)))
+    (br_if $miss (struct.get $obj $n (local.get $context)))
+    (return_call $method-select (struct.get $method-context $next (local.get $context))
+      (struct.get $method-context $args (local.get $context)) (i32.const 2)))
+  #@(ref.null $method-context) #@(ref.null $native-wide-entry) #@(ref.null $native-function))
+
+;; BR_ON_NULL leaves the selected context, entry and body on the stack.
+(defun method-next-transfer-wat (demand)
+  (wat-fragment
+    #@(block $miss
+      (call $method-select-next (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+      (br_on_null $miss)
+      (return_call ,(ecase demand (:full '$method-next-worker) (:external '$method-next-fixed)
+                           (:capture '$method-next-captured))
+        (local.get $name) ,@(when (eq demand :external) '((local.get $flags)))))))
+
+;; Reuse the fixed dispatcher's ready observation and preserve its miss
+;; flag. A selected public program must run exactly once, even on a miss
+;; in the direct body probe. Completed accessors already supplied a result.
+(defun generic-fixed-transfer-wat (captured)
+  (let ((args '((local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+    (wat-fragment
+      #@(block
+        (call $generic-recent-plan-ready (local.get $name) ,@args (i32.const 1) (i32.const 0) (i32.const 0))
+        (br_if $completed)
+        (local.set $result (br_on_null $ordinary))
+        (block $public
+          (br_if $public (i32.eqz (ref.test (ref $direct-function) (local.get $result))))
+          (br_if $public (i32.gt_u (i32.sub (struct.get $direct-function $mode
+            (ref.cast (ref $direct-function) (local.get $result))) (i32.const 8)) (i32.const 1)))
+          (call $method-select (local.get $result) (call $generic-recent-small-packet ,@args) (i32.const 1))
+          (br_on_null $public)
+          (return_call ,(if captured '$method-captured '$method-fixed)
+            ,@(unless captured '((local.get $flags)))))
+        (br $completed (call $generic-recent-invoke-ready (local.get $name) ,@args (local.get $result)))))))
 
 ;; INVOKE-METHOD just read the live method function. Its lexical context
 ;; retains the original packet for any escaped next-method continuation.
 (define-runtime-function $apply-method-body
-    (($body :nullable-object) ($context :nullable-object) ($args (ref $objects))) (:nullable-object)
+    (($body :nullable-object) ($context (ref $method-context)) ($args (ref $objects))) (:nullable-object)
   (:locals ($worker (ref null $native-scalar-function)) ($count i32)
            ($direct (ref null $native-function)) ($wide (ref null $native-wide-entry)))
   #@(if (i32.and (i32.eqz (global.get $debug-evaluating)) (ref.test (ref $direct-function) (local.get $body)))
@@ -1266,8 +1411,8 @@
     (call $native-validate-packet (local.get $args))
     ,(native-bounded-work-debit-wat '(i32.const 1))
     (if (i32.eqz (ref.is_null (local.get $wide)))
-      (then (return_call $method-wide-worker (ref.as_non_null (local.get $direct)) (local.get $context)
-        (local.get $args) (ref.as_non_null (local.get $wide)))))
+      (then (return_call $method-wide-worker (local.get $context) (local.get $wide)
+        (ref.as_non_null (local.get $direct)))))
     (if (i32.eqz (ref.is_null (local.get $direct)))
       (then (return_call $native-direct-full (ref.as_non_null (local.get $direct)) (local.get $context)
           ,@(loop for index below 3 collect
@@ -1282,7 +1427,7 @@
 (define-runtime-function $invoke-method
     (($gf :nullable-object) ($method :nullable-object) ($rest :nullable-object)
      ($args :nullable-object) ($continuation :nullable-object) ($forbidden i32)) (:nullable-object)
-  (:locals ($saved :nullable-object) ($context :nullable-object) ($result :nullable-object)
+  (:locals ($saved :nullable-object) ($context (ref $method-context)) ($result :nullable-object)
            ($root :nullable-object) ($function :nullable-object) ($thrown i32))
   (wat-fail-when #@(i32.ne (call $tag (local.get $method)) (i32.const 23)) :malformed-form)
   ;; A staged call can supply a method context, an owned packet, or a public
@@ -2396,6 +2541,7 @@
     (local.set $value (call $car (local.get $cell)))
     (br_if $unknown (i32.eqz (call $lisp-value-p (local.get $value))))
     (if (ref.eq (local.get $value) (local.get $argument)) (then (return (i32.const 1))))
+    (if ,(wat-i31-pair-p '$value '$argument) (then (return (i32.const 0))))
     (local.set $tag (call $tag (local.get $argument)))
     (if (i32.ne (local.get $tag) (call $tag (local.get $value))) (then (return (i32.const 0))))
     ;; Rationals/complex components and arbitrary-width magnitudes can
@@ -2404,7 +2550,7 @@
     (if (i32.eq (local.get $tag) (i32.const 1))
       (then (br_if $unknown (i32.eqz (i32.and (call $scalar-integer-p (local.get $argument))
         (call $scalar-integer-p (local.get $value)))))))
-    (return (call $eql (local.get $value) (local.get $argument))))
+    (return_call $eql-same-tag (local.get $value) (local.get $argument) (local.get $tag)))
   #@(i32.const -1))
 
 ;; Projection and negative verification walk the same live list. Advance
@@ -3472,7 +3618,7 @@
            ($version :nullable-object) ($history :nullable-object)
            ($method (ref null $obj)) ($body (ref null $native-function))
            ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
-           ($required i32) ($layout i32) ($tuple-layout i32) ($observation :nullable-object) ($poll i64) ($hint (ref $generic-variable-plan))
+           ($required i32) ($layout i32) ($tuple-layout i32) ($full-lookup i32) ($observation :nullable-object) ($poll i64) ($hint (ref $generic-variable-plan))
            ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
@@ -3579,7 +3725,10 @@
             (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
           (local.set $observation) (local.set $row)
           (br_if $looked-up (i32.eqz (ref.is_null (local.get $row)))))
-      ;; Unfinished migration and long collisions retain the full lookup.
+      ;; All short projections, including EQL, decline before a checkpoint
+      ;; could service work. The full lookup can poll. Keep that distinction
+      ;; even when both paths produce a whole tuple.
+      (local.set $full-lookup (i32.const 1))
       ;; A serviced checkpoint discards the original dispatch selection.
       (local.set $layout (i32.const 0))
       (local.set $observation (ref.null eq))
@@ -3599,7 +3748,7 @@
           (local.set $observation (local.get $observed-class))
           (local.set $observed-class (ref.null eq)))))
     (local.set $version (global.get $generic-dispatch-version))
-    (br_if $miss (i32.eqz (if (result i32) (i32.and (i32.eqz (local.get $layout)) (ref.is_null (local.get $observed-class)))
+    (br_if $miss (i32.eqz (if (result i32) (i32.and (local.get $full-lookup) (ref.is_null (local.get $observed-class)))
       (then (call $generic-index-current-p (local.get $gf) (local.get $recent)
         (local.get $history) (local.get $version)))
       (else (call $generic-index-eligible-p (local.get $gf) (local.get $recent) (local.get $version))))))
@@ -3909,12 +4058,13 @@
       (local.set $cell (call $car (local.get $cell)))
       (if (i32.eqz (call $lisp-value-p (local.get $cell))) (then (return (i32.const -2))))
       (if (ref.eq (local.get $argument) (local.get $cell)) (then (return (i32.const 0))))
+      (if ,(wat-i31-pair-p '$argument '$cell) (then (return (i32.const -1))))
       (local.set $tag (call $tag (local.get $argument)))
       (if (i32.ne (local.get $tag) (call $tag (local.get $cell))) (then (return (i32.const -1))))
       ;; Ratio and complex comparisons can traverse arbitrary-precision limbs.
       (if (i32.or (i32.eq (local.get $tag) (i32.const 2)) (i32.eq (local.get $tag) (i32.const 5)))
         (then (return (i32.const -2))))
-      (return (select (i32.const 0) (i32.const -1) (call $eql (local.get $argument) (local.get $cell))))))
+      (return (select (i32.const 0) (i32.const -1) (call $eql-same-tag (local.get $argument) (local.get $cell) (local.get $tag))))))
   #@(local.set $rank (i32.const 1))
   #@(loop $classes
     (if (ref.is_null (local.get $cpl)) (then (return (i32.const -1))))
@@ -4599,6 +4749,8 @@
   ($generic-key-profile) ($generic-variable-plan) ($generic-variable-plan-ready-p) ($generic-variable-context) ($generic-variable-invoke)
   ($generic-variable-remember) ($generic-hinted-variable-plan) ($generic-variable-effective) ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($method-sequence-step) ($method-sequence) ($method-worker-call) ($prepare-method-worker) ($method-wide-worker)
+  ($method-select) ($method-select-next) ($method-selected-body) ($method-next-worker) ($method-next-fixed) ($method-next-captured)
+  ($method-fixed) ($method-captured)
   ($standard-method-function-cell) ($checked-method-triple)
   ($method-bound-call) ($method-bound-general) ($method-bound-invoke) ($method-binding)
   ($method-bound-public) ($method-program-snapshot) ($method-program-data) ($checked-method-step) ($checked-method-operand)

@@ -1,5 +1,5 @@
 // The browser REPL and Node tests use the same Coalton compiler and library.
-import {loadMiricl} from './miricl-loader.mjs';
+import {loadApplication} from './app-assets.mjs';
 
 export function coaltonInput(source, mode = 'lisp', {persistentPackage = false} = {}) {
   if (typeof source !== 'string') throw new TypeError('Expected source text.');
@@ -28,9 +28,9 @@ export function coaltonInput(source, mode = 'lisp', {persistentPackage = false} 
     (cl:values))`;
 }
 
-export async function createCoalton(image, core, {progress = () => {}, replPackage, ...host} = {}) {
-  if (core == null) progress('Restoring Coalton compiler and standard library');
-  const vm = await loadMiricl(image, host);
+export async function createCoalton(image, payload, {progress = () => {}, replPackage, ...host} = {}) {
+  if (payload == null) progress('Restoring Coalton compiler and standard library');
+  const [vm, core] = await loadApplication(image, host, payload);
   try {
     let startup = {output: ''};
     if (core != null) {

@@ -35,6 +35,19 @@
                  (loop for i from 1 to markers collect i)))
   (assert (every #'identity owners)))
 
+;; Tail-call conversion inserts cell writes. File lowering can discard
+;; write checks. Verify each result before a pass indexes facts by value.
+(miricl-compiler:verify-hir
+  (miricl-compiler::lower-source-to-hir
+    '(lambda (n) (if (zerop n) n (host-tail-step (1- n))))
+    'host-tail-step nil nil (list 'host-tail-step) nil :native))
+(let ((miricl-compiler::*hir-debug-write-types* t))
+  (miricl-compiler:verify-hir
+    (miricl-compiler::lower-source-to-hir
+      '(lambda (n) (declare (type integer n) (optimize (debug 0) (safety 0)))
+        (setq n (1+ n)) n)
+      nil nil nil nil t)))
+
 ;; A public HIR entry need not begin with its arity check. A long valid entry
 ;; must consume the scope proof budget before callers can repeatedly rescan it.
 (let* ((unit (miricl-compiler:compile-to-hir '(lambda () nil)))

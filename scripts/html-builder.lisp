@@ -19,7 +19,7 @@
   (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
 
 (defun browser-compressed-image (bytes)
-  "Embed a level-9 gzip image; MIRICL.INSTANTIATE decompresses it in the browser."
+  "Embed a gzip image for the browser loader."
   (uiop:with-temporary-file (:stream out :pathname image :type "wasm"
                                     :element-type '(unsigned-byte 8))
     (write-sequence bytes out)

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {hostname} from 'node:os';
 import path from 'node:path';
-import {withLauncher} from './launcher-fixture.mjs';
+import {readGzipOutput, withLauncher} from './launcher-fixture.mjs';
 import {testPorts} from './repl-bridge-fixture.mjs';
 import {connectEditor} from './editor-wire.mjs';
 
@@ -9,6 +10,8 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   const ports = {swank: testPorts.tcp + 5, slynk: testPorts.tcp + 6};
   assert.match(help, /--swank-port/u);
   assert.match(help, /--slynk-port/u);
+  assert.match(help, /--swank\s/u);
+  assert.match(help, /--slynk\s/u);
   assert.match(help, /--prepare-deps \[SYSTEM\]/u);
   assert.match(help, /--update-deps/u);
   assert.match(await launch(['--prepare-deps', 'demo', '--update-deps', 'demo'], undefined, 1), /only one/u);
@@ -20,6 +23,9 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   assert.match(await launch(['--prepare-deps', 'demo', '--bundle', 'demo'], undefined, 1), /without other commands/u);
   assert.match(await launch(['--swank-port=1', '--slynk-port=1'], undefined, 1), /distinct ports/u);
   assert.match(await launch(['--swank-port=0'], undefined, 1), /1 to 65535/u);
+  for (const flags of [['--swank', '--swank-port=4010'], ['--slynk-port=4011', '--slynk']])
+    assert.match(await launch(flags, undefined, 1), /only one/u);
+  assert.match(await launch(['--swank', '--dev-server'], undefined, 1), /local terminal/u);
 
   assert.match(help, /--eval/u);
   assert.match(await launch(['--eval'], undefined, 1), /Missing value/u);
@@ -45,21 +51,46 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   assert.match(output, /Running "launcher-program.wasm" with NIL/u);
   assert.doesNotMatch(output, /UNEXPECTED-REPL/u);
   assert.match(await launch([program, '--', 'two words', '--help']), /with \("two words" "--help"\)/u);
+  assert.match(await launch(['--node-arg=--no-warnings', program, '--', '--node-arg', '--version']),
+    /with \("--node-arg" "--version"\)/u);
   await launch([program, '--', 'fail'], undefined, 1);
   await launch([program, '--', 'quit'], undefined, 23);
   await launch(['--directory', cwd], input => input.write('(uiop:dump-image "interactive.wasm")\n:quit\n'));
   assert.match(await launch(['interactive.wasm'], input => input.write('(+ 13 29)\n:quit\n')), /42/u);
+  await launch(['--directory', cwd, ...actions], input => input.write('(uiop:dump-image "session.wasm.gz")\n:quit\n'));
+  await readGzipOutput(path.join(cwd, 'session.wasm.gz'));
+  assert.match(await launch(['session.wasm.gz'], input => input.write('launcher-test::*answer*\n:quit\n')), /^\s*42\s*$/u);
 
-  for (const servers of [[], ['swank'], ['slynk'], ['swank', 'slynk']]) {
-    const flags = servers.flatMap(name => ['--' + name + '-port', String(ports[name])]);
+  for (const {servers, automatic} of [
+    {servers: []}, {servers: ['swank']}, {servers: ['slynk']}, {servers: ['swank', 'slynk']},
+    {servers: ['swank', 'slynk'], automatic: true},
+  ]) {
+    const flags = servers.flatMap(name => automatic ? ['--' + name] : ['--' + name + '-port', String(ports[name])]);
     await launch(flags, async (input, ready) => {
+      // SLIME and SLY send their :init form over stdin before connecting.
+      const portFile = name => `${name} port`;
+      if (automatic) {
+        // A cancelled pending bind must release the listener slot.
+        input.write('(handler-case (miricl-net:listen-loopback 0 :timeout 0) ' +
+          '(miricl-net:socket-error () :timed-out))\n');
+        await ready(':TIMED-OUT');
+        for (const name of servers)
+          input.write(`(${name}:start-server "${portFile(name)}" :style :spawn)\n`);
+      }
       input.write("(mapcar (lambda (k) (not (null (find-package k)))) '(:asdf :ql :swank :slynk))\n");
       await ready(`(T T ${servers.includes('swank') ? 'T' : 'NIL'} ${servers.includes('slynk') ? 'T' : 'NIL'})`);
+      const assigned = new Set();
       for (const name of servers) {
-        const peer = await connectEditor(ports[name]);
+        const port = automatic ? Number(await fs.readFile(path.join(cwd, portFile(name)), 'utf8')) : ports[name];
+        assert.ok(Number.isInteger(port) && port > 0 && port <= 65535 && !assigned.has(port));
+        assigned.add(port);
+        const peer = await connectEditor(port);
         try {
           peer.send(`(:emacs-rex (${name}:ping 42) nil t 1)`);
           assert.equal(await peer.read(/\(:return /u), '(:return (:ok 42) 1)');
+          peer.send(`(:emacs-rex (${name}:connection-info) nil t 2)`);
+          const info = await peer.read(/\(:return /u);
+          assert.ok(info.includes(':instance ' + JSON.stringify(hostname())), info);
         } finally {peer.socket.destroy();}
       }
       input.write(':quit\n');
@@ -85,14 +116,19 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   await launch(['--prepare-deps', 'launcher-program']);
   assert.match(await launch(load), /Live JavaScript module loaded/u);
   await launch(['--non-interactive', '--eval', '(asdf:make :launcher-js)']);
-  await launch(['--optimize', 'launcher-js', '--no-strip', '--native', '--output', 'packed.wasm']);
+  await launch(['--bundle', 'launcher-js', '--output', 'library.wasm.gz']);
+  await launch(['--optimize', 'launcher-js', '--no-strip', '--native', '--output', 'packed.wasm.gz',
+    '--report', 'report.wasm.gz']);
+  assert.match(await fs.readFile(path.join(cwd, 'report.wasm.gz'), 'utf8'), /retained .* definition/iu);
   const isolated = path.join(cwd, 'isolated');
   await fs.mkdir(isolated);
-  await fs.copyFile(path.join(cwd, 'packed.wasm'), path.join(isolated, 'packed.wasm'));
   await fs.copyFile(path.join(cwd, 'launcher-js.wasm'), path.join(isolated, 'launcher-js.wasm'));
   assert.match(await launch(['--directory', isolated, path.join(isolated, 'launcher-js.wasm')]), /Restored JavaScript entry/u);
-  assert.match(await launch(['--directory', isolated, '--non-interactive', '--load', 'packed.wasm',
-    '--eval', '(check-settings)']), /Live JavaScript module loaded/u);
+  for (const file of ['library.wasm', 'packed.wasm']) {
+    await fs.writeFile(path.join(isolated, file), await readGzipOutput(path.join(cwd, file + '.gz')));
+    assert.match(await launch(['--directory', isolated, '--non-interactive', '--load', file,
+      '--eval', '(check-settings)']), /Live JavaScript module loaded/u);
+  }
   await assert.rejects(fs.stat(path.join(isolated, 'assets/settings.bin')), {code: 'ENOENT'});
   await launch(['--prepare-deps', 'launcher-js']);
   await launch(['--prepare-deps', 'launcher-js/other']);

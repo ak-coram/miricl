@@ -55,19 +55,19 @@
 </main>
 <noscript>This simulation needs JavaScript and WebAssembly.</noscript>
 <script type="module">
-  import {loadMiricl} from "./miricl-loader.mjs";
+  import {loadMiricl, readMiriclFile} from "./miricl-loader.mjs";
   const report = error => {
     document.getElementById("status").textContent = error.message;
     document.getElementById("status").classList.add("error");
     console.error(error);
   };
   try {
-    const image = await fetch("./miricl.wasm.gz");
-    const lisp = globalThis.miriclInterpreter = await loadMiricl(image, {
-      onThreadError: report
-    });
-    const application = await fetch("./game-of-life.wasm.gz");
-    lisp.mountFile("/application.wasm", await lisp.adapter.Miricl.decompress(await application.arrayBuffer()));
+    const [lisp, application] = await Promise.all([
+      loadMiricl("./miricl.wasm.gz", {onThreadError: report}),
+      readMiriclFile("./game-of-life.wasm.gz")
+    ]);
+    globalThis.miriclInterpreter = lisp;
+    lisp.mountFile("/application.wasm", application);
     await lisp.evaluateAsync('(load "/application.wasm") (life:start)', {eof: true});
   } catch (error) { report(error); }
 </script>

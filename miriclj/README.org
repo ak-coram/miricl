@@ -31,20 +31,32 @@ runtime was built with local changes or without Git metadata, the
 qualifier is =nil= and the version is =0.0.0=.
 
 Run =miriclj --help= to list the options.
-Set =NODE= to choose a Node.js executable.
+Set =NODE= to choose a Node.js executable. Put =--node-arg= at the
+beginning of the command for each [[file:../README.org::*Pass options to Node.js][Node.js flag]]. The last command
+sets the main and switched Wasm stack limits to 1,024 KiB.
 
 #+begin_src sh
+miriclj --nrepl
 miriclj --nrepl-port 7888
+miriclj --node-arg --stack-size=1024 --node-arg --wasm-stack-switching-stack-size=1024 --nrepl
 #+end_src
 
-The terminal starts without a listener. Use =--nrepl-port= to start the
-server in the terminal session.
+The terminal starts without a listener. Use =--nrepl= to let the OS
+choose a free port for each session or =--nrepl-port PORT= to pick one.
+The launcher prints the address on standard error. You can also evaluate
+=(:port editor)= at the =user=>= prompt to see the port.
 Use =M-x cider-connect-clj= to connect to =127.0.0.1= on the selected port.
 To stop the server while keeping the prompt, evaluate
 =(nrepl.server/stop-server editor)= in the =user= namespace.
 
-To open a saved image with its own runtime and libraries, run
-=miriclj my-image.wasm=. For ASDF builds with =miriclj --bundle= or
+To save the current definitions and data, start =miriclj= without an
+editor server and evaluate =(miriclj/save-image "session.wasm.gz")=.
+Run =miriclj session.wasm.gz= to resume or load the same file in a
+browser with =loadMiricl("./session.wasm.gz")=. A new process gets its
+own command-line arguments. Use =session.wasm= for an uncompressed
+image.
+
+For ASDF builds with =miriclj --bundle= or
 =miriclj --optimize=, put the matching [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in the project
 directory.
 
@@ -55,6 +67,8 @@ JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/mi
 own page.
 
 Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
+=loadMiricl= starts decompressing and compiling the image during
+download. It also accepts a =Response= or a =ReadableStream<Uint8Array>=.
 Save the following as =hello.html= beside both downloads, serve that directory
 over HTTP, and open the page. Click =Say hello= to change the button's
 label to =Hello, world!=.
@@ -121,7 +135,7 @@ miriclj --dev-server --directory . --repl-bridge --editor-port 7888
 
 Use =--directory PATH= to serve another directory. The page starts
 nREPL, so authorize its port with =--editor-port= here. Reserve
-=--nrepl-port= for local terminal sessions.
+=--nrepl= and =--nrepl-port= for local terminal sessions.
 
 The [[file:../README.org::#development-server-flags][development server flags]] also include =--http-port= (8000),
 =--websocket-port= (4006) and =--tcp-port= (4005). Use =--browser-repl=
@@ -157,6 +171,20 @@ library. Add =--native= to compile to native Wasm.
 
 #+begin_src sh
 miriclj --bundle src/price.clj src/shop.clj --native --direct-linking=all --output shop-native.wasm
+#+end_src
+
+For web deployment use =--output shop.wasm.gz=. The launcher spends
+extra time compressing bundles and snapshots with its built-in gzip
+encoder. Import =readMiriclFile= from =miricl-loader.mjs= alongside
+=loadMiricl= to decode the library as it downloads.
+
+#+begin_src js
+const [app, library] = await Promise.all([
+  loadMiricl("./miriclj-image.wasm.gz"),
+  readMiriclFile("./shop.wasm.gz"),
+]);
+app.mountFile("/shop.wasm", library);
+await app.evaluateClojure('(miriclj/load-library "/shop.wasm")');
 #+end_src
 
 =--direct-linking=core= enables direct linking for callers compiled in

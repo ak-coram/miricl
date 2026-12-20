@@ -10,12 +10,13 @@
 <body>
 <main id="app"><p>Loading gocl…</p></main>
 <script type="module">
-  import {loadMiricl} from './miricl-loader.mjs';
+  import {loadMiricl, readMiriclFile} from './miricl-loader.mjs';
 
-  const vm = await loadMiricl('./miricl.wasm');
-  const bundle = await fetch('./study.wasm');
-  if (!bundle.ok) throw new Error('Cannot load study.wasm: ' + bundle.status);
-  vm.mountFile('/study.wasm', await bundle.arrayBuffer());
+  const [vm, bundle] = await Promise.all([
+    loadMiricl('./miricl.wasm'),
+    readMiriclFile('./study.wasm'),
+  ]);
+  vm.mountFile('/study.wasm', bundle);
   await vm.evaluateAsync('(load "/study.wasm") (gocl:mount)', {eof: true});
   globalThis.miriclInterpreter = vm;
 </script>

@@ -2460,8 +2460,8 @@ Unsupported special operators and parameter syntax signal an error."
               (dolist (block (hir-function-blocks function))
                 (setf (hir-block-instructions block) (delete-if #'removed-p (hir-block-instructions block))))
               (setf (hir-function-values function) (delete-if #'removed-p (hir-function-values function))))
-            (loop for value in (hir-function-values function) for id from 0
-                  do (setf (hir-value-id value) id)
+            (loop with id = 0 for value in (hir-function-values function)
+                  do (setf (hir-value-id value) id) (incf id)
                   finally (setf (hir-function-value-count function) id))))))
     checks))
 

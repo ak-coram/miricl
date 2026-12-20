@@ -1,14 +1,14 @@
 // ACL2's logical top level in a browser/Node MIRICL session.
-import {loadMiricl} from './miricl-loader.mjs';
+import {loadApplication} from './app-assets.mjs';
 import {Acl2Books} from './acl2-books.mjs';
 const lispString = text => '"' + text.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
 
-export async function createAcl2(image, core, files, {progress = () => {}, booksURL, ...host} = {}) {
+export async function createAcl2(image, payload, filesystem, {progress = () => {}, booksURL, ...host} = {}) {
   let accepted = false, busy = false, closed = false;
   let books;
-  if (!core) progress('Restoring ACL2 logical world');
-  const vm = await loadMiricl(image, {...host, imports: {...host.imports,
-    acl2Browser: {result(value) {accepted = value;}}}});
+  if (!payload) progress('Restoring ACL2 logical world');
+  const [vm, core, files] = await loadApplication(image, {...host, imports: {...host.imports,
+    acl2Browser: {result(value) {accepted = value;}}}}, payload, filesystem);
   const evaluate = source => vm.evaluateAsync(source, {eof: true});
   try {
     for (const [name, bytes] of files) vm.mountFile(name, bytes);

@@ -77,22 +77,26 @@
   (let ((port nil))
     (loop for tail on options by #'cddr for (key value) = tail do
       (unless (and (cdr tail) (eq key (miriclj::keyword-value "port")) (not port)
-                   (typep value '(integer 1 65535)))
-        (miriclj::raise-clj :argument "Use (nrepl.server/start-server :port <1..65535>)"))
+                   (typep value '(integer 0 65535)))
+        (miriclj::raise-clj :argument "Use (nrepl.server/start-server :port <0..65535>)"))
       (setf port value))
     (unless port (miriclj::raise-clj :argument "nREPL requires an authorized :port"))
     (handler-case
-        (let* ((handle (miriclj::value-assoc nil (miriclj::keyword-value "port") port))
-               (server (make-server :bindings (initial-bindings)))
-               (listener (miricl-net:listen-loopback port)))
+        (let* ((server (make-server :bindings (initial-bindings)))
+               (listener (miricl-net:listen-loopback port))
+               (handle nil))
           (unwind-protect
                (miricl-threads:without-interrupts
-                 (setf (server-listener server) listener
+                 ;; Port zero asks the host to choose a port at bind time.
+                 (setf handle (miriclj::value-assoc nil (miriclj::keyword-value "port")
+                                                   (miricl-net:local-port listener))
+                       (server-listener server) listener
                        (server-thread server)
                        (miricl-threads:make-thread (lambda () (accept-peers server)) :name "nREPL listener")
                        (gethash handle *servers*) server)
                  handle)
-            (unless (gethash handle *servers*) (miricl-net:close-socket listener))))
+            (unless (and handle (gethash handle *servers*))
+              (miricl-net:close-socket listener))))
       (error (condition)
         (miriclj::raise-clj :io "Cannot start nREPL on port ~D: ~A" port condition)))))
 

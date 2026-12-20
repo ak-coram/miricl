@@ -1,6 +1,8 @@
 ;;;; Local terminal actions. Keep arguments and source text out of the Lisp reader.
 (progn (in-package :miriclj) (values))
 (progn
+  ;; External Clojure images can run commands without the terminal prelude.
+  (defvar *launcher-argument-binding* nil)
   (js:define-import command-argc ("miriclCommand" "argc") () :i32)
   (js:define-import command-arg ("miriclCommand" "arg") (:i32) :string)
   (js:define-import command-count ("miriclCommand" "actionCount") () :i32)
@@ -40,7 +42,10 @@
 (let* ((args (loop for i from 1 below (command-argc) collect (command-arg i)))
        (var (var-at "clojure.core/*command-line-args*")))
   ;; Keep the binding available to a subsequent -r in the same terminal.
-  (push (cons (mark-var-bound var) (when args (make-data :list args))) *var-bindings*)
+  (unless *launcher-argument-binding*
+    (setf *launcher-argument-binding* (list (mark-var-bound var)))
+    (push *launcher-argument-binding* *var-bindings*))
+  (setf (cdr *launcher-argument-binding*) (when args (make-data :list args)))
   (dotimes (i (command-count))
     (let ((kind (command-kind i)) (text (command-value i)))
       (cond ((equal kind "eval")

@@ -3,7 +3,7 @@
 // Usage: node scripts/benchmark-cas-browser-startup.mjs BEFORE.wasm AFTER.wasm [ROOT]
 import fs from 'node:fs';
 import path from 'node:path';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
@@ -27,8 +27,8 @@ for (const [name, image] of [['before', before], ['after', after]]) {
     const coreName = app === 'maxima' ? 'maxima.core' : 'fricas.wasm';
     const core = path.join(directory, coreName);
     assert.ok(fs.statSync(core).size > 0, `Missing optimized ${core}`);
-    fs.writeFileSync(path.join(directory, 'miricl.wasm.gz'), gzipSync(fs.readFileSync(image), {level: 9}));
-    fs.writeFileSync(core + '.gz', gzipSync(fs.readFileSync(core), {level: 9}));
+    fs.writeFileSync(path.join(directory, 'miricl.wasm.gz'), gzipImage(fs.readFileSync(image)));
+    fs.writeFileSync(core + '.gz', gzipImage(fs.readFileSync(core)));
     const assets = ['miricl.wasm.gz', coreName + '.gz'];
     for (const asset of ['index.html', 'worker.mjs', 'examples.mjs']) {
       copy(path.join(app, asset), path.join(directory, asset)); assets.push(asset);
@@ -36,7 +36,7 @@ for (const [name, image] of [['before', before], ['after', after]]) {
     for (const asset of ['app.mjs', 'session-store.mjs']) {
       copy(path.join('app-common', asset), path.join(directory, asset)); assets.push(asset);
     }
-    for (const asset of ['miricl-loader.mjs', `${app}.mjs`, ...(app === 'fricas'
+    for (const asset of ['miricl-loader.mjs', 'app-assets.mjs', `${app}.mjs`, ...(app === 'fricas'
       ? ['filesystem-archive.mjs', 'mounted-filesystem.mjs'] : [])]) {
       copy(path.join('scripts', asset), path.join(directory, asset)); assets.push(asset);
     }

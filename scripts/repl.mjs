@@ -20,6 +20,13 @@ export async function runMiricl(asset) {
   const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
     [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
   const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
+  let automatic = 0;
+  function addServer(kind, port) {
+    if (servers.has(kind)) throw new Error(`Specify only one server option for ${kind}.`);
+    servers.set(kind, port);
+    if (port) options.editorPorts.push(port);
+    else automatic++;
+  }
   let image;
   let commandArgs;
   const actions = [];
@@ -56,6 +63,8 @@ export async function runMiricl(asset) {
     if (arg === '--version') { version = true; continue; }
     if (arg === '--help' || arg === '-h') { help = true; continue; }
     const name = arg.split('=', 1)[0];
+    if (asset && name === '--node-arg')
+      throw new Error('Place all --node-arg flags before the image and launcher options.');
     if (asset && (name === '--prepare-deps' || name === '--update-deps')) {
       if (prepareDeps) throw new Error('Specify only one of --prepare-deps or --update-deps.');
       updateDeps = name === '--update-deps';
@@ -106,6 +115,13 @@ export async function runMiricl(asset) {
       }
       continue;
     }
+    // The short form grants one OS-assigned listener. Emacs starts its
+    // backend on stdin with a port file. nREPL starts immediately.
+    const automaticServer = serverFlags.get(arg + '-port');
+    if (automaticServer) {
+      addServer(automaticServer, 0);
+      continue;
+    }
     const server = serverFlags.get(name);
     const key = server ?? {'--direct-linking': clojure && 'linking',
       '--directory': 'directory', '--bundle': 'bundle', '--optimize': 'optimize',
@@ -127,11 +143,8 @@ export async function runMiricl(asset) {
       else {
         if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
           throw new RangeError(`${name} must be an integer from 1 to 65535.`);
-        if (server) {
-          if (servers.has(server)) throw new Error(`Specify ${name} only once.`);
-          servers.set(server, Number(value));
-          options.editorPorts.push(Number(value));
-        } else if (key === 'editorPorts') options.editorPorts.push(Number(value));
+        if (server) addServer(server, Number(value));
+        else if (key === 'editorPorts') options.editorPorts.push(Number(value));
         else options[key] = Number(value);
       }
       continue;
@@ -144,12 +157,13 @@ export async function runMiricl(asset) {
   const embedded = image === undefined ? asset : null;
   const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
   const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
+  const editor = options.editorPorts.length || automatic;
   const dependencyCommand = updateDeps ? '--update-deps' : '--prepare-deps';
   if (dependencies.length && !prepareDeps) throw new Error('--js-entry requires --prepare-deps or --update-deps.');
   if (prepareDeps && !clojure && !dependencySystem && !dependencies.length)
     throw new Error(`${dependencyCommand} requires an ASDF system or at least one --js-entry.`);
   if (prepareDeps && (!embedded || hasCommand || commandArgs || browserRepl || options.devServer ||
-      options.tcpBridge || options.bundle || options.optimize || options.editorPorts.length))
+      options.tcpBridge || options.bundle || options.optimize || editor))
     throw new Error(`${dependencyCommand} requires the embedded image without other commands or servers.`);
   if (hasCommand && (browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize || commandArgs))
     throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
@@ -164,10 +178,10 @@ export async function runMiricl(asset) {
   if (servers.size && !embedded)
     throw new Error('Automatic editor servers require the embedded image. Use --editor-port with an external image.');
   if (options.bundle && options.optimize) throw new Error('Choose --bundle or --optimize.');
-  checkPorts(options.editorPorts);
+  checkPorts(options.editorPorts, [], automatic);
   if (servers.size && (browserRepl || options.devServer || options.tcpBridge))
     throw new Error('Automatic editor servers require a local terminal REPL. Use --editor-port for a browser guest.');
-  if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || options.editorPorts.length))
+  if ((options.bundle || options.optimize) && (browserRepl || options.devServer || options.tcpBridge || editor))
     throw new Error('Build operations cannot be combined with browser or server modes.');
   if (options.output && !(options.bundle || options.optimize)) throw new Error('--output requires --bundle or --optimize.');
   if (options.optimize && !options.noStrip && !options.entryPoints.length)
@@ -175,10 +189,13 @@ export async function runMiricl(asset) {
   if (!options.optimize && (options.entryPoints.length || options.keep.length || options.report || options.noStrip || (options.native && !sources)))
     throw new Error('--entry, --keep, --report, --native and --no-strip require --optimize.');
   if (help) {
-    console.log(`Usage: ${language ?? 'node ' + path.basename(process.argv[1])} [image.wasm] [options]
+    console.log(`Usage: ${language ?? 'node ' + path.basename(process.argv[1])} ${asset ? '[--node-arg FLAG]... ' : ''}[image.wasm] [options]
 
   -h, --help                 Show this help
-  --version                  Show the runtime Git revision or unknown${asset ? '\n  NODE                       Environment variable selecting the Node.js executable' : ''}
+  --version                  Show the runtime Git revision or unknown${asset ? `
+  NODE                       Environment variable selecting the Node.js executable
+  --node-arg FLAG            Pass one flag to Node.js before any other arguments
+                             Repeat for more flags, e.g. --node-arg --stack-size=1024` : ''}
   image.wasm -- ARG ...      Pass arguments to an ASDF program
 
   (default)                  Local terminal REPL, without listeners${asset ? '\n  image.wasm                 Use an external image instead of the embedded runtime and libraries' : ''}
@@ -227,8 +244,11 @@ export async function runMiricl(asset) {
   --dev-server --repl-bridge  Browser REPL, HTTP server, and TCP listener
 
   ${!asset ? 'Local evaluation defaults to miricl.wasm. Listener modes default to miricl-repl.wasm.' :
-    clojure ? '--nrepl-port PORT          Start the local nREPL server' :
+    clojure ? `--nrepl                    Start nREPL on an OS-assigned loopback port
+  --nrepl-port PORT          Start nREPL on the specified loopback port` :
     `The embedded local REPL includes ASDF and Quicklisp.
+  --swank                    Load Swank for SLIME to start on an OS-assigned port
+  --slynk                    Load Slynk for SLY to start on an OS-assigned port
   --swank-port PORT          Load Swank and start its local server for SLIME
   --slynk-port PORT          Load Slynk and start its local server for SLY`}
 
@@ -249,6 +269,9 @@ export async function runMiricl(asset) {
   --keep PACKAGE:NAME        Retain a dynamically accessed definition (repeatable)
   --report PATH              Explain retained and removed definitions
   --output PATH              Application FASL output (ASDF default if omitted)${clojure ? '\n  ASDF builds require miricl-asdf.wasm in the project directory.' : ''}
+
+  Use .wasm.gz for gzip compression with --output or when saving an image.
+  Launch compressed images directly. Decompress bundles before loading them.
 
   --websocket-port PORT       Browser connection port (4006)
   --tcp-port PORT             TCP REPL port for --repl-bridge (4005)
@@ -381,7 +404,7 @@ export async function runMiricl(asset) {
     } else if (command) {
       await interpreter.evaluateAsync('(setq *default-pathname-defaults* (pathname "/")) (values)', {eof: true});
     }
-    const sockets = options.editorPorts.length ? new HostLoopback(interpreter, options.editorPorts) : undefined;
+    const sockets = editor ? new HostLoopback(interpreter, options.editorPorts, automatic) : undefined;
     if (embedded) {
       try {
         if (!clojure) {
@@ -393,13 +416,18 @@ export async function runMiricl(asset) {
           }
         }
         for (const [kind, port] of servers) {
+          let bound = port;
           if (clojure) {
             const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
             if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
+            bound = Number(result.value);
+            if (!Number.isInteger(bound) || bound < 1 || bound > 65535 || (port && port !== bound))
+              throw new Error('Invalid nREPL listener port.');
           } else {
+            if (!port) continue;
             await interpreter.evaluateAsync(`(${kind}:create-server :port ${port} :style :spawn :dont-close t)`, {eof: true});
           }
-          console.error(`${kind} listening on 127.0.0.1:${port}`);
+          console.error(`${kind} listening on 127.0.0.1:${bound}`);
         }
       } catch (error) {
         sockets?.close();

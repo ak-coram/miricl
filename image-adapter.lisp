@@ -97,7 +97,7 @@
   ;; Content identity, rather than timestamps, also catches rapid edits and
   ;; replacement of source files while a persistent host compiler remains live.
   (let* ((names '("package.json" "package-lock.json"
-                  "scripts/build-adapter.mjs" "scripts/miricl.mjs" "scripts/javascript-inspection.mjs"
+                  "scripts/build-adapter.mjs" "scripts/image-gzip.mjs" "scripts/miricl.mjs" "scripts/javascript-inspection.mjs"
                   "scripts/dev-repl.mjs" "scripts/dev-filesystem.mjs"
                   "scripts/dev-status.mjs" "scripts/loopback.mjs"))
          (reader (javascript-string-module-wat))
@@ -109,8 +109,7 @@
       (uiop:with-temporary-file (:stream stream :pathname file :type "gz"
                                         :element-type '(unsigned-byte 8))
         (close stream)
-        ;; Node's built-in gzip is packaging tooling, not a compiler pass or a
-        ;; shipped dependency. Compression keeps the complete adapter compact.
+        ;; Only the standard gzip member enters the image.
         (uiop:with-temporary-file (:stream out :pathname helper :type "wasm"
                                           :element-type '(unsigned-byte 8))
           (write-sequence (wasm-without-debug-names (wt:wat-to-wasm reader)) out)

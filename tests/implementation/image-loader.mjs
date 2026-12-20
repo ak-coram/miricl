@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipSync} from 'node:zlib';
-import {loadMiricl, getMiriclAdapter, extractComponentCore} from '../../scripts/miricl-loader.mjs';
+import {loadMiricl, readMiriclFile, getMiriclAdapter, extractComponentCore} from '../../scripts/miricl-loader.mjs';
 import {Miricl as SuppliedMiricl} from '../../scripts/miricl.mjs';
 
 const image = process.argv[2] ?? 'miricl.wasm';
@@ -944,6 +944,37 @@ for (const prefix of [triggered, section(triggered, 'miricl.core', [])])
 await assert.rejects(getMiriclAdapter(section(triggered, sectionName, fake)), /one embedded/u);
 const decorated = section(section(header, '\uFEFF' + sectionName, trigger), sectionName, fake);
 assert.deepEqual((await getMiriclAdapter(decorated)).image, decorated);
+// The first two gzip bytes can arrive in separate chunks. A response
+// decoded by fetch already contains Wasm, even when its URL ends in .gz.
+function split(bytes) {
+  const chunks = [new Uint8Array(), bytes.subarray(0, 1), bytes.subarray(1, 2), bytes.subarray(2)];
+  return new ReadableStream({pull(controller) {
+    if (chunks.length) controller.enqueue(chunks.shift());
+    else controller.close();
+  }});
+}
+const zipped = gzipSync(decorated);
+const archive = new TextEncoder().encode('MIRICLFS');
+for (const source of [split(gzipSync(archive)), new Response(split(archive)), gzipSync(archive)])
+  assert.deepEqual(await readMiriclFile(source), archive);
+for (const raw of [new Uint8Array(), Uint8Array.of(0x1f), Uint8Array.of(0x1f, 0x20, 0x30)])
+  assert.deepEqual(await readMiriclFile(split(raw)), raw);
+await assert.rejects(readMiriclFile(split(zipped.subarray(0, -1))));
+await assert.rejects(readMiriclFile(new Response(archive, {status: 404})), /404/u);
+assert.deepEqual(await readMiriclFile(split(gzipSync(triggered))), Uint8Array.from(triggered));
+await assert.rejects(getMiriclAdapter(split(gzipSync(triggered).subarray(0, -1))));
+await assert.rejects(getMiriclAdapter(split(Uint8Array.of(...triggered, 1, 1, 255))), WebAssembly.CompileError);
+await assert.rejects(getMiriclAdapter(new Response(decorated, {status: 404})), /404/u);
+await assert.rejects(getMiriclAdapter(new ReadableStream({start(controller) {
+  controller.enqueue('not bytes');
+  controller.close();
+}})), TypeError);
+await assert.rejects(getMiriclAdapter(new ReadableStream({pull(controller) {
+  controller.error(new Error('Interrupted image download'));
+}})), /Interrupted image download/u);
+for (const source of [split(zipped), new Response(split(zipped)), split(decorated),
+  new Response(split(decorated), {headers: {'Content-Encoding': 'gzip'}})])
+  assert.deepEqual((await getMiriclAdapter(source)).image, decorated);
 assert.equal(globalThis.embeddedAdapterExecuted, false, 'Malformed Wasm is rejected before embedded JavaScript executes.');
 await assert.rejects(SuppliedMiricl.instantiate(section(header, sectionName, trigger)), TypeError);
 assert.equal(globalThis.embeddedAdapterExecuted, false, 'An explicitly supplied adapter does not execute an embedded replacement.');
@@ -1045,7 +1076,8 @@ for (const filename of [image, scripting]) {
       assert.equal(moduleVM.evaluate('(install-image-slot-observer :effective)').output, 'T\n');
       moduleVM.evaluate('(setf (char (svref *image-short-strings* 1) 0) #\\!)');
     } finally {moduleVM.close();}
-    vm = await loadMiricl(new Blob([gzipSync(saved)]));
+    const snapshot = new Blob([gzipSync(saved)]);
+    vm = await loadMiricl(filename === scripting ? snapshot : snapshot.stream());
     const savedBase = vm.imageBase;
     assert.ok(savedBase.length < original.length, 'The saved base omits the cold library bodies.');
     const bare = await WebAssembly.compile(savedBase);
@@ -1147,6 +1179,7 @@ const core = section(header, sectionName, fake);
 const component = section(section(componentHeader, bridgeSection, header), compilerSection, core);
 const extracted = await getMiriclAdapter(component);
 assert.deepEqual(extracted.image, core);
+assert.deepEqual((await getMiriclAdapter(split(gzipSync(component)))).image, core);
 assert.deepEqual(extractComponentCore(component, bridgeSection), header);
 await assert.rejects(getMiriclAdapter(component.subarray(0, component.length - 1)), /section exceeds/u);
 assert.throws(() => extractComponentCore(header, bridgeSection), /Wasm component/u);

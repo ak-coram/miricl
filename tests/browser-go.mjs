@@ -482,7 +482,7 @@ async function published(browser) {
     await production(browser, 'http://127.0.0.1:' + server.address().port + '/index.html', false);
     const version = versions.get('miricl-loader.mjs');
     assert.match(version, /^[0-9a-f]{16}$/u);
-    for (const file of ['go.css', 'study.wasm', clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm'])
+    for (const file of ['go.css', 'study.wasm.gz', clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm.gz'])
       assert.equal(versions.get(file), version, 'Expected a matching ' + file);
   } finally {await new Promise(resolve => server.close(resolve));}
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), app + '-offline-'));

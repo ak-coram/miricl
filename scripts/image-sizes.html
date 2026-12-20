@@ -95,7 +95,7 @@
       Each included source file is at most 2,000,000 bytes. Already compressed archives are measured as served files.</p>
     <h2>How these sizes are measured</h2>
     <p>Raw sizes are uncompressed lengths. Download sizes are the shipped files without additional HTTP compression.
-      Gzip uses level 9; Brotli uses quality 11. Gzipped assets are measured before and after decompression, without compressing them twice.
+      Images use the miricl gzip encoder. Other files use gzip level 9. Brotli uses quality 11. Gzipped assets are measured before and after decompression, without compressing them twice.
       The web server chooses which compression to serve. 1 KiB = 1,024 bytes.</p>
     <h2>Inside the Wasm images</h2>
     <p>Section sizes include their binary headers. Repeated section names are combined;

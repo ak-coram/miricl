@@ -5,6 +5,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync, gunzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {clysmFiles} from './clysm-files.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
@@ -47,7 +48,7 @@ let worker = replaceOnce(workerSource, '@@MIRICL_LOADER_URL@@', moduleURL(loader
 worker = replaceOnce(worker, '@@FILESYSTEM_URL@@', moduleURL(filesystem));
 worker = replaceOnce(worker, '@@CLYSM_HOST_URL@@', moduleURL(bundledHost));
 const archive = encodeFilesystem(inventory.files);
-const compressedImage = gzipSync(image, {level: 9});
+const compressedImage = gzipImage(image);
 const compressedArchive = gzipSync(archive, {level: 9});
 const metadata = {
   upstream: 'https://github.com/cxxxr/clysm', revision,

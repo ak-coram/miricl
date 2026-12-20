@@ -2,7 +2,7 @@
 // individual files on demand, without writing executable files to disk.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {rolldown} from 'rolldown';
 import {isBuiltin} from 'node:module';
 import {notices} from './prepare-js.mjs';
@@ -23,22 +23,69 @@ export async function writeLauncher(directory, name, files, notice = '') {
     '.then(m => m.runMiricl(asset)).catch(e => { console.error(e.message); process.exitCode = 1; });',
   ].join(' ');
   const payload = Object.entries(files).map(([key, bytes]) =>
-    `#@${key} ${gzipSync(bytes, {level: 9}).toString('base64')}\n`).join('');
+    `#@${key} ${gzipImage(bytes).toString('base64')}\n`).join('');
   const header = notice.trim().split(/\r?\n/).map(line => '# ' + line + '\n').join('');
   // sh runs a comment inside backticks. PowerShell escapes the first #,
   // then ignores the sh command inside a block comment. See
   // https://cspotcode.com/posts/polyglot-powershell-and-bash-script
+  // Only consume a prefix. A script, saved program or -main can have
+  // arguments of its own named --node-arg. Preserve each argument as a
+  // separate word through exec, including spaces in Node option values.
   const wrapper = `#!/bin/sh
 ${header}echo \`# <#\` >/dev/null
-exec "\${NODE:-node}" -e '${bootstrap}' -- "$0" "$@"
+code='${bootstrap}'
+case "$1" in
+  --node-arg|--node-arg=*) ;;
+  *) exec "\${NODE:-node}" -e "$code" -- "$0" "$@" ;;
+esac
+# sh has no arrays. Move Node options to the end of the argument list,
+# append the bootstrap, then rotate the remaining guest arguments past it.
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+  case "$1" in
+    --node-arg) shift; remaining=$((remaining - 1)); option=$1 ;;
+    --node-arg=*) option=\${1#*=} ;;
+    *) break ;;
+  esac
+  [ "$remaining" -gt 0 ] || option=
+  case "$option" in
+    --?*|-[!-]*) ;;
+    *) echo 'Expected a Node flag after --node-arg.' >&2; exit 1 ;;
+  esac
+  shift
+  remaining=$((remaining - 1))
+  set -- "$@" "$option"
+done
+set -- "$@" -e "$code" -- "$0"
+while [ "$remaining" -gt 0 ]; do
+  set -- "$@" "$1"
+  shift
+  remaining=$((remaining - 1))
+done
+exec "\${NODE:-node}" "$@"
 #> > $null
 $ErrorActionPreference = 'Stop'
 $node = if ($env:NODE) { $env:NODE } else { 'node' }
 $code = '${bootstrap}'
+$nodeArgs = @()
+$i = 0
+while ($i -lt $args.Count) {
+  $arg = [string]$args[$i]
+  if ($arg -ceq '--node-arg') { $i++; $option = [string]$args[$i] }
+  elseif ($arg.StartsWith('--node-arg=')) { $option = $arg.Substring(11) }
+  else { break }
+  if (!$option.StartsWith('-') -or $option.Length -lt 2 -or $option -eq '--') {
+    throw 'Expected a Node flag after --node-arg.'
+  }
+  $nodeArgs += $option
+  $i++
+}
+$guestArgs = @()
+if ($i -lt $args.Count) { $guestArgs = $args[$i..($args.Count - 1)] }
 if ($MyInvocation.ExpectingInput) {
-  $input | & $node -e $code -- $PSCommandPath @args
+  $input | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 } else {
-  & $node -e $code -- $PSCommandPath @args
+  & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 }
 exit $LASTEXITCODE
 `;
@@ -48,11 +95,12 @@ exit $LASTEXITCODE
 
 // Load once without a host filesystem. Each terminal restores the definitions
 // before installing its own working directory and optional editor servers.
-export async function terminalImage(image, library) {
+export async function terminalImage(image, library, setup) {
   const vm = await loadMiricl(image);
   try {
     vm.mountFile('/launcher-library.wasm', library);
     await vm.evaluateAsync(await fs.readFile(new URL('./launcher-image.lisp', import.meta.url), 'utf8'));
+    if (setup) await vm.evaluateAsync(await fs.readFile(setup, 'utf8'), {eof: true});
     return vm.saveImage();
   } finally { vm.close(); }
 }

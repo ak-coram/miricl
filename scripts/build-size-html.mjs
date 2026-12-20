@@ -32,15 +32,15 @@ const applications = [
   {file: 'game-of-life/build/game-of-life.wasm.gz', description: 'Game of Life — Lisp payload only (included in total above)', kind: 'wasm'},
   {file: 'maxima/', description: 'Maxima — HTML, scripts, interpreter and optimized core',
     kind: 'application', files: ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-      'miricl-loader.mjs', 'maxima.mjs', 'miricl.wasm.gz', 'maxima.core.gz'].map(file => `build/maxima/site/${file}`)},
+      'miricl-loader.mjs', 'app-assets.mjs', 'maxima.mjs', 'miricl.wasm.gz', 'maxima.core.gz'].map(file => `build/maxima/site/${file}`)},
   {file: 'build/maxima/site/maxima.core.gz', description: 'Maxima — optimized Lisp core (included in total above)', kind: 'wasm'},
   {file: 'fricas/', description: 'FriCAS — initial HTML, scripts, interpreter, optimized image and algebra filesystem',
     kind: 'application', files: ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-      'miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'miricl.wasm.gz', 'fricas.wasm.gz', 'filesystem.bin.gz'].map(file => `build/fricas/site/${file}`)},
+      'miricl-loader.mjs', 'app-assets.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'miricl.wasm.gz', 'fricas.wasm.gz', 'filesystem.bin.gz'].map(file => `build/fricas/site/${file}`)},
   {file: 'build/fricas/site/fricas.wasm.gz', description: 'FriCAS — optimized Lisp payload (included in total above)', kind: 'wasm'},
 ];
 const acl2Scripts = ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-  'miricl-loader.mjs', 'acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'];
+  'miricl-loader.mjs', 'app-assets.mjs', 'acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'];
 const acl2Preview = [
   {file: 'acl2/', description: 'ACL2 — HTML, scripts, interpreter, native compiled core and system sources (bootstrap unverified)',
     kind: 'application', files: [...acl2Scripts,
@@ -56,7 +56,7 @@ const acl2Image = [
 ];
 const booksArtifact = {file: 'build/acl2/books/filesystem.bin.gz',
   description: 'ACL2 — selected math book sources and dependencies, separate on-demand download; no precompiled books', kind: 'data'};
-const coaltonScripts = ['index.html', 'client.mjs', 'repl-debugger.mjs', 'app.mjs', 'worker.mjs', 'examples.mjs', 'session-store.mjs', 'coalton.mjs',
+const coaltonScripts = ['index.html', 'client.mjs', 'repl-debugger.mjs', 'app.mjs', 'worker.mjs', 'examples.mjs', 'session-store.mjs', 'app-assets.mjs', 'coalton.mjs',
   'miricl-loader.mjs', 'build.json'];
 const coaltonArtifacts = [
   {file: 'coalton/', description: 'Lisp and Coalton REPL — scripts, examples, interpreter and native compiler and standard library',
@@ -75,10 +75,10 @@ const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
   description: 'miriclj — Clojure REPL for Node and Wasmtime'};
 const goStudies = ['gocl', 'goclj'].map(name => {
   const image = `build/${name}/site/study.wasm`;
-  const runtime = name === 'gocl' ? 'miricl.wasm' : 'miriclj-image.wasm.gz';
+  const runtime = name === 'gocl' ? 'miricl.wasm.gz' : 'miriclj-image.wasm.gz';
   const site = ['index.html', 'go.css', 'miricl-loader.mjs', runtime, 'LICENSES.txt'].map(file => `build/${name}/site/${file}`);
   return [
-    {file: name + '/', kind: 'application', files: [...site, image],
+    {file: name + '/', kind: 'application', files: [...site, image + '.gz'],
       description: name + ' — Go study with its page, styles, runtime, loader, React and notices'},
     {file: image, kind: 'wasm', description: name + ' — compiled game (included in site total)'},
     {file: `build/${name}/index.html`, kind: 'html', description: name + ' — standalone offline download'},
@@ -195,7 +195,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
   return {schemaVersion: 1, generatedAt, commit, runURL, ...(selection ? {selection} : {}),
-    compression: {gzipLevel: 9, brotliQuality: 11, brotliMode: 'generic'},
+    compression: {imageGzip: 'miricl', gzipLevel: 9, brotliQuality: 11, brotliMode: 'generic'},
     tools: {node: process.versions.node, zlib: process.versions.zlib, brotli: process.versions.brotli},
     artifacts: selected.map(({files: names, ...artifact}) => {
       if (!names) return {...measure(artifact.file, artifact.kind), ...artifact};

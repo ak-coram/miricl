@@ -93,7 +93,25 @@ directory. Use =miricl --directory PATH= to treat another directory as
 the Lisp root. Enter =:quit= to exit.
 
 Run =miricl --help= for all options. Set =NODE= to choose a Node.js
-executable. See [[file:editor.org][editor setup]] to connect your editor to the local REPL.
+executable. See [[file:editor.org::*Start miricl from Emacs][editor setup]] to start miricl from SLIME or SLY.
+
+*** Pass options to Node.js
+
+Put one =--node-arg= per Node.js flag at the beginning of the command,
+before any image name or launcher options. Use the flag's =--name=value=
+form when it takes a value. The following example sets both V8 stack
+limits to 1,024 KiB for this process.
+
+#+begin_src sh
+miricl --node-arg --stack-size=1024 --node-arg --wasm-stack-switching-stack-size=1024
+#+end_src
+
+The first flag sets the main stack limit. Asynchronous Lisp evaluation
+can also use a separate Wasm stack, controlled by the second flag.
+The launcher leaves both defaults alone unless you supply flags. Check
+=node --v8-options= for the flags supported by your Node.js version.
+Arguments following a script filename or a program's =--= still go to
+the program.
 
 *** Define an ASDF system
 :PROPERTIES:
@@ -170,6 +188,11 @@ Evaluating =*saved-example*= returns =42=. A snapshot preserves the
 initialized Lisp state. A library bundle runs its initialization forms
 when you load it into an existing session.
 
+For a smaller download, use =(uiop:dump-image "session.wasm.gz")= and
+restart with =miricl session.wasm.gz=. The launcher includes a gzip
+encoder that spends extra time finding a compact encoding. The browser
+can load the same file with =loadMiricl("./session.wasm.gz")=.
+
 *** Save and run a self-contained application image
 
 Build =example.wasm= in a fresh =miricl= session in the project
@@ -239,6 +262,14 @@ The =miricl-runtime= archive from a successful [[https://github.com/ak-coram/mir
 these files. Use a browser with WasmGC, Wasm exception handling and
 JavaScript Promise Integration (JSPI).
 
+Pass an image URL directly to =loadMiricl= to start compiling Wasm
+during download. This works for plain images and gzip-compressed
+images, including saved sessions. If you fetch the image yourself,
+pass the =Response= or a =ReadableStream<Uint8Array>= to =loadMiricl=.
+The loader handles gzip and keeps the decoded bytes for saving again.
+Use =readMiriclFile= for a separate application bundle or filesystem
+archive. It returns the decoded bytes for =mountFile=.
+
 *** Create index.html and start the bridge
 
 Save this page as =index.html= in the project directory.
@@ -301,17 +332,20 @@ Save your changes to the source files, then run the Node.js launcher
 in the project directory. It builds from the files on disk.
 
 #+begin_src sh
-miricl --optimize local-example --native --entry LOCAL-EXAMPLE:RUN --output app.wasm
+miricl --optimize local-example --native --entry LOCAL-EXAMPLE:RUN --output app.wasm.gz
 #+end_src
 
 The optimizer keeps =local-example:run= and the code it needs from
 Alexandria. Repeat =--entry= for additional entry points. To keep the
 whole system and its dependencies in a portable FASL bundle instead,
-use =miricl --bundle local-example --output app.wasm=.
+use =miricl --bundle local-example --output app.wasm.gz=. Both commands
+write ordinary gzip for a =.wasm.gz= destination. Use =.wasm= for an
+uncompressed bundle that you can =load= directly in Lisp.
 
-The browser loads =app.wasm= into the runtime. Create a separate
-directory for deployment with just =miricl-loader.mjs=, =miricl.wasm=,
-=app.wasm= and this production =index.html=.
+Download [[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] from the matching build. Create a separate
+directory for deployment with =miricl-loader.mjs=, =miricl.wasm.gz=,
+=app.wasm.gz= and this production =index.html=. The page downloads both
+files in parallel and mounts the decoded bundle as =/app.wasm=.
 
 #+begin_src html
 <!doctype html>
@@ -319,10 +353,13 @@ directory for deployment with just =miricl-loader.mjs=, =miricl.wasm=,
 <title>Local example</title>
 <h1></h1>
 <script type="module">
-  import {loadMiricl} from "./miricl-loader.mjs";
+  import {loadMiricl, readMiriclFile} from "./miricl-loader.mjs";
 
-  const lisp = await loadMiricl("./miricl.wasm");
-  lisp.mountFile("/app.wasm", await (await fetch("./app.wasm")).arrayBuffer());
+  const [lisp, app] = await Promise.all([
+    loadMiricl("./miricl.wasm.gz"),
+    readMiriclFile("./app.wasm.gz"),
+  ]);
+  lisp.mountFile("/app.wasm", app);
   await lisp.evaluateAsync('(load "/app.wasm")', {eof: true});
   const result = await lisp.evaluateAsync("(local-example:run)", {eof: true});
   document.querySelector("h1").textContent = result.output.trim();

@@ -8,7 +8,7 @@ import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {versionAssets} from './version-assets.mjs';
-import {gzipSnapshot} from './wasm-size.mjs';
+import {gzipImage} from './image-gzip.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/acl2/acl2-native.wasm',
@@ -52,11 +52,11 @@ await fs.mkdir(output, {recursive: true});
 // Remove the former separate adapter when repackaging an existing site.
 await Promise.all(['miricl.js', 'miricl.mjs'].map(name => fs.rm(path.join(output, name), {force: true})));
 const assets = ['index.html', 'examples.mjs', 'worker.mjs', 'app.mjs', 'session-store.mjs',
-  'miricl-loader.mjs', 'acl2.mjs', 'filesystem-archive.mjs'];
+  'miricl-loader.mjs', 'app-assets.mjs', 'acl2.mjs', 'filesystem-archive.mjs'];
 assets.push('acl2-books.mjs', 'dev-filesystem.mjs');
-const data = checkpoint ? {'acl2-image.wasm.gz': gzipSnapshot(checkpoint)} : {
-  'miricl.wasm.gz': gzipSync(image, {level: 9}), 'filesystem.bin.gz': gzipSync(encodeFilesystem(files), {level: 9}),
-  ...(core ? {'acl2.wasm.gz': gzipSync(core, {level: 9})} : {}),
+const data = checkpoint ? {'acl2-image.wasm.gz': gzipImage(checkpoint)} : {
+  'miricl.wasm.gz': gzipImage(image), 'filesystem.bin.gz': gzipSync(encodeFilesystem(files), {level: 9}),
+  ...(core ? {'acl2.wasm.gz': gzipImage(core)} : {}),
 };
 assets.push(...Object.keys(data));
 await Promise.all([
@@ -64,6 +64,7 @@ await Promise.all([
     data[name] ? fs.writeFile(path.join(output, name), data[name]) : fs.rm(path.join(output, name), {force: true})),
   ...['index.html', 'examples.mjs', 'worker.mjs'].map(name => fs.copyFile(path.join(root, 'acl2', name), path.join(output, name))),
   ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
+  fs.copyFile(path.join(root, 'scripts/app-assets.mjs'), path.join(output, 'app-assets.mjs')),
   fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
   ...['acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'LICENSE')),

@@ -2560,6 +2560,8 @@ try {
     }
   } finally {setGenericMetadata(genericFields.values[genericMetadata]);}
   console.log('Soundness: fixed generic calls retain effective-method values, effects and checked metadata recovery.');
+  const captureIEEE = (fn, ...args) =>
+    vm.vm['native-ieee-captured'](fn, ...args, ...Array(4 - args.length).fill(null), args.length);
   let entryHook;
   vm.javascript.imports['soundness-entry'] = {service() { entryHook(); }};
   evaluate('(js:define-import soundness-entry-service ("soundness-entry" "service") () :void) (values)');
@@ -2605,6 +2607,7 @@ try {
     assert.equal(count, 2);
     assert.equal(first, null);
     assert.equal(second, cell);
+    assert.deepEqual(captureIEEE(reader, cell), [null, cell, null, null, 2]);
     // Change the slot at the application checkpoint after call entry.
     // A speculative read would see NIL and an early write would be lost.
     for (const flags of [0, 1, 2, 'tail']) {
@@ -2891,6 +2894,24 @@ try {
         const vector = publicVectors.make(1, null);
         const packet = packets.make(elements[0], vector);
         const expected = vm.javascript.list(vm.vm['native-call'](null, replacement, packet), value => value);
+        // Recheck a shared referent after CALL and resolve the symbol only after APPLY.
+        const collect = () => captureIEEE(primarySymbol, elements[0], vector);
+        installLookup(primarySymbol, sink);
+        let invalidated = false;
+        try {
+          rejectPacketOperation(() => acrossEntryInterrupt(() => {
+            publicVectors.set(vector, packets.empty());
+            invalidated = true;
+          }, collect));
+          assert.ok(invalidated);
+        } finally {publicVectors.set(vector, null);}
+        installLookup(primarySymbol, original);
+        assert.equal(collect()[0], elements[0]);
+        const group = acrossEntryInterrupt(() => {}, collect,
+          () => installLookup(primarySymbol, replacement));
+        assert.equal(group[4], 3);
+        for (const [index, item] of expected.entries()) assert.equal(group[index], item);
+        assert.equal(captureIEEE(original, elements[0], vector)[0], elements[0]);
         for (const computed of [
           flags => vm.vm['native-ieee2'](primarySymbol, elements[0], vector, flags),
           flags => vm.vm['native-ieee-call'](primarySymbol, packet, 0, flags),
@@ -3430,6 +3451,21 @@ try {
     rejectPacketOperation(() => exact(heldFloor, -7, 2, 3));
     rejectPacketOperation(() => exact(heldFloor, singleOne, tooWide, 1));
     rejectPacketOperation(() => exact(heldFloor, falseFloat, singleOne, 0));
+    assert.deepEqual(acrossEntryInterrupt(() => {}, () => captureIEEE(heldFloor, -7, 2), () => {}),
+      [-4, 1, null, null, 2]);
+    rejectPacketOperation(() => captureIEEE(heldFloor, singleOne, tooWide));
+    rejectPacketOperation(() => captureIEEE(heldFloor, falseFloat, singleOne));
+    rejectPacketOperation(() => captureIEEE(mismatched, ...elements));
+    rejectPacketOperation(() => captureIEEE(scalarWorkers[1], ...elements));
+    rawResult.value = packets.empty();
+    rejectPacketOperation(() => captureIEEE(badResult, ...elements));
+    rawResult.value = elements[0];
+    assert.deepEqual(captureIEEE(badResult, ...elements), [elements[0], null, null, null, 1]);
+    try {
+      assert.deepEqual(acrossEntryInterrupt(() => vm.vm['native-set-argument-usage'](copied, 2),
+        () => captureIEEE(copied, ...elements), () => vm.vm['native-set-argument-usage'](copied, 1)),
+        [elements[0], null, null, null, 1]);
+    } finally {vm.vm['native-set-argument-usage'](copied, 0);}
     const pairOfValues = acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 0), () => {});
     assert.deepEqual(vm.javascript.list(pairOfValues, x => x), [-4, 1]);
     assert.equal(acrossEntryInterrupt(() => {}, () => exact(heldFloor, -7, 2, 1), () => {}), -4);
@@ -3484,6 +3520,7 @@ try {
       rejectPacketOperation(() => directApply(copied, tail, invalid, null, 2 << 2));
     const replace = value => vm.vm['native-set-list-path'](value, tail, 2);
     for (const [spread, prefix] of [
+      [() => captureIEEE(apply, copied, tail)[0], last => captureIEEE(apply, copied, heldPair, last)[0]],
       [() => exact(apply, copied, tail, 1), last => vm.vm['native-ieee3'](apply, copied, heldPair, last, 1)],
       [() => directApply(copied, tail, null, null, (2 << 2) | 1),
        last => directApply(copied, heldPair, last, null, (3 << 2) | 1)],
@@ -3671,6 +3708,7 @@ try {
     try {
       services.set(0, null);
       assert.equal(spread(1), null);
+      assert.deepEqual(captureIEEE(displaced, elements[0]), [null, null, null, null, 1]);
       assert.deepEqual(vm.javascript.list(spread(0), v => v), [null]);
     } finally {services.set(0, authenticate);}
     assert.deepEqual(vm.javascript.list(spread(0), v => v), [elements[0]]);
@@ -3681,7 +3719,8 @@ try {
     const table = vm.vm['native-call2'](packetFunction("#'make-hash-table"), rank1Value(':hash-function'), owner);
     rawHashSet(hashValue, hashKey, table);
     const lookup = () => rawHashPrimary(hashKey, table);
-    for (const [invoke, expected] of [[computed, elements[0]], [lookup, hashValue]]) {
+    const capturedOwner = () => captureIEEE(owner, elements[0])[0];
+    for (const [invoke, expected] of [[computed, elements[0]], [capturedOwner, elements[0]], [lookup, hashValue]]) {
       assert.equal(invoke(), expected);
       let replaced = false;
       try {

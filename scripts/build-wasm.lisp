@@ -30,6 +30,5 @@
   (uiop:copy-file (merge-pathnames "miricl.js" output) (merge-pathnames "miricl.js" runtime))
   (uiop:copy-file (merge-pathnames "miricl-loader.mjs" output)
                   (merge-pathnames "miricl-loader.mjs" runtime))
-  (dolist (name '("version-assets.mjs" "compress-images.mjs"))
-    (uiop:copy-file (merge-pathnames (concatenate 'string "scripts/" name) root)
-                    (merge-pathnames name runtime))))
+  (uiop:copy-file (merge-pathnames "scripts/version-assets.mjs" root)
+                  (merge-pathnames "version-assets.mjs" runtime)))

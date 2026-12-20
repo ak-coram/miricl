@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {createHash} from 'node:crypto';
 import {fricasFiles, fricasRevision} from './fricas-files.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
@@ -28,10 +29,11 @@ if (publishCompressed) {
 }
 await Promise.all([
   ...(publishCompressed ? [] : [
-    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipSync(image, {level: 9})),
-    fs.writeFile(path.join(output, 'fricas.wasm.gz'), gzipSync(core, {level: 9})),
+    fs.writeFile(path.join(output, 'miricl.wasm.gz'), gzipImage(image)),
+    fs.writeFile(path.join(output, 'fricas.wasm.gz'), gzipImage(core)),
   ]),
   fs.writeFile(path.join(output, 'filesystem.bin.gz'), gzipSync(encodeFilesystem(shipped), {level: 9})),
+  fs.copyFile(path.join(root, 'scripts/app-assets.mjs'), path.join(output, 'app-assets.mjs')),
   fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
   ...['fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
   ...['index.html', 'worker.mjs', 'examples.mjs'].map(name => fs.copyFile(path.join(root, 'fricas', name), path.join(output, name))),
@@ -43,7 +45,7 @@ await Promise.all([
 await fs.rm(path.join(output, 'files.json.gz'), {force: true});
 await Promise.all(['miricl.wasm', 'fricas.wasm'].map(name => fs.rm(path.join(output, name), {force: true})));
 const assetVersion = await versionAssets(output, ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs',
-  'worker.mjs', 'miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'miricl.wasm.gz', 'fricas.wasm.gz', 'filesystem.bin.gz']);
+  'worker.mjs', 'miricl-loader.mjs', 'app-assets.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'miricl.wasm.gz', 'fricas.wasm.gz', 'filesystem.bin.gz']);
 await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision: fricasRevision(), assetVersion,
   imageSha256: createHash('sha256').update(image).digest('hex'), coreSha256: createHash('sha256').update(core).digest('hex'),
   algebraFiles: libraries.length, algebraFormat: 'native-wasm', algebraOptimizer: 'compile-file :compact t + compile-native-bundle',

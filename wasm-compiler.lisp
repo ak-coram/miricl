@@ -445,6 +445,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-ieee2" (:object :object :object :i32) :object)
     ("native-ieee3" (:object :object :object :object :i32) :object)
     ("native-ieee4" (:object :object :object :object :object :i32) :object)
+    ("native-ieee-captured" (:object :object :object :object :object :i32)
+     (:object :object :object :object :i32))
     ("native-unpack4" (:object :i32) (:object :object :object :object))
     ("native-ieee-apply" (:object :object :object :object :i32) :object)
     ("native-walk-open" (:object :i32 :object) :object)
@@ -453,6 +455,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-walk-item" (:object :i32) :object)
     ("native-walk-push" (:object :object) :object)
     ("native-work-complete" (:i32) nil)
+    ("native-frame-captured" (:object :i32 :object) (:object :object :object :object :i32))
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -575,7 +578,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
             (dolist (name '("native-return1" "native-apply-checkpoints" "native-bit-checkpoints"
                             "native-logand-int64" "native-logior-int64" "native-logxor-int64"
                             "native-list-path" "native-set-list-path"
-                            "native-call" "native-call-captured" "native-primary-call" "native-restart-signal"))
+                            "native-call" "native-call-captured" "native-frame-captured" "native-ieee-captured"
+                            "native-primary-call" "native-restart-signal"))
               (let ((index (gethash name indices)))
                 (when index (setf (svref value-effects index) 1)))))
           (let ((layout (vector rows indices effects
@@ -1922,8 +1926,9 @@ exhausted work budgets keep every incoming value group."
                   (eq (first (hir-instruction-attributes producer)) (hir-function-name function))))))))
 
 (defun native-named-call-mode (call plan)
-  (if (member call (svref plan 13) :test #'eq) :tail
-      (when (native-value-slot (svref plan 8) (hir-instruction-output call)) :scoped)))
+  ;; A singleton proof may change the result transport on a replan.
+  ;; Permission to call the executing definition is independent of demand.
+  (if (member call (svref plan 13) :test #'eq) :tail :scoped))
 
 (defun native-named-single-call-p (call function)
   (and *wasm-named-single-result* (eq function (car *wasm-named-recursion*))
@@ -1940,10 +1945,8 @@ exhausted work budgets keep every incoming value group."
             (when (eq (hir-instruction-opcode call) :call)
               (let ((inputs (hir-instruction-inputs call)))
                 (when (and (eql (- (length inputs) 2) arity) (native-named-call-p inputs function))
-                  (let ((mode (native-named-call-mode call plan)))
-                    (unless mode (throw 'native-multiple-result-fallback :retry-named-recursion))
-                    (unless sites (setq sites (make-hash-table :test 'eq)))
-                    (setf (gethash (second inputs) sites) (cons call mode)))))))))
+                  (unless sites (setq sites (make-hash-table :test 'eq)))
+                  (setf (gethash (second inputs) sites) (cons call (native-named-call-mode call plan)))))))))
       (when *wasm-named-single-result*
         (unless (and sites (= (hash-table-count sites) (hash-table-count *wasm-named-single-result*)))
           (throw 'native-multiple-result-fallback :retry-named-recursion))
@@ -2036,10 +2039,11 @@ exhausted work budgets keep every incoming value group."
                                             (member (native-standard-operation (second inputs)) '(+ - *)))))))
                          (and scoped-callees (native-named-call-p inputs function)
                               (eql (length (cddr inputs)) (gethash function scoped-callees))
-                              (let ((plan (or (gethash function *wasm-function-plans*)
-                                              (setf (gethash function *wasm-function-plans*)
-                                                    (native-function-plan function)))))
-                                (native-named-call-mode instruction plan)))
+                              ;; Preserve the first plan for the independent
+                              ;; singleton proof after closing the graph.
+                              (or (gethash function *wasm-function-plans*)
+                                  (setf (gethash function *wasm-function-plans*)
+                                        (native-function-plan function))))
                          (let* ((target (and (or multiple-callees scalar-callees scoped-callees)
                                              (hir-result-callee (second inputs) *wasm-result-callees*)))
                                 (tuple (and target multiple-callees (gethash target multiple-callees)))
@@ -2058,6 +2062,9 @@ exhausted work budgets keep every incoming value group."
                                      (if scoped-callees (gethash target scoped-callees)
                                          (native-fixed-arity target)))
                                 (or tuple
+                                    ;; Framed recursion can collect a complete
+                                    ;; group without omitting a callee frame.
+                                    (and scoped-callees (eq target function))
                                     ;; Only primary/discard uses take the fixed
                                     ;; scalar path before tail setup. :PRIMARY
                                     ;; supplies no complete return-count proof.
@@ -2295,18 +2302,26 @@ exhausted work budgets keep every incoming value group."
   ;; Match every earlier :CALL lowering before allocating heterogeneous locals.
   ;; The existing result-analysis switch excludes bootstrap, host closed-worker
   ;; linkage and high DEBUG policies; no frame-omission certificate is needed.
-  (when (eq (hir-instruction-opcode instruction) :call)
+  (when (member (hir-instruction-opcode instruction) '(:call :multiple-value-call))
     (let* ((output (hir-instruction-output instruction))
            (inputs (hir-instruction-inputs instruction))
            (input-count (length inputs))
-           (kind (cond ((= input-count 3) :unary)
-                       ((and *wasm-counted-result-consumer* (= input-count 4)
+           (groups (eq (hir-instruction-opcode instruction) :multiple-value-call))
+           (ieee (native-ieee-call-p instruction))
+           (ordinary (not (or ieee groups)))
+           (kind (cond ((and ordinary (= input-count 3)) :unary)
+                       ((and ordinary *wasm-counted-result-consumer* (= input-count 4)
                              (native-no-prefix-apply-p inputs *wasm-current-function*))
                         :apply)
-                       ((and *wasm-counted-result-consumer* (>= input-count 7)) :packet)
+                       ((and ordinary *wasm-counted-result-consumer* (>= input-count 7)) :packet)
+                       ;; Route *all* exact IEEE widths through the bounded
+                       ;; projection audit, including unary computed calls.
                        ((and *wasm-counted-result-consumer*
                              (< (hir-function-debug-level *wasm-current-function*) 2)
-                             (member input-count '(2 4 5 6))
+                             (if ieee
+                                 (and (native-value-slot *wasm-live-values* output)
+                                      (native-scalar-arguments-p (cddr inputs) groups 4))
+                                 (and ordinary (member input-count '(2 4 5 6))))
                              (not (and *wasm-float-pairs* (gethash instruction *wasm-float-pairs*)))
                              (not (and *wasm-tiered-comparisons*
                                        (gethash instruction *wasm-tiered-comparisons*)))
@@ -2317,15 +2332,15 @@ exhausted work budgets keep every incoming value group."
                                            (native-raw-array-store instruction *wasm-unboxed-values*)))))
                         :fixed))))
       (when (and kind
-                 (not (native-ieee-call-p instruction))
                  (not (native-value-slot *wasm-scalar-groups* output))
                  (not (native-value-slot *wasm-single-calls* output))
                  (not (gethash instruction *wasm-inline-simple-calls*))
                  (not (gethash instruction *wasm-inline-vector-calls*))
                  (not (native-multiple-call-count inputs instruction))
                  (not (member instruction *wasm-tail-calls* :test #'eq))
-                 (not (and *wasm-named-call-plan*
-                           (eq instruction (car (gethash (second inputs) *wasm-named-call-plan*))))))
+                 ;; A scoped capture always uses counted overflow. A unary
+                 ;; list-only consumer takes the complete list path instead.
+                 (or *wasm-counted-result-consumer* (not (native-scoped-call-target inputs))))
         kind))))
 
 (defun native-fixed-capture-projections (function fixed)
@@ -2635,8 +2650,17 @@ exhausted work budgets keep every incoming value group."
     (native-graph-traversal some (instruction (hir-block-instructions block))
       (and (eq (hir-instruction-opcode instruction) :call)
            (not (member instruction (svref plan 13) :test #'eq))
-           (native-value-slot (svref plan 8) (hir-instruction-output instruction))
            (native-scoped-call-target (hir-instruction-inputs instruction))))))
+
+(defun native-transfer-catch-p (body op)
+  ;; The private decoder retains the instruction span, not the catches.
+  ;; Only the emitter's single catch of tag zero at enclosing depth zero
+  ;; admits a precise edge or verifies a named worker's frame protocol.
+  (let ((start (native-op-start op)) (end (native-op-end op)))
+    (and (eql (native-op-code op) #x1f) (= (- end start) 6)
+         (<= end (length body))
+         (loop for byte in '(#x1f #x40 1 0 0 0) for i from start
+               always (eql byte (aref body i))))))
 
 (defun emit-native-call-frame-enter (inputs type &optional ready)
   ;; Enter owns the checkpoint; a transfer before its push needs no cleanup.
@@ -2645,18 +2669,18 @@ exhausted work budgets keep every incoming value group."
   (wasm-byte #x21) (wasm-u32 (second *wasm-call-frame-locals*))
   (wasm-byte #x21) (wasm-u32 (first *wasm-call-frame-locals*))
   (setq *wasm-exceptions* t)
-  (wasm-byte #x02) (wasm-type type)
+  (wasm-byte #x02) (if type (wasm-type type) (wasm-byte #x40))
   (wasm-byte #x02) (wasm-byte #x40)
   (dolist (byte '(#x1f #x40 1 0 0 0)) (wasm-byte byte)))
 
-(defun emit-native-call-frame-leave (raw)
-  ;; An object result is checked inside the owned transfer scope. For a
-  ;; certified raw result, pass NIL to cleanup and leave the scalar stacked.
-  (when raw (wasm-null))
+(defun emit-native-call-frame-leave (captured &optional (mode 1))
+  ;; Keep all potentially transferring checks in the owned scope. Only
+  ;; infallible local stores can follow successful capture before BR.
   (wasm-local (first *wasm-call-frame-locals*))
   (wasm-local (second *wasm-call-frame-locals*))
-  (wasm-integer 1) (wasm-call "native-frame-leave")
-  (when raw (wasm-byte #x1a))
+  (if captured
+      (progn (wasm-call "native-frame-captured") (wasm-set captured))
+      (progn (wasm-integer mode) (wasm-call "native-frame-leave")))
   (wasm-byte #x0c) (wasm-u32 2)
   (wasm-byte #x0b) (wasm-byte #x0b)
   (wasm-null)
@@ -2666,12 +2690,13 @@ exhausted work budgets keep every incoming value group."
   (wasm-byte #x08) (wasm-u32 0)
   (wasm-byte #x0b))
 
-(defun emit-native-scoped-call (inputs)
-  (let* ((target (and *wasm-call-frame-locals* (native-scoped-call-target inputs)))
-         (worker (and target (gethash target *wasm-direct-workers*))))
-                 (when worker
+(defun emit-native-scoped-call (inputs output)
+  (let* ((target (native-scoped-call-target inputs))
+         (worker (and target (gethash target *wasm-direct-workers*)))
+         (captured (and worker (native-value-slot *wasm-captured-result-locals* output))))
+    (when worker
       (compiler-statistic :optimization/direct-scoped-call)
-      (emit-native-call-frame-enter inputs :object)
+      (emit-native-call-frame-enter inputs (unless captured :object))
       (emit-native-call-operands inputs)
       (let ((arity (length (cddr inputs))))
         (dotimes (i (- (native-worker-width arity) arity)) (wasm-null)))
@@ -2680,7 +2705,9 @@ exhausted work budgets keep every incoming value group."
       (push (list (length *wasm-bytes*) worker)
         (gethash *wasm-current-function* *wasm-function-relocations*))
       (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
-      (emit-native-call-frame-leave nil)
+      (emit-native-call-frame-leave (and captured output)
+        (if (native-value-slot *wasm-single-calls* output) 1 2))
+      (unless captured (wasm-set output))
       t)))
 
 (defun emit-native-wide-tail-call (inputs)
@@ -2726,7 +2753,6 @@ exhausted work budgets keep every incoming value group."
     (push (cons instruction *wasm-current-function*) (cdr *wasm-reference-candidates*)))
   (when (emit-native-local-call inputs)
     (return-from emit-native-fixed-call nil))
-  (when (emit-native-scoped-call inputs) (return-from emit-native-fixed-call nil))
   (compiler-statistic :lowering/ordinary-call (length (cddr inputs)))
   (let ((arity (length (cddr inputs))))
     (cond ((and instruction (oddp arity) (<= arity 16)
@@ -5070,6 +5096,13 @@ An inverted endpoint pair denotes an empty intersection."
            (wasm-null) (dotimes (i (length arguments)) (wasm-call "native-cons")))
           (tail (emit-native-tail-arguments instruction arguments))
           (t (wasm-arguments arguments)))
+    (when (and exact (not spread) (not tail) *wasm-captured-result-locals*
+               (native-value-slot *wasm-captured-result-locals* output))
+      (dotimes (index (- 4 (length arguments))) (wasm-null))
+      (wasm-integer (length arguments))
+      (wasm-call "native-ieee-captured")
+      (wasm-set output)
+      (return-from emit-native-ieee-call nil))
     (unless exact (wasm-integer (if standard (native-canonical-builtin-code standard) 0)))
     (when spread (dotimes (index (- 4 (length arguments))) (wasm-null)))
     (wasm-integer (+ (cond (spread (* 4 (length arguments))) ((and groups (not exact)) 4) (t 0))
@@ -5548,18 +5581,16 @@ An inverted endpoint pair denotes an empty intersection."
            (when record
              (emit-native-scalar-pair instruction inputs output record)
              (return-from emit-native-instruction nil))))
-       (when *wasm-named-call-plan*
-         (let ((site (gethash (second inputs) *wasm-named-call-plan*)))
-           (when (eq instruction (car site))
-             (ecase (cdr site)
-               (:tail
-                (compiler-statistic :optimization/direct-named-tail)
-                (emit-native-tail-call inputs (hir-instruction-safety-level instruction) instruction))
-               (:scoped
-                (unless (emit-native-scoped-call inputs)
-                  (throw 'native-multiple-result-fallback :retry-named-recursion))
-                (wasm-set output)))
-             (return-from emit-native-instruction nil))))
+       (let ((site (and *wasm-named-call-plan* (gethash (second inputs) *wasm-named-call-plan*))))
+         (when (and site (eq instruction (car site)) (eq (cdr site) :tail))
+           (compiler-statistic :optimization/direct-named-tail)
+           (emit-native-tail-call inputs (hir-instruction-safety-level instruction) instruction)
+           (return-from emit-native-instruction nil))
+         (when (and *wasm-call-frame-locals*
+                    (not (member instruction *wasm-tail-calls* :test #'eq))
+                    (emit-native-scoped-call inputs output))
+           (return-from emit-native-instruction nil))
+         (when site (throw 'native-multiple-result-fallback :retry-named-recursion)))
        (when (emit-native-tiered-comparison instruction)
          (unless (native-value-slot *wasm-scalar-groups* output) (wasm-null) (wasm-call "native-cons"))
          (wasm-set output) (return-from emit-native-instruction nil))
@@ -12333,13 +12364,16 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                        (if arg (acons (first params) arg env) env) where)
                             (pop blocks))))
                       (transfer (target value)
-                        ;; Audit even bypassed joins, but skip their markers
-                        ;; on the same edges as EMIT-NATIVE-STRUCTURED-JUMP.
-                        (let* ((arg (and value (read-it value))) (path (go-to target arg)))
+                        ;; Audit bypassed joins too. On the same edges as
+                        ;; EMIT-NATIVE-STRUCTURED-JUMP, discard only their
+                        ;; contribution to the live marker maximum.
+                        (let* ((arg (and value (read-it value)))
+                               (saved top) (path (go-to target arg)))
                           (if (and value (not (eq regions :forward))
                                    (native-value-slot *wasm-scalar-groups* value)
                                    (native-single-return-target-p target))
-                              (list :return where nil (list arg)) path)))
+                              (progn (setq top saved) (list :return where nil (list arg)))
+                              path)))
                       (operation (name operands)
                         (if (member name '(not null))
                             (check (member (first operands) predicates))
@@ -15222,53 +15256,68 @@ the named-entry format for hosts that translate individual Wasm workers."
                    always (or (not (gethash target private))
                               (and (= (native-op-code op) #x10) (member target (gethash caller allowed))))))))))
 
-(defun native-named-worker-protocol-p (body target sites &optional (scoped 0))
-  ;; The existing optimizer preserves structured scopes and effects. Also
-  ;; audit the resolved call and transfer protocol for every admitted edge.
-  (let ((tail 0) (state nil) (previous nil)
+(defun native-named-worker-protocol-p (body target sites)
+  ;; Check the final lowering plan after any singleton replan. Primary
+  ;; demand permits discarding secondary values only at that observation.
+  (let ((tail 0) (scalar 0) (groups 0) (state nil) (nested 0) (saved nil) (depth nil)
+        (ops (native-read-ops body)) (cursor 0)
+        (single (svref (gethash (car *wasm-named-recursion*) *wasm-function-plans*) 8))
         (enter (native-import-position "native-frame-enter"))
         (leave (native-import-position "native-frame-leave"))
+        (capture (native-import-position "native-frame-captured"))
         (replace-frame (native-import-position "native-tail-enter")))
-    (when sites
-      (maphash (lambda (reference site)
-                 (declare (ignore reference))
-                 (if (eq (cdr site) :tail) (incf tail) (incf scoped))) sites))
-    (loop for op across (native-read-ops body)
-          for code = (native-op-code op) for argument = (native-op-argument op)
-          for next =
+    (maphash (lambda (reference site)
+               (declare (ignore reference))
+               (cond ((eq (cdr site) :tail) (incf tail))
+                     ((native-value-slot single (hir-instruction-output (car site))) (incf scalar))
+                     (t (incf groups)))) sites)
+    (labels ((check (ok) (unless ok (return-from native-named-worker-protocol-p nil)))
+             (next ()
+               (check (< cursor (length ops)))
+               (prog1 (aref ops cursor) (incf cursor)))
+             (expect (code &optional (argument nil supplied))
+               (let ((op (next)))
+                 (check (and (= code (native-op-code op))
+                             (or (not supplied) (eql argument (native-op-argument op)))))
+                 (native-op-argument op))))
+      (loop while (< cursor (length ops)) do
+        (let* ((op (next)) (code (native-op-code op)) (arg (native-op-argument op)))
           (cond
-            ((and (= code #x10) (eql argument target))
-             (decf scoped) (and (eq state :try) :normal-leave))
-            ((and (= code #x12) (eql argument target))
-             (decf tail) (if (eq state :tail) :done nil))
-            ((and (= code #x10) (eql argument enter))
-             (and (null state) :enter))
-            ((= code #x1f)
-             (and (eq state :enter)
-                  (let ((start (native-op-start op))
-                        (end (native-op-end op)))
-                    (and (= (- end start) 6)
-                         (loop for byte in '(#x1f #x40 1 0 0 0)
-                               for offset from start
-                               always (eql byte (aref body offset)))))
-                  :try))
-            ((and (= code #x10) (eql argument leave))
-             (when (and previous (= (native-op-code previous) #x41))
-               (case state
-                 (:normal-leave (and (eql (native-op-argument previous) 1) :exceptional-leave))
-                 (:exceptional-leave (and (eql (native-op-argument previous) 0) :rethrow)))))
-            ((= code #x08)
-             (and (eq state :rethrow) (eql argument 0) :done))
-            ((and (= code #x10) (eql argument replace-frame))
-             (and (null state) :tail))
-            (t :unchanged))
-          do (case next
-               ((nil) (return-from native-named-worker-protocol-p nil))
-               (:unchanged)
-               (:done (setq state nil))
-               (otherwise (setq state next)))
-             (setq previous op))
-    (and (null state) (zerop scoped) (zerop tail))))
+            ((and (= code #x10) (eql arg enter))
+             (check (null state))
+             (setq saved (expect #x21) depth (expect #x21))
+             (expect #x02) (expect #x02)
+             (check (native-transfer-catch-p body (next)))
+             (setq state :try))
+            ((and (= code #x10) (eql arg target))
+             ;; No observation between a direct call and its collector.
+             ;; Both leaves use the same locals, and the normal branch must
+             ;; skip the transfer handler without another possible transfer.
+             (check (and (eq state :try) (zerop nested)))
+             (expect #x20 depth) (expect #x20 saved)
+             (let* ((result (next)) (mode (native-op-argument result)))
+               (cond ((= (native-op-code result) #x41)
+                      (case mode (1 (decf scalar)) (2 (decf groups)) (otherwise (check nil)))
+                      (expect #x10 leave))
+                     (t (check (and (= (native-op-code result) #x10) (eql mode capture)))
+                        (decf groups)
+                        (dotimes (i 5) (check (member (native-op-code (next)) '(#x21 #x1a)))))))
+             (expect #x0c 2) (expect #x0b) (expect #x0b)
+             (expect #xd0) (expect #x20 depth) (expect #x20 saved)
+             (expect #x41 0) (expect #x10 leave) (expect #x1a) (expect #x08 0) (expect #x0b)
+             (setq state nil))
+            ((and (= code #x10) (eql arg replace-frame))
+             (check (null state)) (setq state :tail))
+            ((and (= code #x12) (eql arg target))
+             (check (eq state :tail)) (decf tail) (setq state nil))
+            ((or (member code '(#x1f #x08))
+                 (and (= code #x10) (or (eql arg leave) (eql arg capture))))
+             (check nil))
+            ((eq state :try)
+             (case code
+               ((#x02 #x03 #x04) (incf nested))
+               (#x0b (check (plusp nested)) (decf nested)))))))
+      (and (null state) (zerop scalar) (zerop groups) (zerop tail)))))
 
 (defun native-named-worker-edges-valid-p (bodies function direct-exports entries)
   ;; The named source path publishes one root with one literal bank. Check the

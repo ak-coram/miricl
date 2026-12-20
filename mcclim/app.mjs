@@ -9,14 +9,12 @@ const fail = error => {
 };
 document.getElementById('restart').addEventListener('click', () => location.reload());
 try {
-  const response = await fetch('./miricl-mcclim.wasm.gz');
-  if (!response.ok) throw new Error(`Cannot load McCLIM (${response.status}).`);
-  const app = await loadMiricl(response, {
-    onOutput: text => console.log(text), onThreadError: fail,
-  });
+  const [app, source] = await Promise.all([
+    loadMiricl('./miricl-mcclim.wasm.gz', {onOutput: text => console.log(text), onThreadError: fail}),
+    fetch('./startup.lisp', {cache: 'no-cache'}),
+  ]);
   globalThis.mcclim = app;
   app.evaluate('(setq miricl-compiler:*compile-evaluations* nil) (values)');
-  const source = await fetch('./startup.lisp', {cache:'no-cache'});
   if (!source.ok) throw new Error(`Cannot load the launcher (${source.status}).`);
   app.mountFile('/startup.lisp', await source.text());
   await app.evaluateAsync('(load "/startup.lisp" :verbose nil) (values)', {eof:true});

@@ -2,7 +2,7 @@
 // module. Node builtins remain external and never enter the embedded adapter.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {rolldown} from 'rolldown';
 
 async function bundle(input, {plugins, define, inline = false, node = false} = {}) {
@@ -35,7 +35,7 @@ async function bundle(input, {plugins, define, inline = false, node = false} = {
 }
 
 export function compressedAdapter(source) {
-  return gzipSync(source, {level: 9, memLevel: 7});
+  return gzipImage(source);
 }
 
 // Extend exactly the adapter carried by the input image. Its local names
@@ -76,8 +76,13 @@ if (import.meta.main) {
     const stringModule = embedded && helper ? await fs.readFile(helper) : undefined;
     const text = await adapterSource({terminal: !embedded, stringModule});
     await fs.writeFile(output, embedded ? compressedAdapter(text) : text);
-    if (!embedded)
+    if (!embedded) {
       await fs.writeFile(path.join(path.dirname(output), 'miricl-loader.mjs'), await loaderSource());
+      const runtime = path.join(path.dirname(output), 'runtime');
+      await fs.mkdir(runtime, {recursive: true});
+      await fs.writeFile(path.join(runtime, 'compress-images.mjs'),
+        await bundle('compress-images.mjs', {node: true}));
+    }
     console.log(`Wrote ${output}`);
   }
 }

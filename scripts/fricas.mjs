@@ -1,5 +1,5 @@
 // FriCAS sessions in MIRICL; no native algebra or remote evaluation.
-import {loadMiricl} from './miricl-loader.mjs';
+import {loadApplication} from './app-assets.mjs';
 import {MountedFilesystem} from './mounted-filesystem.mjs';
 export const lispString = text => '"' + text.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
 export const fricasInitialize = `(progn
@@ -10,8 +10,8 @@ export const fricasInitialize = `(progn
         boot::|$operation_hash| (make-hash-table))
   (boot::|open_category_db| t) (boot::|open_operation_db| t) (boot::|open_browse_db| t)
   (values))`;
-export async function createFriCAS(image, core, files, {progress = () => {}, lazyFiles = false, ...host} = {}) {
-  const vm = await loadMiricl(image, host);
+export async function createFriCAS(image, payload, archive, {progress = () => {}, lazyFiles = false, ...host} = {}) {
+  const [vm, core, files] = await loadApplication(image, host, payload, archive);
   let filesystem;
   try {
     if (lazyFiles && vm.threads && !vm.vm['filesystem-services']?.get(0))

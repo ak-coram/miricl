@@ -9,6 +9,35 @@ import {spawnSync} from 'node:child_process';
 import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
 import {collectImageSizes, renderImageSizes} from '../scripts/build-size-html.mjs';
 import {writeCompressedVariants} from '../scripts/wasm-size.mjs';
+import {gzipImage} from '../scripts/image-gzip.mjs';
+
+// Exercise the encoder independently of the size reports, including
+// stored data, dictionary wraparound, overlapping copies and offset views.
+async function checkGzip() {
+  const buffer = Buffer.alloc(100000);
+  let state = 17;
+  for (let i = 0; i < 65537; i++) {
+    state = Math.imul(state, 1664525) + 1013904223;
+    buffer[i] = state >>> 24;
+  }
+  buffer.copy(buffer, 65537, 65537 - 32768, 65537);
+  for (const input of [Buffer.alloc(0), Buffer.of(0xff), buffer.subarray(0, 65537),
+    buffer.subarray(3), Buffer.from('abcab'.repeat(1000))]) {
+    const original = Buffer.from(input);
+    const compressed = gzipImage(input);
+    assert.deepEqual(input, original);
+    assert.deepEqual(gunzipSync(compressed), original);
+    const decoded = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
+    assert.deepEqual(Buffer.from(await new Response(decoded).arrayBuffer()), original);
+    assert.ok(compressed.length <= gzipSync(original, {level: 9}).length);
+  }
+}
+await checkGzip();
+
+function gzipBytes(name, download) {
+  if (name.endsWith('.gz')) return download.length;
+  return (name.endsWith('.wasm') ? gzipImage(download) : gzipSync(download, {level: 9})).length;
+}
 
 function checkMeasurements(report, directory) {
   for (const artifact of report.artifacts) {
@@ -19,7 +48,7 @@ function checkMeasurements(report, directory) {
         const download = fs.readFileSync(path.join(directory, file.file));
         const bytes = file.file.endsWith('.gz') ? gunzipSync(download) : download;
         const measured = {rawBytes: bytes.length, downloadBytes: download.length,
-          gzipBytes: file.file.endsWith('.gz') ? download.length : gzipSync(bytes, {level: 9}).length,
+          gzipBytes: gzipBytes(file.file, download),
           brotliBytes: brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length};
         for (const key of Object.keys(sizes)) {
           assert.equal(file[key], measured[key], file.file);
@@ -32,7 +61,7 @@ function checkMeasurements(report, directory) {
     const download = fs.readFileSync(path.join(directory, artifact.file));
     const bytes = artifact.file.endsWith('.gz') ? gunzipSync(download) : download;
     assert.equal(artifact.rawBytes, bytes.length, artifact.file);
-    assert.equal(artifact.gzipBytes, artifact.file.endsWith('.gz') ? download.length : gzipSync(bytes, {level: 9}).length, artifact.file);
+    assert.equal(artifact.gzipBytes, gzipBytes(artifact.file, download), artifact.file);
     assert.equal(artifact.downloadBytes, download.length, artifact.file);
     assert.equal(artifact.brotliBytes, brotliCompressSync(bytes,
       {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length, artifact.file);
@@ -98,19 +127,19 @@ try {
     fs.writeFileSync(path.join(directory, 'game-of-life/build', file), repeatedSections);
   fs.mkdirSync(path.join(directory, 'build/maxima/site'), {recursive: true});
   for (const file of ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-    'miricl-loader.mjs', 'maxima.mjs'])
+    'miricl-loader.mjs', 'app-assets.mjs', 'maxima.mjs'])
     fs.writeFileSync(path.join(directory, 'build/maxima/site', file), 'Maxima fixture λ🙂'.repeat(20));
   for (const file of ['miricl.wasm', 'maxima.core'])
     fs.writeFileSync(path.join(directory, 'build/maxima/site', file), repeatedSections);
   fs.mkdirSync(path.join(directory, 'build/fricas/site'), {recursive: true});
   for (const file of ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-    'miricl-loader.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'filesystem.bin.gz'])
+    'miricl-loader.mjs', 'app-assets.mjs', 'fricas.mjs', 'filesystem-archive.mjs', 'mounted-filesystem.mjs', 'filesystem.bin.gz'])
     fs.writeFileSync(path.join(directory, 'build/fricas/site', file), 'FriCAS fixture λ🙂'.repeat(20));
   for (const file of ['miricl.wasm', 'fricas.wasm'])
     fs.writeFileSync(path.join(directory, 'build/fricas/site', file), repeatedSections);
   fs.mkdirSync(path.join(directory, 'build/acl2/site'), {recursive: true});
   for (const file of ['index.html', 'app.mjs', 'examples.mjs', 'session-store.mjs', 'worker.mjs',
-    'miricl-loader.mjs', 'acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs', 'filesystem.bin.gz', 'build.json'])
+    'miricl-loader.mjs', 'app-assets.mjs', 'acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs', 'filesystem.bin.gz', 'build.json'])
     fs.writeFileSync(path.join(directory, 'build/acl2/site', file), 'ACL2 fixture λ🙂'.repeat(20));
   for (const file of ['miricl.wasm', 'acl2.wasm'])
     fs.writeFileSync(path.join(directory, 'build/acl2/site', file), repeatedSections);
@@ -118,7 +147,7 @@ try {
   fs.writeFileSync(path.join(directory, 'build/acl2/books/manifest.json'), '{}');
   fs.writeFileSync(path.join(directory, 'build/acl2/books/filesystem.bin.gz'), gzipSync('book sources'));
   fs.mkdirSync(path.join(directory, 'build/coalton/site'), {recursive: true});
-  for (const file of ['index.html', 'client.mjs', 'repl-debugger.mjs', 'app.mjs', 'worker.mjs', 'examples.mjs', 'session-store.mjs', 'coalton.mjs', 'miricl-loader.mjs', 'build.json'])
+  for (const file of ['index.html', 'client.mjs', 'repl-debugger.mjs', 'app.mjs', 'worker.mjs', 'examples.mjs', 'session-store.mjs', 'app-assets.mjs', 'coalton.mjs', 'miricl-loader.mjs', 'build.json'])
     fs.writeFileSync(path.join(directory, 'build/coalton/site', file), 'Coalton fixture λ🙂'.repeat(20));
   for (const file of ['miricl.wasm', 'coalton.wasm'])
     fs.writeFileSync(path.join(directory, 'build/coalton/site', file), repeatedSections);
@@ -174,7 +203,8 @@ try {
     for (const file of ['index.html', 'go.css', 'miricl-loader.mjs', 'LICENSES.txt'])
       fs.writeFileSync(path.join(root, 'site', file), app + ' ' + file);
     fs.writeFileSync(path.join(root, 'site', 'study.wasm'), repeatedSections);
-    if (app === 'gocl') fs.writeFileSync(path.join(root, 'site', 'miricl.wasm'), repeatedSections);
+    fs.writeFileSync(path.join(root, 'site', 'study.wasm.gz'), gzipImage(repeatedSections));
+    if (app === 'gocl') fs.writeFileSync(path.join(root, 'site', 'miricl.wasm.gz'), gzipImage(repeatedSections));
     else fs.writeFileSync(path.join(root, 'site', 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));
     fs.writeFileSync(path.join(root, 'index.html'), app + ' offline');
   }
@@ -206,7 +236,7 @@ try {
   for (const app of studies) {
     const study = report.artifacts.find(row => row.file === app + '/');
     const image = 'build/' + app + '/site/study.wasm';
-    assert.ok(study.files.some(row => row.file === image));
+    assert.ok(study.files.some(row => row.file === image + '.gz'));
     assert.ok(renderImageSizes(report).includes(`href="${app}/"`));
     assert.equal(report.artifacts.find(row => row.file === image).kind, 'wasm');
     assert.equal(report.artifacts.find(row => row.file === 'build/' + app + '/index.html').kind, 'html');

@@ -62,12 +62,11 @@
     console.error(error);
   };
   try {
-    const image = await fetch("./images/miricl.wasm");
     const url = new URL(location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     url.port = new URLSearchParams(location.search).get("ws") ?? "4006";
     url.pathname = "/repl"; url.search = ""; url.hash = "";
-    const lisp = globalThis.miriclInterpreter = await loadMiricl(image, {
+    const lisp = globalThis.miriclInterpreter = await loadMiricl("./images/miricl.wasm", {
       dev: {url: url.href}, onThreadError: report
     });
     await lisp.evaluateAsync(`

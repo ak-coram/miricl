@@ -4,7 +4,17 @@ import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {gunzipSync} from 'node:zlib';
+import {readMiriclFile} from '../scripts/miricl-loader.mjs';
 import {connectTerminal, testPorts, waitFor} from './repl-bridge-fixture.mjs';
+
+export async function readGzipOutput(filename) {
+  const packed = await fs.readFile(filename);
+  const bytes = await readMiriclFile(packed);
+  // The loader also accepts raw Wasm. Require a real, standard gzip file.
+  assert.deepEqual(Buffer.from(bytes), gunzipSync(packed));
+  return bytes;
+}
 
 // Install a single download, with no sibling runtime or application files.
 export async function withLauncher(name, exercise) {
@@ -19,10 +29,13 @@ export async function withLauncher(name, exercise) {
     let output = '', errors = '';
     child.stdout.on('data', chunk => {output += chunk;});
     child.stderr.on('data', chunk => {errors += chunk;});
-    const ready = text => waitFor(() => {
-      assert.equal(child.exitCode, null, output + errors);
-      return output.includes(text);
-    }, text, 60000);
+    async function ready(text, diagnostic) {
+      await waitFor(() => {
+        assert.equal(child.exitCode, null, output + errors);
+        return output.includes(text) && (!diagnostic || diagnostic.test(errors));
+      }, text, 60000);
+      return errors;
+    }
     try {
       await check(child.stdin, ready);
       child.stdin.end();
@@ -35,11 +48,27 @@ export async function withLauncher(name, exercise) {
     const help = await launch(['--help']);
     assert.ok(help.includes('Usage: ' + name + ' '));
     for (const flag of ['--browser-repl', '--dev-server', '--repl-bridge', '--directory',
-      '--http-port', '--websocket-port', '--tcp-port', '--editor-port']) assert.ok(help.includes(flag), flag);
+      '--http-port', '--websocket-port', '--tcp-port', '--editor-port', '--node-arg']) assert.ok(help.includes(flag), flag);
     assert.ok(help.includes('[image.wasm]'));
+    assert.ok(help.includes('.wasm.gz'));
     assert.match(await launch(['missing.wasm', '--version'], undefined, 1), /ENOENT/u);
     assert.match(await launch(['--version']), /^(?:miriclj on )?miricl (?:[0-9a-f]{40}|unknown)\s*$/u);
     assert.match(await launch(['--unknown'], undefined, 1), /Unknown option/u);
+    // Observe the arguments on the Node process that actually runs the image.
+    // Loading a path with spaces also checks that the shell preserves one word.
+    const flags = ['--stack-size=1024', '--wasm-stack-switching-stack-size=1024',
+      '--require=./node options.cjs'];
+    await fs.writeFile(path.join(cwd, 'node options.cjs'),
+      'console.log(JSON.stringify(process.execArgv.filter(arg => arg.startsWith("--"))));\n');
+    const output = await launch(['--node-arg', flags[0], '--node-arg=' + flags[1],
+      '--node-arg', flags[2], '--version']);
+    const [seen, version] = output.trim().split(/\r?\n/u);
+    assert.deepEqual(JSON.parse(seen), flags);
+    assert.match(version, /miricl /u);
+    for (const invalid of [['--node-arg'], ['--node-arg='], ['--node-arg', '--'],
+      ['--node-arg', 'file.js'], ['--node-arg', '--no-warnings', '--node-arg'],
+      ['--version', '--node-arg=--help']])
+      assert.match(await launch(invalid, undefined, 1), /--node-arg/u);
     await exercise(launch, cwd, help);
     await fs.writeFile(path.join(cwd, 'hello.txt'), name);
     const tcp = testPorts.tcp + 17;

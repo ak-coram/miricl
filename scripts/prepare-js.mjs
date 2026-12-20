@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Worker} from 'node:worker_threads';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {installPackages, readProject} from './npm-install.mjs';
 
 import {prepared, readPreparedJs} from './js-project.mjs';
@@ -260,7 +260,7 @@ async function buildBundle(root, key, declarations, projectEntries, update, syst
   }
   const bytes = Buffer.from(JSON.stringify([manifest]));
   if (bytes.length > 32 * 1024 * 1024) throw Error('JavaScript bundle exceeds 32 MiB.');
-  return gzipSync(bytes, {level: 9});
+  return gzipImage(bytes);
 }
 
 export async function prepareJs(directory = '.', declarations = [], update = false, key, system = key, definition = false) {

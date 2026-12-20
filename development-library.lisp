@@ -1271,10 +1271,11 @@
 ;; LISP-IMPLEMENTATION-VERSION is generated when the runtime image is built.
 (defun software-type () "WebAssembly")
 (defun software-version () nil)
-;; The portable image has no host hardware or installation metadata.
+;; Query the current host so a saved image never supplies its builder's name.
+(defun machine-instance ()
+  (when (js:available-p) (%%javascript 59 nil nil nil)))
 (defun machine-type () nil)
 (defun machine-version () nil)
-(defun machine-instance () nil)
 (defun short-site-name () nil)
 (defun long-site-name () nil)
 

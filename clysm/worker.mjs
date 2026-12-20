@@ -16,7 +16,7 @@ async function bootstrap({image, sources}) {
   send('status', {message: 'Starting MIRICL…'});
   let vm;
   try {
-    vm = await loadMiricl(decode(image), {onOutput: text => send('output', {text, fd: 2})});
+    vm = await loadMiricl(new Blob([decode(image)]), {onOutput: text => send('output', {text, fd: 2})});
     if (!(sources instanceof ArrayBuffer)) throw new TypeError('Expected Clysm source filesystem bytes.');
     const files = decodeFilesystem(await decompress(new Uint8Array(sources)));
     for (const [name, bytes] of files) {

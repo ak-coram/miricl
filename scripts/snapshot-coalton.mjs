@@ -4,9 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {gzipSync} from 'node:zlib';
 import {createCoalton} from './coalton.mjs';
-import {gzipSnapshot} from './wasm-size.mjs';
+import {gzipImage} from './image-gzip.mjs';
 
 const [runtimePath = 'miricl.wasm', corePath = 'build/coalton/coalton.wasm',
   output = 'build/coalton/coalton-image.wasm'] = process.argv.slice(2);
@@ -22,7 +21,7 @@ assert.equal(optimization.coreSha256, hash(core));
 await fs.mkdir(path.dirname(output), {recursive: true});
 const report = {passed: false, revision: optimization.revision,
   runtimeSha256: hash(runtime), coreSha256: hash(core), node: process.version,
-  nativeDownloadBytes: gzipSync(runtime, {level: 9}).length + gzipSync(core, {level: 9}).length};
+  nativeDownloadBytes: gzipImage(runtime).length + gzipImage(core).length};
 let session;
 try {
   let started = performance.now();
@@ -34,7 +33,7 @@ try {
   session.close(); session = null;
   await fs.writeFile(output, snapshot);
   report.snapshotSha256 = hash(snapshot); report.snapshotBytes = snapshot.length;
-  report.snapshotDownloadBytes = gzipSnapshot(snapshot).length;
+  report.snapshotDownloadBytes = gzipImage(snapshot).length;
   console.log(`Saved Coalton image: ${snapshot.length} bytes; restoring in a fresh VM.`);
   started = performance.now();
   session = await createCoalton(snapshot, null, {progress: message => console.log(message)});

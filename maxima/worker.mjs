@@ -1,21 +1,12 @@
 import {createMaxima} from './maxima.mjs';
+import {compressedFile} from './app-assets.mjs';
 
 let session;
-const resource = async name => {
-  const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`Unable to load ${name}: ${response.status}`);
-  return response;
-};
-const bytes = async name => new Uint8Array(await new Response((await resource(name)).body
-  .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
-const image = () => bytes('miricl.wasm.gz');
 onmessage = async ({data}) => {
   try {
     if (data.type === 'start') {
-      const [module, core] = await Promise.all([
-        image(), bytes('maxima.core.gz'),
-      ]);
-      session = await createMaxima(module, core, {
+      const image = new URL('miricl.wasm.gz', import.meta.url);
+      session = await createMaxima(image, compressedFile('maxima.core.gz'), {
         progress: message => postMessage({type: 'status', message}),
         onPrompt: question => postMessage({type: 'prompt', question}),
         onOutput: output => postMessage({type: 'output', output}),

@@ -39,13 +39,15 @@
     socket))
 
 (defun listen-loopback (port &key (timeout 10))
-  (check-type port (integer 1 65535))
+  (check-type port (integer 0 65535))
   (%timeout timeout)
   (miricl-threads::%critical
     (let ((id (%call 1 port)) (installed nil))
       (unwind-protect
-           (progn
-             (unless (= (%call 2 id timeout) port) (%fail "Loopback listen timed out."))
+           (let ((bound (%call 2 id timeout)))
+             (when (zerop bound) (%fail "Loopback listen timed out."))
+             (unless (if (zerop port) (<= 1 bound 65535) (= bound port))
+               (%fail "Invalid loopback bound port."))
              (setq installed (%adopt :listener id)))
         (unless installed (miricl::%%loopback 7 id nil 0 0 nil))))))
 

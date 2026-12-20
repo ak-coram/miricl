@@ -49,9 +49,7 @@ async function waitForFirstFrame() {
 }
 document.getElementById('restart').addEventListener('click', () => location.reload());
 try {
-  const response = await fetch('./miricl-lem.wasm.gz');
-  if (!response.ok) throw new Error(`Cannot load LEM (${response.status}).`);
-  const app = await loadMiricl(response, {
+  const app = await loadMiricl('./miricl-lem.wasm.gz', {
     onOutput: text => console.log(text), onThreadError: fail,
   });
   globalThis.lem = app;

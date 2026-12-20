@@ -348,7 +348,7 @@ let todoInterpreter;
   document.getElementById('lisp-source').textContent = scripts.map(script => script.textContent.trim()).join('\n\n');
   try {
     const bytes = Uint8Array.from(atob(document.getElementById('miricl-wasm').textContent.trim()), c => c.charCodeAt(0));
-    todoInterpreter = await loadMiricl(bytes);
+    todoInterpreter = await loadMiricl(new Blob([bytes]));
     for (const script of scripts) todoInterpreter.evaluate(script.textContent, {eof: true});
   } catch (error) {
     const status = document.getElementById('status');
