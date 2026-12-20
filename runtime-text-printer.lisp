@@ -630,9 +630,6 @@
     (call $diagnostic-next)
     (call $source-skip) (br_if $done (i32.eq (call $source-peek) (i32.const -1)))
     (local.set $value (call $source-form))
-    (if (call $keywordp (local.get $value))
-        (then (if (call $string-equal (call $symbol-name (local.get $value)) ,(wat-text-literal "QUIT"))
-                  (then (global.set $text-status (i32.const 2)) (br $done)))))
     (local.set $form (local.get $value))
     (call $diagnostic-phase (i32.const 2))
     (drop (call $set-symbol-value (call $symbol (i32.const ,(runtime-symbol-id '-))) (local.get $form)))
@@ -691,7 +688,9 @@
   #@(global.set $error (local.get $code))
   #@(global.set $last-condition (local.get $condition))
   #@(call $clear-binding-cache)
-  #@(throw $transfer))
+  ;; Zero and one indicate completed and incomplete input respectively.
+  #@(global.set $text-status (i32.add (i32.const 2) (call $finish-quit)))
+  #@(global.get $cursor))
 
 (define-runtime-function $emit-guest-error (($code i32)) (i32)
   (:locals ($bytes (ref $bootstrap-names)) ($start i32) ($length i32))

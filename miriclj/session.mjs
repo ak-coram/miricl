@@ -52,7 +52,7 @@ export {Miricl, MiriclError} from 'miricl:adapter';
       try {
         const result = await (enqueue ? enqueue(wrapper, {eof: true}) : evaluate(wrapper));
         if (terminal) return result;
-        const aborted = value === undefined;
+        const aborted = !result.quit && value === undefined;
         return {...result, ...(aborted && lastStop), value, namespace, aborted};
       } finally {busy = false; lastStop = pendingInput = undefined;}
     }

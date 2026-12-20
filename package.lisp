@@ -123,6 +123,7 @@
            #:interpreter-error #:interpreter-package-error #:interpreter-unbound-variable
            #:interpreter-error-backtrace #:interpreter-error-diagnostic
            #:interpreter-warning #:interpreter-warning-diagnostic
+           #:interpreter-quit #:interpreter-quit-status
            #:guest-function-p #:guest-instance-p
            #:guest-opaque-object-p
            #:guest-condition-p #:guest-restart-p

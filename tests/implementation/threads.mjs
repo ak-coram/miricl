@@ -423,7 +423,7 @@ vm.close();
 if (process.argv[3]) {
   const command = ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', process.argv[3]];
   const session = threadCases.map(([name, source]) =>
-    `(assert ${source} () ${JSON.stringify(name)})`).join('\n') + '\n(format t "GREEN-THREADS-PASSED~%")\n:quit\n';
+    `(assert ${source} () ${JSON.stringify(name)})`).join('\n') + '\n(format t "GREEN-THREADS-PASSED~%")\n(miricl:quit)\n';
   const wasi = spawnSync(process.env.WASMTIME ?? 'wasmtime',
     command,
     {input: session, encoding: 'utf8', timeout: 30000});
@@ -461,7 +461,7 @@ if (process.argv[3]) {
     });
     clearTimeout(timer);
     // Quitting also stops a worker that would otherwise run forever.
-    child.stdin.end('(miricl-threads:make-thread (lambda () (loop)))\n:quit\n');
+    child.stdin.end('(miricl-threads:make-thread (lambda () (loop)))\n(miricl:quit)\n');
     await Promise.race([exited, new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('WASI quit timed out.')), 10000);
     })]);

@@ -467,17 +467,28 @@ Bind to NIL to interpret forms, including forms without native lowering.")
   ;; VECTOR-PUSH-EXTEND returns exactly one index. Keep the byte writer on
   ;; the scalar call path even when its caller could observe multiple values.
   (values (vector-push-extend byte *wasm-bytes*)))
+(defun wasm-append-range (bytes start end)
+  (declare (type vector bytes))
+  ;; AREF also sees inactive elements. Check even empty slices before changing
+  ;; the fresh WITH-WASM-BYTES buffer. A self-copy can only read its old prefix.
+  (unless (and (integerp start) (integerp end) (<= 0 start) (<= start end) (<= end (length bytes)))
+    (compiler-input-fail "Wasm byte range" (list start end (length bytes)) "expected active source bounds"))
+  (let* ((output *wasm-bytes*) (first start) (last end) (count (- last first)))
+    (declare (type vector output) (type (unsigned-byte 32) first last count))
+    ;; For short instruction spans (up to 16 bytes), pushes avoid REPLACE's
+    ;; keyword binder. Grow once and copy in bulk for longer runs.
+    (when (<= count 16)
+      (do ((i first (1+ i))) ((>= i last) (return-from wasm-append-range output))
+        (declare (type (unsigned-byte 32) i))
+        (vector-push-extend (aref bytes i) output)))
+    (let* ((position (length output)) (size (+ position count)) (capacity (array-total-size output)))
+      (declare (type (unsigned-byte 32) position size capacity))
+      (when (> size capacity)
+        (setq output (adjust-array output (max size (* 2 capacity))) *wasm-bytes* output))
+      (setf (fill-pointer output) size)
+      (replace output bytes :start1 position :start2 start :end2 end))))
 (defun wasm-append (bytes &optional (start 0) (end (length bytes)))
-  (declare (type vector bytes) (type (unsigned-byte 32) start end))
-  ;; Append whole byte ranges using the runtime's sequence copy loop. Emission
-  ;; and relocation otherwise dispatch WASM-BYTE once per already encoded byte.
-  (let* ((position (length *wasm-bytes*)) (size (+ position (- end start))))
-    (declare (type (unsigned-byte 32) position size) (type vector *wasm-bytes*))
-    (when (> size (array-total-size *wasm-bytes*))
-      (setq *wasm-bytes* (adjust-array *wasm-bytes*
-                          (max size (* 2 (array-total-size *wasm-bytes*))))))
-    (setf (fill-pointer *wasm-bytes*) size)
-    (replace *wasm-bytes* bytes :start1 position :start2 start :end2 end)))
+  (wasm-append-range bytes start end))
 (defun wasm-u32 (number)
   (declare (type (unsigned-byte 32) number))
   ;; Five bytes cover every valid operand. An internal negative branch depth
@@ -985,49 +996,44 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
 (defun native-removable-p (instruction)
   (declare (type simple-vector instruction))
-  (when (and *wasm-checked-integer-copies*
-             (gethash (hir-instruction-output instruction) *wasm-checked-integer-copies*))
-    (return-from native-removable-p nil))
-  ;; These arithmetic plans retain their original cooperative checkpoint,
-  ;; even when no consumer observes the arithmetic result.
-  (when (and *wasm-proven-integer-arithmetic*
-             (let ((proof (gethash instruction *wasm-proven-integer-arithmetic*)))
-               (and proof (svref proof 3))))
-    (return-from native-removable-p nil))
-  (when (and (eq (hir-instruction-opcode instruction) :call) *wasm-inline-simple-calls*
-             (let ((plan (gethash instruction *wasm-inline-simple-calls*)))
-               (or (native-inline-binary-bit-p instruction plan)
-                   (member plan '(:checked-endp :endp-list :typep-cons :checked-number-predicate)) (and (consp plan) (plusp (cdr plan))))))
-    (return-from native-removable-p nil))
-  ;; The compound LDB performs the covered BYTE and arithmetic effects. The other
-  ;; cases below can disappear when unused without transferring effects.
-  (or (and *wasm-low-field*
-           (eq instruction (second *wasm-low-field*)))
-      (and *wasm-reused-values*
-           ;; A forwarded checked field access is nontrapping: its operand
-           ;; was proved to be a fresh cons. Its now-unused result is dead too.
-           (native-value-slot *wasm-reused-values* (hir-instruction-output instruction)))
-      (and *wasm-inline-references*
-           (gethash (hir-instruction-output instruction) *wasm-inline-references*))
-      ;; These plans identify the canonical captured implementation, not a
-      ;; possibly redefined global call. Their valid operands cannot signal.
-      ;; Allocation is removable when its fresh result is unobserved, but is
-      ;; not interchangeable with an existing allocation or safe to hoist.
-      (and *wasm-inline-simple-calls* (eq (hir-instruction-opcode instruction) :call)
-           (let ((kind (gethash instruction *wasm-inline-simple-calls*)))
-             (or (integerp kind) (consp kind)
-                 (and kind (not (eq kind :standard-call))
+  ;; Only the producer of a planned operation needs to consult its table.
+  ;; A checked lexical snapshot still performs the assertion at the read.
+  (case (hir-instruction-opcode instruction)
+    ((:copy :cell-read)
+     (not (and *wasm-checked-integer-copies*
+               (gethash (hir-instruction-output instruction) *wasm-checked-integer-copies*))))
+    (:function-reference
+     (and *wasm-inline-references*
+          (gethash (hir-instruction-output instruction) *wasm-inline-references*)))
+    (:call
+     (let ((kind (and *wasm-inline-simple-calls* (gethash instruction *wasm-inline-simple-calls*))))
+       ;; Preserve the call's checkpoint or executable check even when its
+       ;; arithmetic result, predicate or forwarded value has no consumers.
+       (unless (or (and *wasm-proven-integer-arithmetic*
+                        (let ((proof (gethash instruction *wasm-proven-integer-arithmetic*)))
+                          (and proof (svref proof 3))))
+                   (and kind
+                        (or (native-inline-binary-bit-p instruction kind)
+                            (member kind '(:checked-endp :endp-list :typep-cons :checked-number-predicate))
+                            (and (consp kind) (plusp (cdr kind))))))
+         ;; A compound LDB covers its BYTE. Forwarded field accesses have
+         ;; proven fresh cons operands. Other plans name canonical operations
+         ;; whose valid arguments cannot signal. Removing an unused allocation
+         ;; does not give permission to hoist or share it.
+         (or (and *wasm-low-field* (eq instruction (second *wasm-low-field*)))
+             (and *wasm-reused-values*
+                  (native-value-slot *wasm-reused-values* (hir-instruction-output instruction)))
+             (and kind (not (eq kind :standard-call))
+                  (or (integerp kind) (consp kind)
+                      (member kind '(:true :false :left :right :cons :list :list-star
+                                     :car :cdr :car-cons :cdr-cons :vector-length :evenp :oddp))
                       (native-standard-effect-free-p (hir-inline-primitive instruction)
-                        (- (length (hir-instruction-inputs instruction)) 2)))
-                 (member kind '(:true :false
-                                :left :right :cons :list :list-star :car :cdr :car-cons :cdr-cons :vector-length :evenp :oddp)))))
-      (member (hir-instruction-opcode instruction)
-        ;; The checked entry validates arguments independently. An unused
-        ;; parameter read or closure allocation has no additional observable
-        ;; effect; initializer calls and global lookups remain live.
-        '(:constant :copy :primary :truth :value-ref :values :list :capture
-          :argument :argument-present :keyword-present :keyword-argument :rest-argument :dynamic-rest-argument
-          :closure :cell-new :cell-read :block-enter :block-environment))))
+                        (- (length (hir-instruction-inputs instruction)) 2))))))))
+    ;; Entry checks are independent of parameter reads. Initializer calls
+    ;; and global lookups remain live even when their results are dead.
+    ((:constant :primary :truth :value-ref :values :list :capture
+      :argument :argument-present :keyword-present :keyword-argument :rest-argument :dynamic-rest-argument
+      :closure :cell-new :block-enter :block-environment) t)))
 
 (defmacro native-low-field-inputs (instruction)
   (list 'and '*wasm-low-field* (list 'eq instruction '(first *wasm-low-field*))
@@ -1035,87 +1041,94 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
 (defun native-live-inputs (instruction)
   (declare (type simple-vector instruction))
-  (let ((plan (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*))))
-    (when plan
-      (let* ((inputs (hir-instruction-inputs instruction))
-             (actuals (mapcar (lambda (index) (nth (+ 2 index) inputs)) (second plan))))
-        (return-from native-live-inputs
-          (cond ((fifth plan) (cdr inputs)) ((fourth plan) (cons (second inputs) actuals)) (t actuals))))))
-  (let ((inputs (native-low-field-inputs instruction)))
-    (when inputs (return-from native-live-inputs inputs)))
-  (let ((inputs (hir-instruction-inputs instruction))
-        (implicit nil)
-        (test (and (eq (hir-instruction-opcode instruction) :branch)
-                   (native-active-branch-test instruction)))
-        (reused (and *wasm-reused-values*
-                     (native-value-slot *wasm-reused-values* (hir-instruction-output instruction))))
-        (hoisted (and *wasm-hoisted-values*
-                      (native-value-slot *wasm-hoisted-values* (hir-instruction-output instruction)))))
-    (when (and *wasm-closed-worker-functions*
-               (eq (hir-instruction-opcode instruction) :closure)
-               (gethash (first (hir-instruction-attributes instruction)) *wasm-closed-worker-functions*))
-      (return-from native-live-inputs nil))
-    (when reused (return-from native-live-inputs (list reused)))
-    (when hoisted (return-from native-live-inputs (svref hoisted 5)))
-    (when (and (eq (hir-instruction-opcode instruction) :values)
-               (native-value-slot *wasm-scalar-groups* (hir-instruction-output instruction)))
-      (return-from native-live-inputs (and inputs (list (first inputs)))))
-    ;; Globals and calls use active state. A nonlocal exit needs the token
-    ;; and values. None needs an entry snapshot or its lexical aliases.
-    ;; Leave other producers and independent restore edges intact.
-    (when (member (hir-instruction-opcode instruction)
-                  '(:global-read :global-write :call :multiple-value-call :block-return))
-      (setq implicit
-        (or (and (eq (hir-instruction-opcode instruction) :call)
-                 (or (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
-                     (member instruction *wasm-tail-calls* :test #'eq)))
-            (native-tail-environment-p (first inputs) (hir-value-owner (first inputs)) 32))))
-    (when (eq (hir-instruction-opcode instruction) :call)
-      (let ((usage (native-call-usage inputs)))
-        (when usage
-          (return-from native-live-inputs
-            (append (if implicit (list (second inputs)) (list (first inputs) (second inputs)))
-              (loop for input in (cddr inputs) for index from 0
-                    when (logbitp index usage) collect input))))))
-    ;; An uncaptured lexical exit lowers to an ordinary edge. Only its value
-    ;; crosses that edge; the interpreter's environment and token are unused.
-    (when (and (eq (hir-instruction-opcode instruction) :block-return)
-               (hir-instruction-attributes instruction))
-      (return-from native-live-inputs (list (third inputs))))
-    (when (and (null test) (eq (hir-instruction-opcode instruction) :branch)
-               (or (eq (first (hir-instruction-attributes instruction))
-                       (second (hir-instruction-attributes instruction)))
-                   (nth-value 1
-                     (native-proven-truth (first inputs) (hir-instruction-safety-level instruction)))))
-      (return-from native-live-inputs nil))
-    (when test
-      (return-from native-live-inputs
-        (if (second test)
-            (let ((record (and *wasm-hoisted-values*
-                              (native-value-slot *wasm-hoisted-values* (hir-instruction-output (second test))))))
-              (if (and record (svref record 6)) (svref record 5)
-                  (cddr (hir-instruction-inputs (second test)))))
-            (list (first test)))))
-    (let ((kind (and *wasm-inline-simple-calls* (gethash instruction *wasm-inline-simple-calls*))))
-      (when (or (member kind '(:true :false))
-                (and (consp kind) (member (car kind) '(:true :false))))
-        (return-from native-live-inputs nil))
-      (if (or (and *wasm-inline-vector-calls* (gethash instruction *wasm-inline-vector-calls*)) kind)
-          ;; These primitives use neither the function lookup nor the hidden
-          ;; dynamic environment. Their explicit operands retain evaluation order.
-          ;; A singleton shift count is encoded in the instruction. Dropping
-          ;; its value does not drop effectful or potentially signaling producers.
-          (if (or (eq kind :typep-cons)
-                  (and (member kind '(#x86 #x87))
-                   (or (and *wasm-proven-integer-arithmetic*
-                            (gethash instruction *wasm-proven-integer-arithmetic*))
-                       (multiple-value-bind (low high known)
-                           (hir-integer-bounds
-                             (if *wasm-inferred-types* (gethash (fourth inputs) *wasm-inferred-types* t)
-                                 (hir-value-type (fourth inputs))))
-                         (and known (= low high))))))
-              (list (third inputs)) (cddr inputs))
-          (if implicit (cdr inputs) inputs)))))
+  (let ((opcode (hir-instruction-opcode instruction))
+        (inputs (hir-instruction-inputs instruction))
+        (selected nil))
+    (case opcode
+      ((:call :primary :copy :capture)
+       (when (eq opcode :call)
+         (let ((plan (and *wasm-reference-sites* (gethash instruction *wasm-reference-sites*))))
+           (when plan
+             ;; A guarded miss needs every actual and the original callee.
+             (when (fifth plan) (return-from native-live-inputs (cdr inputs)))
+             (let ((actuals (mapcar (lambda (index) (nth (+ 2 index) inputs)) (second plan))))
+               (return-from native-live-inputs
+                 (if (fourth plan) (cons (second inputs) actuals) actuals)))))
+         (let ((operands (native-low-field-inputs instruction)))
+           (when operands (return-from native-live-inputs operands))))
+       ;; Even a capture with no explicit operands can reuse an earlier read.
+       (let ((reused (and *wasm-reused-values*
+                          (native-value-slot *wasm-reused-values* (hir-instruction-output instruction)))))
+         (when reused (return-from native-live-inputs (list reused))))
+       (unless (or (eq opcode :call) (eq opcode :capture))
+         (return-from native-live-inputs inputs))
+       (let ((hoisted (and *wasm-hoisted-values*
+                           (native-value-slot *wasm-hoisted-values* (hir-instruction-output instruction)))))
+         (when hoisted (return-from native-live-inputs (svref hoisted 5))))
+       (unless (eq opcode :call) (return-from native-live-inputs inputs))
+       (let ((usage (native-call-usage inputs)))
+         (if usage
+             ;; A zero mask still needs the callee, even with no actuals.
+             (setq selected (cons (second inputs)
+                              (loop for input in (cddr inputs) for index from 0
+                                    when (logbitp index usage) collect input)))
+             (let ((kind (and *wasm-inline-simple-calls* (gethash instruction *wasm-inline-simple-calls*))))
+               (when (or kind (and *wasm-inline-vector-calls* (gethash instruction *wasm-inline-vector-calls*)))
+                 ;; Inline primitives need neither the callee nor the dynamic
+                 ;; environment. Effectful operands remain independent roots.
+                 (return-from native-live-inputs
+                   (cond
+                     ((or (member kind '(:true :false))
+                          (and (consp kind) (member (car kind) '(:true :false)))) nil)
+                     ((or (eq kind :typep-cons)
+                          (and (member kind '(#x86 #x87))
+                               (or (and *wasm-proven-integer-arithmetic*
+                                        (gethash instruction *wasm-proven-integer-arithmetic*))
+                                   (multiple-value-bind (low high known)
+                                       (hir-integer-bounds
+                                         (if *wasm-inferred-types* (gethash (fourth inputs) *wasm-inferred-types* t)
+                                             (hir-value-type (fourth inputs))))
+                                     (and known (= low high))))))
+                      (list (third inputs)))
+                     (t (cddr inputs)))))))))
+      (:values
+       (return-from native-live-inputs
+         (if (and inputs (native-value-slot *wasm-scalar-groups* (hir-instruction-output instruction)))
+             (list (first inputs)) inputs)))
+      (:branch
+       (let ((test (native-active-branch-test instruction)))
+         (return-from native-live-inputs
+           (cond
+             ((second test)
+              (let ((record (and *wasm-hoisted-values*
+                                 (native-value-slot *wasm-hoisted-values* (hir-instruction-output (second test))))))
+                (if (and record (svref record 6)) (svref record 5)
+                    (cddr (hir-instruction-inputs (second test))))))
+             (test (list (first test)))
+             ((or (eq (first (hir-instruction-attributes instruction)) (second (hir-instruction-attributes instruction)))
+                  (nth-value 1 (native-proven-truth (first inputs) (hir-instruction-safety-level instruction)))) nil)
+             (t inputs)))))
+      (:closure
+       (return-from native-live-inputs
+         (unless (and *wasm-closed-worker-functions*
+                      (gethash (first (hir-instruction-attributes instruction)) *wasm-closed-worker-functions*))
+           inputs)))
+      (:block-return
+       ;; Only the incoming value crosses an uncaptured lexical exit.
+       (when (hir-instruction-attributes instruction)
+         (return-from native-live-inputs (list (third inputs)))))
+      ((:global-read :global-write :multiple-value-call))
+      (otherwise (return-from native-live-inputs inputs)))
+    ;; Globals and calls can use active state. A nonlocal exit needs the
+    ;; token and any values. Keep independent restore edges unchanged.
+    (cond
+      ((or (and (eq opcode :call)
+                (or (native-value-slot *wasm-single-calls* (hir-instruction-output instruction))
+                    (member instruction *wasm-tail-calls* :test #'eq)))
+           (native-tail-environment-p (first inputs) (hir-value-owner (first inputs)) 32))
+       (or selected (cdr inputs)))
+      (selected (cons (first inputs) selected))
+      (t inputs))))
 
 (defun native-direct-cells (function)
   (declare (type simple-vector function))
@@ -1288,24 +1301,38 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 
 (defun native-live-values (function &optional dynamic-bindings blocks)
   (declare (type simple-vector function) (type list blocks))
-  (let ((live (native-value-table function)) (work nil))
-    ;; Mark when scheduling, so shared inputs enter the worklist only once.
-    ;; The dependency query uses fixed lowering plans, not this live table.
+  ;; Drain dependencies as each root is visited. A demanded output already
+  ;; accounts for its producer's inputs, even if the producer has effects.
+  ;; Until a slot is popped it links the next pending value. T ends the
+  ;; chain and also denotes a completed value. No links escape the pass.
+  (let ((live (native-value-table function)) (work t))
     (dolist (block (or blocks (hir-function-blocks function)))
-      (let ((environment (and dynamic-bindings (hir-block-environment block))))
+      (let ((environment (and dynamic-bindings (hir-block-environment block)))
+            (instruction (hir-block-terminator block))
+            (remaining (hir-block-instructions block)))
         (when (and environment (not (native-value-slot live environment)))
-          (setf (native-value-slot live environment) t) (push environment work)))
-      (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-        (unless (native-removable-p instruction)
-          (dolist (input (native-live-inputs instruction))
-            (unless (native-value-slot live input)
-              (setf (native-value-slot live input) t) (push input work))))))
-    (loop while work do
-      (let ((producer (hir-value-producer (pop work))))
-        (when (%hir-instruction-p producer)
-          (dolist (input (native-live-inputs producer))
-            (unless (native-value-slot live input)
-              (setf (native-value-slot live input) t) (push input work))))))
+          (setf (native-value-slot live environment) work)
+          (setq work environment))
+        ;; Terminators are unconditional roots. After the worklist drains,
+        ;; continue the block scan without allocating a list of roots.
+        (loop
+          (when instruction
+            (dolist (input (native-live-inputs instruction))
+              (unless (native-value-slot live input)
+                (setf (native-value-slot live input) work)
+                (setq work input))))
+          (cond
+            ((not (eq work t))
+             (let* ((value work) (producer (hir-value-producer value)))
+               (setq work (native-value-slot live value))
+               (setf (native-value-slot live value) t)
+               (setq instruction (and (%hir-instruction-p producer) producer))))
+            (remaining
+             (setq instruction (pop remaining))
+             (when (or (native-value-slot live (hir-instruction-output instruction))
+                       (native-removable-p instruction))
+               (setq instruction nil)))
+            (t (return))))))
     live))
 
 (defun native-local-layout (function blocks offset)
@@ -1619,8 +1646,8 @@ Liveness can then remove an allocation whose identity is never observed."
                    (setf (native-value-slot reused output) value)
                    (let ((nested (gethash value origins)))
                      (when nested (setf (gethash output origins) nested))))))
-              ((not (native-removable-p instruction))
-               (when origins (clrhash origins)))))))))
+              ((and origins (not (native-removable-p instruction)))
+               (clrhash origins))))))))
     reused))
 
 (defun native-plan-predicate-reuse (function blocks)
@@ -4916,9 +4943,9 @@ An inverted endpoint pair denotes an empty intersection."
                                      '(:argument :rest-argument :dynamic-rest-argument
                                        :keyword-argument :keyword-present :check-keywords)))
                              (plusp (first (hir-instruction-attributes instruction)))
-                             (and (native-removable-p instruction)
-                                  (not (native-value-slot *wasm-live-values*
-                                         (hir-instruction-output instruction))))))))))))
+                             (let ((output (hir-instruction-output instruction)))
+                               (and (not (and output (native-value-slot *wasm-live-values* output)))
+                                    (native-removable-p instruction)))))))))))
 
 (defun emit-native-scalar-ingress (function)
   (let* ((start (min (or (native-scalar-key-start function) +native-scalar-width+)
@@ -5357,7 +5384,7 @@ An inverted endpoint pair denotes an empty intersection."
                  (emit-native-endp-effects kind (third (hir-instruction-inputs instruction)))))))
       (return-from emit-native-instruction nil)))
   (let ((inputs (hir-instruction-inputs instruction)) (attributes (hir-instruction-attributes instruction))
-        (output (hir-instruction-output instruction)))
+        (output (hir-instruction-output instruction)) (live nil))
     ;; This executable assertion belongs exactly here, even if later value
     ;; forwarding or dead-result elimination no longer needs its reference.
     (when (and *wasm-checked-integer-copies* (gethash output *wasm-checked-integer-copies*))
@@ -5389,7 +5416,10 @@ An inverted endpoint pair denotes an empty intersection."
         ;; These values name the same scalar observation. Integer uses can
         ;; materialize it, and the raw-only character path admits CHAR-CODE.
         (return-from emit-native-instruction nil)))
-    (when (and (native-removable-p instruction) (not (native-value-slot *wasm-live-values* output)))
+    ;; Demand is fixed for this emission. Keep independent checks and
+    ;; consumed branch effects above, even when the result is dead.
+    (setq live (and output (native-value-slot *wasm-live-values* output)))
+    (when (and (not live) (native-removable-p instruction))
       (return-from emit-native-instruction nil))
     (let ((reused (and *wasm-reused-values* (native-value-slot *wasm-reused-values* output))))
       (when reused
@@ -5518,7 +5548,7 @@ An inverted endpoint pair denotes an empty intersection."
              (:cell-write
               (emit-native-unboxed-integer (second inputs) end)
               (wasm-byte #x21) (wasm-u32 (svref cell 0))
-              (when (native-value-slot *wasm-live-values* output)
+              (when live
                 (wasm-local (svref cell 0))
                 (emit-native-raw-result-store (native-value-slot *wasm-unboxed-values* output) output))))
            (return-from emit-native-instruction nil)))
@@ -5614,8 +5644,7 @@ An inverted endpoint pair denotes an empty intersection."
                     (emit-native-scalar-snapshot instruction inputs output raw))
            (return-from emit-native-instruction nil))
          (when kind
-           (when (native-value-slot *wasm-live-values* output)
-             (native-record-checked-integer-use instruction))
+           (when live (native-record-checked-integer-use instruction))
            (compiler-statistic :optimization/inline-primitive (if (consp kind) :proven-predicate kind))
 
            (when (and raw (eq (svref raw 4) :result)
@@ -5636,8 +5665,7 @@ An inverted endpoint pair denotes an empty intersection."
               ;; Keep original call effects at the HIR instruction, including
               ;; when a known branch or other consumer drops the result.
               (emit-native-proven-predicate-effects kind)
-              (unless (native-value-slot *wasm-live-values* output)
-                (return-from emit-native-instruction nil))
+              (unless live (return-from emit-native-instruction nil))
               (emit-native-proven-predicate inputs (car kind))
               (wasm-call "native-boolean"))
              ((integerp kind)
@@ -5657,8 +5685,7 @@ An inverted endpoint pair denotes an empty intersection."
              ((eq kind :right) (wasm-get (fourth inputs)))
              ((member kind '(:checked-endp :endp-list))
               (emit-native-endp-effects kind (third inputs))
-              (unless (native-value-slot *wasm-live-values* output)
-                (return-from emit-native-instruction nil))
+              (unless live (return-from emit-native-instruction nil))
               (wasm-get (third inputs)) (wasm-byte #xd1) (wasm-call "native-boolean"))
              ((eq kind :typep-cons)
               ;; Fixed TYPEP validates its operands before the CALL and APPLY
@@ -5667,7 +5694,7 @@ An inverted endpoint pair denotes an empty intersection."
               (wasm-get (third inputs))
               (wasm-call "native-consp-test")
               (wasm-call "native-apply-checkpoints")
-              (unless (native-value-slot *wasm-live-values* output)
+              (unless live
                 (wasm-byte #x1a)
                 (return-from emit-native-instruction nil))
               (wasm-call "native-boolean"))
@@ -5917,8 +5944,7 @@ An inverted endpoint pair denotes an empty intersection."
          ;; Demand and the original transport ABI are independent: discarded
          ;; generic calls still snapshot the public list before callee entry.
          (wasm-get (third inputs)) (wasm-get (fourth inputs))
-         (wasm-integer (+ (if (or (native-value-slot *wasm-scalar-groups* output)
-                                  (not (native-value-slot *wasm-live-values* output))) 1 0)
+         (wasm-integer (+ (if (or (not live) (native-value-slot *wasm-scalar-groups* output)) 1 0)
                            (if (native-value-slot *wasm-single-calls* output) 2 0)))
          (wasm-call "native-apply-list")
          (wasm-set output)
@@ -5934,8 +5960,7 @@ An inverted endpoint pair denotes an empty intersection."
                        (emit-native-integer-call inputs output (hir-instruction-safety-level instruction))
                        (emit-native-list-call inputs (hir-instruction-safety-level instruction)))
              (emit-native-fixed-call inputs instruction))
-           (let ((primary (or (native-value-slot *wasm-scalar-groups* output)
-                              (not (native-value-slot *wasm-live-values* output)))))
+           (let ((primary (or (not live) (native-value-slot *wasm-scalar-groups* output))))
              ;; Primary-only and discarded results need no value list,
              ;; even when the resolved callee's value count is unknown.
              (emit-native-packet-operands inputs)
@@ -5958,8 +5983,7 @@ An inverted endpoint pair denotes an empty intersection."
                 (emit-native-tail-dispatch inputs instruction))
                ((emit-native-fixed-value-call inputs output) (wasm-set output))
                (t (emit-native-packet-operands inputs)
-                  (wasm-call (if (or (native-value-slot *wasm-scalar-groups* output)
-                                     (not (native-value-slot *wasm-live-values* output)))
+                  (wasm-call (if (or (not live) (native-value-slot *wasm-scalar-groups* output))
                                  "native-primary-call" "native-call"))
                   (wasm-set output)))
          (return-from emit-native-instruction nil))
@@ -6335,8 +6359,15 @@ An inverted endpoint pair denotes an empty intersection."
     (nreverse targets)))
 
 (defun emit-native-block-return (inputs)
-  (wasm-get (second inputs)) (wasm-get (third inputs))
-  (when (native-value-slot *wasm-scalar-groups* (third inputs)) (wasm-null) (wasm-call "native-cons"))
+  (wasm-get (second inputs))
+  ;; A nonlocal exit can omit the group to transfer zero values. A scalar
+  ;; group still needs a cons, even when its one value is NIL.
+  (let ((group (third inputs)))
+    (if group
+        (progn
+          (wasm-get group)
+          (when (native-value-slot *wasm-scalar-groups* group) (wasm-null) (wasm-call "native-cons")))
+        (wasm-null)))
   (wasm-call "native-block-return") (wasm-byte #x00))
 
 (defun emit-native-forward (blocks)
@@ -7481,25 +7512,24 @@ An inverted endpoint pair denotes an empty intersection."
                     (and (eq (hir-instruction-opcode end) :block-return)
                          (hir-instruction-attributes end)))
           (return-from native-loop-literals nil)))
-      (dolist (instruction (hir-block-instructions block))
+      (loop for instruction in (hir-block-instructions block)
+            for opcode = (hir-instruction-opcode instruction)
+            for removable = (native-removable-p instruction) do
         ;; Signaling helpers can reenter through Lisp condition handlers too.
         ;; Use the existing non-signaling proof and private packet operations;
         ;; a live global function/variable lookup supplies no such proof.
-        (unless (or (and (native-removable-p instruction)
-                         (or (not (eq (hir-instruction-opcode instruction) :function-reference))
+        (unless (or (and removable
+                         (or (not (eq opcode :function-reference))
                              (not (native-value-slot *wasm-live-values*
                                     (hir-instruction-output instruction)))))
-                    (member (hir-instruction-opcode instruction)
-                            '(:rest-argument :dynamic-rest-argument :values-list :cell-write :environment-restore))
+                    (member opcode '(:rest-argument :dynamic-rest-argument :values-list :cell-write :environment-restore))
                     (member instruction *wasm-tail-calls* :test #'eq)
                     ;; Direct workers strip this check; ordinary entries must
                     ;; retain their small checked wrapper outside the worker.
-                    (and checked-entry (eq (hir-instruction-opcode instruction) :check-arguments)))
+                    (and checked-entry (eq opcode :check-arguments)))
           (return-from native-loop-literals nil))
-        (when (and (member (hir-instruction-opcode instruction)
-                          '(:constant :function-reference :global-read :global-write :dynamic-bind))
-                   (not (and (native-removable-p instruction)
-                             (not (native-value-slot *wasm-live-values* (hir-instruction-output instruction))))))
+        (when (and (member opcode '(:constant :function-reference :global-read :global-write :dynamic-bind))
+                   (or (not removable) (native-value-slot *wasm-live-values* (hir-instruction-output instruction))))
           (let ((value (first (hir-instruction-attributes instruction))))
             ;; Immediate literals bypass the cache in WASM-LITERAL. Giving
             ;; them cache slots adds unused prologue work and locals.
@@ -7998,8 +8028,9 @@ An inverted endpoint pair denotes an empty intersection."
                                                 (or (null storage)
                                                     (and (> (length storage) 4) (svref storage 5))))))))
                                  (and (eq record out) (member opcode '(:primary :values :copy)))
-                                 (and (eq opcode :cell-new) (native-removable-p ins)
-                                      (not (native-value-slot *wasm-live-values* output)))))
+                                 (and (eq opcode :cell-new)
+                                      (not (native-value-slot *wasm-live-values* output))
+                                      (native-removable-p ins))))
                   (return-from native-plan-float-expressions prior))))))))
     (when prior
       (let ((seen nil))
@@ -9373,10 +9404,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (first (hir-instruction-attributes instruction))))
                  (parameter (and edge (first (hir-block-parameters edge))))
                  (join (and parameter (native-value-slot table parameter)))
-                 (vectorp (gethash instruction *wasm-inline-vector-calls*))
-                 (branch (when (eq opcode :branch) (native-active-branch-test instruction))))
-            (unless (or (and (native-removable-p instruction)
-                             (not (native-value-slot *wasm-live-values* output)))
+                 (vectorp (and (eq opcode :call) (gethash instruction *wasm-inline-vector-calls*))))
+            (unless (or (and (not (and output (native-value-slot *wasm-live-values* output)))
+                             (native-removable-p instruction))
                         (and alias (eq (svref alias 4) :result)
                              (or (member opcode '(:copy :primary)) (eq kind :left))))
               (loop for input in inputs for index from 0 do
@@ -11909,7 +11939,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (loop for op across ops for code = (native-op-code op)
               when (member code '(#x20 #x21 #x22)) do
           (let ((index (native-op-argument op)))
-            (wasm-append body cursor (native-op-start op))
+            (wasm-append-range body cursor (native-op-start op))
             (wasm-byte code)
             (wasm-u32 (cond ((>= index base) (+ 1 (- index base)))
                             ((zerop index) 0) ((= index 1) 2)
@@ -11957,7 +11987,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                (and (< index size) (= (native-op-code (aref ops index)) code)
                     (or (not valuep) (eql (native-op-argument (aref ops index)) value)))))
       (with-wasm-bytes
-        (wasm-append body 0 cursor)
+        (wasm-append-range body 0 cursor)
         ;; This fixed body is also reachable through a raw exported entry.
         ;; Validate every actual before its caller can use a reference proof.
         (when (and *wasm-reference-sites* (gethash function *wasm-reference-sites*))
@@ -11969,7 +11999,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
               when (member code '(#x20 #x21 #x22)) do
           (let ((index (native-op-argument record)) (start (native-op-start record)))
             (unless (and (zerop index) (= (native-op-end record) (+ start 2)))
-              (when (< cursor start) (wasm-append body cursor start))
+              (when (< cursor start) (wasm-append-range body cursor start))
               (cond
                 ((/= index 1)
                  (wasm-byte code)
@@ -12993,7 +13023,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (when (> cost (if (> speed space) 192 80)) (return-from native-loop-identity-body body))
           (multiple-value-bind (groups start) (native-read-uleb body 0)
             (with-wasm-bytes
-              (wasm-u32 (1+ groups)) (wasm-append body start header)
+              (wasm-u32 (1+ groups)) (wasm-append-range body start header)
               (wasm-u32 count) (wasm-type :eqref)
               (loop for k from 1 to arity when (aref mapping k) do
                 (emit-checked k)
@@ -13016,7 +13046,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    (when (and (aref mapping arg) (checked-store i))
                      (wasm-gc #x1a) (wasm-gc #x17 #x6d))
                    (wasm-byte code) (wasm-u32 (or (aref mapping arg) arg)))
-                  (t (wasm-append body (native-op-start op) (native-op-end op))))))))))))
+                  (t (wasm-append-range body (native-op-start op) (native-op-end op))))))))))))
 
 (defun native-packet-imports-p (arity)
   (if (<= arity 4)
@@ -13128,7 +13158,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (return-from native-relocate-body body))
     (with-wasm-bytes
       (dolist (entry (reverse relocations))
-        (wasm-append body cursor (first entry))
+        (wasm-append-range body cursor (first entry))
         (setq cursor (first entry))
         ;; Skip the original unsigned LEB; its replacement may be shorter.
         (loop for byte = (aref body cursor) do (incf cursor) until (< byte 128))
@@ -13841,7 +13871,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-call "native-return1")
         (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
         (wasm-local owner) (wasm-local index)
-        (wasm-append body (native-op-start call) (native-op-end call))
+        (wasm-append-range body (native-op-start call) (native-op-end call))
         (wasm-byte #x0b)))))
 
 (defun emit-native-loop-vector-access (binding index local write site body)
@@ -13870,7 +13900,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (wasm-local element) (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
       (when write (wasm-local element))
       (wasm-local vector) (wasm-local index)
-      (wasm-append body (native-op-start site) (native-op-end site))
+      (wasm-append-range body (native-op-start site) (native-op-end site))
       (wasm-byte #x0b))))
 
 (defun native-vector-map-prefix (ops begin)
@@ -13968,10 +13998,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (wasm-local (native-op-argument input)) (wasm-gc #x1a) (wasm-gc #x14 2)
   (cond ((eq mode :value)
          (wasm-byte #x04) (wasm-type :i32) (wasm-integer 1) (wasm-byte #x05)
-         (wasm-append body (native-op-start input) (native-op-end call)) (wasm-byte #x0b))
+         (wasm-append-range body (native-op-start input) (native-op-end call)) (wasm-byte #x0b))
         (t
          (wasm-byte #x0d) (wasm-u32 (if mode 0 (native-op-argument branch)))
-         (wasm-append body (native-op-start input) (native-op-end call)) (wasm-byte #x1a)
+         (wasm-append-range body (native-op-start input) (native-op-end call)) (wasm-byte #x1a)
          (when mode
            (wasm-byte #x0c) (wasm-u32 (1+ (native-op-argument branch))) (wasm-byte #x0b)))))
 
@@ -13988,7 +14018,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (wasm-byte #x21) (wasm-u32 local)
   ;; RETURN1 clears the count and every physical secondary value slot.
   (wasm-null) (wasm-call "native-return1") (wasm-byte #x1a)
-  (wasm-byte #x05) (wasm-append body (native-op-start call) (native-op-end call)) (wasm-byte #x0b))
+  (wasm-byte #x05) (wasm-append-range body (native-op-start call) (native-op-end call)) (wasm-byte #x0b))
 
 (defun native-value-effect (index)
   ;; A local call or an import outside the default layout has no proof.
@@ -14028,14 +14058,14 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (with-wasm-bytes
       (let ((cursor (native-op-start (aref ops 0))))
         (multiple-value-bind (groups start) (native-read-uleb body 0)
-          (wasm-u32 (1+ groups)) (wasm-append body start cursor))
+          (wasm-u32 (1+ groups)) (wasm-append-range body start cursor))
         (wasm-u32 1) (wasm-type :i32)
         (dolist (event (nreverse events))
           (destructuring-bind (start end state) event
-            (wasm-append body cursor start)
+            (wasm-append-range body cursor start)
             (when (eq state :clear)
               (wasm-local clean) (wasm-byte #x45) (wasm-byte #x04) (wasm-byte #x40)
-              (wasm-append body start end))
+              (wasm-append-range body start end))
             (wasm-integer (if (eq state :clear) 1 state)) (wasm-byte #x21) (wasm-u32 clean)
             (when (eq state :clear) (wasm-byte #x0b))
             (setq cursor end)))
@@ -14112,7 +14142,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (emit-native-epoch-poll credit)
     (wasm-local result) (when wide (wasm-byte #xa7)) (wasm-gc #x1c) (wasm-gc #x1b))
   (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
-  (wasm-append body (native-op-start start) (native-op-end call)) (wasm-byte #x0b))
+  (wasm-append-range body (native-op-start start) (native-op-end call)) (wasm-byte #x0b))
 
 (defun native-loop-flow-step (ops i &optional floatp)
   ;; Match both evaluated operands and the complete result packet.
@@ -14200,7 +14230,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (wasm-byte #x21) (wasm-u32 out-status)
     (wasm-null) (wasm-byte #x21) (wasm-u32 out-object)
     (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
-    (wasm-append body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
+    (wasm-append-range body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
 
 (defun emit-native-float-step (operands operation credit scratch start end body)
   (destructuring-bind (opcode object status bits precision) operation
@@ -14247,7 +14277,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (unless (find-if (lambda (arg) (and (consp arg) (eql object (fourth arg)))) operands)
       (wasm-null) (wasm-byte #x21) (wasm-u32 object))
     (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
-    (wasm-append body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
+    (wasm-append-range body (native-op-start start) (native-op-end end)) (wasm-byte #x0b)))
 
 (defun native-loop-float-range (ops begin)
   ;; Audit the entire loop. Admit one accumulator and an unbranched
@@ -14495,13 +14525,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (let ((cursor (native-op-start start)))
       (dolist (edit edits)
         (destructuring-bind (first end &optional location) edit
-          (wasm-append body cursor (native-op-start first))
+          (wasm-append-range body cursor (native-op-start first))
           (setq cursor (native-op-end end))
           (when location
             (wasm-byte #x04) (wasm-byte #x40)
             (wasm-local 0) (wasm-integer location) (wasm-call "native-site")
             (wasm-byte #x0c) (wasm-u32 (+ 3 (native-op-argument first))) (wasm-byte #x0b))))
-      (wasm-append body cursor (native-op-start last)))
+      (wasm-append-range body cursor (native-op-start last)))
     (dolist (byte '(#x23 1 #x04 #x40)) (wasm-byte byte))
     (wasm-local credit) (wasm-byte #x42) (wasm-s64 units)
     (wasm-byte #x7d) (wasm-byte #x21) (wasm-u32 credit)
@@ -14654,7 +14684,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
            (multiple-value-bind (groups first) (native-read-uleb body 0)
              (wasm-u32 (+ groups (if bindings 5 1) (if maps 1 0) (if extra-narrow 1 0)
                           (if wide 1 0) (if (plusp flat) 3 0)))
-             (wasm-append body first cursor))
+             (wasm-append-range body first cursor))
            (wasm-u32 1) (wasm-type :i64)
            (when bindings
              (setq *wasm-object-types* t)
@@ -14680,10 +14710,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (stable-sort events #'< :key (lambda (entry) (native-op-start (first entry))))))
              (destructuring-bind (site kind &optional binding index call) event
                (when (and (eq kind :covered) binding)
-                 (wasm-append body cursor (native-op-start binding))
+                 (wasm-append-range body cursor (native-op-start binding))
                  (emit-native-epoch-poll local)
                  (setq cursor (native-op-start binding)))
-               (wasm-append body cursor (native-op-start site))
+               (wasm-append-range body cursor (native-op-start site))
                (setq cursor (native-op-end site))
                (case kind
                  (:local-sites (wasm-append binding) (setq cursor (native-op-start site)))
@@ -14935,7 +14965,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
               (with-wasm-bytes
                 (let ((cursor 0))
                  (loop for op across ops for code = (native-op-code op) do
-                      (wasm-append body cursor (native-op-start op))
+                      (wasm-append-range body cursor (native-op-start op))
                       (when code
                         (let ((index (native-op-argument op)))
                           (wasm-byte code)
@@ -15818,14 +15848,17 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
         (values (funcall factory) bytes unit)))))
 
 (defparameter *native-runtime-image-functions*
-  ;; These shared runtime paths are also reached by native applications.
-  ;; Keep their original declarations and conservative singleton organization.
-  ;; Calls to private MIRICL runtime functions retain live binding behavior.
+  ;; Compile hot runtime paths for applications and the compiler as singleton
+  ;; modules. Keep their guest declarations and live calls to other private
+  ;; runtime functions, including the helpers used to track source locations.
   '(miricl::%qualified miricl::%primary miricl::%auxiliary
     miricl::%execute-standard miricl::%around
     miricl::%dispatch-cache-permitted-p miricl::%quote miricl::%coerce
     miricl-js::%module-query miricl-js:module-export
-    nreverse (setf slot-value) (setf cdr)))
+    nreverse (setf slot-value) (setf cdr) replace
+    miricl::%debug-form-p
+    miricl-debugger::%origin miricl-debugger::%remember
+    miricl-debugger::%location miricl-debugger::%steps))
 
 (defvar *native-compiler-seeds* nil
   "Ordered names of compiler definitions selected when packing the guest library.")
@@ -15836,7 +15869,7 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
   ;; calls into later bootstrap stages retain their global bindings. The
   ;; interpreter still installs and executes ordinary global definitions.
   '((hir-record-p)
-    (wasm-byte wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section
+    (wasm-byte wasm-append-range wasm-append wasm-u32 wasm-u32-width wasm-s32 wasm-s64 wasm-name wasm-type wasm-section
      native-import-position native-import-at native-import-count wasm-call)
     (hir-new-value hir-new-block hir-emit hir-terminate hir-single hir-multiple hir-nth-value hir-constant hir-clear-source)
     (hir-value-type-at hir-type-equal-p hir-integer-interval hir-integer-bounds hir-nominal-type-mask hir-disjoint-type-mask hir-type-proves-p hir-type-join hir-widen-integer-interval hir-type-restrict hir-constant-type hir-type-cell hir-literal-list-cells)

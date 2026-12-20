@@ -249,11 +249,12 @@
       (global.set $source-end (i32.const 0))
       (global.set $cursor (global.get $text-output-length)) (call $terminal-error)
       (call $terminal-write) (local.set $status (i32.const 0)))
-    (if (i32.eq (local.get $status) (i32.const 2)) (then (return)))
+    ;; The WASI command interface has a binary success/failure result.
+    (if (i32.ge_u (local.get $status) (i32.const 2))
+      (then (global.set $terminal-bundle-failed (i32.ne (local.get $status) (i32.const 2))) (return)))
     (if (i32.eqz (local.get $status)) (then (local.set $length (i32.const 0))))
     (br_if $prompt (i32.ne (local.get $c) (i32.const -1)))))
-  ;; A startup script may leave a running server. Unlike an explicit
-  ;; :QUIT, EOF stops terminal input while the guest owns live sockets.
+  ;; At EOF, keep serving any listeners opened by a startup script.
   #@(global.set $terminal-eof (i32.const 1))
   #@(loop $listeners
     (if (call $loopback-active) (then (call $thread-park (f64.const -1)) (br $listeners)))))

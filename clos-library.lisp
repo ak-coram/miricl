@@ -57,16 +57,16 @@
 (defun %required (params)
   (if (or (not params) (%member (car params) '(&optional &rest &key &allow-other-keys &aux)))
       nil (cons (car params) (%required (cdr params)))))
-(defun %normalize-lambda (params body)
-  (let ((*gensym-counter* 0)) (%normalize-lambda-1 params body)))
-(defun %normalize-lambda-1 (params body)
+(defun %normalize-lambda (params body sourcep)
+  (let ((*gensym-counter* 0)) (%normalize-lambda-1 params body sourcep)))
+(defun %normalize-lambda-1 (params body sourcep)
   (let* ((args (gensym)) (box (gensym)) (bindings nil) (required 0) (optional 0)
          (mode nil) (names nil) (keys nil) (keyargs nil) (allow nil) (restp nil) (declarations nil))
     (when (and (cdr body) (stringp (car body))) (setq body (cdr body)))
     (%%while (and body (= (%%tag (car body)) 7) (eq (car (car body)) 'declare))
       (push (pop body) declarations))
     (%%while params
-      (let ((spec (pop params)))
+      (let* ((cursor params) (spec (pop params)))
         (cond
           ((eq spec '&optional) (when mode (error 'program-error)) (setq mode '&optional))
           ((eq spec '&rest)
@@ -89,7 +89,14 @@
                   (init (if compound (cadr spec) nil))
                   (supplied (if compound (caddr spec) nil)) (present (gensym)) (key nil))
              (when (eq mode '&key)
-               (if (symbolp var) (setq key (%keyword var))
+               (if (symbolp var)
+                   (progn
+                     (setq key (%keyword var))
+                     ;; A source closure owns a private parameter spine.
+                     ;; Recompilation must see the same keyword even if its
+                     ;; name is later uninterned. Keep initforms shared.
+                     (when sourcep
+                       (rplaca cursor (cons (list key var) (and compound (cdr spec))))))
                    (setq key (car var) var (cadr var)))
                (push key keys))
              ;; &AUX is sequential LET* binding, so it may shadow parameters
@@ -1532,7 +1539,7 @@
       ;; Reuse the ordinary argument parser for marker ordering, duplicate
       ;; variables and the remaining ordinary lambda-list syntax. It builds
       ;; code without evaluating default forms or specializer names.
-      (%normalize-lambda ll nil)
+      (%normalize-lambda ll nil nil)
       (values ll (reverse specializers)))))
 (defun extract-lambda-list (specialized-lambda-list)
   (values (%method-lambda-parts specialized-lambda-list)))

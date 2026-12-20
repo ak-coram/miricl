@@ -82,28 +82,31 @@
       (setf (mirror-front-resize-pending mirror) nil))))
 
 (defun apply-mirror-geometry (port sheet region)
-  (let ((mirror (sheet-direct-mirror sheet)))
-    (when mirror
-      (multiple-value-bind (left top right bottom) (bounding-rectangle* region)
-        (let ((width (max 1 (ceiling (- right left)))) (height (max 1 (ceiling (- bottom top)))))
-          (setf (mirror-x mirror) left (mirror-y mirror) top)
-          (css (mirror-element mirror) "left" (pixels left))
-          (css (mirror-element mirror) "top" (pixels (- top (mirror-decoration-height mirror))))
-          (unless (and (= width (mirror-width mirror)) (= height (mirror-height mirror)))
-            (setf (mirror-width mirror) width (mirror-height mirror) height
-                  (js:property (mirror-canvas mirror) "width") width
-                  (js:property (mirror-canvas mirror) "height") height)
-            ;; Showing the mirror repaints a backing store resized while hidden.
-            ;; Direct ENABLE-MIRROR calls can show a logically disabled sheet.
-            (let ((visible (not (string= "none" (js-field (js:property (mirror-element mirror) "style") "display")))))
-              (when (mirror-front-canvas mirror)
-                ;; Changing either intrinsic dimension erases the visible
-                ;; bitmap. Keep it until the replacement frame is presented.
-                (if (and visible (mirror-resize-preview mirror))
-                    (setf (mirror-front-resize-pending mirror) t)
-                    (resize-front-canvas mirror)))
-              (when visible
-                (enqueue-browser-event port (list :repaint sheet width height)))))))))
+  ;; Changing either intrinsic canvas dimension clears the context's saved
+  ;; state. A resize between save and restore can leave a pane's clip in
+  ;; effect for all later repaints. Share the drawing and presentation lock.
+  (climi::with-port-locked (port)
+    (let ((mirror (sheet-direct-mirror sheet)))
+      (when mirror
+        (multiple-value-bind (left top right bottom) (bounding-rectangle* region)
+          (let ((width (max 1 (ceiling (- right left)))) (height (max 1 (ceiling (- bottom top)))))
+            (setf (mirror-x mirror) left (mirror-y mirror) top)
+            (css (mirror-element mirror) "left" (pixels left))
+            (css (mirror-element mirror) "top" (pixels (- top (mirror-decoration-height mirror))))
+            (unless (and (= width (mirror-width mirror)) (= height (mirror-height mirror)))
+              (setf (mirror-width mirror) width (mirror-height mirror) height
+                    (js:property (mirror-canvas mirror) "width") width
+                    (js:property (mirror-canvas mirror) "height") height)
+              ;; Showing the mirror repaints a backing store resized while hidden.
+              ;; Direct ENABLE-MIRROR calls can show a logically disabled sheet.
+              (let ((visible (not (string= "none" (js-field (js:property (mirror-element mirror) "style") "display")))))
+                (when (mirror-front-canvas mirror)
+                  ;; Keep the visible bitmap until the replacement frame is presented.
+                  (if (and visible (mirror-resize-preview mirror))
+                      (setf (mirror-front-resize-pending mirror) t)
+                      (resize-front-canvas mirror)))
+                (when visible
+                  (enqueue-browser-event port (list :repaint sheet width height))))))))))
   (bounding-rectangle* region))
 (defmethod set-mirror-geometry ((port browser-port) sheet region)
   (apply-mirror-geometry port sheet region))

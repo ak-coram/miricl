@@ -90,7 +90,7 @@ try {
   assert.equal(fs.statSync(path.join(directory, 'deps/quicklisp/dists/quicklisp/enabled.txt')).size, 0);
   const wasi = spawnSync(process.env.WASMTIME ?? 'wasmtime', ['run', '-W', 'stack-switching=y',
     '-S', 'p3=y', '-S', 'http=y', '--dir', '.::.', path.join(root, 'miricl-repl.wasm')],
-    {cwd: directory, input: writes + offline + ':quit\n', encoding: 'utf8', timeout: 240000});
+    {cwd: directory, input: writes + offline + '(miricl:quit)\n', encoding: 'utf8', timeout: 240000});
   if (wasi.error) throw wasi.error;
   assert.equal(wasi.status, 0, wasi.stderr);
   assert.doesNotMatch(wasi.stdout + wasi.stderr, /Fetching |error \[/);

@@ -26,4 +26,15 @@
     (let ((read-value (compiler-primitive 7 env '(function (lambda () local-value)))))
       (compiler-primitive 7 env '(setq local-value :changed))
       (assert (eq (funcall read-value) :changed))))
+  ;; Documentation on a source closure must leave the lexical BLOCK NIL
+  ;; target intact. Miricl also preserves that live target through COMPILE.
+  (dolist (callable '(callback (compile nil callback)))
+    (assert (equal (multiple-value-list
+                     (eval `(block nil
+                              (let ((callback (lambda (&optional (x :ok))
+                                                "Leave the enclosing block."
+                                                (return (values x nil)))))
+                                (funcall ,callable)
+                                :missed))))
+                   '(:ok nil))))
   t)

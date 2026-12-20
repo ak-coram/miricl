@@ -4,6 +4,11 @@
 
 (with-interpreter (vm :fuel 5000000000 :native-service t)
   (evaluate-string vm "(setq miricl-compiler:*compile-evaluations* nil miricl-compiler::*compiler-state* :interpreted)")
+  (let ((input (make-string-input-stream (format nil ":quit~%(miricl:exit 23)~%"))))
+    (assert (= 23 (repl :interpreter vm :input input :output (make-broadcast-stream)))))
+  (assert (handler-case (evaluate-string vm "(unwind-protect (miricl:quit) (setq *exit-cleanup* 42))")
+            (interpreter-quit (c) (zerop (interpreter-quit-status c)))))
+  (assert (= 42 (evaluate-string vm "*exit-cleanup*")))
   ;; Binary requests carry Lisp objects without a source spelling. An error
   ;; must not overwrite earlier output or the detached warning packet.
   (let ((warning nil) (failure nil))

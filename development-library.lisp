@@ -300,7 +300,7 @@
   (if (and prepare
            (not (and (fboundp 'miricl-debugger::%definition-debug-level)
                      (eql (miricl-debugger::%definition-debug-level nil) 3))))
-      (let ((normalized (%normalize-lambda params body)))
+      (let ((normalized (%normalize-lambda params body nil)))
         (list* 'lambda (car normalized) (list 'declare (list '%prepared-destructure))
                (cadr normalized)))
       (list* 'lambda params body)))

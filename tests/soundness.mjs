@@ -5005,6 +5005,7 @@ try {
             (compile-native-hir (emit-hir-code rebuilt)))))`);
   console.log('Soundness: retained code preserves parallel loop transfers, effects and values, and rejects malformed metadata with recovery.');
   check(await fs.readFile(new URL('./soundness-hir-call-inputs.lisp', import.meta.url), 'utf8'));
+  check(await fs.readFile(new URL('./soundness-hir-block-return.lisp', import.meta.url), 'utf8'));
 
   // Both file-lowering paths retain the snapshot and its scoped declaration
   // when a callback changes the captured original between reads.

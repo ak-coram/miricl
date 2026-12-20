@@ -215,7 +215,7 @@ try {
   await echo(small, true);
   await submit('(echo-stop)', /:ECHO-STOPPED/);
   await submit('(+ 1 98)', /\b99\b/);
-  if (web) host.child.stdin.write(':quit\n');
+  if (web) host.child.stdin.write('(miricl:quit)\n');
   else {
     await submit('(echo-once ' + port + ')', /:ECHO-READY/);
     host.child.stdin.end();

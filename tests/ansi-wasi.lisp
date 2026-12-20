@@ -33,4 +33,4 @@
                               (rt::do-entry entry)))))
     (format t "~%ANSI-WASI-RESULT ~D ~D~%" passed (length entries)))
   (values))
-:quit
+(miricl:quit)

@@ -586,7 +586,7 @@
         (local.set $params (struct.get $obj $a (ref.cast (ref $obj) (local.get $name))))
         ;; Successful binding checks names and allocates private cells without a
         ;; callback or checkpoint. Retain its original environment as STOP.
-        (local.set $env (local.tee $stop (struct.get $obj $c (ref.cast (ref $obj) (local.get $name)))))
+        (local.set $env (local.tee $stop (call $function-name-or-env (local.get $name))))
         (block $done (loop $next
           (br_if $done (ref.is_null (local.get $params)))
           (local.set $param (call $car (local.get $params)))
@@ -609,8 +609,8 @@
         (call $activate-bindings (local.get $env) (local.get $stop))
         (local.set $args (struct.get $obj $b (ref.cast (ref $obj) (local.get $name))))
         ;; Activation may checkpoint while resolving *PACKAGE*. Reload the
-        ;; closure environment after it, including live documentation changes.
-        (return_call $body (local.get $args) (local.get $env) (struct.get $obj $c (ref.cast (ref $obj) (local.get $name))))
+        ;; closure environment after it, excluding metadata on both reads.
+        (return_call $body (local.get $args) (local.get $env) (call $function-name-or-env (local.get $name)))
   ))
 
 (defun array-packet-access-wat ()
@@ -1029,6 +1029,15 @@
       (i32.add (i32.sub (local.get $id) (i32.const ,(1- (runtime-symbol-id 'string/=))))
         (i32.ge_u (local.get $id) (i32.const ,(runtime-symbol-id 'string-not-equal))))))))
   (wat-symbol-case #@(local.get $id)
+    ((exit quit)
+      (wat-arity 0 1)
+      ;; Both names target the same symbol. Lisp CATCH targets are frames,
+      ;; even when the tag is MIRICL:QUIT.
+      #@(call $transfer-to (call $symbol (i32.const ,(runtime-symbol-id 'quit)))
+          (call $int (if (result i32) (ref.is_null (local.get $args))
+            (then (i32.const 0))
+            (else (call $bounded-index (call $car (local.get $args)) (i32.const 255))))))
+      #@(unreachable))
     (float-bits
       (wat-arity 1)
       #@(return (call $float-bits (call $car (local.get $args)))))

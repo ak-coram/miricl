@@ -25,11 +25,10 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
    ;; Compute the output-files for a given bundle action
 --- a/uiop/image.lisp
 +++ b/uiop/image.lisp
-@@ -56,11 +56,15 @@
+@@ -56,11 +56,14 @@
 
  ;;; Exiting properly or im-
  (with-upgradability ()
-+  #+miricl (defvar *command-exit* nil)
 +  #+miricl (defvar *command-argv* nil)
 +
    (defun quit (&optional (code 0) (finish-output t))
@@ -37,11 +36,20 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
  This is designed to abstract away the implementation specific quit forms."
      (when finish-output ;; essential, for ClozureCL, and for standard compliance.
        (finish-outputs))
-+    #+miricl (when *command-exit* (throw *command-exit* code))
++    #+miricl (miricl:quit code)
      #+(or abcl xcl) (ext:quit :status code)
      #+allegro (excl:exit code :quiet t)
      #+(or clasp ecl) (si:quit code)
-@@ -232,7 +236,8 @@
+@@ -78,7 +81,7 @@
+                (cond
+                  (exit `(,exit :code code :abort (not finish-output)))
+                  (quit `(,quit :unix-status code :recklessly-p (not finish-output)))))
+-    #-(or abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl mkcl sbcl scl xcl)
++    #-(or miricl abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl mkcl sbcl scl xcl)
+     (not-implemented-error 'quit "(called with exit code ~S)" code))
+
+   (defun die (code format &rest arguments)
+@@ -232,7 +235,8 @@
      #+clozure ccl:*command-line-argument-list*
      #+(or cmucl scl) extensions:*command-line-strings*
      #+gcl si:*command-args*
@@ -51,7 +59,7 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
      #+lispworks sys:*line-arguments-list*
      #+mkcl (loop :for i :from 0 :below (mkcl:argc) :collect (mkcl:argv i))
      #+sbcl sb-ext:*posix-argv*
-@@ -266,7 +271,7 @@
+@@ -266,7 +270,7 @@
      (cond
        ((eq *image-dumped-p* :executable) ; yes, this ARGV0 is our argv0 !
         ;; NB: not currently available on ABCL, Corman, Genera, MCL
@@ -60,7 +68,7 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
             (first (raw-command-line-arguments))
             #+(or clasp ecl) (si:argv 0) #+mkcl (mkcl:argv 0)))
        (t ;; argv[0] is the name of the interpreter.
-@@ -330,6 +335,24 @@
+@@ -330,6 +334,18 @@
 
  ;;; Dumping an image
 
@@ -69,23 +77,17 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
 +  ;; Restoration precedes the Node filesystem mount. Defer application code
 +  ;; until the launcher has installed the working directory and arguments.
 +  (miricl-js:define-import prepare-command ("miriclCommand" "prepare") () :void)
-+  (miricl-js:define-import finish-command ("miriclCommand" "finish") (:number) :void)
-+
 +  (miricl-js:define-import command-argc ("miriclCommand" "argc") () :number)
 +  (miricl-js:define-import command-arg ("miriclCommand" "arg") (:number) :string)
 +
 +  (defun run-command ()
-+    (let ((*command-argv* (loop for i below (command-argc) collect (command-arg i)))
-+          (*command-exit* (gensym)))
-+      (finish-command
-+       (catch *command-exit*
-+         (restore-image :lisp-interaction nil))))
-+    (values)))
++    (let ((*command-argv* (loop for i below (command-argc) collect (command-arg i))))
++      (restore-image :lisp-interaction nil))))
 +
  (with-upgradability ()
    (defun dump-image (filename &key output-name executable
                                  (postlude *image-postlude*)
-@@ -356,7 +379,9 @@
+@@ -356,7 +372,9 @@
      (setf *image-dump-hook* dump-hook)
      (call-image-dump-hook)
      (setf *image-restored-p* nil)
@@ -96,7 +98,7 @@ Subject: [PATCH] Save miricl images and run ASDF programs through the Node launc
      (when executable
        (not-implemented-error 'dump-image "dumping an executable"))
      #+allegro ;; revised with help from Franz
-@@ -427,7 +452,7 @@
+@@ -427,7 +445,7 @@
                #+(and sbcl os-windows) ;; passing :application-type :gui will disable the console window.
                ;; the default is :console - only works with SBCL 1.1.15 or later.
                (when application-type (list :application-type application-type)))))

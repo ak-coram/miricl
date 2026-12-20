@@ -12,7 +12,7 @@
          (descriptors (svref payload 1)) (count (length descriptors))
          (functions (make-array count)) (values (make-array count))
          (blocks (make-array count)) (captures (make-array count))
-         (closures nil) (instructions nil) (captured nil))
+         (closures nil) (fixups nil) (captured nil))
     ;; Reserve canonical identities before connecting code and capture edges.
     (dotimes (fi count)
       (let* ((d (svref descriptors fi))
@@ -59,10 +59,10 @@
                         (map 'vector (lambda (entry) (when entry (list* 'hir-location f entry)))
                              (unpack-location-map locations t))))
              (vs (svref values fi)) (bs (svref blocks fi)) (next-group (svref d 1)))
-        (dotimes (bi (length bs))
-          (let* ((block (svref bs bi)) (code (svref (svref (svref d 5) bi) 2))
-                 (pc 0) (body nil) (origin nil))
-            (let ((scratch (make-array (+ 6 (svref d 7)) :initial-element 0)))
+        (let ((scratch (make-array (+ 6 (svref d 7)) :initial-element 0)))
+          (dotimes (bi (length bs))
+            (let* ((block (svref bs bi)) (code (svref (svref (svref d 5) bi) 2))
+                   (pc 0) (body nil) (origin nil))
               (loop while (< pc (length code)) do
                 (setq pc (read-hir-code-instruction code pc scratch))
                 (let* ((number (svref scratch 0)) (spec (svref *hir-code-operations* number))
@@ -93,8 +93,8 @@
                       (setf (hir-value-kind group) :multiple (hir-value-producer group) call
                             (hir-instruction-opcode instruction) :primary
                             (hir-instruction-inputs instruction) (list group))
-                      (setq opcode :primary inputs (list group))
-                      (push (list fi call) instructions) (push call body)))
+                      (setq opcode :primary)
+                      (push call body)))
                   (when output
                     (when (hir-value-producer output) (hir-code-error out "register has multiple definitions"))
                     (setf (hir-value-producer output) instruction
@@ -118,7 +118,10 @@
                       (:check-keywords
                        (let ((descriptor (copy-hir-keyword-check (svref literals b))))
                          (list a (first descriptor) (second descriptor))))
-                      (:capture (list a nil))
+                      ;; Only these two operands can need a lexical identity
+                      ;; that will be known after resolving the closure graph.
+                      (:capture (push (cons fi instruction) fixups) (list a nil))
+                      (:block-environment (push (cons fi instruction) fixups) nil)
                       (:closure
                        (let ((child (svref functions a)))
                          (when (and (hir-function-parent child) (not (eq (hir-function-parent child) f)))
@@ -129,7 +132,6 @@
                        (let ((binding (make-hir-binding-record (gensym "HIR-LOCAL-") f output nil nil t)))
                          (push binding (hir-function-bindings f)) (list binding)))
                       (:block-enter (list (make-hir-target-record nil f (svref bs a) output)))
-                      (:block-environment nil)
                       (:branch (list (svref bs a) (svref bs b)))
                       (:jump (list (svref bs a)))
                       (:block-return (when (plusp a) (list (svref bs (1- a)))))))
@@ -137,10 +139,8 @@
                     ;; The source frontend normally dominates this private
                     ;; access with an APPLY check. Reestablish that boundary
                     ;; for serialized IR before native list traversal.
-                    (let ((check (make-hir-instruction-record :check-apply-list inputs nil nil origin :check)))
-                      (push (list fi check) instructions) (push check body)))
+                    (push (make-hir-instruction-record :check-apply-list inputs nil nil origin :check) body))
                   (unless (member opcode '(:location :debug-step :debug-resume))
-                    (push (list fi instruction) instructions)
                     (if (sixth spec) (setf (hir-block-terminator block) instruction)
                         (push instruction body)))))
               (setf (hir-block-instructions block) (nreverse body)))))))
@@ -182,10 +182,9 @@
                      (setf (hir-binding-assigned-p id) t)))
                   ((%hir-target-p id) (setf (hir-target-captured-p id) t))
                   (t (hir-code-error fi "function has no lexical capture source"))))))
-      (dolist (entry instructions)
-        (let* ((fi (first entry)) (instruction (second entry))
-               (opcode (hir-instruction-opcode instruction)))
-          (case opcode
+      (dolist (entry fixups)
+        (let ((fi (car entry)) (instruction (cdr entry)))
+          (case (hir-instruction-opcode instruction)
             (:capture
              (let ((id (svref (svref captures fi) (first (hir-instruction-attributes instruction)))))
                (setf (second (hir-instruction-attributes instruction)) id)
@@ -235,7 +234,8 @@
       (dolist (block (hir-function-blocks function))
         (when (and (hir-block-environment block) (not (context-p (hir-block-environment block))))
           (hir-code-error (hir-block-id block) "block has no dynamic environment"))
-        (dolist (instruction (append (hir-block-instructions block) (list (hir-block-terminator block))))
+        (loop for body = (hir-block-instructions block) then (cdr body)
+              for instruction = (if body (car body) (hir-block-terminator block)) do
           (let ((opcode (hir-instruction-opcode instruction)) (inputs (hir-instruction-inputs instruction)))
             (loop for input in inputs for index from 0 do
               ;; Only the private reconstruction pass infers storage. A
@@ -258,7 +258,9 @@
             (when (eq opcode :block-return)
               (unless (%hir-target-p (hir-lexical-identity (second inputs)))
                 (hir-code-error opcode "operand is not a lexical control target"))
-              (when (third inputs) (group (third inputs))))
+              (cond ((third inputs) (group (third inputs)))
+                    ((hir-instruction-attributes instruction)
+                     (hir-code-error opcode "local block return requires a multiple-value group"))))
             (case opcode
               ((:cell-new :cell-write)
                (let ((value (if (eq opcode :cell-new) (first inputs) (second inputs))))
@@ -296,9 +298,9 @@
                   (unless (if (and (eq opcode :jump) (null inputs))
                               (null (hir-block-parameters (first successors)))
                               (and (= (length (hir-block-parameters (first successors))) 1)
-                                   (eq (hir-value-kind (first (hir-block-parameters (first successors)))) :multiple)
-                                   (eq (hir-value-kind (car (last inputs))) :multiple)))
-                    (hir-code-error opcode "successor parameters and incoming values must be multiple-value groups"))))))))))
+                                   (eq (hir-value-kind (first (hir-block-parameters (first successors)))) :multiple)))
+                    (hir-code-error opcode "successor parameters and incoming values must be multiple-value groups"))))))
+          (unless body (return))))))
   t))
 
 (defun verify-hir-code-dominance (unit)
@@ -368,7 +370,9 @@
         (dotimes (i n)
           (let ((block (svref blocks i)))
             (when (hir-block-environment block) (use (hir-block-environment block) i -1))
-            (loop for instruction in (append (hir-block-instructions block) (list (hir-block-terminator block)))
+            (loop for body = (hir-block-instructions block) then (cdr body)
+                  for instruction = (if body (car body) (hir-block-terminator block))
                   for p from 0 do
-              (dolist (value (hir-instruction-inputs instruction)) (use value i p))))))))
+              (dolist (value (hir-instruction-inputs instruction)) (use value i p))
+              (unless body (return))))))))
   t)

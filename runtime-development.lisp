@@ -1492,22 +1492,16 @@
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $scan)))
     (local.set $binding (call $car (local.get $scan)))
     (local.set $scan (call $cdr (local.get $scan)))
+    ;; Closure attributes never enter lexical scope. Even BLOCK NIL must
+    ;; carry its own binding record, including the retained name.
+    (if (i32.eqz (ref.test (ref $environment-binding) (local.get $binding)))
+      (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "lexical binding has no retained name"))))
     (local.set $tag (call $tag (local.get $binding)))
     (if (i32.eqz (i32.or (i32.eq (local.get $tag) (i32.const 9))
           (i32.le_u (i32.sub (local.get $tag) (i32.const 30)) (i32.const 3))))
       (then (call $hir-invalid (local.get $binding) ,(wat-text-literal "invalid lexical environment binding"))))
     (local.set $id (call $value-n (local.get $binding)))
     (local.set $cell (call $hir-lisp-value (struct.get $obj $a (ref.cast (ref $obj) (local.get $binding)))))
-    (if (i32.eqz (ref.test (ref $environment-binding) (local.get $binding)))
-      (then
-        ;; Source function documentation is a nonlexical marker at the head
-        ;; of its environment, sharing BLOCK NIL's numeric namespace marker.
-        (if (i32.and (i32.and (i32.eq (local.get $tag) (i32.const 9))
-                   (i32.eq (local.get $id) (i32.const -1)))
-              (i32.and (i32.eq (call $tag (local.get $cell)) (i32.const 10))
-                (i32.and (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $binding))))
-                  (ref.is_null (struct.get $obj $c (ref.cast (ref $obj) (local.get $binding))))))) (then (br $next)))
-        (call $hir-invalid (local.get $binding) ,(wat-text-literal "lexical binding has no retained name"))))
     (local.set $name (call $hir-lisp-value (struct.get $environment-binding $name (ref.cast (ref $environment-binding) (local.get $binding)))))
     (if (i32.eq (local.get $tag) (i32.const 33))
       (then
@@ -1788,11 +1782,12 @@
               (return (call $generic-discriminator
                 (struct.get $generic-discriminator $owner (ref.cast (ref $generic-discriminator) (local.get $a)))
                 (local.get $b)))))
+          (call $source-closure-parts (local.get $a))
+          (local.set $c) (local.set $b)
           (local.set $b (call $apply ,(clos-library-reference 'miricl-compiler::compile-hir-in-environment)
             (call $cons (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'lambda)))
-              (call $cons (struct.get $obj $a (ref.cast (ref $obj) (local.get $a)))
-                (struct.get $obj $b (ref.cast (ref $obj) (local.get $a)))))
-              (call $cons (struct.get $obj $c (ref.cast (ref $obj) (local.get $a))) (ref.null eq)))))
+              (call $cons (local.get $b) (local.get $c)))
+              (call $cons (call $function-name-or-env (local.get $a)) (ref.null eq)))))
           (local.set $compiled (call $function-documentation (local.get $a) (ref.null eq) (i32.const 0)))
           (if (i32.eqz (ref.is_null (local.get $compiled)))
             (then (drop (call $function-documentation (local.get $b) (local.get $compiled) (i32.const 1)))))

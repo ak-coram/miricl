@@ -75,7 +75,7 @@ export async function withLauncher(name, exercise) {
     const tcp = testPorts.tcp + 17;
     await launch(['--dev-server', '--directory', cwd, '--http-port', String(testPorts.http),
       '--repl-bridge', '--tcp-port', String(tcp),
-      '--websocket-port', String(testPorts.websocket)], async (input, ready) => {
+      '--websocket-port', String(testPorts.websocket)], async (_, ready) => {
       await ready('Waiting for the browser interpreter.');
       const response = await fetch(`http://127.0.0.1:${testPorts.http}/hello.txt`);
       assert.equal(response.status, 200);
@@ -89,15 +89,18 @@ export async function withLauncher(name, exercise) {
         terminal = await connectTerminal(tcp);
         await waitFor(() => terminal.output.endsWith(name === 'miricl' ? 'miricl> ' : 'user=> '), 'TCP prompt');
         const message = once(browser, 'message', {signal: AbortSignal.timeout(10000)});
-        terminal.socket.write('hello\n');
-        assert.equal(Buffer.from((await message)[0].data).toString(), 'hello\n');
+        terminal.socket.write(':quit\n');
+        assert.equal(Buffer.from((await message)[0].data).toString(), ':quit\n');
         browser.send(Buffer.from('reply\n'));
         await waitFor(() => terminal.output.includes('reply\n'), 'TCP reply');
+        // The guest requests shutdown after evaluating an explicit exit.
+        const closed = once(browser, 'close', {signal: AbortSignal.timeout(10000)});
+        browser.close(4000);
+        await closed;
       } finally {
         terminal?.socket.destroy();
         browser.close();
       }
-      input.write(':quit\n');
     });
     console.log(`Verified ${file} terminal, editor integration and development server under ${shell}.`);
   } finally {await fs.rm(cwd, {force: true, recursive: true});}

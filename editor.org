@@ -97,8 +97,8 @@ sources. Leave =--directory= unset so miricl can reach the port file.
 
 Repeat the command to start another independent miricl. If SLIME asks
 whether to create an additional inferior Lisp, answer yes. Each process
-gets its own port. To end a session, disconnect and enter =:quit= in
-its inferior Lisp buffer.
+gets its own port. To end a session, disconnect and enter
+=(miricl:quit)= or =(miricl:exit)= in its inferior Lisp buffer.
 
 For [[file:README.org::*Pass options to Node.js][Node.js options]], put each flag before the server option in the
 command list. For example, the SLIME command can be

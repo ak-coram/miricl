@@ -49,12 +49,14 @@ onmessage = async ({data}) => {
     } else if (data.type === 'evaluate') {
       if (!session) throw new Error('miriclj has not finished loading.');
       const start = performance.now();
-      const {value, output, namespace, aborted, diagnostic, warnings, backtrace, requestId} =
+      const {value, output, namespace, aborted, quit, diagnostic, warnings, backtrace, requestId} =
         await session.evaluateClojure(data.source, {file: data.file, mode: data.mode, revision: data.revision,
           start: data.start, line: data.line, column: data.column});
-      postMessage({type: 'result', output, namespace, requestId, diagnostic, warnings, backtrace,
+      if (quit) session.close();
+      postMessage({type: 'result', output, namespace, requestId, diagnostic, warnings, backtrace, quit,
         milliseconds: Math.round(performance.now() - start),
-        ...(aborted ? {failed: true, errorMessage: 'Evaluation aborted.'} : {results: [{text: value}]})});
+        ...(quit ? {status: 'Session ended', notice: 'Session ended. Press Restart to start again.'}
+          : aborted ? {failed: true, errorMessage: 'Evaluation aborted.'} : {results: [{text: value}]})});
     }
   } catch (error) {
     postMessage({type: 'error', message: error.message, namespace: session?.clojureNamespace,

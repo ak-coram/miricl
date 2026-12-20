@@ -379,13 +379,16 @@
   #@(struct.get $obj $a (local.get $function)))
 
 ;; A private, non-binding entry prefixes a source closure's environment or
-;; a compiled function's name. It lives exactly as long as that function.
-;; The name itself can be a cons, as in (SETF name).
+;; a compiled function's name. A and B hold documentation and definition
+;; data. C may hold (parameters . body) before interpreter normalization.
+;; The name itself can be a cons, as in (SETF name). A lexical BLOCK NIL
+;; binding has the same numeric id but must stay in the environment.
 (define-runtime-function $function-marker (($env :nullable-object)) (:nullable-object)
   (:locals ($marker :nullable-object))
   #@(if (ref.test (ref $cons) (local.get $env))
     (then (local.set $marker (call $car (local.get $env)))
-      (if (ref.test (ref $obj) (local.get $marker))
+      (if (i32.and (ref.test (ref $obj) (local.get $marker))
+                   (i32.eqz (ref.test (ref $environment-binding) (local.get $marker))))
         (then (if (i32.and (i32.eq (call $tag (local.get $marker)) (i32.const 9))
                             (i32.eq (call $value-n (local.get $marker)) (i32.const -1)))
           (then (return (local.get $marker))))))))
@@ -446,8 +449,66 @@
     (($function :nullable-object) ($value :nullable-object) ($write i32)) (:nullable-object)
   #@(call $function-attribute (local.get $function) (local.get $value) (local.get $write)))
 
+;; An occurrence belongs to its supplying cell. Mirror that association in
+;; the reader's bounded index for the copied body and parameter specs only.
+;; The snapshot already checked these spines. Never descend into forms.
+(define-runtime-function $copy-closure-sites
+    (($source :nullable-object) ($copy :nullable-object) ($params i32)) ()
+  (:locals ($form :nullable-object) ($found :nullable-object)
+           ($origin (ref $vector)) ($mark (ref $vector)))
+  (wat-list-loop ($source)
+    #@(local.set $form (call $car (local.get $source)))
+    #@(block $advance
+      (if (i32.eqz (ref.eq (local.get $form) (call $car (local.get $copy))))
+        (then
+          (if (local.get $params)
+            (then (call $copy-closure-sites (local.get $form) (call $car (local.get $copy)) (i32.const 0))))
+          (br $advance)))
+      (local.set $found (call $diagnostic-index (local.get $source) (ref.null eq) (i32.const 1)))
+      (br_if $advance (ref.is_null (local.get $found)))
+      (local.set $origin (call $vector-data (local.get $found)))
+      ,(wat-fail-when #@(i32.ne (call $vector-length (local.get $origin)) (i32.const 9)) :malformed-form)
+      (br_if $advance (i32.eqz (ref.eq (local.get $source) (array.get $vector (local.get $origin) (i32.const 5)))))
+      (br_if $advance (i32.eqz (ref.eq (local.get $form) (array.get $vector (local.get $origin) (i32.const 1)))))
+      (local.set $mark (call $vector-allocate (i32.const 9)))
+      (array.copy $vector $vector (local.get $mark) (i32.const 0) (local.get $origin) (i32.const 0) (i32.const 9))
+      (array.set $vector (local.get $mark) (i32.const 5) (local.get $copy))
+      (drop (call $diagnostic-index (local.get $copy) (local.get $mark) (i32.const 1))))
+    #@(local.set $copy (call $cdr (local.get $copy)))))
+
+;; Copy the outer spine and, for lambda lists, parameter specs and explicit
+;; keyword pairs. Forms and literal objects retain their identities.
+(define-runtime-function $closure-spine (($source :nullable-object) ($params i32)) (:nullable-object)
+  (:locals ($copy :nullable-object))
+  #@(if (ref.is_null (local.get $source)) (then (return (ref.null eq))))
+  #@(local.set $copy (call $clos-list-snapshot (local.get $source) (local.get $params)))
+  #@(if (ref.is_null (local.get $copy))
+    (then ,(wat-invalid-spine '(call $secondary-value))))
+  #@(if (i32.eqz (ref.is_null (global.get $diagnostic-input)))
+    (then (call $copy-closure-sites (local.get $source) (local.get $copy) (local.get $params))))
+  #@(local.get $copy))
+
+;; Only source closures reach this selector. Both closed and live-environment
+;; compilation still validate the returned syntax through the HIR frontend.
+(define-runtime-function $source-closure-parts
+    (($function :nullable-object)) (:nullable-object :nullable-object)
+  (:locals ($source :nullable-object) ($params :nullable-object) ($body :nullable-object))
+  #@(local.set $source (call $function-marker
+    (struct.get $obj $c (ref.cast (ref $obj) (local.get $function)))))
+  #@(if (i32.eqz (ref.is_null (local.get $source)))
+    (then (local.set $source (struct.get $obj $c (ref.cast (ref $obj) (local.get $source))))))
+  #@(if (ref.is_null (local.get $source))
+    (then
+      (local.set $params (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))))
+      (local.set $body (struct.get $obj $b (ref.cast (ref $obj) (local.get $function)))))
+    (else
+      (local.set $params (call $car (local.get $source)))
+      (local.set $body (call $cdr (local.get $source)))))
+  #@(call $closure-spine (local.get $params) (i32.const 1))
+  #@(call $closure-spine (local.get $body) (i32.const 0)))
+
 (define-runtime-function $function-lambda-expression-native (($function :nullable-object)) (:nullable-object)
-  (:locals ($body :nullable-object) ($scan :nullable-object) ($doc :nullable-object)
+  (:locals ($params :nullable-object) ($body :nullable-object) ($scan :nullable-object) ($doc :nullable-object)
            ($source :nullable-object) ($name :nullable-object) ($closure :nullable-object) ($id i32))
   #@(if (i32.ne (call $tag (local.get $function)) (i32.const 8))
     (then (call $type-fail (local.get $function) (call $symbol (i32.const ,(runtime-symbol-id 'function)))
@@ -471,7 +532,8 @@
   #@(if (i32.eqz (local.get $id))
     (then
       (local.set $closure (call $bool (i32.eqz (ref.is_null (call $function-name-or-env (local.get $function))))))
-      (local.set $body (struct.get $obj $b (ref.cast (ref $obj) (local.get $function))))
+      (call $source-closure-parts (local.get $function))
+      (local.set $body) (local.set $params)
       (local.set $scan (local.get $body))
       (block $declarations-done (loop $declarations
         (br_if $declarations-done (i32.ne (call $operator (call $car (local.get $scan)))
@@ -485,7 +547,7 @@
           (then (local.set $body (call $cons (ref.null eq) (ref.null eq)))))
           (local.set $body (call $cons (local.get $doc) (local.get $body)))))
       (local.set $source (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'lambda)))
-        (call $cons (struct.get $obj $a (ref.cast (ref $obj) (local.get $function))) (local.get $body)))))
+        (call $cons (local.get $params) (local.get $body)))))
     (else (if (i32.lt_u (i32.sub (local.get $id) (i32.const 1)) (i32.const ,(length *runtime-symbols*)))
       (then (local.set $name (call $symbol (i32.sub (local.get $id) (i32.const 1))))))))
   #@(call $three-values (local.get $source) (local.get $closure) (local.get $name)))
@@ -970,7 +1032,9 @@
   ($float-trapped) ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($wrapper-source-function) ($function-marker) ($function-name-or-env) ($function-attribute)
-  ($function-documentation) ($function-lambda-expression-native) ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
+  ($function-documentation) ($copy-closure-sites) ($closure-spine) ($source-closure-parts)
+  ($function-lambda-expression-native)
+  ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($setf-name-binding) ($function-binding) ($fdefinition) ($canonical-builtin-function)
   ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)

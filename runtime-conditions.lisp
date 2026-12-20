@@ -415,13 +415,23 @@
   #@(call $function-body-documentation (local.get $body))
   #@(local.set $doc) #@(local.set $body)
   #@(local.set $body (call $closure-debug-body (local.get $params) (local.get $body) (local.get $env)))
+  #@(call $check-apply-list (local.get $params))
   #@(local.set $scan (local.get $params))
   (wat-list-loop ($scan)
     #@(local.set $parameter-id (call $id (call $car (local.get $scan))))
     (wat-symbol-branch '(local.get $parameter-id) '(&optional &key &aux)
       (runtime-wat-sequence
+        ;; Keep the ordinary source on this closure. Only the evaluator needs
+        ;; the generated &REST list and LET* argument box. Snapshot the binding
+        ;; syntax before resolving implicit keywords in that private spine.
+        #@(local.set $params (call $closure-spine (local.get $params) (i32.const 1)))
+        #@(local.set $body (call $closure-spine (local.get $body) (i32.const 0)))
         #@(local.set $normalized (call $apply ,(clos-library-reference '%normalize-lambda)
-        (call $cons (local.get $params) (call $cons (local.get $body) (ref.null eq)))))
+          (call $cons (local.get $params) (call $cons (local.get $body)
+            (call $cons (call $symbol (i32.const 1)) (ref.null eq))))))
+        #@(local.set $env (call $cons (call $node (i32.const 9) (i32.const -1)
+          (local.get $doc) (ref.null eq) (call $cons (local.get $params) (local.get $body))) (local.get $env)))
+        #@(local.set $doc (ref.null eq))
         #@(local.set $params (call $car (local.get $normalized)))
         #@(local.set $body (call $car (call $cdr (local.get $normalized))))
         #@(br $done))))

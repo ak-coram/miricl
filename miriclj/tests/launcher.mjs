@@ -3,9 +3,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {readGzipOutput, withLauncher} from '../../tests/launcher-fixture.mjs';
 import {testPorts} from '../../tests/repl-bridge-fixture.mjs';
-import {connect} from './nrepl/wire.mjs';
+import {connect, readForms} from './nrepl/wire.mjs';
 
 const port = 7888 + testPorts.tcp - 4005;
+const quit = await readForms('../quit.clj');
 await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(help, /--nrepl-port/u);
   assert.match(help, /--nrepl\s/u);
@@ -13,8 +14,13 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   assert.match(await launch(['--nrepl-port=0'], undefined, 1), /1 to 65535/u);
   assert.match(await launch(['--nrepl', '--nrepl-port=7888'], undefined, 1), /only one/u);
   assert.match(await launch(['--nrepl', '--dev-server'], undefined, 1), /local terminal/u);
-  const plain = await launch([], input => input.write("(resolve 'nrepl.server/start-server)\n(resolve 'editor)\n(+ 20 22)\n"));
+  const plain = await launch([], input => input.write(
+    "(resolve 'nrepl.server/start-server)\n(resolve 'editor)\n(+ 20 22)\n" + quit.keyword + '\n' + quit.finish + '\n'));
   assert.match(plain, /user=> #'nrepl\.server\/start-server\s+user=> nil\s+user=> 42/u);
+  assert.match(plain, /user=> :exit\s+user=> :quit\s+user=> :cleanup\s*$/u);
+  await launch(['-e', quit.status, '-r'], undefined, 23);
+  await launch(['-e', quit.main, '-m', 'user'], undefined, 17);
+  assert.equal((await launch(['-'], input => input.write(quit.finish))).trim(), ':cleanup');
   for (const flag of ['--eval', '--init', '--main', '--repl']) assert.ok(help.includes(flag));
   const copy = (source, target) => fs.copyFile(new URL(source, import.meta.url), path.join(cwd, target));
   await copy('launcher-init.clj', 'init file.clj');
@@ -71,7 +77,7 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   const saved = await fs.readFile(path.join(cwd, output));
   assert.match(await launch(['--bundle', 'absent.clj', '--output', output], undefined, 1), /absent\.clj/u);
   assert.deepEqual(await fs.readFile(path.join(cwd, output)), saved);
-  async function checkServer(flags, checkPort) {
+  async function checkServer(flags, checkPort, exitSession = false) {
     await launch(flags, async (input, ready) => {
       input.write('(def initial 40)\n');
       const listening = /nrepl listening on 127\.0\.0\.1:(\d+)\s/u;
@@ -84,10 +90,10 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
         assert.ok(result.some(message => message.value === `[42 ${bound}]`), JSON.stringify(result));
       } finally {client.close();}
       await checkPort(bound);
-      input.write('(nrepl.server/stop-server editor)\n');
-    });
+      input.write(exitSession ? quit.status + '\n' : '(nrepl.server/stop-server editor)\n');
+    }, exitSession ? 23 : 0);
   }
-  await checkServer(['--nrepl-port', String(port)], bound => assert.equal(bound, port));
+  await checkServer(['--nrepl-port', String(port)], bound => assert.equal(bound, port), true);
   await checkServer(['--nrepl'], first =>
     checkServer(['--nrepl'], second => assert.notEqual(first, second)));
 });

@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {gzipSync} from 'node:zlib';
 import {openBrowser} from './editor-browser.mjs';
-import {startHost, createWebapp, testPorts} from './repl-bridge-fixture.mjs';
+import {connectTerminal, startHost, createWebapp, testPorts, waitFor} from './repl-bridge-fixture.mjs';
 
 const [image = 'miricl.wasm', binary = 'miricl-repl.wasm', runtime = 'node'] = process.argv.slice(2);
 const directory = await createWebapp(image);
 const origin = 'http://127.0.0.1:' + testPorts.http + '/';
 const label = 'document.querySelector("[data-miricl-status]")';
-let host, browser;
+let host, browser, terminal;
 try {
   host = await startHost(runtime, binary, 'dev-server+repl-bridge', directory);
   browser = await openBrowser();
@@ -21,9 +21,24 @@ try {
   const ordinary = await open('');
   assert.deepEqual(await ordinary.evaluate('[document.title, !!' + label + ', statuses]'), ['User webapp', false, []]);
   await ordinary.close();
+  // Neither terminal interprets input without a browser. Wait for each
+  // discard so the two halves of the keyword arrive in separate reads.
+  terminal = await connectTerminal();
+  for (const [peer, input] of [[host, host.child.stdin], [terminal, terminal.socket]]) {
+    for (const fragment of [':qu', 'it\n', '(miricl:quit)\n', '(miricl:exit)\n']) {
+      const start = peer.output.length;
+      input.write(fragment);
+      await waitFor(() => peer.output.slice(start).includes('input discarded'), 'offline input discarded');
+    }
+  }
+  host.child.stdin.end(); // The server and TCP terminal stay available.
   const modules = page => page.evaluate('app.evaluate("(js:modules)").output');
   const live = await open('?dev&modules');
   await live.wait(label + '?.dataset.miriclStatus === "live"');
+  await terminal.ready();
+  assert.match(await terminal.send(':quit'), /:QUIT/u);
+  assert.match(await terminal.send('(eq * :quit)'), /\bT\b/u);
+  assert.match(await terminal.send(':exit'), /:EXIT/u);
   assert.equal(await modules(live), 'NIL\n');
   await live.evaluate('document.body.style.backgroundColor = "#17212b"');
   const fill = 'getComputedStyle(' + label + ').backgroundColor';
@@ -74,16 +89,27 @@ try {
   assert.equal(await waiting.evaluate('document.getElementById("value").value'), '41');
   await live.close();
   await waiting.close();
-  for (const [mode, title] of [['off', 'User webapp'], ['title', '● User webapp']]) {
-    const page = await open('?dev&indicator=' + mode + (mode === 'off' ? '&modules&no-filesystem' : ''));
+  const checkIndicator = async (mode, title) => {
+    const page = await open('?dev&indicator=' + mode);
     await page.wait('statuses.includes("connected")');
     assert.equal(await modules(page), 'NIL\n');
     assert.deepEqual(await page.evaluate('[document.title, !!' + label + ']'), [title, false]);
-    await page.close();
-  }
+    return page;
+  };
+  const hidden = await checkIndicator('off&modules&no-filesystem', 'User webapp');
+  await hidden.close();
+  const titled = await checkIndicator('title', '● User webapp');
+  // The bridge closes successfully. The page retains its Lisp image.
+  await terminal.ready();
+  terminal.socket.write('(miricl:exit 23)\n');
+  await host.waitForExit();
+  assert.deepEqual(await titled.evaluate('[statuses.at(-1), document.title]'), ['closed', 'User webapp']);
+  assert.equal(await titled.evaluate('app.evaluateAsync("*app-count*").then(r => r.output.trim())'), '41');
+  await titled.close();
   assert.deepEqual(browser.errors, []);
   console.log(runtime + ' bridge tab ownership and development indicator passed.');
 } finally {
+  terminal?.socket.destroy();
   await browser?.close();
   await host?.close();
   await fs.rm(directory, {force: true, recursive: true});

@@ -39,7 +39,10 @@ export function visitNativeFunctions(owner, visit) {
         for (let j = 0; j < type.length(object); j++) queue.push(type.read(object, j));
     } else {
       const values = type.read(object), entry = type.signature.indexOf('e');
-      if (entry >= 0) {
+      // Only a native function has a code size and a reference to its
+      // direct-call descriptor after the entry. The descriptor itself also
+      // contains a function reference, but has no Lisp function name.
+      if (entry >= 0 && type.signature.startsWith('eiR', entry)) {
         // Mirror $function-name-or-env. Definition metadata wraps the name
         // in a cons whose car is the runtime's function marker.
         let name = values[6];
@@ -50,8 +53,13 @@ export function visitNativeFunctions(owner, visit) {
             if ((tag & 63) === 9 && id === -1) name = tail;
           }
         }
-        if (name && owner.javascript.kind(name) === 6)
-          visit(owner.javascript.text(fields(name)[4]), values[entry].name, values[entry - 1], readCode);
+        if (name && owner.javascript.kind(name) === 6) {
+          const direct = values[entry + 2];
+          const worker = direct && fields(direct);
+          const slot = direct && layout(direct).signature.indexOf('e');
+          visit(owner.javascript.text(fields(name)[4]), values[entry].name, values[entry - 1], readCode,
+            worker && {index: worker[slot].name, code: worker[slot - 1]});
+        }
       }
       for (let j = 0; j < values.length; j++)
         if (type.signature[j].toLowerCase() === 'r') queue.push(values[j]);
@@ -63,11 +71,18 @@ function functionNames(owner, image) {
   const core = hash(owner.imageBase ?? image), modules = new Map([[core, new Map()]]), codes = new Map();
   for (const [name, value] of Object.entries(owner.vm))
     if (typeof value === 'function') modules.get(core).set(value.name, name);
-  visitNativeFunctions(owner, (name, index, code, readCode) => {
+  function record(name, index, code, readCode) {
     if (code !== null && !codes.has(code)) codes.set(code, hash(readCode(code)));
     const digest = code === null ? core : codes.get(code);
     if (!modules.has(digest)) modules.set(digest, new Map());
-    modules.get(digest).set(index, name);
+    // Many fixed-arity functions can use the same packet entry. Avoid
+    // attributing that shared code to whichever binding was visited last.
+    const table = modules.get(digest), previous = table.get(index);
+    table.set(index, previous && previous !== name ? `shared entry [${index}] @ ${digest.slice(0, 12)}` : name);
+  }
+  visitNativeFunctions(owner, (name, index, code, readCode, worker) => {
+    record(name, index, code, readCode);
+    if (worker) record(name, worker.index, worker.code, readCode);
   });
   return modules;
 }

@@ -33,6 +33,20 @@
     (:dynamic-rest-argument 0 0 1 t) (:poll 0 0 0 nil)
     (:location 0 0 1 nil)) 'simple-vector))
 
+(defparameter *hir-code-opcodes*
+  ;; Invert the shared wire grammar once. NIL indexes ordinary operations.
+  ;; Policy calls have their own variable-width encodings, even when the
+  ;; default CALL-PRIMARY would use a fixed number of inputs.
+  (let ((tables (make-hash-table :test 'eq)))
+    (loop for shape across *hir-code-operations* for number from 0
+          for fixed = (and (eq (first shape) :call-primary) (eql (second shape) (third shape)))
+          for policy = (if fixed :fixed (seventh shape))
+          for table = (or (gethash policy tables)
+                          (setf (gethash policy tables) (make-hash-table :test (if fixed 'eql 'eq))))
+          for key = (if fixed (second shape) (first shape))
+          unless (gethash key table) do (setf (gethash key table) number))
+    tables))
+
 (defun hir-code-error (object reason)
   (error 'hir-code-input-error :datum object :reason reason))
 
@@ -823,7 +837,11 @@
                          (bounded a (length blocks) "block out of range")
                          (when b (bounded b (length blocks) "block out of range"))
                          (when (= opcode 24) (push (1- output) targets) (push a targets)))
-                        (:block-return (when (plusp a) (bounded (1- a) (length blocks) "block out of range")))
+                        (:block-return
+                         (when (plusp a)
+                           (bounded (1- a) (length blocks) "block out of range")
+                           (unless (= count 3)
+                             (hir-code-error :block-return "local block return requires a multiple-value group"))))
                         (:check-arguments
                          (unless (or (zerop b) (> b a)) (hir-code-error a "invalid argument limits")))
                         ((:keyword-present :keyword-argument)

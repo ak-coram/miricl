@@ -275,7 +275,7 @@ if (process.argv.includes('--browser')) {
   if (wasi) {
     const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',
       ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', wasi],
-      {input: '(js:require-module "node:path")\n(js:available-modules)\n(+ 19 23)\n:quit\n', encoding: 'utf8', timeout: 30000});
+      {input: '(js:require-module "node:path")\n(js:available-modules)\n(+ 19 23)\n(miricl:quit)\n', encoding: 'utf8', timeout: 30000});
     if (result.error) throw result.error;
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout + result.stderr, /node:path.*JavaScript is unavailable/su);

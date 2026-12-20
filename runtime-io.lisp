@@ -202,12 +202,25 @@
   #@(call $write (call $cons (global.get $diagnostic-event) (ref.null eq)))
   #@(global.get $cursor))
 
+(define-runtime-function $finish-quit () (i32)
+  ;; Only the outer evaluation boundary consumes a completed QUIT.
+  ;; An UNWIND-PROTECT cleanup can still supersede this transfer.
+  (:locals ($status i32))
+  #@(if (i32.eqz (ref.eq (global.get $transfer-target)
+                        (call $symbol (i32.const ,(runtime-symbol-id 'quit)))))
+    (then (throw $transfer)))
+  #@(local.set $status (call $bounded-index (global.get $transfer-values) (i32.const 255)))
+  #@(call $unwind)
+  #@(global.set $error (i32.const 0))
+  #@(global.set $last-condition (ref.null eq))
+  #@(local.get $status))
+
 (define-runtime-section io-runtime-wat ()
   #@(global $cursor (mut i32) (i32.const 0))
   #@(global $limit (mut i32) (i32.const 0))
   #@(global $function-objects (mut (ref null eq)) (ref.null eq))
   #@(global $next-function (mut i32) (i32.const 0))
-  ($unbound-variable-name) ($host-diagnostic)
+  ($unbound-variable-name) ($host-diagnostic) ($finish-quit)
   ($function-handle) ($function-object)
   ($read32)
   ($read)
@@ -227,7 +240,13 @@
   #@(global.set $limit (local.get $length))
   #@(local.set $form (call $read))
   (wat-fail-when #@(i32.ne (global.get $cursor) (global.get $limit)) :malformed-form)
-  #@(local.set $result (call $evaluate-form (local.get $form)))
+  ;; Nonnegative returns are byte counts. Reserve negative results for
+  ;; the host to distinguish an exit request from any Lisp values.
+  #@(block $done (block $transfer-to-host
+    (try_table (catch $transfer $transfer-to-host)
+      (local.set $result (call $evaluate-form (local.get $form)))
+      (br $done)))
+    (return (i32.sub (i32.const -1) (call $finish-quit))))
   #@(global.set $cursor (i32.const 0))
   #@(call $write32 (i32.const 14))
   #@(call $write (call $value-list (local.get $result)))

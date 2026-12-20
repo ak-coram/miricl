@@ -408,7 +408,7 @@
                   (push (if (consp head) (second head) head) names))
                 (when (and (consp spec) (third spec)) (push (third spec) names))))
             (setq names (nreverse names)))
-          (let ((normalized (%normalize-lambda params body)))
+          (let ((normalized (%normalize-lambda params body nil)))
             (setq params (car normalized) names params body (cadr normalized)))))
     (dolist (name names)
       (unless (eq name '&rest)

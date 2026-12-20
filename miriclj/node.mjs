@@ -27,9 +27,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const session = await openNodeSession({onOutput: text => process.stdout.write(text), onThreadError: report});
   async function submit(source, file) {
-    const {value, output} = await session.evaluate(source, {file, mode});
+    const {value, output, quit, exitCode} = await session.evaluate(source, {file, mode});
     if (output) process.stdout.write(output);
     if (value !== undefined) console.log(value);
+    if (quit) process.exitCode = exitCode;
+    return quit;
   }
   function report(error) {
     if (error.output) process.stdout.write(error.output);
@@ -38,16 +40,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   try {
     if (args.length) {
-      for (const file of args) await submit(await fs.readFile(file, 'utf8'), file);
+      for (const file of args) if (await submit(await fs.readFile(file, 'utf8'), file)) break;
     } else if (process.stdin.isTTY) {
       const input = createInterface({input: process.stdin, output: process.stdout});
-      console.log('Enter Clojure forms, then a blank line to evaluate. Use Ctrl+D to exit.');
+      console.log('Enter Clojure forms, then a blank line to evaluate. Use (miriclj/quit), (miriclj/exit) or Ctrl+D to exit.');
       let lines = [];
       input.setPrompt(`${session.namespace}=> `); input.prompt();
       for await (const line of input) {
         if (line.trim()) lines.push(line);
         else if (lines.length) {
-          try {await submit(lines.join('\n'), 'repl.clj');}
+          try {if (await submit(lines.join('\n'), 'repl.clj')) break;}
           catch (error) {report(error);}
           lines = [];
         }

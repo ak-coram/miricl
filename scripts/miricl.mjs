@@ -4736,7 +4736,8 @@ export class Miricl {
   evaluationResult(length) {
     const output = this.text(length), status = this.vm["text-status"].value;
     const warnings = this.diagnostic(true), incomplete = status === 1;
-    return {output, incomplete, quit: status === 2, warnings,
+    return {output, incomplete, quit: status >= 2, warnings,
+      ...(status >= 2 ? {exitCode: status - 2} : {}),
       ...(incomplete ? {pending: this.diagnostic()} : {})};
   }
 

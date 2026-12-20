@@ -216,6 +216,14 @@ async function exercise(path, mode) {
     assert.equal(badType.actual, '"two"');
     assert.equal(failure(source.explicit).diagnostic.actual, 'NIL');
     assert.match(failure(source.unknown).message, /PRICE/u);
+    if (mode === 'source') {
+      for (const name of ['optional-body', 'roundtrip-body']) {
+        const input = source[name];
+        const site = failure(input).diagnostic.primary;
+        assert.equal(selected(input, site), 'price', name);
+        assert.equal(site.start, input.lastIndexOf('price'), name);
+      }
+    }
     const missing = failure(source.missing).diagnostic;
     assert.equal(missing.operation, 'load');
     assert.match(missing.message, /not-here\.lisp/iu);
@@ -302,6 +310,14 @@ async function exercise(path, mode) {
     assert.deepEqual(plain.warnings, []);
     check('malformed');
     check('privacy');
+    check('exit-keywords', ':QUIT\n:EXIT\n(:QUIT :EXIT :QUIT)');
+    check('exit-invalid');
+    check('exit-cancel', ':STILL-HERE');
+    const exited = run('exit-cleanup');
+    assert.equal(exited.quit, true);
+    assert.equal(exited.exitCode, 23);
+    assert.equal(exited.output.trim(), 'clean');
+    assert.equal(run('exit-replace').exitCode, 0);
     check('ok', '42');
   } finally { vm.close(); }
 }

@@ -35,7 +35,7 @@
              (call-guest (form)
                (wat-fragment #@(block
                  ,(copy-data (map 'vector #'char-code form) (wat-fragment #@(i32.const 0)))
-                 (call $submit (i32.const ,(length form)))))))
+                 (if (call $submit (i32.const ,(length form))) (then return))))))
       (let* ((wat #@(module
                (import "runtime" "memory" (memory 2))
                (import "runtime" "javascript-buffer" (func $buffer (param i32) (result i32)))
@@ -43,6 +43,7 @@
                (import "runtime" "host-services" (table $services 1 funcref))
                (import "runtime" "filesystem-mount" (func $mount (param externref i32)))
                (import "runtime" "evaluate-source" (func $evaluate (param i32) (result i32)))
+               (import "runtime" "text-status" (global $status (mut i32)))
                (import "runtime" "format-error" (func $error (result i32)))
                (import "runtime" "unwind" (func $unwind))
                (import "runtime" "terminal-bundle-failed" (global $failed (mut i32)))
@@ -60,8 +61,11 @@
                    (local.set $count (i32.load offset=8 (local.get $iov)))
                    (if (i32.eqz (local.get $count)) (then unreachable))
                    (local.set $i (i32.add (local.get $i) (local.get $count))) (br $more))))
-               (func $submit (param $size i32)
-                 (call $print (call $evaluate (local.get $size))))
+               (func $submit (param $size i32) (result i32)
+                 (call $print (call $evaluate (local.get $size)))
+                 ;; The WASI command can report only success or failure.
+                 (global.set $failed (i32.gt_u (global.get $status) (i32.const 2)))
+                 (i32.ge_u (global.get $status) (i32.const 2)))
                (func $run
                  (local $path externref) (local $clock funcref) (local $end i32) (local $ch i32) (local $eof i32)
                  ;; Embedded files have no host modification date. Mount before
@@ -101,7 +105,7 @@
                        (i32.store16 (local.get $end) (i32.const 0x2922))
                        (local.set $end (i32.sub (local.get $end) (i32.const 14)))
                        (memory.copy (i32.const 0) (i32.const 16) (local.get $end))
-                       (call $submit (local.get $end))
+                       (if (call $submit (local.get $end)) (then return))
                        ,(call-guest clear-form)))
                    (br_if $lines (i32.eqz (local.get $eof))))
                  ,(call-guest eof-form))

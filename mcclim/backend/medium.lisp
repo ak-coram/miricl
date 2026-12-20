@@ -137,7 +137,8 @@
           (setf (medium-buffering-output-p medium) previous))
         (climi::with-mirror-locked ((medium-sheet medium) :repaint)
           (let ((depth (mirror-buffer-depth mirror)) (completed nil))
-            (when (not buffered-p) (present-mirror mirror t))
+            (unless buffered-p
+              (climi::with-port-locked ((port medium)) (present-mirror mirror t)))
             (setf (medium-buffering-output-p medium) buffered-p
                   (mirror-buffer-depth mirror) (if buffered-p (1+ depth) 0))
             (unwind-protect (multiple-value-prog1 (funcall continuation) (setq completed t))

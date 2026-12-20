@@ -30,7 +30,8 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   assert.match(help, /--eval/u);
   assert.match(await launch(['--eval'], undefined, 1), /Missing value/u);
   assert.match(await launch(['--script'], input => input.write('(write-line "stdin")\n42\n')), /^stdin\s*$/u);
-  assert.equal((await launch(['--script'], input => input.write('#!/usr/bin/env miricl\n(print 42)\n'))).trim(), '42');
+  assert.equal((await launch(['--script'], input => input.write(
+    '#!/usr/bin/env miricl\n(print 42)\n(miricl:quit)\n(print :unreachable)\n'))).trim(), '42');
   const script = 'test script.lisp';
   await fs.copyFile(new URL('launcher-script.lisp', import.meta.url), path.join(cwd, script));
   await fs.copyFile(new URL('launcher-load.lisp', import.meta.url), path.join(cwd, 'load.lisp'));
@@ -38,14 +39,18 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   const actions = ['--eval', '(defpackage :launcher-test (:use :cl))', '--eval', '(in-package :launcher-test)',
     '--eval', '(defparameter *answer* 41)', '--load', 'load.lisp'];
   assert.match(await launch([...actions, '--eval', '(print *answer*)', '--quit']), /^\s*42\s*$/u);
-  assert.match(await launch(actions, input => input.write('*answer*\n:quit\n')), /^\s*42\s*$/u);
-  assert.match(await launch(['--non-interactive', '--eval', '42 43'], undefined, 1), /one form/u);
-  assert.match(await launch(['--disable-debugger'], input => input.write('(error "batch failure")\n42\n'), 1),
-    /batch failure/u);
+  assert.match(await launch(actions, input => input.write(
+    '*answer*\n:quit\n:exit\n(unwind-protect (miricl:exit) (write-line "cleaned up")) :unreachable\n:queued\n')),
+    /^\s*42\s+:QUIT\s+:EXIT\s+cleaned up\s*$/u);
+  await launch(['--eval', '(handler-case (uiop:quit 256) (type-error () (miricl:exit 255)))',
+    '--eval', '(error "unreachable")'], undefined, 255);
+  assert.match(await launch(['--non-interactive', '--eval', '(miricl:quit) 43'], undefined, 1), /one form/u);
+  assert.match(await launch(['--disable-debugger'], input => input.write(
+    '(unwind-protect (miricl:quit 71) (error "batch failure"))\n(miricl:exit)\n'), 1), /batch failure/u);
 
   for (const file of ['launcher-program.asd', 'launcher-program.lisp'])
     await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
-  await launch([], input => input.write('(asdf:make "launcher-program")\n:quit\n'));
+  await launch([], input => input.write('(asdf:make "launcher-program")\n(uiop:quit 17)\n'), 17);
   const program = 'launcher-program.wasm';
   const output = await launch([program], input => input.write('(print :unexpected-repl)\n'));
   assert.match(output, /Running "launcher-program.wasm" with NIL/u);
@@ -55,11 +60,12 @@ await withLauncher('miricl', async (launch, cwd, help) => {
     /with \("--node-arg" "--version"\)/u);
   await launch([program, '--', 'fail'], undefined, 1);
   await launch([program, '--', 'quit'], undefined, 23);
-  await launch(['--directory', cwd], input => input.write('(uiop:dump-image "interactive.wasm")\n:quit\n'));
-  assert.match(await launch(['interactive.wasm'], input => input.write('(+ 13 29)\n:quit\n')), /42/u);
-  await launch(['--directory', cwd, ...actions], input => input.write('(uiop:dump-image "session.wasm.gz")\n:quit\n'));
+  await launch([program, '--', 'direct'], undefined, 37);
+  await launch(['--directory', cwd], input => input.write('(uiop:dump-image "interactive.wasm")\n(miricl:quit)\n'));
+  assert.match(await launch(['interactive.wasm'], input => input.write('(+ 13 29)\n(miricl:quit)\n')), /42/u);
+  await launch(['--directory', cwd, ...actions], input => input.write('(uiop:dump-image "session.wasm.gz")\n(miricl:quit)\n'));
   await readGzipOutput(path.join(cwd, 'session.wasm.gz'));
-  assert.match(await launch(['session.wasm.gz'], input => input.write('launcher-test::*answer*\n:quit\n')), /^\s*42\s*$/u);
+  assert.match(await launch(['session.wasm.gz'], input => input.write('launcher-test::*answer*\n(miricl:quit)\n')), /^\s*42\s*$/u);
 
   for (const {servers, automatic} of [
     {servers: []}, {servers: ['swank']}, {servers: ['slynk']}, {servers: ['swank', 'slynk']},
@@ -93,8 +99,8 @@ await withLauncher('miricl', async (launch, cwd, help) => {
           assert.ok(info.includes(':instance ' + JSON.stringify(hostname())), info);
         } finally {peer.socket.destroy();}
       }
-      input.write(':quit\n');
-    });
+      input.write('(miricl:quit 19)\n');
+    }, 19);
   }
 
   for (const ext of ['asd', 'lisp', 'mjs'])
@@ -105,7 +111,7 @@ await withLauncher('miricl', async (launch, cwd, help) => {
   const load = ['--non-interactive', '--eval', '(asdf:load-system :launcher-js)'];
   assert.match(await launch(load, undefined, 1), /local module\.mjs.*--prepare-deps/iu);
   const interactive = await launch([], input => input.write(
-    '(miricl-asdf:prepare-deps :launcher-js)\n(asdf:load-system :launcher-js)\n(miricl-asdf:update-deps :launcher-js)\n:quit\n'));
+    '(miricl-asdf:prepare-deps :launcher-js)\n(asdf:load-system :launcher-js)\n(miricl-asdf:update-deps :launcher-js)\n(miricl:quit)\n'));
   assert.match(interactive, /Live JavaScript module loaded/u);
   assert.match(interactive, /0 dists to check/u);
   assert.match(await launch(['--update-deps', 'launcher-js']), /launcher-js-modules\.js\.gz/u);

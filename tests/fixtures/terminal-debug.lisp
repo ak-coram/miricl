@@ -29,4 +29,4 @@ cont
 (terminal-break 99)
 top
 (+ 100 2)
-:quit
+(miricl:quit)

@@ -14,6 +14,10 @@
 
 (define-condition interpreter-package-error (interpreter-error) ())
 (define-condition interpreter-unbound-variable (interpreter-error unbound-variable) ())
+(define-condition interpreter-quit (error)
+  ((status :initarg :status :reader interpreter-quit-status))
+  (:report (lambda (condition stream)
+             (format stream "Guest requested exit with status ~D." (interpreter-quit-status condition)))))
 (define-condition interpreter-warning (warning)
   ((message :initarg :message :reader interpreter-warning-message)
    (diagnostic :initarg :diagnostic :initform nil :reader interpreter-warning-diagnostic))
@@ -654,6 +658,8 @@ COMPILER NIL writes the smaller interpreter-only image."
                                       (guest-request interpreter "unbound-variable-name" nil)))))
                       (error (if (member code '(12 13)) 'interpreter-package-error 'interpreter-error)
                         :code code :message message :backtrace backtrace :diagnostic diagnostic))))))
+          (when (and (equal operation "evaluate") (minusp length))
+            (error 'interpreter-quit :status (- -1 length)))
           ;; Guest serialization can grow memory; reacquire its base pointer.
           (let ((output (make-array length :element-type '(unsigned-byte 8)))
                 (data (wt:wasmtime-memory-data context memory)))
@@ -661,24 +667,24 @@ COMPILER NIL writes the smaller interpreter-only image."
             (decode-result interpreter output)))))))
 
 (defun evaluate (interpreter form)
-  "Evaluate FORM in WASM and return its multiple values as host representations."
+  "Evaluate FORM in Wasm and return its multiple values as host representations.
+An explicit guest exit signals INTERPRETER-QUIT and leaves INTERPRETER open."
   (unwind-protect (guest-request interpreter "evaluate" form)
     (write-string (guest-request interpreter "output" nil))
     (dolist (warning (guest-request interpreter "warnings" nil))
       (warn 'interpreter-warning :message (car warning) :diagnostic (host-diagnostic (cdr warning))))))
 
 (defun repl (&key (input *standard-input*) (output *standard-output*) interpreter)
-  "Read host CL forms and evaluate them in WASM until EOF or :QUIT."
+  "Read guest forms until EOF, MIRICL:EXIT or MIRICL:QUIT.
+Return the requested status for an explicit exit and NIL at EOF."
   (labels ((run (vm)
              (let ((eof (gensym)) (*read-eval* nil) (*standard-output* output))
                (loop (write-string "miricl> " output) (finish-output output)
                      (handler-case
                          (let ((form (read-form vm input nil eof)))
-                           (when (or (eq form eof) (or (eq form :quit)
-                                 (and (guest-symbol-p form) (equal (guest-symbol-name form) "QUIT")
-                                      (guest-symbol-package form)
-                                      (equal (guest-package-name (guest-symbol-package form)) "KEYWORD")))) (return))
+                           (when (eq form eof) (return))
                            (dolist (value (multiple-value-list (evaluate vm form)))
                              (prin1 value output) (terpri output)))
+                       (interpreter-quit (condition) (return (interpreter-quit-status condition)))
                        (error (condition) (format output "~A~%" condition)))))))
     (if interpreter (run interpreter) (with-interpreter (vm) (run vm)))))

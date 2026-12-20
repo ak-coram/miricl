@@ -17,6 +17,22 @@ const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.
 const fixture = file => fs.readFile(new URL(file, import.meta.url));
 const jsPrint = await readForms('../js-print.clj');
 const pprint = await readForms('../pprint.clj');
+const quit = await readForms('../quit.clj');
+
+async function checkQuit(session, mode) {
+  for (const [source, code] of [[quit.finish, 0], [quit.status, 23]]) {
+    const result = await session.evaluate(source, {mode});
+    assert.equal(result.quit, true);
+    assert.equal(result.exitCode, code);
+    assert.equal(result.aborted, false);
+    assert.equal(result.value, undefined);
+    assert.equal(result.output.trim(), ':cleanup');
+  }
+  const next = await session.evaluate(quit.keyword, {mode});
+  assert.equal(next.quit, false);
+  assert.equal(next.exitCode, undefined);
+  assert.equal(next.value, ':quit');
+}
 
 async function checkPprint(session, mode) {
   const run = name => session.evaluate(pprint[name], {file: 'pprint.clj', mode});
@@ -390,6 +406,7 @@ async function checkPackaged(mode) {
     assert.match(interrupted.output, /Before interrupt/u);
     assert.doesNotMatch(await run('(list + ++ +++)'), /interrupted-history-marker/u);
     assert.equal((await session.evaluate('(inc 41)', {mode})).value, '42');
+    await checkQuit(session, mode);
     await session.vm.terminal.start();
     await session.vm.terminal.readLine('41\r\n42\r');
     const line = await session.vm.terminal.readLine('(miriclj.test/interrupt :terminal) ; terminal-history-marker');

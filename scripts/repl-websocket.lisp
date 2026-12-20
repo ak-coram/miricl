@@ -241,8 +241,6 @@
           (then (call $queue (local.get $c) (i32.const 16840) (i32.const 32))))))
       (call $queue (local.get $c) (i32.const 16800) (i32.const 4))
       (i32.store (local.get $c) (i32.const 3)) (global.set $browser (local.get $c))
-      (i32.store offset=48 (i32.const 5120) (i32.const 0))
-      (if (global.get $emacs) (then (i32.store offset=48 (global.get $emacs) (i32.const 0))))
       (call $queue (i32.const 5120) (i32.const 18000) (i32.const 20))
       (call $send-prompt (i32.const 5120))
       (call $queue (global.get $emacs) (i32.const 18000) (i32.const 20))
@@ -303,7 +301,7 @@
                   (then (call $ws-error (local.get $c) (i32.const 1002)) return))
                 (if (i32.eqz (call $utf8 (i32.add (local.get $data) (i32.const 2)) (i32.sub (local.get $size) (i32.const 2))))
                   (then (call $ws-error (local.get $c) (i32.const 1007)) return))))
-            ;; The adapter uses application close code 4000 for :quit.
+            ;; The adapter closes with code 4000 when evaluation ends the session.
             (if (i32.and (i32.ge_u (local.get $size) (i32.const 2)) (i32.eq (local.get $i) (i32.const 4000)))
               (then (global.set $quitting (i32.const 1))))
             (call $frame (local.get $c) (i32.const 8) (local.get $data) (local.get $size))

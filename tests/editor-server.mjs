@@ -63,7 +63,7 @@ export async function withEditorGuest(test) {
     await test({host, directory, submit, load, loadFixture, listen, stop, page, terminal, prepare});
     await submit('(editor-idle)', /:EDITOR-IDLE/u);
     if (browser) assert.deepEqual(browser.errors, []);
-    host.child.stdin.write(':quit\n');
+    host.child.stdin.write('(miricl:quit)\n');
     await host.waitForExit();
   } catch (error) {
     console.error('Host output', host?.output.slice(-2200), 'diagnostics', host?.diagnostics.slice(-1600));

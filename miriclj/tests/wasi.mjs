@@ -9,6 +9,7 @@ const image = process.argv[2] ?? fileURLToPath(new URL('../../build/miriclj/miri
 const example = name => readFileSync(new URL('../examples/' + name, import.meta.url), 'utf8');
 const modules = await readForms('../js-modules.clj');
 const pprint = await readForms('../pprint.clj');
+const quit = await readForms('../quit.clj');
 const input = [
   example('ledger.clj'), example('interval.clj'),
   '(def visits 0)',
@@ -35,7 +36,7 @@ const input = [
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(inc',
 ].join('\n');
-async function runTerminal(stdin, text) {
+async function runTerminal(stdin, text, expectedStatus = 0) {
   const child = spawn(process.env.WASMTIME || 'wasmtime',
     ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', image],
     {stdio: [stdin, 'pipe', 'inherit'], timeout: 180000});
@@ -44,7 +45,7 @@ async function runTerminal(stdin, text) {
   child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
   if (child.stdin) child.stdin.end(text);
   const [status, signal] = await closed;
-  assert.equal(status, 0, `Wasmtime exited with ${signal ?? status}.\n${output}`);
+  assert.equal(status, expectedStatus, `Wasmtime exited with ${signal ?? status}.\n${output}`);
   return output;
 }
 
@@ -81,6 +82,13 @@ assert.match(output, /\{:cash 17 :rail 4\}/u);
 assert.equal(output.match(/error \[incomplete\]/giu)?.length, 1, output);
 assert.match(output, /error \[incomplete\].*closing \)/iu);
 assert.ok(output.includes('<stdin>:' + lines.length + ':1'));
+
+const finished = await runTerminal('pipe', [quit.invalid, quit.keyword, quit.finish].join('\n'));
+assert.match(finished, /error \[argument\].*integer status/iu);
+assert.match(finished, /error \[arity\].*exit status/iu);
+assert.match(finished, /user=> :exit\s+user=> :quit\s+user=> :cleanup\s*$/u);
+const failed = await runTerminal('pipe', quit.status + '\n' + quit.keyword, 1);
+assert.match(failed, /user=> :cleanup\s*$/u);
 
 const file = openSync(new URL('../examples/ledger.clj', import.meta.url), 'r');
 try {

@@ -104,6 +104,13 @@ with uninterned names. Only executable parts of special forms undergo this
 processing. Native bundles can reconstruct HIR from resolved forms without
 repeating normalization.
 
+When lowering an expression to HIR, the frontend saves the source,
+lexical context and policy for each deferred continuation. The next
+operand can use the current context directly because selecting it ends
+the current task. A nested compilation has its own bindings. If control
+leaves a branch, lowering skips its pending work up to the next branch
+boundary.
+
 Function bodies allow a documentation string among the leading declarations.
 A final string is an expression. Validation and policy selection inspect
 declarations on both sides of the documentation before lowering the body.
@@ -114,6 +121,14 @@ defaults are absent or literal numbers, characters, strings, keywords,
 T or NIL, including quoted versions. Compound quoted objects and lexical
 initializers go through normalization. Each initializer sees preceding
 parameters and the definition's optimization policy.
+
+When the evaluator lowers a lambda to an =&REST= adapter, it keeps the
+original parameter list and prepared body with the closure. A private
+copy preserves resolved keyword names and source locations while sharing
+the forms and their literals. =COMPILE= can then bind arguments directly
+in HIR, including effectful defaults, without constructing the evaluator's
+temporary list and argument box. The closure's metadata is separate from
+its live lexical bindings and control targets.
 
 For macro expanders without source declarations, generated destructuring
 binders with simple symbol parameters can share a normalized lambda list.
@@ -233,13 +248,14 @@ Closure operands can supply a different binding with compatible storage.
 Each forwarded control token must still name its original landing.
 
 Retained code packs block descriptors into bytes and shares an identity-keyed
-literal pool within a unit. Private unmodified cells can use initializer
-registers. Below DEBUG 2, copies of checked single values can share a
+literal pool within a unit. One pass over uses, including terminators,
+checks which cells can share initializer registers, which calls need
+only the primary value and which local exits can transfer directly.
+Below DEBUG 2, copies of checked single values can share a
 register unless the destination needs its own name, declaration or stronger
 type. Group projections and ordinary call results may still need Lisp-value
-checks. Public emission keeps explicit checks. Local uncaptured exits can
-transfer directly with environment restoration. Captured targets and cells
-keep their runtime identities.
+checks. Public emission keeps explicit checks. Direct transfers restore
+the environment. Captured targets and cells keep their runtime identities.
 
 Public loading copies executable containers into private storage. Checked
 readers support disassembly and reconstruct native input and its analyses
@@ -251,14 +267,30 @@ alias keeps the shared cell. The HIR interpreter caches decoded code
 transiently, specializes small calls and primary results and retains
 full-value and debugger paths.
 
+For each fixed lowering plan, native liveness starts at transfers,
+required dynamic environments and instructions whose effects must run.
+It follows each root's dependencies before continuing the block scan.
+This keeps a checked operation's inputs live even when its result is
+unused. While the pass runs, pending values link through their own
+slots in the live table. When the worklist is empty, the table holds
+only booleans. A change to the lowering plan can require a fresh pass.
+
 *** Evidence and invalidation
 
 Bounded joins and widening propagate type and range facts over SSA and
-eligible closed calls and returns. In source-owned sealed modules an
-audit can follow lexical function cells from their initializer through
-every read to known direct calls. Exposed closures, used write results,
+eligible closed calls and returns. Each query builds a dependency graph
+and schedules the values needed by its roots. A changed input revisits
+its users. Guard operands trigger the same updates without contributing
+their types to the join.
+
+In source-owned sealed modules an audit can follow lexical function
+cells from their initializer through every read to known direct calls.
+Exposed closures, used write results,
 unresolved uses, explicit entry points and debugger visibility limit
-argument propagation. The audit applies to one emission.
+argument propagation. The audit applies to one emission. Without
+primary-flow facts or cell certificates it can trace a callee only to
+a closure created within the caller, so it can skip callers with no
+closure instruction.
 
 Operation identity follows live primary values through eligible copies,
 joins and private cells. Neither declarations nor user bindings currently
@@ -1318,8 +1350,10 @@ Linked bodies respect the most restrictive owner. Functions retaining
 native listings and bodies with authenticated private reference calls
 stay intact.
 
-=native-outline-code= shares straight-line regions after exact comparison
-of normalized instructions, local aliases and types. Live inputs become
+=native-outline-code= groups straight-line regions by a fingerprint.
+It defers encoding a candidate helper until a possible match needs it
+or the bounded group overflows. Sharing requires an exact match of
+normalized instructions, local aliases and types. Live inputs become
 parameters and written locals return to the caller, including writes
 observed through backedges. No transfer or inherited stack operand can
 cross a region. Source markers and their operands stay in the owning

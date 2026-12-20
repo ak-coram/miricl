@@ -199,6 +199,8 @@ export async function runMiricl(asset) {
   image.wasm -- ARG ...      Pass arguments to an ASDF program
 
   (default)                  Local terminal REPL, without listeners${asset ? '\n  image.wasm                 Use an external image instead of the embedded runtime and libraries' : ''}
+  Use ${clojure ? '(miriclj/exit) or (miriclj/quit)' : '(miricl:exit) or (miricl:quit)'} to leave the REPL.
+  Both accept an optional integer status from 0 to 255 (default 0).
   ${!asset ? '' : clojure ? `
   -e, --eval EXPRS           Evaluate expressions and print each non-nil result
   -i, --init FILE            Load a file without printing its return value
@@ -233,7 +235,7 @@ export async function runMiricl(asset) {
   unless you use --quit, --non-interactive or --script.
   --script disables the debugger and skips an initial #! line. Arguments
   after FILE go to (uiop:command-line-arguments), including option names.
-  Use (uiop:quit 23) to exit with status 23.
+  With ASDF loaded, (uiop:quit 23) also exits with status 23.
 
   miricl --non-interactive --eval '(print (+ 20 22))'
   miricl --script task.lisp "two words" --verbose
@@ -350,7 +352,7 @@ export async function runMiricl(asset) {
     let starting = Boolean(embedded || hasCommand);
     const argv = commandArgs ?? programArgs;
     const argv0 = main === 'stdin' ? '-' : main === 'script' || main === 'main' ? actions.at(-1).value : image ?? language ?? selectedImage;
-    let command = false, status;
+    let command = false;
     const prepare = projectPreparation(runPreparation, () => {
       if (!filesystem.closed) filesystem.refresh();
     });
@@ -375,11 +377,7 @@ export async function runMiricl(asset) {
         arg(i) { return i === 0 ? argv0 : argv[i - 1]; },
         actionCount() { return actions.length; },
         kind(i) { return actions[i].kind; },
-        value(i) { return actions[i].value; },
-        finish(code) {
-          if (!Number.isInteger(code)) throw new Error('Expected an integer program exit status.');
-          status = code;
-        }
+        value(i) { return actions[i].value; }
       }},
       onOutput: output => process.stdout.write(output), onThreadError: report,
       onDebugger: debuggerUI && !disableDebugger ? (event => {
@@ -436,7 +434,17 @@ export async function runMiricl(asset) {
         throw error;
       }
     }
-    let completed = false;
+    // Guest cleanup has run by the time an explicit exit reaches the host.
+    // Publish its output and let the normal terminal teardown close resources.
+    async function present(evaluation) {
+      const result = await evaluation;
+      if (result.output) process.stdout.write(result.output);
+      warnings(result);
+      await filesystem.publish();
+      if (result.quit) process.exitCode = result.exitCode;
+      return result;
+    }
+    let completed = batch;
     if (hasCommand) {
       try {
         if (command) throw new Error('A program image cannot run terminal initialization options.');
@@ -447,13 +455,9 @@ export async function runMiricl(asset) {
           actions.at(-1).value = source;
         }
         if (actions.length || main) {
-          const result = await interpreter.evaluateAsync(asset('command').toString(), {eof: true, source: '<command-line>'});
-          if (result.output) process.stdout.write(result.output);
-          warnings(result);
-          await filesystem.publish();
+          const result = await present(interpreter.evaluateAsync(asset('command').toString(), {eof: true, source: '<command-line>'}));
+          completed = batch || result.quit;
         }
-        if (status !== undefined) process.exitCode = status;
-        completed = batch || status !== undefined;
       } catch (error) { report(error); process.exitCode = 1; completed = true; }
     }
     starting = false;
@@ -464,10 +468,7 @@ export async function runMiricl(asset) {
           await prepareModules();
         } else {
           const operation = updateDeps ? 'update-deps' : 'prepare-deps';
-          const result = await interpreter.evaluateAsync(`(progn (miricl-asdf:${operation} ${lispString(dependencySystem)}) (values))`, {eof: true});
-          if (result.output) process.stdout.write(result.output);
-          warnings(result);
-          await filesystem.publish();
+          await present(interpreter.evaluateAsync(`(progn (miricl-asdf:${operation} ${lispString(dependencySystem)}) (values))`, {eof: true}));
         }
       } catch (error) { report(error); process.exitCode = 1; }
       finally { filesystem.close(); interpreter.close(); }
@@ -478,12 +479,8 @@ export async function runMiricl(asset) {
     } else if (command || commandArgs) {
       try {
         if (!command) throw new Error('This image does not accept program arguments.');
-        const result = await interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true});
-        if (result.output) process.stdout.write(result.output);
-        warnings(result);
-        await filesystem.publish();
-        if (status === undefined) throw new Error('The program did not report an exit status.');
-        process.exitCode = status;
+        const result = await present(interpreter.evaluateAsync('(uiop/image::run-command)', {eof: true}));
+        if (!result.quit) throw new Error('The program did not report an exit status.');
       } catch (error) { report(error); process.exitCode = 1; }
       finally { sockets?.close(); filesystem.close(); interpreter.close(); }
     } else if (options.bundle || options.optimize) {
@@ -517,12 +514,14 @@ export async function runMiricl(asset) {
           {workload, workloadScope, phase: operation, compilationMode: options.native ? 'mixed' : 'portable',
             reason: options.native ? 'Collects portable and native compilation together.' : undefined},
           () => interpreter.evaluateAsync(form, {eof: true}));
-        if (!sources && result.output) process.stdout.write(result.output);
-        warnings(result);
-        if (sources) {
+        if (!sources || result.quit) {
+          await present(result);
+          if (result.quit) return;
+        } else {
+          warnings(result);
           await filesystem.publishFile(options.native ? '/native.wasm' : '/portable.wasm', options.output);
           console.log(options.output);
-        } else await filesystem.publish();
+        }
         if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
           await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
             compilationMode: options.native ? 'native' : 'portable', status: 'complete', recordType: 'measurement', counters: [],
@@ -536,16 +535,11 @@ export async function runMiricl(asset) {
       let quit = false;
       input.on('SIGINT', () => { quit = true; input.close(); });
       try {
-        process.stdout.write((await start()).output);
+        if ((await present(start())).quit) return;
         for await (const line of input) {
-          const result = await readLine(line);
-          process.stdout.write(result.output);
-          if (result.quit) {quit = true; break;}
+          if ((await present(readLine(line))).quit) return;
         }
-        if (!quit) {
-          process.stdout.write((await end()).output);
-          await sockets?.wait();
-        }
+        if (!quit && !(await present(end())).quit) await sockets?.wait();
       } finally { input.close(); sockets?.close(); filesystem.close(); interpreter.close(); }
     } else {
       const terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -584,15 +578,14 @@ export async function runMiricl(asset) {
         try {
           const result = await interpreter.evaluateAsync(source,
             {eof, source: `<repl-${submission}>`, revision: submission});
-          if (result.output) process.stdout.write(result.output);
-          warnings(result);
-          await filesystem.publish();
           if (!result.incomplete) pending = '';
+          // Even if publishing fails, an accepted exit ends terminal input.
           if (result.quit) {quit = true; lines.length = 0; input.close();}
+          await present(result);
         } catch (error) {
           report(error);
           pending = '';
-          if (eof || disableDebugger) process.exitCode = 1;
+          if (quit || eof || disableDebugger) process.exitCode = 1;
           if (disableDebugger) {quit = true; lines.length = 0; input.close();}
         }
         finally {evaluating = false; pump(); prompt();}

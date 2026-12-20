@@ -375,8 +375,8 @@
               (then
                 (call $queue (i32.const 5120) (call $input (local.get $c)) (local.get $n))
                 (call $terminal-frame (call $input (local.get $c)) (local.get $n)))
-              (else (call $offline-input (local.get $c) (local.get $r))
-                (if (i32.and (i32.ne (local.get $n) (i32.const 0)) (i32.eqz (global.get $quitting)))
+              (else
+                (if (local.get $n)
                   (then (call $queue (local.get $c) (i32.const 18200) (i32.const 40))
                     (call $queue (i32.const 5120) (i32.const 18200) (i32.const 40)))))))
           (else

@@ -103,7 +103,15 @@ miricl
 Try =(+ 20 22)=. You should see =42=. ASDF and Quicklisp are already
 loaded. The REPL reads and writes host files relative to the working
 directory. Use =miricl --directory PATH= to treat another directory as
-the Lisp root. Enter =:quit= to exit.
+the Lisp root.
+
+Enter =(miricl:quit)= or =(miricl:exit)= to end the session. Both
+accept an optional integer exit status from 0 to 255, defaulting to 0.
+For example, =(miricl:exit 23)= sets the launcher's exit status to 23.
+The keywords =:quit= and =:exit= evaluate to themselves.
+
+In the Clojure REPL, use =(miriclj/quit)= or =(miriclj/exit)= with
+the same optional status.
 
 Run =miricl --help= for all options. Set =NODE= to choose a Node.js
 executable. See [[file:editor.org::*Start miricl from Emacs][editor setup]] to start miricl from SLIME or SLY.
@@ -196,7 +204,7 @@ without editor servers and evaluate these forms.
 (uiop:dump-image "session.wasm")
 #+end_src
 
-Enter =:quit=, then run =miricl session.wasm= from the same directory.
+Enter =(miricl:quit)=, then run =miricl session.wasm= from the same directory.
 Evaluating =*saved-example*= returns =42=. A snapshot preserves the
 initialized Lisp state. A library bundle runs its initialization forms
 when you load it into an existing session.
@@ -215,7 +223,7 @@ directory without editor servers.
 (asdf:make "local-example")
 #+end_src
 
-Enter =:quit= and run the image from the shell.
+Enter =(miricl:quit)= and run the image from the shell.
 
 #+begin_src sh
 miricl example.wasm
@@ -340,7 +348,12 @@ in the browser.
 
 *** Bundle and ship the application
 
-With the page still connected, enter =:quit= to stop the bridge.
+With the page still connected, enter =(miricl:quit)= or
+=(miricl:exit)= to stop the bridge.
+The bridge exits successfully regardless of the requested status, and
+the page can keep using its Lisp image. Without a connected page, the
+bridge discards terminal input. Press =Ctrl+C= to stop it in that case.
+
 Save your changes to the source files, then run the Node.js launcher
 in the project directory. It builds from the files on disk.
 
@@ -777,6 +790,10 @@ leaves the others subscribed. The operation itself continues unless the
 application cancels it, for example with an =AbortController=. Save the
 image once the VM is idle and release retained JavaScript values first.
 
+If the code passed to =vm.evaluateAsync(source)= calls =miricl:quit=
+or =miricl:exit=, the result has =quit= set to =true= and =exitCode=
+set to the requested status. JavaScript can keep using the VM or close it.
+
 =vm.close()= stops the VM immediately, rejects pending evaluations
 and callback promises, and revokes callbacks handed to JavaScript.
 Suspended Lisp threads cannot run =unwind-protect= cleanup after
@@ -896,7 +913,9 @@ wasmtime run -W stack-switching=y -S p3=y -S http=y --dir .::. miricl-repl.wasm
 For ASDF and Quicklisp, place [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in that directory and
 evaluate =(load "miricl-asdf.wasm")=. For the development server, add
 =-S inherit-network=y= before the image and =--dev-server= after it.
-The standalone REPL has no JavaScript host.
+The standalone REPL has no JavaScript host. For both =miricl:quit= and
+=miricl:exit=, it reports success for status 0 and failure for any
+nonzero status.
 
 ** Legal
 

@@ -115,6 +115,10 @@
 (error 'type-error :datum nil :expected-type 'number)
 ;;; @unknown
 price
+;;; @optional-body
+(funcall #'(lambda (&optional (x price)) (declare (ignore x)) price) 1)
+;;; @roundtrip-body
+(funcall (eval (list 'function (function-lambda-expression #'(lambda (x) price)))) 1)
 ;;; @missing-fn
 (missing-price)
 ;;; @not-function
@@ -388,5 +392,22 @@ cl:dont-intern-me
     (compile nil '(lambda (invoice-qty) 42))))
 ;;; @hir
 (setf miricl-compiler:*compile-evaluations* :interpreted)
+;;; @exit-keywords
+:quit
+:exit
+(list ** * (eval :quit))
+;;; @exit-invalid
+(every (lambda (value)
+         (handler-case (funcall #'miricl:exit value)
+           (type-error () t)))
+       '(nil -1 256 #x10000000000000000 1.5))
+;;; @exit-cancel
+(catch :cancel (unwind-protect (miricl:quit 1) (throw :cancel :still-here)))
+;;; @exit-cleanup
+(catch 'miricl:quit
+  (unwind-protect (funcall #'miricl:exit (+ 20 3)) (write-line "clean")))
+(error "Continued after exit")
+;;; @exit-replace
+(unwind-protect (miricl:exit 1) (miricl:quit))
 ;;; @ok
 (+ 20 22)

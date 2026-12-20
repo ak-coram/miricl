@@ -5,5 +5,6 @@
     (format t "Running ~S with ~S~%" (uiop:argv0) args)
     (assert (probe-file "launcher-program.asd"))
     (cond ((equal (first args) "quit") (uiop:quit 23))
+          ((equal (first args) "direct") (miricl:exit 37))
           ((equal (first args) "fail") nil)
           (t t))))

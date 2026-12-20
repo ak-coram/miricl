@@ -22,6 +22,12 @@ miriclj
 
 Try =(+ 20 22)= at the prompt. You should see =42=.
 
+Enter =(miriclj/quit)= or =(miriclj/exit)= to exit successfully.
+Both accept an optional integer status from 0 to 255. For example,
+=(miriclj/exit 23)= exits a script or terminal session with status 23.
+Pending =finally= clauses run before exit. The keywords =:quit= and
+=:exit= evaluate to themselves.
+
 After an error the terminal prints a diagnostic and returns to the
 prompt. Use =(miriclj.repl/trace)= for the last failure or
 =(miriclj.repl/trace :all)= for the full trace. In the browser debugger,
@@ -51,6 +57,8 @@ The launcher prints the address on standard error. You can also evaluate
 Use =M-x cider-connect-clj= to connect to =127.0.0.1= on the selected port.
 To stop the server while keeping the prompt, evaluate
 =(nrepl.server/stop-server editor)= in the =user= namespace.
+Ctrl+D ends terminal input and leaves a running server available.
+Use =(miriclj/quit)= at the prompt to close both.
 
 To save the current definitions and data, start =miriclj= without an
 editor server and evaluate =(miriclj/save-image "session.wasm.gz")=.
@@ -94,6 +102,12 @@ label to =Hello, world!=.
 =clj('user/greet')= looks up =greet= in the default =user= namespace.
 The button passes it a name and displays the returned string. Keep the
 instance open while the page uses Clojure callbacks.
+
+When Clojure calls =miriclj/quit= or =miriclj/exit=, =evaluateClojure=
+returns a result with =quit= set to =true= and the requested =exitCode=.
+The embedding application can keep using the instance or close it with
+=app.close()=.
+The browser worksheet ends the session. Choose *Restart* to start fresh.
 
 * Develop your own browser app
 
@@ -756,4 +770,5 @@ wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm
 
 For the browser development example, add =-S inherit-network=y= and
 ~--dir .::.~ before the image and =--dev-server --repl-bridge --editor-port 7888=
-after it. The standalone REPL has no JavaScript host.
+after it. The standalone REPL has no JavaScript host. The WASI command
+reports success for status zero and failure for any other status.

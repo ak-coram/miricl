@@ -356,6 +356,16 @@ try {
     }
     assert.equal(await submit(source.replace('{:bulb 2}', '{:bulb 2 :cable 4}')), '32');
   }
+  const quit = await readForms('../quit.clj');
+  await setSource(quit.finish);
+  await click('evaluate');
+  await until('document.querySelector("#history li:last-child .notice") !== null');
+  assert.equal(await js(byId('evaluate') + '.disabled'), true);
+  assert.match(await lastEntry('.notice'), /restart/iu);
+  assert.equal((await lastEntry('pre:not(.input)')).trim(), ':cleanup');
+  await click('restart');
+  await until('!document.querySelector("#evaluate").disabled');
+  assert.equal(await submit(quit.keyword), ':quit');
   if (server) for (const runtime of ['wasmtime', 'node']) {
     // Separate origins keep one worksheet's saved session out of the other.
     const http = testPorts.http + (runtime === 'node' ? 1 : 0);
@@ -398,6 +408,8 @@ try {
         }
         await editor.exercise({runtime: runtime + ' browser relay', host, plain: terminal, submit, reload});
       }
+      terminal.socket.write(quit.status + '\n');
+      await host.waitForExit();
     } catch (error) {
       if (host) console.error(runtime, host.output.slice(-1500), host.diagnostics.slice(-1500));
       if (terminal) console.error(terminal.output.slice(-1500));

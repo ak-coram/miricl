@@ -182,11 +182,11 @@ class DevRepl {
         input.lines = input.lines.slice(i + 1);
         if (line.length + input.source.length > 1048576) throw new Error('REPL input exceeds 1 MiB.');
         try {
+          let result;
           if (this.readLine) {
-            const result = await this.readLine(line.replace(/\r?\n$/u, ''), input.firstLine,
+            result = await this.readLine(line.replace(/\r?\n$/u, ''), input.firstLine,
               (...args) => this.schedule(input, args));
             input.firstLine = false;
-            if (input === this.input && result) this.send(result.output, socket);
           } else {
             if (!input.source && line.trim() === ',details') {
               this.send((input.trace || 'No previous error trace.') + '\nmiricl> ', socket);
@@ -195,11 +195,14 @@ class DevRepl {
             input.trace = '';
             if (!input.source) this.submission = (this.submission ?? 0) + 1;
             input.source += line;
-            const result = await this.schedule(input, [input.source,
+            result = await this.schedule(input, [input.source,
               {source: '<dev-' + this.submission + '>', revision: this.submission}]);
-            if (input !== this.input || !result) return;
-            this.send(result.output, socket);
-            if (result.quit) { this.close(4000); return; }
+          }
+          if (input !== this.input || this.closed || socket.readyState !== WebSocket.OPEN) return;
+          if (!result) continue;
+          this.send(result.output, socket);
+          if (result.quit) { this.close(4000); return; }
+          if (!this.readLine) {
             if (!result.incomplete) input.source = '';
             this.send(result.incomplete ? '...> ' : 'miricl> ', socket);
           }

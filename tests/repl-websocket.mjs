@@ -154,7 +154,7 @@ try {
   assert.deepEqual(await peer.read(reply.length), reply);
   assert.deepEqual(await mux.receive(), record(5, id, reply.length));
   const data = Buffer.alloc(16385, 255);
-  data.write(':quit\n,details\n');
+  data.write(':quit\n(miricl:quit)\n(miricl:exit)\n(miriclj/quit)\n(miriclj/exit)\n,details\n');
   peer.socket.end(data);
   let offset = 0;
   while (offset < 16384) {
@@ -172,7 +172,8 @@ try {
   assert.deepEqual(await mux.receive(), record(6, id));
   send(record(0, 0, Buffer.from('terminal reply\n')));
   await waitFor(() => [host, terminal].every(peer => peer.output.endsWith('terminal reply\n')), 'channel zero output');
-  for (const peer of [host, terminal]) assert.doesNotMatch(peer.output, /[\0-\x08\ufffd]|:quit|,details/u);
+  for (const peer of [host, terminal])
+    assert.doesNotMatch(peer.output, /[\0-\x08\ufffd]|(?:miriclj\/|:)(?:quit|exit)|,details/u);
   send(record(5, id, 16385)); // Excess credit on a live channel.
   await mux.closed(1002);
   console.log(runtime + ' raw and multiplexed WebSocket relay passed.');

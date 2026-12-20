@@ -49,7 +49,7 @@ export async function startHost(runtime, binary, mode, directory = '.', ports = 
   child.stderr.on('data', bytes => { diagnostics += bytes; });
   const host = {child, get output() { return output; }, get diagnostics() { return diagnostics; },
     async waitForExit() {
-      await waitFor(() => ended, `${runtime} exits after :quit`);
+      await waitFor(() => ended, `${runtime} host exits`);
       const result = await exited;
       assert.equal(result.code, 0, diagnostics);
       assert.equal(result.signal, null);

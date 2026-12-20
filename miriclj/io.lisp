@@ -300,6 +300,16 @@
 (install-var "miriclj.internal" "error-output" :error-output)
 (install-var "miriclj.internal" "close-resource" #'close-resource)
 
+#+miricl
+(let ((finish (lambda (&optional (status 0) &rest extra)
+                (when extra (raise-clj :arity "Expected at most one exit status"))
+                (let ((code (integer-magnitude status)))
+                  (unless (and (integerp code) (<= 0 code 255))
+                    (raise-clj :argument "Expected an integer status from 0 to 255"))
+                  (miricl:quit code)))))
+  (install-var "miriclj" "quit" finish)
+  (install-var "miriclj" "exit" finish))
+
 ;; LOAD uses the same guest filesystem, portable FASL validation and
 ;; initialization order as Common Lisp. Resolve new Vars on subsequent forms.
 (install-var "miriclj" "load-library"

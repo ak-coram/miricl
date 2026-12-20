@@ -544,3 +544,6 @@
 (setf *runtime-symbols* (append *runtime-symbols* '(*inspected*)))
 (pushnew '*cl-pprint-expand-js* *extension-symbols*)
 (setf *runtime-symbols* (append *runtime-symbols* '(*cl-pprint-expand-js*)))
+(setf *extension-symbols* (append *extension-symbols* '(exit quit))
+      *runtime-symbols* (append *runtime-symbols* '(exit quit))
+      *runtime-functions* (append *runtime-functions* '(exit quit)))

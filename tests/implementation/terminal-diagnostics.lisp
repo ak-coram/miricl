@@ -2,4 +2,4 @@
 (progn (dotimes (i 48) (warn "check order ~D" i)) (failed-order))
 abort
 (+ 39 3)
-:quit
+(miricl:quit)

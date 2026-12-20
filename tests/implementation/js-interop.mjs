@@ -364,7 +364,7 @@ async function nodeCases() {
   const debug = await fs.readFile(new URL('../fixtures/js-debugger.lisp', import.meta.url), 'utf8');
   const terminal = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)), image],
     {encoding: 'utf8', timeout: 60000,
-     input: [debug, 'l', 'obj', '(inspect obj)', '0', 'u', 'q', '(js:pprint obj)', '(js:valuep obj)', 'continue', ':quit', ''].join('\n')});
+     input: [debug, 'l', 'obj', '(inspect obj)', '0', 'u', 'q', '(js:pprint obj)', '(js:valuep obj)', 'continue', '(miricl:quit)', ''].join('\n')});
   if (terminal.error) throw terminal.error;
   assert.equal(terminal.status, 0, terminal.stderr);
   const [before, after] = terminal.stdout.split(/\n?JS Object\n/u);
@@ -405,7 +405,7 @@ async function nodeCases() {
     const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',
       ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', option],
       {input: '(js-ffi:can-await-p)\n(handler-case (js:await js:+null+) (js:javascript-unavailable () :unavailable))\n' +
-         "(inspect '(:platform :train))\n1\nmiricl:*inspected*\nu\ne\n(+ 20 22)\n:quit\n",
+         "(inspect '(:platform :train))\n1\nmiricl:*inspected*\nu\ne\n(+ 20 22)\n(miricl:quit)\n",
        encoding: 'utf8', timeout: 30000});
     if (result.error) throw result.error;
     assert.equal(result.status, 0, result.stderr);

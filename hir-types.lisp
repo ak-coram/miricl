@@ -1982,14 +1982,16 @@ be discarded after mutation. The public inference boundary accepts no maps."
   ;; Many initialization units contain no operations using inferred types.
   (when (and rootsp (null roots))
     (return-from infer-hir-types-checked (make-hash-table :test 'eq)))
-  (let* ((facts (make-hash-table :test 'eq)) (sources (make-hash-table :test 'eq))
-        (users (make-hash-table :test 'eq)) (calls (make-hash-table :test 'eq))
-        (references (make-hash-table :test 'eq)) (candidates (make-hash-table :test 'eq))
+  (let* ((facts (make-hash-table :test 'eq)) (required (make-hash-table :test 'eq))
+        (nodes (make-hash-table :test 'eq)) (work nil)
+        (functions (hir-unit-functions unit))
+        ;; Skip the escape audit only when all functions are known to be
+        ;; open. Duplicate exports make a length comparison insufficient.
+        (references (unless (or (eq functions entries)
+                                (and (null (rest functions)) (eq (first functions) (first entries))))
+                      (make-hash-table :test 'eq)))
         (escaped (make-hash-table :test 'eq)) (sites (make-hash-table :test 'eq))
-        (opaque (make-hash-table :test 'eq)) (queued (make-hash-table :test 'eq))
-        (required (make-hash-table :test 'eq)) (growth (make-hash-table :test 'eq)) (work nil)
-        (intrinsics (make-hash-table :test 'eq)) (byte-field-fuel (list 65536))
-        (byte-field-indexes nil)
+        (byte-field-fuel (list 65536)) (byte-field-indexes nil)
         (barriers (or barrier-facts (hir-optimization-barriers unit)))
         (*hir-standard-operations* (or operation-facts (hir-standard-operations unit barriers)))
         ;; Internal callers may reuse structural premises while retaining
@@ -2002,88 +2004,110 @@ be discarded after mutation. The public inference boundary accepts no maps."
         (integer-cells (hir-bounded-integer-cells unit
                          (when (and literal-lengths (plusp (hash-table-count literal-lengths)))
                            (hir-literal-counter-cells unit literal-lengths))))
-        (callees (or callee-facts (hir-result-callees unit barriers))))
-    (declare (type hash-table facts sources users calls references candidates escaped
-                   sites opaque queued required growth guards)
-             (type list work))
-    (labels ((edge (source destination &optional (flow t))
+        (callees (or callee-facts (hir-result-callees unit barriers)))
+        ;; Without primary-flow facts the fallback follows only local
+        ;; COPY, PRIMARY and VALUES producers to an actual CLOSURE. Check
+        ;; every block, including unreachable ones, before skipping an owner.
+        (audit (cond ((null references) nil)
+                     ((or certificates (plusp (hash-table-count callees))) functions)
+                     (t (loop for function in functions
+                              when (loop for block in (hir-function-blocks function)
+                                         thereis (loop for instruction in (hir-block-instructions block)
+                                                       thereis (eq (hir-instruction-opcode instruction) :closure)))
+                              collect function)))))
+    (declare (type hash-table facts required nodes escaped sites guards)
+             (type list functions work))
+    ;; Allocate one private record per participating value or function.
+    ;; 0 holds the HIR key, 1 the HIR inputs to join, 2 the records to notify.
+    ;; 3 is NIL until discovery, :QUEUED on the worklist and T while idle.
+    ;; 4 selects a transfer (:OPAQUE, :CALLEE, a standard name or a literal
+    ;; byte-field interval), with NIL for ordinary opcode handling.
+    ;; 5 counts interval growth at joins for widening.
+    (labels ((node (value)
+               (or (gethash value nodes)
+                   (setf (gethash value nodes) (vector value nil nil nil nil 0))))
+             (edge (source destination)
                (when (and source destination)
-                 (when flow (push source (gethash destination sources)))
-                 (push destination (gethash source users))))
-             (enqueue (value)
-               (when (and (or (not rootsp) (gethash value required)) (not (gethash value queued)))
-                 (setf (gethash value queued) t) (push value work)))
-             (joined (value)
+                 (let ((from (node source)) (to (node destination)))
+                   (declare (type simple-vector from to))
+                   (push source (svref to 1))
+                   (push to (svref from 2)))))
+             (schedule (record)
+               (declare (type simple-vector record))
+               (setf (svref record 3) :queued) (push record work))
+             (joined (value sources)
                (let ((type nil))
                  (if boundary-facts
                      (let ((owner (if (%hir-function-p value) value (hir-value-owner value))))
-                       (dolist (input (gethash value sources) type)
+                       (dolist (input sources type)
                          (setq type (hir-type-join type
                            (gethash input
                              (if (eq owner (if (%hir-function-p input) input (hir-value-owner input)))
                                  facts boundary-facts))))))
-                     (dolist (input (gethash value sources) type)
-                       (setq type (hir-type-join type (gethash input facts))))))))
-      ;; Parameter facts require a closed set of callers. A function passed as
-      ;; a value to application code, returned, or stored in a cell must keep
-      ;; its ordinary unrestricted entry parameters.
-      ;; Code provenance alone is not a closed-use certificate: storing a
-      ;; closure in a cell remains conservative even with LOCAL metadata.
-      (dolist (function (hir-unit-functions unit))
+                     (when sources
+                       (setq type (gethash (first sources) facts))
+                       (dolist (input (rest sources) type)
+                         (setq type (hir-type-join type (gethash input facts)))))))))
+      (declare (inline node schedule))
+      ;; Parameter facts require a closed set of callers. Passing a function
+      ;; to application code, returning it or storing it in a cell opens its
+      ;; parameters to outside callers, even with LOCAL metadata.
+      (dolist (function audit)
         (dolist (value (hir-function-values function))
           (let ((target (hir-result-callee value callees)))
-            (when target (setf (gethash value references) target (gethash target candidates) t)))))
+            (when target (setf (gethash value references) target)))))
       ;; Exempt these exact initializer operands from the ordinary escape
       ;; rule. A used write result or a read other than as the known callee
       ;; still opens ingress before any argument dependencies are built.
-      (let ((snapshots (and certificates (make-hash-table :test 'eq))))
-        (when certificates
-          (maphash (lambda (initializer target-and-reads)
-                     (dolist (read (cdr target-and-reads))
-                       (setf (gethash read snapshots) (car target-and-reads)))
-                     (when (eq (hir-instruction-opcode initializer) :cell-write)
-                       (setf (gethash (hir-instruction-output initializer) snapshots) (car target-and-reads))))
-                   certificates))
-        (dolist (function (hir-unit-functions unit))
-          (dolist (block (hir-function-blocks function))
-            (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-              (let* ((inputs (hir-instruction-inputs instruction))
-                     (opcode (hir-instruction-opcode instruction))
-                     (initializer (and certificates (gethash instruction certificates))))
-                (when (eq opcode :call)
-                  (let ((target (gethash (second inputs) references)))
-                    (when target (push inputs (gethash target sites)))))
-                (loop for input in inputs for index from 0 do
-                  (let* ((target (gethash input references))
-                         (snapshot (and snapshots (gethash input snapshots)))
-                         (callee (and (eq opcode :call) (= index 1))))
-                    (when (and snapshot
-                               (not (and callee (eq target snapshot)
-                                         (eq :cell-read (hir-instruction-opcode (hir-value-producer input))))))
-                      (setf (gethash snapshot escaped) t))
-                    (when (and target
-                               (not callee)
-                               (not (and initializer (eq target (car initializer))
-                                         (= index (if (eq opcode :cell-new) 0 1))))
-                               (not (and (eq opcode :copy)
-                                         (eq target (gethash (hir-instruction-output instruction) references)))))
-                      (setf (gethash target escaped) t)))))))))
+      (when (and references (plusp (hash-table-count references)))
+        (let ((snapshots (and certificates (make-hash-table :test 'eq))))
+          (when certificates
+            (maphash (lambda (initializer target-and-reads)
+                       (dolist (read (cdr target-and-reads))
+                         (setf (gethash read snapshots) (car target-and-reads)))
+                       (when (eq (hir-instruction-opcode initializer) :cell-write)
+                         (setf (gethash (hir-instruction-output initializer) snapshots) (car target-and-reads))))
+                     certificates))
+          (dolist (function audit)
+            (dolist (block (hir-function-blocks function))
+              (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+                (let* ((inputs (hir-instruction-inputs instruction))
+                       (opcode (hir-instruction-opcode instruction))
+                       (initializer (and certificates (gethash instruction certificates))))
+                  (when (eq opcode :call)
+                    (let ((target (gethash (second inputs) references)))
+                      (when target (push inputs (gethash target sites)))))
+                  (loop for input in inputs for index from 0 do
+                    (let* ((target (gethash input references))
+                           (snapshot (and snapshots (gethash input snapshots)))
+                           (callee (and (eq opcode :call) (= index 1))))
+                      (when (and snapshot
+                                 (not (and callee (eq target snapshot)
+                                           (eq :cell-read (hir-instruction-opcode (hir-value-producer input))))))
+                        (setf (gethash snapshot escaped) t))
+                      (when (and target
+                                 (not callee)
+                                 (not (and initializer (eq target (car initializer))
+                                           (= index (if (eq opcode :cell-new) 0 1))))
+                                 (not (and (eq opcode :copy)
+                                           (eq target (gethash (hir-instruction-output instruction) references)))))
+                        (setf (gethash target escaped) t))))))))))
       ;; Explicit Wasm exports admit callers outside this unit, even when a
       ;; function's only HIR references appear to be private direct calls.
       (dolist (entry entries) (setf (gethash entry escaped) t))
-      (dolist (function (hir-unit-functions unit))
+      (dolist (function functions)
         (let ((parameters (hir-function-parameters function)) (callers (gethash function sites)))
-          (unless (and (gethash function candidates) (not (gethash function escaped)) callers
+          ;; Every site came from a resolved reference to this function.
+          (unless (and callers (not (gethash function escaped))
                     (every (lambda (name) (and (symbolp name) (not (member name lambda-list-keywords)))) parameters)
                     (every (lambda (inputs) (= (length (cddr inputs)) (length parameters))) callers))
             (setf (gethash function escaped) t))))
-      ;; Build dependencies once. A worklist revisits only users whose inputs
-      ;; change; long acyclic expression chains do not need repeated sweeps.
-      (dolist (function (hir-unit-functions unit))
-        (enqueue function)
+      ;; Validation established unique functions and values. Seed each
+      ;; once for a whole-unit query. Rooted queries wait for the full graph.
+      (dolist (function functions)
+        (unless rootsp (schedule (node function)))
         (dolist (value (hir-function-values function))
-          (enqueue value)
-          (when (>= (hir-function-debug-level function) 2) (setf (gethash value opaque) t))
+          (unless rootsp (schedule (node value)))
           (let ((producer (hir-value-producer value)))
             (when (%hir-instruction-p producer)
               (let ((inputs (hir-instruction-inputs producer)))
@@ -2100,24 +2124,29 @@ be discarded after mutation. The public inference boundary accepts no maps."
                        (edge (nth index (hir-instruction-inputs origin)) value))))
                   (:cell-new
                    (let ((binding (first (hir-instruction-attributes producer))))
-                     (if (hir-binding-captured-p binding) (setf (gethash value opaque) t)
+                     (if (hir-binding-captured-p binding) (setf (svref (the simple-vector (node value)) 4) :opaque)
                          (edge (first inputs) value))))
                   (:cell-read (edge (hir-type-cell (first inputs)) value))
                   (:cell-write
                    (edge (second inputs) value)
                    (edge (second inputs) (hir-type-cell (first inputs))))
                   (:call
-                   (let ((target (hir-result-callee (second inputs) callees)))
-                     (if target (progn (setf (gethash value calls) target) (edge target value))
+                   ;; Even open functions can have known return dependencies.
+                   (let ((target (if references (gethash (second inputs) references)
+                                     (hir-result-callee (second inputs) callees))))
+                     (if target (progn (setf (svref (the simple-vector (node value)) 4) :callee) (edge target value))
                          (let ((primitive (hir-inline-primitive producer)))
                            (when primitive
-                             (setf (gethash value intrinsics)
+                             (setf (svref (the simple-vector (node value)) 4)
                                (or (and (eq primitive 'ldb) (plusp (car byte-field-fuel))
                                         (hir-literal-byte-field-type producer function barriers byte-field-fuel nil
                                           (or byte-field-indexes
                                               (setq byte-field-indexes (make-hash-table :test 'eq)))))
                                    primitive))
-                             (dolist (input (cddr inputs)) (edge input value))))))))))))
+                             (dolist (input (cddr inputs)) (edge input value)))))))))))
+          ;; Debug opacity takes precedence even for a resolved call.
+          (when (>= (hir-function-debug-level function) 2)
+            (setf (svref (the simple-vector (node value)) 4) :opaque)))
         (dolist (block (hir-function-blocks function))
           (let* ((terminator (hir-block-terminator block)) (inputs (hir-instruction-inputs terminator))
                  (opcode (hir-instruction-opcode terminator))
@@ -2133,62 +2162,69 @@ be discarded after mutation. The public inference boundary accepts no maps."
                (when (and target (hir-block-parameters target))
                  (edge (if (eq opcode :jump) (first inputs) (third inputs))
                        (first (hir-block-parameters target)))))))))
+      ;; Guard premises schedule revisits but never contribute to a join.
       (maphash (lambda (value premises)
-                (dolist (premise premises)
-                  (edge (car premise) value nil)
-                  (when (and (consp (cdr premise)) (eq (cadr premise) :integer-comparison))
-                    (edge (fourth premise) value nil)))) guards)
+                 (let ((record (node value)))
+                   (dolist (premise premises)
+                     (push record (svref (the simple-vector (node (car premise))) 2))
+                     (when (and (consp (cdr premise)) (eq (cadr premise) :integer-comparison))
+                       (push record (svref (the simple-vector (node (fourth premise))) 2))))))
+               guards)
       (when rootsp
-        (let ((pending roots) (needed nil))
+        (let ((pending roots))
           (loop while pending do
-            (let ((value (pop pending)))
-              (unless (gethash value required)
-                (setf (gethash value required) t) (push value needed)
-                (dolist (source (gethash value sources)) (push source pending))
+            (let* ((value (pop pending)) (record (node value)))
+              (declare (type simple-vector record))
+              (unless (svref record 3)
+                (setf (gethash value required) t)
+                (schedule record)
+                (dolist (source (svref record 1)) (push source pending))
                 (dolist (premise (gethash value guards))
                   (push (car premise) pending)
                   (when (and (consp (cdr premise)) (eq (cadr premise) :integer-comparison))
                     (push (fourth premise) pending))))))
-          (dolist (value needed) (enqueue value))))
+          ;; Widening depends on processing in first-discovery order.
+          (setq work (nreverse work))))
       (loop while work do
-        (let* ((value (pop work)) (previous (gethash value facts))
+        (let* ((record (the simple-vector (pop work)))
+               (value (svref record 0)) (sources (svref record 1)) (transfer (svref record 4))
+               (previous (gethash value facts))
                (function (%hir-function-p value))
                (producer (unless function (hir-value-producer value)))
                (derived
-                 (cond ((gethash value opaque) t)
-                       ((or function (%hir-block-p producer)) (joined value))
+                 (cond ((eq transfer :opaque) t)
+                       ((or function (%hir-block-p producer)) (joined value sources))
                        ((not (%hir-instruction-p producer)) t)
                        (t
                         (let ((inputs (hir-instruction-inputs producer)))
                           (case (hir-instruction-opcode producer)
                             (:constant (hir-constant-type (first (hir-instruction-attributes producer))))
-                            (:argument (if (gethash (hir-value-owner value) escaped) t (joined value)))
-                            (:values (if inputs (joined value) 'null))
-                            (:cell-new (hir-type-restrict (joined value)
+                            (:argument (if (gethash (hir-value-owner value) escaped) t (joined value sources)))
+                            (:values (if inputs (joined value sources) 'null))
+                            (:cell-new (hir-type-restrict (joined value sources)
                                          (or (and integer-cells (gethash value integer-cells))
                                              (and literal-cells (gethash value literal-cells)) t)))
-                            ((:primary :copy :cell-read :cell-write) (joined value))
+                            ((:primary :copy :cell-read :cell-write) (joined value sources))
                             (:value-ref
                              (let* ((group (first inputs)) (origin (hir-value-producer group))
                                     (index (first (hir-instruction-attributes producer))))
                                (if (and (%hir-instruction-p origin) (eq (hir-instruction-opcode origin) :values))
-                                   (if (gethash value sources) (joined value) 'null)
+                                   (if sources (joined value sources) 'null)
                                    (if proven-only t (hir-value-type-at (hir-value-type group) index)))))
                             (:closure 'function)
                             (:call
-                             (let ((intrinsic (gethash value intrinsics)))
-                               (cond ((gethash value calls) (joined value))
-                                     ((and (consp intrinsic) (eq (car intrinsic) 'integer)) intrinsic)
-                                     (intrinsic
-                                      (hir-inline-result-type intrinsic
-                                        (mapcar (lambda (input) (gethash input facts)) (cddr inputs)) (cddr inputs)))
-                                     (t (if proven-only t
-                                            (hir-value-type-at (hir-function-result-type (hir-value-type (second inputs))) 0))))))
+                             (cond ((eq transfer :callee) (joined value sources))
+                                   ((and (consp transfer) (eq (car transfer) 'integer)) transfer)
+                                   (transfer
+                                    (hir-inline-result-type transfer
+                                      (mapcar (lambda (input) (gethash input facts)) (cddr inputs)) (cddr inputs)))
+                                   (t (if proven-only t
+                                          (hir-value-type-at (hir-function-result-type (hir-value-type (second inputs))) 0)))))
                             (otherwise t))))))
                ;; Guard elimination needs facts established by executable
                ;; producers and closed data flow, not unchecked declarations
                ;; or FTYPE promises about outside callers and callees.
-               (refined (if (or function proven-only) derived
+               (refined (if (or function proven-only (eq (hir-value-type value) t)) derived
                             (hir-type-restrict derived (hir-value-type value))))
                (next
                  (progn
@@ -2214,13 +2250,14 @@ be discarded after mutation. The public inference boundary accepts no maps."
                               (hir-integer-branch-type (gethash (car premise) facts t)
                                 (cadr premise) (cddr premise)))
                             (t (cdr premise))))))))
-                   (hir-type-join previous refined))))
-          (remhash value queued)
+                   (if previous (hir-type-join previous refined) refined))))
+          ;; Become eligible before notifying users, including self-edges.
+          (setf (svref record 3) t)
           (unless (hir-type-equal-p previous next)
             ;; Widen where alternative execution paths join. The operands of
             ;; a primitive are simultaneous inputs to its transfer, so its
             ;; result keeps the bounds calculated from the widened inputs.
-            (when (and previous (cdr (gethash value sources))
+            (when (and previous (cdr sources)
                        (or function (%hir-block-p producer)
                            (and (%hir-instruction-p producer)
                                 (member (hir-instruction-opcode producer) '(:argument :cell-new)))))
@@ -2230,8 +2267,8 @@ be discarded after mutation. The public inference boundary accepts no maps."
                              (or function proven-only (and old-low old-high low high))
                              (or (and old-low (or (null low) (< low old-low)))
                                  (and old-high (or (null high) (> high old-high)))))
-                    (let ((count (1+ (gethash value growth 0))))
-                      (setf (gethash value growth) count)
+                    (let ((count (1+ (svref record 5))))
+                      (setf (svref record 5) count)
                       (when (>= count 4)
                         (compiler-statistic :proof/interval-widening)
                         (setq next
@@ -2247,5 +2284,6 @@ be discarded after mutation. The public inference boundary accepts no maps."
               (setq next (hir-type-restrict next (gethash value integer-cells))))
             (unless (hir-type-equal-p previous next)
               (setf (gethash value facts) next)
-              (dolist (user (gethash value users)) (enqueue user))))))
+              (dolist (user (svref record 2))
+                (when (eq (svref (the simple-vector user) 3) t) (schedule user)))))))
       (values facts guards escaped required))))
