@@ -8,6 +8,7 @@ import {readForms} from './nrepl/wire.mjs';
 const image = process.argv[2] ?? fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
 const example = name => readFileSync(new URL('../examples/' + name, import.meta.url), 'utf8');
 const modules = await readForms('../js-modules.clj');
+const pprint = await readForms('../pprint.clj');
 const input = [
   example('ledger.clj'), example('interval.clj'),
   '(def visits 0)',
@@ -29,6 +30,7 @@ const input = [
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
   modules.wasi, modules['wasi-await'], modules['wasi-pp'],
+  pprint.previous, pprint.pp, pprint.wrap, pprint.lazy,
   '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(inc',
@@ -71,6 +73,9 @@ assert.match(output, /user=> :caught-unavailable-js/u);
 assert.match(output, /user=> :no-javascript-modules/u);
 assert.match(output, /user=> :no-js-await/u);
 assert.match(output, /user=> :no-js-printer/u);
+assert.match(output, /user=> \[:last \{:active true\}\]\r?\nuser=> \[:last \{:active true\}\]\r?\nnil/u);
+assert.match(output, /:alpha \[10\s+20\s+30\]/u);
+assert.match(output, /:lazy-passed/u);
 assert.match(output, /user=> \[:resumed 42\]/u);
 assert.match(output, /\{:cash 17 :rail 4\}/u);
 assert.equal(output.match(/error \[incomplete\]/giu)?.length, 1, output);

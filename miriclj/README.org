@@ -202,6 +202,72 @@ replays the initializers when loaded onto a matching miriclj image.
 MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
 is currently unsupported.
 
+* Pretty-print data
+
+Use =pprint= to print a value and =(pp)= at the REPL to print the
+previous result. The zero-argument macro expands to =(pprint *1)=.
+The terminal, worksheet and nREPL keep the last three successful
+results in =*1=, =*2= and =*3=. Each nREPL session has its own history.
+These are live values. Before saving an image, evaluate =nil nil nil=
+to drop any JavaScript references held only by the REPL history.
+
+#+begin_src clojure
+{:name "Ada" :scores [10 20 30]}
+(pp)
+(pprint {:name "Ada" :scores [10 20 30]} :right-margin 20)
+;; {:name "Ada"
+;;  :scores [10 20 30]}
+(pprint (range) :length 3)
+;; (0 1 2 ...)
+(clojure.pprint/write [1 [2 3]] :level 1 :stream nil)
+;; => "[1 #]"
+#+end_src
+
+=pprint= accepts an optional writer, defaults to =*out*= and ends
+with a newline. =clojure.pprint/write= omits the newline. Both return
+=nil= when printing to a writer. Pass =:stream nil= to get a string
+without a trailing newline. The names =clojure.pprint/pprint= and
+=clojure.pprint/pp= are also available.
+
+Pass options as keyword/value pairs or one map. The preferred
+=:right-margin= (also =:width=) defaults to 80. The printer shows
+up to =:length= entries per collection (default 50) and opens up to
+=:level= levels (default 8, maximum explicit value 64). By default
+it visits at most 4096 Clojure values per call. A =#= marks a depth
+limit and =...= marks a truncated collection.
+
+JavaScript references normally print as short summaries. Use =:js true=
+to expand them with =js-pprint= wherever they occur in the data. The
+JavaScript printer shares the line width and any explicit =:length=
+and uses the remaining explicit =:level=. Otherwise its own defaults
+apply to each JavaScript graph.
+
+#+begin_src clojure
+(pprint {:items #js [2 3]} :js true)
+;; {:items #js [2 3]}
+#+end_src
+
+The printer walks lazy sequences once, realizing values as needed.
+It stops at the limit without forcing a pending tail to check whether
+it is empty. Chunked sequences can realize a whole chunk at once.
+Pass =:realize false= to show the cached prefix and mark a pending
+tail with =#<lazy>=.
+
+#+begin_src clojure
+(let [xs (map inc '(1 2 3))]
+  (pprint xs :realize false)  ; (#<lazy>)
+  (pprint xs :length 1)       ; (2 ...)
+  (pprint xs :realize false)  ; (2 #<lazy>)
+  (pprint xs :full true))     ; (2 3 4)
+#+end_src
+
+=:full true= removes the default length, depth and total value limits
+and passes =:full true= to =js-pprint= for each JavaScript reference.
+Realization stays on by default. Explicit =:length=, =:level=, =:realize=
+and =:js= options still apply in either order. For example, use
+=:full true :js false= to keep JavaScript summaries. For an infinite
+lazy sequence, keep a finite =:length= or use =:realize false=.
+
 * Built-in type names
 
 Miriclj prints built-in language types with =clojure.lang= names.
@@ -470,20 +536,20 @@ JavaScript reference. They leave converted values such as strings,
 (def platter #js {:cheeses #js ["Saras del Fen" "Çuç di Mont"]})
 [platter (.-cheeses platter) (js/Uint8Array. 4096) js/Math.sqrt]
 ;; => [#object[js/Object] #object[js/Array 2] #object[js/Uint8Array 4096] #object[js/Function]]
-(js-pp platter)
+(js-pprint platter)
 ;; #js {"cheeses" #js ["Saras del Fen" "Çuç di Mont"]}
 ;; => nil
-(js-pretty-print (.-cheeses platter) :start 1)
+(js-pprint (.-cheeses platter) :start 1)
 ;; #js [... "Çuç di Mont"]
 #+end_src
 
-=js-pp= and =js-pretty-print= write to =*out*= and return =nil=.
+=js-pprint= writes to =*out*= or an optional writer and returns =nil=.
 Pass keyword/value pairs or a single options map. Use =with-out-str=
 to capture the output.
 
 #+begin_src clojure
-(js-pp platter :full true :level 2)
-(with-out-str (js-pp platter {:width 40 :length 8}))
+(js-pprint platter :full true :level 2)
+(with-out-str (js-pprint platter {:width 40 :length 8}))
 #+end_src
 
 | Option           | Default | Meaning                                         |
@@ -509,7 +575,7 @@ By default the printer visits enumerable own properties and shows
 accessors without calling them. Node skips detected proxies. Browser
 reflection can run proxy traps. Use the [[file:../editor.org][CIDER inspector]] to follow
 individual children or refresh a page after a change. In a stopped
-debugger frame, evaluate =(js-pp obj)= to see a local's contents.
+debugger frame, evaluate =(js-pprint obj)= to see a local's contents.
 
 ** Clojure to JavaScript
 

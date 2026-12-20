@@ -84,9 +84,10 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     if (submit) assert.equal(await submit('@live-count'), '42');
     assert.match(await terminal('@live-count'), /42/u);
     if (plain) assert.match(await local('@live-count'), /42/u);
+    await terminal(':terminal-result');
     const waiting = first.send({op:'eval',session:legacy,code:'(read-line)'});
     await first.expect(waiting, r => r.status?.includes('need-input'));
-    assert.match(await terminal('[(str (ns-name *ns*)) *1]'), /\["user" nil\]/u);
+    assert.match(await terminal('[(str (ns-name *ns*)) *1]'), /\["user" :terminal-result\]/u);
     await first.request({op:'stdin',session:legacy,stdin:'editor input\n'});
     assert.ok((await first.complete(waiting)).some(r => r.value === '"editor input"'));
     await basic(editorPort);

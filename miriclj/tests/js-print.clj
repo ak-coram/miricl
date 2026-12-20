@@ -3,31 +3,40 @@
  (js/Error. "private-error") (.-graph js/miricljInteropTest)]
 
 ;; graph
-(js-pp (.-graph js/miricljInteropTest))
+(js-pprint (.-graph js/miricljInteropTest))
+
+;; nested-graph
+(pprint {:graph (.-graph js/miricljInteropTest)} :js true :width 32)
 
 ;; hidden
-(js-pretty-print (.-graph js/miricljInteropTest) {:full true :hidden true})
+(js-pprint (.-graph js/miricljInteropTest) {:full true :hidden true})
 
 ;; numbers
-(js-pp #js [nil js/undefined true false 42N -0.0 js/NaN js/Infinity])
+(js-pprint #js [nil js/undefined true false 42N -0.0 js/NaN js/Infinity])
 
 ;; cut
-(js-pp "A😀B" :string-length 2)
+(js-pprint "A😀B" :string-length 2)
 
 ;; short
-(js-pp (.-inventory js/miricljInteropTest))
+(js-pprint (.-inventory js/miricljInteropTest))
+
+;; expanded
+(pprint (.-inventory js/miricljInteropTest) :js true)
 
 ;; full
-(js-pp (.-inventory js/miricljInteropTest) :full true)
+(js-pprint (.-inventory js/miricljInteropTest) :full true)
+
+;; expanded-full
+(pprint (.-inventory js/miricljInteropTest) :full true)
 
 ;; entries
-(js-pp (.-inventory js/miricljInteropTest) :length 1 :full true)
+(js-pprint (.-inventory js/miricljInteropTest) :length 1 :full true)
 
 ;; depth
-(js-pp (.-inventory js/miricljInteropTest) :full true :level 1)
+(js-pprint (.-inventory js/miricljInteropTest) :full true :level 1)
 
 ;; width
-(js-pp #js ["first" "second" "third"] :width 12)
+(js-pprint #js ["first" "second" "third"] :width 12)
 
 ;; debug
 (defn ^:miriclj/debug inspect-js-local [obj]
@@ -38,7 +47,7 @@
 obj
 
 ;; details
-(js-pp obj)
+(js-pprint obj)
 
 ;; converted
 (.-message obj)

@@ -49,7 +49,6 @@
       (error "Invalid CIDER print length, level or right margin."))
     (unless (or limit level margin)
       (return-from cider-print (miriclj::write-clj-value value stream readably)))
-    (when margin (setf (output-column stream) 0))
     (labels ((separate (depth)
                (if (and margin (>= (output-column stream) (1- margin)))
                    (progn (terpri stream)

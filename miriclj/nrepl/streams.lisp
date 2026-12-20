@@ -66,9 +66,12 @@
      (key :initarg :key :reader stream-key)
      (buffer :initform (make-string-output-stream) :reader output-buffer)
      (used :initform 0 :accessor output-used)
-     (column :initform nil :accessor output-column)
+     (column :initform 0 :accessor output-column)
      (remaining :initarg :quota :initform nil :accessor output-remaining)
      (limit :initarg :limit :reader output-limit)))
+
+  (defmethod miricl-gray:stream-line-column ((stream reply-stream))
+    (output-column stream))
 
   (defmethod miricl-gray:stream-finish-output ((stream reply-stream))
     (miricl-threads:without-interrupts
@@ -94,7 +97,7 @@
           (unless (or (stream-request stream)
                       (eq (output-generation stream) (cdr (output-subscribers stream))))
             (get-output-stream-string (output-buffer stream))
-            (setf (output-used stream) 0
+            (setf (output-used stream) 0 (output-column stream) 0
                   (output-generation stream) (cdr (output-subscribers stream))))
           ;; Stop realization at the first whole scalar that doesn't fit.
           (when (and (output-remaining stream) (minusp (decf (output-remaining stream) size)))
@@ -103,9 +106,8 @@
             (miricl-gray:stream-finish-output stream))
           (write-char character (output-buffer stream))
           (incf (output-used stream) size)
-          (when (output-column stream)
-            (if (char= character #\Newline) (setf (output-column stream) 0)
-                (incf (output-column stream))))
+          (if (char= character #\Newline) (setf (output-column stream) 0)
+              (incf (output-column stream)))
           (when (and limit (or (>= (output-used stream) limit)
                                (and (not (stream-request stream)) (char= character #\Newline))))
             (miricl-gray:stream-finish-output stream)))))

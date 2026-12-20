@@ -23,6 +23,9 @@ export async function ciderInspect(port) {
       return replies.map(r => r.value).join('');
     };
     assert.equal(printed(await run('pretty', plain)), '[10 20 30 [40]]');
+    const output = replies => replies.map(r => r.out).join('');
+    assert.equal(output(await run('previous')), '[10 20 30 [40]]\n');
+    assert.match(output(await run('prefixed')), /^items \[10\n +20\]\n$/u);
     const wrapped = printed(await run('pretty', pretty));
     assert.match(wrapped, /\n/u);
     assert.equal(wrapped.replace(/\s+/gu, ' '), '[10 20 30 [40]]');

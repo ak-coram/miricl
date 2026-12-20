@@ -74,15 +74,17 @@
 
 (defun initial-bindings ()
   ;; Capture the caller's dynamic environment while starting the server.
-  ;; Copy values into new cells and never retain the launching terminal's I/O.
-  (let ((vars (append *session-vars*
+  ;; A new server starts with fresh history and its own I/O.
+  (let ((history (mapcar #'dynamic-var '("*1" "*2" "*3")))
+        (vars (append *session-vars*
                       (mapcar #'dynamic-var
                         '("*print-readably*" "*flush-on-newline*" "*math-context*"
-                          "*compiler-options*" "*assert*" "*1" "*2" "*3" "*e" "*ns*"))))
+                          "*compiler-options*" "*assert*" "*e" "*ns*"))))
         (local (mapcar #'dynamic-var '("*in*" "*out*" "*err*" "*file*"))))
     (loop for (var) in miriclj::*var-bindings*
-          unless (member var local) do (pushnew var vars))
-    (loop for var in vars collect (cons var (miriclj::var-value var)))))
+          unless (or (member var local) (member var history)) do (pushnew var vars))
+    (append (mapcar #'list history)
+            (loop for var in vars collect (cons var (miriclj::var-value var))))))
 
 (defun session-name (session)
   (miriclj::namespace-binding-name (cdr (assoc (dynamic-var "*ns*") (session-bindings session)))))

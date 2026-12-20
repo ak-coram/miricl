@@ -82,6 +82,7 @@
          (when step (miricl-debugger:set-breakpoint 'submission))
          (restart-case
              (publish-repl-value (eval-source (take-repl-input) :mode mode :file file :print-result t
+                                              :consume #'repl-evaluate
                                               :revision revision :start start :line line :column column))
            (abort () :report "Return to the Clojure REPL." nil)))
     (when step (miricl-debugger:remove-breakpoint 'submission))

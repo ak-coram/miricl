@@ -73,6 +73,8 @@
 (def ^:dynamic *clojure-version*
   {:major 0 :minor 0 :incremental 0 :qualifier miriclj.internal/build-revision})
 
+(defmacro pp [] `(pprint *1))
+
 (defmacro when [test & body]
   `(if ~test (do ~@body) nil))
 
@@ -984,6 +986,10 @@
 
 (defmacro defmethod [multi dispatch & fn-tail]
   `(miriclj.internal/add-method ~multi ~dispatch (fn ~@fn-tail)))
+
+(ns clojure.pprint)
+
+(defmacro pp [] `(pprint *1))
 
 (ns clojure.set)
 

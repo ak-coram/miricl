@@ -378,25 +378,26 @@
                  (ecase request
                    ((:reducer :count :chunked :chunk) nil)
                    (:first head)
-                   (:rest tail)
+                   ((:rest :peek-rest) tail)
                    (:next (seq-value tail))))))
 
-(defun sequence-node (first-function next-function &optional remaining)
+(defun sequence-node (first-function next-function &optional lazy)
   ;; FIRST may view a live array. Retain the successor once reached, including
   ;; the empty tail, so traversals sharing a seq also share its realization.
+  ;; PEEK-REST can walk stored entries but must stop before a generator.
   (let ((next nil))
     (%collection :seq
                  (lambda (request)
                    (ecase request
-                     ((:reducer :chunked :chunk) nil)
-                     (:count remaining)
+                     ((:reducer :count :chunked :chunk) nil)
                      (:first (funcall first-function))
-                     ((:rest :next)
+                     ((:rest :next :peek-rest)
                       ;; Keep the raw tail even if its SEQ-VALUE fails.
                       ;; Retry the conversion on every NEXT.
-                      (when next-function
-                        (setf next (funcall next-function) next-function nil))
-                      (if (eq request :next) (seq-value next) next)))))))
+                      (cond ((and lazy next-function (eq request :peek-rest)) :pending)
+                            (t (when next-function
+                                 (setf next (funcall next-function) next-function nil))
+                               (if (eq request :next) (seq-value next) next)))))))))
 
 ;; Range positions carry their actual integer value and a shared stride.
 ;; Vector positions carry an absolute index and a shared descriptor.
@@ -453,7 +454,7 @@
               (:first
                `(let ((,source (position-source ,state)) (,i (position-index ,state)))
                   (if (integerp ,source) ,i (indexed-item ,i ,source))))
-              ((:rest :next)
+              ((:rest :next :peek-rest)
                `(let ((,tail (position-tail ,state)))
                   (if (eq ,tail :pending) (indexed-tail ,state ,cursor) ,tail))))
            (funcall ,state ,request)))))
@@ -516,7 +517,7 @@
                                        for ,index = ,start then (+ ,index ,stride)
                                        do (advance-reduction ,acc (funcall ,step ,acc ,head))
                                        finally (return ,acc))))))
-                        ((:rest :next)
+                        ((:rest :next :peek-rest)
                          (when (eq ,tail :pending)
                            (setf ,tail ,successor))
                          ,tail)))))))
@@ -1310,7 +1311,7 @@
         (if remaining
             (counted-range-sequence start step remaining)
             (sequence-node (lambda () start)
-                           (lambda () (range-sequence (clj-add start step) end step)))))))
+                           (lambda () (range-sequence (clj-add start step) end step)) t)))))
 
 (defun object-array-from (value)
   (setf value (array-elements value))
@@ -1732,10 +1733,10 @@
                         (loop for i from index below (length items)
                               do (advance-reduction acc (funcall step acc (svref items i)))
                               finally (return (values acc more)))))
-                     ((:rest :next)
+                     ((:rest :next :peek-rest)
                       (if (< (1+ index) (length items))
                           (or tail (setf tail (sequence-chunk items (1+ index) more)))
-                          (if (eq request :rest) more (seq-value more)))))))))
+                          (if (eq request :next) (seq-value more) more))))))))
 
 (defun map-block (step source start count)
   ;; Fetch each element after the previous callback, even for a vector
@@ -1888,11 +1889,11 @@
 (defcore "key" (1 1) (v) (entry-part v 0))
 (defcore "val" (1 1) (v) (entry-part v 1))
 
-(defun map-projection (seq i)
+(defun map-projection (seq i lazy)
   (when seq
-    (sequence-position nil
-      (entry-part (seq-first seq) i)
-      (map-projection (seq-next seq) i))))
+    (sequence-node (lambda () (entry-part (seq-first seq) i))
+                   (lambda () (map-projection (seq-next seq) i lazy))
+                   lazy)))
 
 (defun array-map-projection (pairs index)
   ;; Preserve the uncounted, scalar cursor. An even INDEX selects keys
@@ -1905,7 +1906,8 @@
 (defun project-map (value part)
   (if (and (kindp value :map) (simple-vector-p (collection-storage value)))
       (array-map-projection (collection-storage value) part)
-      (map-projection (seq-value value) part)))
+      ;; KEYS and VALS also accept a lazy sequence of map entries.
+      (map-projection (seq-value value) part (not (map-value-p value)))))
 
 (defcore "keys" (1 1) (v) (project-map v 0))
 (defcore "vals" (1 1) (v) (project-map v 1))

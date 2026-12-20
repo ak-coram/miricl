@@ -157,6 +157,10 @@ try {
   await submit('(defn post-transfer [books _] (assoc books :audit :frozen))');
   assert.equal(await submit('(refund)'), '{:cash 0 :hotel 8 :audit :frozen}');
   assert.equal(await submit('(try (throw (ex-info "Caught" {:count 4})) (catch Exception e (get (ex-data e) :count)))'), '4');
+  const pprint = await readForms('../pprint.clj');
+  const previous = await submit(pprint.previous);
+  assert.equal(await submit(pprint.pp), 'nil');
+  assert.ok((await js("document.querySelector('#history li:last-child').textContent")).includes(previous));
   const promises = await readForms('../js-modules.clj');
   await submit(promises['async-definitions']);
   assert.equal(await submit(promises['promise-chain']), '[43 true]');
@@ -179,7 +183,10 @@ try {
   assert.equal(await submit(), 'true');
   const board = await js(`Array.from(document.querySelectorAll('#history li:last-child pre:not(.input)'),
     entry => entry.textContent).join('\\n')`);
-  assert.match(board, /#object\[js\/Object\].*Kőbánya-Kispest.*Cegléd.*Szolnok/su);
+  assert.match(board, /First destination\s+\("Cegléd" \.\.\.\)/u);
+  assert.match(board, /Cached view\s+\{:board #object\[js\/Object\]\s+:destinations \("Cegléd" #<lazy>\)\}/u);
+  assert.match(board, /Full view\s+\{:board #js \{.*Kőbánya-Kispest.*#(\d+)=#js .*Cegléd.*Szolnok.*"next" #\1#/su);
+  assert.match(board, /:destinations \("Cegléd" "Szolnok"\)/u);
   assert.match(board, /Later departures.*\.\.\..*Szolnok/su);
   assert.doesNotMatch(board.split('Later departures').at(-1), /Cegléd/u);
   await selectExample('chess');

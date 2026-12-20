@@ -50,11 +50,6 @@
     (unless load-p (setf (gethash "ns" message) miriclj::*current-namespace*))
     (print-response request message "value")))
 
-(defun shift-history (value)
-  (miriclj::set-bound-var (dynamic-var "*3") (miriclj::var-value (dynamic-var "*2")))
-  (miriclj::set-bound-var (dynamic-var "*2") (miriclj::var-value (dynamic-var "*1")))
-  (miriclj::set-bound-var (dynamic-var "*1") value))
-
 (defun evaluate-forms (request)
   (let ((load-p (equal (field request "op") "load-file")) (last nil) (seen nil)
         (inspect-p (query-flag (field request "inspect")))
@@ -70,7 +65,7 @@
                    (let ((value (if custom (miriclj::invoke-value-1 custom (miriclj::quoted-value form))
                                     (funcall evaluate))))
                      (record-namespace-source form)
-                     (shift-history value)
+                     (miriclj::shift-repl-history value)
                      (flush-output)
                      (if (or load-p inspect-p) (setf last value seen t)
                          (report-value request value nil))))

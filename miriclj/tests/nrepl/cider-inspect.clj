@@ -17,6 +17,10 @@ inspected-value
 (println "foreground")
 ;; pretty
 [10 20 30 [40]]
+;; previous
+(pp)
+;; prefixed
+(do (print "items ") (pprint [10 20] :width 10))
 ;; hook
 (defn inspect-print [value writer options]
   (binding [*out* writer] (print (:label options) value)))

@@ -306,6 +306,14 @@
 
 (defcore-forward "var-set" (2 2) set-bound-var)
 
+(defun shift-repl-history (value)
+  (let ((one (var-at-key 'miriclj.user::|clojure.core/*1|))
+        (two (var-at-key 'miriclj.user::|clojure.core/*2|))
+        (three (var-at-key 'miriclj.user::|clojure.core/*3|)))
+    (set-bound-var three (var-value two))
+    (set-bound-var two (var-value one))
+    (set-bound-var one value)))
+
 (defun binding-pairs (map)
   (unless (map-value-p map) (raise-clj :type "Expected a map of Vars to values"))
   (loop for cursor = (seq-value map) then (seq-next cursor) while cursor

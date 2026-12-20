@@ -413,7 +413,7 @@ costly
 (try (js-await 42) :unexpected-js-result (catch :default _ :no-js-await))
 
 ;; wasi-pp
-(try (js-pp 42) :unexpected-js-result (catch :default _ :no-js-printer))
+(try (js-pprint 42) :unexpected-js-result (catch :default _ :no-js-printer))
 
 ;; inspect
 [(miriclj/js-bundle-modules "/test.js.gz")

@@ -16,6 +16,34 @@ const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.
   : new URL('../../build/miriclj/site/', import.meta.url);
 const fixture = file => fs.readFile(new URL(file, import.meta.url));
 const jsPrint = await readForms('../js-print.clj');
+const pprint = await readForms('../pprint.clj');
+
+async function checkPprint(session, mode) {
+  const run = name => session.evaluate(pprint[name], {file: 'pprint.clj', mode});
+  const previous = await run('previous');
+  if (mode === 'native') await assert.rejects(run('bad-arity'), /pp/iu);
+  const last = await run('pp');
+  assert.equal(last.output, previous.value + '\n');
+  assert.equal(last.value, 'nil');
+  assert.equal((await run('qualified')).output, ':previous\n');
+  assert.equal((await run('history')).value, '[3 2 1]');
+  const wrapped = (await run('wrap')).output;
+  assert.match(wrapped, /\n +:/u);
+  assert.match(wrapped, /:alpha \[10\s+20\s+30\]/u);
+  assert.match(wrapped, /:beta \[40\s+50\s+60\]/u);
+  const record = (await run('record')).output;
+  assert.match(record, /^#\S*Parcel\{/u);
+  assert.match(record, /:tracking 42/u);
+  assert.match(record, /:status :shipped/u);
+  assert.equal((await run('simple')).value, 'true');
+  assert.equal((await run('traversal')).value, 'true');
+  assert.equal((await run('lazy')).value, ':lazy-passed');
+  assert.equal((await run('full')).value, ':full-passed');
+  assert.match((await run('controls')).value, /^\[true(?: true)*\]$/u);
+  assert.match((await run('infinite')).output, /^\(0 1 [\s\d]+\.\.\.\)\n$/u);
+  assert.equal((await run('invalid')).value, 'true');
+  assert.equal((await run('recovery')).output, ':ready\n');
+}
 
 async function checkJavaScript(session, mode) {
   const calls = [];
@@ -80,9 +108,12 @@ async function checkJavaScript(session, mode) {
     }
     const visible = await pretty('graph');
     assert.doesNotMatch(visible, /non-enumerable/u);
+    const nested = await pretty('nested-graph');
+    assert.match(nested, /^\{:graph #\d+=#js \{[\s\S]*\n +\S[\s\S]*\}\}\n$/u);
+    assert.doesNotMatch(nested, /non-enumerable/u);
     const hidden = await pretty('hidden');
     assert.match(hidden, /non-enumerable/u);
-    for (const text of [visible, hidden]) {
+    for (const text of [visible, nested, hidden]) {
       for (const token of ['#js/Map', '#js/Uint8Array', '#<getter>', '#<hole>', 'undefined', 'null', '\\uD800'])
         assert.ok(text.includes(token), text);
       assert.equal(text.match(/shared-leaf/gu)?.length, 1, text);
@@ -92,9 +123,11 @@ async function checkJavaScript(session, mode) {
     assert.match(await pretty('cut'), /#js.*"A" #<truncated, length 4>/u);
     assert.match(await pretty('width'), /"first"[\s\S]*\n[\s\S]*"third"/u);
     const short = await pretty('short');
+    assert.equal(await pretty('expanded'), short);
     assert.match(short, /#<truncated, length \d+>/u);
     assert.doesNotMatch(short, /string-end|depth-end|inventory-end/u);
     const full = await pretty('full');
+    assert.equal(await pretty('expanded-full'), full);
     assert.ok(full.includes(long));
     assert.match(full, /depth-end[\s\S]*inventory-end/u);
     assert.doesNotMatch(await pretty('entries'), /inventory-end/u);
@@ -364,6 +397,7 @@ async function checkPackaged(mode) {
     assert.match(line.output, /<stdin>:3:1/u);
     assert.match((await session.vm.terminal.readLine('(inc 41)')).output, /42\r?\n/u);
     assert.doesNotMatch(await run('(list + ++ +++)'), /terminal-history-marker/u);
+    await checkPprint(session, mode);
     await checkJavaScript(session, mode);
     await checkReduce(session, mode);
     const arithmetic = 'arithmetic.clj';

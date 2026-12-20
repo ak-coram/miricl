@@ -10,6 +10,19 @@
 (defvar *terminal-trace-reader* nil)
 (defvar *terminal-trace-writer* nil)
 
+;; Only interactive submissions advance the history. Bind the actual
+;; values so PP sees the original object, even across submissions.
+(defvar *repl-history*
+  (mapcar (lambda (name) (list (mark-var-bound (var-at name))))
+          '("clojure.core/*1" "clojure.core/*2" "clojure.core/*3")))
+
+(defun repl-evaluate (form evaluate)
+  (declare (ignore form))
+  (let* ((*var-bindings* (append *repl-history* *var-bindings*))
+         (value (funcall evaluate)))
+    (shift-repl-history value)
+    value))
+
 (defun wasi-prompt ()
   (if (plusp (length *wasi-pending*))
       (write-string "... ")
@@ -113,7 +126,7 @@
           (let ((*diagnostic-form* form))
             (terminal-attempt
               (lambda ()
-                (let* ((value (eval-form form (default-evaluation-mode)))
+                (let* ((value (repl-evaluate form (lambda () (eval-form form (default-evaluation-mode)))))
                        (*diagnostic-phase* :print-eval-result))
                   (write-line (pr-value value)))))))))))
 
