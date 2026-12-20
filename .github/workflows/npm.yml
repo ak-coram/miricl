@@ -62,7 +62,8 @@ jobs:
                 files.length !== 2 || !files.includes(`miriclj-${version}.tgz`))
               throw Error('Expected both launchers from this CI run.');
             for (const name of ['miricl', 'miriclj']) {
-              const file = `packages/${name}-${version}.tgz`;
+              // A bare owner/name is npm's GitHub shorthand.
+              const file = `./packages/${name}-${version}.tgz`;
               const response = await fetch(`https://registry.npmjs.org/${name}/${version}`);
               if (response.ok) {
                 // Allow a retry after just one package was published.

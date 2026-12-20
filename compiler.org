@@ -676,8 +676,12 @@ clearing the group. Eligible fixed calls, computed calls with up to four
 arguments and no-prefix APPLY can project directly into locals.
 The computed entry tail-transfers scalar, numeric and packet fallbacks
 so their temporary values need no space in the ordinary call frame.
-Projection checks the transport and count and
-supplies NIL for missing positions. MULTIPLE-VALUE-BIND, NTH-VALUE and
+Projection checks the transport and count and supplies NIL for missing
+positions. When results are stored in a list, the length check can also
+select an early element. The runtime keeps that object across interrupt
+delivery. VALUES-LIST and APPLY of VALUES copy the caller's list cells
+when necessary, preserving the identities of the returned objects.
+MULTIPLE-VALUE-BIND, NTH-VALUE and
 simple variable assignments share this strategy. Symbol macros retain
 SETF expansion. List consumers materialize a Lisp spine before saving.
 Callbacks and cleanup preserve the required group. Bootstrap and linked

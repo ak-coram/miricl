@@ -192,14 +192,9 @@ export async function checkCountedResults(image) {
     assert.equal(evaluate('(multiple-value-list (values 1 nil 3 4 5 6 7 8))'), '(1 NIL 3 4 5 6 7 8)\n');
     // Keep normal dispatch polls inactive. The worker enables scheduling
     // after publishing the carrier and at the exact observation under test.
-    const queueMarker = (defer = false) => evaluate(`(defparameter *carrier-ambient-mark* nil)
-      (let* ((primitive (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%THREAD")))
-             (thread (funcall primitive 0 nil nil)))
-        (funcall primitive 16 nil nil)
-        (funcall primitive 12 thread
-          (lambda () (setq *carrier-ambient-mark* :ran) (values :clobber :second :third)))
-        ${defer ? '(funcall primitive 12 thread (lambda ()))' : ''}
-        (funcall primitive 13 0 nil)) (values)`);
+    const marker = object(await readFile(new URL('./fixtures/carrier-interrupt.lisp', import.meta.url), 'utf8'));
+    const queueMarker = (defer = false, cell = null, replacement = null) =>
+      vm.vm['native-call3'](marker, defer ? vm.javascript.true : null, cell, replacement);
     const name = value => [value.length, ...new TextEncoder().encode(value)];
     const imported = (id, type) => [...name('m'), ...name(id), ...type];
     const integer = n => [0x41, n, 0xfb, 0x1c, 0xfb, 0x1b];
@@ -257,6 +252,23 @@ export async function checkCountedResults(image) {
     assert.deepEqual([primary, second, third, count], [11, 12, 13, 8]);
     assert.deepEqual([3, 4, 5, 6, 7].map(index => project(storage, index, count)), [14, 15, 16, 17, 18]);
     assert.equal(evaluate('*carrier-ambient-mark*'), ':RAN\n');
+
+    // Interrupt delivery edits the caller's last argument cell. Each result
+    // must keep its identity, including across a second read after the edit.
+    for (const fn of [object("#'values-list"), object("(lambda (xs) (apply #'values xs))")]) {
+      const last = cons(token, null);
+      const args = [1, 2, 3, 4, 5, 6, 7, 8].reduceRight((tail, item) => cons(item, tail), last);
+      const [, , , extra, n] = vm.vm['native-call-captured1'](fn, args);
+      assert.equal(n, 9);
+      queueMarker(true, last, 42);
+      assert.equal(vm.vm['native-argument'](last, 0), token);
+      const interrupted = captureAfterPublishing(() => {
+        assert.equal(project(extra, 8, n), token);
+      });
+      assert.equal(vm.vm['native-argument'](last, 0), 42);
+      assert.equal(project(extra, 8, n), token);
+      assert.equal(project(interrupted[3], 7, interrupted[4]), 18);
+    }
 
     // The worker keeps its own primary on the stack. Observe the predicate's
     // primary at its return and capture the rest of the live group immediately.

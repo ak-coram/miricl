@@ -1925,6 +1925,10 @@
       (call $int (i32.sub (local.get $index) (local.get $prefix)))))))
   #@(local.get $value) #@(i32.wrap_i64 (local.get $size)))
 
+(defconstant +native-positional-prefix+ 16)
+;; The captured-result reader handles every short group before its polling loop.
+(assert (>= +native-positional-prefix+ 7))
+
 ;; Count and select in one bounded observation of the current list. Keep the
 ;; error path rooted at the original call argument. Nothing survives this call.
 (define-runtime-function $native-positional-list
@@ -1932,7 +1936,7 @@
   (:locals ($cell (ref $cons)) ($size i32) ($item :nullable-object) ($value :nullable-object))
   #@(block $other (loop $next
     (if (ref.is_null (local.get $tail)) (then (return (local.get $value) (local.get $size))))
-    (if (i32.eq (local.get $size) (i32.const 16)) (then
+    (if (i32.eq (local.get $size) (i32.const ,+native-positional-prefix+)) (then
       (return_call $native-positional-suffix (local.get $tail) (local.get $index) (local.get $size) (local.get $value))))
     (br_if $other (i32.eqz (ref.test (ref $cons) (local.get $tail))))
     (local.set $cell (ref.cast (ref $cons) (local.get $tail)))
@@ -3254,36 +3258,58 @@
 (define-runtime-function $native-captured-result-ref
     (($payload externref) ($index i32) ($count i32)) (externref)
   (:export-raw "native-captured-result-ref")
-  (:locals ($value (ref null any)) ($array (ref $secondary-values)) ($list :nullable-object))
-  ;; INDEX counts the primary value. Reserve the first three result slots for
-  ;; caller locals. Bounds and admission are independent of array identity.
-  (wat-fail-when #@(i32.or (i32.lt_u (local.get $index) (i32.const 3))
-    (i32.lt_s (local.get $count) (i32.const 4))) :malformed-form)
-  #@(local.set $value (any.convert_extern (local.get $payload)))
-  #@(if (ref.test (ref $secondary-values) (local.get $value))
-    (then
-      (local.set $array (ref.cast (ref $secondary-values) (local.get $value)))
-      ,(wat-fail-when #@(i32.or
+  (:locals ($array (ref $secondary-values)) ($cell (ref $cons))
+           ($list :nullable-object) ($value :nullable-object) ($size i32) ($offset i32))
+  ;; INDEX includes the primary. The three earliest slots are caller locals.
+  #@(block $invalid
+    (br_if $invalid (i32.or (i32.lt_u (local.get $index) (i32.const 3))
+      (i32.lt_s (local.get $count) (i32.const 4))))
+    (block $spine (result (ref null any))
+      (local.set $array (br_on_cast_fail $spine (ref null any) (ref $secondary-values)
+        (any.convert_extern (local.get $payload))))
+      (br_if $invalid (i32.or
         (i32.ge_u (i32.sub (local.get $count) (i32.const 4)) (i32.const 5))
-        (i32.ne (array.len (local.get $array)) (i32.const 7))) :malformed-form)
+        (i32.ne (array.len (local.get $array)) (i32.const 7))))
       (if (i32.ge_u (local.get $index) (local.get $count)) (then (return (ref.null extern))))
-      (return (extern.convert_any (call $native-checked-value
-        (extern.convert_any (array.get $secondary-values (local.get $array)
-          (i32.sub (local.get $index) (i32.const 1)))))))))
-  #@(local.set $list (call $native-checked-value (local.get $payload)))
-  #@(call $native-check-result-spine (local.get $list) (local.get $count))
-  #@(if (i32.ge_u (local.get $index) (local.get $count)) (then (return (ref.null extern))))
-  ;; A long projection can service interrupts. Recheck each observed cell
-  ;; and the selected value after any callback can have edited a shared spine.
-  #@(loop $next
-    ,(wat-fail-when #@(i32.eqz (call $checked-consp (local.get $list))) :malformed-form)
-    (if (i32.eq (local.get $index) (i32.const 1))
-      (then (return (extern.convert_any (call $native-checked-value
-        (extern.convert_any (struct.get $cons $car (ref.cast (ref $cons) (local.get $list)))))))))
-    (local.set $list (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $list))))
-    (local.set $index (i32.sub (local.get $index) (i32.const 1)))
-    (if (i32.gt_u (local.get $count) (i32.const 8)) (then (call $native-poll)))
-    (br $next))
+      (return (extern.convert_any (call $checked-vector-value
+        (array.get $secondary-values (local.get $array) (i32.sub (local.get $index) (i32.const 1)))))))
+    (local.set $list (call $checked-vector-value))
+    ;; The secondary list starts at INDEX 1. Its checked length walk can
+    ;; select a prefix element without another traversal or a service point.
+    (if (i32.and (i32.le_u (local.get $index) (i32.const ,+native-positional-prefix+))
+                 (i32.lt_u (local.get $index) (local.get $count)))
+      (then
+        (call $native-positional-list (local.get $list)
+          (local.tee $offset (i32.sub (local.get $index) (i32.const 1))))
+        (local.set $size) (local.set $value)
+        (br_if $invalid (i32.ne (local.get $size) (i32.sub (local.get $count) (i32.const 1))))
+        ;; Keep the selected object across interrupt delivery. VALUES-LIST
+        ;; already copied the caller's cells when it published the values.
+        (block $miss
+          (if (i32.gt_u (local.get $count) (i32.const 8))
+            (then ,(native-bounded-work-debit-wat '(local.get $offset))))
+          (return (extern.convert_any (local.get $value))))
+        (loop $service
+          (call $native-poll)
+          (br_if $service (local.tee $offset (i32.sub (local.get $offset) (i32.const 1)))))
+        ;; A foreign caller can still change a vector's backing storage.
+        (return (extern.convert_any (call $checked-vector-value (local.get $value))))))
+    ;; Absent requests also validate the entire payload.
+    (call $native-check-result-spine (local.get $list) (local.get $count))
+    (if (i32.ge_u (local.get $index) (local.get $count)) (then (return (ref.null extern))))
+    ;; Later positions need a longer walk. Check each cell before accessing it.
+    (drop (block $noncons (result (ref null eq))
+      (loop $next
+        (local.set $cell (br_on_cast_fail $noncons (ref null eq) (ref $cons) (local.get $list)))
+        (if (i32.eq (local.get $index) (i32.const 1))
+          (then (return (extern.convert_any (call $checked-vector-value
+            (struct.get $cons $car (local.get $cell)))))))
+        (local.set $list (struct.get $cons $cdr (local.get $cell)))
+        (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+        (call $native-poll)
+        (br $next))
+      unreachable)))
+  (wat-fail :malformed-form)
   #@(unreachable))
 
 (define-runtime-function $native-captured-extra-list
