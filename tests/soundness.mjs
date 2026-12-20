@@ -3503,6 +3503,30 @@ try {
     const apply = packetFunction("#'apply");
     const tail = vm.vm['native-list2'](elements[0], null);
     const directApply = vm.vm['native-ieee-apply'];
+    // Both the explicit prefix and the final list can be edited by their
+    // owners. A captured VALUES group retains the original references.
+    const valuesFunction = packetFunction("#'values");
+    const source = vm.vm['native-list2'](elements[0], null);
+    const outer = packetOf([valuesFunction, 1, null, 3, 4, source]);
+    const captureSpread = () => vm.vm['native-call-captured'](null, apply, outer);
+    const originalGroup = captureSpread();
+    packets.set(outer, 4, 17);
+    vm.vm['native-set-list-path'](23, source, 2);
+    const projected = ([a, b, c, extra, n]) => {
+      assert.equal(n, 6);
+      return [a, b, c, ...[3, 4, 5].map(i => vm.vm['native-captured-result-ref'](extra, i, n))];
+    };
+    assert.deepEqual(projected(originalGroup), [1, null, 3, 4, elements[0], null]);
+    assert.deepEqual(projected(captureSpread()), [1, null, 3, 17, 23, null]);
+    for (const invoke of [captureSpread, () => vm.vm['native-tail-call'](apply, outer)]) {
+      packets.set(outer, 4, packets.empty());
+      rejectPacketOperation(invoke);
+      packets.set(outer, 4, 17);
+      packets.set(outer, 5, vm.vm['native-cons'](packets.empty(), null));
+      rejectPacketOperation(invoke);
+      packets.set(outer, 5, source);
+      assert.deepEqual(projected(captureSpread()), [1, null, 3, 17, 23, null]);
+    }
     // Both result modes must reject a private packet returned by the
     // selected worker and restore the caller before the next application.
     for (const primary of [0, 1]) {

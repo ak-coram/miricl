@@ -1197,13 +1197,9 @@
             (br_if $ordinary (i32.eqz (call $call-next-replacement-ready-p
               (struct.get $obj $a (local.get $packed))
               (struct.get $method-context $args (local.get $packed)) (local.get $replacement))))
+            ;; ARGUMENT-CONTEXT preserves each argument and cannot poll
+            ;; or call Lisp on success. The applicability check still holds.
             (local.set $arguments (call $argument-context (local.get $replacement)))
-            ;; Re-probe the owned copy after checked workers, not the source
-            ;; spine that may have changed at one of their observations.
-            (br_if $ordinary (struct.get $obj $n (local.get $packed)))
-            (br_if $ordinary (i32.eqz (call $call-next-replacement-ready-p
-              (struct.get $obj $a (local.get $packed))
-              (struct.get $method-context $args (local.get $packed)) (local.get $arguments))))
             (return_call $apply (local.get $next) (array.new_fixed $objects 1 (local.get $arguments))))
           (return_call $apply0-ready ,(clos-library-reference '%call-next-list) (local.get $call-args))))))
   ;; Changed applicability and NO-NEXT-METHOD are live public MOP boundaries.

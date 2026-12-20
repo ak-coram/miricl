@@ -5159,8 +5159,6 @@
               (then ,(native-held-scalar-wat arguments early-entry capture)))
             (br $miss)))
         (local.set $direct (br_on_null $miss (struct.get $native-function $direct (local.get $held))))
-        (br_if $miss (i32.and (ref.test (ref $native-arity-code) (local.get $direct))
-          (f64.ne (struct.get $obj $f (local.get $direct)) (f64.const ,arity))))
         (br_if $miss (i32.or (global.get $debug-evaluating)
           (ref.test (ref $native-debug-function) (local.get $held))))
         ;; Admit operands before debiting the nonservicing entry observation.

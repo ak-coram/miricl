@@ -679,10 +679,11 @@ so their temporary values need no space in the ordinary call frame.
 Projection checks the transport and count and supplies NIL for missing
 positions. When results are stored in a list, the length check can also
 select an early element. The runtime keeps that object across interrupt
-delivery. VALUES-LIST and APPLY of VALUES copy the caller's list cells
+delivery. VALUES can reuse a fresh list made from a checked argument
+packet. VALUES-LIST and APPLY of VALUES snapshot caller-owned cells
 when necessary, preserving the identities of the returned objects.
-MULTIPLE-VALUE-BIND, NTH-VALUE and
-simple variable assignments share this strategy. Symbol macros retain
+MULTIPLE-VALUE-BIND, NTH-VALUE and simple variable assignments share
+this strategy. Symbol macros retain
 SETF expansion. List consumers materialize a Lisp spine before saving.
 Callbacks and cleanup preserve the required group. Bootstrap and linked
 runtime workers use ordinary returns.

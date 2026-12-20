@@ -242,15 +242,15 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$spread-arguments 'miricl-runtime:spread-call-arguments))))
 
 ;; Physical APPLY adaptation copies a validated public final spine into owned
-;; storage. Its prefix may already be raw; no temporary Lisp wrapper is used.
+;; storage. Raw callers just checked every outer slot and the minimum width
+;; of two, or rebuilt that packet from checked exact operands. No service
+;; or callback may intervene between those checks and the spread.
 (define-runtime-function $native-spread-arguments (($args :nullable-object)) (:nullable-object)
   (:locals ($source (ref null $objects)) ($count i32))
   #@(if (i32.eqz (ref.test (ref $objects) (local.get $args)))
     (then (return (call $spread-arguments (local.get $args)))))
   #@(local.set $source (ref.cast (ref $objects) (local.get $args)))
-  #@(call $native-validate-packet (ref.as_non_null (local.get $source)))
   #@(local.set $count (array.len (local.get $source)))
-  #@(call $arity-count (local.get $count) (i32.const 2) (i32.const 2147483647))
   #@(return_call $native-spread-list (local.get $source)
     (i32.sub (local.get $count) (i32.const 2))
     (array.get $objects (local.get $source) (i32.sub (local.get $count) (i32.const 1)))))
@@ -414,8 +414,8 @@
     (if (result (ref null eq)) (i32.ge_s (local.get $index) (i32.const 0))
       (then (call $generic-recent-small-packet (local.get $index)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
-      ;; Discard the partial extraction. Use the same full validation and
-      ;; error path as the dispatcher, with every original operand intact.
+      ;; Discard the partial extraction. Rebuild the checked outer packet
+      ;; and validate the entire original tail as in ordinary dispatch.
       (else (call $native-spread-arguments (call $generic-recent-small-packet
         (local.get $count) (local.get $name) (local.get $first) (local.get $second) (local.get $last)))))
     (i32.const 0) (i32.const 1)))
@@ -965,7 +965,7 @@
       ;; slots and pass them by value before resolving a symbol callback.
       (block $ordinary-map
         (local.set $packet (ref.cast (ref $objects) (local.get $args)))
-        (br_if $ordinary-map (i32.ne (array.len (local.get $packet)) (i32.const 2)))
+        (br_if $ordinary-map (i32.ne (local.tee $n (array.len (local.get $packet))) (i32.const 2)))
         (local.set $mapping (call $fixed-list-map-code (local.get $name)
           (array.get $objects (local.get $packet) (i32.const 0))
           (array.get $objects (local.get $packet) (i32.const 1)) (i32.const 0)))
@@ -974,7 +974,11 @@
           (array.get $objects (local.get $packet) (i32.const 0))
           (array.get $objects (local.get $packet) (i32.const 1)) (local.get $mapping)))
       ;; Source, remaining builtins and public MOP protocols consume Lisp lists.
-      (local.set $args (call $native-arguments-list (local.get $args)))))
+      (local.set $args (call $native-arguments-list (local.get $args)))
+      ;; Conversion checks every slot and builds exactly N fresh conses.
+      ;; VALUES can keep this spine. Borrowed lists still need a snapshot.
+      (if (i32.eq (local.get $code) (i32.const ,(1+ (runtime-symbol-id 'values))))
+        (then (return_call $return-values-count (local.get $args) (local.get $n))))))
   ;; Source and direct closures need no builtin dispatch. Keep the checked
   ;; packet-to-list conversion above this early dispatch.
   #@(if (i32.eqz (local.get $code))
