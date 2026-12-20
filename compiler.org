@@ -1291,13 +1291,18 @@ arguments before its entry checkpoint. List collectors append one primary
 value per visit. Quantifiers stop at the decisive predicate and SOME
 preserves its actual successful value.
 
-For a single list, simple vector or strong hash table, the loop pass
-can group visits that only add, subtract or multiply into one local.
-This includes explicit hash iterators with a verified success test.
-Each group rechecks the live cursor, callable and source locations.
-It commits only complete visits whose operands and results are immediate
-integers and whose checkpoints cannot run Lisp. Ordinary traversal
-handles the first unconsumed entry, service and exhaustion.
+The loop pass groups complete visits whose checkpoints cannot run Lisp.
+One list, simple vector or strong hash table can feed an immediate
+integer sum, difference or product. Explicit hash iterators need a
+verified success test. A list collector can append each arithmetic
+result with the other operand held fixed. The pass checks that skipped
+temporaries are dead when ordinary traversal resumes.
+
+Single-sequence quantifiers can group continuing visits for fixed
+comparisons and type tests. Vector scans recheck active storage and
+displacement on each grant. Each group checks the live cursor, callable
+and source locations. Ordinary traversal handles the decisive predicate,
+the first uncertain visit, service and exhaustion.
 
 REDUCE with canonical addition or subtraction can combine an exact
 integer prefix of a vector. Each strip rechecks the live region and any

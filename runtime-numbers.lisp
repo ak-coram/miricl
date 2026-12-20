@@ -247,36 +247,104 @@
         (return (select (i32.const -1) (i32.const 1) (i32.lt_u (local.get $x) (local.get $y))))))))
   #@(i32.const 0))
 
+;; Share the same read-only views for sums and products. A scalar has at
+;; most five digits, so every scalar shift within its length is below 64.
+(defun wat-binary-magnitudes ()
+  (runtime-wat-sequence
+    #@(local.set $na (call $integer-length (local.get $a)))
+    #@(local.set $nb (call $integer-length (local.get $b)))
+    #@(if (call $scalar-integer-p (local.get $a))
+      (then (local.set $av (call $magnitude64 (local.get $a))))
+      (else (local.set $a-digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $a))))))
+    #@(if (call $scalar-integer-p (local.get $b))
+      (then (local.set $bv (call $magnitude64 (local.get $b))))
+      (else (local.set $b-digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $b))))))))
+
+(defun wat-magnitude-digit (digits scalar index)
+  (wat-fragment #@(if (result i32) (ref.is_null (local.get ,digits))
+    (then (i32.and (i32.wrap_i64 (i64.shr_u (local.get ,scalar)
+      (i64.extend_i32_u (i32.mul (local.get ,index) (i32.const 15))))) (i32.const 32767)))
+    (else (array.get $digits (ref.as_non_null (local.get ,digits)) (local.get ,index))))))
+
+;; Only a final +1 needs another limb. Ordered differences cannot borrow
+;; past the high digit. Normalize once, with the actual sign, including -2^63.
+(define-runtime-function $finish-add (($sign i32) ($digits :digits) ($carry i32)) (:object)
+  (:locals ($n i32) ($grown :digits))
+  #@(if (local.get $carry)
+    (then
+      (local.set $n (array.len (local.get $digits)))
+      (local.set $grown (array.new_default $digits (i32.add (local.get $n) (i32.const 1))))
+      (call $copy-private-digits (local.get $grown) (local.get $digits) (local.get $n))
+      (array.set $digits (local.get $grown) (local.get $n) (i32.const 1))
+      (local.set $digits (local.get $grown))))
+  #@(return_call $wide-integer (local.get $sign) (local.get $digits)))
+
+;; SIGN * (|A| + FACTOR * |B|). A negative factor requires |A| >= |B|.
 (define-runtime-function $addabs
-    (($a :object) ($b :object) ($subtract i32))
-    (:object)
+    (($a :object) ($b :object) ($factor i32) ($sign i32)) (:object)
   (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
-           ($digits :digits)
-           ($n i32)
-           ($i i32)
-           ($carry i32)
-           ($v i32))
-  #@(local.set $n (i32.add (i32.const 1)
-    (select (call $integer-length (ref.as_non_null (local.get $a)))
-            (call $integer-length (ref.as_non_null (local.get $b)))
-            (i32.gt_u (call $integer-length (ref.as_non_null (local.get $a)))
-                      (call $integer-length (ref.as_non_null (local.get $b)))))))
+           ($digits :digits) ($av i64) ($bv i64)
+           ($a-digits (ref null $digits)) ($b-digits (ref null $digits))
+           ($na i32) ($nb i32) ($n i32) ($i i32) ($carry i32) ($v i32))
+  (wat-binary-magnitudes)
+  #@(local.set $n (select (local.get $na) (local.get $nb) (i32.gt_u (local.get $na) (local.get $nb))))
   #@(local.set $digits (array.new_default $digits (local.get $n)))
-  #@(block $done ,(wat-limb-loop #@(local.get $n) #@(block
-    (local.set $v (i32.add (call $digit (local.get $a) (local.get $i)) (local.get $carry)))
-    (if (local.get $subtract)
-        (then (local.set $v (i32.sub (local.get $v) (call $digit (local.get $b) (local.get $i)))))
-        (else (local.set $v (i32.add (local.get $v) (call $digit (local.get $b) (local.get $i))))))
+  (wat-limb-loop #@(local.get $n) #@(block
+    (local.set $v (i32.add (local.get $carry)
+      (if (result i32) (i32.lt_u (local.get $i) (local.get $na))
+        (then ,(wat-magnitude-digit '$a-digits '$av '$i)) (else (i32.const 0)))))
+    (if (i32.lt_u (local.get $i) (local.get $nb))
+      (then (local.set $v (i32.add (local.get $v)
+        (i32.mul (local.get $factor) ,(wat-magnitude-digit '$b-digits '$bv '$i))))))
     (array.set $digits (local.get $digits) (local.get $i) (i32.and (local.get $v) (i32.const 32767)))
     (local.set $carry (i32.shr_s (local.get $v) (i32.const 15)))
-    (local.set $i (i32.add (local.get $i) (i32.const 1))))))
-  #@(call $wide-integer (i32.const 1) (local.get $digits)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+  #@(return_call $finish-add (local.get $sign) (local.get $digits) (local.get $carry)))
+
+;; Change the sign of the second operand logically. Negating MIN-I64 as
+;; a signed scalar would wrap, and negating a magnitude would box it twice.
+(define-runtime-function $wide-sum (($a :object) ($b :object) ($direction i32)) (:object)
+  (:locals ($sa i32) ($sb i32) ($order i32) ($source (ref null $digits))
+           ($wide :nullable-object) ($sign i32) ($delta i32))
+  #@(local.set $sa (call $value-n (local.get $a)))
+  #@(if (i32.eqz (local.get $sa))
+    (then (if (i32.lt_s (local.get $direction) (i32.const 0))
+      (then (return_call $negative (local.get $b))))
+      (return (local.get $b))))
+  #@(local.set $sb (i32.mul (local.get $direction) (call $value-n (local.get $b))))
+  #@(if (i32.eqz (local.get $sb)) (then (return (local.get $a))))
+  ;; A three-limb magnitude is at least 2^30. It can absorb every i31
+  ;; delta, including MIN-I31 in either order. Digit arrays can also be
+  ;; shorter, and a scalar pair can reach this worker on i64 overflow.
+  #@(block $general
+    (if (ref.test (ref i31) (local.get $b))
+      (then
+        (local.set $wide (local.get $a))
+        (local.set $sign (local.get $sa))
+        (local.set $delta (i32.mul (local.get $direction)
+          (i31.get_s (ref.cast (ref i31) (local.get $b))))))
+      (else
+        (br_if $general (i32.eqz (ref.test (ref i31) (local.get $a))))
+        (local.set $wide (local.get $b))
+        (local.set $sign (local.get $sb))
+        (local.set $delta (i31.get_s (ref.cast (ref i31) (local.get $a))))))
+    (local.set $source (struct.get $obj $digits (ref.cast (ref $obj) (local.get $wide))))
+    (br_if $general (ref.is_null (local.get $source)))
+    (br_if $general (i32.lt_u (array.len (local.get $source)) (i32.const 3)))
+    (return_call $add-delta (ref.as_non_null (local.get $source))
+      (local.get $sign) (i32.mul (local.get $delta) (local.get $sign))))
+  #@(if (i32.eq (local.get $sa) (local.get $sb))
+    (then (return_call $addabs (local.get $a) (local.get $b) (i32.const 1) (local.get $sa))))
+  #@(local.set $order (call $compare-magnitudes (local.get $a) (local.get $b)))
+  #@(if (i32.eqz (local.get $order)) (then (return_call $box-int64 (i64.const 0))))
+  #@(if (i32.lt_s (local.get $order) (i32.const 0))
+    (then (return_call $addabs (local.get $b) (local.get $a) (i32.const -1) (local.get $sb))))
+  #@(return_call $addabs (local.get $a) (local.get $b) (i32.const -1) (local.get $sa)))
 
 (define-runtime-function $iadd
     (($a :object) ($b :object))
     (:object)
-  (:locals ($r :object) ($av i64) ($bv i64) ($sum i64)
-           ($s i32))
+  (:locals ($av i64) ($bv i64) ($sum i64))
   ;; Two signed i31 values add exactly in i32. No overflow test is needed
   ;; until an operand has already reached the boxed scalar tier.
   #@(if (i32.and (ref.test (ref i31) (local.get $a)) (ref.test (ref i31) (local.get $b)))
@@ -291,18 +359,7 @@
       (if (i64.ge_s (i64.and (i64.xor (local.get $av) (local.get $sum))
                              (i64.xor (local.get $bv) (local.get $sum))) (i64.const 0))
         (then (return (call $box-int64 (local.get $sum)))))))
-  #@(local.set $r (local.get $a))
-  #@(local.set $s (call $value-n (local.get $a)))
-  #@(if (i32.eqz (local.get $s)) (then (return (local.get $b))))
-  #@(if (i32.eqz (call $value-n (local.get $b))) (then (return (local.get $a))))
-  #@(if (i32.eq (local.get $s) (call $value-n (local.get $b)))
-      (then (local.set $r (call $addabs (local.get $a) (local.get $b) (i32.const 0))))
-      (else (if (i32.ge_s (call $compare-magnitudes (local.get $a) (local.get $b)) (i32.const 0))
-                (then (local.set $r (call $addabs (local.get $a) (local.get $b) (i32.const 1))))
-                (else (local.set $r (call $addabs (local.get $b) (local.get $a) (i32.const 1)))
-                      (local.set $s (call $value-n (local.get $b)))))))
-  #@(if (result (ref eq)) (i32.lt_s (local.get $s) (i32.const 0))
-      (then (call $negative (local.get $r))) (else (local.get $r))))
+  #@(return_call $wide-sum (local.get $a) (local.get $b) (i32.const 1)))
 
 (define-runtime-function $isub (($a :object) ($b :object)) (:object)
   (:locals ($av i64) ($bv i64) ($difference i64))
@@ -318,58 +375,68 @@
       (if (i64.ge_s (i64.and (i64.xor (local.get $av) (local.get $bv))
                              (i64.xor (local.get $av) (local.get $difference))) (i64.const 0))
         (then (return (call $box-int64 (local.get $difference)))))))
-  #@(call $iadd (local.get $a) (call $negative (local.get $b))))
+  #@(return_call $wide-sum (local.get $a) (local.get $b) (i32.const -1)))
 
-;; The input is a genuine bignum. Copy its immutable magnitude once, then
-;; visit only the carry/borrow prefix instead of dispatching two digit streams.
-(define-runtime-function $bignum-step (($x :object) ($step i32)) (:object)
+;; The initial signed carry is bounded by 2^30 in magnitude. Even after
+;; adding a full 15-bit digit it fits i32. After two digits it is 0 or ±1.
+(defun wat-delta-digit ()
+  (runtime-wat-sequence
+    #@(local.set $value (i32.add (array.get $digits (local.get $source) (local.get $i)) (local.get $carry)))
+    #@(array.set $digits (local.get $digits) (local.get $i) (i32.and (local.get $value) (i32.const 32767)))
+    #@(local.set $carry (i32.shr_s (local.get $value) (i32.const 15)))
+    #@(local.set $i (i32.add (local.get $i) (i32.const 1)))))
+
+(define-runtime-function $add-delta (($source :digits) ($sign i32) ($carry i32)) (:object)
   (:locals ($limb-remaining i32) ($limb-strip i32) ($limb-left i32)
-           ($source :digits) ($digits :digits) ($grown :digits)
-           ($n i32) ($i i32) ($carry i32) ($value i32) ($sign i32))
-  #@(local.set $source (ref.as_non_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $x)))))
+           ($digits :digits) ($n i32) ($i i32) ($value i32))
   #@(local.set $n (array.len (local.get $source)))
-  #@(local.set $sign (call $value-n (local.get $x)))
-  #@(local.set $carry (i32.mul (local.get $step) (local.get $sign)))
   #@(local.set $digits (array.new_default $digits (local.get $n)))
-  #@(call $copy-private-digits (local.get $digits) (local.get $source) (local.get $n))
-  #@(block $carried
-    ,(wat-limb-loop #@(local.get $n) #@(block
-      (local.set $value (i32.add (array.get $digits (local.get $digits) (local.get $i)) (local.get $carry)))
-      (array.set $digits (local.get $digits) (local.get $i) (i32.and (local.get $value) (i32.const 32767)))
-      (local.set $carry (i32.shr_s (local.get $value) (i32.const 15)))
-      (if (i32.eqz (local.get $carry))
-        (then
-          (call $sequence-strip-complete (i32.add (i32.sub (local.get $limb-strip) (local.get $limb-left)) (i32.const 1)) (i32.const 1))
-          (br $carried)))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))))
-    ;; A nonzero carry here is +1. A nonzero magnitude cannot borrow
-    ;; past its final limb.
-    (local.set $grown (array.new_default $digits (i32.add (local.get $n) (i32.const 1))))
-    (call $copy-private-digits (local.get $grown) (local.get $digits) (local.get $n))
-    (array.set $digits (local.get $grown) (local.get $n) (i32.const 1))
-    (local.set $digits (local.get $grown)))
-  #@(call $wide-integer (local.get $sign) (local.get $digits)))
+  ;; Short magnitudes need just one bounded pass. For long magnitudes,
+  ;; copy in strips and visit only the affected prefix in the second pass.
+  #@(if (i32.le_u (local.get $n) (i32.const 32))
+    (then (loop $short
+      ,(wat-delta-digit)
+      (br_if $short (i32.lt_u (local.get $i) (local.get $n)))))
+    (else
+      (call $copy-private-digits (local.get $digits) (local.get $source) (local.get $n))
+      (block $carried
+        ,(wat-limb-loop #@(local.get $n) #@(block
+          ,(wat-delta-digit)
+          (if (i32.eqz (local.get $carry))
+            (then
+              (call $sequence-strip-complete
+                (i32.add (i32.sub (local.get $limb-strip) (local.get $limb-left)) (i32.const 1))
+                (i32.const 1))
+              (br $carried))))))))
+  #@(return_call $finish-add (local.get $sign) (local.get $digits) (local.get $carry)))
 
 ;; Successor/predecessor do not need binary numeric dispatch for scalar
 ;; integers. STEP is the internal constant +1 or -1, never a Lisp argument.
 (define-runtime-function $number-step (($x :nullable-object) ($step i32)) (:object)
-  (:locals ($value i64))
+  (:locals ($value i64) ($object (ref $obj)) ($sign i32))
   #@(if (ref.test (ref i31) (local.get $x))
     (then (return (call $int (i32.add
       (i31.get_s (ref.cast (ref i31) (local.get $x))) (local.get $step))))))
-  #@(if (ref.test (ref $fixnum) (local.get $x))
-    (then
-      (local.set $value (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $x))))
-      (if (i64.ne (local.get $value)
-            (select (i64.const 9223372036854775807) (i64.const -9223372036854775808)
-              (i32.gt_s (local.get $step) (i32.const 0))))
-        (then (return (call $box-int64 (i64.add (local.get $value)
-          (i64.extend_i32_s (local.get $step)))))))))
-  #@(if (i32.eq (call $tag (local.get $x)) (i32.const 1))
-    (then
-      (if (ref.test (ref $fixnum) (local.get $x))
-        (then (return (call $iadd (ref.as_non_null (local.get $x)) (ref.i31 (local.get $step))))))
-      (return (call $bignum-step (ref.as_non_null (local.get $x)) (local.get $step)))))
+  ;; The raw, held and APPLY entries can supply unchecked integer fields.
+  ;; Validate the header and all digits before entering the carry worker.
+  #@(block $other
+    (br_if $other (i32.eqz (ref.test (ref $obj) (local.get $x))))
+    (local.set $object (ref.cast (ref $obj) (local.get $x)))
+    (br_if $other (i32.ne ,(wat-header-kind '(local.get $object)) (i32.const 1)))
+    (call $check-integer-layout (local.get $object) (i32.const 1))
+    (if (ref.test (ref $fixnum) (local.get $object))
+      (then
+        (local.set $value (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $object))))
+        (if (i64.ne (local.get $value)
+              (select (i64.const 9223372036854775807) (i64.const -9223372036854775808)
+                (i32.gt_s (local.get $step) (i32.const 0))))
+          (then (return (call $box-int64 (i64.add (local.get $value)
+            (i64.extend_i32_s (local.get $step)))))))
+        (return_call $iadd (local.get $object) (ref.i31 (local.get $step)))))
+    (local.set $sign (struct.get $obj $n (local.get $object)))
+    (return_call $add-delta (ref.as_non_null (struct.get $obj $digits (local.get $object)))
+      (local.get $sign) (i32.mul (local.get $step) (local.get $sign))))
+  #@(drop (call $checked-numeric-layout (local.get $x) (i32.const 5)))
   ;; The rest of the numeric tower retains checked
   ;; arithmetic, including numeric contagion and useful type conditions.
   #@(drop (call $numeric-argument-tag (local.get $x)
@@ -648,33 +715,18 @@
       (i32.or (i32.gt_u (local.get $na) (i32.shl (local.get $nb) (i32.const 1)))
               (i32.gt_u (local.get $nb) (i32.shl (local.get $na) (i32.const 1)))))
     (return_call $radix30-multiply (local.get $a) (local.get $b) (local.get $na) (local.get $nb)))
-  #@(local.set $na (call $integer-length (ref.as_non_null (local.get $a))))
-  #@(local.set $nb (call $integer-length (ref.as_non_null (local.get $b))))
-  ;; Hoist representation checks and scalar magnitudes out of the limb loop.
-  ;; Bignums reuse their existing arrays; mixed products allocate only the result.
-  #@(if (call $scalar-integer-p (local.get $a))
-    (then (local.set $av (call $magnitude64 (local.get $a))))
-    (else (local.set $a-digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $a))))))
-  #@(if (call $scalar-integer-p (local.get $b))
-    (then (local.set $bv (call $magnitude64 (local.get $b))))
-    (else (local.set $b-digits (struct.get $obj $digits (ref.cast (ref $obj) (local.get $b))))))
+  (wat-binary-magnitudes)
   #@(local.set $digits (array.new_default $digits (i32.add (local.get $na) (local.get $nb))))
   #@(block $done (loop $outer
     (br_if $done (i32.ge_u (local.get $i) (local.get $na)))
-    (local.set $a-digit (if (result i32) (ref.is_null (local.get $a-digits))
-      (then (i32.and (i32.wrap_i64 (i64.shr_u (local.get $av)
-        (i64.extend_i32_u (i32.mul (local.get $i) (i32.const 15))))) (i32.const 32767)))
-      (else (array.get $digits (ref.as_non_null (local.get $a-digits)) (local.get $i)))))
+    (local.set $a-digit ,(wat-magnitude-digit '$a-digits '$av '$i))
     (local.set $j (i32.const 0)) (local.set $carry (i32.const 0))
     (block $inner-done ,(wat-limb-loop #@(local.get $nb) #@(block
       (local.set $k (i32.add (local.get $i) (local.get $j)))
       (local.set $v (i32.add (local.get $carry)
         (i32.add (array.get $digits (local.get $digits) (local.get $k))
           (i32.mul (local.get $a-digit)
-            (if (result i32) (ref.is_null (local.get $b-digits))
-              (then (i32.and (i32.wrap_i64 (i64.shr_u (local.get $bv)
-                (i64.extend_i32_u (i32.mul (local.get $j) (i32.const 15))))) (i32.const 32767)))
-              (else (array.get $digits (ref.as_non_null (local.get $b-digits)) (local.get $j))))))))
+            ,(wat-magnitude-digit '$b-digits '$bv '$j)))))
       (array.set $digits (local.get $digits) (local.get $k) (i32.and (local.get $v) (i32.const 32767)))
       (local.set $carry (i32.shr_u (local.get $v) (i32.const 15)))
       (local.set $j (i32.add (local.get $j) (i32.const 1))))))
@@ -1156,8 +1208,8 @@
   ($negative)
   ($iabs)
   ($cmpabs) ($compare-magnitudes)
-  ($addabs)
-  ($iadd) ($isub) ($bignum-step) ($number-step)
+  ($finish-add) ($addabs) ($wide-sum)
+  ($iadd) ($isub) ($add-delta) ($number-step)
   ($radix30-bignum-length) ($radix30-pack) ($radix30-box) ($radix28-pack) ($radix28-multiply) ($radix30-multiply)
   ($radix30-normalize) ($radix30-remainder)
   ($imul)
@@ -1774,8 +1826,8 @@
   #@(if (i32.eq (local.get $kind) (i32.const 1))
       (then (if (i32.eq (local.get $op) (i32.const 3)) (then (return_call $ratio (local.get $a) (local.get $b))))
             (if (i32.eq (local.get $op) (i32.const 2)) (then (return (call $imul (local.get $a) (local.get $b)))))
-            (if (i32.eq (local.get $op) (i32.const 1)) (then (local.set $b (call $negative (local.get $b)))))
-            (return (call $iadd (local.get $a) (local.get $b)))))
+            (if (i32.eq (local.get $op) (i32.const 1)) (then (return_call $isub (local.get $a) (local.get $b))))
+            (return_call $iadd (local.get $a) (local.get $b))))
   #@(local.set $an (call $numerator (local.get $a)))
   #@(local.set $ad (call $denominator (local.get $a)))
   #@(local.set $bn (call $numerator (local.get $b)))

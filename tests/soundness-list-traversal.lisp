@@ -45,6 +45,19 @@
         (compile-native '(lambda (xs accumulator)
           (loop for tail on xs do (setq accumulator (* accumulator (car tail))))
           (values accumulator :finished))))
+      (below
+        (compile-native '(lambda (xs limit)
+          (every (lambda (item) (< item limit)) xs))))
+      (hit
+        (compile-native '(lambda (xs limit)
+          (some (lambda (item) (<= limit item)) xs))))
+      (translate
+        (compile-native '(lambda (xs offset)
+          (maplist (lambda (tail) (- offset (car tail))) xs))))
+      (total
+        (compile-native '(lambda (xs accumulator)
+          (mapl (lambda (tail) (incf accumulator (car tail))) xs)
+          accumulator)))
       (mutate
         (compile-native '(lambda (cell)
           (mapcar (lambda (x) (incf (car x))) (list cell cell)))))
@@ -111,6 +124,20 @@
               (list (ash 1 64) :finished))
        (handler-case (progn (funcall product '(2 :bad) 1) nil) (type-error () t))
        (equal (multiple-value-list (funcall product '(1/2 4) 3)) '(6 :finished))
+       ;; The first undecided visit can be a decisive ratio or an error.
+       ;; The succeeding element is not observed after an early exit.
+       (null (funcall below '(1 2 7/2 :bad) 3))
+       (let ((result (multiple-value-list (funcall hit #(1 2 3 :bad) 3))))
+         (and (car result) (null (cdr result))))
+       (handler-case (progn (funcall hit '(1 2 :bad 4) 3) nil) (type-error () t))
+       (equal (multiple-value-list (funcall hit #(1 2) 3)) '(nil))
+       ;; A promoted result and a later ratio must keep all earlier
+       ;; accumulator and collector updates, including operand order.
+       (equal (funcall translate '(1 2 -1073741824 1/2 0) 3)
+              '(2 1 1073741827 5/2 3))
+       (= (funcall total '(1 2 1073741823 1/2 4) 3) 2147483667/2)
+       (handler-case (progn (funcall translate '(1 2 :bad) 3) nil) (type-error () t))
+       (equal (funcall translate '(1 2) 3) '(2 1))
        (handler-case (progn (funcall mapping #'identity bad) nil) (type-error () t))
        (handler-case (progn (funcall pairing nil '(a . b)) nil) (type-error () t))
        ;; Reject malformed package lists, then reuse the same compiled iterator.

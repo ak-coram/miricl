@@ -4453,6 +4453,13 @@ try {
   // input snapshots intact, including across complete base-2^15 limbs.
   for (const name of ['1+', '1-']) {
     const step = name === '1+' ? 1n : -1n, code = canonicalCode(name);
+    const held = packetFunction(`#'${name}`);
+    for (const apply of [x => vm.vm['native-standard-call1'](code, x), x => call1(held, x),
+      x => vm.vm['native-apply-list'](held, vm.vm['native-cons'](x, null), 3)]) {
+      for (const invalid of [privateArray, ...invalidIntegers])
+        rejectPacketOperation(() => apply(invalid));
+      assert.equal(vm.javascript.integer(apply(shortOne)), 1n + step);
+    }
     for (const bits of [30n, 63n, 75n, 150n]) {
       for (const number of [(1n << bits) - 1n, 1n << bits, -(1n << bits), -(1n << bits) + 1n]) {
         const inputs = [freshInteger(number)];

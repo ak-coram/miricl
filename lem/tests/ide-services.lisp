@@ -24,6 +24,38 @@
   (assert (not (miricl-ide-services:session-worker-alive-p session)))
   (assert (member (miricl-ide-services:request-state request) '(:ok :error :cancelled)))
   request)
+
+(defun check-worker-handoff ()
+  ;; Force a scheduler switch between draining the queue and thread exit.
+  (let ((session (miricl-ide-services:make-session))
+        (drained (miricl-threads:make-semaphore))
+        (release (miricl-threads:make-semaphore))
+        (answers nil))
+    (flet ((submit (value)
+             (miricl-ide-services:submit session :query "" :query (lambda () value)
+               :callback (lambda (request)
+                           (push (miricl-ide-services:request-values request) answers)))))
+      (unwind-protect
+           (progn
+             (miricl-threads:without-interrupts
+               (setf (miricl-ide-services::session-worker session)
+                     (miricl-threads:make-thread
+                      (lambda ()
+                        (miricl-ide-services::run-queue session)
+                        (miricl-threads:signal-semaphore drained)
+                        (miricl-threads:wait-on-semaphore release :timeout 30))))
+               (submit :first))
+             (assert (miricl-threads:wait-on-semaphore drained :timeout 30))
+             (assert (equal answers '((:first))))
+             (assert (miricl-ide-services:session-worker-alive-p session))
+             (let ((next (submit :second)))
+               (miricl-threads:signal-semaphore release)
+               (await-request session next)
+               (assert (equal answers '((:second) (:first))))))
+        (miricl-threads:signal-semaphore release)
+        (miricl-ide-services:close-session session)
+        (miricl-ide-services:join-session-worker session)))))
+
 (defun check-macroexpansion ()
   (let ((session (miricl-ide-services:make-session :package (symbol-package 'query-next))))
     (labels ((query (source &optional (state :ok))
@@ -197,6 +229,7 @@
         (miricl-ide-services:close-session session)))))
 
 (defun check-diagnostics ()
+  (check-worker-handoff)
   (check-live-debugger)
   (let ((session (miricl-ide-services:make-session :package (symbol-package 'region-inner)))
         (observed nil) (base 81))

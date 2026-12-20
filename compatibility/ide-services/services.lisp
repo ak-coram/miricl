@@ -65,7 +65,7 @@
   (or (find-package designator) (error "Unknown Lisp package ~A." (describe-safely designator))))
 
 (defstruct (session (:constructor %make-session))
-  package readtable (live-p t) worker current (queue nil) (next-id 0)
+  package readtable (live-p t) worker worker-retiring-p current (queue nil) (next-id 0)
   (results nil) (history (make-list 9)) compile-evaluations notification-error breakpoints)
 (defstruct (request (:constructor %make-request))
   session id operation source context package start-package callback observer history-p
@@ -504,15 +504,21 @@
             (session-current session) nil)
       (retain-result session request)
       callback)))
-(defun run-queue (session)
+(defun run-queue (session &optional predecessor)
   (let ((normal-exit nil))
     (unwind-protect
          (progn
+           ;; Joining the new worker must also wait for the old one's cleanup.
+           (when predecessor (miricl-threads:join-thread predecessor))
            (loop
              (let ((request nil) (callback nil))
                (miricl-threads:without-interrupts
                  (setf request (pop (session-queue session)) (session-current session) request)
-                 (unless request (return))
+                 (unless request
+                   ;; Relinquish the queue atomically with observing it empty.
+                   ;; The thread can still be alive when the next request arrives.
+                   (setf normal-exit t (session-worker-retiring-p session) t)
+                   (return))
                  (setf (request-state request) :running)
                  (let ((state :ok) (failure nil))
                    ;; An infrastructure failure during cleanup must still
@@ -528,8 +534,7 @@
                    (when (request-cancel-p request)
                      (setf state :cancelled failure "The Lisp request was cancelled."))
                    (setf callback (settle-request session request state failure))))
-               (notify-request session request callback)))
-           (setf normal-exit t))
+               (notify-request session request callback))))
       ;; Preserve the worker handle until it really dies. Unexpected nonlocal
       ;; exit still settles every accepted request and closes this session.
       (unless normal-exit
@@ -589,10 +594,13 @@ The editor responds with DEBUG-COMMAND or cancels the request."
                        :context context :observer observer :query query :debugger debugger :callback callback :history-p history-p
                        :compiler-notes (not (null compiler-notes)))))
         (setf (session-queue session) (nconc (session-queue session) (list request)))
-        (unless (session-worker-alive-p session)
+        (unless (and (session-worker-alive-p session) (not (session-worker-retiring-p session)))
           (handler-case
-              (setf (session-worker session)
-                    (miricl-threads:make-thread (lambda () (run-queue session)) :name "Local Lisp service"))
+              (let ((predecessor (session-worker session)))
+                (setf (session-worker session)
+                      (miricl-threads:make-thread (lambda () (run-queue session predecessor))
+                                                  :name "Local Lisp service")
+                      (session-worker-retiring-p session) nil))
             (serious-condition (condition)
               ;; A rejected submission cannot execute on some later submit.
               (setf (session-queue session) (delete request (session-queue session))

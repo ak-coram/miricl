@@ -182,9 +182,12 @@
   #@(if (i32.lt_s (local.get $sign) (i32.const 0)) (then (local.set $q (call $negative (local.get $q)))))
   #@(if (i32.eq (local.get $kind) (i32.const 1))
     (then
-      (if (local.get $adjust) (then (local.set $r (call $addabs (local.get $bn) (local.get $r) (i32.const 1)))))
-      (if (i32.xor (i32.lt_s (call $value-n (local.get $a)) (i32.const 0)) (local.get $adjust))
-        (then (local.set $r (call $negative (local.get $r))))))
+      ;; Adjusting by a quotient unit reverses the dividend's remainder sign.
+      (if (local.get $adjust)
+        (then (local.set $r (call $addabs (local.get $bn) (local.get $r) (i32.const -1)
+          (i32.sub (i32.const 0) (call $value-n (local.get $a))))))
+        (else (if (i32.lt_s (call $value-n (local.get $a)) (i32.const 0))
+          (then (local.set $r (call $negative (local.get $r))))))))
     (else (local.set $r (call $real-op (i32.const 1) (local.get $a)
       (call $real-op (i32.const 2) (local.get $q) (local.get $b))))))
   #@(if (local.get $floating) (then (local.set $q (call $float (i32.const 3) (call $coerce-float-mode (local.get $q) (i32.const 3) (local.get $ieee))))))
@@ -198,7 +201,7 @@
     (($left (ref null any)) ($right (ref null any)) ($floor i32) ($ieee i32)) (:object)
   (:locals ($a :object) ($b :object) ($remainder :object)
            ($av i32) ($bv i32) ($rem i32) ($kind-a i32) ($kind-b i32)
-           ($sign-a i32) ($sign-b i32) ($negative-p i32))
+           ($sign-a i32) ($sign-b i32))
   #@(if (i32.and (ref.test (ref i31) (local.get $left))
                  (ref.test (ref i31) (local.get $right)))
     (then
@@ -232,14 +235,10 @@
       (if (i32.eqz (call $value-n (local.get $remainder)))
         (then (return (local.get $remainder))))
       (local.set $sign-a (call $value-n (local.get $a)))
-      (local.set $negative-p (i32.lt_s (local.get $sign-a) (i32.const 0)))
       ;; A nonzero floor remainder has the sign of the divisor.
-      (if (local.get $floor)
-        (then
-          (if (i32.ne (local.get $sign-a) (local.get $sign-b))
-            (then (local.set $remainder (call $addabs (local.get $b) (local.get $remainder) (i32.const 1)))))
-          (local.set $negative-p (i32.lt_s (local.get $sign-b) (i32.const 0)))))
-      (if (local.get $negative-p)
+      (if (i32.and (local.get $floor) (i32.ne (local.get $sign-a) (local.get $sign-b)))
+        (then (return_call $addabs (local.get $b) (local.get $remainder) (i32.const -1) (local.get $sign-b))))
+      (if (i32.lt_s (local.get $sign-a) (i32.const 0))
         (then (return_call $negative (local.get $remainder))))
       (return (local.get $remainder))))
   #@(call $rounding-native-mode (local.get $a) (local.get $b)

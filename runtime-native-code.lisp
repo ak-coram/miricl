@@ -9970,6 +9970,65 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (i32.const ,(+ +clos-primitive-base+ (captured-iterator-op '%%hash-iterator-next '$hash-iterator-next))))))
   #@(i32.const 0))
 
+;; A quantifier consumes only continuing visits. The checked scalar path
+;; owns the decisive value (in particular SOME's actual primary) and any
+;; uncertain visit. NEXT overwrites FIRST before the next possible ITEM.
+;; ROUTE is one predicate byte from $native-predicate-prefix, lane zero.
+(define-runtime-function $native-cursor-predicate
+    (($walk (ref $walk)) ($route i32) ($item externref) ($grant i32)) (i32)
+  (:locals ($source :nullable-object) ($index i64) ($left i64) ($n i32) ($op i32)
+           ($data :nullable-object) ($start i32) ($kind i32) ($done i32)
+           ($cell :nullable-object) ($x :nullable-object) ($needle i32)
+           ($test-mask i32) ($test-low i32) ($test-size i32))
+  #@(block $miss
+    (local.set $index (struct.get $walk $index (local.get $walk)))
+    (local.set $left (i64.sub (struct.get $walk $limit (local.get $walk)) (local.get $index)))
+    (local.set $n (select (i32.wrap_i64 (local.get $left)) (local.get $grant)
+      (i64.lt_u (local.get $left) (i64.extend_i32_u (local.get $grant)))))
+    (br_if $miss (i32.eqz (local.get $n)))
+    (local.set $source (struct.get $walk $source (local.get $walk)))
+    (local.set $op (i32.shr_u (local.get $route) (i32.const 1)))
+    (br_if $miss (i32.eqz (local.get $op)))
+    (if (i32.eq (struct.get $walk $mode (local.get $walk)) (i32.const 2))
+      (then
+        ;; Resolve active length and every displacement anew for each grant.
+        (br_if $miss (i64.gt_u (local.get $index) (i64.const 536870910)))
+        (call $array-region (local.get $source) (i32.wrap_i64 (local.get $index)) (local.get $n) (i32.const 1))
+        (local.set $kind) (local.set $start) (local.set $data)
+        (br_if $miss (ref.is_null (local.get $data)))
+        (call $native-predicate-prefix (ref.as_non_null (local.get $data))
+          (local.get $start) (local.get $n) (i32.const 1) (local.get $kind) (i32.const 1)
+          (local.get $route) (select (i32.const 9) (i32.const 11) (i32.le_u (local.get $op) (i32.const 5)))
+          (i32.const 0) (local.get $item) (ref.null extern) (i32.const 0) (i32.const 0) (i32.const 0))
+        (drop) (local.set $done) (drop)
+        (br_if $miss (i32.gt_u (local.get $done) (local.get $n))))
+      (else
+        (br_if $miss (struct.get $walk $mode (local.get $walk)))
+        (if (i32.le_u (local.get $op) (i32.const 5))
+          (then
+            (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $item)))))
+            (local.set $needle (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $item)))))))
+        (call $native-i31-filter (local.get $op) (local.get $needle))
+        (local.set $test-size) (local.set $test-low) (local.set $test-mask)
+        (local.set $cell (local.get $source))
+        (if (i64.ne (local.get $index) (i64.const 0))
+          (then
+            (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+            (local.set $cell (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $cell))))))
+        (block $stop (loop $next
+          (br_if $stop (i32.eqz (ref.test (ref $cons) (local.get $cell))))
+          (local.set $x (struct.get $cons $car (ref.cast (ref $cons) (local.get $cell))))
+          (br_if $stop (i32.eqz (ref.test (ref i31) (local.get $x))))
+          (br_if $stop (i32.xor (i32.and (local.get $route) (i32.const 1))
+            ,(wat-native-i31-test '(i31.get_s (ref.cast (ref i31) (local.get $x))))))
+          (local.set $source (local.get $cell))
+          (local.set $cell (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $cell))))
+          (br_if $next (i32.lt_u (local.tee $done (i32.add (local.get $done) (i32.const 1))) (local.get $n)))))
+        (struct.set $walk $source (local.get $walk) (local.get $source))))
+    (struct.set $walk $index (local.get $walk) (i64.add (local.get $index) (i64.extend_i32_u (local.get $done))))
+    (return (local.get $done)))
+  #@(i32.const 0))
+
 ;; MODE packs (+ - reverse-minus *) below the projection. Projections are
 ;; first, second, CAR of either, CDR of either, invariant and accumulator.
 ;; Both projections must pass ingress, even if the body ignores one.
@@ -10003,10 +10062,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $spent (i32.add (local.get $spent) (local.get $fee))))
 
 ;; A negative LITERAL designates a walk with one (-1) or two (-2) projections.
-;; Otherwise it is a live function slot. Each step charges the arithmetic and
-;; latch plus either a callback poll or both CALL and APPLY. Charge the scan
-;; checks actually crossed too. The first unconsumed visit always runs in the
-;; original code, including exhaustion, weak iteration and service.
+;; Otherwise it is a live function slot. Modes 32..55 collect the arithmetic
+;; result with a fixed operand. Modes 64..127 select a predicate route with
+;; bit 5 charging a fixed call. Each walk crosses the callback poll and latch,
+;; each explicit iterator CALL, APPLY and latch. Charge the scan checks too.
+;; The first unconsumed visit always runs in the original code.
 (define-runtime-function $native-cursor-fold
     (($owner externref) ($marker i32) ($literal i32) ($state externref) ($seed externref)
      ($mode i32) ($invariant externref)) (externref i32)
@@ -10017,20 +10077,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($blocks (ref $array-blocks)) ($next i32) ($slot i32) ($capacity i32) ($mask i64)
            ($live i32) ($lane i32) ($offset i32) ($empty i32) ($first :nullable-object)
            ($second :nullable-object) ($term :nullable-object) ($sum i64) ($value i64)
-           ($result i64) ($op i32) ($highest i32) ($limit i32) ($spent i32) ($base i32) ($fee i32))
+           ($result i64) ($op i32) ($highest i32) ($limit i32) ($spent i32) ($base i32) ($fee i32)
+           ($collect i32) ($fixed i64))
   #@(block $miss
-    (br_if $miss (i32.or (i32.gt_u (local.get $mode) (i32.const 31))
+    (br_if $miss (i32.or (i32.gt_u (local.get $mode) (i32.const 127))
       (i32.lt_s (local.get $literal) (i32.const -2))))
-    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $seed)))))
-    (local.set $sum (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $seed))))))
-    (local.set $op (i32.and (local.get $mode) (i32.const 3)))
-    (if (i32.eq (i32.shr_u (local.get $mode) (i32.const 2)) (i32.const 6))
-      (then
-        (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $invariant)))))
-        (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
-          (any.convert_extern (local.get $invariant))))))))
+    (if (i32.ge_u (local.get $mode) (i32.const 32))
+      (then (br_if $miss (i32.ne (local.get $literal) (i32.const -1)))))
     (local.set $limit (call $native-loop-limit (i32.const 2147483647) (i32.const 1)))
-    (br_if $miss (i32.lt_u (local.get $limit) (i32.const 3)))
+    (br_if $miss (i32.lt_u (local.get $limit) (i32.const 2)))
     (br_if $miss (i32.eqz (ref.test (ref null $native-function) (any.convert_extern (local.get $owner)))))
     (local.set $highest (select (i32.sub (i32.const 0) (local.get $marker)) (local.get $marker)
       (i32.lt_s (local.get $marker) (i32.const 0))))
@@ -10054,6 +10109,28 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.set $source (struct.get $cons $car (ref.cast (ref $cons) (any.convert_extern (local.get $state)))))
           (local.set $kind (i32.const 3))
           (local.set $base (i32.const 4))))
+      (if (i32.ge_u (local.get $mode) (i32.const 64))
+        (then
+          (local.set $fee (i32.add (i32.const 2) (i32.and (i32.shr_u (local.get $mode) (i32.const 5)) (i32.const 1))))
+          (local.set $spent (i32.mul (local.get $fee) (call $native-cursor-predicate
+            (ref.as_non_null (local.get $walk)) (i32.and (local.get $mode) (i32.const 31))
+            (local.get $invariant) (i32.div_u (local.get $limit) (local.get $fee)))))
+          (br $invalid)))
+      (local.set $collect (i32.and (local.get $mode) (i32.const 32)))
+      (if (local.get $collect)
+        (then
+          (br_if $miss (i32.ge_u (local.get $mode) (i32.const 56)))
+          (local.set $mode (i32.sub (local.get $mode) (i32.const 32))))
+        (else
+          (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $seed)))))
+          (local.set $sum (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $seed))))))))
+      (local.set $op (i32.and (local.get $mode) (i32.const 3)))
+      (if (i32.or (local.get $collect) (i32.eq (i32.shr_u (local.get $mode) (i32.const 2)) (i32.const 6)))
+        (then
+          (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $invariant)))))
+          (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
+            (any.convert_extern (local.get $invariant))))))
+          (if (local.get $collect) (then (local.set $sum (local.tee $fixed (local.get $value)))))))
       (local.set $fee (local.get $base))
       (if (i32.eq (local.get $kind) (i32.const 3))
         (then
@@ -10121,6 +10198,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
                   (then (local.get $source))
                   (else (struct.get $cons $car (ref.cast (ref $cons) (local.get $source))))))))
             ,(native-cursor-combine-wat)
+            (if (local.get $collect)
+              (then
+                (drop (call $native-walk-push (local.get $state) (extern.convert_any (ref.i31 (i32.wrap_i64 (local.get $sum))))))
+                (local.set $sum (local.get $fixed))))
             (local.set $index (i64.add (local.get $index) (i64.const 1)))
             (struct.set $walk $index (local.get $walk) (local.get $index))
             (struct.set $walk $source (local.get $walk) (local.get $source))
@@ -10133,6 +10214,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ;; final checked location before the next ordinary call in that case.
     (if (i32.lt_s (local.get $marker) (i32.const 0))
       (then (call $native-site (local.get $owner) (local.get $highest))))
+    (if (local.get $collect)
+      (then (return (extern.convert_any (struct.get $walk $result (local.get $walk))) (i32.const 0))))
     (return (extern.convert_any (ref.i31 (i32.wrap_i64 (local.get $sum)))) (i32.const 0)))
   #@(local.get $seed) #@(i32.const 1))
 
@@ -10142,7 +10225,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (field $limit i64) (field $index (mut i64)) (field $first (mut (ref null eq)))
       (field $second (mut (ref null eq))) (field $result (mut (ref null $cons)))
       (field $last (mut (ref null $cons)))))
-  ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-fold)
+  ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-predicate) ($native-cursor-fold)
   ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-push))
 
 (define-runtime-section native-code-runtime-wat ()
