@@ -425,9 +425,14 @@ The final piece needs no traversal, so a final NCONC can form a cycle.
 Loop analysis uses the actual edges and cell uses. Invariant motion
 requires stable, nontrapping operands with proofs valid at the prefix
 even on zero trips. Eligible captures, predicates and bounded nonallocating
-arithmetic can move. A private quoted-list cursor can supply a certified
-length through a terminating test, including NOT and NULL inversions.
-General mutable traversal supplies no such length.
+arithmetic can move. Below DEBUG 2 an uninterrupted run of hoisted
+captures can share one checked load per slot. For a mutable binding
+the load yields the cell reference. Reads and writes of its contents
+stay in the loop.
+
+A private quoted-list cursor can supply a certified length through a
+terminating test, including NOT and NULL inversions. General mutable
+traversal supplies no such length.
 
 For private integer cells a bounded audit joins the initializer and every
 store. A literal counter and limit can bound updates to accumulators if
@@ -451,8 +456,8 @@ test selects a separate small loop so the scalar path needs no further
 representation tests. Larger loops share a body with guarded operations.
 A miss keeps the ordinary comparison and step on the original operands.
 
-On a single continuing path the compiler can group iterations of a
-private counter with an invariant stride. It checks a runtime stride's
+The compiler can group iterations of a private counter with an
+invariant stride. It checks a runtime stride's
 representation, sign and magnitude. The proof tracks the values read by
 parallel and sequential updates and accounts for the checkpoints of
 the selected operations. An early final exit can join the group only
@@ -496,13 +501,21 @@ restarts that iteration and handles promotion, errors and termination.
 
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
-checks the live shape, displacement and backing storage. Indexing uses
-the physical dimensions even when the loop bound uses the active length.
+checks the live shape, displacement and backing storage. A repeated
+LENGTH on a held vector rechecks the active length for each group.
+Indexing uses the physical dimensions, including any inactive slots.
 For CHAR-CODE and CHAR-INT the proof distinguishes the character from
 its integer result. Contiguous packed reads share the integer sum used
 by REDUCE after validating any character codes. On mixed vectors the
 group stops before the first unsupported element or update and resumes
 the ordinary loop.
+
+When both arms of a test reach the same latch, one can update a private
+integer by a constant or by the tested element with an offset. The join
+must ignore its arguments and the other arm must have no observable work.
+A count uses the number of matches. A reduction checks the selected
+terms and results in order. Each group budgets for the more expensive
+arm and charges only completed visits and updates.
 
 A loop with a conditional exit can scan a prefix of one vector using
 an invariant operand, a second window or a standard predicate. The
@@ -622,10 +635,20 @@ receive checked operands directly.
 Callers evaluate operands left to right. Every supplied operand, even an
 ignored one, passes public validation. Private calls may omit its transport
 while retaining observable evaluation. Unused worker slots and padding
-receive NIL. For nine through 32 operands a single runtime call can build
-and dispatch a private packet if only reads of resident references move
-across earlier checks. Otherwise the incremental builder checks each group,
-destination span and empty slots before writing.
+receive NIL. For nine through 32 operands one call can build a checked
+packet if only reads of resident references move across earlier checks.
+Otherwise the incremental builder checks each group, destination span
+and empty slots before writing. The builder returns before dispatch,
+keeping its wide parameter list out of recursive calls.
+
+Above the 16-operand direct worker limit, an ordinary or computed call
+can hand a complete packet of up to 32 operands to the runtime without
+exposing its slots. The builder returns a fresh, empty key. The adjacent
+call takes the private packet by key identity and clears both runtime
+slots before service or dispatch. A new preparation replaces any pending
+one. If admission depended on mutable array metadata, the runtime checks
+the values again on receipt. Public packets, forwarded arguments and
+closure captures retain their usual ownership rules.
 
 Binders snapshot mutable packets before defaults or callbacks. A native
 entry can take ownership of an unexposed checked packet once if no entry
@@ -689,11 +712,13 @@ Effective methods check the combined contract before method combination.
 Each method still binds its own parameters.
 
 Uncaptured lexical bindings can occupy locals. Immutable captures can
-carry values directly. Applications pass small capture groups in packets
-and kernels or larger groups in lists. The runtime validates the entire
-group even on cache hits. Each new closure owns its capture slots,
-sharing mutable binding cells with sibling closures. Dynamically installed
-literal pools and packet captures can use private reference arrays.
+carry values directly. Each new closure owns its capture slots and shares
+mutable binding cells with sibling closures. An uncached application
+closure without a scalar binder can receive up to three captures directly
+when the constructor is the sole consumer of the temporary packet.
+Other captures travel in packets or, for kernels and very large groups,
+lists. The runtime validates every capture even on cache hits. Dynamically
+installed literal pools and capture slots can use private reference arrays.
 Reads check the live storage, bounds and selected value. Lisp vector
 storage also requires a valid hash word. A parent and child
 site can reuse a function with only inherited or no captures. Fresh local
@@ -1216,9 +1241,16 @@ paths. Vector results use the upgraded element kind.
 
 **** Copying and ordering
 
+COERCE and CONCATENATE can copy a single list directly into a fresh
+vector or a simple vector into a fresh list. COERCE keeps an input of
+the requested type and checks the result after conversion. The general
+concatenation kernel uses a private argument spine. Service can still
+change a source list. When filling a private vector from a list, the
+copier checks each cons and element and requires NIL at the measured end.
+
 FILL repeats the same reference or packed item. COPY-SEQ and SUBSEQ
-gather checked elements into fresh storage. REPLACE, subsequence writes,
-concatenation and adjustment validate sources before writing. A single
+gather checked elements into fresh storage. REPLACE, subsequence writes
+and adjustment validate sources before writing. A single
 strip can move in overlap order. Longer transfers can gather a private
 snapshot before writing in strips, preserving identity across suspension.
 A changed destination resumes at the next unwritten position.
@@ -1258,6 +1290,14 @@ After the operation checkpoint, each iteration snapshots the callback
 arguments before its entry checkpoint. List collectors append one primary
 value per visit. Quantifiers stop at the decisive predicate and SOME
 preserves its actual successful value.
+
+For a single list, simple vector or strong hash table, the loop pass
+can group visits that only add, subtract or multiply into one local.
+This includes explicit hash iterators with a verified success test.
+Each group rechecks the live cursor, callable and source locations.
+It commits only complete visits whose operands and results are immediate
+integers and whose checkpoints cannot run Lisp. Ordinary traversal
+handles the first unconsumed entry, service and exhaustion.
 
 REDUCE with canonical addition or subtraction can combine an exact
 integer prefix of a vector. Each strip rechecks the live region and any
@@ -2301,10 +2341,16 @@ separate lifetimes.
 An executable marker selects a location in the current activation.
 The portable interpreter reads the marker in its block. Native code calls
 the site import, and the final module decoder finds surviving markers
-after rewriting and relocation. The per-thread backtrace ring records
-the current marker. Error backtraces show the active expression in the
-innermost frame and the call site in each caller when those locations
-are available. Frames without coordinates show only their names.
+after rewriting and relocation. To record a native site, the runtime
+checks the owner's live map. The per-thread backtrace ring can hold
+that map and the marker number alongside the owner until inspection,
+displacement or a marker that needs the general decoder. These operations
+materialize a separate frame so that reusing the slot cannot change a
+displaced caller's site.
+
+Error backtraces show the active expression in the innermost frame and
+the call site in each caller when those locations are available.
+Frames without coordinates show only their names.
 An omitted frame stays absent. Exhausting the tracking budget drops
 detail without changing execution.
 

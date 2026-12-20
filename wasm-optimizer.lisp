@@ -723,6 +723,15 @@
     (loop for op across ops for code = (native-op-code op) do
       (when code
         (cond
+          ;; Stackification changes a dead SET into a DROP. Fold its
+          ;; adjacent source before the second liveness pass so a discarded
+          ;; copy cannot keep the source live or block the next reload.
+          ((and (= code #x1a) previous (member (native-op-code previous) '(#x20 #x22)))
+           (setf (native-op-code op) nil)
+           (if (= (native-op-code previous) #x22)
+               (setf (native-op-code previous) #x21)
+               (progn (setf (native-op-code previous) nil)
+                      (setq previous prior prior nil))))
           ;; Copying A to B and immediately back to A preserves A. Keep the
           ;; assignment to B, including when these locals have different
           ;; compatible reference types; do not move anything across effects.
@@ -1006,6 +1015,61 @@
              (setq previous nil))))
     (if changed (remove-if-not (lambda (op) (native-op-code op)) ops) ops)))
 
+(defun native-order-call-reads (ops types)
+  (declare (type simple-vector ops) (type (or null simple-vector) types))
+  ;; After final stackification, before final coloring (the current live
+  ;; masks still use these slot numbers). In A CALL SET x B GET x, move
+  ;; independent operand pushes B before A. The call consumes exactly A
+  ;; and yields one value. A and B have no effects. No later use keeps B
+  ;; live in a slot across the call. Other writes see at most their old
+  ;; live sets. Do not disturb the entry mask, markers or relocations.
+  (let ((size (length ops)) (limit 1))
+    (declare (type (unsigned-byte 32) size limit))
+    (loop for i from 1 below size for store = (svref ops i)
+          when (and (>= i limit) (eql (native-op-code store) #x21)) do
+      (block skip
+        (let ((slot (native-op-argument store)) (count 0) (end nil) (start nil) (need nil))
+          ;; Local zero is the required owner of location markers.
+          (when (zerop slot) (return-from skip))
+          (loop for j from (1+ i) below (min size (+ i 9)) for op = (svref ops j)
+                for code = (native-op-code op) when code do
+            (cond ((= code #x20)
+                   (let ((read (native-op-argument op)))
+                     (when (= read slot) (setq end j) (return))
+                     (when (logbitp read (native-op-live-out op)) (return-from skip))))
+                  ((not (member code '(#x41 #x42))) (return-from skip)))
+            (when (> (incf count) 3) (return-from skip)))
+          (unless (and end (plusp count)) (return-from skip))
+          ;; Require a complete signature from this emission. A guessed
+          ;; packet arity or a multiple-result call supplies no proof.
+          (loop for j downfrom (1- i) to (max limit (- i 16)) for op = (svref ops j)
+                for code = (native-op-code op) when code do
+            (cond ((not need)
+                   (unless (= code #x10) (return-from skip))
+                   (let ((target (native-op-argument op)))
+                     (unless (< target (length *native-call-stack-effects*)) (return-from skip))
+                     (let ((effect (svref *native-call-stack-effects* target)))
+                       (unless (and (integerp effect) (oddp effect)) (return-from skip))
+                       (setq need (ash effect -1)))))
+                  ((member code '(#x20 #x41 #x42 #xd0)) (decf need))
+                  (t (return-from skip)))
+            (when (zerop need) (setq start j) (return)))
+          (unless start (return-from skip))
+          (let ((read (svref ops end)))
+            (setf (native-op-code store)
+                  (when (or (logbitp slot (native-op-live-out read))
+                            (and types (eql (car (aref types slot)) #x64))) #x22)
+                  (native-op-code read) nil))
+          ;; Rotate only complete records. Each accepted interval is
+          ;; disjoint. No further pass consults instruction-index edges.
+          (loop for j from (1+ i) below end for input = (svref ops j)
+                when (native-op-code input) do
+            (loop for k downfrom j above start do (setf (svref ops k) (svref ops (1- k))))
+            (setf (svref ops start) input)
+            (incf start))
+          (setq limit (1+ end))))))
+  ops)
+
 (defun native-optimize-body (bytes &optional decoded-ops parameter-count local-count local-types)
   (declare (type vector bytes) (type (or null simple-vector) decoded-ops local-types)
            (type (or null (unsigned-byte 32)) parameter-count local-count))
@@ -1036,6 +1100,8 @@
       (native-fold-locals ops)
       (native-op-liveness ops (+ offset count) fallback blocks)
       (native-stackify-ops ops exceptions local-types (+ offset count))
+      (when (and *native-call-stack-effects* (null *native-module-stack-effects*) (not exceptions))
+        (native-order-call-reads ops local-types))
       (multiple-value-setq (count local-types second-mapping)
         (native-coalesce-ops ops offset count fallback local-types))
       (when decoded-ops

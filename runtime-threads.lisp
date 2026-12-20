@@ -37,7 +37,7 @@
       ($diagnostic-input (ref null $diagnostic-input) (ref.null $diagnostic-input))
       ($diagnostic-request (ref null $vector) (ref.null $vector))
       ($backtrace-sites (ref $objects) (array.new_default $objects (i32.const 64)))
-      ($backtrace-frames (ref $objects) (array.new_default $objects (i32.const 64)))
+      ($backtrace-frames (ref $objects) (array.new_default $objects (i32.const 192)))
       ($backtrace-saved (ref $objects) (array.new_default $objects (i32.const 64))))))
 
 (defun thread-context-constructor (fresh)

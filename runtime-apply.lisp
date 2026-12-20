@@ -8,22 +8,22 @@
   (runtime-wat-sequence
     #@(local.set $backtrace-depth (global.get $backtrace-depth))
     #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-    #@(local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
+    #@(local.set $backtrace-frame (call $materialize-backtrace-frame (local.get $backtrace-slot)))
     #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get ,(or outer owner)))
     ;; Two adjacent Lisp activations can share the dynamic root snapshot
     ;; if no guest call or checkpoint can intervene. Keep both names live.
     (if outer
         (runtime-wat-sequence
           #@(local.set $inner-slot (i32.and (i32.add (local.get $backtrace-depth) (i32.const 1)) (i32.const 63)))
-          #@(local.set $inner-frame (array.get $objects (global.get $backtrace-frames) (local.get $inner-slot)))
+          #@(local.set $inner-frame (call $materialize-backtrace-frame (local.get $inner-slot)))
           #@(array.set $objects (global.get $backtrace-frames) (local.get $inner-slot) (local.get ,owner)))
         "")
     #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const ,(if outer 2 1))))
     #@(call $clear-values)
     (wat-dynamic-call expression
       :cleanup #@(block
-        ,@(when outer '((array.set $objects (global.get $backtrace-frames) (local.get $inner-slot) (local.get $inner-frame))))
-        (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
+        ,@(when outer '((call $replace-backtrace-frame (local.get $inner-slot) (local.get $inner-frame))))
+        (call $replace-backtrace-frame (local.get $backtrace-slot) (local.get $backtrace-frame))
         (global.set $backtrace-depth (local.get $backtrace-depth))))))
 
 (define-runtime-function $apply0
@@ -855,7 +855,7 @@
         (if (global.get $backtrace-depth)
           (then (if (i32.or (i32.eqz (ref.is_null (call $native-location-code (local.get $name))))
                             (i32.eq (call $value-n (local.get $name)) (i32.const 2147483641)))
-            (then (array.set $objects (global.get $backtrace-frames)
+            (then (call $replace-backtrace-frame
               (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
               (local.get $name))))))))
   #@(if (i32.ne (call $tag (local.get $name)) (i32.const 8))

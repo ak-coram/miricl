@@ -344,6 +344,32 @@
              (view (make-array 4 :element-type kind :displaced-to data :displaced-index-offset 1 :fill-pointer 0)))
         (assert (equal (multiple-value-list (funcall worker view 4 10)) '(12 1 1073741824)))))))
 
+;; Test the original element before translating a selected term. A wide
+;; term must see the accumulated prefix, and a miss leaves the seed alone.
+(let ((worker (compile-native
+               '(lambda (v pivot a)
+                  (do ((i 0 (+ i 3))) ((>= i (length v)) (values a i :done))
+                    (let ((x (aref v i))) (when (> x pivot) (setq a (- (1- x) a))))))))
+      (v (make-array 4105 :fill-pointer 4103 :element-type '(signed-byte 8) :initial-element -2))
+      (wide (ash 1 80)))
+  (setf (aref v 0) 3 (aref v 3072) 1 (aref v 4095) 7 (aref v 4104) 9)
+  (assert (equal (multiple-value-list (funcall worker v 0 11)) '(-3 4104 :done)))
+  (assert (equal (multiple-value-list (funcall worker #(-1 nil nil 0) 0 :seed)) '(:seed 6 :done)))
+  (assert (handler-case (progn (funcall worker #(2 nil nil :bad) 0 11) nil) (type-error () t)))
+  (assert (equal (multiple-value-list (funcall worker (vector 2 nil nil wide) 0 11))
+                 (list (+ wide 9) 6 :done))))
+
+;; The other arm can observe the prefix and extend the active vector.
+(let ((worker (compile-native
+               '(lambda (v a visit)
+                  (do ((i 0 (1+ i))) ((>= i (length v)) (values a i))
+                    (let ((x (aref v i))) (if (oddp x) (funcall visit i a) (incf a x)))))))
+      (v (make-array 4 :fill-pointer 2 :initial-contents '(2 3 4 6)))
+      (seen nil))
+  (flet ((extend (i a) (push (list i a) seen) (setf (fill-pointer v) 4 (aref v 3) 8)))
+    (assert (equal (multiple-value-list (funcall worker v 10 #'extend)) '(24 4))))
+  (assert (equal seen '((1 12)))))
+
 ;; A descending column uses a physical stride different from the loop
 ;; step. A mixed element after an immediate prefix must use the
 ;; accumulator at that point, including its sign for reversed subtraction.
@@ -559,6 +585,32 @@
                   (funcall worker 10 (lambda (index) (push index seen) (= index 2))))
                  '(2 :stopped 3)))
   (assert (equal (nreverse seen) '(0 1 2))))
+
+;; A grouped cursor must leave the first overflowing or invalid term to
+;; ordinary arithmetic. Equal values make the boundary independent of order.
+(let ((table (make-hash-table))
+      (explicit (compile-native
+                 '(lambda (table total)
+                    (with-hash-table-iterator (next table)
+                      (loop (multiple-value-bind (found key value) (next)
+                              (declare (ignore key))
+                              (unless found (return total))
+                              (incf total value)))))))
+      (mapped (compile-native
+               '(lambda (table total)
+                  (declare (optimize (safety 3)))
+                  (maphash (lambda (key x) (declare (ignore key)) (incf total x)) table)
+                  total))))
+  (dotimes (i 97) (setf (gethash i table) 1))
+  (dolist (worker (list explicit mapped))
+    (setf (gethash 0 table) 1)
+    (dolist (seed (list 1073741816 (- most-positive-fixnum 7)))
+      (assert (equal (multiple-value-list (funcall worker table seed))
+                     (list (+ seed (hash-table-count table))))))
+    (setf (gethash 0 table) :bad)
+    (assert (handler-case (progn (funcall worker table 0) nil) (type-error () t)))
+    (setf (gethash 0 table) 1/2)
+    (assert (= (funcall worker table 0) (- (hash-table-count table) 1/2)))))
 
 ;; Parallel updates keep the old index available on both sides of the
 ;; immediate integer limit and at the maximum target fixnum.

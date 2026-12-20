@@ -411,7 +411,7 @@
   (let ((types (remove-if (lambda (type)
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
-                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names
+                 (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $native-prepare-key
                                       $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan
                                       $method-worker $method-binding $native-scalar-function $native-site-frame $initialization-check $constructor-site $initialization-bundle)
                          :test #'string-equal)) *core-types*))

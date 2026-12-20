@@ -678,6 +678,58 @@
       (drop)
       (br $invalid))))))
 
+;; Both a single step and a nonservicing group use these exact physical
+;; checks. The caller owns progress, invalidation and error timing.
+(define-runtime-section strong-hash-cursor-select-wat ()
+  #@(br_if $miss (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
+  #@(br_if $miss (i32.eqz (struct.get $obj $n (local.get $table))))
+  ;; NEXT spans both generations. SLOT indexes the selected descriptor.
+  #@(local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
+  #@(local.set $slot (local.get $next))
+  (cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $storage (local.get $scan)) 5)
+  ;; A cursor's canonical GC shape alone does not establish a valid
+  ;; descriptor, control mask or physical pair offset.
+  #@(br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
+  (cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
+  #@(local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
+  #@(if (i32.ge_u (local.get $slot) (local.get $capacity))
+    (then
+      (br_if $miss (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
+      (local.set $slot (i32.sub (local.get $slot) (local.get $capacity)))
+      ,(cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $prior (local.get $scan)) 5)
+      (br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
+      ,(cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
+      (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
+      (br_if $miss (i32.ge_u (local.get $slot) (local.get $capacity))))))
+
+(define-runtime-section strong-hash-cursor-mask-wat ()
+  ;; Tiny tables have an eight-bit mask and no prior generation.
+  ;; Both flat generations contain whole blocks of sixteen bytes,
+  ;; so NEXT and SLOT have the same lane. Skip empty (0) and deleted (1).
+  #@(local.set $controls (array.get $vector (local.get $descriptor) (i32.const 0)))
+  #@(local.set $live
+    (if (result i32) (ref.test (ref $packed-vector) (local.get $controls))
+      (then
+        ;; PACKED-CAPACITY for complete octet blocks. The checked
+        ;; pair vector already bounds CAPACITY below the array limit.
+        (local.set $packed (ref.cast (ref $packed-vector) (local.get $controls)))
+        (local.set $blocks (struct.get $packed-vector $blocks (local.get $packed)))
+        (br_if $invalid (i32.or
+          (i32.or (i32.ne (struct.get $packed-vector $kind (local.get $packed)) (i32.const 6))
+                  (i32.gt_u (struct.get $packed-vector $hash (local.get $packed)) (i32.const 67108863)))
+          (i32.or (i32.ne (struct.get $packed-vector $dimension (local.get $packed)) (local.get $capacity))
+            (i32.or (i32.and (local.get $capacity) (i32.const 15))
+              (i32.ne (array.len (local.get $blocks)) (i32.shr_u (local.get $capacity) (i32.const 4)))))))
+        (i8x16.bitmask (i8x16.gt_u
+          (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $slot) (i32.const 4)))
+          (i8x16.splat (i32.const 1)))))
+      (else
+        (br_if $invalid (i32.ne (local.get $capacity) (i32.const 8)))
+        ,(wat-decode-scalar-integer '$controls '$mask '$invalid)
+        (br_if $invalid (i64.gt_u (local.get $mask) (i64.const 255)))
+        (i32.wrap_i64 (local.get $mask)))))
+  #@(local.set $live (i32.shr_u (local.get $live) (i32.and (local.get $slot) (i32.const 15)))))
+
 ;; Framed callers pass zero. A speculative caller offers two outstanding
 ;; observations for CALL and APPLY. Only a fully validated in-block hit can
 ;; debit that work and commit NEXT. Every other outcome leaves the cursor,
@@ -692,26 +744,7 @@
   #@(local.set $polled (i32.const -1))
   #@(block $miss (block $invalid
     (loop $generation
-      (br_if $miss (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
-      (br_if $miss (i32.eqz (struct.get $obj $n (local.get $table))))
-      ;; NEXT spans both generations. SLOT indexes the selected descriptor.
-      (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
-      (local.set $slot (local.get $next))
-      ,(cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $storage (local.get $scan)) 5)
-      ;; A cursor's canonical GC shape alone does not establish a valid
-      ;; descriptor, control mask or physical pair offset.
-      (br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
-      ,(cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
-      (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
-      (if (i32.ge_u (local.get $slot) (local.get $capacity))
-        (then
-          (br_if $miss (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
-          (local.set $slot (i32.sub (local.get $slot) (local.get $capacity)))
-          ,(cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $prior (local.get $scan)) 5)
-          (br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
-          ,(cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
-          (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
-          (br_if $miss (i32.ge_u (local.get $slot) (local.get $capacity)))))
+      ,(strong-hash-cursor-select-wat)
       (loop $advance
         ;; Reload the roots, position and storage after service. A nested
         ;; step can move NEXT. Do not service this same position twice.
@@ -723,32 +756,7 @@
                 (then (local.set $polled (local.get $next))
                   (call $thread-checkpoint)
                   (br $generation)))))))
-        ;; Tiny tables have an eight-bit mask and no prior generation.
-        ;; Both flat generations contain whole blocks of sixteen bytes,
-        ;; so NEXT and SLOT have the same lane. Skip empty (0) and deleted (1).
-        (local.set $controls (array.get $vector (local.get $descriptor) (i32.const 0)))
-        (local.set $live
-          (if (result i32) (ref.test (ref $packed-vector) (local.get $controls))
-            (then
-              ;; PACKED-CAPACITY for complete octet blocks. The checked
-              ;; pair vector already bounds CAPACITY below the array limit.
-              (local.set $packed (ref.cast (ref $packed-vector) (local.get $controls)))
-              (local.set $blocks (struct.get $packed-vector $blocks (local.get $packed)))
-              (br_if $invalid (i32.or
-                (i32.or (i32.ne (struct.get $packed-vector $kind (local.get $packed)) (i32.const 6))
-                        (i32.gt_u (struct.get $packed-vector $hash (local.get $packed)) (i32.const 67108863)))
-                (i32.or (i32.ne (struct.get $packed-vector $dimension (local.get $packed)) (local.get $capacity))
-                  (i32.or (i32.and (local.get $capacity) (i32.const 15))
-                    (i32.ne (array.len (local.get $blocks)) (i32.shr_u (local.get $capacity) (i32.const 4)))))))
-              (i8x16.bitmask (i8x16.gt_u
-                (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $slot) (i32.const 4)))
-                (i8x16.splat (i32.const 1)))))
-            (else
-              (br_if $invalid (i32.ne (local.get $capacity) (i32.const 8)))
-              ,(wat-decode-scalar-integer '$controls '$mask '$invalid)
-              (br_if $invalid (i64.gt_u (local.get $mask) (i64.const 255)))
-              (i32.wrap_i64 (local.get $mask)))))
-        (local.set $live (i32.shr_u (local.get $live) (i32.and (local.get $slot) (i32.const 15))))
+        ,(strong-hash-cursor-mask-wat)
         (if (i32.eqz (local.get $live))
           (then
             (br_if $miss (i32.or (local.get $units) (i32.lt_u (local.get $capacity) (i32.const 16))))

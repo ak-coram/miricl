@@ -30,10 +30,19 @@
 (define-wide-native-pair soundness-eight-left soundness-eight-right 8 :full)
 (define-wide-native-pair soundness-eight-captured-left soundness-eight-captured-right 8 :captured)
 
+(define-wide-native-recursion soundness-wide-full soundness-wide-full 11 :full
+  ((safety 0) (speed 3) (space 1) (debug 0)))
+
 (defun check-wide-native-recursion ()
-  (loop with depth = 1200
-        for (function arity) in '((soundness-wide-left 11) (soundness-five-left 5)
-                                  (soundness-eight-left 8) (soundness-eight-captured-left 8))
-        for args = (loop for i from 1 below arity collect i)
-        always (equal (multiple-value-list (apply function depth args))
-                      (list nil (* (1+ depth) (reduce #'+ args)) :state))))
+  (flet ((check (function args depth)
+           (equal (multiple-value-list (apply function depth args))
+                  (list nil (* (1+ depth) (reduce #'+ args)) :state))))
+    (and (loop for (function arity) in '((soundness-wide-left 11) (soundness-five-left 5)
+                                         (soundness-eight-left 8) (soundness-eight-captured-left 8))
+               for args = (loop for i from 1 below arity collect i)
+               always (check function args 1200))
+         ;; A warmed non-tail call retaining the whole value list used to
+         ;; keep a wide argument adapter live throughout the descent.
+         (let ((args (loop for i from 1 below 11 collect i)))
+           (and (loop repeat 384 always (check #'soundness-wide-full args 48))
+                (check #'soundness-wide-full args 1536))))))

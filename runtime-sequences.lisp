@@ -185,7 +185,7 @@
       #@(return (call $bool (i32.and (call $vectorp-native (local.get $x))
         (i32.and (i32.eq (call $array-kind (local.get $x)) (i32.const 2))
           (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'bit-vector-p))) (call $array-simple-p (local.get $x))))))))
-    (vector #@(return (call $vector-from-list (local.get $args) (call $length (local.get $args)))))
+    (vector #@(return_call $list-vector (local.get $args) (call $symbol (i32.const ,(runtime-symbol-id t)))))
     (svref (wat-arity 2) #@(return (call $vector-ref (call $car (local.get $args))
       (call $car (call $cdr (local.get $args))))))
     ((arrayp vectorp simple-vector-p)

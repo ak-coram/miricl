@@ -1970,14 +1970,19 @@ try {
     const invalidView = rank1Clone(nestedRefView, fields => {fields[rank1BackingSlot] = invalidTarget;});
     rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, invalidView));
   }
+  const across = rank1Value("(compile-native '(lambda (vector) (loop for value across vector count value)))");
   vm.vm[`core-set:${vectorType}`](refSource, 0, pair);
   vm.vm[`core-set:${vectorType}`](refSource, 1, pair);
   vm.vm[`core-set:${vectorType}`](refSource, 2, rank1Private);
+  rejectPacketOperation(() => vm.vm['native-call1'](across, refSource));
   rejectPacketOperation(() => vm.vm['native-aref-float-snapshot'](refSource, null, 2n, 1, 3));
   assert.equal(vm.vm['native-aref-snapshot'](refSource, rank1Index)[2], pair);
   rejectPacketOperation(() => vm.vm['native-call1'](bulkCopy, refSource));
   rejectPacketOperation(() => vm.vm['native-call2'](bulkReplace, refTarget, refSource));
   assert.equal(rank1ReadRaw(refTarget, 0n), null);
+  const [toVector, mixedVector, toList] = vm.javascript.list(
+    rank1Value('(cl-user::ref-sequence-converters)'), value => value);
+  rejectPacketOperation(() => call1(toList, refSource));
   const refPrefix = vm.vm['native-call3'](bulkSubseq, refSource, rank1Value('0'), rank1Value('2'));
   assert.equal(vm.vm['native-call2'](bulkReplace, refTarget, refPrefix), refTarget);
   assert.equal(rank1ReadRaw(refTarget, 0n), pair);
@@ -1985,9 +1990,27 @@ try {
   rejectPacketOperation(() => vm.vm['native-call2'](bulkFill, refTarget, rank1Private));
   assert.equal(rank1ReadRaw(refTarget, 0n), pair);
   assert.equal(vm.vm['native-call2'](bulkFill, refSource, pair), refSource);
+  rank1Equal(vm.vm['native-call1'](across, refSource), rank1Value('3'));
   const repairedCopy = vm.vm['native-call1'](bulkCopy, refSource);
   assert.notEqual(repairedCopy, refSource);
   assert.equal(rank1ReadRaw(repairedCopy, 2n), pair);
+  assert.deepEqual(vm.javascript.list(call1(toList, refSource), value => value === pair), [true, true, true]);
+  // Repair the interior CAR or dotted tail, then retry the same worker.
+  // Mixed inputs also exercise copying the list at a nonzero offset.
+  for (const [convert, expected] of [[toVector, [pair, null, elements[0]]],
+    [mixedVector, [null, pair, null, elements[0], vm.javascript.true]]]) {
+    const cons = vm.vm['native-cons'], last = cons(elements[0], null);
+    for (const [cell, path, replacement] of [
+      [cons(rank1Private, last), 2, null], [cons(null, rank1Private), 3, last],
+    ]) {
+      const source = cons(pair, cell);
+      rejectPacketOperation(() => call1(convert, source));
+      vm.vm['native-set-list-path'](replacement, cell, path);
+      const copy = call1(convert, source);
+      assert.equal(vm.vm['native-vector-length-inline'](copy), expected.length);
+      expected.forEach((value, i) => assert.equal(rank1ReadRaw(copy, BigInt(i)), value));
+    }
+  }
   for (const invalid of [rank1Private, rank1BrokenBits, rank1Cycle]) {
     rejectPacketOperation(() => vm.vm['native-call1'](bulkBitNot, invalid));
     const result = vm.vm['native-call1'](bulkBitNot, rank1Value('(make-array 257 :element-type \'bit :initial-element 0)'));
@@ -2353,7 +2376,6 @@ try {
                   (list nil '(1 2) cycle 42
                         (make-array nil :initial-element 0)
                         (make-array '(0 2)) (make-array '(2 2))))))`);
-  const across = rank1Value("(compile-native '(lambda (vector) (loop for value across vector count value)))");
   for (const invalid of [foreign, packets.empty(), rank1Private]) {
     rejectPacketOperation(() => vm.vm['native-call1'](across, invalid));
   }
@@ -3285,7 +3307,27 @@ try {
     rejectPacketOperation(() => capture(foreign, 0));
     rejectPacketOperation(() => capture(owner, -1));
     const fromPacket = vm.vm['native-close'](rawEntries.entry, parent, packets.make(location, null));
-    for (const closure of [owner, fromPacket]) {
+    const closures = [owner, fromPacket];
+    // Direct capture imports accept individual Lisp values. Their caller
+    // cannot supply its own bank or bypass admission of an unused slot.
+    for (const [name, make] of Object.entries(vm.vm)) {
+      const match = /^native-close(\d+)$/u.exec(name);
+      if (!match) continue;
+      const fields = Array(Number(match[1])).fill(sharedOperand);
+      fields[0] = location;
+      for (const i of fields.keys()) {
+        for (const bad of [digits, packets.empty(), foreign])
+          rejectPacketOperation(() => make(rawEntries.entry, parent, ...fields.with(i, bad), 0));
+      }
+      rejectPacketOperation(() => make(rawEntries.direct, parent, ...fields, 0));
+      rejectPacketOperation(() => make(rawEntries.entry, digits, ...fields, 0));
+      for (const arity of [-2, 17])
+        rejectPacketOperation(() => make(rawEntries.entry, parent, ...fields, arity));
+      const fn = make(rawEntries.entry, parent, ...fields, -1);
+      for (const [i, field] of fields.entries()) assert.equal(capture(fn, i), field);
+      closures.push(fn);
+    }
+    for (const closure of closures) {
       const slots = coreFields(closure).values[5];
       const set = vm.vm[`core-set:${vm.vm['core-object-type'](slots)}`];
       assert.equal(capture(closure, 0), location);
@@ -3314,7 +3356,7 @@ try {
     assert.equal(readCapture(owner, 0), originalFirst);
     vm.vm['native-cell-write'](location, changedFirst);
     assert.equal(capture(owner, 0), location);
-    assert.equal(readCapture(owner, 0), changedFirst);
+    for (const closure of closures) assert.equal(readCapture(closure, 0), changedFirst);
   }
   for (const invalid of [null, sharedOperand, digits, emptyVector, ...invalidVectors]) {
     rejectPacketOperation(() => vm.vm['native-cell-read'](invalid));

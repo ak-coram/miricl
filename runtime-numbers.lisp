@@ -1062,12 +1062,41 @@
                             (i64.const 2147483647)))
     #@(local.set ,term (i32.wrap_i64 (local.get $extreme)))))
 
+;; Do not signal on the speculative path. LENGTH on a list or a
+;; malformed descriptor belongs to ordinary code at the original site.
+;; The array worker independently certifies every physical access.
+(define-runtime-function $progression-active-limit (($input externref)) (externref)
+  (:locals ($x (ref null any)) ($header (ref $array)) ($size i32) ($fill i32))
+  #@(local.set $x (any.convert_extern (local.get $input)))
+  #@(block $miss
+    (block $known
+      (if (ref.test (ref $vector) (local.get $x))
+        (then (local.set $size (call $vector-shape-length (ref.cast (ref $vector) (local.get $x))))
+              (br $known)))
+      (if (ref.test (ref $packed-vector) (local.get $x))
+        (then (local.set $size (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $x))))
+              (br $known)))
+      (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $x))))
+      (local.set $header (ref.cast (ref $array) (local.get $x)))
+      (local.set $size (call $array-rank1-header-dimension (local.get $header)))
+      (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+      (local.set $fill (struct.get $array $fill (local.get $header)))
+      (if (i32.ge_s (local.get $fill) (i32.const 0)) (then (local.set $size (local.get $fill)))))
+    (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+    (return (extern.convert_any (ref.i31 (local.get $size)))))
+  #@(ref.null extern))
+
 ;; Shared checked range ingress. SHIFT includes the comparison adjustment.
 ;; Signed 30-bit endpoints leave room for both the bound displacement and
 ;; the bias. N counts complete steps in the requested direction.
 (define-runtime-section progression-inputs-wat ()
   #@(br_if $miss (i32.eqz (local.get $step)))
   #@(br_if $miss (i32.gt_u (i32.add (local.get $step) (i32.const 65536)) (i32.const 131072)))
+  ;; A disjoint SHIFT interval requests the vector's active length.
+  ;; Keep malformed counts distinct from a legitimate bound of zero.
+  #@(if (i32.gt_s (local.get $shift) (i32.const 131072))
+    (then (local.set $shift (i32.sub (local.get $shift) (i32.const 524288)))
+          (local.set $bound (call $progression-active-limit (local.get $bound)))))
   #@(br_if $miss (i32.gt_u (i32.add (local.get $shift) (i32.const 131072)) (i32.const 262144)))
   #@(br_if $miss (i32.gt_u (i32.add (local.get $bias) (i32.const 65536)) (i32.const 131072)))
   (wat-progression-integer '$ib '$it '$io '$index)
@@ -1135,7 +1164,7 @@
   ($division-head) ($single-limb-quotient) ($single-limb-remainder)
   ($idiv-magnitudes) ($idiv) ($irem-magnitude)
   ($quotient)
-  ($scalar-gcd) ($gcd) ($native-i31-range))
+  ($scalar-gcd) ($gcd) ($progression-active-limit) ($native-i31-range))
 
 (define-runtime-function $integer-one-p (($x :object)) (i32)
   #@(if (ref.test (ref i31) (local.get $x))

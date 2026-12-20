@@ -74,12 +74,15 @@
     (ref.cast (ref null $native-bytes) (any.convert_extern (local.get $code)))
     (ref.cast (ref $native-entry) (local.get $entry)) (local.get $size) (ref.null $native-direct-code))))
 
+(define-runtime-section native-check-closure-wat ()
+  (wat-fail-when #@(i32.eqz (i32.and (ref.test (ref $native-entry) (local.get $entry))
+    (ref.test (ref $native-function) (any.convert_extern (local.get $parent))))) :malformed-form))
+
 ;; Validate even on a cache hit. Neither lookup nor packet copying calls Lisp.
 (define-runtime-function $native-capture-count
     (($entry funcref) ($parent externref) ($captures externref)) (i32)
   (:locals ($values :nullable-object) ($count i64))
-  (wat-fail-when #@(i32.eqz (i32.and (ref.test (ref $native-entry) (local.get $entry))
-    (ref.test (ref $native-function) (any.convert_extern (local.get $parent))))) :malformed-form)
+  (native-check-closure-wat)
   #@(if (ref.is_null (local.get $captures)) (then (return (i32.const 0))))
   #@(local.set $values (call $native-checked-object (local.get $captures)))
   #@(if (ref.test (ref $objects) (local.get $values))
@@ -89,7 +92,20 @@
   (wat-fail-when #@(i64.gt_u (local.get $count) (i64.const 536870909)) :malformed-form)
   #@(i32.wrap_i64 (local.get $count)))
 
-;; F=1 denotes a general native entry; F=2+arity permits packed fixed calls.
+;; The entry and parent have passed NATIVE-CHECK-CLOSURE-WAT. VALUES
+;; holds owned slots and ends with a private NIL cache slot. The closure
+;; acquires no direct or scalar worker authority by construction.
+(define-runtime-section native-new-closure-wat ()
+  #@(extern.convert_any (struct.new $native-function (call $allocate-object-tag (i32.const 8))
+    (i32.const 0) (f64.convert_i32_s (i32.add (local.get $arity) (i32.const 2)))
+    (ref.null $digits)
+    (struct.get $obj $a (ref.cast (ref $obj) ,(native-object '(local.get $parent))))
+    (local.get $values) (ref.null eq)
+    (struct.get $native-function $module (ref.cast (ref $native-function) ,(native-object '(local.get $parent))))
+    (ref.cast (ref $native-entry) (local.get $entry))
+    (struct.get $native-function $code-size (ref.cast (ref $native-function) ,(native-object '(local.get $parent)))) (ref.null $native-direct-code))))
+
+;; F=1 denotes a general native entry. F=2+arity permits packed fixed calls.
 (define-runtime-function $native-close-with-arity
     (($entry funcref) ($parent externref) ($captures externref) ($arity i32) ($count i32)) (externref)
   (:locals ($values :nullable-object) ($vector (ref $vector)) ($bank (ref $native-bank)))
@@ -109,14 +125,7 @@
       (drop (call $fill-vector-from-list (local.get $vector) (local.get $values)))
       (array.set $vector (local.get $vector) (local.get $count) (ref.null eq))
       (local.set $values (local.get $vector))))
-  #@(extern.convert_any (struct.new $native-function (call $allocate-object-tag (i32.const 8))
-    (i32.const 0) (f64.convert_i32_s (i32.add (local.get $arity) (i32.const 2)))
-    (ref.null $digits)
-    (struct.get $obj $a (ref.cast (ref $obj) ,(native-object '(local.get $parent))))
-    (local.get $values) (ref.null eq)
-    (struct.get $native-function $module (ref.cast (ref $native-function) ,(native-object '(local.get $parent))))
-    (ref.cast (ref $native-entry) (local.get $entry))
-    (struct.get $native-function $code-size (ref.cast (ref $native-function) ,(native-object '(local.get $parent)))) (ref.null $native-direct-code))))
+  (native-new-closure-wat))
 
 (define-runtime-function $native-close
     (($entry funcref) ($parent externref) ($captures externref)) (externref)
@@ -371,9 +380,9 @@
         (ref.as_non_null (local.get $code)) (local.get $id))))))
   #@(local.get $function))
 
-;; Use the same checked lookup for listings and native markers. The first
-;; marker retains the code and table in the frame to avoid repeated casts.
-;; Count decoding can run Lisp, so even these first references may be stale.
+;; Listings and the general marker decoder share this checked lookup.
+;; Count decoding can run Lisp. The next marker must follow the live
+;; links again, even if the frame retains this code and table.
 (define-runtime-function $native-location-map
     (($function (ref $native-located-function))) ((ref null $vector) (ref null $obj) (ref null $vector))
   (:locals ($code (ref null $obj)) ($maps :nullable-object) ($table (ref null $vector)) ($id i32))
@@ -433,6 +442,7 @@
 
 (define-runtime-section set-frame-location-wat (source)
   (active-frame-wat)
+  #@(local.set $frame (call $materialize-backtrace-frame (local.get $slot)))
   (write-frame-location-wat source))
 
 (define-runtime-function $native-site-slow
@@ -457,49 +467,46 @@
 
 (define-runtime-function $native-site (($owner externref) ($index i32)) ()
   (:export-raw "native-site")
-  ;; A displaced frame can escape through the host. Check the sentinel,
-  ;; owner and every mutable link before changing its marker. A miss must
-  ;; preserve the ordinary decoder's errors and scheduling behavior.
-  (:locals ($function (ref $native-located-function)) ($active (ref $native-site-frame))
+  ;; Check the actual owner and all live links, even on a repeated site.
+  ;; A foreign or materialized frame keeps the general sentinel checks.
+  (:locals ($function (ref $native-located-function))
            ($slot i32) ($frame :nullable-object)
-           ($code (ref $obj)) ($table (ref $vector)) ($map (ref $vector))
+           ($table (ref $vector)) ($map (ref $vector))
            ($length i32) ($id i32) ($count i32))
   #@(drop (block $unlocated (result (ref null any))
     (local.set $function (br_on_cast_fail $unlocated (ref null any) (ref $native-located-function)
       (any.convert_extern (local.get $owner))))
     ,(active-frame-wat)
     (drop (block $ordinary (result (ref null eq))
-      (local.set $active (br_on_cast_fail $ordinary (ref null eq) (ref $native-site-frame)
-        (local.get $frame)))
-      (if (i32.eqz (ref.eq (struct.get $obj $c (local.get $active)) (global.get $location-marker)))
-        (then (return)))
-      (if (i32.eqz (ref.eq (struct.get $obj $a (local.get $active)) (local.get $function)))
-        (then (return)))
       (block $miss
+        (br_if $miss (i32.eqz (ref.eq (local.get $frame) (local.get $function))))
         (br_if $miss (i32.eqz (local.get $index)))
-        (local.set $code (struct.get $native-site-frame $code (local.get $active)))
-        (br_if $miss (i32.eqz (ref.eq (local.get $code)
-          (struct.get $native-located-function $debug-code (local.get $function)))))
-        (local.set $table (struct.get $native-site-frame $table (local.get $active)))
-        (br_if $miss (i32.eqz (ref.eq (local.get $table) (struct.get $obj $b (local.get $code)))))
+        (local.set $table (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
+          (struct.get $obj $b (br_on_cast_fail $ordinary (ref null eq) (ref $obj)
+            (struct.get $native-located-function $debug-code (local.get $function))))))
         (local.set $id (struct.get $native-located-function $debug-id (local.get $function)))
         (local.set $length (i32.sub (array.len (local.get $table)) (i32.const 1)))
         (br_if $miss (i32.or (i32.gt_u (local.get $length) (i32.const 536870910))
                               (i32.ge_u (local.get $id) (local.get $length))))
         ,(native-site-word-wat '$table '(local.get $length))
         (local.set $map (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
-          (struct.get $obj $b (local.get $active))))
-        (br_if $miss (i32.eqz (ref.eq (local.get $map) (array.get $vector (local.get $table) (local.get $id)))))
+          (array.get $vector (local.get $table) (local.get $id))))
         (br_if $miss (i32.ne (array.len (local.get $map)) (i32.const 5)))
         ,(native-site-word-wat '$map '(i32.const 4))
         (local.set $count (i31.get_u (br_on_cast_fail $ordinary (ref null eq) (ref i31)
           (array.get $vector (local.get $map) (i32.const 3)))))
         (br_if $miss (i32.or (i32.gt_u (local.get $count) (i32.const 4096))
                               (i32.gt_u (local.get $index) (local.get $count))))
-        (struct.set $obj $n (local.get $active) (local.get $index))
+        (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (global.get $backtrace-frames)
+          (i32.add (local.get $slot) (i32.const 64)))))
+          (then (array.set $objects (global.get $backtrace-frames)
+            (i32.add (local.get $slot) (i32.const 64)) (local.get $map))))
+        (array.set $objects (global.get $backtrace-frames)
+          (i32.add (local.get $slot) (i32.const 128)) (ref.i31 (local.get $index)))
         (return))
       (ref.null eq)))
-    (return_call $native-site-slow (local.get $function) (local.get $index) (local.get $slot) (local.get $frame)))))
+    (return_call $native-site-slow (local.get $function) (local.get $index) (local.get $slot)
+      (call $materialize-backtrace-frame (local.get $slot))))))
 
 ;; A nonservicing loop group may pass markers only if the next ordinary
 ;; iteration restores the site before any observation. Recheck the live
@@ -789,22 +796,61 @@
       (select (local.get $seed) (i32.sub (i32.const 0) (local.get $seed))
         (i32.ge_s (local.get $seed) (i32.const 0)))))))
 
+;; Compare a signed i31 against a fixed operand. Mask first for parity.
+;; Then use an unsigned offset into one interval, including the empty
+;; and universal intervals. EQ and EQL reach this code only after their
+;; two operands have been reduced to actual immediates or a type test.
+(define-runtime-function $native-i31-filter (($op i32) ($needle i32)) (i32 i32 i32)
+  #@(if (i32.eq (local.get $op) (i32.const 9))
+    (then (return (i32.const 1) (i32.const 1) (i32.const 1))))
+  #@(if (i32.le_u (i32.sub (local.get $op) (i32.const 1)) (i32.const 2))
+    (then (return (i32.const -1) (local.get $needle) (i32.const 1))))
+  #@(if (i32.eq (local.get $op) (i32.const 4))
+    (then (return (i32.const -1) (i32.const -1073741824)
+      (i32.add (local.get $needle) (i32.const 1073741824)))))
+  #@(if (i32.eq (local.get $op) (i32.const 5))
+    (then (return (i32.const -1) (i32.add (local.get $needle) (i32.const 1))
+      (i32.sub (i32.const 1073741823) (local.get $needle)))))
+  ;; Only INTEGERP succeeds on a physical immediate. A zero operator
+  ;; produces a false exit condition, leaving the update unconditional.
+  #@(i32.const 0) #@(i32.const 0)
+  #@(i32.eq (local.get $op) (i32.const 10)))
+
+(defun wat-native-i31-test (lane)
+  `(i32.lt_u (i32.sub (i32.and ,lane (local.get $test-mask))
+               (local.get $test-low)) (local.get $test-size)))
+
+;; The grant checked this position and resolved the logical width once.
+;; Shifts select the containing word and then its lane. The sign bit is
+;; zero on unsigned storage. Ignore all physical padding before extension.
+(defun wat-native-i31-lane (blocks position)
+  `(i32.sub (i32.xor (local.get $sign)
+     (i32.and (local.get $mask) (i32.wrap_i64 (i64.shr_u
+       (call $array-word-get ,blocks
+         (i32.shr_u ,position (i32.sub (i32.const 6) (local.get $scale))))
+       (i64.extend_i32_u (i32.shl ,position (local.get $scale))))))) (local.get $sign)))
+
 ;; A single observed lane, optionally translated by a small integer.
 ;; The ordinary scalar loop takes over at the first unconsumed element.
 ;; WEIGHTS selects addition, subtraction, or term minus prior result.
 ;; START is the lower physical endpoint, independent of direction.
+;; A filter tests the original immediate. Count only committed hits,
+;; including when the next selected arithmetic operation would overflow.
 (define-runtime-function $native-reduction-prefix
     (($data :object) ($start i32) ($n i32) ($step i32) ($kind i32)
-     ($seed i32) ($weights i32) ($delta i32) ($codes i32)) (i32 i32)
+     ($seed i32) ($weights i32) ($delta i32) ($codes i32)
+     ($filter i32) ($invert i32) ($needle i32)) (i32 i32 i32)
   (:locals ($scale i32) ($width i32) ($reverse i32) ($alternate i32) ($minus i32)
-           ($sum i64) ($value i64) ($next i64) ($done i32) ($item :nullable-object)
+           ($sum i64) ($value i64) ($next i32) ($done i32) ($item :nullable-object)
+           ($hits i32) ($lane i32) ($small i32) ($mask i32) ($sign i32)
+           ($test-mask i32) ($test-low i32) ($test-size i32)
            ($blocks (ref null $array-blocks)) ($block v128) ($high i64))
   #@(local.set $reverse (i32.lt_s (local.get $step) (i32.const 0)))
   #@(local.set $minus (i32.eq (local.get $weights) (i32.const 256)))
   #@(local.set $alternate (i32.eq (local.get $weights) (i32.const 65536)))
   #@(if (i32.eqz (i32.or (i32.eq (local.get $weights) (i32.const 1))
                          (i32.or (local.get $minus) (local.get $alternate))))
-    (then (return (i32.const 0) (i32.const 0))))
+    (then (return (i32.const 0) (i32.const 0) (i32.const 0))))
   #@(if (local.get $kind)
     (then
       (local.set $blocks (ref.cast (ref $array-blocks) (local.get $data)))
@@ -814,6 +860,7 @@
   ;; active, require that every read and intermediate result remains
   ;; immediate. Otherwise no intermediate promotion is observable.
   #@(block $scalar
+    (br_if $scalar (local.get $filter))
     (br_if $scalar (i32.ne (local.get $step)
       (select (i32.const -1) (i32.const 1) (local.get $reverse))))
     (br_if $scalar (i32.gt_u (local.get $scale) (i32.const 5)))
@@ -850,56 +897,72 @@
       (select (i32.sub (i32.const 0) (local.get $seed)) (local.get $seed)
         (i32.and (local.get $alternate) (local.get $n))))))
     (if (i64.gt_u (i64.add (local.get $sum) (i64.const 1073741824)) (i64.const 2147483647))
-      (then (return (i32.const 0) (i32.const 0))))
-    (return (i32.wrap_i64 (local.get $sum)) (local.get $n)))
+      (then (return (i32.const 0) (i32.const 0) (i32.const 0))))
+    (return (i32.wrap_i64 (local.get $sum)) (local.get $n) (i32.const 0)))
   ;; With active service, preserve the proven scalar charge only while
   ;; every operand and result is immediate. The same guard handles wide
   ;; packed slots and non-unit physical strides.
-  #@(local.set $sum (i64.extend_i32_s (local.get $seed)))
+  #@(call $native-i31-filter (local.get $filter) (local.get $needle))
+  #@(local.set $test-size) #@(local.set $test-low) #@(local.set $test-mask)
+  #@(if (local.get $kind)
+    (then
+      (call $native-packed-kind-layout (local.get $kind) (local.get $n))
+      (local.set $sign) (local.set $mask) (drop) (local.set $small)))
   #@(if (local.get $reverse)
     (then (local.set $start (i32.sub (local.get $start)
       (i32.mul (i32.sub (local.get $n) (i32.const 1)) (local.get $step))))))
   #@(block $finish (loop $next
-    (if (local.get $kind)
-      (then
-        (if (i32.eq (local.get $scale) (i32.const 7))
-          (then
-            (local.set $block (array.get $array-blocks (local.get $blocks) (local.get $start)))
-            (local.set $value (i64x2.extract_lane 0 (local.get $block)))
-            (local.set $high (call $array-extend-lane (i64x2.extract_lane 1 (local.get $block))
-              (select (i32.add (local.get $width) (i32.const 64))
-                      (i32.sub (local.get $width) (i32.const 64))
-                      (i32.lt_s (local.get $width) (i32.const 0)))))
-            (br_if $finish (i64.ne (local.get $high) (i64.shr_s (local.get $value) (i64.const 63)))))
-          (else
-            (local.set $value (call $array-extend-lane (call $array-slot-get
-              (ref.as_non_null (local.get $blocks)) (local.get $start) (local.get $scale)) (local.get $width)))))
-        (br_if $finish (i32.and (i32.ge_s (local.get $width) (i32.const 0))
-                                (i64.lt_s (local.get $value) (i64.const 0))))
-        (br_if $finish (i64.gt_u (i64.add (local.get $value) (i64.const 1073741824)) (i64.const 2147483647))))
-      (else
-        (local.set $item (array.get $vector (ref.cast (ref $vector) (local.get $data)) (local.get $start)))
-        (if (local.get $codes)
-          (then
-            (br_if $finish (i32.eqz (ref.test (ref $obj) (local.get $item))))
-            (br_if $finish (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $item))) (i32.const 16)))
-            (local.set $value (i64.extend_i32_u (struct.get $obj $n (ref.cast (ref $obj) (local.get $item))))))
-          (else
-            (br_if $finish (i32.eqz (ref.test (ref i31) (local.get $item))))
-            (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $item)))))))))
+    (block $loaded
+      (if (i32.eqz (local.get $kind))
+        (then
+          (local.set $item (array.get $vector (ref.cast (ref $vector) (local.get $data)) (local.get $start)))
+          (if (local.get $codes)
+            (then
+              (br_if $finish (i32.eqz (ref.test (ref $obj) (local.get $item))))
+              (br_if $finish (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $item))) (i32.const 16)))
+              (local.set $lane (struct.get $obj $n (ref.cast (ref $obj) (local.get $item)))))
+            (else
+              (br_if $finish (i32.eqz (ref.test (ref i31) (local.get $item))))
+              (local.set $lane (i31.get_s (ref.cast (ref i31) (local.get $item))))))
+          (br $loaded)))
+      (if (local.get $small)
+        (then
+          (local.set $lane ,(wat-native-i31-lane '(ref.as_non_null (local.get $blocks)) '(local.get $start)))
+          (br $loaded)))
+      (if (i32.eq (local.get $scale) (i32.const 7))
+        (then
+          (local.set $block (array.get $array-blocks (local.get $blocks) (local.get $start)))
+          (local.set $value (i64x2.extract_lane 0 (local.get $block)))
+          (local.set $high (call $array-extend-lane (i64x2.extract_lane 1 (local.get $block))
+            (select (i32.add (local.get $width) (i32.const 64))
+                    (i32.sub (local.get $width) (i32.const 64))
+                    (i32.lt_s (local.get $width) (i32.const 0)))))
+          (br_if $finish (i64.ne (local.get $high) (i64.shr_s (local.get $value) (i64.const 63)))))
+        (else
+          (local.set $value (call $array-extend-lane (call $array-slot-get
+            (ref.as_non_null (local.get $blocks)) (local.get $start) (local.get $scale)) (local.get $width)))))
+      (br_if $finish (i32.and (i32.ge_s (local.get $width) (i32.const 0))
+                              (i64.lt_s (local.get $value) (i64.const 0))))
+      (br_if $finish (i64.gt_u (i64.add (local.get $value) (i64.const 1073741824)) (i64.const 2147483647)))
+      (local.set $lane (i32.wrap_i64 (local.get $value))))
     (if (local.get $codes)
-      (then (br_if $finish ,(wat-invalid-character-code '(i32.wrap_i64 (local.get $value))))))
-    (local.set $value (i64.add (local.get $value) (i64.extend_i32_s (local.get $delta))))
-    (br_if $finish (i64.gt_u (i64.add (local.get $value) (i64.const 1073741824)) (i64.const 2147483647)))
-    (local.set $next (i64.add
-      (select (i64.sub (i64.const 0) (local.get $value)) (local.get $value) (local.get $minus))
-      (select (i64.sub (i64.const 0) (local.get $sum)) (local.get $sum) (local.get $alternate))))
-    (br_if $finish (i64.gt_u (i64.add (local.get $next) (i64.const 1073741824)) (i64.const 2147483647)))
-    (local.set $sum (local.get $next))
+      (then (br_if $finish ,(wat-invalid-character-code '(local.get $lane)))))
+    (block $skip
+      (br_if $skip (i32.xor (local.get $invert) ,(wat-native-i31-test '(local.get $lane))))
+      ;; The bounded translation and every sum or difference of two i31s
+      ;; fit signed i32. Stop *before* a selected intermediate goes wide.
+      (local.set $lane (i32.add (local.get $lane) (local.get $delta)))
+      (br_if $finish (i32.lt_s (i32.add (local.get $lane) (i32.const 1073741824)) (i32.const 0)))
+      (local.set $next (i32.add
+        (select (i32.sub (i32.const 0) (local.get $lane)) (local.get $lane) (local.get $minus))
+        (select (i32.sub (i32.const 0) (local.get $seed)) (local.get $seed) (local.get $alternate))))
+      (br_if $finish (i32.lt_s (i32.add (local.get $next) (i32.const 1073741824)) (i32.const 0)))
+      (local.set $seed (local.get $next))
+      (local.set $hits (i32.add (local.get $hits) (i32.const 1))))
     (local.set $done (i32.add (local.get $done) (i32.const 1)))
     (local.set $start (i32.add (local.get $start) (local.get $step)))
     (br_if $next (i32.ne (local.get $done) (local.get $n)))))
-  #@(i32.wrap_i64 (local.get $sum)) #@(local.get $done))
+  #@(local.get $seed) #@(local.get $done) #@(local.get $hits))
 
 ;; A standard CALL can owe APPLY as well. Check the actual private
 ;; binding and builtin header before charging its fixed success path.
@@ -1084,14 +1147,15 @@
      ($other i32) ($item :nullable-object) ($op i32) ($flags i32) ($kind i32)) (i32)
   (:locals ($scale i32) ($width i32) ($paired i32) ($reverse i32) ($small i32)
            ($count i32) ($subtotal i32) ($lo i32) ($hi i32)
+           ($mask i32) ($sign i32) ($test-mask i32) ($test-low i32) ($test-size i32)
            ($hit i32) ($left i32) ($right i32) ($test i32) ($i i32))
   #@(block $miss
     (local.set $count (i32.and (local.get $flags) (i32.const ,+packed-scan-count+)))
     (local.set $paired (i32.ge_s (local.get $other) (i32.const 0)))
     (local.set $reverse (i32.lt_s (local.get $step) (i32.const 0)))
     (local.set $width (array.get $digits (global.get $array-widths) (local.get $kind)))
-    (local.set $small (i32.and (call $array-numeric-request-p (local.get $kind) (i32.const 4))
-      (i32.le_u (i32.add (local.get $width) (i32.const 31)) (i32.const 61))))
+    (call $native-packed-kind-layout (local.get $kind) (local.get $n))
+    (local.set $sign) (local.set $mask) (local.set $scale) (local.set $small)
     (if (i32.or (i32.eq (local.get $op) (i32.const 1))
                 (i32.and (i32.gt_u (local.get $op) (i32.const 5)) (i32.ne (local.get $op) (i32.const 9))))
       (then
@@ -1113,7 +1177,9 @@
                   (br_if $miss ,(wat-invalid-character-code '(local.get $left)))
                   (local.set $start (i32.add (local.get $start) (local.get $step)))
                   (br_if $characters (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))))
-            (return (select (i32.const 0) (i32.const -1) (i32.xor (local.get $flags) (local.get $test)))))))
+            (return (select (select (local.get $n) (i32.const 0) (local.get $count))
+                            (select (i32.const 0) (i32.const -1) (local.get $count))
+                            (i32.xor (i32.and (local.get $flags) (i32.const 1)) (local.get $test)))))))
       (else (br_if $miss (i32.eqz (local.get $small)))))
     (if (i32.and (i32.ge_u (local.get $op) (i32.const 2))
                  (i32.le_u (local.get $op) (i32.const 5)))
@@ -1165,20 +1231,19 @@
       (then
         (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $item))))
         (local.set $right (i31.get_s (ref.cast (ref i31) (local.get $item))))))
-    (local.set $scale (call $array-kind-scale (local.get $kind)))
+    (call $native-i31-filter (local.get $op) (local.get $right))
+    (local.set $test-size) (local.set $test-low) (local.set $test-mask)
     (loop $next
-      (local.set $left (i32.wrap_i64 (call $array-extend-lane (call $array-slot-get
-        (local.get $data) (local.get $start) (local.get $scale)) (local.get $width))))
+      (local.set $left ,(wat-native-i31-lane '(local.get $data) '(local.get $start)))
       (if (local.get $paired)
         (then
-          (local.set $right (i32.wrap_i64 (call $array-extend-lane (call $array-slot-get
-            (local.get $data) (local.get $other) (local.get $scale)) (local.get $width))))
-          (local.set $other (i32.add (local.get $other) (local.get $step)))))
-      (local.set $test (select (i32.eq (local.get $left) (local.get $right))
-        (select (i32.and (local.get $left) (i32.const 1))
-          (select (i32.lt_s (local.get $left) (local.get $right)) (i32.gt_s (local.get $left) (local.get $right))
-            (i32.eq (local.get $op) (i32.const 4))) (i32.eq (local.get $op) (i32.const 9)))
-        (i32.le_u (local.get $op) (i32.const 3))))
+          (local.set $right ,(wat-native-i31-lane '(local.get $data) '(local.get $other)))
+          (local.set $other (i32.add (local.get $other) (local.get $step)))
+          (local.set $test (select (i32.eq (local.get $left) (local.get $right))
+            (select (i32.lt_s (local.get $left) (local.get $right)) (i32.gt_s (local.get $left) (local.get $right))
+              (i32.eq (local.get $op) (i32.const 4)))
+            (i32.le_u (local.get $op) (i32.const 3)))))
+        (else (local.set $test ,(wat-native-i31-test '(local.get $left)))))
       (if (i32.xor (local.get $test) (i32.and (local.get $flags) (i32.const 1)))
         (then (if (i32.eqz (local.get $count)) (then (return (local.get $i))))
           (local.set $subtotal (i32.add (local.get $subtotal) (i32.const 1)))))
@@ -1191,18 +1256,28 @@
 ;; The grant covers the whole window. Probe only its read-only tests,
 ;; shrinking the prefix after each test. No edge can service during this
 ;; interval, including malformed inputs. No storage reference survives it.
+;; For a single conditional update retain the visit count even if no
+;; element matches. Return the updated sum, visits and selected visits.
 (define-runtime-function $native-predicate-prefix
     (($data :object) ($start i32) ($n i32) ($step i32) ($kind i32) ($span i32)
-     ($routes i32) ($sources i32) ($slots i32) ($axis externref) ($owner externref)) (i32)
+     ($routes i32) ($sources i32) ($slots i32) ($axis externref) ($owner externref)
+     ($sum i32) ($delta i32) ($conditional i32)) (i32 i32 i32)
   (:locals ($bank (ref null $vector-base)) ($size i32) ($index i32) ($item :nullable-object)
-           ($source i32) ($left i32) ($other i32) ($op i32) ($flags i32) ($hit i32))
+           ($source i32) ($left i32) ($other i32) ($op i32) ($flags i32) ($hit i32)
+           ($lower i32) ($update i32) ($needle i32))
   #@(block $miss
+    (local.set $lower (local.get $start))
+    (if (local.get $conditional)
+      (then
+        (br_if $miss (i32.gt_u (local.get $routes) (i32.const 255)))
+        (local.set $update (i32.and (i32.shr_u (local.get $sources) (i32.const 8)) (i32.const 3)))
+        (local.set $sources (i32.and (local.get $sources) (i32.const 15)))))
     (if (local.get $slots)
       (then (call $native-transfer-bank (local.get $owner)) (local.set $size) (local.set $bank)))
     (if (i32.lt_s (local.get $step) (i32.const 0))
       (then (local.set $start (i32.sub (local.get $start)
         (i32.mul (i32.sub (local.get $n) (i32.const 1)) (local.get $step))))))
-    (loop $next
+    (block $counted (loop $next
       (local.set $left (i32.and (i32.shr_u (local.get $routes) (i32.const 5)) (i32.const 7)))
       (br_if $miss (i32.ge_u (local.get $left) (local.get $span)))
       (local.set $left (i32.add (local.get $start) (local.get $left)))
@@ -1238,22 +1313,98 @@
         (br_if $miss (i32.gt_u (local.get $source) (i32.const 13)))
         (if (i32.eq (local.get $source) (i32.const 12)) (then (local.set $item (ref.i31 (i32.const 0)))))
         (if (i32.eq (local.get $source) (i32.const 13)) (then (local.set $item (call $bool (i32.const 1))))))
+      (if (local.get $conditional)
+        (then
+          (br_if $miss (local.get $slots))
+          (if (local.get $update)
+            (then
+              (br_if $miss (i32.ne (local.get $span) (i32.const 1)))
+              (if (local.get $kind)
+                (then (br_if $miss (i32.eqz (call $array-numeric-request-p (local.get $kind) (i32.const 4))))))
+              (if (i32.le_u (local.get $op) (i32.const 5))
+                (then
+                  (if (i32.ge_s (local.get $other) (i32.const 0))
+                    ;; Comparing the sole immediate lane with itself.
+                    (then (local.set $op (select (i32.const 10) (i32.const 6)
+                      (i32.le_u (local.get $op) (i32.const 3)))))
+                    (else
+                      (if (ref.test (ref i31) (local.get $item))
+                        (then (local.set $needle (i31.get_s (ref.cast (ref i31) (local.get $item)))))
+                        (else
+                          ;; A physical i31 cannot be EQ or EQL to NIL or T.
+                          (br_if $miss (i32.gt_u (local.get $op) (i32.const 2)))
+                          (br_if $miss (i32.eqz (i32.or (ref.is_null (local.get $item))
+                            (ref.eq (local.get $item) (call $bool (i32.const 1))))))
+                          (local.set $op (i32.const 6))))))))
+              (return_call $native-reduction-prefix (local.get $data) (local.get $lower)
+                (local.get $n) (local.get $step) (local.get $kind) (local.get $sum)
+                (i32.shl (i32.const 1) (i32.shl (i32.sub (local.get $update) (i32.const 1)) (i32.const 3)))
+                (local.get $delta) (i32.const 0) (local.get $op) (local.get $flags) (local.get $needle))))
+          ;; The route identifies the *exit* from the updating arm.
+          (local.set $flags (i32.xor (local.get $flags) (i32.const ,(logior 1 +packed-scan-count+))))))
       (local.set $hit (if (result i32) (local.get $kind)
         (then (call $native-packed-predicate (ref.cast (ref $array-blocks) (local.get $data))
           (local.get $left) (local.get $n) (local.get $step) (local.get $other)
           (local.get $item) (local.get $op) (local.get $flags) (local.get $kind)))
         (else (call $vector-item-scan (ref.cast (ref $vector) (local.get $data))
           (local.get $left) (local.get $n) (local.get $step) (local.get $other)
-          (local.get $item) (local.get $op) (i32.or (local.get $flags) (i32.const ,+scan-prefix+))))))
+          (local.get $item) (local.get $op) (i32.or (local.get $flags)
+            (select (i32.const 0) (i32.const ,+scan-prefix+) (local.get $conditional)))))))
+      (if (local.get $conditional)
+        (then (br_if $miss (i32.gt_u (local.get $hit) (local.get $n))) (br $counted)))
       (br_if $miss (i32.lt_s (local.get $hit) (i32.const -1)))
       (if (i32.lt_u (local.get $hit) (local.get $n)) (then (local.set $n (local.get $hit))))
-      (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $n)) (then (return (i32.const 0) (i32.const 0) (i32.const 0))))
       (local.set $sources (i32.shr_u (local.get $sources) (i32.const 4)))
       (local.set $routes (i32.shr_u (local.get $routes) (i32.const 8)))
       (br_if $next (local.get $routes)))
     (br_if $miss (i32.or (local.get $slots) (local.get $sources)))
-    (return (local.get $n)))
-  #@(i32.const -1))
+    (local.set $hit (local.get $n)))
+    ;; Fewer than 2048 additions of a signed 16-bit step to an i31
+    ;; fit i32. Checking the endpoint admits every intermediate.
+    (local.set $sum (i32.add (local.get $sum) (i32.mul (local.get $hit) (local.get $delta))))
+    (br_if $miss (i32.gt_u (i32.add (local.get $sum) (i32.const 1073741824)) (i32.const 2147483647)))
+    (return (local.get $sum) (local.get $n) (local.get $hit)))
+  #@(i32.const 0) #@(i32.const -1) #@(i32.const 0))
+
+;; When a conditional arm has its own observations, a miss frees part
+;; of the original grant. Spend that credit on more complete iterations
+;; before returning to the scalar loop. The caller checked the physical
+;; interval for the cheapest arm. Each strip fits even the expensive arm.
+;; No service, mutable observation or reservation occurs between strips.
+(define-runtime-function $native-conditional-strips
+    (($data :object) ($first i32) ($left i32) ($stride i32) ($kind i32) ($span i32)
+     ($routes i32) ($weights i32) ($slots i32) ($axis externref) ($owner externref)
+     ($sum i32) ($strip i32) ($budget i32) ($cost i32) ($debit i32)) (i32 i32 i32)
+  (:locals ($done i32) ($hits i32) ($visited i32) ($selected i32) ($next i32)
+           ($reverse i32) ($origin i32))
+  #@(local.set $reverse (i32.lt_s (local.get $stride) (i32.const 0)))
+  #@(block $finish (loop $more
+    ;; Both prefix workers expect the *lower* address, even in reverse.
+    (local.set $origin (i32.add (local.get $first) (i32.mul (local.get $stride)
+      (select (i32.sub (local.get $strip) (local.get $left)) (local.get $done) (local.get $reverse)))))
+    (call $native-predicate-prefix (local.get $data)
+      (local.get $origin) (local.get $strip) (local.get $stride) (local.get $kind) (local.get $span)
+      (local.get $routes) (i32.and (local.get $weights) (i32.const 65535))
+      (local.get $slots) (local.get $axis) (local.get $owner) (local.get $sum)
+      (i32.shr_s (local.get $weights) (i32.const 16)) (i32.const 1))
+    (local.set $selected) (local.set $visited) (local.set $next)
+    (if (i32.le_s (local.get $visited) (i32.const 0))
+      (then (br_if $finish (local.get $done))
+            (return (i32.const 0) (local.get $visited) (i32.const 0))))
+    (local.set $sum (local.get $next))
+    (local.set $done (i32.add (local.get $done) (local.get $visited)))
+    (local.set $hits (i32.add (local.get $hits) (local.get $selected)))
+    (br_if $finish (i32.lt_u (local.get $visited) (local.get $strip)))
+    (local.set $left (i32.sub (local.get $left) (local.get $visited)))
+    (br_if $finish (i32.eqz (local.get $left)))
+    (local.set $budget (i32.sub (local.get $budget)
+      (i32.sub (i32.mul (local.get $visited) (local.get $cost))
+        (i32.mul (i32.sub (local.get $visited) (local.get $selected)) (local.get $debit)))))
+    (local.set $strip (i32.div_u (local.get $budget) (local.get $cost)))
+    (local.set $strip ,(wat-unsigned-min '(local.get $strip) '(local.get $left)))
+    (br_if $more (local.get $strip))))
+  #@(local.get $sum) #@(local.get $done) #@(local.get $hits))
 
 ;; Probe the same location as SYMBOL-VALUE without signaling before the
 ;; ordinary read. A read-only group can reuse its value until the next
@@ -1299,6 +1450,9 @@
 ;; an array read, CHAR or SCHAR. Bit 25 records a standard CHAR-INT call.
 ;; Bit 26 selects a read-only predicate prefix. ROUTES then holds predicate
 ;; bytes, WEIGHTS the four source nibbles and a signed second step.
+;; For a single predicate, a second source of 15 means both arms continue.
+;; WEIGHTS bits 8..9 select a count or signed lane update. Bits 10..11
+;; charge only the updating arm. Its step translates the selected lane.
 ;; Bits 27..31 hold a one-based special variable slot. INPUT then carries
 ;; the actual closure. Recheck its current bank and binding each grant.
 ;; A read-only reduction needs no setter slots.
@@ -1314,7 +1468,8 @@
            ($rank i32) ($op i32) ($id i32) ($kind i32) ($scale i32) ($width i32)
            ($span i32) ($first i32) ($count i32) ($i i32) ($offset i32) ($arg i32)
            ($mask i32) ($clear i32) ($data :nullable-object) ($codes i32)
-           ($trailing i32) ($stride i32) ($shape :digits) ($tests i32))
+           ($trailing i32) ($stride i32) ($shape :digits) ($tests i32)
+           ($conditional i32) ($debit i32) ($hits i32) ($strip i32) ($budget i32))
   #@(block $miss
     ,(progression-inputs-wat)
     (local.set $requested (local.get $n))
@@ -1351,6 +1506,22 @@
         (br_if $miss (i32.and (local.get $mode) (i32.const 1048576)))
         (br_if $miss (i32.eqz (local.get $routes)))
         (local.set $tests (local.get $routes))
+        (if (local.tee $conditional (i32.eq (i32.and (local.get $weights) (i32.const 240)) (i32.const 240)))
+          (then
+            (local.set $debit (i32.and (i32.shr_u (local.get $weights) (i32.const 10)) (i32.const 63)))
+            (br_if $miss (i32.gt_u (local.get $debit) (i32.const 2)))
+            (br_if $miss (i32.ge_u (local.get $debit) (local.get $cost)))
+            (if (i32.and (i32.ne (local.get $debit) (i32.const 0))
+                         (i32.lt_u (local.get $n) (local.get $requested)))
+              (then
+                ;; The ordinary limit already ruled out pending service.
+                ;; Keep one unit free until the next ordinary observation.
+                (local.set $budget (i32.sub
+                  (call $native-work-limit (i32.const ,+thread-work-max-units+)) (i32.const 1)))
+                (local.set $strip (local.get $n))
+                (local.set $n (i32.div_u (local.get $budget)
+                  (i32.sub (local.get $cost) (local.get $debit))))
+                (local.set $n ,(wat-unsigned-min '(local.get $n) '(local.get $requested)))))))
         (local.set $routes (i32.const 0))
         (local.set $mode (i32.xor (local.get $mode) (i32.const 67108864)))))
     (if (local.tee $codes (i32.shr_u (local.get $mode) (i32.const 23)))
@@ -1465,18 +1636,24 @@
         (then
           (if (local.get $codes)
             (then (br_if $miss (i32.ne (local.get $kind) (i32.const 1)))))
-          (local.set $n (call $native-predicate-prefix (ref.as_non_null (local.get $data))
-            (local.get $first) (local.get $n) (local.get $stride) (local.get $kind) (local.get $span)
-            (local.get $tests) (i32.and (local.get $weights) (i32.const 65535))
-            (local.get $slots) (local.get $axis) (local.get $owner)))
+          (if (local.get $strip)
+            (then
+              (call $native-conditional-strips (ref.as_non_null (local.get $data))
+                (local.get $first) (local.get $n) (local.get $stride) (local.get $kind) (local.get $span)
+                (local.get $tests) (local.get $weights) (local.get $slots)
+                (local.get $axis) (local.get $owner) (local.get $sum) (local.get $strip)
+                (local.get $budget) (local.get $cost) (local.get $debit))
+              (local.set $hits) (local.set $n) (local.set $sum))
+            (else
+              (call $native-predicate-prefix (ref.as_non_null (local.get $data))
+                (local.get $first) (local.get $n) (local.get $stride) (local.get $kind) (local.get $span)
+                (local.get $tests) (i32.and (local.get $weights) (i32.const 65535))
+                (local.get $slots) (local.get $axis) (local.get $owner) (local.get $sum)
+                (i32.shr_s (local.get $weights) (i32.const 16)) (local.get $conditional))
+              (local.set $hits) (local.set $n) (local.set $sum)))
           (br_if $miss (i32.lt_s (local.get $n) (i32.const 0)))
           (if (i32.eqz (local.get $n))
             (then (return (i32.const 0) (i32.const 0) (i32.const 0))))
-          ;; At most 2047 additions of a signed 16-bit step to an i31
-          ;; fit i32. Checking the endpoint admits every intermediate.
-          (local.set $sum (i32.add (local.get $sum)
-            (i32.mul (local.get $n) (i32.shr_s (local.get $weights) (i32.const 16)))))
-          (br_if $miss (i32.gt_u (i32.add (local.get $sum) (i32.const 1073741824)) (i32.const 2147483647)))
           (br $committed)))
     (if (local.get $codes)
       (then
@@ -1493,8 +1670,9 @@
         (then
           (call $native-reduction-prefix (ref.as_non_null (local.get $data))
             (local.get $first) (local.get $n) (local.get $stride) (local.get $kind)
-            (local.get $sum) (local.get $weights) (local.get $slots) (local.get $codes))
-          (local.set $n) (local.set $sum)
+            (local.get $sum) (local.get $weights) (local.get $slots) (local.get $codes)
+            (i32.const 0) (i32.const 0) (i32.const 0))
+          (drop) (local.set $n) (local.set $sum)
           (br_if $miss (i32.eqz (local.get $n)))
           (br $committed)))
       (br_if $miss (i32.eqz (local.get $kind)))
@@ -1534,7 +1712,9 @@
         (local.get $span) (local.get $kind) (local.get $scale) (local.get $width)
         (local.get $routes) (local.get $weights))))))
     (if (local.get $clear) (then (call $clear-values)))
-    (local.set $cost (i32.mul (local.get $n) (local.get $cost)))
+    ;; Admission used the expensive path. Debit only observed work.
+    (local.set $cost (i32.sub (i32.mul (local.get $n) (local.get $cost))
+      (i32.mul (i32.sub (local.get $n) (local.get $hits)) (local.get $debit))))
     (if (i32.and (i32.ne (i32.and (local.get $mode) (i32.const 1048576)) (i32.const 0))
                  (i32.eq (local.get $n) (local.get $requested)))
       (then (local.set $cost (i32.sub (local.get $cost) (i32.const 1)))))
@@ -1697,6 +1877,34 @@
 (define-native-exact-arguments $native-args2 "native-args2" ($a $b))
 (define-native-exact-arguments $native-args3 "native-args3" ($a $b $c))
 (define-native-exact-arguments $native-args4 "native-args4" ($a $b $c $d))
+
+;; Only the exact constructors below pass a bank to this private helper.
+;; The same WasmGC type in another module would not prove ownership.
+(define-runtime-function $native-close-owned
+    (($entry funcref) ($parent externref) ($values (ref $native-bank)) ($arity i32)) (externref)
+  (native-check-closure-wat)
+  (wat-fail-when #@(i32.gt_u (i32.add (local.get $arity) (i32.const 1)) (i32.const 17))
+    :malformed-form)
+  (native-new-closure-wat))
+
+(defun native-exact-closure-wat (arguments)
+  ;; Check every external field in order before publishing fresh storage.
+  ;; No callback or service separates admission from delivery of the bank.
+  #@(return_call $native-close-owned (local.get $entry) (local.get $parent)
+    (array.new_fixed $native-bank ,(1+ (length arguments))
+      ,@(native-checked-operands-wat arguments) (ref.null eq))
+    (local.get $arity)))
+
+(defmacro define-native-exact-closure (name export arguments)
+  `(define-runtime-function ,name
+       (($entry funcref) ($parent externref)
+        ,@(loop for arg in arguments collect (list arg 'externref)) ($arity i32)) (externref)
+     (:export-raw ,export)
+     (native-exact-closure-wat ',arguments)))
+
+(define-native-exact-closure $native-close1 "native-close1" ($a))
+(define-native-exact-closure $native-close2 "native-close2" ($a $b))
+(define-native-exact-closure $native-close3 "native-close3" ($a $b $c))
 
 ;; Initialize a private prefix in fresh storage before publishing the packet.
 ;; For complete prefixes ARRAY.NEW_DEFAULT needs no non-Lisp sentinel.
@@ -3100,6 +3308,16 @@
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   #@(return_call $apply0-ready (local.get $name) (local.get $args)))
 
+;; The direct exits in WAT-ADMIT-VALUE depend only on immutable shape or
+;; header tag. Array admission can read a mutable identity word or hash.
+;; An unrelated public builder can request another check, never cancel it.
+(define-runtime-function $native-bulk-value (($value externref)) (:nullable-object)
+  (:locals ($header (ref $obj)))
+  (wat-admit-value '(any.convert_extern (local.get $value))
+    (runtime-wat-sequence
+      #@(global.set $native-prepared-recheck (i32.const 1))
+      #@(call $checked-vector-value)) :cons-first t))
+
 ;; Construct a complete packet in one public call. The private destination
 ;; has no aliases and the writer is entered at base zero or sixteen.
 (define-runtime-function $native-fill-bulk
@@ -3112,54 +3330,91 @@
     ,@(loop for name in '($a $b $c $d $e $f $g $h $i $j $k $l $m $n $o $p) for i from 0 collect
         `(if (i32.gt_u (local.get $size) (i32.const ,i))
            (then (array.set $objects (local.get $data) (i32.add (local.get $base) (i32.const ,i))
-             (call $native-checked-value (local.get ,name))))
+             (call $native-bulk-value (local.get ,name))))
            (else (br_if $invalid (i32.eqz (ref.is_null (local.get ,name)))))))
     (return))
   (wat-fail :malformed-form))
 
-;; The low bits describe result demand (0 list, 1 primary, 2 tail) and
-;; computed IEEE dispatch (4). The remaining bits encode the actual arity.
-(define-runtime-function $native-bulk-result
-    (($function externref) ($packet (ref $objects)) ($flags i32)) (externref)
-  (:locals ($name :nullable-object) ($result :nullable-object) ($mode i32))
-  #@(local.set $name (call $native-checked-designator (local.get $function)))
-  #@(local.set $mode (i32.and (i32.shr_u (local.get $flags) (i32.const 1)) (i32.const 2)))
-  #@(if (i32.and (local.get $flags) (i32.const 2))
-    (then (return_call $native-tail-dispatch-mode (local.get $name) (local.get $packet)
-      (i32.const 0) (i32.shr_u (local.get $mode) (i32.const 1)))))
-  #@(local.set $result (call $native-apply-packet
-    (local.get $name) (extern.convert_any (local.get $packet)) (local.get $mode)))
-  (native-ieee-result-wat))
+;; Exposed packets always use ordinary ingress. For an adjacent dispatch
+;; the runtime can instead hold a single private packet until it is taken.
+(define-runtime-function $native-forget-prepared () ()
+  #@(global.set $native-prepared-recheck (i32.const 0))
+  #@(global.set $native-prepared-key (ref.null $native-prepare-key))
+  #@(global.set $native-prepared-packet (ref.null $objects)))
 
-(define-runtime-section native-bulk-arguments-wat (args captured)
-  #@(local.set $count (i32.shr_u (local.get $flags) (i32.const 3)))
-  (wat-fail-when #@(i32.or
-    (i32.ge_u (i32.sub (local.get $count) (i32.const ,(1+ (ash (length args) -1)))) (i32.const ,(ash (length args) -1)))
-    ,(if captured '(i32.and (local.get $flags) (i32.const 7))
-         '(i32.eq (i32.and (local.get $flags) (i32.const 3)) (i32.const 3)))) :malformed-form)
+(define-runtime-section native-bulk-arguments-wat (args prepare)
+  (if prepare #@(call $native-forget-prepared) "")
+  (wat-fail-when #@(i32.ge_u
+    (i32.sub (local.get $count) (i32.const ,(1+ (ash (length args) -1))))
+    (i32.const ,(ash (length args) -1))) :malformed-form)
   #@(local.set $packet (array.new_default $objects (local.get $count)))
   (runtime-wat-forms
     (loop for index from 0 below (length args) by 16 collect
       `(call $native-fill-bulk (local.get $packet) (i32.const ,index)
          ,@(loop for name in (nthcdr index args) repeat 16 collect `(local.get ,name)))))
-  (if captured
-      #@(return_call $native-compact-capture
-        (call $native-checked-designator (local.get $function)) (local.get $packet))
-      #@(return_call $native-bulk-result (local.get $function) (local.get $packet) (local.get $flags))))
+  (if prepare
+      (runtime-wat-sequence
+        #@(global.set $native-prepared-key (struct.new_default $native-prepare-key))
+        #@(global.set $native-prepared-packet (local.get $packet))
+        #@(extern.convert_any (global.get $native-prepared-key)))
+      #@(extern.convert_any (local.get $packet))))
 
-(defmacro define-native-bulk-call (name export width &optional captured)
+(defmacro define-native-bulk-arguments (name export width &optional prepare)
   (let ((args (loop for i below width collect (intern (format nil "$ARG~D" i) :miricl))))
     `(define-runtime-function ,name
-         (($function externref) ,@(loop for arg in args collect (list arg 'externref)) ($flags i32))
-         ,(if captured '(externref externref externref externref i32) '(externref))
+         (($count i32) ,@(loop for arg in args collect (list arg 'externref))) (externref)
        (:export-raw ,export)
-       (:locals ($packet (ref $objects)) ($count i32))
-       (native-bulk-arguments-wat ',args ,captured))))
+       (:locals ($packet (ref $objects)))
+       (native-bulk-arguments-wat ',args ,prepare))))
 
-(define-native-bulk-call $native-bulk16 "native-bulk16" 16)
-(define-native-bulk-call $native-bulk32 "native-bulk32" 32)
-(define-native-bulk-call $native-bulk16-captured "native-bulk16-captured" 16 t)
-(define-native-bulk-call $native-bulk32-captured "native-bulk32-captured" 32 t)
+(define-native-bulk-arguments $native-args16 "native-args16" 16)
+(define-native-bulk-arguments $native-args32 "native-args32" 32)
+(define-native-bulk-arguments $native-prepare32 "native-prepare32" 32 t)
+
+;; A canonical GC layout does not prove ownership. The fresh key has no
+;; packet field. Consume the pair even on rejection, before any service.
+(define-runtime-function $native-take-prepared (($key externref)) ((ref $objects))
+  (:locals ($expected (ref null $native-prepare-key)) ($packet (ref null $objects)) ($recheck i32))
+  #@(local.set $recheck (global.get $native-prepared-recheck))
+  #@(local.set $expected (global.get $native-prepared-key))
+  #@(local.set $packet (global.get $native-prepared-packet))
+  #@(call $native-forget-prepared)
+  (wat-fail-when #@(i32.eqz (ref.test (ref $native-prepare-key) (any.convert_extern (local.get $key))))
+    :malformed-form)
+  (wat-fail-when #@(i32.eqz (ref.eq (local.get $expected)
+    (ref.cast (ref $native-prepare-key) (any.convert_extern (local.get $key))))) :malformed-form)
+  ;; A foreign caller can delay consumption and mutate referenced values.
+  #@(if (local.get $recheck) (then (call $native-validate-packet (ref.as_non_null (local.get $packet)))))
+  #@(ref.as_non_null (local.get $packet)))
+
+;; Bits 0 and 1 select primary and tail respectively. Bit 2 selects the
+;; computed IEEE entry, including its additional checkpoint.
+(define-runtime-function $native-prepared-call
+    (($function externref) ($key externref) ($flags i32)) (externref)
+  (:export-raw "native-prepared-call")
+  (:locals ($packet (ref $objects)) ($name :nullable-object) ($result :nullable-object) ($ieee i32))
+  #@(local.set $packet (call $native-take-prepared (local.get $key)))
+  (wat-fail-when #@(i32.or (i32.gt_u (local.get $flags) (i32.const 6))
+    (i32.eq (local.get $flags) (i32.const 3))) :malformed-form)
+  #@(local.set $name (call $native-checked-designator (local.get $function)))
+  ;; Release the preparation adapter before ordinary recursive application.
+  #@(if (i32.le_u (local.get $flags) (i32.const 1))
+    (then (return_call $native-compact-result (local.get $name) (local.get $packet) (local.get $flags))))
+  #@(local.set $ieee (i32.shr_u (local.get $flags) (i32.const 2)))
+  #@(if (i32.and (local.get $flags) (i32.const 2))
+    (then (return_call $native-tail-dispatch-mode (local.get $name) (local.get $packet)
+      (i32.const 0) (local.get $ieee))))
+  #@(local.set $result (call $native-apply-packet (local.get $name)
+    (extern.convert_any (local.get $packet)) (i32.const 2)))
+  (native-ieee-result-wat))
+
+(define-runtime-function $native-prepared-captured
+    (($function externref) ($key externref)) (externref externref externref externref i32)
+  (:export-raw "native-prepared-captured")
+  (:locals ($packet (ref $objects)))
+  #@(local.set $packet (call $native-take-prepared (local.get $key)))
+  #@(return_call $native-compact-capture
+    (call $native-checked-designator (local.get $function)) (local.get $packet)))
 
 (define-runtime-function $native-compact-result
     (($name :nullable-object) ($packet (ref $objects)) ($primary i32)) (externref)
@@ -4433,7 +4688,7 @@
   #@(local.set $name (call $native-checked-designator (local.get $function)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $name))) :malformed-form)
   #@(local.set $depth (global.get $backtrace-depth))
-  #@(local.set $frame (array.get $objects (global.get $backtrace-frames)
+  #@(local.set $frame (call $materialize-backtrace-frame
     (i32.and (local.get $depth) (i32.const 63))))
   #@(array.set $objects (global.get $backtrace-frames)
     (i32.and (local.get $depth) (i32.const 63)) (local.get $name))
@@ -4450,7 +4705,7 @@
       (i32.ne (i32.add (local.get $depth) (i32.const 1)) (global.get $backtrace-depth))) :malformed-form)
     #@(local.set $frame (call $native-checked-value (local.get $saved)))
     results
-    #@(array.set $objects (global.get $backtrace-frames)
+    #@(call $replace-backtrace-frame
       (i32.and (local.get $depth) (i32.const 63)) (local.get $frame))
     #@(global.set $backtrace-depth (local.get $depth))))
 
@@ -4486,7 +4741,7 @@
   ;; Match the dispatcher's checkpoint, frame and multiple-value setup.
   #@(call $thread-checkpoint)
   #@(if (global.get $backtrace-depth)
-    (then (array.set $objects (global.get $backtrace-frames)
+    (then (call $replace-backtrace-frame
       (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
       ,(native-object '(local.get $function)))))
   #@(call $clear-values)
@@ -4710,7 +4965,7 @@
                   (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
                   (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (ref.null extern))))
               (if (global.get $backtrace-depth)
-                (then (array.set $objects (global.get $backtrace-frames)
+                (then (call $replace-backtrace-frame
                   (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
               (call $clear-values)
               (return_call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (local.get $count)
@@ -4721,7 +4976,7 @@
             (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
           (br_if $not-direct (ref.is_null (struct.get $native-function $direct (ref.as_non_null (local.get $body)))))
           (if (global.get $backtrace-depth)
-            (then (array.set $objects (global.get $backtrace-frames)
+            (then (call $replace-backtrace-frame
               (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
           (call $clear-values)
           (return_call_ref $native-direct-entry
@@ -4808,7 +5063,7 @@
       (br_if $ordinary (global.get $debug-evaluating))
       (br_if $ordinary (ref.test (ref $native-debug-function) (local.get $body)))
       (if (global.get $backtrace-depth)
-        (then (array.set $objects (global.get $backtrace-frames)
+        (then (call $replace-backtrace-frame
           (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
           (local.get $body))))
       (call $clear-values)
@@ -4885,7 +5140,7 @@
         (local.set $context (call $generic-variable-context (local.get $gf) (local.get $variable) (local.get $count)
           (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
         (if (global.get $backtrace-depth)
-          (then (array.set $objects (global.get $backtrace-frames)
+          (then (call $replace-backtrace-frame
             (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $worker))))
         (call $clear-values)
         (return_call_ref $native-scalar-entry (extern.convert_any (local.get $worker))
@@ -4901,7 +5156,7 @@
       (then
         ;; Match native tail entry's frame/value contract before callbacks.
         (if (global.get $backtrace-depth)
-          (then (array.set $objects (global.get $backtrace-frames)
+          (then (call $replace-backtrace-frame
             (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
             (local.get $gf))))
         (call $clear-values)
@@ -4914,7 +5169,7 @@
     ;; Selection, context assembly and frame replacement are one nonpolling
     ;; interval. The dispatcher already supplied the cooperative checkpoint.
     (if (global.get $backtrace-depth)
-      (then (array.set $objects (global.get $backtrace-frames)
+      (then (call $replace-backtrace-frame
         (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
         (local.get $body))))
     (call $clear-values)
@@ -5621,7 +5876,7 @@
          (if (local.get $tail)
            (then
              (if (global.get $backtrace-depth)
-               (then (array.set $objects (global.get $backtrace-frames)
+               (then (call $replace-backtrace-frame
                  (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
              (call $clear-values)
              (return_call_ref $native-wide-entry ,@',call-operands)))
@@ -9569,14 +9824,17 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (ref.cast (ref $array) (local.get $x))) (i32.const 0)) :malformed-form)))
   #@(i64.extend_i32_u (local.get $length)))
 
+(defun native-walk-invalid-wat ()
+  (wat-fragment #@(i32.or (i32.gt_u (struct.get $walk $mode (local.get $walk)) (i32.const 3))
+    (i32.or (i64.lt_s (struct.get $walk $limit (local.get $walk)) (i64.const 0))
+      (i64.gt_u (struct.get $walk $index (local.get $walk))
+        (struct.get $walk $limit (local.get $walk)))))))
+
 (define-runtime-function $native-walk-state (($state externref)) ((ref $walk))
   (:locals ($walk (ref $walk)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $walk) (any.convert_extern (local.get $state)))) :malformed-form)
   #@(local.set $walk (ref.cast (ref $walk) (any.convert_extern (local.get $state))))
-  (wat-fail-when #@(i32.or (i32.gt_u (struct.get $walk $mode (local.get $walk)) (i32.const 3))
-    (i32.or (i64.lt_s (struct.get $walk $limit (local.get $walk)) (i64.const 0))
-      (i64.gt_u (struct.get $walk $index (local.get $walk))
-        (struct.get $walk $limit (local.get $walk))))) :malformed-form)
+  (wat-fail-when (native-walk-invalid-wat) :malformed-form)
   #@(local.get $walk))
 
 ;; A cursor is not a Lisp value. No callback receives it. An opening call
@@ -9694,12 +9952,197 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(struct.set $walk $last (local.get $walk) (local.get $new))
   #@(extern.convert_any (struct.get $walk $result (local.get $walk))))
 
+;; Resolve the actual bank and live private operation. A matching name,
+;; numeric code or canonical Wasm layout alone does not grant this path.
+(define-runtime-function $native-hash-next-p (($owner externref) ($slot i32)) (i32)
+  (:locals ($bank (ref null $vector-base)) ($size i32) ($name :nullable-object) ($fn :nullable-object))
+  #@(block $miss
+    (call $native-transfer-bank (local.get $owner)) (local.set $size) (local.set $bank)
+    (br_if $miss (i32.ge_u (local.get $slot) (local.get $size)))
+    (local.set $name (array.get $vector-base (local.get $bank) (local.get $slot)))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
+    (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $name))) (i32.const 6)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name) ,(clos-library-reference '%%hash-iterator-next))))
+    (local.set $fn (call $symbol-index-get (global.get $function-bindings)
+      (struct.get $obj $n (ref.cast (ref $obj) (local.get $name)))))
+    (br_if $miss (ref.test (ref $native-function) (local.get $fn)))
+    (return (i32.eq (call $native-function-header-code (local.get $fn))
+      (i32.const ,(+ +clos-primitive-base+ (captured-iterator-op '%%hash-iterator-next '$hash-iterator-next))))))
+  #@(i32.const 0))
+
+;; MODE packs (+ - reverse-minus *) below the projection. Projections are
+;; first, second, CAR of either, CDR of either, invariant and accumulator.
+;; Both projections must pass ingress, even if the body ignores one.
+(define-runtime-section native-cursor-combine-wat ()
+  #@(if (i32.eqz (i32.and (ref.test (ref null i31) (local.get $first))
+                         (ref.test (ref null i31) (local.get $second))))
+    (then (br_if $invalid (i32.eqz (i32.and (call $lisp-value-p (local.get $first))
+                                           (call $lisp-value-p (local.get $second)))))))
+  #@(if (i32.lt_u (local.get $mode) (i32.const 24))
+    (then
+      (local.set $term (select (result (ref null eq)) (local.get $second) (local.get $first)
+        (i32.and (local.get $mode) (i32.const 4))))
+      (if (i32.ge_u (local.get $mode) (i32.const 8))
+        (then
+          (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $term))))
+          (local.set $term (if (result (ref null eq)) (i32.and (local.get $mode) (i32.const 8))
+            (then (struct.get $cons $car (ref.cast (ref $cons) (local.get $term))))
+            (else (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $term))))))))
+      (br_if $invalid (i32.eqz (ref.test (ref i31) (local.get $term))))
+      (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $term))))))
+    (else (if (i32.and (local.get $mode) (i32.const 4)) (then (local.set $value (local.get $sum))))))
+  #@(local.set $result (if (result i64) (i32.eqz (local.get $op))
+    (then (i64.add (local.get $sum) (local.get $value)))
+    (else (if (result i64) (i32.eq (local.get $op) (i32.const 3))
+      (then (i64.mul (local.get $sum) (local.get $value)))
+      (else (select (i64.sub (local.get $sum) (local.get $value))
+                    (i64.sub (local.get $value) (local.get $sum))
+                    (i32.eq (local.get $op) (i32.const 1))))))))
+  #@(br_if $invalid (i64.gt_u (i64.add (local.get $result) (i64.const 1073741824)) (i64.const 2147483647)))
+  #@(local.set $sum (local.get $result))
+  #@(local.set $spent (i32.add (local.get $spent) (local.get $fee))))
+
+;; A negative LITERAL designates a walk with one (-1) or two (-2) projections.
+;; Otherwise it is a live function slot. Each step charges the arithmetic and
+;; latch plus either a callback poll or both CALL and APPLY. Charge the scan
+;; checks actually crossed too. The first unconsumed visit always runs in the
+;; original code, including exhaustion, weak iteration and service.
+(define-runtime-function $native-cursor-fold
+    (($owner externref) ($marker i32) ($literal i32) ($state externref) ($seed externref)
+     ($mode i32) ($invariant externref)) (externref i32)
+  (:export-raw "native-cursor-fold")
+  (:locals ($walk (ref null $walk)) ($source :nullable-object) ($kind i32) ($index i64) ($extent i64)
+           ($scan (ref $strong-hash-scan)) ($table (ref $hash-table)) ($descriptor (ref $vector))
+           ($pairs (ref $vector)) ($controls :nullable-object) ($packed (ref $packed-vector))
+           ($blocks (ref $array-blocks)) ($next i32) ($slot i32) ($capacity i32) ($mask i64)
+           ($live i32) ($lane i32) ($offset i32) ($empty i32) ($first :nullable-object)
+           ($second :nullable-object) ($term :nullable-object) ($sum i64) ($value i64)
+           ($result i64) ($op i32) ($highest i32) ($limit i32) ($spent i32) ($base i32) ($fee i32))
+  #@(block $miss
+    (br_if $miss (i32.or (i32.gt_u (local.get $mode) (i32.const 31))
+      (i32.lt_s (local.get $literal) (i32.const -2))))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $seed)))))
+    (local.set $sum (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $seed))))))
+    (local.set $op (i32.and (local.get $mode) (i32.const 3)))
+    (if (i32.eq (i32.shr_u (local.get $mode) (i32.const 2)) (i32.const 6))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $invariant)))))
+        (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
+          (any.convert_extern (local.get $invariant))))))))
+    (local.set $limit (call $native-loop-limit (i32.const 2147483647) (i32.const 1)))
+    (br_if $miss (i32.lt_u (local.get $limit) (i32.const 3)))
+    (br_if $miss (i32.eqz (ref.test (ref null $native-function) (any.convert_extern (local.get $owner)))))
+    (local.set $highest (select (i32.sub (i32.const 0) (local.get $marker)) (local.get $marker)
+      (i32.lt_s (local.get $marker) (i32.const 0))))
+    (br_if $miss (i32.gt_u (local.get $highest) (i32.const 4096)))
+    (if (local.get $highest) (then
+      (br_if $miss (i32.eqz (call $native-sites-valid (local.get $owner) (local.get $highest))))))
+    (block $invalid
+      (if (i32.lt_s (local.get $literal) (i32.const 0))
+        (then
+          (br_if $miss (i32.eqz (ref.test (ref $walk) (any.convert_extern (local.get $state)))))
+          (local.set $walk (ref.cast (ref $walk) (any.convert_extern (local.get $state))))
+          (br_if $miss ,(native-walk-invalid-wat))
+          (local.set $kind (struct.get $walk $mode (local.get $walk)))
+          (br_if $miss (i32.ne (i32.eq (local.get $kind) (i32.const 3))
+                               (i32.eq (local.get $literal) (i32.const -2))))
+          (local.set $source (struct.get $walk $source (local.get $walk)))
+          (local.set $base (i32.const 3)))
+        (else
+          (br_if $miss (i32.eqz (ref.test (ref $cons) (any.convert_extern (local.get $state)))))
+          (br_if $miss (i32.eqz (call $native-hash-next-p (local.get $owner) (local.get $literal))))
+          (local.set $source (struct.get $cons $car (ref.cast (ref $cons) (any.convert_extern (local.get $state)))))
+          (local.set $kind (i32.const 3))
+          (local.set $base (i32.const 4))))
+      (local.set $fee (local.get $base))
+      (if (i32.eq (local.get $kind) (i32.const 3))
+        (then
+          (br_if $miss (i32.eqz (ref.test (ref $strong-hash-scan) (local.get $source))))
+          (local.set $scan (ref.cast (ref $strong-hash-scan) (local.get $source)))
+          (local.set $table (struct.get $strong-hash-scan $owner (local.get $scan)))
+          ,(strong-hash-cursor-select-wat)
+          ;; Foreign descriptors must not move a scan checkpoint inside a block.
+          (br_if $miss (i32.and (i32.xor (local.get $slot) (local.get $next)) (i32.const 15)))
+          ;; No load or site probe here can run Lisp. Never keep a mask or
+          ;; descriptor over service, a generation change or an ordinary step.
+          (loop $block
+            (if (i32.eqz (i32.and (local.get $next) (i32.const 31)))
+              (then (local.set $fee (i32.add (local.get $fee) (i32.const 1)))))
+            ,(strong-hash-cursor-mask-wat)
+            (if (local.get $live)
+              (then
+                (local.set $empty (i32.const 0))
+                (loop $entry
+                  (br_if $invalid (i32.gt_u (i32.add (local.get $spent) (local.get $fee)) (local.get $limit)))
+                  (local.set $lane (i32.ctz (local.get $live)))
+                  (local.set $offset (i32.shl (i32.add (local.get $slot) (local.get $lane)) (i32.const 1)))
+                  (local.set $first (array.get $vector (local.get $pairs) (local.get $offset)))
+                  (local.set $second (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1))))
+                  ,(native-cursor-combine-wat)
+                  (struct.set $strong-hash-scan $next (local.get $scan)
+                    (i32.add (i32.add (local.get $next) (local.get $lane)) (i32.const 1)))
+                  (if (i32.eqz (ref.is_null (local.get $walk)))
+                    (then
+                      (struct.set $walk $first (local.get $walk) (local.get $first))
+                      (struct.set $walk $second (local.get $walk) (local.get $second))))
+                  (local.set $fee (local.get $base))
+                  (local.set $live (i32.and (local.get $live) (i32.sub (local.get $live) (i32.const 1))))
+                  (br_if $entry (local.get $live))))
+              (else
+                (local.set $empty (i32.add (local.get $empty) (i32.const 1)))
+                (br_if $invalid (i32.ge_u (local.get $empty) (i32.const 4)))))
+            (local.set $lane (i32.sub (i32.const 16) (i32.and (local.get $slot) (i32.const 15))))
+            (local.set $slot (i32.add (local.get $slot) (local.get $lane)))
+            (local.set $next (i32.add (local.get $next) (local.get $lane)))
+            (br_if $block (i32.lt_u (local.get $slot) (local.get $capacity)))))
+        (else
+          (br_if $miss (i32.and (i32.lt_u (local.get $mode) (i32.const 24))
+            (i32.ne (i32.and (local.get $mode) (i32.const 4)) (i32.const 0))))
+          (local.set $index (struct.get $walk $index (local.get $walk)))
+          (local.set $extent (struct.get $walk $limit (local.get $walk)))
+          (if (i32.eq (local.get $kind) (i32.const 2))
+            (then
+              ,(cursor-vector-wat '$pairs '(local.get $source))
+              (br_if $miss (i64.gt_u (local.get $extent)
+                (i64.extend_i32_u (call $vector-length (local.get $pairs)))))))
+          (loop $element
+            (br_if $invalid (i64.ge_u (local.get $index) (local.get $extent)))
+            (br_if $invalid (i32.gt_u (i32.add (local.get $spent) (local.get $fee)) (local.get $limit)))
+            (if (i32.eq (local.get $kind) (i32.const 2))
+              (then (local.set $first (array.get $vector (ref.cast (ref $vector) (local.get $source))
+                (i32.wrap_i64 (local.get $index)))))
+              (else
+                (if (i64.ne (local.get $index) (i64.const 0))
+                  (then
+                    (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $source))))
+                    (local.set $source (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $source))))))
+                (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $source))))
+                (local.set $first (if (result (ref null eq)) (local.get $kind)
+                  (then (local.get $source))
+                  (else (struct.get $cons $car (ref.cast (ref $cons) (local.get $source))))))))
+            ,(native-cursor-combine-wat)
+            (local.set $index (i64.add (local.get $index) (i64.const 1)))
+            (struct.set $walk $index (local.get $walk) (local.get $index))
+            (struct.set $walk $source (local.get $walk) (local.get $source))
+            (struct.set $walk $first (local.get $walk) (local.get $first))
+            (br $element)))))
+    (br_if $miss (i32.eqz (local.get $spent)))
+    (call $native-work-complete (local.get $spent))
+    (if (ref.is_null (local.get $walk)) (then (call $clear-values)))
+    ;; A rotated loop may have no site at its resume point. Publish its
+    ;; final checked location before the next ordinary call in that case.
+    (if (i32.lt_s (local.get $marker) (i32.const 0))
+      (then (call $native-site (local.get $owner) (local.get $highest))))
+    (return (extern.convert_any (ref.i31 (i32.wrap_i64 (local.get $sum)))) (i32.const 0)))
+  #@(local.get $seed) #@(i32.const 1))
+
+
 (define-runtime-section native-walk-wat ()
   #@(type $walk (struct (field $source (mut (ref null eq))) (field $mode i32)
       (field $limit i64) (field $index (mut i64)) (field $first (mut (ref null eq)))
       (field $second (mut (ref null eq))) (field $result (mut (ref null $cons)))
       (field $last (mut (ref null $cons)))))
-  ($native-walk-length) ($native-walk-state)
+  ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-fold)
   ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-push))
 
 (define-runtime-section native-code-runtime-wat ()
@@ -9786,9 +10229,14 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-ordinary-list) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   #@(global $native-ingress-transfer (mut (ref null $objects)) (ref.null $objects))
+  #@(type $native-prepare-key (struct))
+  #@(global $native-prepared-recheck (mut i32) (i32.const 0))
+  #@(global $native-prepared-key (mut (ref null $native-prepare-key)) (ref.null $native-prepare-key))
+  #@(global $native-prepared-packet (mut (ref null $objects)) (ref.null $objects))
   ($native-checked-object) ($native-checked-value) ($native-checked-designator) ($native-arguments)
   ($kernel-check1) ($kernel-check2) ($kernel-check3)
   ($native-args0) ($native-args1) ($native-args2) ($native-args3) ($native-args4) ($native-unpack4)
+  ($native-close-owned) ($native-close1) ($native-close2) ($native-close3)
   ($native-args-prefix) ($native-argument-set) ($native-argument-fill4) ($native-valid-packet-p) ($native-validate-packet)
   ($native-vector-argument-count) ($native-ingress-arguments) ($native-prepend-argument) ($native-packet-tail)
   ($native-packet-length-cl) ($native-packet-ref-cl) ($native-arguments-list)
@@ -9803,8 +10251,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-literal-symbol-read) ($native-literal-symbol-write)
   ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
-  ($native-projection-safe-p) ($native-reduction-prefix) ($native-transfer-reader-p)
-  ($native-packed-predicate) ($native-predicate-prefix) ($native-transfer-special) ($native-transfer-range)
+  ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)
+  ($native-packed-predicate) ($native-predicate-prefix) ($native-conditional-strips)
+  ($native-transfer-special) ($native-transfer-range)
   ($native-packed-loop-limit) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)
   ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
   ($native-entry-valid) ($native-module-error)
@@ -9812,8 +10261,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-apply-snapshot) ($native-call) ($native-primary-call) ($native-primary-apply-snapshot)
   ($native-compact-select) ($native-compact-worker) ($native-compact-worker-captured)
   ($native-compact-captured-result) ($native-apply-packet) ($native-packet-worker) ($native-packet-usage)
-  ($native-fill-bulk) ($native-bulk-result) ($native-bulk16) ($native-bulk32)
-  ($native-bulk16-captured) ($native-bulk32-captured)
+  ($native-bulk-value) ($native-fill-bulk) ($native-args16) ($native-args32)
+  ($native-forget-prepared) ($native-prepare32) ($native-take-prepared)
+  ($native-prepared-call) ($native-prepared-captured)
   ($native-short-integer4) ($native-short-integer8) ($native-short-integer-aux)
   ($native-compact-result) ($native-compact-call) ($native-compact-tail)
   ($native-compact-capture) ($native-compact-call-captured)

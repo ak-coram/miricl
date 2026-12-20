@@ -41,7 +41,8 @@
 
 (defun $vector-list ()
   (runtime-function-definition '$vector-list
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$vector-list 'miricl-runtime:vector-list-copy))))
+    (wat-fragment (miricl-cross:runtime-kernel-wat '$vector-list 'miricl-runtime:vector-list-copy
+                                                  :interruptible t))))
 
 (defun $vector-slice-cl ()
   (runtime-function-definition '$vector-slice-cl

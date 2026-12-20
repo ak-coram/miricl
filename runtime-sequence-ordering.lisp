@@ -74,8 +74,14 @@
 
 (define-runtime-function $ordering-read (($sequence :nullable-object) ($buffer (ref $vector)) ($offset i32) ($count i32) ($cells i32)) ()
   #@(if (i32.eqz (local.get $cells))
-    (then (if (call $try-array-copy-region (local.get $buffer) (local.get $sequence)
-      (local.get $offset) (i32.const 0) (local.get $count) (i32.const 1)) (then (return)))))
+    (then
+      ;; MERGE gathers elements into a private work vector. List SORT
+      ;; needs the cons cells themselves and stays on the cell path.
+      (if (ref.test (ref null $cons) (local.get $sequence))
+        (then (return_call $copy-list-segment (local.get $buffer) (local.get $sequence)
+          (local.get $offset) (local.get $count))))
+      (if (call $try-array-copy-region (local.get $buffer) (local.get $sequence)
+        (local.get $offset) (i32.const 0) (local.get $count) (i32.const 1)) (then (return)))))
   #@(drop (call $ordering-read-cl (local.get $sequence) (local.get $buffer)
     (call $cons (call $int (local.get $offset)) (call $cons (call $int (local.get $count)) (call $cons (call $bool (local.get $cells)) (ref.null eq)))))))
 

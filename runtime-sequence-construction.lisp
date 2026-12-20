@@ -64,9 +64,78 @@
   (runtime-function-definition '$concatenate-native-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$concatenate-native-cl 'miricl-runtime:concatenate-sequence-values))))
 
+;; DATA is a private result with room for COUNT elements at FIRST. Keep
+;; only the next cursor across service. A borrowed spine can change during
+;; the length pass or the copy, so neither its extent nor its cars are trusted.
+(define-runtime-function $copy-list-segment
+    (($data :object) ($cursor :nullable-object) ($first i32) ($count i32)) ()
+  (:locals ($strip i32) ($left i32) ($cell (ref $cons)) ($item :nullable-object))
+  #@(block $done (loop $next
+    (br_if $done (i32.eqz (local.get $count)))
+    (local.set $strip (call $unit-strip-limit (local.get $count)))
+    (local.set $left (local.get $strip))
+    (loop $copy
+      (if (i32.eqz (ref.test (ref $cons) (local.get $cursor)))
+        (then (call $list-type-error (call $checked-vector-value (local.get $cursor))
+          (i32.const ,(runtime-symbol-id 'cons)))))
+      (local.set $cell (ref.cast (ref $cons) (local.get $cursor)))
+      (local.set $item (call $checked-vector-value (struct.get $cons $car (local.get $cell))))
+      (if (ref.test (ref $vector) (local.get $data))
+        (then (array.set $vector (ref.cast (ref $vector) (local.get $data))
+          (local.get $first) (local.get $item)))
+        (else (drop (call $array-raw-element (local.get $data) (local.get $first)
+          (local.get $item) (i32.const 1)))))
+      (local.set $cursor (struct.get $cons $cdr (local.get $cell)))
+      (local.set $first (i32.add (local.get $first) (i32.const 1)))
+      (br_if $copy (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+    (local.set $count (i32.sub (local.get $count) (local.get $strip)))
+    (call $sequence-strip-complete (local.get $strip) (i32.const 1))
+    (br $next)))
+  #@(if (i32.eqz (ref.is_null (local.get $cursor)))
+    (then (call $list-type-error (call $checked-vector-value (local.get $cursor))
+      (i32.const ,(runtime-symbol-id 'null))))))
+
+(define-runtime-function $list-vector
+    (($items :nullable-object) ($element-type :nullable-object)) (:nullable-object)
+  (:locals ($length :nullable-object) ($size i32) ($data :object))
+  ;; The public counter services long list walks and detects dotted tails
+  ;; and cycles. Enforce the dimension bound before allocating any storage.
+  #@(local.set $length (call $public-list-length (local.get $items)))
+  #@(if (ref.is_null (local.get $length)) (then (call $list-cycle-error (local.get $items))))
+  #@(local.set $size (call $natural-count (local.get $length)))
+  (wat-fail-when #@(i32.gt_u (local.get $size) (i32.const 536870910)) :allocation)
+  #@(local.set $data (if (result (ref eq))
+    (ref.eq (local.get $element-type) (call $symbol (i32.const ,(runtime-symbol-id t))))
+    (then (call $vector-allocate (local.get $size)))
+    (else (ref.as_non_null (call $make-array-native (local.get $length) (call $upgraded-array-kind (local.get $element-type))
+      (ref.null eq) (ref.null eq) (i32.const 0) (i32.const 0)
+      (ref.null eq) (ref.null eq) (ref.null eq) (local.get $element-type))))))
+  #@(call $copy-list-segment (local.get $data) (local.get $items) (i32.const 0) (local.get $size))
+  #@(call $clear-values)
+  #@(local.get $data))
+
+;; Delay constructing a one-slot argument list until the general kernel
+;; needs it. COERCE identity and final result TYPEP remain outside.
+(define-runtime-function $convert-one-sequence
+    (($input :nullable-object) ($element-type :nullable-object)) (:nullable-object)
+  #@(if (ref.eq (local.get $element-type) (call $symbol (i32.const ,(runtime-symbol-id 'list))))
+    (then
+      (if (ref.test (ref $vector) (local.get $input))
+        (then (return_call $vector-list (call $vector-data (local.get $input))))))
+    (else
+      (if (ref.test (ref null $cons) (local.get $input))
+        (then (return_call $list-vector (local.get $input) (local.get $element-type))))))
+  #@(drop (call $proper-sequence-length (local.get $input)))
+  #@(call $concatenate-native-cl (call $cons (local.get $input) (ref.null eq)) (local.get $element-type)))
+
 (define-runtime-function $concatenate-native (($sequences :nullable-object) ($element-type :nullable-object)) (:nullable-object)
   #@(call $check-apply-list (local.get $sequences))
-  #@(call $concatenate-native-cl (local.get $sequences) (local.get $element-type)))
+  #@(if (i32.and (ref.test (ref $cons) (local.get $sequences))
+                 (ref.is_null (call $cdr (local.get $sequences))))
+    (then (return_call $convert-one-sequence (call $car (local.get $sequences)) (local.get $element-type))))
+  ;; The outer argument spine may be borrowed from APPLY. Freeze it while
+  ;; CHECK-APPLY-LIST is still authoritative, before LENGTH can service.
+  #@(call $concatenate-native-cl (call $copy-checked-spine (local.get $sequences)) (local.get $element-type)))
 
 (defun $copy-sequence-region-cl ()
   (runtime-function-definition '$copy-sequence-region-cl
@@ -217,6 +286,15 @@
   #@(local.set $length (call $vector-index-in-range (local.get $count) (i32.const 536870911)))
   #@(if (i32.lt_s (i32.or (local.get $start) (local.get $length)) (i32.const 0))
     (then (return (ref.null eq))))
+  ;; The sealed kernel passes a private non-list result. Both indices are
+  ;; bounded by #x1ffffffe and their sum fits before the physical check.
+  #@(if (ref.test (ref $cons) (local.get $source))
+    (then
+      ,(wat-fail-when #@(i32.gt_u (i32.add (local.get $start) (local.get $length))
+        (call $proper-sequence-length (local.get $target))) :malformed-form)
+      (call $copy-list-segment (ref.as_non_null (local.get $target)) (local.get $source)
+        (local.get $start) (local.get $length))
+      (return (call $symbol (i32.const ,(runtime-symbol-id t))))))
   #@(call $bool (call $try-array-copy-region (local.get $target) (local.get $source)
     (local.get $start) (i32.const 0) (local.get $length) (i32.const 1))))
 
@@ -454,9 +532,7 @@
     (then
       (if (call $typep (local.get $object) (local.get $type))
         (then (return (local.get $object))))
-      (drop (call $proper-sequence-length (local.get $object)))
-      (local.set $result (call $concatenate-native
-        (call $cons (local.get $object) (ref.null eq)) (call $symbol (local.get $kind))))
+      (local.set $result (call $convert-one-sequence (local.get $object) (call $symbol (local.get $kind))))
       (if (i32.eqz (call $typep (local.get $result) (local.get $type)))
         (then (call $type-fail (local.get $object) (local.get $type)
           (i32.const ,(runtime-error-code :expected-designator)))))
@@ -548,7 +624,8 @@
 
 (define-runtime-section sequence-construction-runtime-wat ()
   #@(global $case-string-functions (mut (ref null eq)) (ref.null eq))
-  ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($list-cursor-buffer) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl) ($concatenate-native)
+  ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($list-cursor-buffer) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl)
+  ($copy-list-segment) ($list-vector) ($convert-one-sequence) ($concatenate-native)
   ($copy-sequence-region-cl) ($sequence-strip-limit) ($sequence-strip-complete) ($unit-strip-limit) ($copy-array-strip)
   ($copy-array-strips) ($try-array-slice) ($try-array-copy-region) ($copy-packed-segment) ($copy-sequence-region)
   ($fill-sequence-native-cl) ($fill-sequence-native) ($replace-sequence-native)

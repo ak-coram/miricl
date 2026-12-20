@@ -104,23 +104,48 @@ export async function checkCountedResults(image) {
     assert.deepEqual(captured.slice(0, 3), [token, null, 3]);
     assert.equal(captured[4], 5);
     assert.equal(project(captured[3], 4, captured[4]), token);
-    // VALUES accepts both widths, so a callee arity error cannot hide
-    // malformed flags, a private last operand or non-NIL padding.
-    for (const width of [16, 32]) {
-      const call = vm.vm[`native-bulk${width}`], capture = vm.vm[`native-bulk${width}-captured`];
-      const count = width / 2 + 1, flags = count << 3;
-      const args = Array(width).fill(null).with(0, 3).with(count - 1, token);
-      for (const invoke of [call, capture]) {
-        reject(() => invoke(values, ...args.with(count - 1, foreign.private()), flags));
-        reject(() => invoke(values, ...args.with(count, token), flags));
-        reject(() => invoke(values, ...args, (width + 1) << 3));
+    // Reject malformed packets at construction. VALUES then exposes the
+    // exact supplied count and order through both ordinary call paths.
+    const prepare = vm.vm['native-prepare32'];
+    const preparedCall = vm.vm['native-prepared-call'];
+    const preparedCapture = vm.vm['native-prepared-captured'];
+    for (const [width, build] of [[16, vm.vm['native-args16']], [32, vm.vm['native-args32']], [32, prepare]]) {
+      const minimum = width / 2 + 1, empty = Array(width).fill(null);
+      for (const bad of [-0x80000000, -1, minimum - 1, width + 1, 0x7fffffff])
+        reject(() => build(bad, ...empty));
+      for (const index of [minimum, width - 1])
+        reject(() => build(minimum, ...empty.with(index, token)));
+      for (const count of [minimum, width]) {
+        const supplied = Array.from({length: count}, (_, i) => i).with(1, null).with(-1, token);
+        const args = [...supplied, ...Array(width - count).fill(null)];
+        for (const invalid of [{}, foreign.private()])
+          for (const index of [0, count - 1])
+            reject(() => build(count, ...args.with(index, invalid)));
+        const fresh = () => build(count, ...args);
+        const full = build === prepare ? preparedCall(values, fresh(), 0) : vm.vm['native-call'](null, values, fresh());
+        const listed = vm.javascript.list(full, x => x);
+        const result = build === prepare ? preparedCapture(values, fresh()) : vm.vm['native-call-captured'](null, values, fresh());
+        assert.equal(listed.length, count);
+        assert.equal(result[4], count);
+        supplied.forEach((value, i) => {
+          assert.equal(listed[i], value);
+          assert.equal(i < 3 ? result[i] : project(result[3], i, count), value);
+        });
+        if (build === prepare) {
+          // A key names one pending packet. A new preparation replaces it,
+          // and even a rejected invocation consumes it.
+          const previous = fresh(), current = fresh();
+          assert.deepEqual(vm.javascript.list(preparedCall(values, current, 4), x => x), supplied);
+          reject(() => preparedCapture(values, current));
+          reject(() => preparedCall(values, previous, 0));
+          for (const flags of [-1, 3, 7]) {
+            const key = fresh();
+            reject(() => preparedCall(values, key, flags));
+            reject(() => preparedCall(values, key, 0));
+          }
+          for (const flags of [1, 2, 5, 6]) assert.equal(preparedCall(values, fresh(), flags), supplied[0]);
+        }
       }
-      reject(() => call(values, ...args, flags | 3));
-      reject(() => capture(values, ...args, flags | 1));
-      assert.deepEqual(vm.javascript.list(call(values, ...args, flags), x => x), args.slice(0, count));
-      const result = capture(values, ...args, flags);
-      assert.equal(result[4], count);
-      assert.equal(project(result[3], count - 1, count), token);
     }
     assert.equal(evaluate(`(progn
       (defgeneric counted-results-fixture (left right))

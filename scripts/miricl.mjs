@@ -2890,7 +2890,8 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         } else if (closures && name === 'same-entry') {
           if (refs.length !== 1 || ref !== n - 1) fail();
           refs.pop();
-        } else if (closures && ['close','close-fixed','close-cached','close-scalar'].includes(name)) {
+        } else if (closures && ['close','close-fixed','close-cached','close-scalar',
+                                'close1','close2','close3'].includes(name)) {
           if (child || refs.length !== (name === 'close-scalar' ? 2 : 1)) fail();
           child = refs.splice(0);
           after = n;

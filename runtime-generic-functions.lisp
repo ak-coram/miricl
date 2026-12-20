@@ -3805,7 +3805,7 @@
                 (local.set $ok) (local.set $value)
                 (br_if $selected-accessor (i32.eqz (local.get $ok)))
                 (if (i32.and (local.get $tail) (i32.ne (global.get $backtrace-depth) (i32.const 0)))
-                  (then (array.set $objects (global.get $backtrace-frames)
+                  (then (call $replace-backtrace-frame
                     (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $gf))))
                 (call $clear-values)
                 (return (local.get $value) (i32.const 1)))

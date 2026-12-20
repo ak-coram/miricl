@@ -1249,6 +1249,42 @@
     (br $next)))
   #@(local.get $result))
 
+;; A held identity operand has already passed physical validation. In this
+;; read-only strip an identical reference, or the preceding validated miss,
+;; is still valid. Keep neither witness across an observable boundary.
+;; Count raw equalities without branching on their outcome. Negation then
+;; subtracts that count from the number of visits.
+(define-runtime-function $vector-identity-scan
+    (($data (ref $vector)) ($start i32) ($n i32) ($step i32)
+     ($item :nullable-object) ($flags i32)) (i32)
+  (:locals ($x :nullable-object) ($prior :nullable-object) ($equal i32)
+           ($count i32) ($invert i32) ($result i32) ($i i32))
+  #@(local.set $count (i32.and (local.get $flags) (i32.const ,+packed-scan-count+)))
+  #@(local.set $invert (i32.and (local.get $flags) (i32.const ,+packed-scan-invert+)))
+  #@(local.set $result (select (i32.const 0) (i32.const -1) (local.get $count)))
+  #@(block $unknown
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $i) (local.get $n)))
+      (local.set $x (array.get $vector (local.get $data) (local.get $start)))
+      (local.set $equal (ref.eq (local.get $x) (local.get $item)))
+      (if (i32.eqz (i32.or (local.get $equal) (ref.eq (local.get $x) (local.get $prior))))
+        (then
+          (br_if $unknown (i32.eqz (call $lisp-value-p (local.get $x))))
+          (local.set $prior (local.get $x))))
+      (if (local.get $count)
+        (then (local.set $result (i32.add (local.get $result) (local.get $equal))))
+        (else
+          (if (i32.xor (local.get $equal) (local.get $invert))
+            (then
+              (local.set $result (local.get $i))
+              (br_if $done (i32.eqz (i32.and (local.get $flags) (i32.const ,+packed-scan-last+))))))))
+      (local.set $start (i32.add (local.get $start) (local.get $step)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (return (select (i32.sub (local.get $n) (local.get $result)) (local.get $result)
+      (i32.and (i32.ne (local.get $count) (i32.const 0)) (local.get $invert)))))
+  #@(select (local.get $i) (i32.const -2) (i32.and (local.get $flags) (i32.const ,+scan-prefix+))))
+
 ;; A reference scan has the same result and sentinel values as the packed
 ;; scan, with positions measured in visits from the iteration's first read.
 ;; The owner proved all addresses for this grant. Validate each selected
@@ -1274,7 +1310,10 @@
             (local.set $kind (call $tag (local.get $y)))
             (if (i32.and (i32.gt_u (i32.sub (local.get $kind) (i32.const 1)) (i32.const 4))
                          (i32.ne (local.get $kind) (i32.const 16)))
-              (then (local.set $op (i32.const 2))))))))
+              (then (local.set $op (i32.const 2))))))
+        (if (i32.eq (local.get $op) (i32.const 2))
+          (then (return_call $vector-identity-scan (local.get $data)
+            (local.get $start) (local.get $n) (local.get $step) (local.get $y) (local.get $flags))))))
     (block $done (loop $next
       (br_if $done (i32.eq (local.get $i) (local.get $n)))
       (local.set $x (array.get $vector (local.get $data) (local.get $start)))
@@ -2821,7 +2860,8 @@
   ($packed-low-word-mask) ($packed-block-mask) ($packed-fringe-mask) ($packed-write-fringe)
   ($packed-fill-region) ($packed-invalid-characters) ($packed-scan-fallback-lanes) ($packed-payload-valid-p)
   ($packed-match-lanes) ($packed-align-block) ($packed-logical-lanes) ($packed-eql-needle)
-  ($packed-ascii-uppercase) ($packed-character-item-scan) ($packed-match-scan) ($vector-item-scan) ($packed-held-scan)
+  ($packed-ascii-uppercase) ($packed-character-item-scan) ($packed-match-scan)
+  ($vector-identity-scan) ($vector-item-scan) ($packed-held-scan)
   ($packed-item-strip) ($try-packed-item-scan) ($packed-item-scan-strips) ($try-packed-compare) ($packed-compare-strips)
   ($packed-copy-fringe) ($packed-copy-shifted-region) ($packed-copy-region) ($packed-same-phase-p)
   ($array-position-probe) ($array-fixed-position) ($array-raw-element) ($array-storage-element)

@@ -1345,13 +1345,13 @@ uses this worker for physical storage beyond a vector's fill pointer."
               (go next-vector))))))))
 
 (defun copy-packed-segment-p (target source start count)
-  ;; The sealed Wasm kernel links this hook to the checked packed copy probe.
+  ;; The sealed Wasm kernel links this hook to the checked segment copier.
   (declare (ignore target source start count))
   nil)
 
 (defun concatenate-sequence-values (sequences element-type)
   (declare (optimize (safety 0) (debug 0))
-           (inline car cdr eq listp length = 1+ + > cons rplacd))
+           (inline car cdr eq listp length = 1+ + > cons rplacd consp list))
   (values (block done
     (let ((list-result (eq element-type 'list))
           (scan sequences) (size 0) (output 0) (head nil) (tail nil) (result nil))
@@ -1366,15 +1366,22 @@ uses this worker for physical storage beyond a vector's fill pointer."
         (setq result (if list-result nil (make-array size :element-type element-type))
               scan sequences)
        next
-        (if scan nil (return-from done (if list-result head result)))
+        (if scan nil
+            (if (= output size)
+                (return-from done (if list-result head result))
+                (error 'type-error :datum output :expected-type (list 'eql size))))
         (let* ((input (car (the cons scan))) (count (length input)) (index 0)
                (list-p (listp input)))
           (declare (type (integer 0 #x7fffffff) count index))
-          (if (and (not list-result) (not list-p) (/= count 0)
+          ;; The source may have changed extent during a checkpoint.
+          (if (> (+ output count) size)
+              (error 'type-error :datum (+ output count) :expected-type (list 'integer 0 size)))
+          (if (and (not list-result) (/= count 0)
                    (copy-packed-segment-p result input output count))
               (setq output (the (integer 0 #x1ffffffe) (+ output count)) index count))
           (tagbody copy
             (if (= index count) (go copied))
+            (if list-p (if (consp input) nil (error 'type-error :datum input :expected-type 'cons)))
             (let ((value (if list-p (car (the cons input)) (elt input index))))
               (if list-result
                   (let ((cell (cons value nil)))

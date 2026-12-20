@@ -109,6 +109,31 @@
         (rplaca out :changed)
         (assert (and (eq (car tail) item) (eq (cdr tail) tail)))))))
 
+;; Escaping siblings share the mutable binding, including through a
+;; nested child. A fresh call can start with the same object in a new
+;; location. Keep both the original object and the current binding live.
+(let* ((make (miricl-compiler:compile-native
+               '(lambda (item tag)
+                  (declare (optimize (debug 2)))
+                  (let ((slot item))
+                    (values (lambda () (values slot item tag))
+                            (lambda (new) (prog1 slot (setq slot new)))
+                            (lambda () (lambda () (values tag slot))))))))
+       (item (list :before)) (next (list :other))
+       (other (funcall make item :second)))
+  (multiple-value-bind (read-slot replace-slot make-child) (funcall make item :first)
+    (let ((child (funcall make-child)))
+      (assert (eq item (funcall replace-slot next)))
+      (assert (eq item (funcall other)))
+      (rplaca item :after)
+      (let ((got (multiple-value-list (funcall read-slot))))
+        (assert (and (eq (first got) next) (eq (second got) item)
+                     (eq (car (second got)) :after) (equal (cddr got) '(:first)))))
+      (dolist (fn (list child (funcall make-child)))
+        (let ((got (multiple-value-list (funcall fn))))
+          (assert (and (eq (first got) :first) (eq (second got) next) (null (cddr got))))))))
+  (values))
+
 ;; The private calls use only the head. Exporting either helper also
 ;; permits outside callers to construct and read unrelated pairs.
 (dolist (entries '((soundness-run) (soundness-run soundness-wrap)

@@ -161,7 +161,7 @@
         (then (local.set $function (call $canonical-builtin-function (local.get $id) (i32.const 0)))))))
   #@(local.set $backtrace-depth (global.get $backtrace-depth))
   #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-  #@(local.set $backtrace-frame (array.get $objects (global.get $backtrace-frames) (local.get $backtrace-slot)))
+  #@(local.set $backtrace-frame (call $materialize-backtrace-frame (local.get $backtrace-slot)))
   #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $name))
   #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
   #@(call $clear-values)
@@ -195,7 +195,7 @@
           (extern.convert_any (call $car (local.get $tail)))
           (extern.convert_any (call $car (call $cdr (local.get $tail))))))))
     #@(block
-      (array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $backtrace-frame))
+      (call $replace-backtrace-frame (local.get $backtrace-slot) (local.get $backtrace-frame))
       (global.set $backtrace-depth (local.get $backtrace-depth))))
   #@(i32.const 1))
 

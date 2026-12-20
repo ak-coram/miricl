@@ -78,6 +78,12 @@
     (assert (equal (multiple-value-list (funcall forward 1 nil 2)) '(nil)))
     (assert (funcall match pair item #'touch))))
 
+;; The host supplies malformed references inside otherwise ordinary sequences.
+(defun ref-sequence-converters ()
+  (list (miricl-compiler:compile-native '(lambda (xs) (coerce xs 'simple-vector)))
+        (miricl-compiler:compile-native '(lambda (xs) (concatenate 'vector #(nil) xs '(t))))
+        (miricl-compiler:compile-native '(lambda (v) (coerce v 'list)))))
+
 (let ((make (miricl-compiler:compile-native
              '(lambda (x)
                 (declare (optimize (debug 0)))

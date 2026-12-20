@@ -2,6 +2,30 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+;; The private 64-frame ring has three lanes. A non-null map denotes a
+;; native site published on an unwrapped owner. Its i31 index and exact
+;; map are captured together. Replacement always discards that map and
+;; never retains an old owner. A stale immediate index retains no roots.
+(define-runtime-function $replace-backtrace-frame (($slot i32) ($replacement :nullable-object)) ()
+  #@(array.set $objects (global.get $backtrace-frames) (local.get $slot) (local.get $replacement))
+  #@(array.set $objects (global.get $backtrace-frames)
+    (i32.add (local.get $slot) (i32.const 64)) (ref.null eq)))
+
+;; Only diagnostics, a displaced caller, and the general marker decoder
+;; need a wrapper. A displaced frame can cross the host boundary, so it
+;; must never become shared storage for a later activation in this slot.
+(define-runtime-function $materialize-backtrace-frame (($slot i32)) (:nullable-object)
+  (:locals ($map :nullable-object) ($frame :nullable-object))
+  #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot)))
+  #@(if (ref.is_null (local.tee $map (array.get $objects (global.get $backtrace-frames)
+    (i32.add (local.get $slot) (i32.const 64))))) (then (return (local.get $frame))))
+  #@(local.set $frame ,(wat-new-object #@(i32.const 9)
+    :n #@(i31.get_u (ref.cast (ref i31) (array.get $objects (global.get $backtrace-frames)
+      (i32.add (local.get $slot) (i32.const 128)))))
+    :a #@(local.get $frame) :b #@(local.get $map) :c #@(global.get $location-marker)))
+  #@(call $replace-backtrace-frame (local.get $slot) (local.get $frame))
+  #@(local.get $frame))
+
 ;; Only resolve names on error. Active slots may hold function objects, but
 ;; snapshots retain names alone, never a closure's arguments or environment.
 (define-runtime-function $backtrace-name (($function :nullable-object)) (:nullable-object)
@@ -46,7 +70,7 @@
   #@(array.fill $objects (global.get $backtrace-saved) (i32.const 0) (ref.null eq) (i32.const 64))
   #@(array.fill $objects (global.get $backtrace-sites) (i32.const 0) (ref.null eq) (i32.const 64))
   #@(block $done (loop $next (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
-    (local.set $frame (array.get $objects (global.get $backtrace-frames)
+    (local.set $frame (call $materialize-backtrace-frame
       (i32.and (i32.sub (i32.sub (global.get $backtrace-depth) (i32.const 1)) (local.get $i)) (i32.const 63))))
     (array.set $objects (global.get $backtrace-sites) (local.get $i) (call $frame-location (local.get $frame)))
     (array.set $objects (global.get $backtrace-saved) (local.get $i)
@@ -119,7 +143,8 @@
   #@(global $backtrace-depth (mut i32) (i32.const 0))
   #@(global $backtrace-saved-depth (mut i32) (i32.const 0))
   #@(global $backtrace-locations (mut (ref null eq)) (ref.null eq))
-  #@(global $backtrace-frames (mut (ref $objects)) (array.new_default $objects (i32.const 64)))
+  #@(global $backtrace-frames (mut (ref $objects)) (array.new_default $objects (i32.const 192)))
   #@(global $backtrace-saved (mut (ref $objects)) (array.new_default $objects (i32.const 64)))
   #@(global $backtrace-sites (mut (ref $objects)) (array.new_default $objects (i32.const 64)))
+  ($replace-backtrace-frame) ($materialize-backtrace-frame)
   ($backtrace-name) ($capture-backtrace) ($print-backtrace-name) ($print-backtrace) ($format-backtrace))
