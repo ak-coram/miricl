@@ -107,11 +107,17 @@ function tally(tokens) {
   return freq;
 }
 
-function prices(freq, tree, weight = 0) {
+function prices(freq, tree, weight = 0, skew = false) {
   const result = new Float64Array(316);
   for (const [a, b] of [[0, 286], [286, 316]]) {
-    let total = 0;
-    for (let i = a; i < b; i++) total += freq[i];
+    let total = 0, peak = 0;
+    for (let i = a; i < b; i++) {
+      total += freq[i];
+      peak = Math.max(peak, freq[i]);
+    }
+    // A strict majority takes a one-bit leaf. Price the other symbols
+    // within the remaining subtree, including the bit that reaches it.
+    if (skew && peak * 2 > total && peak < total) total = 2 * (total - peak);
     for (let i = a; i < b; i++) {
       const ideal = Math.max(1, Math.log2(Math.max(1, total) / (freq[i] || 0.5)));
       result[i] = tree?.[i] ? (1 - weight) * ideal + weight * tree[i] : ideal;
@@ -122,11 +128,11 @@ function prices(freq, tree, weight = 0) {
 
 // Solve the shortest path backwards. Descending record lengths provide
 // the cheapest known distance for each interval of feasible lengths.
-function parse({bytes, offset, starts, list, cost, step}, start, end, price) {
+function solve({bytes, offset, starts, list, cost, step}, start, end, price, split = false) {
   const lenCost = new Float64Array(259), distCost = new Float64Array(30);
   for (let l = 3; l <= 258; l++) lenCost[l] = price[lengths[l]] + extra[lengths[l]];
   for (let d = 0; d < 30; d++) distCost[d] = price[286 + d] + extra[286 + d];
-  cost[end] = 0;
+  cost[end] = split ? Infinity : 0;
   for (let i = end - 1; i >= start; i--) {
     let chosen = bytes[offset + i], best = price[chosen] + cost[i + 1];
     let cheapest = Infinity, reference = 0;
@@ -146,9 +152,18 @@ function parse({bytes, offset, starts, list, cost, step}, start, end, price) {
         }
       }
     }
+    // The old entry is the right block's cost starting here. Neither
+    // side can be empty, and 256 is never a literal or packed match.
+    if (split && i > start && cost[i] <= best) {
+      best = cost[i];
+      chosen = 256;
+    }
     cost[i] = best;
     step[i] = chosen;
   }
+}
+
+function path(step, start, end) {
   let used = 0;
   for (let i = start; i < end;) {
     const token = step[i];
@@ -156,6 +171,11 @@ function parse({bytes, offset, starts, list, cost, step}, start, end, price) {
     i += token < 256 ? 1 : (token >>> 15) & 511;
   }
   return step.slice(start, start + used);
+}
+
+function parse(matcher, start, end, price) {
+  solve(matcher, start, end, price);
+  return path(matcher.step, start, end);
 }
 
 function offsets(tokens) {
@@ -243,7 +263,7 @@ function runExtra(s) {
 
 // A second shortest path chooses code-length repeats, including repeats
 // that cross the boundary between the two alphabets.
-function header(widths) {
+function header(widths, prices = new Uint8Array(19).fill(4)) {
   let nl = 286, nd = 30;
   while (nl > 257 && !widths[nl - 1]) nl--;
   while (nd > 1 && !widths[286 + nd - 1]) nd--;
@@ -251,7 +271,7 @@ function header(widths) {
   seq.set(widths.subarray(0, nl));
   seq.set(widths.subarray(286, 286 + nd), nl);
   const cost = new Uint16Array(n + 1), code = new Uint16Array(n), span = new Uint8Array(n);
-  let prices = new Uint8Array(19).fill(4), best;
+  let best;
   for (let iteration = 0; iteration < 5; iteration++) {
     let run = 1;
     for (let i = n - 1; i >= 0; i--) {
@@ -307,6 +327,115 @@ function plan(tokens, freq, widths) {
     {tokens, bits: dynamicBits, widths, dynamic};
 }
 
+// Price the data and its tree together. At each run boundary keep the
+// cheapest prefix for each difference in occupied slots at the deepest
+// level, relative to the old tree. Start and finish at zero difference
+// to preserve the Kraft sum. The original widths always fit the band.
+function shape(widths, freq, prices, a, b, pass) {
+  const deepest = Math.max(...widths.subarray(a, b));
+  if (deepest <= 1) return;
+  const low = Math.max(1, deepest - (pass ? 6 : 5));
+  const high = Math.min(15, deepest + (pass === 2 ? 1 : 0));
+  const slots = w => w ? 1 << (high - w) : 0;
+  const radius = pass ? 96 : 48, stride = 2 * radius + 1;
+  const maxRun = pass ? 19 : 13;
+
+  // An unused symbol between two adjustable widths can get a code
+  // without changing the payload. Allow gaps of one, then two symbols.
+  const active = new Uint8Array(widths.length);
+  let previous = -1;
+  for (let i = a; i < b; i++) {
+    if (!freq[i]) continue;
+    if (widths[i] >= low) {
+      const bridge = active[previous] && i - previous <= (pass ? 3 : 2);
+      active.fill(1, bridge ? previous : i, i + 1);
+    }
+    previous = i;
+  }
+
+  const costs = new Int32Array((b - a + 1) * stride).fill(1 << 28);
+  const path = new Uint16Array(costs.length);
+  costs[radius] = 0;
+  for (let i = a; i < b; i++) {
+    const row = (i - a + 1) * stride;
+    if (!active[i]) {
+      costs.copyWithin(row, row - stride, row);
+      continue;
+    }
+    let quota = 0, count = 0;
+    for (let r = 1; r <= maxRun && active[i + 1 - r]; r++) {
+      const j = i + 1 - r;
+      count += freq[j];
+      quota += slots(widths[j]);
+      const prev = row - r * stride;
+      const first = r === 1 && !count ? 0 : low;
+      for (let w = first; w <= high; w = w ? w + 1 : low) {
+        // After the first literal, each code 16 covers 3..6 copies.
+        let bits = r * prices[w];
+        for (let n = 1; 3 * n < r; n++)
+          bits = Math.min(bits, Math.max(1, r - 6 * n) * prices[w] + n * (prices[16] + 2));
+        bits += count * w;
+        const change = r * slots(w) - quota;
+        const end = Math.min(stride, stride - change);
+        for (let k = Math.max(0, -change); k < end; k++) {
+          const index = row + k + change;
+          const cost = costs[prev + k] + bits;
+          if (cost < costs[index]) {
+            costs[index] = cost;
+            path[index] = r * 16 + w;
+          }
+        }
+      }
+    }
+  }
+  let k = radius;
+  for (let i = b; i > a;) {
+    const step = path[(i - a) * stride + k], w = step & 15;
+    if (!step) {
+      i--;
+      continue;
+    }
+    for (let r = step >> 4; r; r--) {
+      k += slots(widths[--i]) - slots(w);
+      widths[i] = w;
+    }
+  }
+}
+
+// Only refine final dynamic blocks. Widen the search and reprice from
+// each winner. Consider both alphabets separately and together, since
+// they share the code-length tree. Always compare actual emitted bits.
+function refine(block) {
+  const freq = tally(block.tokens);
+  let best = block;
+  function offer(widths) {
+    const trial = plan(block.tokens, freq, widths);
+    if (trial.bits < best.bits) best = trial;
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    const original = best.widths, widths = original.slice();
+    const prices = Uint8Array.from(best.dynamic.cl, w => w || 6);
+    shape(widths, freq, prices, 0, 286, pass);
+    offer(widths.slice());
+    shape(widths, freq, prices, 286, 316, pass);
+    offer(widths);
+    const distance = original.slice();
+    distance.set(widths.subarray(286), 286);
+    offer(distance);
+  }
+  // Restart the header search with different prices for zeroes and
+  // repeated widths to escape local minima of the run and tree costs.
+  for (const [zero, repeat, literal] of [[1, 7, 3], [2, 5, 3], [4, 7, 2], [1, 1, 4], [6, 8, 1]]) {
+    const prices = new Uint8Array(19).fill(literal);
+    prices[0] = zero;
+    prices[16] = repeat;
+    const dynamic = header(best.widths, prices);
+    if (dynamic.bits < best.dynamic.bits)
+      best = {...best, bits: best.bits - best.dynamic.bits + dynamic.bits, dynamic};
+  }
+  return best;
+}
+
 // Encourage runs of equal widths among similar low-frequency symbols.
 // The original counts still decide which complete block wins.
 function smooth(freq, threshold) {
@@ -348,12 +477,78 @@ function optimize(matcher, a, b, tokens) {
     const path = parse(matcher, a, b, fixed), bits = dataBits(tally(path), fixed);
     if (bits < best.bits) best = {tokens: path, bits, widths: fixed};
   }
-  freq = tally(best.tokens);
+  return smoothed(best);
+}
+
+function smoothed(best) {
+  const freq = tally(best.tokens);
   for (const threshold of [1, 3, 5]) {
     const candidate = plan(best.tokens, freq, makeTree(smooth(freq, threshold)));
     if (candidate.bits < best.bits) best = candidate;
   }
   return best;
+}
+
+// Missing codes are unusable. Optionally settle equal-bit paths with
+// quantized entropy. Up to 2^20 bytes use at most 2^20 symbols, so all
+// perturbations together cost < 1 bit and fit exactly in a double.
+function strictPrices(block, tie) {
+  const ideal = tie && prices(tally(block.tokens), null, 0, true);
+  return Float64Array.from(block.widths, (w, i) =>
+    w ? w + (tie ? Math.round(16 * ideal[i]) / 2 ** 29 : 0) : Infinity);
+}
+
+// A reparse can be cheaper under the existing header. Retain that
+// option even when rebuilding would choose a different tree.
+function fit(tokens, original) {
+  const freq = tally(tokens);
+  let best = plan(tokens, freq, makeTree(freq));
+  if (original.dynamic && freq.every((n, i) => !n || original.widths[i])) {
+    const bits = dataBits(freq, original.widths) + original.dynamic.bits;
+    if (bits < best.bits) best = {...original, tokens, bits};
+  }
+  return smoothed(best);
+}
+
+function polish(matcher, a, b, best) {
+  for (let i = 0; i < 4 && best.dynamic; i++) {
+    const candidate = fit(parse(matcher, a, b, strictPrices(best, i > 0)), best);
+    if (candidate.bits < best.bits) best = candidate;
+    else if (i) break;
+  }
+  return best;
+}
+
+function explore(matcher, a, b, start) {
+  if (!start.dynamic) return start;
+  let best = start;
+  const initial = tally(start.tokens);
+  // Vary short matches and rare symbols. Allow two settling passes.
+  for (const trial of [0, 1, -1, 2, -2]) {
+    const mode = Math.abs(trial), direction = Math.sign(trial);
+    let price = prices(initial, start.widths, mode ? 0.5 : 0, true);
+    if (mode === 1) {
+      price[257] += direction;
+      price[258] += 0.5 * direction;
+    } else if (mode) {
+      for (let i = 0; i < initial.length; i++) {
+        const n = initial[i];
+        const delta = n <= 2 ? 2 / (n || 1) : 0;
+        price[i] = Math.max(1, price[i] + direction * delta);
+      }
+    }
+    let previous = initial;
+    for (let i = 0; i < 3; i++) {
+      const tokens = parse(matcher, a, b, price), freq = tally(tokens);
+      if (freq.every((n, j) => n === previous[j])) break;
+      const widths = makeTree(freq);
+      const candidate = plan(tokens, freq, widths);
+      if (candidate.bits < best.bits) best = candidate;
+      if (i < 2) price = prices(freq, widths, i ? 0.75 : 0, true);
+      previous = freq;
+    }
+  }
+  return best === start ? best : polish(matcher, a, b, smoothed(best));
 }
 
 // Coarse global partition of the seed parse, followed by local refinement
@@ -474,6 +669,70 @@ function partition(tokens, pos) {
 
 function storedBits(length, begin) {
   return length * 8 + Math.ceil(length / 65535) * 40 - 5 + ((5 - begin) & 7);
+}
+
+function endpoint(begin, {a, b, plan}) {
+  return begin + Math.min(plan.bits, storedBits(b - a, begin));
+}
+
+// Fix each block's alphabet, but allow a cut between any pair of input
+// bytes. The two headers and end markers cost the same at every cut.
+// The strict pass keeps both trees feasible. A second pass proposes
+// relocations needing new symbols. Each proposal competes on actual bits.
+function movePair(matcher, blocks, index, begin, soft) {
+  const left = blocks[index], right = blocks[index + 1];
+  const {a, b: old} = left, {b} = right;
+  const middle = endpoint(begin, left), end = endpoint(middle, right);
+  const rawL = storedBits(old - a, begin) <= left.plan.bits;
+  const rawR = storedBits(b - old, middle) <= right.plan.bits;
+  if (rawL && rawR) return;
+  const model = p => soft ? prices(tally(p.tokens), p.widths, 0.5, true) : strictPrices(p, true);
+  const {cost, step} = matcher;
+  const r = rawR ? fixed : model(right.plan);
+  if (rawR) {
+    // Apart from rounding the final endpoint, stored cost is additive.
+    // Minimizing this sum also minimizes its monotone byte rounding.
+    for (let i = a + 1; i < b; i++)
+      cost[i] = 8 * (b - i) + 40 * Math.ceil((b - i) / 65535);
+  } else solve(matcher, a + 1, b, r);
+  let k = a;
+  if (rawL) {
+    let best = Infinity;
+    for (let i = a + 1; i < b; i++) {
+      const score = storedBits(i - a, begin) + cost[i];
+      if (score < best) {
+        best = score;
+        k = i;
+      }
+    }
+  } else {
+    solve(matcher, a, b, model(left.plan), true);
+    if (!Number.isFinite(cost[a])) throw new Error('Unreachable gzip split.');
+    while (k < b && step[k] !== 256) k += step[k] < 256 ? 1 : (step[k] >>> 15) & 511;
+  }
+  if (k === old) return;
+  if (k <= a || k >= b) throw new Error('Empty gzip split.');
+  const first = rawL ? parse(matcher, a, k, fixed) : path(step, a, k);
+  const second = parse(matcher, k, b, r);
+  const l = {a, b: k, plan: polish(matcher, a, k, fit(first, left.plan))};
+  const h = {a: k, b, plan: polish(matcher, k, b, fit(second, right.plan))};
+  if (endpoint(endpoint(begin, l), h) < end) {
+    blocks[index] = l;
+    blocks[index + 1] = h;
+  }
+}
+
+function moveCuts(matcher, blocks, begin, soft) {
+  // Two disjoint rounds cover each neighboring pair. Every round has
+  // at most one chunk of source per scan, even if cuts move far.
+  for (const parity of [0, 1]) {
+    let prefix = begin;
+    for (let i = 0; i < blocks.length; i++) {
+      if ((i & 1) === parity && i + 1 < blocks.length)
+        movePair(matcher, blocks, i, prefix, soft);
+      prefix = endpoint(prefix, blocks[i]);
+    }
+  }
 }
 
 // Each block sees the same preceding 32 KiB of input whichever route
@@ -616,8 +875,21 @@ export function gzipImage(bytes) {
     const matcher = matches(bytes, base, end);
     const tokens = seed(matcher, end - base), pos = offsets(tokens);
     const cuts = partition(tokens, pos);
-    for (const {a, b, plan} of chooseBlocks(matcher, tokens, pos, cuts, writer.bits))
+    const blocks = chooseBlocks(matcher, tokens, pos, cuts, writer.bits);
+    for (const block of blocks) {
+      const {a, b} = block;
+      block.plan = polish(matcher, a, b, block.plan);
+      block.plan = explore(matcher, a, b, block.plan);
+    }
+    moveCuts(matcher, blocks, writer.bits, false);
+    moveCuts(matcher, blocks, writer.bits, true);
+    for (let {a, b, plan} of blocks) {
+      // Reprice matches under the revised widths while keeping the new
+      // header available. Stored blocks need no further search.
+      if (plan.dynamic && plan.bits < storedBits(b - a, writer.bits))
+        plan = polish(matcher, a, b, refine(plan));
       writer.block(plan, bytes.subarray(base + a, base + b), base + b === bytes.length);
+    }
   }
   let result = writer.finish(bytes);
   // Keep the existing zlib choices as an upper bound, including for

@@ -71,13 +71,26 @@ on.
 
 ** Develop locally with Node.js
 
-Download [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] and install Node.js 26. Save the script in a directory
-on your =PATH=. The same download works in sh and PowerShell.
+Install Node.js 26. For a published npm build, run the following in
+sh or PowerShell. Install =miriclj= the same way for Clojure.
 
-- On Unix, keep the filename =miricl= and make it executable, for
+#+begin_src sh
+npm install --global miricl
+miricl --version
+#+end_src
+
+For a project-local installation, use =npm install --save-dev --save-exact miricl=
+and run =npx miricl=. The package version identifies the CI build.
+=miricl --version= prints the runtime Git revision.
+
+You can also download the single-file launcher for
+[[https://ak-coram.github.io/miricl/bin/miricl][miricl]] or [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] and save it in a directory on your =PATH=.
+Each file works in sh and PowerShell.
+
+- On Unix, keep the original filename and make it executable, for
   example with =chmod +x ~/.local/bin/miricl=.
-- On Windows, save it as =miricl.ps1=. Open a new PowerShell window if
-  you changed =PATH=.
+- On Windows, save it as =miricl.ps1= or =miriclj.ps1=. Open a new
+  PowerShell window if you changed =PATH=.
 
 *** Start a REPL
 

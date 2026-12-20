@@ -94,6 +94,11 @@ build-launcher: _js-tools
 build-miriclj-launcher: _js-tools
     {{ quote(node) }} scripts/build-miriclj-launcher.mjs {{ quote(build_dir) }} {{ quote(clojure_dir / 'site') }}
 
+# Build installable npm tarballs from both existing single-file launchers.
+pack-npm version launchers='build/launchers':
+    {{ quote(node) }} scripts/build-npm.mjs {{ quote(version) }} {{ quote(launchers) }}
+    npm pack --offline --ignore-scripts --pack-destination build/npm ./build/npm/miricl ./build/npm/miriclj
+
 test-launcher shell='sh':
     {{ quote(node) }} tests/launcher.mjs build/launchers {{ quote(shell) }}
 

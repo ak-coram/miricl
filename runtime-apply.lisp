@@ -342,6 +342,11 @@
     (then (return_call $native-apply-list-selected (local.get $name) (local.get $args))))
   #@(return_call $apply-mode (local.get $name) (local.get $args) (local.get $ieee)))
 
+(defun native-apply-slots-wat ()
+  (runtime-wat-sequence
+    #@(call $native-apply-slots (local.get $count) (local.get $first) (local.get $second) (local.get $last))
+    #@(local.set $index) #@(local.set $d) #@(local.set $c) #@(local.set $b) #@(local.set $a)))
+
 ;; An ordinary caller already owns APPLY's frame. The checked IEEE entry
 ;; can transfer both activations to one cleanup owner if the callee's
 ;; checkpoint cannot service work. On a miss, establish the outer frame
@@ -351,8 +356,7 @@
                     (local.get $c) (local.get $d) (local.get $index)
                     ,(if paired '(i32.const 1) '(local.get $ieee)))))
     (runtime-wat-sequence
-      #@(call $native-apply-slots (local.get $count) (local.get $first) (local.get $second) (local.get $last))
-      #@(local.set $index) #@(local.set $d) #@(local.set $c) #@(local.set $b) #@(local.set $a)
+      (native-apply-slots-wat)
       #@(block $miss
         (br_if $miss (i32.lt_s (local.get $index) (i32.const 0)))
         (if (ref.test (ref $native-scalar-function) (local.get $name))
@@ -380,15 +384,41 @@
            ($scalar (ref $native-scalar-function)))
   (native-small-packet-apply-wat nil))
 
+;; Both exact entry points have checked the canonical APPLY identity.
+;; Recover it immediately and unpack the same width and mode as the direct ABI.
 (define-runtime-function $native-ieee-apply-ready
-    (($outer :nullable-object) ($count i32) ($name :nullable-object) ($first :nullable-object)
-     ($second :nullable-object) ($last :nullable-object) ($flags i32)) (externref)
-  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+    (($name :nullable-object) ($first :nullable-object) ($second :nullable-object)
+     ($last :nullable-object) ($flags i32)) (externref)
+  (:locals ($outer :nullable-object) ($count i32)
+           ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object)
            ($index i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object)
            ($body (ref $native-function)) ($code (ref $native-direct-code)) ($usage i32)
            ($scalar (ref $native-scalar-function)))
+  #@(local.set $outer ,(native-canonical-apply-wat))
+  #@(local.set $count (i32.shr_u (local.get $flags) (i32.const 2)))
+  #@(local.set $flags (i32.and (local.get $flags) (i32.const 3)))
   (native-small-packet-apply-wat t))
+
+;; A canonical APPLY tail call has no outer Lisp frame. Only its first
+;; dispatch checkpoint is prepaid. Build the private argument packet
+;; before the target's checkpoint and leave live selection, the wrapper
+;; and full-value forwarding to the tail dispatcher.
+(define-runtime-function $native-ieee-apply-tail
+    (($count i32) ($name :nullable-object) ($first :nullable-object)
+     ($second :nullable-object) ($last :nullable-object)) (externref)
+  (:locals ($index i32) ($a :nullable-object) ($b :nullable-object)
+           ($c :nullable-object) ($d :nullable-object))
+  (native-apply-slots-wat)
+  #@(return_call $native-tail-dispatch-mode (local.get $name)
+    (if (result (ref null eq)) (i32.ge_s (local.get $index) (i32.const 0))
+      (then (call $generic-recent-small-packet (local.get $index)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+      ;; Discard the partial extraction. Use the same full validation and
+      ;; error path as the dispatcher, with every original operand intact.
+      (else (call $native-spread-arguments (call $generic-recent-small-packet
+        (local.get $count) (local.get $name) (local.get $first) (local.get $second) (local.get $last)))))
+    (i32.const 0) (i32.const 1)))
 
 ;; Select only after P3: a public list may have changed since validation, while
 ;; a packet snapshot is privately owned. Failed bounded extraction keeps the
@@ -1241,6 +1271,7 @@
   (if *source-bootstrap-p* ($apply-source) "")
   ($spread-arguments) ($native-spread-arguments) ($native-spread-list) ($copy-apply-arguments)
   ($native-apply-slots) ($native-spread-fallback) ($native-small-packet-apply) ($native-ieee-apply-ready)
+  ($native-ieee-apply-tail)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
   ($native-short-apply-tail-p) ($native-prefixed-apply-ready)
   ($array-packet-result) ($checked-numeric-layout) ($short-arithmetic) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison) ($apply1) ($apply1-mode))

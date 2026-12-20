@@ -16,15 +16,16 @@ export async function readGzipOutput(filename) {
   return bytes;
 }
 
-// Install a single download, with no sibling runtime or application files.
+// Exercise either a single download or the command installed by npm.
 export async function withLauncher(name, exercise) {
   const [directory = 'build/launchers', shell = 'sh'] = process.argv.slice(2);
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), name + ' launcher '));
-  const file = shell === 'sh' ? name : name + '.ps1';
-  const args = shell === 'sh' ? [file] : ['-NoProfile', '-File', file];
+  const file = shell === 'pwsh' ? name + '.ps1' : name;
+  const command = shell === 'npm' ? path.resolve(directory, name) : shell;
+  const args = shell === 'npm' ? [] : shell === 'sh' ? [file] : ['-NoProfile', '-File', file];
   const env = {...process.env, NODE: process.execPath};
   async function launch(flags, check = () => {}, status = 0) {
-    const child = spawn(shell, [...args, ...flags], {cwd, env, timeout: 90000});
+    const child = spawn(command, [...args, ...flags], {cwd, env, timeout: 90000});
     const exit = once(child, 'close');
     let output = '', errors = '';
     child.stdout.on('data', chunk => {output += chunk;});
@@ -44,7 +45,7 @@ export async function withLauncher(name, exercise) {
     } finally {child.kill();}
   }
   try {
-    await fs.copyFile(path.join(directory, name), path.join(cwd, file));
+    if (shell !== 'npm') await fs.copyFile(path.join(directory, name), path.join(cwd, file));
     const help = await launch(['--help']);
     assert.ok(help.includes('Usage: ' + name + ' '));
     for (const flag of ['--browser-repl', '--dev-server', '--repl-bridge', '--directory',

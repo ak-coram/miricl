@@ -61,7 +61,7 @@ saving the image. Start the server explicitly after restoring it.
 
 *** Start miricl from Emacs
 
-Install the [[file:README.org::*Develop locally with Node.js][single-file launcher]] and the Emacs package for SLIME or
+Install the [[file:README.org::*Develop locally with Node.js][miricl launcher]] and the Emacs package for SLIME or
 SLY. Check that =M-: (executable-find "miricl")= finds the launcher.
 Add the block for your editor to your Emacs init file.
 

@@ -1,0 +1,78 @@
+name: Publish npm launchers
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'ak-coram/miricl' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: npm-launchers
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          check-latest: true
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-launchers
+          path: packages
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      # Publish the exact tarballs exercised by CI. The privileged job
+      # does not check out the project or install or execute its code.
+      - name: Publish new versions with npm trusted publishing
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('node:fs');
+            const {createHash} = require('node:crypto');
+            const run = context.payload.workflow_run;
+            const main = await github.rest.repos.getBranch({...context.repo, branch: 'main'});
+            if (main.data.commit.sha !== run.head_sha) {
+              core.notice('Skipping superseded CI run.');
+              return;
+            }
+            // A retry of failed CI jobs may reuse an earlier successful pack.
+            const files = fs.readdirSync('packages');
+            const version = /^miricl-(0\.\d+\.\d+)\.tgz$/.exec(files.find(f => f.startsWith('miricl-')))?.[1];
+            if (!version || !version.startsWith(`0.${run.run_number}.`) ||
+                Number(version.split('.')[2]) > run.run_attempt ||
+                files.length !== 2 || !files.includes(`miriclj-${version}.tgz`))
+              throw Error('Expected both launchers from this CI run.');
+            for (const name of ['miricl', 'miriclj']) {
+              const file = `packages/${name}-${version}.tgz`;
+              const response = await fetch(`https://registry.npmjs.org/${name}/${version}`);
+              if (response.ok) {
+                // Allow a retry after just one package was published.
+                const expected = 'sha512-' + createHash('sha512').update(fs.readFileSync(file)).digest('base64');
+                if ((await response.json()).dist.integrity !== expected)
+                  throw Error(`${name}@${version} already exists with different contents.`);
+                core.info(`${name}@${version} is already published.`);
+              } else if (response.status === 404) {
+                await exec.exec('npm', ['publish', file, '--access', 'public', '--ignore-scripts']);
+              } else {
+                throw Error(`Could not check ${name}@${version} (HTTP ${response.status}).`);
+              }
+            }

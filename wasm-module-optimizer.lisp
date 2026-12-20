@@ -2578,7 +2578,7 @@ helpers but cannot establish their semantics for arbitrary linked modules."
           (matches (make-array count :initial-element nil))
           (scores (make-array count :element-type 'fixnum :initial-element 0))
           (sizes (map 'vector #'length bodies))
-          (left 0) (window 0))
+          (left 0) (window 0) (near-left 0) (near-window 0))
       ;; Count each five-byte sequence once per body. Ignore ubiquitous
       ;; matches to bound update work and the influence of boilerplate.
       (loop for body across bodies for i from 0 do
@@ -2589,36 +2589,48 @@ helpers but cannot establish their semantics for arbitrary linked modules."
               (cond ((null group) (setf (gethash key groups) (list 1 i)))
                     ((and (<= (car group) 16) (/= i (cadr group)))
                      (incf (car group)) (push i (cdr group))))))))
-      ;; Reuse the count as the number of bodies in the current window.
+      ;; Keep one count per window for each useful sequence.
       (maphash (lambda (key group)
                  (declare (ignore key))
                  (when (<= 2 (car group) 16)
                    (setf (car group) 0)
-                   (dolist (i (cdr group)) (push group (aref matches i)))))
+                   (push 0 (cdr group))
+                   (dolist (i (cddr group)) (push group (aref matches i)))))
                groups)
-      (labels ((update (i delta)
-                 (incf window (* delta (aref sizes i)))
+      (labels ((update (i delta near)
                  (dolist (group (aref matches i))
-                   (let ((previous (car group)))
-                     (incf (car group) delta)
-                     (when (or (zerop previous) (zerop (car group)))
-                       (dolist (other (cdr group)) (incf (aref scores other) delta))))))
+                   (let ((counter (if near (cdr group) group)))
+                     (incf (car counter) delta)
+                     (when (= (car counter) (if (plusp delta) 1 0))
+                       (dolist (other (cddr group)) (incf (aref scores other) delta))))))
+               (slide (left window index limit near)
+                 (incf window (aref sizes index))
+                 (update index 1 near)
+                 (loop while (> window limit) do
+                   (let ((old (aref order left)))
+                     (decf window (aref sizes old))
+                     (update old -1 near)
+                     (incf left)))
+                 (values left window))
                (best ()
-                 ;; Maximize matches per byte, breaking ties in source order.
+                 ;; A few matches on a small wrapper can otherwise outrank
+                 ;; much larger shared runs. Break ties in source order.
                  (let ((index nil) (score -1) (size 1))
                    (dotimes (i count index)
-                     (when (and (zerop (sbit used i))
-                                (> (* (aref scores i) size) (* score (aref sizes i))))
-                       (setf index i score (aref scores i) size (aref sizes i)))))))
+                     (let ((cost (+ 64 (aref sizes i))))
+                       (when (and (zerop (sbit used i))
+                                  (> (* (aref scores i) size) (* score cost)))
+                         (setf index i score (aref scores i) size cost)))))))
         (dotimes (i 128) (setf (sbit used (or (aref order i) i)) 1))
         (dotimes (i count)
           (let ((index (cond ((< i 128) (or (aref order i) i))
                              ((plusp (sbit pinned i)) i)
                              (t (best)))))
             (setf (sbit used index) 1 (aref order i) index (aref indices index) i)
-            (update index 1)
-            ;; Reserve space for the next body and section framing.
-            (loop while (> window 28672) do (update (aref order left) -1) (incf left)))))
+            ;; Reserve space for the next body and section framing. Nearby
+            ;; matches receive extra credit for their shorter distance codes.
+            (multiple-value-setq (left window) (slide left window index 28672 nil))
+            (multiple-value-setq (near-left near-window) (slide near-left near-window index 2048 t)))))
       order)))
 
 (defun module-write-compact-body (body edits indices globals)

@@ -27,12 +27,15 @@
         collect (make-array length :element-type '(unsigned-byte 32)
                             :initial-contents (image-narrow-values length))))
 
-;; The first two arrays share only a prefix, the last two share all bytes.
-;; Keep non-byte and long storage between them in the same graph.
+;; Keep partial and exact prefixes, wide storage and long literals together.
+;; Repeating the two padded 33-byte rows exercises both short prefix limits.
 (defparameter *image-prefix-values*
-  (list '(11 12 13 14 15 16 17 18) '(11 12 13 14 15 16 27 28)
-        '(65536 257 4096 258) (image-narrow-values 80)
-        '(11 12 13 14 15 16 27 28) '(11 12 13 14 15 16 27 28)))
+  (let* ((low (make-list 33 :initial-element 11))
+         (high (list* 11 255 (cddr low))))
+    (list '(11 12 13 14 15 16 17 18) '(11 12 13 14 15 16 27 28)
+          '(65536 257 4096 258) (image-narrow-values 80)
+          '(11 12 13 14 15 16 27 28) '(11 12 13 14 15 16 27 28)
+          low high (image-narrow-values 80) low high)))
 
 (defparameter *image-prefix-arrays*
   (map 'vector (lambda (values)

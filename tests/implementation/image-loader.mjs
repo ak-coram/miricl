@@ -12,7 +12,7 @@ const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
 const sectionName = 'miricl.adapter.gz';
 const compilerSection = 'miricl.node-compiler';
 const bridgeSection = 'miricl.repl-bridge';
-const coreImageVersion = 28;
+const coreImageVersion = 29;
 const word = value => {
   const bytes = [];
   do {const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0));} while (value);
@@ -144,9 +144,11 @@ async function rejectMalformedColumns(vm, original, module) {
   await assert.rejects(loadMiricl(array(wideType, [[2], [0], [129, 0], [31, 32], [42]])), /Unexpected data after Miricl image/u);
   await assert.rejects(loadMiricl(array(wideType, [[0], [2]])), /Invalid wide array encoding/u);
   await assert.rejects(loadMiricl(array(wideType, [[2], [5]])), /Invalid wide array encoding/u);
+  for (const [length, mode] of [[0, 130], [24, 133], [2, 249], [2, 255]])
+    await assert.rejects(loadMiricl(array(wideType, [[length], [mode]])), /Invalid wide array encoding/u);
   await assert.rejects(loadMiricl(array(wideType, [[2], [2], [0, 65, 66]])), /Truncated Miricl image/u);
   await assert.rejects(loadMiricl(array(wideType, [[2], [4], [0, 65, 66]])), /Unexpected data after Miricl image/u);
-  // Both short and long literals use the same opaque byte frame.
+  // Both lengths in the same class use one opaque byte frame.
   await assert.rejects(loadMiricl(array(wideType, [[2], [1], [128, 0, 65, 66, 67, 68]])), /Noncanonical byte frame word/u);
   await assert.rejects(loadMiricl(array(wideType, [[2], [1], [1, 0]])), /Invalid byte array compression/u);
   await assert.rejects(loadMiricl(array(wideType, [[24], [1], [0, ...Array(47).fill(65)]])), /Truncated Miricl image/u);
@@ -156,9 +158,11 @@ async function rejectMalformedColumns(vm, original, module) {
   const wideChildren = (lengths, modes, suffixes) => graphImage(vm, original, 1 + lengths.length,
     [0, ...word(slotsType), 0, ...word(wideType), ...lengths.slice(1).map(() => 2)],
     [[lengths.length], ...lengths.map(() => [1]), lengths, modes, [0, ...suffixes]]);
-  // Prefixes must fit both short arrays. Empty short arrays reset the
-  // history and intervening long arrays cannot supply a longer prefix.
+  // Prefixes must fit both short arrays in the selected byte column.
+  // Empty short arrays reset only their history. Long arrays never supply it.
   for (const [lengths, modes, suffixes] of [
+    [[2, 2], [1, 133], [11, 12, 13, 14]],
+    [[2, 2], [129, 5], [255, 12, 13, 14]],
     [[2, 4], [1, 21], [11, 12, 13, 14]],
     [[4, 2], [1, 21], [11, 12, 13, 14, 15, 16, 17, 18]],
     [[2, 0, 2], [1, 1, 5], [11, 12, 13, 14]],
@@ -443,6 +447,7 @@ async function checkBytePackets(vm, original) {
     /Invalid native code reference/u);
 
   const framedLanes = (...lanes) => lanes.flatMap(lane => [...word(lane.length), ...lane]);
+  const framedOperands = (...lanes) => framedLanes(...lanes, ...Array(11 - lanes.length).fill([]));
   const filtered = (data, marker = 1) => [marker, ...packet(data.length, data, [], word(data.length), [])];
   // Marker bytes occur as type arities, arbitrary data and operand bytes.
   // A fourth high byte starts a new marker position. The final operand
@@ -450,12 +455,14 @@ async function checkBytePackets(vm, original) {
   const arities = [16, 18, 65, 32, 33, 34];
   const types = arities.flatMap(n => [0x60, n, ...Array(n - 1).fill(127), 0]);
   const sectionSize = types.length + arities.length + 1;
+  // Both 7 and 8 follow the raw bytes 32, 0, 65. In the second
+  // occurrence 32 is itself an operand and absent from the main lane.
   const plain = [...header, 1, ...word(sectionSize), arities.length, ...types,
-    0, 13, 0, 65, 32, 16, 255, 34];
-  const call = [127, 127, 128], constant = [127, 16], local = [127, 127, 127, 65, 128];
+    0, 22, 0, 32, 65, 65, 0, 65, 65, 32, 16, 255, 34];
+  const call = [127, 127, 128], constant = [127, 32, 16], local = [127, 127, 127, 65, 128];
   const nativeFilter = localBytes => {
-    const lanes = [plain, call, constant, localBytes, [], [129, 130], [], [255], []];
-    const data = framedLanes(...lanes);
+    const lanes = [plain, call, constant, localBytes, [], [129, 130], [], [255], [], [0], [7, 8]];
+    const data = framedOperands(...lanes);
     // Repeat the first 127 in the main lane with a minimum-length filtered
     // copy. The first parameter of the type itself comes from the call lane.
     const start = word(plain.length).length + plain.indexOf(127) + 1;
@@ -481,11 +488,11 @@ async function checkBytePackets(vm, original) {
     const lanes = [[...main, 0, 2 + tail.length, 0, 0xd2], [131, 254], [132, 253], [133, 252],
       [130, 129, 255, ...tail.slice(0, 1)], [0, 0], [0, 0], [0, 0], [0, 128, 0, 0, ...tail.slice(1)]];
     const size = lanes.reduce((sum, lane) => sum + lane.length, 0);
-    await assert.rejects(loadMiricl(native(1, filtered(framedLanes(...lanes)), size)), /no export section/u);
+    await assert.rejects(loadMiricl(native(1, filtered(framedOperands(...lanes)), size)), /no export section/u);
   }
 
   // Frame words must be minimal, even around a byte-exact Wasm payload.
-  const lane = [1, 11, ...Array(8).fill(0)], extents = [1, ...Array(63).fill(0)];
+  const lane = framedOperands([11]), extents = [1, ...Array(63).fill(0)];
   const directory = framedLanes([0], [1, 1]);
   const single = filtered([...directory, ...extents, ...lane], 2);
   const padWord = (bytes, at = 0) => [...bytes.slice(0, at), bytes[at] | 128, 0, ...bytes.slice(at + 1)];
@@ -506,9 +513,9 @@ async function checkBytePackets(vm, original) {
   const before = [...header, 1, 10, 2, 96, 0, 1, 127, 96, 1, 127, 1, 127,
     3, 5, 4, 0, 0, 0, 1, 10, ...word(144)];
   const metadata = [...before, 132, 0, 193, 0, 64, 4, 4, 0, 1, 0];
-  const bodies = target => framedLanes(
+  const bodies = target => framedOperands(
     [0, 65, 11, 0, 32, 11, 0, ...Array(60).fill(1), 16, 11, 0, ...Array(61).fill(1), 65, 11],
-    [target], [41, 42], [0], [], [], [], [], []);
+    [target], [41, 42], [0]);
   const grouped = (map, meta, extents, lanes) => filtered([...framedLanes(map, meta),
     ...Array.from({length: 64}, (_, i) => extents[i + 1] ?? 0).flatMap(word), ...lanes], 2);
   const moduleImage = target => native(1, grouped([before.length], metadata, {4: 8, 64: 64}, bodies(target)),
@@ -530,7 +537,7 @@ async function checkBytePackets(vm, original) {
     [[0], [1, 1], [11], {}], // short body in the long partition
     [[0], [1, 65], Array(65).fill(11), {1: 1}], // long body one byte short
   ]) {
-    const frame = grouped(map, meta, extents, framedLanes(code, [], [], [], [], [], [], [], []));
+    const frame = grouped(map, meta, extents, framedOperands(code));
     await assert.rejects(loadMiricl(array(meta.length + code.length, frame)), invalid);
   }
 
@@ -538,13 +545,16 @@ async function checkBytePackets(vm, original) {
   for (const frame of [
     [1, 0], [1, 1], // no raw or nested filtered inner frame
     [1, ...packet(0xffffffff, [], [], [0], [])], // inner expansion limit
-    filtered([0xff, 0xff, 0xff, 0xff, 15, 0, 0, 0, 0]), // lane exceeds inner payload
-    filtered([...framedLanes([16], [], [], [], [], [], [], [], []), 0]), // trailing data
-    filtered(framedLanes([65, 0], [9], [], [], [], [], [], [], [])), // operand in the wrong lane
-    filtered(framedLanes([16], [1, 2], [], [], [], [], [], [], [])), // unused operand after terminator
-    filtered(framedLanes([18], [128], [], [], [], [], [1], [], [])), // return_call continuation in constant lane
-    filtered(framedLanes([65], [], [128], [], [], [], [128], [1], [])), // missing third constant byte
-    filtered(framedLanes([0xd2, 0], [], [], [], [255], [], [], [], [])), // missing second byte before EOF
+    filtered([...word(0xffffffff), ...Array(10).fill(0)]), // lane exceeds inner payload
+    filtered([...framedOperands([16]), 0]), // trailing data
+    filtered(framedOperands([65, 0], [9])), // operand in the wrong lane
+    filtered(framedOperands([16], [1, 2])), // unused operand after terminator
+    filtered(framedOperands([18], [128], [], [], [], [], [1])), // return_call continuation in constant lane
+    filtered(framedOperands([65], [], [128], [], [], [], [128], [1])), // missing third constant byte
+    filtered(framedOperands([0xd2, 0], [], [], [], [255])), // missing second byte before EOF
+    filtered(framedOperands([32, 65], [], [], [1])), // local digit in ordinary lane
+    filtered(framedOperands([32, 65], [], [1], [], [], [], [], [], [], [0])), // constant in ordinary lane
+    filtered(framedOperands([32, 65], [], [], [], [], [], [], [128], [], [128])), // missing third local byte
   ]) await assert.rejects(loadMiricl(array(3, frame)), filterError);
   checkBindings(vm);
 }
@@ -667,6 +677,10 @@ function checkOpaqueString(vm, assign = false) {
   }
   for (let i = 0; i < 60000; i += 23)
     bytes.set([18, 3, 16, 128, 129, 1, 65, 255, 0, 32, 1, 33, 128, 2, 34, 0], i);
+  // Alternate context and ordinary digits with the same second byte.
+  // The third local digit can have its high bit set before a new marker.
+  bytes.set([0, 32, 0, 65, 129, 1, 65, 131, 1, 32, 128, 65, 65, 3, 33, 129, 65,
+    32, 255, 128, 255, 65, 4, 65, 32, 0, 65, 5]);
   bytes.set([65, 255], bytes.length - 2);
   const text = bytes.toString('latin1');
   const box = fixtureValue(vm, '*embedded-image-bytes*');
@@ -1089,6 +1103,8 @@ for (const filename of [image, scripting]) {
       error instanceof WebAssembly.Exception && error.is(raw.exports['missing-image-graph']));
     assert.throws(() => new Adapter(raw), missingGraph);
     await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [])), /Truncated Miricl image/u);
+    await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [coreImageVersion + 1])),
+      /Unsupported Miricl image format/u);
     assert.equal(vm.evaluate('(install-image-slot-observer :discriminator)').output, 'T\n');
     const again = await Adapter.instantiate(vm.saveImage());
     try {

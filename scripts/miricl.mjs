@@ -1276,7 +1276,7 @@ class DebuggerStop {
 }
 
 const coreSectionName = new TextEncoder().encode('miricl.core');
-const coreImageVersion = 28;
+const coreImageVersion = 29;
 
 class CoreWriter {
   bytes = new Uint8Array(32);
@@ -1672,7 +1672,7 @@ function coreArrayColumns(columns, origin, signature, length) {
 }
 
 const coreShortReferenceLength = 7, coreLongNarrowLength = 24;
-const coreMatchLimit = 4096, coreOperandLanes = 9;
+const coreMatchLimit = 4096, coreOperandLanes = 11;
 function coreMatchMinimum(filtered) { return filtered ? 12 : 16; }
 
 // Each collision replaces the predictor. Only the same payload column and
@@ -1820,6 +1820,15 @@ function useCoreOperandLanes(bytes) {
   return hits >= 128;
 }
 
+// A local.get before i32.const and a constant after the raw bytes 20 00
+// have distinct first digits. Keep continuations and deltas in the
+// original family. The next main byte follows up to three raw digits.
+function coreFirstLane(lane, raw, marker, main, next) {
+  if (raw[marker] === 0x20 && next < main.length && main[next] === 0x41) return 9;
+  if (lane === 2 && marker >= 2 && raw[marker - 2] === 0x20 && raw[marker - 1] === 0) return 10;
+  return lane;
+}
+
 function splitCoreOperands(bytes) {
   const lanes = Array.from({length: coreOperandLanes}, () => new CoreWriter());
   const previous = new Uint8Array(4 * 256);
@@ -1827,20 +1836,20 @@ function splitCoreOperands(bytes) {
     const byte = bytes[index++];
     lanes[0].byte(byte);
     const lane = coreOperandLane(byte);
-    if (!lane) continue;
-    for (let digit = 0; digit < 3 && index < bytes.length; digit++) {
-      let next = bytes[index++];
-      // Nearby indices often share a second byte. Keep the continuation
-      // bit so the reader can identify deltas before peeking at that byte.
-      if (!digit && next >= 128 && index < bytes.length) {
-        const key = (lane - 1) * 256 + bytes[index];
-        const first = next;
-        next = 128 | ((first - previous[key]) & 127);
-        previous[key] = first;
-      }
-      lanes[digit ? lane + 4 : lane].byte(next);
-      if (next < 128) break;
+    if (!lane || index === bytes.length) continue;
+    const start = index;
+    for (let digit = 0; digit < 3 && index < bytes.length; digit++)
+      if (bytes[index++] < 128) break;
+    let first = bytes[start];
+    // Keep an incomplete first digit at EOF verbatim. With a second
+    // digit, retain the continuation bit while coding the difference.
+    if (start + 1 < index) {
+      const key = (lane - 1) * 256 + bytes[start + 1];
+      first = 128 | ((first - previous[key]) & 127);
+      previous[key] = bytes[start];
     }
+    lanes[coreFirstLane(lane, bytes, start - 1, bytes, index)].byte(first);
+    for (let i = start + 1; i < index; i++) lanes[lane + 4].byte(bytes[i]);
   }
   const output = new CoreWriter();
   for (const lane of lanes) writeCoreFrame(output, lane.result());
@@ -1862,8 +1871,9 @@ function joinCoreOperands(bytes) {
     const byte = output[index++] = main[cursor++];
     const lane = coreOperandLane(byte);
     if (!lane) continue;
+    const first = coreFirstLane(lane, output, index - 1, main, cursor);
     for (let digit = 0; digit < 3 && index < size; digit++) {
-      const source = digit ? lane + 4 : lane;
+      const source = digit ? lane + 4 : first;
       let next = lanes[source][positions[source]++];
       if (next === undefined) throw new Error('Truncated Miricl image.');
       if (!digit && next >= 128 && index + 1 < size) {
@@ -2153,7 +2163,7 @@ function packCoreBytes(bytes, filtered = false, columnBudget = 0) {
   const size = bytes.length;
   if (size < 4096) return null;
   const bits = Math.ceil(Math.log2(size));
-  const cap = filtered ? 20 : 18, probes = filtered ? 128 : 16;
+  const cap = filtered ? 20 : 18;
   const minimum = coreMatchMinimum(filtered);
   // On large columns, reserve the expansion budget for longer copies.
   const threshold = columnBudget && size > 1048576 ? 48 : minimum;
@@ -2179,7 +2189,7 @@ function packCoreBytes(bytes, filtered = false, columnBudget = 0) {
     best = 0;
     const limit = Math.min(coreMatchLimit, size - index);
     let candidate = heads[hash(index)] - 1;
-    for (let probe = 0; probe < probes && candidate >= 0; probe++) {
+    for (let probe = 0; probe < 256 && candidate >= 0; probe++) {
       if (bytes[candidate + best] === bytes[index + best]) {
         let count = 0;
         while (count < limit && bytes[candidate + count] === bytes[index + count]) count++;
@@ -2427,19 +2437,20 @@ function shortNarrowHistory(column) {
 
 function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
   const flags = coreColumn(columns, 5, open);
-  let occupied = 0;
+  let occupied = 0, high = false;
   for (let index = 0; index < length; index++) {
     const value = layout.read(object, index);
     if (value & ~0xff000000ffn) {
       flags.byte(0);
       return false;
     }
+    high ||= !!(value & 0x8000000080n);
     if (value) occupied = 2 * index + (value > 255n ? 2 : 1);
   }
   const padding = Math.min(3, 2 * length - occupied);
-  // Short suffixes and long literals share a byte column. Only short
-  // arrays update the prefix history or use the separate name ID column.
-  const data = coreColumn(columns, 6, open), count = 2 * length - padding;
+  // Modes 1..128 and 129..244 select independent byte columns and
+  // short histories. Preset modes 245..248 share the first history.
+  const data = coreColumn(columns, high ? 8 : 6, open), count = 2 * length - padding;
   data.opaqueBytes = true;
   data.reserve(count);
   const start = data.position;
@@ -2450,11 +2461,11 @@ function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
   }
   let prefix = 0;
   if (length < coreLongNarrowLength) {
-    const previous = shortNarrowHistory(data), limit = Math.min(count, data.previousLength ?? 0);
+    const previous = shortNarrowHistory(data), limit = Math.min(count, data.previousLength ?? 0, high ? 28 : 31);
     while (prefix < limit && previous[prefix] === data.bytes[start + prefix]) prefix++;
     previous.set(data.bytes.subarray(start, data.position));
     data.previousLength = count;
-    if (count - prefix >= 3 && preset) {
+    if (!high && count - prefix >= 3 && preset) {
       const id = preset().indices.get(String.fromCharCode(...previous.subarray(0, count)));
       if (id !== undefined) {
         data.position = start;
@@ -2468,17 +2479,18 @@ function writeNarrowCoreArray(layout, object, length, columns, open, preset) {
       data.position -= prefix;
     }
   }
-  flags.byte(1 + padding + 4 * prefix);
+  flags.byte(1 + padding + 4 * prefix + (high ? 128 : 0));
   return true;
 }
 
 function readNarrowCoreArray(mode, columns, length, open, openBytes, preset) {
-  const named = mode >= 245 && mode <= 248;
+  const named = mode >= 245, high = !named && mode > 128;
+  if (high) mode -= 128;
   const prefix = named ? 0 : (mode - 1) >>> 2, count = 2 * length - ((mode - 1) & 3);
-  const short = length < coreLongNarrowLength;
-  if ((named && !short) || prefix > count || prefix > (short ? columns[6]?.previousLength ?? 0 : 0))
+  const short = length < coreLongNarrowLength, slot = high ? 8 : 6;
+  if (mode > 248 || (named && !short) || prefix > count || prefix > (short ? columns[slot]?.previousLength ?? 0 : 0))
     throw new Error('Invalid wide array encoding in Miricl image.');
-  const data = coreColumn(columns, 6, openBytes);
+  const data = coreColumn(columns, slot, openBytes);
   if (!short) return data.take(count);
   const previous = shortNarrowHistory(data);
   if (named) {

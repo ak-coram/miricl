@@ -21,8 +21,11 @@ async function checkGzip() {
     buffer[i] = state >>> 24;
   }
   buffer.copy(buffer, 65537, 65537 - 32768, 65537);
+  // Sparse alphabets with gaps in different parts of the code-length table.
+  const sparse = buffer.subarray(0, 16384).map((x, i) =>
+    i < 8192 ? (x & 31) * 3 : 128 + (x & 63) * 2);
   for (const input of [Buffer.alloc(0), Buffer.of(0xff), buffer.subarray(0, 65537),
-    buffer.subarray(3), Buffer.from('abcab'.repeat(1000))]) {
+    buffer.subarray(3), sparse, Buffer.from('abcab'.repeat(1000))]) {
     const original = Buffer.from(input);
     const compressed = gzipImage(input);
     assert.deepEqual(input, original);

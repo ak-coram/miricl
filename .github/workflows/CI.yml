@@ -1035,6 +1035,24 @@ jobs:
         run: |
           npm ci --ignore-scripts
           node tests/prepare-js.mjs
+      - name: Pack and install the npm commands offline
+        run: |
+          just pack-npm "0.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          npm install --global --prefix "$RUNNER_TEMP/npm-bin" --offline --ignore-scripts build/npm/*.tgz
+          for name in miricl miriclj; do
+            "$RUNNER_TEMP/npm-bin/bin/$name" --version | grep -F "$GITHUB_SHA"
+          done
+      - name: Check the installed npm commands
+        if: runner.os == 'Linux'
+        run: |
+          node tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
+          node miriclj/tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: npm-launchers
+          path: build/npm/*.tgz
+          if-no-files-found: error
       - name: Prepare both counters on Apple Silicon
         if: runner.os == 'macOS'
         run: node tests/js-counter.mjs sh --prepare-only

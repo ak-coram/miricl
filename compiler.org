@@ -591,6 +591,9 @@ backtrace entries. The shared frame authenticates a scalar worker before
 invocation. A cache miss can consult the runtime's weak identity set
 without retaining another frame. An unconfirmed worker falls back to
 the ordinary packet entry. A pending interrupt keeps separate activations.
+For a tail call to the canonical APPLY, a short argument list can go
+straight into the callee's packet. Longer or invalid lists take the
+general spread path. Both paths retain the target's checkpoint.
 The shared-list route reads the live spine after that checkpoint and can
 supply indexed arguments to an ordinary boxed native entry. Where a binder
 retains a shared spine, arity, presence and positional reads observe it
@@ -669,8 +672,11 @@ possible exception handler keeps the reset.
 
 Supported groups of four through eight can use a private
 immutable secondary array. Counted capture takes the components before
-clearing the group. Eligible fixed calls and no-prefix APPLY can project
-directly into locals. Projection checks the transport and count and
+clearing the group. Eligible fixed calls, computed calls with up to four
+arguments and no-prefix APPLY can project directly into locals.
+The computed entry tail-transfers scalar, numeric and packet fallbacks
+so their temporary values need no space in the ordinary call frame.
+Projection checks the transport and count and
 supplies NIL for missing positions. MULTIPLE-VALUE-BIND, NTH-VALUE and
 simple variable assignments share this strategy. Symbol macros retain
 SETF expansion. List consumers materialize a Lisp spine before saving.
@@ -1340,8 +1346,9 @@ Compact import-free layouts favor frequent functions and globals while
 preserving observable indices, exported aliases and table order. Moving
 globals requires independent initializers and complete reference analysis.
 After assigning short indices, the packager groups movable functions
-with recent bodies sharing short byte sequences. This improves locality
-for standard gzip without changing the image format. Calls, REF.FUNC
+with recent bodies sharing short byte sequences. Matches in the nearest
+2 KiB receive extra weight for their shorter gzip distance codes. A
+fixed cost per function keeps tiny wrappers from dominating. Calls, REF.FUNC
 operands, active table entries and exports follow relocated definitions.
 References in global initializers pin their targets. A saved image
 records the resulting indices.
@@ -1821,7 +1828,9 @@ A saved image can omit cold library bodies and then requires a saved graph.
 Image builds and Node launchers share a gzip encoder. It searches
 the preceding 32 KiB for matches, prices literals and references with
 block-local frequencies, and compares encoded block costs including
-Huffman headers and alignment. The encoder checks the chosen member
+Huffman headers and alignment. For dynamic blocks it adjusts code
+lengths to reduce the combined cost of the header and data, then
+reselects matches at the resulting prices. The encoder checks the chosen member
 by decoding it before publication. Browsers use native gzip decoding.
 The terminal selects this format for image and bundle destinations
 ending in =.wasm.gz=.
@@ -1954,10 +1963,14 @@ confers no [[*Executable permissions][execution permission]].
    after the owner. For character storage the dimension determines the
    block count, with four lanes per block. The payload retains padding
    and spare lanes independently of the visible string length. Narrow
-   character data shares a byte column. Preset name IDs use a separate
-   column.
+   arrays use separate byte columns and short prefix histories according
+   to whether any byte has its high bit set. Preset name IDs use a
+   separate column and update the low-byte history.
    Short native bodies are grouped by length. The original lengths
-   determine their order on restore. Repeated references preserve
+   determine their order on restore. The operand filter groups first
+   digits of common local reads and constants by the surrounding bytes.
+   Continuation digits remain in their original streams.
+   Repeated references preserve
    sharing. Compressed numeric data retains exact bits.
 2. The loader checks layouts against exported descriptors, directory
    sizes, unique ordinals, payload bounds and exact consumption of every

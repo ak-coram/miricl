@@ -2,10 +2,13 @@
 
 * Run the terminal REPL
 
-Download [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] and install Node.js 26. The same script works in sh
-and PowerShell and contains a Clojure image with nREPL preloaded.
-Save it in a directory on your =PATH= so you can run =miriclj= from
-any project directory.
+Install Node.js 26. For a published npm build, use
+=npm install --global miriclj= in sh or PowerShell. For a project-local
+installation, use =npm install --save-dev --save-exact miriclj= and
+run =npx miriclj=. Both include a Clojure image with nREPL preloaded.
+
+You can also download the [[https://ak-coram.github.io/miricl/bin/miriclj][single-file miriclj launcher]] and save it in a
+directory on your =PATH=. The same file works in sh and PowerShell.
 
 - On Unix, keep the filename =miriclj= and make it executable with
   =chmod +x miriclj= in that directory.
