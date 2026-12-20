@@ -1103,6 +1103,9 @@
                (i32.le_s (local.get $id) (i32.const ,(runtime-symbol-id '/))))
       (then
         (local.set $op (i32.sub (local.get $id) (i32.const ,(runtime-symbol-id '+))))
+        ;; Shared lists and long or debug calls bypass packet arithmetic.
+        ;; Check each operand when consumed, preserving earlier errors.
+        (local.set $a (call $checked-numeric-layout (local.get $a) (i32.const 5)))
         (if (i32.le_u (local.get $n) (i32.const 1))
           (then (return_call $short-arithmetic (local.get $op) (local.get $n)
             (local.get $a) (local.get $ieee) (local.get $args))))
@@ -1111,7 +1114,8 @@
         ;; Keep the original argument list available to arithmetic conditions.
         (block $done (loop $next (br_if $done (ref.is_null (local.get $rest)))
           (local.set $result (call $op-mode-arguments (local.get $op) (local.get $result)
-            (call $car (local.get $rest)) (local.get $ieee) (local.get $args)
+            (call $checked-numeric-layout (call $car (local.get $rest)) (i32.const 5))
+            (local.get $ieee) (local.get $args)
             (local.tee $ordinal (i32.add (local.get $ordinal) (i32.const 1)))))
           (local.set $rest (call $cdr (local.get $rest))) (br $next))) (return (local.get $result))))
   #@(if (i32.and (i32.ge_s (local.get $id) (i32.const ,(runtime-symbol-id '=)))

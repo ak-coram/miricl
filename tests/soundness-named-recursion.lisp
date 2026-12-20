@@ -160,6 +160,50 @@
   (assert (equal (multiple-value-list (funcall left 10)) '(55 nil :left)))
   (assert (equal (multiple-value-list (funcall right 9)) '(45 nil :right))))
 
+;; One sibling owns the only write to a shared capture. Reentering the
+;; same closure sees that write, while another instance keeps its own cell.
+(let* ((make (compile-native
+               '(lambda (total)
+                  (labels ((visit (n fn)
+                             (if (zerop n) (values total :done) (advance n fn)))
+                           (advance (n fn)
+                             (funcall fn (incf total n))
+                             (visit (1- n) fn)))
+                    #'visit))))
+       (left (funcall make 10)) (right (funcall make 100)) (seen nil))
+  (flet ((note (x) (push x seen) (values :discarded nil)))
+    (assert (equal (multiple-value-list
+                     (funcall left 2
+                       (lambda (x)
+                         (note x)
+                         (when (= x 12)
+                           (assert (= (funcall right 1 #'note) 101))
+                           (assert (= (funcall left 1 #'note) 13))))))
+                   '(14 :done)))
+    (assert (equal (reverse seen) '(12 101 13 14)))))
+
+;; A late failure on the second half of a tail cycle must leave the
+;; next call usable. Promotion there must never repeat the first update.
+(let* ((scan (compile-native
+               '(lambda (input seed)
+                  (declare (optimize (safety 3)))
+                  (labels ((add-next (xs sum)
+                             (if (endp xs) (values sum :even nil)
+                                 (subtract-next (cdr xs) (+ sum (car xs)))))
+                           (subtract-next (xs sum)
+                             (if (endp xs) (values sum :odd)
+                                 (add-next (cdr xs) (- sum (car xs))))))
+                    (block done (return-from done (add-next input seed)))))))
+       (suffix (list 7 :invalid))
+       (input (nconc (make-list 16000 :initial-element 1) suffix)))
+  (assert (handler-case (progn (funcall scan input 13) nil) (type-error () t)))
+  (dolist (x (list 1/2 (ash 1 77) 5))
+    (setf (second suffix) x)
+    (assert (equal (multiple-value-list (funcall scan input 13))
+                   (list (- 20 x) :even nil))))
+  (setf (cdr suffix) nil)
+  (assert (equal (multiple-value-list (funcall scan input 13)) '(20 :odd))))
+
 ;; A non-tail call must resume with the right input on each side of the
 ;; split. Exercise deep returns, checked promotion, and a transfer that
 ;; reenters the same function while the original frames remain live.

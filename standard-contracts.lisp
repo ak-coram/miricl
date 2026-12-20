@@ -429,10 +429,10 @@
              :reads nil :writes nil :callbacks nil :sharing :last-argument)
             list*)
            ((:result-count 1 :arity (0 . nil) :keywords nil :rest-type t
-             :requirements (:proper-lists-except-last) :reads t
-             :callbacks nil :sharing :last-argument :may-signal t) append nconc)
-           ((:writes nil) append)
-           ((:writes t) nconc)
+             :reads t :callbacks nil :sharing :last-argument :may-signal t) append nconc)
+           ;; NCONC can overwrite a dotted terminator in a nonfinal list.
+           ((:writes nil :requirements (:proper-lists-except-last)) append)
+           ((:writes t :requirements (:proper-or-dotted-lists-except-last)) nconc)
            ((:result-count 1 :arity (2 . 2) :keywords nil
              :argument-types (unsigned-byte list) :reads t :writes nil
              :callbacks nil :may-signal t :sharing :argument-tail) nth nthcdr)
@@ -527,8 +527,8 @@
              :reads t :writes nil :callbacks nil :sharing :operands :may-signal t)
             pairlis)
            ((:result-count 1 :arity (2 . 2) :keywords nil
-             :argument-types (list t) :reads t :callbacks nil
-             :sharing :second-argument :may-signal t) revappend nreconc)
+             :argument-types (list t) :requirements (:first-proper-list)
+             :reads t :callbacks nil :sharing :second-argument :may-signal t) revappend nreconc)
            ((:writes nil) revappend)
            ((:writes t) nreconc)
            ((:result-count 1 :result-type list :arity (2 . 2) :keywords nil

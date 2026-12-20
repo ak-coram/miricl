@@ -209,6 +209,30 @@
           '(((:a . #\a) (:changed . #\b) (:c . #\c)) :done)))
   (assert (and (equal visited '(2 1 0)) (= (fill-pointer left) 1))))
 
+;; A callback can replace the active special between read-only groups.
+;; Only the remaining indices use the new array. A zero-trip loop must
+;; avoid the read even when the binding is unbound.
+(let* ((worker (compile-native
+                '(lambda (row n visit)
+                   (declare (special *soundness-rows*))
+                   (dotimes (i n :done)
+                     (when (aref *soundness-rows* row i) (funcall visit i))))))
+       (*soundness-rows* (make-array '(1 257) :initial-element nil))
+       (next (make-array '(1 257) :initial-element nil))
+       (seen nil))
+  (declare (special *soundness-rows*))
+  (setf (aref *soundness-rows* 0 41) t (aref *soundness-rows* 0 83) t
+        (aref next 0 17) t (aref next 0 231) t)
+  (assert (eq :done (funcall worker 0 257 (lambda (i)
+                                          (push i seen)
+                                          (setf (symbol-value '*soundness-rows*) next)))))
+  (assert (equal seen '(231 41)))
+  (progv '(*soundness-rows*) nil
+    (assert (eq :done (funcall worker 0 0 #'identity)))
+    (assert (handler-case (progn (funcall worker 0 257 #'identity) nil)
+              (unbound-variable (c) (eq (cell-error-name c) '*soundness-rows*)))))
+  (assert (= 17 (catch 'hit (funcall worker 0 257 (lambda (i) (throw 'hit i)))))))
+
 ;; The same typed reader sees a packed slot change across a block boundary
 ;; and reads a displaced view through its full dimension.
 (let* ((kind '(signed-byte 3))

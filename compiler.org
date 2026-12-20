@@ -486,6 +486,14 @@ When promotion is possible it checks for overflow before committing
 the iteration. It publishes only completed iterations and leaves the
 first failing step to ordinary code.
 
+For small list loops the Wasm backend can follow one path of guarded
+cons reads and integer updates within the work allowance. A physical
+check covers only the tested value and its unchanged copies. The path
+can change locals but cannot call Lisp or write shared state. On a
+failed guard it restores every overwritten input live at the loop
+header, including those needed only on another exit. Ordinary code
+restarts that iteration and handles promotion, errors and termination.
+
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
 checks the live shape, displacement and backing storage. Indexing uses
@@ -504,6 +512,11 @@ the branch and any nonlocal transfer. An integer sum can include a
 guarded read if the checked load proves every continuing test on that
 same value. Packed integers can be wider than the immediate values
 accepted from simple vectors. [[*Searching, editing and case conversion][Sequence searches]] share the scans.
+
+A read-only sum or scan can read its array through a special variable.
+Each group resolves the symbol from the executing closure and checks
+its current binding in the active thread. A failed lookup leaves the
+ordinary loop to signal an error only if it reaches that read.
 
 Within one packed array the compiler can also group stores and sums
 of selected reads. It derives each store and summand from the values
@@ -538,11 +551,11 @@ the block restarts in scalar order. The worker publishes the last
 completed iteration's live values and the advanced counter before
 returning to the ordinary loop test.
 
-Each group accounts for the complete path from the induction test through
-the update and latch. It can pass [[*Source locations][source markers]] only when the live map
-admits every skipped index without signaling or servicing a thread and
-the ordinary continuation restores the site before it can be observed.
-All grouped paths resume the ordinary loop for service or a failed check.
+Each group accounts for the entire path through the update and latch.
+It can pass [[*Source locations][source markers]] only when the live map admits every skipped
+index without signaling or servicing a thread. The continuation must
+restore the current site and multiple values before any observation.
+After service the worker checks live inputs anew.
 
 The emitter can carry a scalar counter across iterations while keeping
 the Lisp value available. Eligible array reads can use the scalar index.
@@ -606,17 +619,25 @@ receive checked operands directly.
 
 *** Arguments, captures and binders
 
-Callers evaluate operands left to right. Packet construction validates
-each group, destination span and empty slots before writing. Raw packets
-remain mutable. Every supplied operand, even an ignored one, passes public
-validation. Private calls may omit its transport while retaining observable
-evaluation. Unused worker slots and padding receive NIL.
+Callers evaluate operands left to right. Every supplied operand, even an
+ignored one, passes public validation. Private calls may omit its transport
+while retaining observable evaluation. Unused worker slots and padding
+receive NIL. For nine through 32 operands a single runtime call can build
+and dispatch a private packet if only reads of resident references move
+across earlier checks. Otherwise the incremental builder checks each group,
+destination span and empty slots before writing.
 
-Binders snapshot mutable packets before defaults or callbacks. Shared
-lists and Lisp vectors keep their identity. APPLY rejects dotted or
-cyclic input with the original list in the error. Packet-based APPLY
-checks every element and snapshots the arguments before the callee
-checkpoint. Up to four arguments can stay in locals when no service
+Binders snapshot mutable packets before defaults or callbacks. A native
+entry can take ownership of an unexposed checked packet once if no entry
+checkpoint can service work and debugging is inactive. The loader verifies
+that the installed entry immediately replaces its packet through this
+runtime's checked ingress. It records that permission weakly by executable
+identity and verifies it again on restoration. Shared lists and Lisp
+vectors keep their identity.
+
+APPLY rejects dotted or cyclic input with the original list in the error.
+Packet-based APPLY checks every element and snapshots the arguments before
+the callee checkpoint. Up to four arguments can stay in locals when no service
 intervenes. In this interval APPLY and a selected native callee can
 share a dynamic scope snapshot and cleanup while retaining both
 backtrace entries. The shared frame authenticates a scalar worker before
@@ -645,10 +666,12 @@ requires the packet. Longer or odd suffixes enter the packet binder
 before initialization. Bootstrap and DEBUG 2 or higher retain packet binding.
 
 On the scalar path the entry arity check can prove a slot present or
-absent. When every use of a REST binding observes only emptiness or
-individual elements, the binder can use the count and checked slots
-directly. Accessors retain their checkpoints. Escaping or mutable
-bindings keep the list, as do reads from shared argument containers.
+absent. A REST binding and its successive tails can use the count and
+checked slots directly when every use tests emptiness, reads an element
+or measures length. Accessors retain their checkpoints and nonempty
+lengths charge traversal work. An escaping tail, capture or assignment
+keeps the list. Packet calls materialize the suffix unless a
+DYNAMIC-EXTENT binding uses only LENGTH on a private packet.
 
 Optional and keyword defaults run conditionally, preserving supplied-p
 and stepping. NIL defaults without supplied-p can use a single read.
@@ -751,16 +774,22 @@ Supported tail calls use Wasm tail transfers with complete
 groups, entry checks and unwind behavior. A standard builtin fallback
 can call and return normally.
 
-Source lowering resolves direct recursion after macro expansion and lexical
-lookup. A DEFUN can use recursive-call consistency. A LABELS call must use
-the current closure's own binding. NOTINLINE keeps the call out of line.
-The compiler can recognize a fresh cell filled immediately by its own
-closure after loading the captures. It checks all aliases, uses and
-writes before making any of these call targets available.
-Below DEBUG 2, a fixed-arity tail call that forwards every value without
-dynamic restoration can become a loop in fresh HIR. Each edge evaluates
-all arguments before rebinding private parameter cells and retains a
-checkpoint. Captured parameters and escaping exits prevent this rewrite.
+Fresh source lowering resolves direct calls after macro expansion and
+lexical lookup. DEFUN permits recursive-call consistency. A lexical call
+requires the exact binding and proof of closure initialization across
+all aliases and writes. NOTINLINE keeps the call out of line. Below
+DEBUG 2 a fixed-arity tail call can become a loop if it forwards every
+value without dynamic restoration. A backedge evaluates all arguments
+before rebinding private parameter cells and retains a checkpoint.
+Captured parameters and escaping exits prevent this rewrite.
+
+Under the caller's [[*Inlining][inlining policy]], a single-use LABELS sibling can
+move into its caller, turning mutual recursion into a local loop.
+The closure must have no other observers or nested closures. Surviving
+captures must be available at the caller's closure creation. Direct
+native compilation can also move a local loop with no live captures
+into its sole enclosing tail call. Both moves preserve fresh bindings,
+scoped checks, source locations and the entry checkpoint.
 
 Remaining direct DEFUN and resolved lexical self calls can enter the
 executing function's fixed worker. Eligible tail calls replace the caller
@@ -884,8 +913,9 @@ word for that use even when the full integer exceeds signed i64.
 Private raw cells need bounds on every store and a complete use audit.
 Loop-carried sums and differences can also keep a status and original
 object for misses. Reads remain independent across later writes.
-Checked array reads and arithmetic can feed the same storage. A change
-of representation or overflow resumes ordinary arithmetic on evaluated
+Checked list and array reads can feed these updates. The accumulator
+can cross the i31 boundary without boxing. An unsupported operand or
+signed i64 overflow resumes ordinary arithmetic on the evaluated
 operands. Captures and full-value callers keep ordinary representations.
 
 *** Arithmetic and comparisons
@@ -1051,6 +1081,41 @@ Immediate and boxed integers can compare equal. EQL reduces to identity
 when proofs exclude numeric and character cases. EQUAL compares strings
 and bit vectors across layouts. EQUALP also uses numeric comparison.
 
+*** Private objects and field reads
+
+Native planning tracks references to fresh conses, list spines and
+small simple vectors. A bounded backwards traversal follows aliases and
+storage from uses that can expose an object. Exposing a container also
+exposes its contents. A child can escape while its wrapper stays private.
+A write invalidates the affected field across aliases and all instances
+of the same allocation site.
+
+For short proper list prefixes the prover tracks the links separately
+from their elements and the final shared tail. When every link has a
+single consumer in the same basic block, a copy, reversal or join can
+build just the surviving links. This also covers destructive operations
+on private prefixes. The elements retain their original identities and
+evaluation order. A shared tail can be any object, including a cycle.
+An exposed prefix or incomplete use analysis keeps the ordinary call.
+
+A read can use the original field value when every incoming path
+establishes the same source and the field stays private and unchanged.
+Short list lengths require every CDR through the NIL terminator. The
+flat VECTOR and MAKE-ARRAY paths establish shape independently of the
+elements. Selecting an element requires an in-range literal index and
+a known initializer. Repeated slots share the same initial reference.
+
+At a join of distinct constructors, each predecessor can supply a field
+through the existing value slot if every use agrees on the selection.
+The same rule applies to fixed arguments and results across a complete
+set of private module calls. Exported and escaping functions keep their
+public representations. Ambiguous transfers, conflicting observations
+or an incomplete audit keep the ordinary representation.
+
+Liveness can remove construction while retaining operand effects,
+required checks, service points and out-of-line calls. These obligations
+follow the selected worker even when the result is discarded.
+
 *** Conses and lists
 
 NIL is null. A cons is a WasmGC struct with mutable identity hash, CAR
@@ -1063,8 +1128,8 @@ observation. Checked ENDP preserves errors and entry checkpoints even
 when discarded. Its branches establish NULL or CONS. Evidence can follow
 copies and stable private bindings. Reading the next CDR needs a new proof.
 A physical cons check permits direct reads of current fields, including
-after alias writes. Known fresh field contents survive only until mutation
-or unknown effects. RPLACA and RPLACD validate the evaluated replacement,
+after alias writes. Reusing the contents of a field across other effects
+requires the [[*Private objects and field reads][private object proof]]. RPLACA and RPLACD validate the evaluated replacement,
 retain it across service and return the original cons.
 
 LIST and LIST* build fresh spines with the supplied LIST* tail preserved.

@@ -61,7 +61,7 @@
   (:locals ($entry :nullable-object))
   #@(if (ref.test (ref $strong-hash-scan) (local.get $scan))
     (then (return_call $strong-hash-snapshot-step
-      (ref.cast (ref $strong-hash-scan) (local.get $scan)))))
+      (ref.cast (ref $strong-hash-scan) (local.get $scan)) (i32.const 0))))
   #@(local.set $entry (call $car (local.get $scan)))
   #@(call $cdr (local.get $scan))
   #@(call $car (local.get $entry))

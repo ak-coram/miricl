@@ -28,7 +28,8 @@
       invoke-value-4 invoke-value-5 invoke-value-6 invoke-value-7 invoke-value-8
       invoke-clj-function invoke-clj-variadic invoke-other-value apply-values
       signal-condition-value throw-value invoke-protected-signaller
-      invoke-condition-clauses raise-clj dispatch-protocol wrong-function-arity
+      invoke-condition-clauses raise-clj dispatch-protocol dispatch-protocol-fallback
+      wrong-function-arity
       submit-repl-line wasi-repl-line wasi-read-input terminal-attempt
       with-caught-throw cache-failure eval-form eval-expanded-form process-top-level)
      :helper)))

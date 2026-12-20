@@ -87,12 +87,15 @@
     #@(br_if ,miss)
     #@(local.set ,destination)))
 
+(defun unsigned-scalar-magnitude-wat (value)
+  ;; MIN-I64's magnitude is an unsigned i64; no signed ABS or division traps.
+  (wat-fragment #@(select (i64.sub (i64.const 0) (local.get ,value)) (local.get ,value)
+                    (i64.lt_s (local.get ,value) (i64.const 0)))))
+
 (define-runtime-function $magnitude64 (($x :object)) (i64)
   (:locals ($value i64))
   #@(local.set $value (call $scalar-integer-value (local.get $x)))
-  ;; MIN-I64's magnitude is an unsigned i64; no signed ABS or division traps.
-  #@(select (i64.sub (i64.const 0) (local.get $value)) (local.get $value)
-            (i64.lt_s (local.get $value) (i64.const 0))))
+  (unsigned-scalar-magnitude-wat '$value))
 
 (define-runtime-function $integer-length (($x :object)) (i32)
   (:locals ($bits i32))
@@ -1004,10 +1007,30 @@
   #@(call $idiv (local.get $a) (local.get $b))
   #@(drop))
 
+(define-runtime-function $scalar-gcd (($x i64) ($y i64)) (i64)
+  ;; Unsigned magnitudes. Fewer than 94 Euclidean steps for this width.
+  (:locals ($r i64))
+  #@(block $done (loop $next
+    (br_if $done (i64.eqz (local.get $y)))
+    (local.set $r (i64.rem_u (local.get $x) (local.get $y)))
+    (local.set $x (local.get $y))
+    (local.set $y (local.get $r))
+    (br $next)))
+  #@(local.get $x))
+
 (define-runtime-function $gcd
     (($a :object) ($b :object))
     (:object)
-  (:locals ($r :object))
+  (:locals ($r :object) ($x i64) ($y i64))
+  #@(block $miss
+    ,(wat-decode-scalar-integer '$a '$x '$miss)
+    ,(wat-decode-scalar-integer '$b '$y '$miss)
+    (return_call $uint64 (call $scalar-gcd ,(unsigned-scalar-magnitude-wat '$x)
+                                          ,(unsigned-scalar-magnitude-wat '$y))))
+  ;; A failed scalar decode can also indicate malformed storage. Check
+  ;; both original operands before ABS reads signs or touches digits.
+  #@(call $check-integer-layout (local.get $a) (i32.const 1))
+  #@(call $check-integer-layout (local.get $b) (i32.const 1))
   #@(local.set $a (call $iabs (local.get $a)))
   #@(local.set $b (call $iabs (local.get $b)))
   #@(block $done (loop $next
@@ -1112,13 +1135,16 @@
   ($division-head) ($single-limb-quotient) ($single-limb-remainder)
   ($idiv-magnitudes) ($idiv) ($irem-magnitude)
   ($quotient)
-  ($gcd) ($native-i31-range))
+  ($scalar-gcd) ($gcd) ($native-i31-range))
 
 (define-runtime-function $integer-one-p (($x :object)) (i32)
-  ;; Canonical arithmetic can still leave small integers in boxed i64s.
+  #@(if (ref.test (ref i31) (local.get $x))
+    (then (return (ref.eq (local.get $x) (ref.i31 (i32.const 1))))))
   #@(if (ref.test (ref $fixnum) (local.get $x))
     (then (return (i64.eq (struct.get $fixnum $value (ref.cast (ref $fixnum) (local.get $x))) (i64.const 1)))))
-  #@(ref.eq (local.get $x) (ref.i31 (i32.const 1))))
+  ;; A normalized magnitude can also represent one. Integer EQL checks
+  ;; the sign and length before a single digit can establish equality.
+  #@(return_call $eql-same-tag (local.get $x) (ref.i31 (i32.const 1)) (i32.const 1)))
 
 (define-runtime-function $cancel-factors (($a :object) ($b :object)) (:object :object)
   ;; Both integer magnitudes are positive.
@@ -1145,8 +1171,24 @@
 (define-runtime-function $ratio
     (($a :object) ($b :object))
     (:object)
-  (:locals ($negative i32))
+  (:locals ($negative i32) ($x i64) ($y i64) ($g i64))
   (wat-fail-when #@(i32.eqz (call $value-n (local.get $b))) :division-by-zero)
+  ;; Keep both exact and fractional results unboxed through cancellation.
+  ;; Unsigned division admits both signs of 2^63 after reduction. An
+  ;; unsigned quotient of 2^63 becomes MIN-I64 only on the negative arm.
+  #@(block $miss
+    ,(wat-decode-scalar-integer '$a '$x '$miss)
+    ,(wat-decode-scalar-integer '$b '$y '$miss)
+    (local.set $negative (i64.lt_s (i64.xor (local.get $x) (local.get $y)) (i64.const 0)))
+    (local.set $x ,(unsigned-scalar-magnitude-wat '$x))
+    (local.set $y ,(unsigned-scalar-magnitude-wat '$y))
+    (local.set $g (call $scalar-gcd (local.get $x) (local.get $y)))
+    (local.set $x (i64.div_u (local.get $x) (local.get $g)))
+    (local.set $a (if (result (ref eq)) (local.get $negative)
+      (then (call $int64 (i64.sub (i64.const 0) (local.get $x))))
+      (else (call $uint64 (local.get $x)))))
+    (if (i64.eq (local.get $g) (local.get $y)) (then (return (local.get $a))))
+    (return_call $reduced-ratio (local.get $a) (call $uint64 (i64.div_u (local.get $y) (local.get $g)))))
   #@(if (i32.eqz (call $value-n (local.get $a))) (then (return (local.get $a))))
   #@(local.set $negative (i32.lt_s (i32.mul (call $value-n (local.get $a))
                                                        (call $value-n (local.get $b))) (i32.const 0)))

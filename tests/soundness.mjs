@@ -4323,6 +4323,28 @@ try {
   }
   const missingDigits = rank1Clone(bValue, fields => {fields[magnitude] = null;});
   const invalidIntegers = [wrongSign, mixedInteger, missingDigits, corruptMiddle];
+  // An integer decoder miss is not proof of a usable magnitude. Exercise
+  // both ordinary binary dispatch and the loop accumulator's boxed fallback.
+  const divideCode = canonicalCode('/'), gcdCode = canonicalCode('gcd');
+  for (const invalid of invalidIntegers) {
+    rejectPacketOperation(() => callStandard2(divideCode, freshOne, invalid));
+    rejectPacketOperation(() => callStandard2(gcdCode, invalid, boxedOne));
+    rejectPacketOperation(() => integerFlow(1, 0n, 0, invalid, 1n, 1, null));
+    rejectPacketOperation(() => vm.vm['native-apply-list'](add, vm.vm['native-cons'](invalid, null), 3));
+    rejectPacketOperation(() => vm.vm['native-apply-list'](add, vm.vm['native-list2'](freshOne, invalid), 3));
+    rejectPacketOperation(() => vm.vm['native-mul-integer'](invalid, boxedOne));
+  }
+  rank1Equal(vm.vm['native-apply-list'](add, vm.vm['native-list2'](shortOne, freshZero), 3), freshOne);
+  // A one-digit denominator of one must reduce to an integer. A low
+  // digit of one in a longer magnitude does not make it a unit.
+  for (const scalar of [freshOne, boxedOne]) {
+    rank1Equal(callStandard2(divideCode, shortOne, scalar), freshOne);
+    rank1Equal(callStandard2(divideCode, scalar, shortOne), freshOne);
+  }
+  rank1Equal(callStandard2(divideCode, freshOne, withLimbs(bValue, 1, 1)),
+    callStandard2(divideCode, freshOne, 32769));
+  rank1Equal(callStandard2(gcdCode, boxedOne, shortOne), freshOne);
+  rank1Equal(integerFlowBox(...integerFlow(1, 0n, 0, boxedOne, 1n, 1, null)), freshZero);
   const rawIntegerLength = vm.vm['native-integer-length-inline'];
   const rawCodeChar = vm.vm['native-code-character-inline'];
   for (const raw of [rawIntegerLength, rawCodeChar])
@@ -5267,6 +5289,7 @@ try {
   check(await fs.readFile(new URL('./soundness-integer-flow.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-bit-measures.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-predicates.lisp', import.meta.url), 'utf8'));
+  check(await fs.readFile(new URL('./soundness-escape.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-double-flow.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-float-traps.lisp', import.meta.url), 'utf8'));
 

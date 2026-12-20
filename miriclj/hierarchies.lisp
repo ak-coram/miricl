@@ -221,7 +221,7 @@
   (unless (or (clj-atom-p hierarchy) (clj-var-p hierarchy))
     (raise-clj :type "Multimethod hierarchy must be a Var or atom"))
   (make-clj-multifn :name name :dispatch dispatch :default default :hierarchy hierarchy
-                    :methods (make-data :map nil) :preferences (make-data :map nil)))
+                    :tables (cons (make-data :map nil) (make-data :map nil))))
 
 (defun require-multifn (multi)
   (unless (clj-multifn-p multi) (raise-clj :type "Expected a multimethod"))
@@ -240,23 +240,53 @@
       (loop for a in left for preferred = (value-lookup preferences a)
             thereis (and preferred (some (lambda (b) (set-has-value preferred b)) right))))))
 
+(defvar *ancestors-key* (keyword-value "ancestors"))
+
+(defun dispatch-ancestors (hierarchy dispatch)
+  ;; After an exact miss symbols and keywords match only through the
+  ;; hierarchy. Read the current ancestry once for the whole method walk.
+  ;; NIL rules out every candidate. T requests ordinary ISA? for classes,
+  ;; vectors, custom comparators and arbitrary user hierarchy maps.
+  (when (and (named-value-p dispatch) (kindp hierarchy :map)
+             (not (sorted-collection-p hierarchy)))
+    (let ((relations (map-lookup hierarchy *ancestors-key*)))
+      (when (and (kindp relations :map) (not (sorted-collection-p relations)))
+        (let ((parents (map-lookup relations dispatch)))
+          (when (or (null parents) (and (kindp parents :set) (not (sorted-collection-p parents))))
+            (return-from dispatch-ancestors (and parents (plusp (value-count parents)) parents)))))))
+  t)
+
+(defun find-derived-method (multi dispatch tables hierarchy)
+  (let ((ancestors (dispatch-ancestors hierarchy dispatch))
+        (methods (car tables)) (preferences (cdr tables)))
+    (or (when ancestors
+          (let ((iterator (unordered-iterator methods)) (best nil) (selected nil))
+            (flet ((dominates (x y)
+                     (or (preferred-dispatch-p preferences hierarchy x y) (hierarchy-isa hierarchy x y))))
+              (loop while (funcall iterator :more?) do
+                (multiple-value-bind (key method) (funcall iterator :get)
+                  (when (if (eq ancestors t) (hierarchy-isa hierarchy dispatch key)
+                            (set-has-value ancestors key))
+                    (when (or (null selected) (dominates key best)) (setf selected method best key))
+                    (unless (dominates best key)
+                      (raise-clj :argument "Ambiguous methods ~A and ~A for ~A dispatch value ~A"
+                                 (pr-value best) (pr-value key) (clj-multifn-name multi) (pr-value dispatch)))))))
+            selected))
+        (map-lookup methods (clj-multifn-default multi)))))
+
 (defun find-multimethod (multi dispatch)
   (require-multifn multi)
-  (let* ((hierarchy (multimethod-hierarchy multi)) (methods (clj-multifn-methods multi))
-         (preferences (clj-multifn-preferences multi))
-         (exact (value-lookup methods dispatch)))
-    (or exact
-        (let ((iterator (unordered-iterator methods)) (best nil) (selected nil))
-          (flet ((dominates (x y)
-                   (or (preferred-dispatch-p preferences hierarchy x y) (hierarchy-isa hierarchy x y))))
-            (loop while (funcall iterator :more?) do
-              (multiple-value-bind (key method) (funcall iterator :get)
-                (when (hierarchy-isa hierarchy dispatch key)
-                  (when (or (null selected) (dominates key best)) (setf selected method best key))
-                  (unless (dominates best key)
-                    (raise-clj :argument "Ambiguous methods ~A and ~A for ~A dispatch value ~A"
-                               (pr-value best) (pr-value key) (clj-multifn-name multi) (pr-value dispatch)))))))
-          (or selected (value-lookup methods (clj-multifn-default multi)))))))
+  (let* ((tables (clj-multifn-tables multi)) (methods (car tables)))
+    ;; Key comparisons may run user code. A writer can itself be comparing
+    ;; a key and waiting on this reader, so never take its lock. Retry only
+    ;; the reference reads until the same tables span the hierarchy read.
+    (or (map-lookup methods dispatch)
+        (loop for graph = (multimethod-hierarchy multi)
+              for current = (clj-multifn-tables multi)
+              when (eq tables current)
+                return (or (and (not (eq methods (car tables))) (map-lookup (car tables) dispatch))
+                           (find-derived-method multi dispatch tables graph))
+              do (setf tables current)))))
 
 (defun require-multimethod (multi dispatch)
   (or (find-multimethod multi dispatch)
@@ -267,38 +297,41 @@
   (let ((dispatch (apply #'invoke-value (clj-multifn-dispatch multi) args)))
     (apply #'invoke-value (require-multimethod multi dispatch) args)))
 
+(defun publish-methods (multi methods)
+  (setf (clj-multifn-tables multi) (cons methods (cdr (clj-multifn-tables multi)))))
+
 (defun add-multimethod (multi key method)
   (require-multifn multi)
   (unless (truthy-p (funcall (core-function "ifn?") method))
     (raise-clj :type "Multimethod method must be callable"))
   (with-reference-lock ((clj-multifn-state multi))
-    (setf (clj-multifn-methods multi) (assoc-pair (clj-multifn-methods multi) key method)))
+    (publish-methods multi (assoc-pair (car (clj-multifn-tables multi)) key method)))
   multi)
 
 (defcore-forward "get-method" (2 2) find-multimethod)
-(defcore "methods" (1 1) (multi) (clj-multifn-methods (require-multifn multi)))
-(defcore "prefers" (1 1) (multi) (clj-multifn-preferences (require-multifn multi)))
+(defcore "methods" (1 1) (multi) (car (clj-multifn-tables (require-multifn multi))))
+(defcore "prefers" (1 1) (multi) (cdr (clj-multifn-tables (require-multifn multi))))
 
 (defcore "prefer-method" (3 3) (multi x y)
   (require-multifn multi)
   (with-reference-lock ((clj-multifn-state multi))
-    (let ((prefs (clj-multifn-preferences multi)))
+    (let ((prefs (cdr (clj-multifn-tables multi))))
       (when (preferred-dispatch-p prefs (multimethod-hierarchy multi) y x)
         (raise-clj :argument "Preference conflict in multimethod ~A" (clj-multifn-name multi)))
-      (setf (clj-multifn-preferences multi) (add-relations prefs (list x) (list y)))))
+      (let ((updated (add-relations prefs (list x) (list y))))
+        (setf (clj-multifn-tables multi) (cons (car (clj-multifn-tables multi)) updated)))))
   multi)
 
 (defcore "remove-method" (2 2) (multi dispatch)
   (require-multifn multi)
   (with-reference-lock ((clj-multifn-state multi))
-    (setf (clj-multifn-methods multi) (without-key (clj-multifn-methods multi) dispatch :map)))
+    (publish-methods multi (without-key (car (clj-multifn-tables multi)) dispatch :map)))
   multi)
 
 (defcore "remove-all-methods" (1 1) (multi)
   (require-multifn multi)
   (with-reference-lock ((clj-multifn-state multi))
-    (setf (clj-multifn-preferences multi) (make-data :map nil)
-          (clj-multifn-methods multi) (make-data :map nil)))
+    (setf (clj-multifn-tables multi) (cons (make-data :map nil) (make-data :map nil))))
   multi)
 
 (install-var "miriclj.internal" "new-multifn" #'new-multifn)

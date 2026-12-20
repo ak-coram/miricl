@@ -659,42 +659,70 @@
         (ref.eq (struct.get $strong-hash-scan $epoch (local.get $scan))
           (struct.get $hash-table $hash-layout-epoch (local.get $table)))))))
 
-(define-runtime-function $strong-hash-snapshot-step (($scan (ref $strong-hash-scan)))
+(defun cursor-vector-wat (target input &optional length)
+  ;; Private vectors generally have no identity hash. Check the physical
+  ;; bounds before their trailer read. A hashed vector needs the complete
+  ;; shape check. A speculative caller must leave signaling to the frame.
+  (let ((last (if length `(i32.const ,length)
+                  `(i32.sub (array.len (local.get ,target)) (i32.const 1)))))
+    (wat-fragment #@(local.set ,target (block $checked (result (ref $vector))
+      (block $other (result (ref null eq))
+        (local.set ,target (br_on_cast_fail $other (ref null eq) (ref $vector) ,input))
+        (if ,(if length `(i32.eq (array.len (local.get ,target)) (i32.const ,(1+ length)))
+                 `(i32.le_u ,last (i32.const 536870910)))
+          (then (drop (br_if $checked (local.get ,target)
+            (ref.is_null (array.get $vector (local.get ,target) ,last))))))
+        (drop (br_if $checked (local.get ,target)
+          (i32.ge_s (call $vector-shape-length (local.get ,target)) (i32.const 0))))
+        (ref.null eq))
+      (drop)
+      (br $invalid))))))
+
+;; Framed callers pass zero. A speculative caller offers two outstanding
+;; observations for CALL and APPLY. Only a fully validated in-block hit can
+;; debit that work and commit NEXT. Every other outcome leaves the cursor,
+;; work budget and ambient values untouched for the ordinary operation.
+(define-runtime-function $strong-hash-snapshot-step (($scan (ref $strong-hash-scan)) ($units i32))
     ((ref null $strong-hash-scan) :nullable-object :nullable-object i32)
   (:locals ($table (ref $hash-table)) ($descriptor (ref $vector)) ($pairs (ref $vector))
-           ($controls :nullable-object) ($next i32) ($slot i32) ($capacity i32)
-           ($live i32) ($skip i32) ($offset i32))
+           ($controls :nullable-object) ($packed (ref $packed-vector)) ($blocks (ref $array-blocks))
+           ($next i32) ($slot i32) ($capacity i32) ($polled i32) ($mask i64)
+           ($live i32) ($skip i32) ($offset i32) ($key :nullable-object) ($value :nullable-object))
   #@(local.set $table (struct.get $strong-hash-scan $owner (local.get $scan)))
-  #@(block $done
-    (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
-    (br_if $done (i32.eqz (struct.get $obj $n (local.get $table))))
+  #@(local.set $polled (i32.const -1))
+  #@(block $miss (block $invalid
     (loop $generation
+      (br_if $miss (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
+      (br_if $miss (i32.eqz (struct.get $obj $n (local.get $table))))
       ;; NEXT spans both generations. SLOT indexes the selected descriptor.
       (local.set $next (struct.get $strong-hash-scan $next (local.get $scan)))
       (local.set $slot (local.get $next))
-      (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $storage (local.get $scan))))
+      ,(cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $storage (local.get $scan)) 5)
       ;; A cursor's canonical GC shape alone does not establish a valid
       ;; descriptor, control mask or physical pair offset.
-      ,(wat-fail-when #@(i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)) :malformed-form)
-      (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
+      (br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
+      ,(cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
       (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
       (if (i32.ge_u (local.get $slot) (local.get $capacity))
         (then
-          (br_if $done (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
+          (br_if $miss (ref.is_null (struct.get $strong-hash-scan $prior (local.get $scan))))
           (local.set $slot (i32.sub (local.get $slot) (local.get $capacity)))
-          (local.set $descriptor (call $vector-data (struct.get $strong-hash-scan $prior (local.get $scan))))
-          ,(wat-fail-when #@(i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)) :malformed-form)
-          (local.set $pairs (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 2))))
+          ,(cursor-vector-wat '$descriptor '(struct.get $strong-hash-scan $prior (local.get $scan)) 5)
+          (br_if $invalid (i32.lt_u (call $vector-length (local.get $descriptor)) (i32.const 3)))
+          ,(cursor-vector-wat '$pairs '(array.get $vector (local.get $descriptor) (i32.const 2)))
           (local.set $capacity (i32.shr_u (call $vector-length (local.get $pairs)) (i32.const 1)))
-          (br_if $done (i32.ge_u (local.get $slot) (local.get $capacity)))))
+          (br_if $miss (i32.ge_u (local.get $slot) (local.get $capacity)))))
       (loop $advance
-        ;; A nested step can advance this cursor. Replacement or removal
-        ;; can edit the current storage, so inspect its contents after service.
+        ;; Reload the roots, position and storage after service. A nested
+        ;; step can move NEXT. Do not service this same position twice.
         (if (i32.eqz (i32.and (local.get $next) (i32.const 31)))
           (then
-            (call $thread-checkpoint)
-            (br_if $done (i32.eqz (call $strong-hash-scan-current-p (local.get $scan) (local.get $table))))
-            (br_if $generation (i32.ne (local.get $next) (struct.get $strong-hash-scan $next (local.get $scan))))))
+            (if (local.get $units)
+              (then (local.set $units (i32.const 3)))
+              (else (if (i32.ne (local.get $next) (local.get $polled))
+                (then (local.set $polled (local.get $next))
+                  (call $thread-checkpoint)
+                  (br $generation)))))))
         ;; Tiny tables have an eight-bit mask and no prior generation.
         ;; Both flat generations contain whole blocks of sixteen bytes,
         ;; so NEXT and SLOT have the same lane. Skip empty (0) and deleted (1).
@@ -702,34 +730,45 @@
         (local.set $live
           (if (result i32) (ref.test (ref $packed-vector) (local.get $controls))
             (then
-              ,(wat-fail-when #@(i32.or (i32.ne (i32.and (local.get $capacity) (i32.const 15)) (i32.const 0))
-                (i32.ne (call $array-numeric-capacity (i32.const 6) (local.get $controls))
-                  (local.get $capacity))) :malformed-form)
+              ;; PACKED-CAPACITY for complete octet blocks. The checked
+              ;; pair vector already bounds CAPACITY below the array limit.
+              (local.set $packed (ref.cast (ref $packed-vector) (local.get $controls)))
+              (local.set $blocks (struct.get $packed-vector $blocks (local.get $packed)))
+              (br_if $invalid (i32.or
+                (i32.or (i32.ne (struct.get $packed-vector $kind (local.get $packed)) (i32.const 6))
+                        (i32.gt_u (struct.get $packed-vector $hash (local.get $packed)) (i32.const 67108863)))
+                (i32.or (i32.ne (struct.get $packed-vector $dimension (local.get $packed)) (local.get $capacity))
+                  (i32.or (i32.and (local.get $capacity) (i32.const 15))
+                    (i32.ne (array.len (local.get $blocks)) (i32.shr_u (local.get $capacity) (i32.const 4)))))))
               (i8x16.bitmask (i8x16.gt_u
-                (array.get $array-blocks (call $packed-blocks (local.get $controls))
-                  (i32.shr_u (local.get $slot) (i32.const 4)))
+                (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $slot) (i32.const 4)))
                 (i8x16.splat (i32.const 1)))))
             (else
-              (local.set $live (call $vector-index-in-range (local.get $controls) (i32.const 256)))
-              ,(wat-fail-when #@(i32.or (i32.ne (local.get $capacity) (i32.const 8))
-                (i32.lt_s (local.get $live) (i32.const 0))) :malformed-form)
-              (local.get $live))))
+              (br_if $invalid (i32.ne (local.get $capacity) (i32.const 8)))
+              ,(wat-decode-scalar-integer '$controls '$mask '$invalid)
+              (br_if $invalid (i64.gt_u (local.get $mask) (i64.const 255)))
+              (i32.wrap_i64 (local.get $mask)))))
         (local.set $live (i32.shr_u (local.get $live) (i32.and (local.get $slot) (i32.const 15))))
         (if (i32.eqz (local.get $live))
           (then
-            (br_if $done (i32.lt_u (local.get $capacity) (i32.const 16)))
+            (br_if $miss (i32.or (local.get $units) (i32.lt_u (local.get $capacity) (i32.const 16))))
             (local.set $next (i32.add (i32.or (local.get $next) (i32.const 15)) (i32.const 1)))
             (struct.set $strong-hash-scan $next (local.get $scan) (local.get $next))
             (local.set $slot (i32.add (i32.or (local.get $slot) (i32.const 15)) (i32.const 1)))
             (br_if $advance (i32.lt_u (local.get $slot) (local.get $capacity)))
             (br $generation)))
         (local.set $skip (i32.ctz (local.get $live)))
+        (local.set $offset (i32.shl (i32.add (local.get $slot) (local.get $skip)) (i32.const 1)))
+        (local.set $key (array.get $vector (local.get $pairs) (local.get $offset)))
+        (local.set $value (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1))))
+        (if (local.get $units) (then
+          (br_if $miss (i32.eqz (i32.and (call $lisp-value-p (local.get $key))
+                                         (call $lisp-value-p (local.get $value)))))
+          ,(native-bounded-work-debit-wat '(local.get $units))))
         (struct.set $strong-hash-scan $next (local.get $scan)
           (i32.add (i32.add (local.get $next) (local.get $skip)) (i32.const 1)))
-        (local.set $offset (i32.shl (i32.add (local.get $slot) (local.get $skip)) (i32.const 1)))
-        (return (local.get $scan) (array.get $vector (local.get $pairs) (local.get $offset))
-          (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1)))
-          (i32.const 1)))))
+        (return (local.get $scan) (local.get $key) (local.get $value) (i32.const 1)))))
+    (if (i32.eqz (local.get $units)) (then ,(wat-fail :malformed-form))))
   #@(ref.null $strong-hash-scan) #@(ref.null eq) #@(ref.null eq) #@(i32.const 0))
 
 

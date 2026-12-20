@@ -120,13 +120,8 @@
 (defun direct-method (type method arity)
   (and type (cdr (assoc arity (cdr (assoc method (concrete-type-methods type)))))))
 
-(defun dispatch-protocol (protocol method args)
-  (let* ((arity (length args)) (receiver (car args))
-         (type (receiver-type receiver))
-         (worker (direct-method type method arity)))
-    ;; Generated classes have fixed implementations. A hit includes both
-    ;; ownership and arity checks, even through a captured dispatcher.
-    (when worker (return-from dispatch-protocol (values (apply worker args))))
+(defun dispatch-protocol-fallback (protocol method type args)
+  (let ((arity (length args)) (receiver (car args)))
     (unless (member arity (protocol-method-arities method))
       (raise-clj :arity "~A.~A called with ~D arguments" (clj-protocol-name protocol)
                  (protocol-method-name method) arity))
@@ -140,10 +135,15 @@
            (fn (if (truthy-p from-meta) from-meta
                    (cdr (assoc (protocol-method-name method) (cdr (external-extension protocol receiver))
                                :test #'equal)))))
-      (when (truthy-p fn) (return-from dispatch-protocol (apply #'invoke-value fn args))))
+      (when (truthy-p fn) (return-from dispatch-protocol-fallback (apply #'invoke-value fn args))))
     (let ((generic (cdr (assoc arity (protocol-method-entries method)))))
       (unless generic (missing-method protocol method arity))
       (values (apply generic args)))))
+
+(defun dispatch-protocol (protocol method args)
+  (let* ((type (receiver-type (car args))) (worker (direct-method type method (length args))))
+    (if worker (values (apply worker args))
+        (dispatch-protocol-fallback protocol method type args))))
 
 (defun call-interface (owner method receiver &rest args)
   (let* ((protocol (protocol-owner owner))
@@ -168,8 +168,27 @@
                (= (length items) (length (remove-duplicates items :test test))))
     (raise-clj :compile "Expected a list of distinct ~A" label)))
 
+(defmacro positional-protocol-worker (protocol method arity)
+  ;; Match the eight positional invokers. Generated classes use immutable
+  ;; method descriptors. Look up the current receiver on every call, even
+  ;; through a captured dispatcher. External and metadata methods stay live.
+  `(case ,arity
+     ,@(loop for n from 1 to 8
+             for args = (loop repeat n collect (gensym "ARG"))
+             collect
+             `(,n (lambda ,args
+                    (let* ((type (receiver-type ,(car args)))
+                           (worker (direct-method type ,method ,n)))
+                      (if worker (values (funcall worker ,@args))
+                          (dispatch-protocol-fallback ,protocol ,method type (list ,@args)))))))
+     (otherwise (lambda (&rest args) (dispatch-protocol ,protocol ,method args)))))
+
 (defun protocol-dispatcher (protocol method)
-  (lambda (&rest args) (dispatch-protocol protocol method args)))
+  (let ((arities (protocol-method-arities method)))
+    (make-clj-function (protocol-method-name method)
+                       (loop for n in arities
+                             collect (cons n (positional-protocol-worker protocol method n)))
+                       nil (loop for n in arities maximize n))))
 
 (defun install-protocol (qualified methods doc method-metadata metadata-p source interface-p)
   (let* ((namespace (definition-namespace qualified))

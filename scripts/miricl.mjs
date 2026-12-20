@@ -3212,10 +3212,24 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
     }
     const projections = new Map();
-    const scalarPackets = new Map();
+    const scalarPackets = new Map(), checkedPackets = [];
+    function firstIngress(reader) {
+      // Only a call to this instance's real ingress before *any* other
+      // instruction can receive a runtime-owned packet. No forwarding
+      // copies of the foreign argument, including a leading LOCAL.TEE.
+      for (let groups = count(reader); groups--; ) {
+        reader.word();
+        if (![127,126,125,124,123,111,109,108,112].includes(reader.byte())) return false;
+      }
+      if (reader.byte() !== 32 || reader.word() !== 1 || reader.byte() !== 16) return false;
+      const call = functions[reader.word()];
+      return call?.module === 'm' && call.name === 'ingress-arguments' && arities[call.type] === 1 &&
+        (reader.byte() === 33 && reader.word() === 1);
+    }
     for (let worker = 0; worker < bodies.length && budget > 0; worker++) {
       const signature = arities[types[worker]];
       if (signature === 2) {
+        if (firstIngress(new CoreReader(bodies[worker]))) checkedPackets.push(functions.length + worker);
         // The packet entry must forward its actual owner and packet to this
         // particular worker, with the sentinel count and all padding intact.
         const body = new CoreReader(bodies[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
@@ -3233,7 +3247,7 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       const index = functions.length + worker, origin = projection(index, width);
       if (origin) projections.set(index, {width, origin});
     }
-    return {named, compact: certified, projections, scalarPackets, functionExports};
+    return {named, compact: certified, projections, scalarPackets, checkedPackets, functionExports};
   } catch {
     return null;
   }
@@ -3460,7 +3474,9 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
   const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
   const packets = scalarPacketAuthorities.get(vm);
   const scalars = packets && imports.m['scalar-ingress'] === vm['native-scalar-ingress'] && proofs?.scalarPackets;
+  const checked = packets && imports.m['ingress-arguments'] === vm['native-ingress-arguments'] && proofs?.checkedPackets;
   const targets = new Set(requested);
+  if (checked) for (const index of checked) targets.add(index);
   if (candidates) for (const index of candidates.keys()) targets.add(index);
   if (scalars) for (const [packet, {target}] of scalars) { targets.add(packet); targets.add(target); }
   const names = new Map(), missing = new Set();
@@ -3486,6 +3502,9 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
   if (candidates) for (const [index, proof] of candidates) known.set(entry(index), proof);
   if (scalars) for (const [packet, {target, mask}] of scalars)
     packets.set(entry(packet), {worker:entry(target), mask});
+  // A null worker selects the distinct immediate-ingress query. These
+  // entries cannot also begin with the scalar packet forwarding sequence.
+  if (checked) for (const index of checked) packets.set(entry(index), {worker:null, mask:1});
   const entries = bindCompactNativeEntries(compact, instance, vm, requested ? null : proofs);
   const bindings = requested && new Map([...requested].map(index => [index, entry(index)]));
   return {instance, entries, proofs, bindings, bounds};

@@ -104,6 +104,24 @@ export async function checkCountedResults(image) {
     assert.deepEqual(captured.slice(0, 3), [token, null, 3]);
     assert.equal(captured[4], 5);
     assert.equal(project(captured[3], 4, captured[4]), token);
+    // VALUES accepts both widths, so a callee arity error cannot hide
+    // malformed flags, a private last operand or non-NIL padding.
+    for (const width of [16, 32]) {
+      const call = vm.vm[`native-bulk${width}`], capture = vm.vm[`native-bulk${width}-captured`];
+      const count = width / 2 + 1, flags = count << 3;
+      const args = Array(width).fill(null).with(0, 3).with(count - 1, token);
+      for (const invoke of [call, capture]) {
+        reject(() => invoke(values, ...args.with(count - 1, foreign.private()), flags));
+        reject(() => invoke(values, ...args.with(count, token), flags));
+        reject(() => invoke(values, ...args, (width + 1) << 3));
+      }
+      reject(() => call(values, ...args, flags | 3));
+      reject(() => capture(values, ...args, flags | 1));
+      assert.deepEqual(vm.javascript.list(call(values, ...args, flags), x => x), args.slice(0, count));
+      const result = capture(values, ...args, flags);
+      assert.equal(result[4], count);
+      assert.equal(project(result[3], count - 1, count), token);
+    }
     assert.equal(evaluate(`(progn
       (defgeneric counted-results-fixture (left right))
       (defmethod counted-results-fixture ((left integer) right) (values right nil left))

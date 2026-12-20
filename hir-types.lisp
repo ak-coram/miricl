@@ -1,6 +1,23 @@
 ;;;; Flow of primary-value types through HIR, independent of Wasm lowering.
 (in-package :miricl-compiler)
 
+(defun hir-simple-vector-size (type)
+  ;; Read exactly one fixed axis. Keep the logical signed-i32 LENGTH
+  ;; domain independent of the allocator's smaller backing-store limit.
+  (when (and (consp type) (consp (cdr type)))
+    (let ((size (case (car type)
+                  (simple-vector (and (null (cddr type)) (second type)))
+                  (simple-array
+                   (when (and (eq (second type) t) (consp (cddr type)) (null (cdddr type)))
+                     (let ((shape (third type)))
+                       (and (consp shape) (null (rest shape)) (first shape))))))))
+      (when (typep size '(integer 0 2147483647)) size))))
+
+(defun hir-vector-index-range-p (size low high)
+  ;; Both scalar replacement and checked domain queries use physical
+  ;; extent. This is a logical subscript proof, independent of boxing.
+  (and (integerp low) (integerp high) (<= 0 low high) (< high size)))
+
 (defun hir-standard-property-negative-p (name operands property proven &optional fuel)
   "Internal conditional operation query for current validated HIR.
 PROVEN contains executable primary-type facts for this unchanged HIR. Return a
@@ -22,6 +39,22 @@ NIL means unknown. This does not describe entry dispatch, polling or cleanup."
     (multiple-value-bind (value known) (standard-function-property name property)
       (when (and known (null value))
         (return-from hir-standard-property-negative-p (values t nil))))
+    ;; A rank-one simple vector has no mutable dimension, fill pointer or
+    ;; displacement. The observation depends on both operands, including
+    ;; the subscript even for repeated equal elements.
+    (when (and (eq property :may-signal) (= arity 2)
+               (member name '(aref svref row-major-aref array-dimension)))
+      (let ((size (hir-simple-vector-size (gethash (first operands) proven)))
+            (index (gethash (second operands) proven)))
+        ;; Restrict physical observations to target-representable shapes.
+        ;; Bound the index syntax before following compound type spines.
+        (when (and size (<= size 536870910) (plusp (car fuel))
+                   (hir-symbolic-target-type-p index))
+          (multiple-value-bind (low high integer)
+              (hir-integer-interval index 32 fuel)
+            (when (and integer (plusp (car fuel))
+                       (hir-vector-index-range-p (if (eq name 'array-dimension) 1 size) low high))
+              (return-from hir-standard-property-negative-p (values t operands)))))))
     (let ((domains (case property
                      (:may-signal (standard-function-property name :non-signaling-arguments))
                      (:allocation (standard-function-property name :non-allocating-arguments)))))
@@ -1442,6 +1475,134 @@ name proves semantics, never identity of its runtime function object."
                 (if (gethash input uses) :shared (cons instruction position))))))
     (cons uses owners)))
 
+(defun hir-field-value-p (value)
+  ;; A group or a lexical location is not a single payload snapshot.
+  (and value (eq (hir-value-kind value) :single) (not (hir-lexical-identity value))))
+
+(defun hir-fresh-spine (kind arguments)
+  ;; A logical cell has its own identity and two operand snapshots.
+  ;; The final operand of CONS and LIST* stays a shared object.
+  (let* ((back (reverse arguments)) (tail (unless (eq kind :list) (pop back))))
+    (dolist (head back tail) (setq tail (list :cons head tail)))))
+
+(defun hir-explicit-null-p (value)
+  (let ((producer (hir-value-producer value)))
+    (and (hir-field-value-p value) (%hir-instruction-p producer)
+         (eq (hir-instruction-opcode producer) :constant)
+         (null (first (hir-instruction-attributes producer))))))
+
+(defun hir-spine-sharing (name)
+  (case name
+    ((append nconc) :last-argument)
+    ((revappend nreconc) :second-argument)
+    (copy-list :elements-and-dotted-tail)
+    ((reverse nreverse copy-seq) :elements)))
+
+(defun hir-spine-call-p (name operands fuel)
+  ;; The conditional query checks arity and callbacks. An exact result
+  ;; count is a separate requirement even under primary demand.
+  (and (not (nthcdr 9 operands))
+       (every #'hir-field-value-p operands)
+       (eql (standard-function-result-count name (length operands)) 1)
+       (hir-standard-property-negative-p name operands :callbacks nil fuel)))
+
+(defun hir-private-spine (value consumer index barriers fuel &optional projections)
+  "Return ordered element snapshots, dependent links and a proof flag.
+INDEX is a complete use audit of this unchanged owner. PROJECTIONS, when
+present, contains earlier HIR proofs for the same graph. No payload object
+is private by implication. Prove an empty spine separately from failure."
+  (let ((block (and index (gethash consumer (cdr index)))) (heads nil) (links nil) (count 0))
+    (unless (and block barriers (not (gethash (hir-value-owner value) barriers)))
+      (return-from hir-private-spine nil))
+    (loop repeat 32 do
+      (when (minusp (decf (car fuel))) (return nil))
+      (unless value (return (values (nreverse heads) links t)))
+      (when (gethash value barriers) (return nil))
+      (push value links)
+      (when (hir-explicit-null-p value) (return (values (nreverse heads) links t)))
+      (let* ((producer (hir-value-producer value)) (use (gethash value (car index))))
+        ;; Every nonconstant link must have exactly this use. The audit
+        ;; counts every occurrence, even two in the same instruction.
+        (unless (and (consp use) (eq consumer (car use))
+                     (eq block (gethash producer (cdr index))))
+          (return nil))
+        (let ((op (hir-instruction-opcode producer)) (inputs (hir-instruction-inputs producer)))
+          (case op
+            ((:primary :copy :values :value-ref)
+             (unless (and inputs (null (rest inputs))
+                          (or (not (eq op :value-ref)) (eql (first (hir-instruction-attributes producer)) 0)))
+               (return nil))
+             (setq value (first inputs)))
+            (:cell-read
+             (let* ((cell (first inputs)) (binding (hir-lexical-identity cell)))
+               (unless (and (hir-field-value-p value)
+                            (%hir-binding-p binding) (eq cell (hir-binding-cell binding))
+                            (not (hir-binding-captured-p binding)) (not (hir-binding-special-p binding)))
+                 (return nil))
+               (setq value cell)))
+            (:cell-new
+             (unless (and (eq (hir-instruction-opcode consumer) :cell-read)
+                          (hir-field-value-p (first inputs)))
+               (return nil))
+             (setq value (first inputs)))
+            ((:list :call)
+             (let* ((literal (eq op :list)) (args (if literal inputs (cddr inputs)))
+                    (name (unless literal (hir-standard-operation-leaf (second inputs))))
+                    (fact (and projections (gethash producer projections))))
+               (cond
+                 (fact
+                  ;; Reuse only a proven proper result here. Earlier
+                  ;; observers still owe all their own service and effects.
+                  (when (or (second fact) (> (+ count (length (first fact))) 8)) (return nil))
+                  (dolist (link (third fact))
+                    (when (minusp (decf (car fuel))) (return-from hir-private-spine nil))
+                    (push link links))
+                  (return (values (revappend heads (first fact)) links t)))
+                 (t
+                  (unless (if literal
+                              (and (hir-field-value-p value) (not (nthcdr 9 args))
+                                   (every #'hir-field-value-p args))
+                              (and (member name '(list list* cons identity))
+                                   (hir-spine-call-p name args fuel)))
+                    (return nil))
+                  (setq value
+                        (cond ((eq name 'identity) (first args))
+                              ((or literal (eq name 'list)) (hir-fresh-spine :list args))
+                              (t (hir-fresh-spine :list-star args))))
+                  (loop while (consp value) do
+                    (when (> (incf count) 8) (return-from hir-private-spine nil))
+                    (push (second value) heads)
+                    (setq value (third value)))))))
+            (otherwise (return nil))))
+        (setq consumer producer)))))
+
+(defun hir-prove-spine-operation (call index barriers fuel &optional projections)
+  "Prove the nonempty list result as (elements shared-tail dependent-links).
+Only NIL denotes an implicit empty tail. Track an explicit terminal NIL
+operand in the dependencies too. This semantic query grants no permission
+to inline and does not discharge service, runtime checks or cleanup."
+  (let* ((inputs (hir-instruction-inputs call)) (args (cddr inputs))
+         (name (and (eq (hir-instruction-opcode call) :call)
+                    (hir-standard-operation-leaf (second inputs))))
+         (share (hir-spine-sharing name))
+         (tailp (member share '(:last-argument :second-argument)))
+         (tail nil) (heads nil) (links nil) (count 0))
+    (unless (and share (eq share (standard-function-property name :sharing))
+                 (or (not tailp) (rest args))
+                 (hir-spine-call-p name args fuel))
+      (return-from hir-prove-spine-operation nil))
+    (loop for suffix on args for arg = (first suffix) do
+      (if (and tailp (null (rest suffix)))
+          (if (hir-explicit-null-p arg) (push arg links) (setq tail arg))
+          (multiple-value-bind (part chain known) (hir-private-spine arg call index barriers fuel projections)
+            (unless (and known (<= (incf count (length part)) 8))
+              (return-from hir-prove-spine-operation nil))
+            (dolist (head part) (push head heads))
+            (setq links (nconc chain links)))))
+    (when (plusp count)
+      (unless (member name '(reverse nreverse revappend nreconc)) (setq heads (nreverse heads)))
+      (list heads tail links))))
+
 (defun hir-literal-byte-field-type (ldb function barriers fuel &optional details indexes)
   "Prove a successful LDB result from an unexposed literal BYTE in its block.
 With DETAILS, return the private use chain and width instead of the type."
@@ -1640,6 +1801,8 @@ numbers, including bignums, and is never proved true by this rule."
               ((hir-type-proves-p type negative) 'null) (t fallback)))))
   (when (eq name 'list)
     (return-from hir-inline-result-type (if types 'cons 'null)))
+  (when (eq name 'vector)
+    (return-from hir-inline-result-type (list 'simple-vector (length types))))
   (when (and (eq name 'list*) types)
     (return-from hir-inline-result-type (if (cdr types) 'cons (first types))))
   (when (and (member name '(1+ 1-)) (= (length types) 1))
@@ -1662,16 +1825,11 @@ numbers, including bignums, and is never proved true by this rule."
     (return-from hir-inline-result-type
       (reduce (lambda (left right) (hir-inline-result-type name (list left right))) types)))
   (when (and (eq name 'length) (= (length types) 1))
-    (let ((type (first types)))
-      (when (or (eq type 'simple-vector) (and (consp type) (eq (first type) 'simple-vector)))
-        ;; A simple vector has no fill pointer. Its WasmGC backing array uses
-        ;; a nonnegative signed-i32 length; sized vectors can be more precise.
-        (let ((size (and (consp type) (second type))))
-          (return-from hir-inline-result-type
-            (if (typep size '(integer 0 2147483647)) (list 'integer size size) '(integer 0 2147483647)))))
-      ;; General target vectors also have bounded storage and fill pointers.
-      ;; This proves only the returned integer range, never a stable length:
-      ;; callbacks can still change an adjustable vector or its fill pointer.
+    (let* ((type (first types)) (size (hir-simple-vector-size type)))
+      ;; Both spellings of a sized simple vector exclude a fill pointer.
+      (when size (return-from hir-inline-result-type (list 'integer size size)))
+      ;; Other target vectors have bounded storage but callbacks can
+      ;; change an adjustable vector or its fill pointer.
       (when (hir-type-proves-p type 'vector)
         (return-from hir-inline-result-type '(integer 0 2147483647)))))
   (when (and (symbolp name) (= (length types) 2))
@@ -1972,6 +2130,83 @@ operation can still have finite bounds, as with a nonnegative LOGAND operand."
                    (hir-type-restrict type (gethash cell invariants t)))) proofs))
     (or invariants proofs)))
 
+(defun hir-open-functions (unit entries callees certificates sites)
+  "Audit every executable use of callable references. Only functions with
+an exact closed set of arity-matched callers can be absent from this map."
+  (let* ((functions (hir-unit-functions unit))
+        ;; Skip the escape audit only when all functions are known to be
+        ;; open. Duplicate exports make a length comparison insufficient.
+        (references (unless (or (eq functions entries)
+                                (and (null (rest functions)) (eq (first functions) (first entries))))
+                      (make-hash-table :test 'eq)))
+        (escaped (make-hash-table :test 'eq))
+        ;; Without primary-flow facts the fallback follows only local
+        ;; COPY, PRIMARY and VALUES producers to an actual CLOSURE. Check
+        ;; every block, including unreachable ones, before skipping an owner.
+        (audit (cond ((null references) nil)
+                     ((or certificates (plusp (hash-table-count callees))) functions)
+                     (t (loop for function in functions
+                              when (loop for block in (hir-function-blocks function)
+                                         thereis (loop for instruction in (hir-block-instructions block)
+                                                       thereis (eq (hir-instruction-opcode instruction) :closure)))
+                              collect function)))))
+    (declare (type hash-table sites escaped) (type list functions entries))
+    ;; Parameter facts require a closed set of callers. Passing a function
+    ;; to application code, returning it or storing it in a cell opens its
+    ;; parameters to outside callers, even with LOCAL metadata.
+    (dolist (function audit)
+      (dolist (value (hir-function-values function))
+        (let ((target (hir-result-callee value callees)))
+          (when target (setf (gethash value references) target)))))
+    ;; Exempt these exact initializer operands from the ordinary escape
+    ;; rule. A used write result or a read other than as the known callee
+    ;; still opens ingress before any argument dependencies are built.
+    (when (and references (plusp (hash-table-count references)))
+      (let ((snapshots (and certificates (make-hash-table :test 'eq))))
+        (when certificates
+          (maphash (lambda (initializer target-and-reads)
+                     (dolist (read (cdr target-and-reads))
+                       (setf (gethash read snapshots) (car target-and-reads)))
+                     (when (eq (hir-instruction-opcode initializer) :cell-write)
+                       (setf (gethash (hir-instruction-output initializer) snapshots) (car target-and-reads))))
+                   certificates))
+        (dolist (function audit)
+          (dolist (block (hir-function-blocks function))
+            (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
+              (let* ((inputs (hir-instruction-inputs instruction))
+                     (opcode (hir-instruction-opcode instruction))
+                     (initializer (and certificates (gethash instruction certificates))))
+                (when (eq opcode :call)
+                  (let ((target (gethash (second inputs) references)))
+                    (when target (push inputs (gethash target sites)))))
+                (loop for input in inputs for index from 0 do
+                  (let* ((target (gethash input references))
+                         (snapshot (and snapshots (gethash input snapshots)))
+                         (callee (and (eq opcode :call) (= index 1))))
+                    (when (and snapshot
+                               (not (and callee (eq target snapshot)
+                                         (eq :cell-read (hir-instruction-opcode (hir-value-producer input))))))
+                      (setf (gethash snapshot escaped) t))
+                    (when (and target
+                               (not callee)
+                               (not (and initializer (eq target (car initializer))
+                                         (= index (if (eq opcode :cell-new) 0 1))))
+                               (not (and (eq opcode :copy)
+                                         (eq target (gethash (hir-instruction-output instruction) references)))))
+                      (setf (gethash target escaped) t))))))))))
+    ;; Explicit Wasm exports admit callers outside this unit, even when a
+    ;; function's only HIR references appear to be private direct calls.
+    (dolist (entry entries) (setf (gethash entry escaped) t))
+    (dolist (function functions)
+      (let ((parameters (hir-function-parameters function)) (callers (gethash function sites)))
+        ;; Every site came from a resolved reference to this function.
+        (unless (and callers (not (gethash function escaped))
+                  (every (lambda (name) (and (symbolp name) (not (member name lambda-list-keywords)))) parameters)
+                  (let ((arity (length parameters)))
+                    (every (lambda (inputs) (= (length (cddr inputs)) arity)) callers)))
+          (setf (gethash function escaped) t))))
+    (values escaped references)))
+
 (defun infer-hir-types-checked (unit roots rootsp &optional entries proven-only callee-facts operation-facts guard-facts certificates barrier-facts boundary-facts)
   "Internal inference kernel; UNIT and ROOTS have passed the public boundary.
 Return primary type facts, executable branch premises and open functions.
@@ -1985,12 +2220,7 @@ be discarded after mutation. The public inference boundary accepts no maps."
   (let* ((facts (make-hash-table :test 'eq)) (required (make-hash-table :test 'eq))
         (nodes (make-hash-table :test 'eq)) (work nil)
         (functions (hir-unit-functions unit))
-        ;; Skip the escape audit only when all functions are known to be
-        ;; open. Duplicate exports make a length comparison insufficient.
-        (references (unless (or (eq functions entries)
-                                (and (null (rest functions)) (eq (first functions) (first entries))))
-                      (make-hash-table :test 'eq)))
-        (escaped (make-hash-table :test 'eq)) (sites (make-hash-table :test 'eq))
+        (sites (make-hash-table :test 'eq))
         (byte-field-fuel (list 65536)) (byte-field-indexes nil)
         (barriers (or barrier-facts (hir-optimization-barriers unit)))
         (*hir-standard-operations* (or operation-facts (hir-standard-operations unit barriers)))
@@ -2005,16 +2235,8 @@ be discarded after mutation. The public inference boundary accepts no maps."
                          (when (and literal-lengths (plusp (hash-table-count literal-lengths)))
                            (hir-literal-counter-cells unit literal-lengths))))
         (callees (or callee-facts (hir-result-callees unit barriers)))
-        ;; Without primary-flow facts the fallback follows only local
-        ;; COPY, PRIMARY and VALUES producers to an actual CLOSURE. Check
-        ;; every block, including unreachable ones, before skipping an owner.
-        (audit (cond ((null references) nil)
-                     ((or certificates (plusp (hash-table-count callees))) functions)
-                     (t (loop for function in functions
-                              when (loop for block in (hir-function-blocks function)
-                                         thereis (loop for instruction in (hir-block-instructions block)
-                                                       thereis (eq (hir-instruction-opcode instruction) :closure)))
-                              collect function)))))
+        (audit (multiple-value-list (hir-open-functions unit entries callees certificates sites)))
+        (escaped (first audit)) (references (second audit)))
     (declare (type hash-table facts required nodes escaped sites guards)
              (type list functions work))
     ;; Allocate one private record per participating value or function.
@@ -2049,59 +2271,6 @@ be discarded after mutation. The public inference boundary accepts no maps."
                        (dolist (input (rest sources) type)
                          (setq type (hir-type-join type (gethash input facts)))))))))
       (declare (inline node schedule))
-      ;; Parameter facts require a closed set of callers. Passing a function
-      ;; to application code, returning it or storing it in a cell opens its
-      ;; parameters to outside callers, even with LOCAL metadata.
-      (dolist (function audit)
-        (dolist (value (hir-function-values function))
-          (let ((target (hir-result-callee value callees)))
-            (when target (setf (gethash value references) target)))))
-      ;; Exempt these exact initializer operands from the ordinary escape
-      ;; rule. A used write result or a read other than as the known callee
-      ;; still opens ingress before any argument dependencies are built.
-      (when (and references (plusp (hash-table-count references)))
-        (let ((snapshots (and certificates (make-hash-table :test 'eq))))
-          (when certificates
-            (maphash (lambda (initializer target-and-reads)
-                       (dolist (read (cdr target-and-reads))
-                         (setf (gethash read snapshots) (car target-and-reads)))
-                       (when (eq (hir-instruction-opcode initializer) :cell-write)
-                         (setf (gethash (hir-instruction-output initializer) snapshots) (car target-and-reads))))
-                     certificates))
-          (dolist (function audit)
-            (dolist (block (hir-function-blocks function))
-              (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
-                (let* ((inputs (hir-instruction-inputs instruction))
-                       (opcode (hir-instruction-opcode instruction))
-                       (initializer (and certificates (gethash instruction certificates))))
-                  (when (eq opcode :call)
-                    (let ((target (gethash (second inputs) references)))
-                      (when target (push inputs (gethash target sites)))))
-                  (loop for input in inputs for index from 0 do
-                    (let* ((target (gethash input references))
-                           (snapshot (and snapshots (gethash input snapshots)))
-                           (callee (and (eq opcode :call) (= index 1))))
-                      (when (and snapshot
-                                 (not (and callee (eq target snapshot)
-                                           (eq :cell-read (hir-instruction-opcode (hir-value-producer input))))))
-                        (setf (gethash snapshot escaped) t))
-                      (when (and target
-                                 (not callee)
-                                 (not (and initializer (eq target (car initializer))
-                                           (= index (if (eq opcode :cell-new) 0 1))))
-                                 (not (and (eq opcode :copy)
-                                           (eq target (gethash (hir-instruction-output instruction) references)))))
-                        (setf (gethash target escaped) t))))))))))
-      ;; Explicit Wasm exports admit callers outside this unit, even when a
-      ;; function's only HIR references appear to be private direct calls.
-      (dolist (entry entries) (setf (gethash entry escaped) t))
-      (dolist (function functions)
-        (let ((parameters (hir-function-parameters function)) (callers (gethash function sites)))
-          ;; Every site came from a resolved reference to this function.
-          (unless (and callers (not (gethash function escaped))
-                    (every (lambda (name) (and (symbolp name) (not (member name lambda-list-keywords)))) parameters)
-                    (every (lambda (inputs) (= (length (cddr inputs)) (length parameters))) callers))
-            (setf (gethash function escaped) t))))
       ;; Validation established unique functions and values. Seed each
       ;; once for a whole-unit query. Rooted queries wait for the full graph.
       (dolist (function functions)

@@ -102,6 +102,17 @@
 
 (defun check-vector-edits ()
   (flet ((call (name &rest args) (apply (core-function name) args)))
+    ;; Reading the first item can change a later item of an array-backed
+    ;; vector. Start with a fresh lazy value for each observation.
+    (let ((key (vector-value (list (vector-value '(1)) :new))))
+      (flet ((query ()
+               (let ((a (vector nil :old)))
+                 (setf (svref a 0) (lazy-sequence (lambda () (setf (svref a 1) :new)
+                                                     (make-data :list '(1)))))
+                 (call "vec" a))))
+        (assert (value-equal (query) key))
+        (assert (= (value-hash (query)) (value-hash key)))
+        (assert (eq :hit (value-get (call "array-map" key :hit) (query))))))
     (let* ((items (loop for i below 1057 collect i))
            (source (vector-value items))
            (built (reduce #'conj-one items :initial-value (vector-value nil)))
@@ -175,6 +186,9 @@
     (check-ordering-data)
     (check-transient-collections)
     (check-vector-edits)
+    (let ((entry (%map-entry #(1))))
+      (requires-error :bounds (lambda () (value-hash entry)))
+      (requires-error :bounds (lambda () (value-equal entry (vector-value '(1))))))
     ;; Restored vector slots must not permit stalled reductions or
     ;; unbounded recursion on a malformed edit path.
     (let* ((valid (vector-value (loop for i below 33 collect i)))

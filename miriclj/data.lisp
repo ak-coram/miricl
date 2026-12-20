@@ -198,7 +198,9 @@
 (defstruct (clj-function (:constructor make-clj-function
                             (name fixed variadic limit &optional meta receiver-arities)))
   name fixed variadic limit meta receiver-arities)
-(defstruct clj-multifn name dispatch default hierarchy methods preferences (state (make-reference-state)))
+;; Publish the two persistent tables together. Each update installs a new
+;; (methods . preferences) pair that readers can validate by identity.
+(defstruct clj-multifn name dispatch default hierarchy tables (state (make-reference-state)))
 
 (defun kindp (object kind)
   (and (collection-p object) (eq (collection-kind object) kind)))
@@ -836,6 +838,14 @@
           ((named-value-p key)
            (loop for i from 0 below end by 2 for old = (svref pairs i)
                  when (or (eq key old) (and (named-value-p old) (same-name-p key old))) return i))
+          ((kindp key :vector)
+           ;; Reuse the query's checked storage across probes. Its entries
+           ;; can change while comparing an earlier candidate.
+           (let ((a (flat-vector-items key)))
+             (loop for i from 0 below end by 2 for old = (svref pairs i)
+                   when (or (eq key old)
+                            (let ((b (and a (flat-vector-items old))))
+                              (if b (flat-vector-equal a b) (value-equal key old)))) return i)))
           (t (loop for i from 0 below end by 2 for old = (svref pairs i)
                    when (or (and used (eq key old)) (value-equal key old)) return i)))))
 
@@ -911,7 +921,25 @@
 (defun value-get (value key &optional (default nil supplied))
   (if supplied (lookup-three value key default) (lookup-two value key)))
 
+(defun flat-vector-items (value)
+  ;; A subvector exposes a slice. Map entries require a pair shape check.
+  ;; Leave trees on the checked cursor path.
+  (when (kindp value :vector)
+    (let ((storage (collection-storage value)))
+      (and (simple-vector-p storage) (not (subvector-p value))
+           (if (map-entry-p value) (entry-part value nil) storage)))))
+
+(defun flat-vector-equal (a b)
+  ;; VEC may share a live object array. Read each pair immediately before
+  ;; comparing it, even when unequal lengths leave only a common prefix.
+  (loop for i below (min (length a) (length b))
+        for x = (svref a i) for y = (svref b i)
+        unless (or (eq x y) (value-equal x y)) return nil
+        finally (return (= (length a) (length b)))))
+
 (defun seq-equal (left right)
+  (let* ((a (flat-vector-items left)) (b (and a (flat-vector-items right))))
+    (when b (return-from seq-equal (flat-vector-equal a b))))
   (loop for a = (seq-value left) then (seq-next a)
         for b = (seq-value right) then (seq-next b)
         while (and a b) unless (object-equivalent-p (seq-first a) (seq-first b)) return nil
@@ -992,8 +1020,12 @@
         ((clj-uuid-p value) (value-hash (clj-uuid-text value)))
         ((clj-instant-p value) (value-hash (clj-instant-nanos value)))
         ((seq-value-p value)
-         (loop with h = 1 for s = (seq-value value) then (seq-next s) while s
-               do (setf h (mix-hash h (value-hash (seq-first s)))) finally (return h)))
+         (let ((items (flat-vector-items value)) (h 1))
+           (if items
+               (loop for i below (length items) do (setf h (mix-hash h (value-hash (svref items i)))))
+               (loop for s = (seq-value value) then (seq-next s) while s
+                     do (setf h (mix-hash h (value-hash (seq-first s))))))
+           h))
         ((collection-p value)
          (let ((iterator (unordered-iterator value)) (hash 0))
            (loop while (funcall iterator :more?) do
@@ -1061,10 +1093,15 @@
         ((and (kindp a :vector) (kindp b :vector))
          (let ((size-order (numeric-order (value-count a) (value-count b))))
            (if (eq size-order :equal)
-               (loop for x = (seq-value a) then (seq-next x)
-                     for y = (seq-value b) then (seq-next y) while x
-                     for order = (sorted-key-order (seq-first x) (seq-first y))
-                     unless (eq order :equal) return order finally (return :equal))
+               (let* ((x (flat-vector-items a)) (y (and x (flat-vector-items b))))
+                 (if y
+                     (loop for i below (length x)
+                           for order = (sorted-key-order (svref x i) (svref y i))
+                           unless (eq order :equal) return order finally (return :equal))
+                     (loop for x = (seq-value a) then (seq-next x)
+                           for y = (seq-value b) then (seq-next y) while x
+                           for order = (sorted-key-order (seq-first x) (seq-first y))
+                           unless (eq order :equal) return order finally (return :equal))))
                size-order)))
         ((implements-owner-p a "clojure.lang.Comparable")
          (numeric-order (checked-int-argument (call-interface "clojure.lang.Comparable" "compareTo" a b)) 0))
@@ -1281,6 +1318,11 @@
                (let ((lookup (if (cdr args) 'lookup-three 'lookup-two)))
                  `(((named-value-p callable) (,lookup ,(car args) callable ,@(cdr args)))
                    ((kindp callable :map) (,lookup callable ,@args)))))
+           ;; Select only after invoking the dispatch function. Both stages
+           ;; use the ordinary positional entry, including live Var handling.
+           ((clj-multifn-p callable)
+            (let ((dispatch (,name (clj-multifn-dispatch callable) ,@args)))
+              (,name (require-multimethod callable dispatch) ,@args)))
            (t (invoke-other-value callable (list ,@args))))))
 
 ;; Forward fixed calls through eight operands without building a rest list

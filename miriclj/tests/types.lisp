@@ -76,12 +76,35 @@
                (identical? b (first (rseq (sorted-set a b))))])"
            "[true true true]")
     (check "[(holder :value) (apply #'holder [:value]) (ifn? holder) (fn? holder)]" "[42 42 true false]")
+    ;; Key comparison can force lazy data. The parent method is replaced
+    ;; before the matching derivation is installed, so its original body
+    ;; cannot be selected in either state.
+    (check "(def method-graph (atom (make-hierarchy)))
+            (def method-events (atom []))
+            (defmulti classify-item (fn [x] (swap! method-events conj :dispatch) x)
+              :hierarchy method-graph)
+            (defmethod classify-item [[1] :parent] [_] :unreachable)
+            (defmethod classify-item :default [_] :before)
+            (let [part (lazy-seq
+                         (defmethod classify-item [[1] :parent] [_] :after)
+                         (swap! method-graph derive :child :parent)
+                         (swap! method-events conj :published)
+                         (list 1))
+                  arg [part :child]
+                  pending (not (realized? part))
+                  choice (classify-item arg)]
+              [pending @method-events (contains? #{:before :after} choice)
+               ((get-method classify-item arg) arg) (classify-item arg)])"
+           "[true [:dispatch :published] true :after :after]")
     (evaluate "(deftype DistinctLookup [v] clojure.lang.ILookup (valAt [_ k] [:two k v]) (valAt [_ k d] [:three k d v]))")
     (check "(let [x (->DistinctLookup 7)] [(get x :k) (get x :k nil) (:k x) (:k x nil) ('k x)])"
            "[[:two :k 7] [:three :k nil 7] [:two :k 7] [:three :k nil 7] [:two k 7]]")
     (evaluate "(defprotocol Measure (measure [x] [x factor]))")
     (evaluate "(deftype Amount [n] Measure (measure [_] n) (measure [_ factor] (* n factor)))")
-    (check "(let [a (->Amount 5)] [(measure a) (measure a 3)])" "[5 15]")
+    (check "(let [a (->Amount 5) captured (with-meta measure {:unit :m})]
+              [(measure a) (measure a 3) (apply captured a (list 4))
+               (vec (map captured [a (->Amount 6)])) (:unit (meta captured))])"
+           "[5 15 20 [5 6] :m]")
     (check "(def held-amount (->Amount 7))
             (def old-factory ->Amount)
             (deftype Amount [x y] Measure (measure [_] y))
