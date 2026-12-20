@@ -121,14 +121,27 @@
             (add (car tail) (cadr tail)))))
     (nreverse plist)))
 
-(defun pprint-foreign-value (value stream settings depth)
+(defun pprint-foreign-value (value stream settings depth events)
   ;; Only explicit limits cross into JS. The surrounding logical block
   ;; owns the stream and the trailing newline.
   (let ((level (getf settings :level)) (limit (getf settings :length))
         (options (list :full (getf settings :full) :width *print-right-margin*)))
     (when level (setf options (list* :level (max 0 (- level depth)) options)))
     (when limit (setf options (list* :length limit options)))
-    (with-foreign-errors (js::%pretty-print value stream options t t))))
+    (with-foreign-errors (js::%pretty-print value stream options t (or events t)))))
+
+(defun write-pprint (value stream settings &optional events)
+  ;; The same traversal feeds logical blocks and nREPL's incremental layout.
+  ;; Only explicit limits cross into JS, even when SETTINGS is empty.
+  (let* ((full (getf settings :full))
+         (layout (list (unless full 4096)
+                       :length (getf settings :length (unless full 50))
+                       :level (getf settings :level (unless full 8))
+                       :realize (getf settings :realize t)
+                       :js (getf settings :js t) :settings settings :events events))
+         (*print-pretty* t) (*print-circle* nil) (*print-level* nil)
+         (*print-right-margin* (getf settings :width 80)))
+    (write-clj-value value stream (print-readably-p) nil 0 layout)))
 
 (defun pprint-value (value options mode)
   (let* ((js (eq mode :js))
@@ -143,17 +156,8 @@
     (if js
         (with-foreign-errors
           (js::%pretty-print (js:to-js (to-foreign value)) out settings t))
-        ;; Logical blocks buffer the document. Bound the total traversal
-        ;; independently of the depth and per-collection limits.
-        (let* ((full (getf settings :full))
-               (layout (list (unless full 4096)
-                             :length (getf settings :length (unless full 50))
-                             :level (getf settings :level (unless full 8))
-                             :realize (getf settings :realize t)
-                             :js (and (getf settings :js full) settings)))
-               (*print-pretty* t) (*print-circle* nil) (*print-level* nil)
-               (*print-right-margin* (getf settings :width 80)))
-          (write-clj-value value out (print-readably-p) nil 0 layout)
+        (progn
+          (write-pprint value out settings)
           (when (and target (not (eq mode :write))) (terpri out))))
     (unless target (get-output-stream-string out))))
 

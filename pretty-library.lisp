@@ -1,5 +1,9 @@
 ;;;; Logical-block syntax and protocol; document layout runs in WASM.
+(defvar *cl-pprint-expand-js* t
+  "Expand JavaScript values during Common Lisp pretty printing. Bind to NIL
+for one-line summaries. Explicit JS:PPRINT calls always expand the graph.")
 (defparameter %pretty-depth 0)
+(defparameter %pretty-root nil)
 
 (defmacro with-open-stream ((var stream) &body body)
   (let ((declarations nil) (abort (gensym)))
@@ -76,6 +80,22 @@
       (list 'unless (list 'stringp pre) (list 'error (list 'quote 'type-error) :datum pre :expected-type (list 'quote 'string)))
       (list 'unless (list 'stringp suf) (list 'error (list 'quote 'type-error) :datum suf :expected-type (list 'quote 'string)))
       (list '%%pretty-call (list 'function callback) target) nil)))
+
+(defun %pprint-vector (stream vector)
+  (if (or (and (not *print-array*) (not *print-readably*))
+          (and *print-readably* (not (eq (array-element-type vector) t))))
+      (print-object vector stream)
+      (pprint-logical-block (stream nil :prefix "#(" :suffix ")")
+        (let ((i 0) (n (length vector)))
+          (%%while (< i n)
+            (unless (zerop i)
+              (write-char #\Space stream)
+              (pprint-newline :fill stream))
+            (when (and (not *print-readably*) *print-length* (>= i *print-length*))
+              (write-string "..." stream)
+              (return-from %pprint-vector nil))
+            (write (aref vector i) :stream stream)
+            (incf i))))))
 
 (defun %format-logical (stream object body prefix suffix perline)
   (if perline

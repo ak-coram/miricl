@@ -583,13 +583,20 @@ a debugger's locals. Use =describe= for one level and =inspect= to browse
 live children. In the browser debugger, click a local to open the same
 inspector. Quitting the inspector returns you to the paused frame.
 
-=pprint= and =write= with =:pretty t= expand JavaScript values inline,
-including those inside Lisp lists and vectors. The initial pretty-print
-dispatch table has a =js:value= entry. Replace or remove it with
-=set-pprint-dispatch= on a copy of the table to customize this behavior.
+=pprint= and =write= with =:pretty t= wrap lists and vectors at
+=*print-right-margin*= and expand JavaScript values inline. The initial
+pretty-print dispatch table has a =js:value= entry. Bind
+=miricl:*cl-pprint-expand-js*= to =nil= to keep one-line summaries while wrapping
+the surrounding Lisp data. Explicit =js:pprint= calls still expand the
+graph. For a custom representation, use =set-pprint-dispatch= on a copy
+of the table.
 
-=js:pp= and =js:pretty-print= use the same formatter with additional
-options. They write a trailing newline and return zero values. Use
+At the REPL, use =(pprint *)= to see the previous result. To pretty-print
+subsequent results, evaluate =(setq *print-pretty* t)=. This also affects
+other printing in the session. Use =(setq *print-pretty* nil)= to switch back.
+
+=js:pprint= uses the same formatter with additional options.
+It writes a trailing newline and returns zero values. Use
 =:stream= to redirect output from =*standard-output*=.
 
 #+begin_src lisp
@@ -597,9 +604,14 @@ options. They write a trailing newline and return zero values. Use
 ;; => (#<JS:VALUE String(5)> #<JS:VALUE Array(3)>)
 (let ((*print-right-margin* 30))
   (pprint (list :items (js:array "red" "blue") :end)))
-;; (:ITEMS #<JS:VALUE
-;;           (Array "red" "blue")> :END)
-(js:pp (js:array "Saras del Fen" "Çuç di Mont") :start 1)
+;; (:ITEMS
+;;  #<JS:VALUE
+;;    (Array "red" "blue")>
+;;  :END)
+(let ((miricl:*cl-pprint-expand-js* nil))
+  (pprint (list :items (js:array "red" "blue") :end)))
+;; (:ITEMS #<JS:VALUE Array(2)> :END)
+(js:pprint (js:array "Saras del Fen" "Çuç di Mont") :start 1)
 ;; #<JS:VALUE (Array ... "Çuç di Mont")>
 #+end_src
 

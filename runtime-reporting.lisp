@@ -210,7 +210,7 @@
     (then (if (i32.eqz (ref.is_null (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*print-circle*))))))
       (then (call $circle-root (local.get $x) (local.get $depth) (i32.const 1) (i32.const 0) (ref.null eq)) (return)))))
   #@(if (call $circle-reference (local.get $x)) (then (return)))
-  #@(if (call $print-pretty-object (local.get $x) (local.get $depth)) (then (return)))
+  #@(if (call $print-pretty-object (local.get $x) (local.get $depth) (i32.const 3)) (then (return)))
   #@(if (call $symbolp (local.get $x))
     (then (call $print-name-characters (call $symbol-name (local.get $x)) (i32.const 0)) (return)))
   #@(if (i32.eq (call $tag (local.get $x)) (i32.const 7))

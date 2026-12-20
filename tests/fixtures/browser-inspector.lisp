@@ -37,7 +37,7 @@
 obj
 
 ;;; pretty
-(js:pp obj)
+(js:pprint obj)
 
 ;;; still-live
 (when (js:valuep obj) :still-live)

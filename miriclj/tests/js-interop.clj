@@ -37,11 +37,13 @@
           (clojure.string/includes? written "#js [2 3]")))
    (let [items (.-items data)
          xs {:items items}]
-     (and (= (pr-str xs) (pprint xs :stream nil)
+     (and (= (pr-str xs) (pprint xs :js false :stream nil)
              (pprint xs :full true :js false :stream nil)
              (pprint xs :js false :full true :stream nil))
-          (= "{:items #js [2 3]}\n" (with-out-str (pprint xs *out* {:js true})))
-          (= "{:items #js [2 3]}" (clojure.pprint/write xs :full true :stream nil))
+          (= "{:items #js [2 3]}\n" (with-out-str (pprint xs))
+             (with-out-str (pprint xs *out* {:js true})))
+          (= "{:items #js [2 3]}" (clojure.pprint/write xs :stream nil)
+             (clojure.pprint/write xs :full true :stream nil))
           (= "{:items #js [2 ...]}" (pprint xs :length 1 :full true :stream nil))
           (= "[#js [...]]" (pprint [items] :full true :level 1 :stream nil))
           (= "[#js [2 3] (#<lazy>)]"

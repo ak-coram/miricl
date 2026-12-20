@@ -76,6 +76,13 @@ Saving the source file alone leaves the view unchanged.
 
 *** Inspect JavaScript values
 
+SLY's MREPL pretty-prints results and expands JavaScript values by
+default. SLIME's REPL follows =*print-pretty*=, initially =nil= in miricl.
+Evaluate =(setq *print-pretty* t)= there to expand results, or use
+=(pprint *)= just for the last result. Set =miricl:*cl-pprint-expand-js*= to
+=nil= to keep JS summaries while pretty-printing Lisp data. Both
+inspectors keep row previews compact.
+
 On Node or in a connected browser, try the following form in =M-x slime-inspect=
 or =M-x sly-inspect=.
 
@@ -186,8 +193,11 @@ Var searches.
   leaves references to the original Var in already compiled callers.
 - Each session keeps its own inspector and last exception. Inspect
   collections by page and use the inspector to define or tap values.
-  The built-in printer supports quotas, length, nesting and a soft
-  margin. Background output comes from guest jobs retaining nREPL streams.
+  CIDER's pretty printer uses the same options and defaults as miriclj's
+  =pprint=, including expansion of JavaScript values. Set =:js false=
+  for summaries or =:realize false= to show only cached sequence values.
+  The nREPL byte quota still applies with =:full true=. Background output
+  comes from guest jobs retaining nREPL streams.
 - Tracing changes live Var roots across the application. Inlined and
   directly linked calls bypass those roots. Use =M-x cider-untrace-all=
   to remove traces. Closing a connection ends its subscriptions.

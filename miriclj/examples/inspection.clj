@@ -10,9 +10,9 @@
   (println "First destination")
   (pprint destinations :length 1)
 
-  ;; The second name is still lazy. Try adding :js true here.
+  ;; Remove :js false to expand the board while the second name stays lazy.
   (println "Cached view")
-  (pprint report :realize false :width 48)
+  (pprint report :js false :realize false :width 48)
 
   ;; Follow the matching labels for the first departure and the next train.
   (println "Full view")

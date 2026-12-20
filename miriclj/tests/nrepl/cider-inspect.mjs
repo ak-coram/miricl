@@ -30,10 +30,34 @@ export async function ciderInspect(port) {
     assert.match(wrapped, /\n/u);
     assert.equal(wrapped.replace(/\s+/gu, ' '), '[10 20 30 [40]]');
     assert.equal(printed(await run('pretty', {...plain, [print + 'options']: {level: 1}})), '[10 20 30 #]');
+    const show = (name, options = {}) => run(name, {...pretty, [print + 'options']: options});
+    assert.equal(printed(await run('js-pretty', plain)), '{:items #object[js/Array 2]}');
+    assert.equal(printed(await show('js-pretty')), '{:items #js [2 3]}');
+    assert.equal(printed(await run('js-pretty', {...pretty, [print + 'print']: 'cider.nrepl.pprint/pprint',
+      [print + 'options']: {}})), '{:items #js [2 3]}');
+    assert.equal(printed(await show('js-pretty', {js: 'false'})), '{:items #object[js/Array 2]}');
+    assert.equal(printed(await show('js-pretty', {full: 'true', js: []})), '{:items #object[js/Array 2]}');
+    assert.equal(printed(await show('js-pretty', {full: 1, length: 1})), '{:items #js [2 ...]}');
+    assert.equal(printed(await show('js-pretty', {level: 1})), '{:items #js [...]}');
+    assert.equal(printed(await show('pretty-pending', {full: 1, realize: 0})), '[#js [1 2] (#<lazy>)]');
+    assert.equal(printed(await show('pretty-tail', {length: 1})), '(1 ...)');
+    assert.match(printed(await show('pretty-full', {full: 'true'})), /50\s+51\)$/u);
+    for (const [name, options] of [['pretty-wrap', {width: 24}], ['pretty-lazy', {}],
+      ['pretty-full-wrap', {full: 1, width: 20}]]) {
+      const replies = await show(name, options);
+      assert.equal(printed(replies) + '\n', output(replies));
+      assert.ok(replies.filter(r => r.value).length > 1);
+    }
     assert.equal(printed(await run('lazy', {...pretty, [print + 'options']: {length: 2}})), '(0 1 ...)');
     const short = await run('lazy', {...pretty, [print + 'quota']: 3});
     assert.equal(printed(short), '(0 ');
     assert.ok(short.some(r => r.status?.includes(print + 'truncated')));
+    const unbounded = await run('lazy', {...pretty, [print + 'quota']: 3, [print + 'options']: {full: 1}});
+    assert.equal(printed(unbounded), '(0 ');
+    assert.ok(unbounded.some(r => r.status?.includes(print + 'truncated')));
+    const invalid = await show('js-pretty', {js: 'maybe'});
+    assert.ok(invalid.some(r => r.status?.includes('eval-error')), JSON.stringify(invalid));
+    assert.equal(printed(await show('js-pretty')), '{:items #js [2 3]}');
     await run('hook');
     const page = {inspect: 'true', 'page-size': 2};
     const multiple = (await run('multiple', page)).filter(r => 'value' in r);
@@ -75,6 +99,7 @@ export async function ciderInspect(port) {
     const object = await child(0);
     assert.match(object, /roles.*\(:value "Array\(5\)" 0\)/u);
     assert.match(object, /email.*#<getter>/u);
+    assert.match(printed(await action('print-current-value', pretty)), /#js .*first-child.*#<getter>/su);
     assert.ok((await action('push', {idx: 1})).some(r => r.status?.includes('error')));
 
     // A clone owns its own view. Holes don't allocate a selectable child.

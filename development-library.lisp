@@ -103,6 +103,7 @@
 (defparameter *print-right-margin* nil)
 (defun %pprint-table-p (object) (= (%%tag object) 38))
 (defun %pprint-default (stream object) (print-object object stream))
+(defparameter %pretty-vector-type '(and vector (not (or string bit-vector))))
 (defparameter *print-pprint-dispatch* (copy-pprint-dispatch nil))
 (defparameter *macroexpand-hook* #'funcall)
 

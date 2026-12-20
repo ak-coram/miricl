@@ -431,7 +431,7 @@
                 (then (call $emit-char (i32.const 58))))))
   #@(call $print-name (local.get $name)))
 
-(define-runtime-function $print-pretty-object (($x :nullable-object) ($depth i32)) (i32)
+(define-runtime-function $print-pretty-object (($x :nullable-object) ($depth i32) ($flags i32)) (i32)
   (:locals ($entry :nullable-object) ($function :nullable-object))
   #@(if (i32.eqz (ref.is_null (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*print-pretty*))))))
     (then
@@ -440,11 +440,10 @@
       (if (i32.eqz (ref.is_null (local.get $entry)))
         (then
           (local.set $function (struct.get $obj $b (ref.cast (ref $obj) (local.get $entry))))
-          (if (i32.eqz (ref.eq (local.get $function) (call $fdefinition ,(clos-library-reference '%pprint-default))))
-            (then
-              (if (i32.ne (call $tag (local.get $function)) (i32.const 8))
-                (then (local.set $function (call $fdefinition (local.get $function)))))
-              (call $print-method (local.get $function) (local.get $x) (i32.const 1) (local.get $depth)) (return (i32.const 1))))))))
+          (if (i32.ne (call $tag (local.get $function)) (i32.const 8))
+            (then (local.set $function (call $fdefinition (local.get $function)))))
+          (call $print-method (local.get $function) (local.get $x) (local.get $flags) (local.get $depth))
+          (return (i32.const 1))))))
   #@(i32.const 0))
 
 (define-runtime-function $print-object (($x :nullable-object) ($depth i32)) ()
@@ -456,7 +455,7 @@
     (then (if (i32.ge_u (local.get $depth) (call $print-limit (i32.const ,(runtime-symbol-id '*print-level*))))
       (then (call $emit-char (i32.const 35)) (return)))))
   #@(if (call $circle-reference (local.get $x)) (then (return)))
-  #@(if (call $print-pretty-object (local.get $x) (local.get $depth)) (then (return)))
+  #@(if (call $print-pretty-object (local.get $x) (local.get $depth) (i32.const 1)) (then (return)))
   #@(if (i32.or (i32.or (i32.eq (call $tag (local.get $x)) (i32.const 23))
                        (i32.eq (call $tag (local.get $x)) (i32.const 17)))
        (if (result i32) (i32.eq (call $tag (local.get $x)) (i32.const 8))

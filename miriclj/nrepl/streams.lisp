@@ -59,6 +59,16 @@
               (respond request "status" '("need-input")))))
         (miricl-threads:wait-on-semaphore waiter))))
 
+  (defclass layout-stream (miricl-gray:fundamental-character-output-stream)
+    ((events :initarg :events :reader layout-events)))
+
+  (defmethod miricl-gray:stream-line-column ((stream layout-stream))
+    (funcall (layout-events stream) :column))
+
+  (defmethod miricl-gray:stream-write-char ((stream layout-stream) character)
+    (funcall (layout-events stream) character)
+    character)
+
   (defclass reply-stream (miricl-gray:fundamental-character-output-stream)
     ((request :initarg :request :accessor stream-request)
      (subscribers :initarg :subscribers :initform nil :reader output-subscribers)

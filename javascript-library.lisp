@@ -140,9 +140,15 @@ The optional constructor method initializes the instance after super(...args)."
                  (getf options :string-length (unless full 128))
                  (getf options :width (min 9007199254740991 (or (and (not clj) *print-right-margin*) 80)))
                  (getf options :hidden) (getf options :prototype) full clj))
-         (result (miricl::%%javascript-pretty object settings stream full)))
+         (defer (and (functionp inline) (not full)))
+         (result (if defer (miricl::%%javascript 50 object settings nil)
+                     (miricl::%%javascript-pretty object settings stream full))))
     (cond
       ((null result)) ; Discarded circularity pass.
+      ;; The streaming layout needs the flat width before it knows the
+      ;; starting column. Reuse the same measured graph when it does.
+      (defer (funcall inline (cons (length result)
+                               (lambda (column) (miricl::%%javascript 58 result column 0)))))
       (full
         (unwind-protect
             (loop for text = (miricl::%%javascript 52 result nil nil)
@@ -157,17 +163,16 @@ The optional constructor method initializes the instance after super(...args)."
 (defun %pprint-value (stream object)
   (when *print-readably* (error 'print-not-readable :object object))
   (let ((*print-level* (and *print-level* (max 0 (- *print-level* miricl::%structure-print-depth)))))
-    (if (eql *print-level* 0)
-        (write-char #\# stream)
-        (%pretty-print object stream nil nil t))))
+    (cond ((not miricl::*cl-pprint-expand-js*) (print-object object stream))
+          ((eql *print-level* 0) (write-char #\# stream))
+          (t (%pretty-print object stream nil nil t)))))
 
-(defun pretty-print (object &rest options)
+(defun pprint (object &rest options)
   "Write a wrapped JavaScript graph to :STREAM (default *STANDARD-OUTPUT*).
 :LEVEL, :LENGTH, :START, :STRING-LENGTH and :WIDTH control the display.
 :FULL removes implicit truncation. :HIDDEN includes non-enumerable properties
 and :PROTOTYPE shows the prototype. Never invoke getters. Return no values."
   (%pretty-print object *standard-output* options nil))
-(setf (fdefinition 'pp) #'pretty-print)
 
 ;; Keep CHECK-TYPE and its correction restarts off the native lookup path.
 (defun %module-string (value)
@@ -299,7 +304,7 @@ WEAKNESS is :KEY or :VALUE. NIL makes an ordinary hash table."
       (symbols '(available-p value valuep global property ref define-data-property call call-with-this invoke new
                  to-js from-js typeof strict-equal callback array object +null+ +undefined+
                  await start-call start-invoke await-call await-invoke can-await-p cannot-await
-                 subclass pretty-print pp
+                 subclass pprint
                  *default-system* module require-module module-export modules available-modules
                  bundle-modules load-module-bundle load-module
                  exports describe-export members describe-path

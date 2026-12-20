@@ -6,7 +6,7 @@
 (js-pprint (.-graph js/miricljInteropTest))
 
 ;; nested-graph
-(pprint {:graph (.-graph js/miricljInteropTest)} :js true :width 32)
+(pprint {:graph (.-graph js/miricljInteropTest)} :width 32)
 
 ;; hidden
 (js-pprint (.-graph js/miricljInteropTest) {:full true :hidden true})
@@ -21,7 +21,7 @@
 (js-pprint (.-inventory js/miricljInteropTest))
 
 ;; expanded
-(pprint (.-inventory js/miricljInteropTest) :js true)
+(pprint (.-inventory js/miricljInteropTest))
 
 ;; full
 (js-pprint (.-inventory js/miricljInteropTest) :full true)

@@ -236,15 +236,18 @@ up to =:length= entries per collection (default 50) and opens up to
 it visits at most 4096 Clojure values per call. A =#= marks a depth
 limit and =...= marks a truncated collection.
 
-JavaScript references normally print as short summaries. Use =:js true=
-to expand them with =js-pprint= wherever they occur in the data. The
+By default =pprint= and =clojure.pprint/write= expand JavaScript
+references with =js-pprint= wherever they occur in the data. Pass
+=:js false= to keep the short summaries used by =pr-str=. The
 JavaScript printer shares the line width and any explicit =:length=
 and uses the remaining explicit =:level=. Otherwise its own defaults
 apply to each JavaScript graph.
 
 #+begin_src clojure
-(pprint {:items #js [2 3]} :js true)
+(pprint {:items #js [2 3]})
 ;; {:items #js [2 3]}
+(pprint {:items #js [2 3]} :js false)
+;; {:items #object[js/Array 2]}
 #+end_src
 
 The printer walks lazy sequences once, realizing values as needed.

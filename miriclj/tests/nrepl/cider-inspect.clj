@@ -17,6 +17,26 @@ inspected-value
 (println "foreground")
 ;; pretty
 [10 20 30 [40]]
+;; js-pretty
+{:items #js [2 3]}
+;; pretty-wrap
+(let [v [:train {:stops #js ["Cegléd" "Szolnok"] :next [10 20 30]} :end]]
+  (pprint v :width 24)
+  v)
+;; pretty-full-wrap
+(let [v [[:long :enough :to :wrap] #js [1 2 3]]]
+  (pprint v :full true :width 20)
+  v)
+;; pretty-lazy
+(let [v (range)]
+  (pprint v)
+  v)
+;; pretty-pending
+[#js [1 2] (lazy-seq (throw (ex-info "forced" {})))]
+;; pretty-tail
+(cons 1 (lazy-seq (throw (ex-info "past the limit" {}))))
+;; pretty-full
+(range 52)
 ;; previous
 (pp)
 ;; prefixed

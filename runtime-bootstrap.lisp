@@ -542,3 +542,5 @@
 (setf *runtime-symbols* (append *runtime-symbols* '(*trap-floating-point-overflow*)))
 (pushnew '*inspected* *extension-symbols*)
 (setf *runtime-symbols* (append *runtime-symbols* '(*inspected*)))
+(pushnew '*cl-pprint-expand-js* *extension-symbols*)
+(setf *runtime-symbols* (append *runtime-symbols* '(*cl-pprint-expand-js*)))

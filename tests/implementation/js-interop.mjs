@@ -364,7 +364,7 @@ async function nodeCases() {
   const debug = await fs.readFile(new URL('../fixtures/js-debugger.lisp', import.meta.url), 'utf8');
   const terminal = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)), image],
     {encoding: 'utf8', timeout: 60000,
-     input: [debug, 'l', 'obj', '(inspect obj)', '0', 'u', 'q', '(js:pp obj)', '(js:valuep obj)', 'continue', ':quit', ''].join('\n')});
+     input: [debug, 'l', 'obj', '(inspect obj)', '0', 'u', 'q', '(js:pprint obj)', '(js:valuep obj)', 'continue', ':quit', ''].join('\n')});
   if (terminal.error) throw terminal.error;
   assert.equal(terminal.status, 0, terminal.stderr);
   const [before, after] = terminal.stdout.split(/\n?JS Object\n/u);

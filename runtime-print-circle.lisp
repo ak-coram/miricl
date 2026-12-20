@@ -96,6 +96,13 @@
   #@(local.set $dynamic (global.get $dynamic-variables))
   #@(local.set $bindings (call $bind (ref.null eq)
     ,(clos-library-reference '%structure-print-depth) (call $int (local.get $depth))))
+  #@(if (i32.and (local.get $stream-first) (i32.const 1))
+    (then
+      (local.set $bindings (call $bind (local.get $bindings)
+        ,(clos-library-reference '%pretty-depth) (call $int (local.get $depth))))
+      (if (global.get $circle-phase)
+        (then (local.set $bindings (call $bind (local.get $bindings)
+          ,(clos-library-reference '%pretty-root) (call $cons (local.get $x) (local.get $stream))))))))
   #@(call $activate-bindings (local.get $bindings) (ref.null eq))
   ;; Bit zero selects the pretty printer's stream-first convention. Bit one
   ;; supplies the standard aesthetic printer bindings to user methods.

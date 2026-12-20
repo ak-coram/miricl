@@ -139,6 +139,7 @@ try {
   await page.wait(ready);
   await page.command('Emulation.clearDeviceMetricsOverride');
   assert.match(await output(), /#<JS:VALUE Object>.*Kőbánya-Kispest.*Cegléd.*Szolnok/su);
+  assert.match(await output(), /Lisp report\n\(:BOARD\n +#<JS:VALUE.*:STATUS :ON-TIME\).*JavaScript graph\n#<JS:VALUE/su);
   assert.doesNotMatch(await output(), /Inspect \(|Inspect>/u);
 
   await page.close();

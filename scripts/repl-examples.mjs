@@ -114,7 +114,7 @@ const exampleGroups = {
   ],
   "Browser": [
     ["inspection", "JAVASCRIPT VALUES", "Explore a live departure board",
-      "Open departures and select a train. Go back to the board and compare the next train. Quit to see the printed graph.",
+      "Open departures and select a train. Quit to compare pprint on the Lisp report with js:pprint on the board. Try changing *print-right-margin*.",
       "Body/f_inspec.htm"],
     ["chess", "JAVASCRIPT MODULES", "Play the Orangutan Opening with chess.js",
       "Follow the bishops to b4 and e5. Change Black’s last move from Nf6 to Nc6 and compare the boards.",

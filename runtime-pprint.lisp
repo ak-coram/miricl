@@ -11,15 +11,18 @@
   #@(ref.as_non_null (local.get $table)))
 
 (define-runtime-function $pprint-initial-table () (:object)
-  ;; The JavaScript library loads after *PRINT-PPRINT-DISPATCH* is initialized.
-  ;; Keep its function name until dispatch, with the usual built-in priority.
+  ;; The printer libraries load after *PRINT-PPRINT-DISPATCH* is initialized.
+  ;; Resolve function names at dispatch, with the usual built-in priority.
   (wat-new-object :pprint-table :a
     #@(call $cons (call $node (i32.const 13) (i32.const 1)
       (call $symbol (i32.const ,(runtime-symbol-id 'cons)))
-      (call $fdefinition ,(clos-library-reference '%pprint-default)) (ref.null eq))
+      (call $symbol (i32.const ,(runtime-symbol-id 'pprint-fill))) (ref.null eq))
       (call $cons (call $node (i32.const 13) (i32.const 1)
-        ,(clos-library-reference 'miricl-js:value)
-        ,(clos-library-reference 'miricl-js::%pprint-value) (ref.null eq)) (ref.null eq)))))
+        (call $symbol-value ,(clos-library-reference '%pretty-vector-type))
+        ,(clos-library-reference '%pprint-vector) (ref.null eq))
+        (call $cons (call $node (i32.const 13) (i32.const 1)
+          ,(clos-library-reference 'miricl-js:value)
+          ,(clos-library-reference 'miricl-js::%pprint-value) (ref.null eq)) (ref.null eq))))))
 
 (define-runtime-function $pprint-entry (($object :nullable-object) ($table :nullable-object)) (:nullable-object)
   (:locals ($scan :nullable-object) ($entry :nullable-object) ($best :nullable-object) ($better i32))
@@ -384,9 +387,17 @@
 
 (define-runtime-function $pretty-reference
     (($object :nullable-object) ($stream :nullable-object) ($tail i32)) (:nullable-object)
-  (:locals ($start i32) ($skip i32) ($text :nullable-object))
+  (:locals ($start i32) ($skip i32) ($text :nullable-object) ($root :nullable-object))
   #@(if (i32.ne (call $tag (local.get $object)) (i32.const 7)) (then (return (ref.null eq))))
   #@(if (local.get $tail) (then (return (call $bool (call $circle-shared-tail-p (local.get $object))))))
+  #@(if (i32.eqz (global.get $circle-phase)) (then (return (ref.null eq))))
+  ;; WRITE has already visited the object handed to a dispatch function.
+  ;; Claim that visit once, leaving recursive references to the usual check.
+  #@(local.set $root (call $symbol-value ,(clos-library-reference '%pretty-root)))
+  #@(if (i32.and (ref.eq (local.get $object) (call $car (local.get $root)))
+                (ref.eq (local.get $stream) (call $cdr (local.get $root))))
+    (then (struct.set $cons $car (ref.cast (ref $cons) (local.get $root)) (ref.null eq))
+          (return (ref.null eq))))
   #@(local.set $start (global.get $cursor))
   #@(local.set $skip (call $circle-reference (local.get $object)))
   #@(local.set $text (call $decode-text (local.get $start) (i32.sub (global.get $cursor) (local.get $start))))

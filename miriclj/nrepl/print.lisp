@@ -33,50 +33,106 @@
 (defun request-printer (request)
   (resolve-hook request "nrepl.middleware.print/print" "nrepl.middleware.print/error"))
 
-(defun cider-print (request value stream pretty)
-  ;; Keep lazy collections on the quota-aware stream. A soft margin breaks
-  ;; at element boundaries without looking ahead or printing elements twice.
-  (let* ((options (field request "nrepl.middleware.print/options"))
-         (options (if (or (null options) (hash-table-p options)) options
-                      (error "Expected a CIDER print options map.")))
-         (limit (and options (gethash "length" options)))
-         (level (and options (gethash "level" options)))
-         (margin (and pretty (or (and options (gethash "right-margin" options)) 72)))
-         (readably (miriclj::print-readably-p)))
-    (unless (and (or (null limit) (typep limit '(integer 0 *)))
-                 (or (null level) (typep level '(integer 0 *)))
-                 (or (null margin) (typep margin '(integer 1 *))))
-      (error "Invalid CIDER print length, level or right margin."))
-    (unless (or limit level margin)
-      (return-from cider-print (miriclj::write-clj-value value stream readably)))
-    (labels ((separate (depth)
-               (if (and margin (>= (output-column stream) (1- margin)))
-                   (progn (terpri stream)
-                          (loop repeat (min depth (floor margin 2)) do (write-char #\Space stream)))
-                   (write-char #\Space stream)))
-             (emit (item depth)
+(defun cider-print-options (options pretty)
+  ;; Bencode has no boolean type. Decode only the options this printer
+  ;; understands, then use the same validation as the Clojure entry points.
+  (unless (or (null options) (hash-table-p options))
+    (error "Expected a CIDER print options map."))
+  (let ((args nil))
+    (when options
+      (dolist (name (if pretty '("right-margin" "width" "length" "level" "js" "realize" "full")
+                        '("length" "level")))
+        (multiple-value-bind (value found) (gethash name options)
+          (when found
+            (when (member name '("js" "realize" "full") :test #'equal)
+              (setf value (cond ((query-flag value) t)
+                                ((member value '(nil "nil" "false" "0" 0) :test #'equal) :false)
+                                (t (error "Expected a boolean for ~A." name)))))
+            (push (miriclj::keyword-value name) args)
+            (push value args)))))
+    (miriclj::pprint-options (nreverse args) nil)))
+
+;; A logical block normally buffers the entire value. On nREPL we can
+;; decide a fill break after one element, and a linear break as soon as the
+;; map overflows. Keep only the undecided part of the current line. Replay
+;; characters and measured JS fragments, never the objects being printed.
+(defun cider-layout (stream)
+  ;; Each block remembers its indent and whether the whole block or just
+  ;; the preceding element contains a newline.
+  (let ((blocks nil) (pending nil) (depth 0) (width 0) (linear nil))
+    (labels ((broken ()
+               (when blocks (setf (second (car blocks)) t (third (car blocks)) t)))
+             (newline ()
+               (terpri stream)
+               (loop repeat (caar blocks) do (write-char #\Space stream))
+               (setf (second (car blocks)) t (third (car blocks)) nil))
+             (flush-line (wrap)
+               (let ((events (cdr (nreverse pending))))
+                 (setq pending nil depth 0 width 0)
+                 (if wrap (newline) (write-char #\Space stream))
+                 ;; When the whole section fits, all of its nested breaks
+                 ;; fit too. Avoid measuring a wide map once per entry.
+                 (dolist (event events)
+                   (emit (if (and (not wrap) (member event '(:linear :fill))) #\Space event)))))
+             (emit (event)
                (cond
-                 ((not (or (miriclj::collection-p item) (miriclj::record-value-p item)))
-                  (miriclj::write-clj-value item stream readably))
-                 ((and level (>= depth level)) (write-char #\# stream))
-                 ((>= depth 128) (error "CIDER print nesting limit exceeded."))
+                 (pending
+                  (cond
+                    ((and (zerop depth) (or (eq event :close) (and (not linear) (eq event :fill))))
+                     (flush-line nil)
+                     (emit event))
+                    (t
+                     (push event pending)
+                     (case event
+                       (:open (incf depth))
+                       (:close (decf depth))
+                       (t (incf width (if (consp event) (car event) 1))))
+                     ;; Either a separator or the closing delimiter follows.
+                     (cond ((or (eql event #\Newline)
+                                (> (+ (output-column stream) width 1) *print-right-margin*))
+                            (flush-line t))
+                           ((and (output-remaining stream) (> width (output-remaining stream)))
+                            (flush-line nil))))))
+                 ((eq event :open) (push (list (output-column stream) nil nil) blocks))
+                 ((eq event :close) (when (second (pop blocks)) (broken)))
+                 ((member event '(:linear :fill))
+                  (setq linear (eq event :linear))
+                  (cond ((if linear (second (car blocks)) (third (car blocks))) (newline))
+                        ((eql 0 (output-remaining stream)) (write-char #\Space stream))
+                        (t (setq pending (list :break) width 1))))
+                 ((consp event)
+                  (let ((text (funcall (cdr event) (output-column stream))))
+                    (when (find #\Newline text) (broken))
+                    (write-string text stream)))
                  (t
-                  (let* ((record (miriclj::record-value-p item))
-                         (kind (if record :map (miriclj::collection-kind item))))
-                    (when record (format stream "#~A" (miriclj::language-class-name (class-of item))))
-                    (write-string (case kind (:map "{") (:set "#{") (:vector "[") (t "(")) stream)
-                    (loop for cursor = (miriclj::seq-value item) then (miriclj::seq-next cursor)
-                          while cursor for index from 0 do
-                      (when (plusp index) (separate (1+ depth)))
-                      (when (and limit (>= index limit)) (write-string "..." stream) (return))
-                      (let ((child (miriclj::seq-first cursor)))
-                        (if (eq kind :map)
-                            (progn (emit (miriclj::value-get child 0) (1+ depth))
-                                   (separate (1+ depth))
-                                   (emit (miriclj::value-get child 1) (1+ depth)))
-                            (emit child (1+ depth)))))
-                    (write-char (case kind ((:map :set) #\}) (:vector #\]) (t #\))) stream))))))
-      (emit value 0))))
+                  (when (eql event #\Newline) (broken))
+                  (write-char event stream)))))
+      ;; Unbounded JS writes chunks while the surrounding logical block is
+      ;; still being measured. Give it the same flat column as PPRINT.
+      (let ((column (output-column stream)))
+        (lambda (event)
+          (if (eq event :column)
+              column
+              (progn
+                (case event
+                  ((:open :close))
+                  (#\Newline (setq column 0))
+                  (t (incf column (if (consp event) (car event) 1))))
+                (emit event))))))))
+
+(defun cider-print (request value stream pretty)
+  (let ((settings (cider-print-options (field request "nrepl.middleware.print/options") pretty)))
+    (if pretty
+        (let ((events (cider-layout stream)))
+          (miriclj::write-pprint value (make-instance 'layout-stream :events events) settings events))
+        (let ((depth 0))
+          (flet ((plain (event)
+                   (case event
+                     (:open (when (> (incf depth) 128) (error "CIDER print nesting limit exceeded.")))
+                     (:close (decf depth))
+                     (t (write-char #\Space stream)))))
+            (miriclj::write-clj-value value stream (miriclj::print-readably-p) nil 0
+                                     (list* nil :events #'plain settings)))))))
 
 (defun print-to-stream (request value stream)
   (let ((default (miriclj::read-var "nrepl.middleware.print/*print-fn*")))
