@@ -45,12 +45,11 @@
   #@(global.set $value-count (local.get $saved-count))
   #@(local.get $result))
 
-(defun $list-cursor-buffer ()
-  (runtime-function-definition '$list-cursor-buffer
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$list-cursor-buffer 'miricl-runtime:list-cursor-buffer))))
-
 (define-runtime-function $sequence-list-buffer (($cursor :nullable-object) ($count i32)) ((ref $vector))
-  #@(call $vector-data (call $list-cursor-buffer (local.get $cursor) (call $int (local.get $count)))))
+  (:locals ($buffer (ref $vector)))
+  #@(local.set $buffer (call $vector-allocate (local.get $count)))
+  #@(call $copy-list-segment (local.get $buffer) (local.get $cursor) (i32.const 0) (local.get $count) (i32.const 1))
+  #@(local.get $buffer))
 
 (define-runtime-function $make-string-native
     (($size :nullable-object) ($initial :nullable-object) ($nil-element i32)) (:nullable-object)
@@ -65,10 +64,10 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$concatenate-native-cl 'miricl-runtime:concatenate-sequence-values))))
 
 ;; DATA is a private result with room for COUNT elements at FIRST. Keep
-;; only the next cursor across service. A borrowed spine can change during
-;; the length pass or the copy, so neither its extent nor its cars are trusted.
+;; only the next cursor across service. Store either the live elements of
+;; a complete list or cursors for a bounded slice without reading its CARs.
 (define-runtime-function $copy-list-segment
-    (($data :object) ($cursor :nullable-object) ($first i32) ($count i32)) ()
+    (($data :object) ($cursor :nullable-object) ($first i32) ($count i32) ($cells i32)) ()
   (:locals ($strip i32) ($left i32) ($cell (ref $cons)) ($item :nullable-object))
   #@(block $done (loop $next
     (br_if $done (i32.eqz (local.get $count)))
@@ -79,7 +78,9 @@
         (then (call $list-type-error (call $checked-vector-value (local.get $cursor))
           (i32.const ,(runtime-symbol-id 'cons)))))
       (local.set $cell (ref.cast (ref $cons) (local.get $cursor)))
-      (local.set $item (call $checked-vector-value (struct.get $cons $car (local.get $cell))))
+      (local.set $item (if (result (ref null eq)) (local.get $cells)
+        (then (local.get $cell))
+        (else (call $checked-vector-value (struct.get $cons $car (local.get $cell))))))
       (if (ref.test (ref $vector) (local.get $data))
         (then (array.set $vector (ref.cast (ref $vector) (local.get $data))
           (local.get $first) (local.get $item)))
@@ -91,7 +92,7 @@
     (local.set $count (i32.sub (local.get $count) (local.get $strip)))
     (call $sequence-strip-complete (local.get $strip) (i32.const 1))
     (br $next)))
-  #@(if (i32.eqz (ref.is_null (local.get $cursor)))
+  #@(if (i32.eqz (i32.or (local.get $cells) (ref.is_null (local.get $cursor))))
     (then (call $list-type-error (call $checked-vector-value (local.get $cursor))
       (i32.const ,(runtime-symbol-id 'null))))))
 
@@ -110,7 +111,7 @@
     (else (ref.as_non_null (call $make-array-native (local.get $length) (call $upgraded-array-kind (local.get $element-type))
       (ref.null eq) (ref.null eq) (i32.const 0) (i32.const 0)
       (ref.null eq) (ref.null eq) (ref.null eq) (local.get $element-type))))))
-  #@(call $copy-list-segment (local.get $data) (local.get $items) (i32.const 0) (local.get $size))
+  #@(call $copy-list-segment (local.get $data) (local.get $items) (i32.const 0) (local.get $size) (i32.const 0))
   #@(call $clear-values)
   #@(local.get $data))
 
@@ -293,7 +294,7 @@
       ,(wat-fail-when #@(i32.gt_u (i32.add (local.get $start) (local.get $length))
         (call $proper-sequence-length (local.get $target))) :malformed-form)
       (call $copy-list-segment (ref.as_non_null (local.get $target)) (local.get $source)
-        (local.get $start) (local.get $length))
+        (local.get $start) (local.get $length) (i32.const 0))
       (return (call $symbol (i32.const ,(runtime-symbol-id t))))))
   #@(call $bool (call $try-array-copy-region (local.get $target) (local.get $source)
     (local.get $start) (i32.const 0) (local.get $length) (i32.const 1))))
@@ -624,7 +625,7 @@
 
 (define-runtime-section sequence-construction-runtime-wat ()
   #@(global $case-string-functions (mut (ref null eq)) (ref.null eq))
-  ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($list-cursor-buffer) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl)
+  ($proper-sequence-length) ($sequence-character-fold-function) ($sequence-character-scan-cl) ($sequence-character-scan) ($sequence-list-buffer) ($make-string-native) ($concatenate-native-cl)
   ($copy-list-segment) ($list-vector) ($convert-one-sequence) ($concatenate-native)
   ($copy-sequence-region-cl) ($sequence-strip-limit) ($sequence-strip-complete) ($unit-strip-limit) ($copy-array-strip)
   ($copy-array-strips) ($try-array-slice) ($try-array-copy-region) ($copy-packed-segment) ($copy-sequence-region)

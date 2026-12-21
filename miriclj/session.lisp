@@ -47,12 +47,15 @@
             (if locals (funcall function (map 'vector #'cdr locals))
                 (funcall function))))))))
 
+(defun clojure-frame-locals (frame)
+  (remove-if-not
+    (lambda (binding) (eq (symbol-package (car binding)) (find-package :miriclj.user)))
+    (miricl-debugger:frame-locals frame)))
+
 (defun clojure-frame-command (operation frame source)
   (let* ((site (miricl-debugger:frame-form frame))
          (*current-namespace* (second site))
-         (locals (remove-if-not
-                   (lambda (binding) (eq (symbol-package (car binding)) (find-package :miriclj.user)))
-                   (miricl-debugger:frame-locals frame))))
+         (locals (clojure-frame-locals frame)))
     (ecase operation
       (:describe
        (values (fourth site) (third site)

@@ -41,3 +41,69 @@
 
 ;; unknown
 (__prefix__ (make-unknown))
+
+;; sequential
+(let [older 1 selected (__prefix__ older) later 2] selected)
+
+;; patterns
+(fn named [[hd & more :as all] {:keys [user/id] v :value :as object :or {v 0}}]
+  [__prefix__])
+
+;; alternative
+(let [outer-scope 1]
+  (if-let [inner-scope outer-scope] inner-scope __prefix__))
+
+;; arities
+(defn multiple ([left] left) ([right & rs] __prefix__))
+
+;; mutually-recursive
+(letfn [(left [x] (right x)) (right [y] (__prefix__ y))]
+  (left 1))
+
+;; support
+(let [out 0]
+  (try (inc out) (catch :default problem __prefix__)))
+
+;; dynamic
+(binding [*out* nil]
+  (with-redefs [map inc]
+    (let [map 2 map 3] __prefix__)))
+
+;; var-only
+(with-redefs [map inc] __prefix__)
+
+;; anonymous
+(let [outer 1] #(+ __prefix__ %))
+
+;; shadowed-macro
+(let [let f] (let [unbound 1] __prefix__))
+
+;; shadowed-receiver
+(let [obj js/Math] (fn [obj] (__prefix__ obj)))
+
+;; alternative-receiver
+(let [obj js/Math] (if-let [obj false] obj (__prefix__ obj)))
+
+;; restart
+(let [amount 1]
+  (restart-case (charge amount) (:retry [price] __prefix__) (:skip [other] other)))
+
+;; incomplete
+(let [x 1] (__prefix__ x)
+
+;; comprehension
+(for [row rows :let [total (sum row)] :when (pos? total) col row] __prefix__)
+
+;; effects
+(let [local (def completion-side-effect true)
+      extra #unrecognized (throw (ex-info "no" {}))]
+  __prefix__)
+
+;; absent
+(resolve 'completion-side-effect)
+
+;; quoted
+(let [hidden 1] '(__prefix__))
+
+;; version
+(clojure-version)

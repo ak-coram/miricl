@@ -18,6 +18,10 @@ export async function ciderQueries(port) {
       return result;
     };
     const ns = 'cider.invoice';
+    const {versions} = await run('describe');
+    const version = (await peer.request({op: 'eval', session, code: code.version})).find(r => r.value);
+    assert.equal(versions.clojure['version-string'], JSON.parse(version.value));
+    assert.ok(!versions.java);
     await query('info', {sym: 'missing', ns: 'no.such.ns'}, 'no-info');
     await query('eldoc', {sym: 'missing'}, 'no-eldoc');
     const special = await query('eldoc', {sym:'if'});
@@ -52,6 +56,30 @@ export async function ciderQueries(port) {
     assert.deepEqual(await complete('.toUpper', code.text), ['.toUpperCase']);
     assert.deepEqual(await complete('.cle', code.constructor), ['.clear']);
     assert.deepEqual(await complete('.ma', code.unknown), []);
+    assert.deepEqual(await complete('.ma', code['shadowed-receiver']), []);
+    assert.deepEqual(await complete('.ma', code['alternative-receiver']), ['.max']);
+    const locals = async (name, prefix = '') => {
+      const {completions} = await query('complete', {prefix, context: code[name]});
+      return completions.filter(c => c.type === 'local').map(c => c.candidate);
+    };
+    for (const [name, expected] of [
+      ['sequential', ['older']], ['patterns', ['named', 'hd', 'more', 'all', 'id', 'v', 'object']],
+      ['alternative', ['outer-scope']], ['arities', ['right', 'rs']],
+      ['mutually-recursive', ['left', 'right', 'y']], ['support', ['out', 'problem']],
+      ['dynamic', ['map']], ['comprehension', ['row', 'total', 'col']],
+      ['anonymous', ['outer']], ['shadowed-macro', ['let']], ['restart', ['amount', 'price']],
+      ['effects', ['local', 'extra']], ['quoted', []]
+    ]) assert.deepEqual(await locals(name), expected.sort(), name);
+    assert.deepEqual(await locals('patterns', 'mo'), ['more']);
+    const shadowed = await query('complete', {prefix: 'map', context: code.dynamic});
+    assert.deepEqual(shadowed.completions.filter(c => c.candidate === 'map').map(c => c.type), ['local']);
+    await query('info', {sym: 'map', context: code.dynamic}, 'no-info');
+    await query('eldoc', {sym: 'map', context: code.dynamic}, 'no-eldoc');
+    assert.equal((await query('info', {sym: 'map', context: code['var-only']})).ns, 'clojure.core');
+    assert.ok((await complete('map', code.incomplete)).includes('map'));
+    const plainLocals = await run('completions', {prefix: 'old', options: {context: code.sequential}});
+    assert.ok(plainLocals.completions.some(c => c.candidate === 'older' && c.type === 'local'));
+    assert.ok((await peer.request({op: 'eval', session, code: code.absent})).some(r => r.value === 'nil'));
     assert.equal((await query('info', {sym: 'js/Math.PI'}))['js-kind'], 'number');
     assert.equal((await query('eldoc', {sym: '.max', context: code.method})).type, 'function');
     const {info: member} = await run('lookup', {sym: '.-pathname', context: code.property});
@@ -72,6 +100,9 @@ export async function ciderQueries(port) {
     assert.ok((await query('ns-list-vars-by-name', {name:'charge'}))['var-list'].includes(ns + '/charge'));
     const matches = await query('apropos', {query:'TOTAL', 'docs?':'t', 'search-ns':ns});
     assert.deepEqual(matches['apropos-matches'].map(m => m.name), [ns + '/charge']);
+    const scoped = await query('apropos', {query: '.*', exactly: [ns]});
+    assert.ok(scoped['apropos-matches'].some(m => m.name === ns + '/charge'));
+    assert.ok(scoped['apropos-matches'].every(m => m.name.startsWith(ns + '/')));
     await query('apropos', {query:'['}, 'apropos-regexp-error');
     assert.equal((await query('resolve-alias', {alias:'inv'})).candidates[0].ns, ns);
     assert.deepEqual((await query('resolve-alias', {alias:'pending'})).candidates,

@@ -331,7 +331,7 @@ try {
       {eof: true})).output, 'T\n', `Peer interrupt inside ${operation}`);
   }
   for (const operation of ['wide-product', 'bit-and', 'read-line', 'float-sum', 'code-sum', 'row-copy',
-                            'reference-loop', 'count-predicate']) {
+                            'reference-loop', 'count-predicate', 'reduce-list']) {
     assert.equal((await vm.evaluateAsync(`(cl-user::check-runtime-kernel-checkpoints :${operation})`,
       {eof: true})).output, 'T\n', `Peer progress inside ${operation}`);
   }

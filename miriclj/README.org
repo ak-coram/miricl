@@ -162,11 +162,12 @@ Open [[http://127.0.0.1:8000/index.html?dev][your app in development mode]]. Whe
 your nREPL client to =127.0.0.1:7888=. Evaluate =(user/greet "Ada")= in
 the editor or terminal to change the heading without a reload.
 Open [[http://127.0.0.1:8000/index.html][the same page without ?dev]] to run without the REPL connection.
-For CIDER, load [[file:miriclj-cider.el][miriclj-cider.el]] and run =M-x miriclj-cider-connect=.
-Run =M-x miriclj-cider-follow= in that REPL to open a fresh session
-automatically after each page reload. Disconnect manually to stop
-following that REPL. =M-x miriclj-cider-cancel-reconnect= stops all
-miriclj retries. See [[file:../editor.org][editor setup]] for standalone use.
+For CIDER, run =M-x cider-connect-clj= and enter =127.0.0.1= and =7888=.
+For automatic reconnection after each page reload, optionally load
+[[file:miriclj-cider.el][miriclj-cider.el]] and run =M-x miriclj-cider-follow= in that REPL.
+Disconnect manually to stop following that REPL.
+=M-x miriclj-cider-cancel-reconnect= stops all miriclj retries.
+See [[file:../editor.org][editor setup]] for standalone use.
 
 * Package a Clojure library
 
@@ -382,6 +383,12 @@ Definitions keep source locations by default, including in compiled
 libraries and saved images. Inspect a Var with
 =(select-keys (meta #'unit-price) [:file :line :column :arglists :doc])=.
 Redefining it updates the location. Older closures keep their own sites.
+
+In [[file:../editor.org::*Debug Clojure from CIDER][CIDER]], evaluate a definition with =C-u C-M-x= and call it in
+the connected REPL to step through expressions and inspect live locals.
+Use =#break= before an expression to stop there, or =#dbg= before a
+form to instrument its expressions. Re-evaluate the unmarked definition
+with =C-M-x= to remove instrumentation.
 
 In the Clojure worksheet, annotate a function name with =^:miriclj/debug=
 and re-evaluate its definition to inspect it if an error reaches the

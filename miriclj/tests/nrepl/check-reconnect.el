@@ -11,7 +11,7 @@
         (list (lambda (response)
                 (when (nrepl-dict-get response "out-subscribe")
                   (push (current-buffer) subscribed)))))
-       (repl (miriclj-cider-connect port)))
+       (repl (cider-connect-clj (list :host "127.0.0.1" :port port :project-dir default-directory))))
   (unwind-protect
       (progn
         (with-current-buffer repl
@@ -33,6 +33,8 @@
             (cl-assert (memq repl subscribed))
             (with-current-buffer repl
               (cl-assert nrepl-session)
+              (cl-assert (cider-runtime-clojure-p))
+              (cl-assert (cider-nrepl-op-supported-p "cider/init-debugger"))
               (cl-assert (equal default-directory (process-get old 'miriclj-project)))
               (cl-assert (equal "42" (nrepl-dict-get
                                       (nrepl-sync-request '("op" "eval" "code" "(+ 19 23)") repl)

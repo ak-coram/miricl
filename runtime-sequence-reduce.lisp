@@ -128,58 +128,129 @@
     (br_if $next (local.get $count)))
   #@(local.get $sum))
 
-;; In a general vector inspect the live values in traversal order. The
-;; first non-immediate belongs to ordinary arithmetic, including mixed
-;; floating-point contagion and a signaling value in a later position.
+;; The ordinary vector walk and checked cursor walks use the same exact
+;; recurrence. Emit the domain test only for callers with a key bound.
+(define-runtime-section integer-prefix-item-wat (bounded)
+  #@(br_if $finish (i32.eqz (ref.test (ref i31) (local.get $value))))
+  #@(local.set $n (i31.get_s (ref.cast (ref i31) (local.get $value))))
+  (if bounded #@(br_if $finish (i32.gt_u (local.get $n) (local.get $maximum))) "")
+  #@(local.set $sum (i64.add (select (i64.sub (i64.const 0) (local.get $sum)) (local.get $sum)
+    (local.get $alternate)) (i64.extend_i32_s (local.get $n))))
+  #@(local.set $done (i32.add (local.get $done) (i32.const 1))))
+
+;; Keep the general vector loop independent of list traversal. This loop
+;; also implements the compiler's contiguous reference array reduction.
 (define-runtime-function $vector-integer-prefix
     (($data (ref $vector)) ($start i32) ($count i32) ($reverse i32) ($alternate i32)) (i64 i32)
-  (:locals ($value :nullable-object) ($step i32) ($done i32) ($sum i64))
+  (:locals ($value :nullable-object) ($n i32) ($step i32) ($done i32) ($sum i64))
   #@(local.set $step (select (i32.const -1) (i32.const 1) (local.get $reverse)))
   #@(if (local.get $reverse)
     (then (local.set $start (i32.sub (i32.add (local.get $start) (local.get $count)) (i32.const 1)))))
   #@(block $finish (loop $next
     (local.set $value (array.get $vector (local.get $data) (local.get $start)))
-    (br_if $finish (i32.eqz (ref.test (ref i31) (local.get $value))))
-    (local.set $sum (i64.add (select (i64.sub (i64.const 0) (local.get $sum)) (local.get $sum)
-      (local.get $alternate)) (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $value))))))
-    (local.set $done (i32.add (local.get $done) (i32.const 1)))
+    ,(integer-prefix-item-wat nil)
     (local.set $start (i32.add (local.get $start) (local.get $step)))
     (br_if $next (i32.ne (local.get $done) (local.get $count)))))
   #@(local.get $sum) #@(local.get $done))
 
+;; DATA is a forward cursor, a private buffer of reverse cursors, or a
+;; general vector with a restricted key. Commit the next cursor only
+;; after the representation and key domain both match.
+(define-runtime-function $checked-integer-prefix
+    (($data :nullable-object) ($start i32) ($count i32) ($reverse i32) ($alternate i32)
+     ($list i32) ($maximum i32)) (i64 i32 :nullable-object)
+  (:locals ($value :nullable-object) ($cell (ref $cons)) ($n i32)
+           ($vector (ref $vector)) ($step i32) ($done i32) ($sum i64))
+  #@(block $finish
+    (if (i32.and (local.get $list) (i32.eqz (local.get $reverse)))
+      (then (loop $next
+        (br_if $finish (i32.eqz (ref.test (ref $cons) (local.get $data))))
+        (local.set $cell (ref.cast (ref $cons) (local.get $data)))
+        (local.set $value (struct.get $cons $car (local.get $cell)))
+        ,(integer-prefix-item-wat t)
+        (local.set $data (struct.get $cons $cdr (local.get $cell)))
+        (br_if $next (i32.ne (local.get $done) (local.get $count)))))
+      (else
+        (local.set $vector (ref.cast (ref $vector) (local.get $data)))
+        (local.set $step (select (i32.const -1) (i32.const 1) (local.get $reverse)))
+        (if (local.get $reverse)
+          (then (local.set $start (i32.sub (i32.add (local.get $start) (local.get $count)) (i32.const 1)))))
+        (loop $next
+          (local.set $value (array.get $vector (local.get $vector) (local.get $start)))
+          (if (local.get $list)
+            (then
+              (br_if $finish (i32.eqz (ref.test (ref $cons) (local.get $value))))
+              (local.set $value (struct.get $cons $car (ref.cast (ref $cons) (local.get $value))))))
+          ,(integer-prefix-item-wat t)
+          (local.set $start (i32.add (local.get $start) (local.get $step)))
+          (br_if $next (i32.ne (local.get $done) (local.get $count)))))))
+  #@(local.get $sum) #@(local.get $done) #@(local.get $data))
+
 ;; Maintain logical progress in reduction order. Only storage reached
-;; after this grant can be consumed before it is charged. The complete
-;; array has fewer than 2^29 elements, so every partial sum of its
-;; at-most-32-bit integer elements fits in i64. Keep the seed separate.
+;; after this grant can be consumed before it is charged. Arrays have
+;; fewer than 2^29 elements of at most 32 bits and bounded lists have
+;; fewer than 2^31 immediate integers. Each partial sum fits in i64.
+;; Keep the seed separate.
 (define-runtime-function $reduce-sum-strips
     (($sequence :nullable-object) ($first i32) ($stop i32) ($reverse i32)
-     ($alternate i32) ($peel i32) ($max-unsigned-width i32)) (i64 i32)
-  (:locals ($data :nullable-object) ($kind i32) ($start i32) ($scale i32)
+     ($alternate i32) ($peel i32) ($max-unsigned-width i32) ($list i32)) (i64 i32 :nullable-object)
+  (:locals ($data :nullable-object) ($kind i32) ($start i32) ($scale i32) ($maximum i32)
            ($strip i32) ($done i32) ($sum i64) ($partial i64) ($consumed i32))
+  ;; For an unsigned-only key also exclude negative immediate values
+  ;; when its allowed width is 32. An unrestricted key accepts all i31s.
+  #@(local.set $maximum (if (result i32) (i32.gt_s (local.get $max-unsigned-width) (i32.const 0))
+    (then (i32.and (i32.const 2147483647)
+      (i32.shr_u (i32.const -1) (i32.sub (i32.const 32) (local.get $max-unsigned-width)))))
+    (else (i32.const -1))))
+  ;; A complete, unobservable integer fold can run in physical list order.
+  ;; Reversing the alternating recurrence flips its sign for even lengths.
+  ;; A miss commits nothing. Visit the live cells right to left in that case.
+  #@(if (i32.and (local.get $list) (local.get $reverse))
+    (then
+      (if (i32.eq (local.get $stop) (call $sequence-strip-limit (local.get $stop) (i32.const 1)))
+        (then
+          (call $checked-integer-prefix (local.get $sequence) (i32.const 0) (local.get $stop)
+            (i32.const 0) (local.get $alternate) (i32.const 1) (local.get $maximum))
+          (drop) (local.set $consumed) (local.set $partial)
+          (if (i32.eq (local.get $consumed) (local.get $stop))
+            (then
+              (call $sequence-strip-complete (local.get $consumed) (i32.const 1))
+              (return (select (i64.sub (i64.const 0) (local.get $partial)) (local.get $partial)
+                (i32.and (local.get $alternate) (i32.eqz (i32.and (local.get $stop) (i32.const 1)))))
+                (local.get $stop) (local.get $sequence))))))
+      (local.set $sequence (call $sequence-list-buffer (local.get $sequence) (local.get $stop)))))
   #@(block $finish (loop $next
     ;; In an unseeded forward difference the first value has the
     ;; opposite sign. Give that value its own one-element grant.
     (local.set $strip (call $sequence-strip-limit
       (select (i32.const 1) (i32.sub (local.get $stop) (local.get $first)) (local.get $peel)) (i32.const 1)))
     (br_if $finish (i32.eqz (local.get $strip)))
-    (call $array-region (local.get $sequence)
-      (select (i32.sub (local.get $stop) (local.get $strip)) (local.get $first) (local.get $reverse))
-      (local.get $strip) (i32.const 1))
-    (local.set $kind) (local.set $start) (local.set $data)
-    (br_if $finish (ref.is_null (local.get $data)))
-    ;; Recheck the logical width on each grant. An unsigned comparison
-    ;; also rejects every signed kind, including the signed one-bit type.
-    (if (i32.gt_s (local.get $max-unsigned-width) (i32.const 0))
-      (then
-        (br_if $finish (i32.eqz (local.get $kind)))
-        (br_if $finish (i32.gt_u (array.get $digits (global.get $array-widths)
-          (local.get $kind)) (local.get $max-unsigned-width)))))
+    (local.set $start (select (i32.sub (local.get $stop) (local.get $strip))
+                             (local.get $first) (local.get $reverse)))
+    (if (local.get $list)
+      (then (local.set $data (local.get $sequence)))
+      (else
+        (call $array-region (local.get $sequence) (local.get $start) (local.get $strip) (i32.const 1))
+        (local.set $kind) (local.set $start) (local.set $data)
+        (br_if $finish (ref.is_null (local.get $data)))))
     (if (i32.eqz (local.get $kind))
       (then
-        (call $vector-integer-prefix (ref.cast (ref $vector) (local.get $data))
-          (local.get $start) (local.get $strip) (local.get $reverse) (local.get $alternate))
+        (if (result i64 i32) (i32.or (local.get $list) (i32.gt_s (local.get $max-unsigned-width) (i32.const 0)))
+          (then
+            (call $checked-integer-prefix (local.get $data) (local.get $start) (local.get $strip)
+              (local.get $reverse) (local.get $alternate) (local.get $list) (local.get $maximum))
+            (local.set $data)
+            (if (local.get $list) (then (local.set $sequence (local.get $data)))))
+          (else
+            (call $vector-integer-prefix (ref.cast (ref $vector) (local.get $data))
+              (local.get $start) (local.get $strip) (local.get $reverse) (local.get $alternate))))
         (local.set $consumed) (local.set $partial))
       (else
+        ;; Recheck the logical width on each grant. An unsigned comparison
+        ;; also rejects every signed kind, including the signed one-bit type.
+        (if (i32.gt_s (local.get $max-unsigned-width) (i32.const 0))
+          (then (br_if $finish (i32.gt_u (array.get $digits (global.get $array-widths)
+            (local.get $kind)) (local.get $max-unsigned-width)))))
         (br_if $finish (i32.eqz (call $array-numeric-request-p (local.get $kind) (i32.const 4))))
         (local.set $scale (call $array-kind-scale (local.get $kind)))
         (br_if $finish (i32.gt_u (local.get $scale) (i32.const 5)))
@@ -201,7 +272,7 @@
       (then (local.set $stop (i32.sub (local.get $stop) (local.get $strip))))
       (else (local.set $first (i32.add (local.get $first) (local.get $strip)))))
     (br_if $next (i32.ne (local.get $first) (local.get $stop)))))
-  #@(local.get $sum) #@(local.get $done))
+  #@(local.get $sum) #@(local.get $done) #@(local.get $sequence))
 
 (define-runtime-function $reduce-apply (($args :nullable-object)) (:nullable-object)
   (:locals ($function :nullable-object) ($sequence :nullable-object) ($key :nullable-object)
@@ -210,7 +281,7 @@
            ($result :nullable-object) ($sum i64) ($done i32) ($delta i32)
            ($minus i32) ($alternate i32) ($peel i32) ($gain i32) ($max-unsigned-width i32)
            ($seen i32) ($id i32) ($unknown i32) ($offender :nullable-object) ($allow i32) ($reverse i32)
-           ($length i32) ($first i32) ($stop i32))
+           ($length i32) ($first i32) ($stop i32) ($list i32))
   (wat-arity 2 2147483647)
   #@(local.set $function (call $car (local.get $args)))
   #@(local.set $sequence (call $car (call $cdr (local.get $args))))
@@ -244,10 +315,22 @@
     (then (call $bounded-index (local.get $start) (local.get $stop))) (else (i32.const 0))))
   #@(local.set $function (call $callable (local.get $function)))
   #@(if (i32.eqz (ref.is_null (local.get $key))) (then (local.set $key (call $callable (local.get $key)))))
+  ;; Normalize a nonempty list slice once for both the arithmetic prefix
+  ;; and ordinary callbacks. Never replay a visited link after service.
+  #@(local.set $list (ref.test (ref $cons) (local.get $sequence)))
+  #@(if (i32.and (local.get $list) (i32.lt_u (local.get $first) (local.get $stop)))
+    (then
+      (if (local.get $first)
+        (then
+          (call $list-advance (local.get $sequence) (local.get $first) (i32.const 0))
+          (drop) (local.set $sequence)
+          (if (i32.eqz (call $checked-consp (local.get $sequence)))
+            (then (call $list-type-error (local.get $sequence) (i32.const ,(runtime-symbol-id 'cons)))))
+          (local.set $stop (i32.sub (local.get $stop) (local.get $first)))
+          (local.set $first (i32.const 0))))))
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
     (br_if $ordinary (i32.eq (local.get $first) (local.get $stop)))
-    (br_if $ordinary (i32.or (ref.is_null (local.get $sequence)) (ref.test (ref $cons) (local.get $sequence))))
     (local.set $minus (ref.eq (local.get $function)
       (array.get $objects (global.get $canonical-builtin-functions) (i32.const ,(* 2 (runtime-symbol-id '-))))))
     (br_if $ordinary (i32.eqz (i32.or (local.get $minus) (ref.eq (local.get $function)
@@ -265,8 +348,8 @@
     (local.set $peel (i32.and (local.get $minus)
       (i32.eqz (i32.or (local.get $reverse) (i32.and (local.get $seen) (i32.const 8))))))
     (call $reduce-sum-strips (local.get $sequence) (local.get $first) (local.get $stop)
-      (local.get $reverse) (local.get $alternate) (local.get $peel) (local.get $max-unsigned-width))
-    (local.set $done) (local.set $sum)
+      (local.get $reverse) (local.get $alternate) (local.get $peel) (local.get $max-unsigned-width) (local.get $list))
+    (local.set $sequence) (local.set $done) (local.set $sum)
     (br_if $ordinary (i32.eqz (local.get $done)))
     ;; Key increments cancel in alternating pairs. A peeled first
     ;; value contributes once with the opposite sign.
@@ -291,17 +374,22 @@
     ;; After a change of state continue at the first unconsumed element.
     (local.set $initial (local.get $result))
     (local.set $seen (i32.or (local.get $seen) (i32.const 8)))
-    (if (local.get $reverse)
+    (if (i32.or (local.get $reverse) (local.get $list))
       (then (local.set $stop (i32.sub (local.get $stop) (local.get $done))))
       (else (local.set $first (i32.add (local.get $first) (local.get $done))))))
+  ;; An arithmetic miss after buffering already carries the cursor vector.
+  #@(if (i32.and (local.get $reverse) (i32.and (ref.test (ref $cons) (local.get $sequence))
+          (i32.ne (local.get $first) (local.get $stop))))
+    (then (local.set $sequence (call $sequence-list-buffer (local.get $sequence) (local.get $stop)))))
   #@(local.set $result (call $reduce-sequence-cl (local.get $function) (local.get $sequence) (local.get $key)
     (array.new_fixed $vector 5 (call $int (local.get $first)) (call $int (local.get $stop))
       (local.get $initial)
-      (call $int (i32.or (local.get $reverse)
-        (i32.shr_u (i32.and (local.get $seen) (i32.const 8)) (i32.const 2)))) (ref.null eq))))
+      (call $int (i32.or (i32.shl (local.get $list) (i32.const 2))
+        (i32.or (local.get $reverse)
+          (i32.shr_u (i32.and (local.get $seen) (i32.const 8)) (i32.const 2))))) (ref.null eq))))
   #@(call $clear-values)
   #@(local.get $result))
 
 (define-runtime-section sequence-reduce-runtime-wat ()
   ($reduce-sequence-cl) ($reduce-integer-key) ($packed-block-sum) ($packed-integer-sum)
-  ($vector-integer-prefix) ($reduce-sum-strips) ($reduce-apply))
+  ($vector-integer-prefix) ($checked-integer-prefix) ($reduce-sum-strips) ($reduce-apply))

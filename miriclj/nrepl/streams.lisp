@@ -153,7 +153,9 @@
       (push (cons (dynamic-var "*ns*") (gethash namespace miriclj::*namespaces*)) local))
     (unwind-protect
          (prog1 (miriclj::call-with-var-bindings (append local bindings) function)
-           (unless (request-cancelled request) (setf (session-bindings session) bindings)))
+           ;; A nested query must not commit a stale copy over a paused job.
+           (when (and (eq request (session-current session)) (not (request-cancelled request)))
+             (setf (session-bindings session) bindings)))
       ;; Finish and detach together. A future writing between these two
       ;; steps would otherwise lose its last partial line.
       (miricl-threads:without-interrupts

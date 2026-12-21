@@ -12,6 +12,7 @@ const [image = 'build/miriclj/miriclj-image.wasm', library = 'miriclj-nrepl.wasm
 const payload = await readFile(library);
 const fixture = await readFile(new URL('library.lisp', import.meta.url));
 const inspector = await readForms('cider-inspect.clj');
+const debug = await readForms('cider-debug.clj');
 const file = '/miriclj-nrepl.wasm';
 const call = '(miriclj/load-library "/miriclj-nrepl.wasm")';
 const query = '(nrepl.version/version :version-string)';
@@ -43,6 +44,14 @@ async function exerciseSave(guest, run) {
     assert.ok(push.some(r => r.value?.includes('JS undefined')));
     const read = peer.send({op: 'eval', session, code: '(def shared-answer 42) (read-line)'});
     await peer.expect(read, reply => reply.status?.includes('need-input'));
+    const stopped = (await peer.request({op: 'clone'}))[0]['new-session'];
+    const channel = peer.send({op: 'cider/init-debugger', session: stopped});
+    // Keep an instrumented definition alive across the save. It must not
+    // retain the stopped request, the old peer or its debugger channel.
+    const definition = await peer.request({op: 'eval', session: stopped, code: debug.instrument});
+    assert.ok(definition.some(r => r.value === "#'user/double-charge"));
+    peer.send({op: 'eval', session: stopped, code: debug.js});
+    await peer.expect(channel, reply => reply.status?.includes('need-debug-input'));
     assert.throws(() => guest.saveImage(), /socket|thread/iu);
     await run(stop);
     await waitFor(() => peer.closed, 'blocked nREPL client shutdown');
@@ -64,6 +73,8 @@ async function exerciseRestore(guest, session) {
     assert.ok(missing.some(reply => reply.status?.includes('unknown-session')));
     const fresh = await peer.request({op: 'eval', code: 'shared-answer'});
     assert.ok(fresh.some(reply => reply.value === '42'));
+    const call = await peer.request({op: 'eval', code: debug.plain});
+    assert.ok(call.some(reply => reply.value === '43'));
     await run(stop);
   } finally {peer?.close(); sockets.close();}
 }

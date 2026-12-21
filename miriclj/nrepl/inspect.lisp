@@ -157,6 +157,9 @@
 (defun inspection-operation (request)
   (let* ((op (subseq (field request "op") (length "cider/inspect-")))
          (previous (session-inspector (request-session request))))
+    (when (equal op "clear")
+      (setf (session-inspector (request-session request)) nil)
+      (return-from inspection-operation nil))
     (when (equal op "last-exception")
       (return-from inspection-operation (inspect-result request (inspection-exception request))))
     (unless previous (error "No inspected value in this session."))
@@ -217,11 +220,11 @@
       (render-inspection request view))))
 
 (defun queue-inspection (request)
-  (queue-job request (lambda (job) (with-session job (lambda () (inspection-operation job))))))
+  (queue-job request (lambda (job) (with-session job (lambda () (inspection-operation job)))) t))
 
 (dolist (action '("push" "pop" "next-sibling" "previous-sibling" "refresh" "next-page" "prev-page"
                   "toggle-view-mode" "display-analytics" "print-current-value" "tap-current-value"
-                  "tap-indexed" "def-current-value" "last-exception"))
+                  "tap-indexed" "def-current-value" "last-exception" "clear"))
   (register (concatenate 'string "cider/inspect-" action) 'queue-inspection
             (concatenate 'string "Session inspector: " action ".")
             (dict "session" "Retained inspector session.") (dict)

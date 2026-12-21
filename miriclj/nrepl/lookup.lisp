@@ -48,8 +48,8 @@
 
 (defun lookup-info (ns name &optional context)
   (unless (gethash ns miriclj::*namespaces*) (error "No such namespace: ~A" ns))
-  (multiple-value-bind (info interop) (interop-info name ns context)
-    (when interop (return-from lookup-info info)))
+  (multiple-value-bind (info handled) (context-info name ns context)
+    (when handled (return-from lookup-info info)))
   (when (miriclj::special-form-name-p name)
     (let ((entry (assoc name *special-forms* :test #'equal)))
       (return-from lookup-info
@@ -166,11 +166,24 @@
             (offer name))))
     results))
 
+(defun add-local-candidates (locals head tail results)
+  (let ((matches (dict)))
+    (loop for (name . target) in locals
+          when (and (not (eq target :dynamic)) (matches-name name tail))
+            do (setf (gethash (concatenate 'string head name) matches) t))
+    (when (plusp (hash-table-count matches))
+      ;; A local hides referred and global Vars with the same spelling.
+      (setf results (delete-if (lambda (item) (gethash (gethash "candidate" item) matches)) results))
+      (loop for name being the hash-keys of matches
+            do (push (dict "candidate" name "type" "local") results)))
+    results))
+
 (defun var-candidates (prefix ns extras &optional context)
   (when (starts-with prefix ":") (return-from var-candidates (keyword-candidates prefix ns)))
-  (multiple-value-bind (results interop) (interop-candidates prefix ns context extras)
-    (when interop (return-from var-candidates results)))
-  (let* ((literal (or (find-if (lambda (s) (starts-with prefix s)) '("@@#'" "@#'" "#'" "'" "@")) ""))
+  (let* ((locals (multiple-value-bind (results interop scope) (interop-candidates prefix ns context extras)
+                   (when interop (return-from var-candidates results))
+                   scope))
+         (literal (or (find-if (lambda (s) (starts-with prefix s)) '("@@#'" "@#'" "#'" "'" "@")) ""))
          (body (subseq prefix (length literal)))
          (slash (miriclj::namespace-separator body))
          (qualifier (when slash (subseq body 0 slash)))
@@ -207,7 +220,9 @@
       (dolist (alias (local-aliases ns))
         (when (matches-name alias tail #\.)
           (push (dict "candidate" (concatenate 'string alias "/") "type" "namespace") results))))
-    results))
+    (if (and locals (not slash) (not (find #\' literal)))
+        (add-local-candidates locals head tail results)
+        results)))
 
 (defun completion-options (options extras)
   (let ((set (miriclj::make-data :set nil)))
@@ -243,7 +258,7 @@
                           #'string< :key (lambda (v) (gethash "candidate" v)))))))))
 
 (defun queue-query (request)
-  (queue-job request (lambda (job) (with-session job (lambda () (service-result job))))))
+  (queue-job request (lambda (job) (with-session job (lambda () (service-result job)))) t))
 
 (register "lookup" 'queue-query "Resolve a symbol and return its public metadata."
           (dict "sym" "Symbol name.")

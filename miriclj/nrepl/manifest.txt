@@ -13,5 +13,7 @@ trace.lisp
 state.lisp
 inspect.lisp
 stacktrace.lisp
+debugger.lisp
+instrument.lisp
 evaluation.lisp
 server.lisp

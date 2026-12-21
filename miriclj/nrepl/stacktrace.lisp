@@ -51,7 +51,7 @@
     nil))
 
 (defun queue-stacktrace (request)
-  (queue-job request #'analyze-stacktrace))
+  (queue-job request #'analyze-stacktrace t))
 
 (register "cider/analyze-last-stacktrace" 'queue-stacktrace
           "Show the last exception in the session with its Clojure call sites."

@@ -62,10 +62,13 @@ the listener enabled. From the repository root run
 MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests/nrepl/check-cider.el
 #+end_src
 
-The [[file:check-cider.el][client check]] loads a [[file:cider-stacktrace.clj][file that throws]], checks the namespace
-cache, symbol information, Eldoc, Apropos and the exception inspector,
-then activates the caller button in CIDER's stack trace and verifies
-the line visited. It leaves the fixture namespace in the application.
+The [[file:check-cider.el][client check]] uses =cider-connect-clj= with stock startup code
+and checks background output. It instruments a [[file:cider-debug-demo.clj][function]], verifies
+source positions and injects a value using a live local. It loads a
+[[file:cider-stacktrace.clj][file that throws]], checks the namespace cache, symbol information,
+Eldoc, Apropos and the exception inspector, then activates the caller
+button in CIDER's stack trace and verifies the line visited. It leaves
+the fixture namespaces in the application.
 
 To check automatic reconnection, start the [[file:../../README.org][browser example]] with
 =?dev=, then run the following command and reload the tab each time
@@ -75,6 +78,10 @@ output subscriptions, evaluation, cancellation and manual disconnect.
 #+begin_src sh
 MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests/nrepl/check-reconnect.el
 #+end_src
+
+Set =MIRICLJ_CIDER_EMACS= to your Emacs executable when running
+=just test-nrepl= to include the live client checks and automate the
+page reloads. The default tests require no Emacs packages.
 
 ** Guest boundaries
 

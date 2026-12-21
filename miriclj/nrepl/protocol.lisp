@@ -11,9 +11,10 @@
   (defstruct peer server socket reader writer closed
     (ready (miricl-threads:make-semaphore)) frames (bytes 0) jobs)
   (defstruct session id retained bindings out-limit closed current queue
-    inspector subscription cider-state diagnostic
+    inspector subscription cider-state diagnostic debugger prompt
     waiter input (index 0) (size 0) after-cr)
-  (defstruct request peer fields session size handler thread running cancelled interrupt)
+  (defstruct request peer fields session size handler query thread running cancelled interrupt)
+  (defstruct prompt key input (ready (miricl-threads:make-semaphore)))
   (setf *layout-installed* t))
 
 (defun register (op handler doc requires optional returns)
@@ -117,6 +118,13 @@
              (miricl-threads:without-interrupts
                (loop for key being the hash-keys of sessions collect key)))))
 
+(defun runtime-version ()
+  ;; Match clojure-version's default without calling a user-redefinable
+  ;; function or reading session bindings on the transport reader.
+  (let ((revision (lisp-implementation-version)))
+    (dict "major" 0 "minor" 0 "incremental" 0
+          "version-string" (format nil "0.0.0~@[-~A~]" revision))))
+
 (defun describe-server (request)
   (let ((ops (dict)) (middleware nil) (verbose (field request "verbose?")))
     (maphash (lambda (name handler)
@@ -125,7 +133,7 @@
              *handlers*)
     (respond request "status" '("done") "ops" ops "middleware" (sort middleware #'string<)
              "aux" (dict "current-ns" (session-name (request-session request)))
-             "versions" (dict "nrepl" (wire-value *version*)))))
+             "versions" (dict "nrepl" (wire-value *version*) "clojure" (runtime-version)))))
 
 (register "describe" 'describe-server "Describe the operations available in this image."
           (dict) (dict "verbose?" "Include argument and result documentation.")

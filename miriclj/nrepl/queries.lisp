@@ -52,7 +52,7 @@
     (when (gethash ns miriclj::*namespaces*)
       (dolist (name (query-strings job "symbols"))
         (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name)))
-              (module (or (interop-info name ns nil) (module-info ns name))))
+              (module (or (context-info name ns nil) (module-info ns name))))
           (cond ((miriclj::special-form-name-p name) (setf (gethash name results) "special-form"))
                 (module (setf (gethash name results) (gethash "type" module)))
                 (var (setf (gethash name results) (var-kind var (miriclj::var-metadata var))))))))
@@ -63,9 +63,13 @@
 
 (defun queried-namespaces (job)
   (let ((patterns (mapcar #'miriclj::compile-pattern (query-strings job "exclude-regexps")))
+        (exact (query-strings job "exactly"))
         (names (miricl-threads:without-interrupts
                  (loop for ns being the hash-keys of miriclj::*namespaces* collect ns))))
-    (sort (remove-if (lambda (name) (some (lambda (p) (matches-pattern p name)) patterns)) names)
+    (sort (remove-if (lambda (name)
+                       (or (and exact (not (member name exact :test #'equal)))
+                           (some (lambda (p) (matches-pattern p name)) patterns)))
+                     names)
           #'string<)))
 
 (defun query-namespace-vars (job ns metadata)
@@ -245,7 +249,8 @@
                         (dict "status" '("error" "macroexpand-error") "message" (princ-to-string c))))))))
 
 (defun queue-cider-query (request)
-  (queue-job request (lambda (job) (with-session job (lambda () (cider-query job))))))
+  (queue-job request (lambda (job) (with-session job (lambda () (cider-query job))))
+             (not (equal (field request "op") "cider/macroexpand"))))
 
 (register "cider/complete" 'queue-query "Complete names in a live namespace."
           (dict "prefix" "Prefix to complete.")
@@ -285,5 +290,6 @@
 (register "cider/apropos" 'queue-cider-query "Search loaded names or documentation."
           (dict "query" "Regular expression.")
           (dict "search-ns" "Namespace." "docs?" "Search documentation." "privates?" "Include private Vars."
-                "case-sensitive?" "Match case." "exclude-regexps" "Namespace filters.")
+                "case-sensitive?" "Match case." "exclude-regexps" "Namespace filters."
+                "exactly" "Only search these namespaces.")
           (dict "apropos-matches" "Matching Vars."))

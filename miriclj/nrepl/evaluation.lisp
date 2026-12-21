@@ -63,7 +63,7 @@
                (attempt
                  (lambda ()
                    (let ((value (if custom (miriclj::invoke-value-1 custom (miriclj::quoted-value form))
-                                    (funcall evaluate))))
+                                    (eval-debug-form form evaluate))))
                      (record-namespace-source form)
                      (miriclj::shift-repl-history value)
                      (flush-output)
@@ -72,14 +72,18 @@
                  #'failed)))
       (attempt
         (lambda ()
-          (miriclj:eval-source (field request (if load-p "file" "code"))
-            :file (or (miriclj::var-value (dynamic-var "*file*")) "<repl>")
-            :line (field request "line" 1) :column (field request "column" 1)
-            :read-cond (let ((mode (field request "read-cond" "allow")))
-                         (cond ((equal mode "allow") :allow) ((equal mode "preserve") :preserve)
-                               (t (miriclj::raise-clj :reader "Invalid read-cond value"))))
-            :consume #'consume)
-          (when seen (report-value request last load-p)))
+          (let* ((code (field request (if load-p "file" "code")))
+                 (*debug-run* (unless custom (start-debug-run request code)))
+                 (miriclj::*code-tag-hook* (when *debug-run* #'read-debug-tag)))
+            (catch (or *debug-run* '#:no-debugger)
+              (miriclj:eval-source code
+                :file (or (miriclj::var-value (dynamic-var "*file*")) "<repl>")
+                :line (field request "line" 1) :column (field request "column" 1)
+                :read-cond (let ((mode (field request "read-cond" "allow")))
+                             (cond ((equal mode "allow") :allow) ((equal mode "preserve") :preserve)
+                                   (t (miriclj::raise-clj :reader "Invalid read-cond value"))))
+                :consume #'consume)
+              (when seen (report-value request last load-p)))))
         #'failed))))
 
 (defun queue-evaluation (request)
@@ -99,6 +103,7 @@
           (dict "code" "Clojure source." "session" "Session to use.")
           (eval-options "id" "Request ID." "ns" "Temporary existing namespace."
                 "inspect" "Inspect the result in this session."
+                "enlighten" "Display expression values on the session's debugger channel."
                 "eval" "Qualified function of a Clojure form."
                 "file" "Source path." "file-name" "Source filename."
                 "line" "Initial line." "column" "Initial column." "read-cond" "allow or preserve.")

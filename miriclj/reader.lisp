@@ -8,6 +8,7 @@
 
 (defvar *argument-origins* nil)
 (defvar *reader-opener* nil)
+(defvar *code-tag-hook* nil)
 
 (defun form-range (form)
   "Describe the decoded, half-open range of a form returned by READ-FORM."
@@ -553,6 +554,11 @@
                  ;; Module discovery and editor context need syntax, never a
                  ;; user-supplied data reader or the value of its argument.
                  ((eq (source-reader-mode r) :syntax) (derived-form origin :literal nil))
+                 ;; A code instrumentation tag marks the positioned syntax.
+                 ;; It must not turn a call into quoted data or affect EDN.
+                 ((and *code-tag-hook* (eq (source-reader-mode r) :code)
+                       (funcall *code-tag-hook* r name body))
+                  body)
                  (t (let ((*diagnostic-form* tag))
                       (derived-form origin :literal (read-tagged-value r name (quoted-value body))))))))))))
 

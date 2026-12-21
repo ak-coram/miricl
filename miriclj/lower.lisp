@@ -34,6 +34,7 @@
 (defvar *evaluation-depth* 0)
 (defvar *debug-region* nil)
 (defvar *debug-requested* nil)
+(defvar *debug-expression-hook* nil)
 (defvar *native-disassembly* :namespace)
 (defvar *building-core-library* nil)
 (defvar *library-direct-links* nil)
@@ -1689,13 +1690,21 @@
                   (if operator (diagnostic-text operator 96) (form-kind expanded)))
           (or *diagnostic-name* "top level"))))
 
-(defun at-expression (form expanded environment emitter)
+(defun at-expression (form expanded environment emitter &optional restarts)
   (let* ((*diagnostic-form* (if (and (form-start expanded) (not (form-generated-p expanded))) expanded form))
          (description (when (or (eq *debug-region* t)
                                 (and (eq *debug-region* :step) (plusp miriclj.hir::*ordinary-debug-level*)))
                         (setf *debug-requested* t)
                         (debug-site-description *diagnostic-form* expanded))))
-    (miriclj.hir::at-origin description environment emitter *native-disassembly*)))
+    ;; An optional source debugger can emit a post-value observation here,
+    ;; before AT-ORIGIN restores the enclosing expression's lexical scope.
+    (miriclj.hir::at-origin description environment
+      (if (and description *debug-expression-hook*)
+          ;; A direct restart association is a value of this HIR function.
+          ;; Its emitter must stay in this function, outside helper thunks.
+          (lambda () (funcall *debug-expression-hook* form expanded environment emitter (and restarts t)))
+          emitter)
+      *native-disassembly*)))
 
 (defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
@@ -1753,7 +1762,8 @@
            (let ((collection (emit-data kind (exprs value environment))))
              (if (form-meta expanded) (named-hir 'with-value-meta collection (constant-hir (form-meta expanded)))
                  collection)))
-          (otherwise (compile-error-at expanded "Unsupported form ~S" kind)))))))
+          (otherwise (compile-error-at expanded "Unsupported form ~S" kind))))
+      restarts)))
 
 (defun form-payload (form expanded debug &optional local-names)
   (let ((*direct-linking* (direct-linking-option form)) (*binding-origins* nil)

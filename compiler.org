@@ -366,9 +366,10 @@ Direct native compilation from source can move a single-use anonymous
 callback into a [[*Mapping and quantifiers][checked traversal]]. The standard operator and the closure
 must each serve only their respective operand of that call. The compiler
 checks ownership and uses on the completed graph and charges the caller
-for all selected sites together. The callback must have one to four
-required parameters, a single returning block and no nested closures. Each visit
-binds fresh parameters and observes the original captured locations.
+for all selected sites together. The callback needs one to four required
+parameters, acyclic control flow, a single return and no nested closures.
+Dynamic binding requires a straight-line callback. Each visit binds
+fresh parameters and observes the original captured locations.
 DEBUG 2 or 3, NOTINLINE and insufficient budgets retain the call.
 Only private native units receive these loops. Public HIR, file compilation
 and sealed modules keep their ordinary lowering.
@@ -1143,6 +1144,12 @@ on private prefixes. The elements retain their original identities and
 evaluation order. A shared tail can be any object, including a cycle.
 An exposed prefix or incomplete use analysis keeps the ordinary call.
 
+For a private return through empty joins, the prover follows every
+incoming transfer. Each alternative must supply NIL or an exclusively
+owned proper list. A primary result can carry extra values whose
+expressions still run. The proof keeps element snapshots on their
+own paths and rejects any other use of a link.
+
 A read can use the original field value when every incoming path
 establishes the same source and the field stays private and unchanged.
 Short list lengths require every CDR through the NIL terminator. The
@@ -1265,8 +1272,10 @@ COERCE and CONCATENATE can copy a single list directly into a fresh
 vector or a simple vector into a fresh list. COERCE keeps an input of
 the requested type and checks the result after conversion. The general
 concatenation kernel uses a private argument spine. Service can still
-change a source list. When filling a private vector from a list, the
-copier checks each cons and element and requires NIL at the measured end.
+change a source list. The copier checks each cons before filling a
+private vector. Whole-list copies check each element and require NIL
+at the measured end. Cursor buffers retain the conses of a bounded
+slice so later visits can read their live elements.
 
 FILL repeats the same reference or packed item. COPY-SEQ and SUBSEQ
 gather checked elements into fresh storage. REPLACE, subsequence writes
@@ -1303,13 +1312,15 @@ Mapping and ordinary reduction share checked element access, following live
 displacement and storage on each read. List cursors advance after
 callbacks, collection and aliased output writes.
 
-[[*Inlining][Inlined callbacks]] use private cursors for MAPC, MAPL, MAPCAR, MAPLIST,
+[[*Inlining][Inlined callbacks]] use private cursors for the six list mappers,
 MAP to NIL or LIST, the four quantifiers and [[*Growth and traversal][MAPHASH]]. Sequence
 cursors retain the shortest bound without narrowing list lengths.
 After the operation checkpoint, each iteration snapshots the callback
-arguments before its entry checkpoint. List collectors append one primary
-value per visit. Quantifiers stop at the decisive predicate and SOME
-preserves its actual successful value.
+arguments before its entry checkpoint. Ordinary list collectors append
+one primary value per visit. MAPCAN and MAPCON can append the elements
+directly when [[*Private objects and field reads][every returned spine is private]]. The same proof permits
+skipping destructive collection when the result is unused. Quantifiers
+stop at the decisive predicate and SOME preserves its successful value.
 
 The loop pass groups complete visits whose checkpoints cannot run Lisp.
 One list, simple vector or strong hash table can feed an immediate
@@ -1328,22 +1339,25 @@ and source locations. Ordinary traversal handles the decisive predicate,
 the first uncertain visit, service and exhaustion.
 
 REDUCE with canonical addition or subtraction can combine an exact
-integer prefix of a vector. Each strip rechecks the live region and any
-element restriction of a canonical key. Immediate integers and packed
-lanes up to 32 bits permit a bounded sum with the initial value kept
-separate. A right-associated difference depends on the parity of each
-strip's length. Other numeric types, callbacks and unsupported regions
-use ordinary traversal from the first unconsumed element.
+integer prefix of a list or vector. Each strip checks the live cursors
+or array region and any element restrictions of a canonical key.
+Immediate integers and packed lanes up to 32 bits permit a bounded sum
+with the initial value kept separate. A right-associated difference
+depends on the parity of each strip's length. A complete integer list
+slice that fits one scheduler grant can produce the right fold in
+forward order. If any element fails that check, the probe commits
+nothing. Other right folds over lists use a cursor buffer. Ordinary
+traversal handles callbacks and resumes at the first unconsumed
+element on an arithmetic or storage miss.
 
 One or two inputs can pass elements or tails directly. Higher arities
 use APPLY. With one list, a fixed call can enter the shared mapper
 without building an argument list. The mapper follows the live list
 across callbacks. Its scalar prefix requires validated objects
 and inactive scheduling and debugging. A miss hands the snapshots,
-collector and cursors to ordinary invocation. MAPCAR collects primary
-values in fresh conses. MAPCAN and MAPCON concatenate destructively
-after callbacks. SOME returns the first true primary value. NOTANY
-and NOTEVERY negate the corresponding result.
+collector and cursors to ordinary invocation. The shared mapper keeps
+all MAPCAN and MAPCON results until the last callback, then concatenates
+them destructively. A callback can publish and observe earlier pieces.
 
 After fresh allocation MAP rechecks storage, lengths and arguments.
 IDENTITY and unary logical identities can use checked copies. Compatible

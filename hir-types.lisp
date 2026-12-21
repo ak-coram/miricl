@@ -1475,6 +1475,10 @@ name proves semantics, never identity of its runtime function object."
                 (if (gethash input uses) :shared (cons instruction position))))))
     (cons uses owners)))
 
+(defun hir-only-use-p (index value instruction position)
+  (let ((use (gethash value (car index))))
+    (and (consp use) (eq (car use) instruction) (eql (cdr use) position))))
+
 (defun hir-field-value-p (value)
   ;; A group or a lexical location is not a single payload snapshot.
   (and value (eq (hir-value-kind value) :single) (not (hir-lexical-identity value))))
@@ -1575,6 +1579,50 @@ is private by implication. Prove an empty spine separately from failure."
                     (setq value (third value)))))))
             (otherwise (return nil))))
         (setq consumer producer)))))
+
+(defun hir-private-result-spines (end index barriers fuel)
+  "Prove a primary result is a fresh proper spine or NIL on every path.
+Return (transfer heads links) per alternative in an audited acyclic owner
+without landings. The proof does not authorize deleting a producing call."
+  (unless (and index barriers) (return-from hir-private-result-spines nil))
+  (let ((pending (list end)) (pieces nil))
+    (loop while pending do
+      (when (minusp (decf (car fuel))) (return-from hir-private-result-spines nil))
+      (let* ((transfer (pop pending)) (block (gethash transfer (cdr index)))
+             (group (first (hir-instruction-inputs transfer))) (source (hir-value-producer group)))
+        (unless (and block (eq (hir-block-terminator block) transfer)
+                     (hir-only-use-p index group transfer 0)
+                     (not (gethash (hir-value-owner group) barriers))
+                     (not (gethash group barriers)) (not (hir-value-declaration group)))
+          (return-from hir-private-result-spines nil))
+        (cond
+          ((eq source block)
+           ;; No instruction may inspect or change the piece between
+           ;; this join and its transfer. Follow every incoming group.
+           (unless (and (null (hir-block-instructions block))
+                        (eq group (first (hir-block-parameters block)))
+                        (hir-block-predecessors block))
+             (return-from hir-private-result-spines nil))
+           (dolist (from (hir-block-predecessors block))
+             (let ((edge (hir-block-terminator from)))
+               (unless (and (not (minusp (decf (car fuel))))
+                            (eq :jump (hir-instruction-opcode edge))
+                            (eq block (first (hir-instruction-attributes edge))))
+                 (return-from hir-private-result-spines nil))
+               (push edge pending))))
+          (t
+           ;; Keep secondary expressions and their effects. Zero explicit
+           ;; values supply NIL under primary demand.
+           (let* ((valuesp (and (eq block (gethash source (cdr index)))
+                                (eq :values (hir-instruction-opcode source))))
+                  (value (if valuesp (first (hir-instruction-inputs source)) group)))
+             (multiple-value-bind (heads links known)
+                 (if value (hir-private-spine value (if valuesp source transfer) index barriers fuel)
+                     (values nil nil t))
+               (unless known (return-from hir-private-result-spines nil))
+               (when valuesp (push group links))
+               (push (list transfer heads links) pieces)))))))
+    pieces))
 
 (defun hir-prove-spine-operation (call index barriers fuel &optional projections)
   "Prove the nonempty list result as (elements shared-tail dependent-links).

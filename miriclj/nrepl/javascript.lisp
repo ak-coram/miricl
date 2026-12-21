@@ -59,7 +59,7 @@
   (let ((local (assoc name locals :test #'equal)))
     (cond ((miriclj::js-name-p name)
            (let ((path (global-path name))) (when path (js-target nil path name))))
-          (local (cdr local))
+          (local (unless (eq (cdr local) :dynamic) (cdr local)))
           (t (multiple-value-bind (module key) (miriclj::module-binding name ns)
                (if module
                    (js-target module (when key (list key)) module)
@@ -68,6 +68,10 @@
                    (let* ((var (miriclj::find-var (miriclj::resolve-qualified name ns)))
                           (root (and var (miriclj::clj-var-root var))))
                      (when (miriclj::foreign-value-p root) (js-target root nil name)))))))))
+
+(defun lexical-local-p (name locals)
+  (let ((binding (assoc name locals :test #'equal)))
+    (and binding (not (eq (cdr binding) :dynamic)))))
 
 (defun js-hint (form)
   (let* ((meta (miriclj::form-meta form))
@@ -117,7 +121,12 @@
            (let ((text (miriclj::form-value item)))
              (subseq text (1+ (or (position #\/ text) -1))))))
     (case (miriclj::form-kind pattern)
-      (:symbol (push (cons (short-name pattern) (or (js-hint pattern) target)) locals))
+      (:symbol
+       ;; #() supplies private parameter names with no source spelling.
+       (unless (or (miriclj::form-generated-p pattern)
+                   (equal (miriclj::form-value pattern) "&")
+                   (find #\/ (miriclj::form-value pattern)))
+         (push (cons (miriclj::form-value pattern) (or (js-hint pattern) target)) locals)))
       (:vector
        (dolist (item (miriclj::form-value pattern))
          (setf locals (js-bind-local item locals))))
@@ -134,12 +143,11 @@
                      ((not directive) (setf locals (js-bind-local key locals)))))))
     locals))
 
-(defun js-context-target (ns context short)
+(defun completion-context (ns context short)
   ;; CIDER sends the enclosing source with the symbol at point replaced by
-  ;; __prefix__. Parse it as syntax, without invoking macros or data readers.
-  (when (and (stringp context) (<= (length context) 16384)
-             (or short (find #\. context) (search "set!" context) (search "require" context))
-             (search "__prefix__" context))
+  ;; __prefix__. One syntax walk tracks both lexical names and JS receiver
+  ;; hints, without invoking macros, initializers or user data readers.
+  (when (and (stringp context) (<= (length context) 16384) (search "__prefix__" context))
     (let ((miriclj::*current-namespace* ns)
           (reader (miriclj:make-source-reader context "<completion>" :syntax)))
       (labels ((marker (node) (miriclj::token-is node :symbol "__prefix__"))
@@ -153,35 +161,65 @@
                        (dolist (arm parts)
                          (when (eq :list (miriclj::form-kind arm))
                            (walk-arity (miriclj::form-value arm) locals))))))
+               (walk-pairs (op pairs locals)
+                 (let ((iteration (member op '("for" "doseq") :test #'equal)))
+                   (loop for (pattern init) on pairs by #'cddr while init do
+                     (cond ((and iteration (miriclj::token-is pattern :keyword "let")
+                                 (eq :vector (miriclj::form-kind init)))
+                            (setf locals (walk-pairs "let" (miriclj::form-value init) locals)))
+                           (t
+                            (walk init locals)
+                            ;; Iteration binds an element of the input.
+                            ;; RECUR can change a loop's values.
+                            (setf locals (js-bind-local pattern locals
+                                           (unless (or iteration
+                                                       (member op '("loop" "loop*" "dotimes" "when-first")
+                                                               :test #'equal))
+                                             (js-receiver init ns locals)))))))
+                   locals))
                (walk (node locals)
+                 (when (marker node) (return-from completion-context (values nil locals)))
                  (when (member (miriclj::form-kind node) '(:list :map :vector :set :js-array :js-object))
                    (let* ((items (miriclj::form-value node))
                           (name (miriclj::operator-name node))
-                          (op (if (and name (starts-with name "clojure.core/"))
-                                  (subseq name (length "clojure.core/")) name))
+                          (op (cond ((null name) nil)
+                                    ((starts-with name "clojure.core/") (subseq name (length "clojure.core/")))
+                                    ((or (miriclj::special-form-name-p name)
+                                         (not (lexical-local-p name locals))) name)))
                           (receiver (second items)) (member (third items)))
-                     (cond ((and (equal op "require")
+                     (cond ((member op '("quote" "var") :test #'equal) (return-from walk nil))
+                           ((and (equal op "require")
                                  (some #'module-string-p (rest items)))
-                            (return-from js-context-target :available))
+                            (return-from completion-context :available))
                            ((and (eq (miriclj::form-kind node) :list)
                                  (miriclj::token-is (first items) :keyword "require")
                                  (some #'module-string-p (rest items)))
-                            (return-from js-context-target :registered))
+                            (return-from completion-context :registered))
                            ((and receiver
                                  (if short (equal op "__prefix__")
                                      (or (and (equal op ".")
                                               (or (marker member)
                                                   (and member (equal (miriclj::operator-name member) "__prefix__"))))
                                          (and (equal op "set!") (marker member)))))
-                            (return-from js-context-target (js-receiver receiver ns locals)))
-                           ((member op '("fn" "fn*" "defn" "defn-") :test #'equal)
-                            (when (and receiver (eq :symbol (miriclj::form-kind receiver)))
+                            (return-from completion-context (js-receiver receiver ns locals)))
+                           ((member op '("fn" "fn*" "bound-fn" "defn" "defn-" "defmacro") :test #'equal)
+                            (when (and (member op '("fn" "fn*" "bound-fn") :test #'equal)
+                                       receiver (eq :symbol (miriclj::form-kind receiver)))
                               (setf locals (js-bind-local receiver locals)))
                             (return-from walk (walk-function (rest items) locals)))
+                           ((and (equal op "as->") member)
+                            (walk receiver locals)
+                            (setf locals (js-bind-local member locals) items (cdddr items)))
                            ((and (equal op "this-as") receiver)
                             (setf locals (js-bind-local receiver locals) items (cddr items)))
-                           ((and (member op '("catch" "handle") :test #'equal) member)
+                           ((and (member op '("catch" "handle" "restart") :test #'equal) member)
                             (setf locals (js-bind-local member locals) items (cdddr items)))
+                           ((and (equal op "restart-case") receiver)
+                            (walk receiver locals)
+                            (dolist (clause (cddr items))
+                              (when (eq :list (miriclj::form-kind clause))
+                                (walk-arity (rest (miriclj::form-value clause)) locals)))
+                            (return-from walk nil))
                            ((and (equal op "letfn") receiver (eq :vector (miriclj::form-kind receiver)))
                             (let ((specs (miriclj::form-value receiver)))
                               (dolist (spec specs)
@@ -191,42 +229,52 @@
                                 (when (miriclj::operator-name spec)
                                   (walk-function (rest (miriclj::form-value spec)) locals))))
                             (setf items (cddr items)))
+                           ((and (member op '("binding" "with-redefs" "letfn*") :test #'equal)
+                                 receiver (eq :vector (miriclj::form-kind receiver)))
+                            ;; Dynamic Var changes can hide a JS root but
+                            ;; introduce no lexical bindings. LETFN* names
+                            ;; are all visible in every initializer.
+                            (let ((outer locals) (pairs (miriclj::form-value receiver))
+                                  (recursive (equal op "letfn*")))
+                              (loop for (name init) on pairs by #'cddr while init do
+                                (when (eq :symbol (miriclj::form-kind name))
+                                  (let ((text (miriclj::form-value name)))
+                                    (when (or recursive (not (assoc text outer :test #'equal)))
+                                      (push (cons text (unless recursive :dynamic)) locals)))))
+                              (loop for (name init) on pairs by #'cddr while init do
+                                (walk init (if recursive locals outer))))
+                            (setf items (cddr items)))
                            ((and (member op '("let" "let*" "loop" "loop*" "when-let" "when-some"
-                                              "if-let" "if-some" "binding" "with-redefs") :test #'equal)
+                                              "if-let" "if-some" "when-first" "with-open" "dotimes"
+                                              "for" "doseq") :test #'equal)
                                  receiver (eq :vector (miriclj::form-kind receiver)))
                             ;; The else arm retains the outer scope.
                             (when (and (cdddr items) (member op '("if-let" "if-some") :test #'equal))
                               (dolist (item (cdddr items)) (walk item locals))
                               (setf items (subseq items 0 3)))
-                            (loop for (binding init) on (miriclj::form-value receiver) by #'cddr
-                                  while init do
-                                    (walk init locals)
-                                    ;; A loop can recur with a different value.
-                                    (setf locals (js-bind-local binding locals
-                                                   (unless (member op '("loop" "loop*" "binding" "with-redefs")
-                                                                   :test #'equal)
-                                                     (js-receiver init ns locals)))))
-                            (setf items (cddr items))))
+                            (setf locals (walk-pairs op (miriclj::form-value receiver) locals)
+                                  items (cddr items))))
                      (dolist (item items) (walk item locals))))))
         (handler-case
-            (let ((form (miriclj:read-form reader))) (when form (walk form nil)))
+            (loop for form = (miriclj:read-form reader) while form do (walk form nil))
           (miriclj:clj-error () nil))))))
 
 (defun javascript-selection (name ns context)
   ;; Return target, spelling before the member, fragment and method-only flag.
-  (when (and (<= (length name) 4096) (miriclj::javascript-available-p))
+  (when (<= (length name) 4096)
     (if (starts-with name "js/")
         (let* ((dot (position #\. name :from-end t))
                (path (when dot (global-path (subseq name 0 dot))))
                (start (if dot (1+ dot) 3)))
-          (when (or path (not dot))
+          (when (and (or path (not dot)) (miriclj::javascript-available-p))
             (values (js-target nil path "js") (subseq name 0 start) (subseq name start) nil)))
-        (let* ((short (miriclj::dot-name-p name))
-               (target (js-context-target ns context short)))
-          (when target
-            (let* ((field (starts-with name (if short ".-" "-")))
-                   (start (+ (if short 1 0) (if field 1 0))))
-              (values target (subseq name 0 start) (subseq name start) (not field))))))))
+        (let ((short (miriclj::dot-name-p name)))
+          (multiple-value-bind (target locals) (completion-context ns context short)
+            (if (and target (miriclj::javascript-available-p))
+                (let* ((field (starts-with name (if short ".-" "-")))
+                       (start (+ (if short 1 0) (if field 1 0))))
+                  (values target (subseq name 0 start) (subseq name start) (not field)))
+                (values nil nil nil nil locals)))))))
 
 (defun js-member-info (target head key method)
   (let ((description
@@ -238,12 +286,16 @@
       (javascript-info description (js-target-owner target)
                        (if (starts-with head "js/") (concatenate 'string (subseq head 3) key) key)))))
 
-(defun interop-info (name ns context)
-  (multiple-value-bind (target head key method) (javascript-selection name ns context)
-    (when (js-target-p target) (values (js-member-info target head key method) t))))
+(defun context-info (name ns context)
+  (multiple-value-bind (target head key method locals) (javascript-selection name ns context)
+    (cond ((js-target-p target) (values (js-member-info target head key method) t))
+          ;; Neither a local nor a missing member should fall through to
+          ;; documentation for an unrelated Var with the same spelling.
+          ((lexical-local-p name locals) (values nil t)))))
 
 (defun interop-candidates (prefix ns context extras)
-  (multiple-value-bind (target head fragment method) (javascript-selection prefix ns context)
+  (multiple-value-bind (target head fragment method locals) (javascript-selection prefix ns context)
+    (unless target (return-from interop-candidates (values nil nil locals)))
     (when (member target '(:available :registered))
       (return-from interop-candidates
         (values (loop for name in (if (eq target :available) (js:available-modules) (js:modules))

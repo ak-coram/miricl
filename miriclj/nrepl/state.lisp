@@ -1,6 +1,17 @@
 ;;;; Track the CIDER connection's view of live namespace mappings.
 (in-package #:miriclj.nrepl)
 
+(defvar *instrumented-vars* (make-hash-table :test 'eq))
+
+(defun instrumented-vars ()
+  (miricl-threads:without-interrupts
+    (loop for var being the hash-keys of *instrumented-vars* using (hash-value root)
+          for name = (miriclj::clj-var-qualified-name var)
+          if (and (eq var (miriclj::find-var name))
+                  (or (eq root (miriclj::clj-var-root var)) (eq root (cdr (active-var-trace var)))))
+            collect name
+          else do (remhash var *instrumented-vars*))))
+
 (defun namespace-snapshot ()
   ;; Snapshot identities while iterating the tables. Do the metadata walk
   ;; and all serialization outside this critical section.
@@ -59,8 +70,10 @@
     nil))
 
 (defun notify-cider-state (request)
-  ;; Drop displaced trace wrappers even if this session skips metadata.
+  ;; Release displaced traced and instrumented functions even if this
+  ;; session skips metadata or never opens the list of instrumented Vars.
   (when (plusp (hash-table-count *traced-vars*)) (traced-vars))
+  (when (plusp (hash-table-count *instrumented-vars*)) (instrumented-vars))
   ;; A failed optional snapshot (e.g. excessive metadata) must not turn a
   ;; successful evaluation into an error. Retry on the next update.
   (when (session-cider-state (request-session request))

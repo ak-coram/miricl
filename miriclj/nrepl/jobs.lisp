@@ -24,6 +24,16 @@
                (request-thread job)
                (lambda () (when (request-running job) (throw job nil)))))))))
 
+(defun job-response (job)
+  (handler-case
+      (let ((response (or (funcall (request-handler job) job) (dict))))
+        (setf (gethash "status" response) (append (gethash "status" response) '("done")))
+        (response-bytes job response))
+    (error (condition)
+      (response-bytes job
+        (dict "status" (list "error" (concatenate 'string (field job "op") "-error") "done")
+              "message" (princ-to-string condition))))))
+
 (defun run-job (job)
   (let ((session (request-session job)) (terminal nil))
     (unwind-protect
@@ -31,15 +41,7 @@
            (unwind-protect
                 (when (miricl-threads:without-interrupts
                         (unless (request-cancelled job) (setf (request-running job) t)))
-                  (setf terminal
-                        (handler-case
-                            (let ((response (or (funcall (request-handler job) job) (dict))))
-                              (setf (gethash "status" response) (append (gethash "status" response) '("done")))
-                              (response-bytes job response))
-                          (error (condition)
-                            (response-bytes job
-                              (dict "status" (list "error" (concatenate 'string (field job "op") "-error") "done")
-                                    "message" (princ-to-string condition)))))))
+                  (setf terminal (job-response job)))
              (setf (request-running job) nil)))
       (miricl-threads:without-interrupts
         ;; Completion and interrupt race for this one transition. Queue both
@@ -59,7 +61,7 @@
   (setf (session-current (request-session job)) job
         (request-thread job) (miricl-threads:make-thread (lambda () (run-job job)) :name "nREPL session")))
 
-(defun queue-job (job handler)
+(defun queue-job (job handler &optional query)
   (let ((server (owner job)) (session (request-session job)) (peer (request-peer job)))
     (miricl-threads:without-interrupts
       (cond ((or (peer-closed peer) (session-closed session))
@@ -72,10 +74,27 @@
              (incf (server-count server))
              (incf (server-bytes server) (request-size job))
              (push job (peer-jobs peer))
-             (setf (request-handler job) handler)
+             (setf (request-handler job) handler (request-query job) query)
              (if (session-current session)
-                 (setf (session-queue session) (nconc (session-queue session) (list job)))
+                 (progn
+                   (setf (session-queue session) (nconc (session-queue session) (list job)))
+                   (when (and query (session-prompt session))
+                     (miricl-threads:signal-semaphore (prompt-ready (session-prompt session)))))
                  (start-job job)))))))
+
+(defun run-paused-query (query)
+  ;; CIDER sends synchronous tooling requests from a breakpoint. Run them
+  ;; on the parked worker, never the reader. Leave the request on the queue
+  ;; until completion so close and disconnect can cancel it as usual.
+  (let ((session (request-session query)) (terminal nil))
+    (unwind-protect
+         (unless (request-cancelled query) (setf terminal (job-response query)))
+      (miricl-threads:without-interrupts
+        (unless (request-cancelled query)
+          (setf (session-queue session) (remove query (session-queue session)))
+          (release-job query)
+          (if terminal (send-frame (request-peer query) terminal)
+              (done query "interrupted")))))))
 
 (defun interrupt-job (request)
   (let ((session (request-session request)) (id (field request "interrupt-id")))

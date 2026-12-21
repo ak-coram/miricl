@@ -3,6 +3,7 @@ import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {createInterface} from 'node:readline';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
 import {startHost, testPorts, waitFor} from '../../../tests/repl-bridge-fixture.mjs';
@@ -12,6 +13,7 @@ import {ciderQueries} from './cider-queries.mjs';
 import {ciderInspect} from './cider-inspect.mjs';
 import {ciderState} from './cider-state.mjs';
 import {ciderStacktrace} from './cider-stacktrace.mjs';
+import {ciderDebug} from './cider-debug.mjs';
 
 export const editorPort = 7888 + testPorts.tcp - 4005;
 const file = 'miriclj-nrepl.wasm';
@@ -59,6 +61,26 @@ async function stock() {
   console.log(result.stdout.trim());
 }
 
+// Exercise the installed client as shipped, including its initial requests.
+// The optional follower is only loaded by the separate reconnect check.
+export async function stockCider(reload) {
+  const emacs = process.env.MIRICLJ_CIDER_EMACS;
+  if (!emacs) return;
+  const script = fileURLToPath(new URL(reload ? 'check-reconnect.el' : 'check-cider.el', import.meta.url));
+  const check = promisify(execFile)(emacs, ['-Q', '--batch', '-l', script], {
+    env: {...process.env, MIRICLJ_NREPL_PORT: String(editorPort)}, timeout: 100000
+  });
+  const {child} = check;
+  const messages = async () => {
+    for await (const line of createInterface({input: child.stderr})) {
+      console.log(line);
+      if (reload && line.startsWith('Reload the miriclj page now')) await reload();
+    }
+  };
+  try {await Promise.all([messages(), check]);}
+  finally {if (child.exitCode === null) child.kill();}
+}
+
 export async function exercise({runtime, host, plain, submit, reload}) {
   const local = terminalInput(host);
   const terminal = plain ? source => plain.send(source, 'user=> ') : local;
@@ -99,7 +121,9 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     await ciderInspect(editorPort);
     await ciderState(editorPort);
     await ciderStacktrace(editorPort);
+    await ciderDebug(editorPort);
     await stock();
+    await stockCider();
     await terminal(stop);
     await waitFor(() => first.closed, 'nREPL listener shutdown');
     await absent();
@@ -128,6 +152,11 @@ export async function exercise({runtime, host, plain, submit, reload}) {
         assert.ok((await next.request({op:'eval',session:old,code:'42'})).some(r => r.status?.includes('unknown-session')));
         assert.ok((await next.request({op:'eval',code:'(+ 39 3)'})).some(r => r.value === '42'));
       } finally {next.close();}
+      await stockCider(async () => {
+        await reload();
+        assert.match(await terminal(load), /true/u);
+        assert.match(await terminal(start), /#'user\/editor/u);
+      });
     }
     await terminal(stop);
     await absent();

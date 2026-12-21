@@ -164,6 +164,21 @@
          (and (interrupted-p (lambda () (checkpoint-reference-loop 65537 a a b)))
               (multiple-value-bind (x n) (checkpoint-reference-loop 2051 a a b)
                 (and (eq x b) (= n 2051))))))
+      (:reduce-list
+       ;; Check both transfer and resumption. An even number of identical
+       ;; pairs cancels on each side of the middle element in the right fold.
+       (let* ((half 16384) (size (1+ (* 2 half)))
+              (items (make-list size :initial-element 1))
+              (delivered nil))
+         (setf (nth half items) 1/2)
+         (and (interrupted-p (lambda () (reduce #'+ items)))
+              (equal (multiple-value-list
+                       (interrupt-during
+                         (lambda () (reduce #'- items :key #'1+ :from-end t :initial-value 3))
+                         (lambda () (setf delivered t) (values :ignored :extra))))
+                     (list (- (1+ 1/2) 3)))
+              delivered
+              (= (reduce #'+ items :key #'1+ :initial-value 3) (+ (* 2 size) 5/2)))))
       (:count-predicate
        ;; The new backing needs checked arithmetic at the last element.
        ;; Replaying the prefix would encounter a non-number at the first.

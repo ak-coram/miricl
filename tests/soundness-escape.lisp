@@ -109,6 +109,48 @@
         (rplaca out :changed)
         (assert (and (eq (car tail) item) (eq (cdr tail) tail)))))))
 
+;; Each MAPCON piece has private links. Its elements can still be shared
+;; and mutated by a later visit. Evaluate the secondary form exactly once.
+(let* ((walk (miricl-compiler:compile-native
+               '(lambda (xs visit)
+                  (mapcon (lambda (tail)
+                            (if (car tail)
+                                (values (list* (car tail) (cons tail nil))
+                                        (funcall visit (car tail)))
+                                (values)))
+                          xs))))
+       (a (list :before)) (b (list :last)) (xs (list a nil b)) (seen nil)
+       (got (multiple-value-list
+             (funcall walk xs (lambda (x)
+                                (push (car x) seen)
+                                (when (eq x b) (rplaca a :after))))))
+       (out (car got)))
+  (assert (and (null (cdr got)) (equal seen '(:last :before))
+               (eq (first out) a) (eq (caar out) :after) (eq (second out) xs)
+               (eq (third out) b) (eq (fourth out) (cddr xs)) (null (cddddr out))))
+  (values))
+
+;; One arm exposes its piece through a secondary expression. The last
+;; visit must see the first piece before NCONC, even for an unused result.
+(dolist (discard '(nil t) (values))
+  (let* ((walk (miricl-compiler:compile-native
+                 `(lambda (xs publish)
+                    (mapcan (lambda (x)
+                              (if x (let ((piece (list x)))
+                                      (values piece (funcall publish piece)))
+                                  (list :gap)))
+                            xs)
+                    ,@(when discard '(:done)))))
+         (pieces nil)
+         (out (funcall walk '(:first nil :last)
+                       (lambda (piece)
+                         (when pieces (assert (null (cdar pieces))))
+                         (push piece pieces)))))
+    (assert (and (= (length pieces) 2)
+                 (if discard (eq out :done) (eq out (second pieces)))
+                 (equal (second pieces) '(:first :gap :last))
+                 (eq (cddr (second pieces)) (first pieces))))))
+
 ;; Escaping siblings share the mutable binding, including through a
 ;; nested child. A fresh call can start with the same object in a new
 ;; location. Keep both the original object and the current binding live.
