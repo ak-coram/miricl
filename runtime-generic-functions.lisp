@@ -967,6 +967,23 @@
 (define-runtime-function $call-next-property (($properties :nullable-object) ($key :nullable-object)) (:nullable-object)
   #@(call $car (call $call-next-property-cell (local.get $properties) (local.get $key))))
 
+;; INTERN-EQL-SPECIALIZER creates a single :OBJECT pair. Check the entire
+;; live spine before taking that shortcut. Extended or unusual layouts use
+;; the same bounded first-match reader as other metaobject properties.
+(define-runtime-function $generic-specializer-cell (($properties :nullable-object)) ((ref null $cons))
+  (:locals ($cell (ref $cons)) ($key :nullable-object))
+  #@(local.set $key ,(clos-library-reference :object))
+  #@(block $general
+    (block $other (result (ref null eq))
+      (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $properties)))
+      (br_if $general (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell)) (local.get $key))))
+      (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons)
+        (struct.get $cons $cdr (local.get $cell))))
+      (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $cell)))))
+      (return (local.get $cell)))
+    (drop))
+  #@(ref.cast (ref null $cons) (call $call-next-property-cell (local.get $properties) (local.get $key))))
+
 (define-runtime-function $call-next-small-count (($args :nullable-object)) (i32)
   (:locals ($count i32) ($size i32) ($item :nullable-object))
   #@(local.set $args (call $argument-context-arguments (local.get $args)))
@@ -1217,44 +1234,62 @@
     (return_call $method-sequence-step (local.get $next) (ref.cast (ref $objects) (local.get $arguments))))
   #@(return_call $apply (local.get $next) (array.new_fixed $objects 1 (local.get $context))))
 
-;; Pad missing positions without consulting the mutable usage hint.
-(defun method-packet-slots-wat (width &optional (start 0))
-  (loop for index from start below width collect
-        `(extern.convert_any (call $native-packed-argument (local.get $packet) (i32.const ,index)))))
+;; A fixed call supplies up to four operands. Read the actual slots once
+;; and pad the remaining worker positions without consulting usage hints.
+(defun method-packet-slots-wat (width)
+  (loop for index below width collect
+        `(if (result externref) (i32.gt_u (array.len (local.get $packet)) (i32.const ,index))
+           (then (extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
+           (else (ref.null extern)))))
 
-;; Every caller builds a fresh lexical context with the original checked
-;; packet. Its argument field is immutable. No service or guest code
-;; separates selection from these reads.
+;; Both adapters retain a checked packet in the lexical context. A fixed
+;; caller already has every slot in hand. A continuation recovers them
+;; from the packet before any service or callout can intervene.
+(define-runtime-function $method-short-body
+    (($context (ref null $method-context)) ($entry (ref null $native-wide-entry)) ($name (ref $native-function))
+     ($count i32) ($a externref) ($b externref) ($c externref) ($d externref))
+    (externref)
+  #@(if (i32.eqz (ref.is_null (local.get $entry)))
+    (then (return_call_ref $native-wide-entry
+      (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      ,@(make-list 11 :initial-element '(ref.null extern))
+      (ref.as_non_null (local.get $entry)))))
+  #@(if (ref.is_null (struct.get $native-function $direct (local.get $name)))
+    (then (return_call_ref $native-scalar-entry (extern.convert_any (local.get $name))
+      (i32.add (local.get $count) (i32.const 1)) (extern.convert_any (local.get $context))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name))))))
+  #@(return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
+    (extern.convert_any (local.get $context)) (local.get $a) (local.get $b) (local.get $c)
+    (call $native-narrow-entry (local.get $name)
+      (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
+
 (define-runtime-function $method-selected-body
     (($context (ref null $method-context)) ($entry (ref null $native-wide-entry)) ($name (ref $native-function)))
     (externref)
   (:locals ($packet (ref $objects)))
   #@(local.set $packet (ref.cast (ref $objects) (struct.get $method-context $args (local.get $context))))
-  ;; Only a checked wide attachment with 4..15 actuals supplies ENTRY.
-  #@(if (i32.eqz (ref.is_null (local.get $entry)))
-    (then (return_call_ref $native-wide-entry
-      (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
-      ,@(loop for index below 4 collect
-          `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
-      ,@(method-packet-slots-wat 15 4)
-      (ref.as_non_null (local.get $entry)))))
-  #@(if (ref.is_null (struct.get $native-function $direct (local.get $name)))
-    (then (return_call_ref $native-scalar-entry (extern.convert_any (local.get $name))
-      (i32.add (array.len (local.get $packet)) (i32.const 1)) (extern.convert_any (local.get $context))
-      ,@(method-packet-slots-wat 4)
-      (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name))))))
-  #@(return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
-    (extern.convert_any (local.get $context)) ,@(method-packet-slots-wat 3)
-    (call $native-narrow-entry (local.get $name)
-      (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
+  #@(if (i32.le_u (array.len (local.get $packet)) (i32.const 4))
+    (then (return_call $method-short-body (local.get $context) (local.get $entry) (local.get $name)
+      (array.len (local.get $packet)) ,@(method-packet-slots-wat 4))))
+  ;; A packet with 5..15 actuals always uses a checked wide attachment.
+  #@(return_call_ref $native-wide-entry
+    (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
+    ,@(loop for index below 5 collect
+        `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
+    ,@(loop for index from 5 below 15 collect
+        `(extern.convert_any (call $native-packed-argument (local.get $packet) (i32.const ,index))))
+    (ref.as_non_null (local.get $entry))))
 
 ;; The private primitive made no dynamic bindings of its own. Share its
 ;; snapshot and cleanup while retaining both backtrace entries, including
 ;; during result admission and transfers. Match each caller's result ABI.
-(defmacro define-method-worker (name demand &key paired)
+(defmacro define-method-worker (name demand &key paired fixed)
   `(define-runtime-function ,name
        (($context (ref null $method-context)) ($entry (ref null $native-wide-entry))
         ($name (ref $native-function))
+        ,@(when fixed '(($count i32) ($a externref) ($b externref) ($c externref) ($d externref)))
         ,@(when paired '(($outer :nullable-object)))
         ,@(when (eq demand :external) '(($flags i32))))
        ,(ecase demand
@@ -1265,7 +1300,10 @@
               ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object)
               ,@(when paired '(($inner-slot i32) ($inner-frame :nullable-object))))
      (native-framed-worker-wat
-       #@(call $method-selected-body (local.get $context) (local.get $entry) (local.get $name))
+       ,(if fixed
+            '#@(call $method-short-body (local.get $context) (local.get $entry) (local.get $name)
+                (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+            '#@(call $method-selected-body (local.get $context) (local.get $entry) (local.get $name)))
        ,(not (eq demand :external)) ',(and paired '$outer))
      ,@(when (eq demand :capture) (list '#@(return_call $native-fixed-captured-result)))))
 
@@ -1273,17 +1311,18 @@
 (define-method-worker $method-next-fixed :external :paired t)
 (define-method-worker $method-next-captured :capture :paired t)
 (define-method-worker $method-wide-worker :full)
-(define-method-worker $method-fixed :external)
-(define-method-worker $method-captured :capture)
+(define-method-worker $method-fixed :external :fixed t)
+(define-method-worker $method-captured :capture :fixed t)
 
 ;; The generic selector or a lexical continuation supplies the committed
-;; method program. Validate the packet, descriptor and the live :FUNCTION
+;; method program. Validate operands, descriptor and the live :FUNCTION
 ;; cell in one callback-free interval. Every body owes one application
 ;; checkpoint. Continuations also owe METHOD-SEQUENCE-STEP's checkpoint.
 (define-runtime-function $method-select
-    (($selected :nullable-object) ($args :nullable-object) ($units i32))
+    (($selected :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects)))
     ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
-  (:locals ($step (ref $direct-function)) ($packet (ref $objects)) ($count i32)
+  (:locals ($step (ref $direct-function))
            ($data :nullable-object) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
            ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body :nullable-object)
            ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
@@ -1295,8 +1334,6 @@
       (br_if $miss (i32.ne ,(wat-header-kind '(local.get $step)) (i32.const 8)))
       (br_if $miss (struct.get $obj $n (local.get $step)))
       (br_if $miss (i32.gt_u (i32.sub (struct.get $direct-function $mode (local.get $step)) (i32.const 8)) (i32.const 1)))
-      (local.set $packet (br_on_cast_fail $not-object (ref null eq) (ref $objects) (local.get $args)))
-      (br_if $miss (i32.gt_u (local.tee $count (array.len (local.get $packet))) (i32.const 15)))
       (local.set $data (struct.get $direct-function $slot (local.get $step)))
       (if (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 9))
         (then ,(read-method-triple-wat '$miss))
@@ -1319,8 +1356,18 @@
           (local.set $direct (local.get $scalar)))
         (else (if (i32.ge_u (local.get $count) (i32.const 4))
           (then (local.set $entry ,(method-wide-entry-wat))))))
-      (br_if $miss (i32.eqz (call $native-valid-packet-p (local.get $packet))))
-      ,(native-bounded-work-debit-wat '(local.get $units))
+      ;; The fixed caller owns slots and the continuation owns a packet.
+      ;; Delay allocating the former's packet until the direct call commits.
+      (if (ref.is_null (local.get $packet))
+        (then
+          ,@(loop for arg in '($a $b $c $d) collect
+              `(br_if $miss (i32.eqz (call $lisp-value-p (local.get ,arg)))))
+          ,(native-bounded-work-debit-wat '(i32.const 1))
+          (local.set $packet (call $generic-recent-small-packet (local.get $count)
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+        (else
+          (br_if $miss (i32.eqz (call $native-valid-packet-p (ref.as_non_null (local.get $packet)))))
+          ,(native-bounded-work-debit-wat '(i32.const 2))))
       (return (struct.new $method-context (call $allocate-object-tag (i32.const 53))
         (i32.const 0) (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
         (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))
@@ -1333,7 +1380,7 @@
 (define-runtime-function $method-select-next
     (($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
     ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
-  (:locals ($context (ref $method-context)))
+  (:locals ($context (ref $method-context)) ($packet (ref $objects)))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref $method-context) (local.get $a))))
     ,@(loop for slot in '($b $c $d) collect
@@ -1341,8 +1388,13 @@
     (br_if $miss (i32.eqz (call $lisp-value-p (local.get $a))))
     (local.set $context (ref.cast (ref $method-context) (local.get $a)))
     (br_if $miss (struct.get $obj $n (local.get $context)))
+    (local.set $packet (block $found (result (ref $objects))
+      (br_on_cast $found (ref null eq) (ref $objects) (struct.get $method-context $args (local.get $context)))
+      (br $miss)))
+    (br_if $miss (i32.gt_u (array.len (local.get $packet)) (i32.const 15)))
     (return_call $method-select (struct.get $method-context $next (local.get $context))
-      (struct.get $method-context $args (local.get $context)) (i32.const 2)))
+      (array.len (local.get $packet)) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq)
+      (local.get $packet)))
   #@(ref.null $method-context) #@(ref.null $native-wide-entry) #@(ref.null $native-function))
 
 ;; BR_ON_NULL leaves the selected context, entry and body on the stack.
@@ -1366,12 +1418,13 @@
         (br_if $completed)
         (local.set $result (br_on_null $ordinary))
         (block $public
-          (br_if $public (i32.eqz (ref.test (ref $direct-function) (local.get $result))))
-          (br_if $public (i32.gt_u (i32.sub (struct.get $direct-function $mode
-            (ref.cast (ref $direct-function) (local.get $result))) (i32.const 8)) (i32.const 1)))
-          (call $method-select (local.get $result) (call $generic-recent-small-packet ,@args) (i32.const 1))
+          (call $method-select (local.get $result) ,@args (ref.null $objects))
           (br_on_null $public)
           (return_call ,(if captured '$method-captured '$method-fixed)
+            (local.get $count)
+            ,@(loop for arg in (cdr args) for index from 0 collect
+                `(extern.convert_any (select (result (ref null eq)) ,arg (ref.null eq)
+                                      (i32.gt_u (local.get $count) (i32.const ,index)))))
             ,@(unless captured '((local.get $flags)))))
         (br $completed (call $generic-recent-invoke-ready (local.get $name) ,@args (local.get $result)))))))
 
@@ -1694,7 +1747,7 @@
           (local.set $properties (struct.get $obj $b (ref.cast (ref $obj) (local.get $info))))
           ;; A bounded hit establishes properness and parity in the same pass.
           ;; On a miss retain the full walk for long lists and precise errors.
-          (local.set $cell (call $call-next-property-cell (local.get $properties) ,(clos-library-reference :object)))
+          (local.set $cell (call $generic-specializer-cell (local.get $properties)))
           (if (ref.is_null (local.get $cell))
             (then
               (local.set $length (call $list-length-native (local.get $properties)))
@@ -1952,9 +2005,8 @@
   #@(local.set $class (call $car (local.get $key)))
   #@(br_if ,miss (i32.eqz (ref.test (ref $obj) (local.get $class))))
   #@(br_if ,miss (i32.ne (call $tag (local.get $class)) (i32.const 23)))
-  #@(local.set $proof (call $call-next-property-cell
-    (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))
-    ,(clos-library-reference :object)))
+  #@(local.set $proof (call $generic-specializer-cell
+    (struct.get $obj $b (ref.cast (ref $obj) (local.get $class)))))
   #@(br_if ,miss (ref.is_null (local.get $proof)))
   #@(br_if ,miss (i32.eqz (ref.eq ,object (call $car (local.get $proof)))))
   #@(local.set $key (call $cdr (local.get $key))))
@@ -2527,17 +2579,19 @@
 
 (define-runtime-function $generic-specializer-eql
     (($specializer :nullable-object) ($argument :nullable-object)) (i32)
-  (:locals ($cell :nullable-object) ($value :nullable-object) ($tag i32))
+  (:locals ($cell (ref $cons)) ($value :nullable-object) ($tag i32))
   #@(block $unknown
     (br_if $unknown (i32.eqz (ref.test (ref $obj) (local.get $specializer))))
-    (br_if $unknown (i32.ne (call $tag (local.get $specializer)) (i32.const 23)))
-    (local.set $cell (call $call-next-property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $specializer)))
-      ,(clos-library-reference :object)))
-    (br_if $unknown (ref.is_null (local.get $cell)))
-    (local.set $value (call $car (local.get $cell)))
+    (br_if $unknown (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $specializer))) (i32.const 23)))
+    (local.set $cell (br_on_null $unknown (call $generic-specializer-cell
+      (struct.get $obj $b (ref.cast (ref $obj) (local.get $specializer))))))
+    (local.set $value (struct.get $cons $car (local.get $cell)))
+    ;; Each immediate represents one exact integer. A boxed integer with
+    ;; the same value still needs the ordinary numeric comparison below.
+    (if ,(wat-i31-pair-p '$value '$argument)
+      (then (return (ref.eq (local.get $value) (local.get $argument)))))
     (br_if $unknown (i32.eqz (call $lisp-value-p (local.get $value))))
     (if (ref.eq (local.get $value) (local.get $argument)) (then (return (i32.const 1))))
-    (if ,(wat-i31-pair-p '$value '$argument) (then (return (i32.const 0))))
     (local.set $tag (call $tag (local.get $argument)))
     (if (i32.ne (local.get $tag) (call $tag (local.get $value))) (then (return (i32.const 0))))
     ;; Rationals/complex components and arbitrary-width magnitudes can
@@ -2553,7 +2607,7 @@
 ;; the slow cursor only along already checked cells. The caller decides
 ;; how to handle a checkpoint that could run Lisp.
 (define-runtime-section generic-eql-scan-step-wat (cursor miss &rest checkpoint)
-  #@(local.set ,cursor (call $cdr (local.get ,cursor)))
+  #@(local.set ,cursor (struct.get $cons $cdr (ref.cast (ref $cons) (local.get ,cursor))))
   #@(if (i32.and (local.get $index) (i32.const 1))
     (then (local.set $slow (call $cdr (local.get $slow)))))
   #@(br_if ,miss (i32.and (i32.eqz (ref.is_null (local.get ,cursor)))
@@ -2571,7 +2625,8 @@
   #@(block $unknown (loop $next
     (if (ref.is_null (local.get $profile)) (then (return (i32.const 1))))
     (br_if $unknown (i32.eqz (ref.test (ref $cons) (local.get $profile))))
-    (br_if $unknown (call $generic-specializer-eql (call $car (local.get $profile)) (local.get $argument)))
+    (br_if $unknown (call $generic-specializer-eql
+      (struct.get $cons $car (ref.cast (ref $cons) (local.get $profile))) (local.get $argument)))
     ,(generic-eql-scan-step-wat '$profile '$unknown
       '(br_if $unknown (i32.eqz (call $generic-index-continue-p))))
     (br $next)))
@@ -2614,7 +2669,7 @@
   #@(block $miss
     (loop $test
       (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $scan))))
-      (local.set $candidate (call $car (local.get $scan)))
+      (local.set $candidate (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
       (if (ref.is_null (local.get $specializer))
         (then
           (local.set $match (call $generic-specializer-eql (local.get $candidate) (local.get $argument)))
@@ -3098,28 +3153,35 @@
 (define-runtime-function $generic-eql-projected-lookup
     (($recent (ref $objects)) ($layout i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object)) ((ref null $objects) :nullable-object)
-  (:locals ($profile :nullable-object) ($ok i32)
+  (:locals ($profile :nullable-object) ($cell (ref $cons)) ($item :nullable-object) ($required i32) ($ok i32)
            ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
            ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object))
   #@(block $miss
-    (br_if $miss (i32.lt_u (local.get $count) (i32.and (local.get $layout) (i32.const 7))))
+    (local.set $required (i32.and (local.get $layout) (i32.const 7)))
+    (br_if $miss (i32.gt_u (local.get $required) (i32.const 4)))
+    (br_if $miss (i32.lt_u (local.get $count) (local.get $required)))
     (local.set $profile (call $car (array.get $objects (local.get $recent)
       (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*))))))
-    (br_if $miss (i32.ne (call $call-next-small-list-count (local.get $profile))
-      (i32.and (local.get $layout) (i32.const 7))))
-    ,@(loop for arg in '($a $b $c $d) for class in '($ca $cb $cc $cd)
-            for eql in '($ea $eb $ec $ed) for bit in '(16 32 64 128) append
-        `((if (i32.and (local.get $layout) (i32.const ,bit))
-            (then
-              (local.set ,class (br_on_null $miss (call $generic-argument-class (local.get ,arg))))
-              (if (i32.and (local.get $layout) (i32.const ,(ash bit 4)))
+    (block $done
+      (block $other (result (ref null eq))
+        ,@(loop for arg in '($a $b $c $d) for class in '($ca $cb $cc $cd) for index from 0
+                for eql in '($ea $eb $ec $ed) for bit in '(16 32 64 128) append
+            `((br_if $done (i32.eq (local.get $required) (i32.const ,index)))
+              (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $profile)))
+              (local.set $item (struct.get $cons $car (local.get $cell)))
+              (br_if $miss (i32.eqz (call $lisp-value-p (local.get $item))))
+              (local.set $profile (struct.get $cons $cdr (local.get $cell)))
+              (if (i32.and (local.get $layout) (i32.const ,bit))
                 (then
-                  (call $generic-project-specializer (call $car (local.get $profile)) (local.get ,arg))
-                  (local.set $ok) (local.set ,eql)
-                  (br_if $miss (i32.eqz (local.get $ok)))))))
-          ,@(when (< bit 128)
-              `((if (i32.ge_u (local.get $layout) (i32.const ,(ash bit 5)))
-                  (then (local.set $profile (call $cdr (local.get $profile)))))))))
+                  (local.set ,class (br_on_null $miss (call $generic-argument-class (local.get ,arg))))
+                  (if (i32.and (local.get $layout) (i32.const ,(ash bit 4)))
+                    (then
+                      (call $generic-project-specializer (local.get $item) (local.get ,arg))
+                      (local.set $ok) (local.set ,eql)
+                      (br_if $miss (i32.eqz (local.get $ok)))))))))
+        (br $done))
+      (br $miss))
+    (br_if $miss (i32.eqz (ref.is_null (local.get $profile))))
     (return_call $generic-projected-lookup (local.get $recent)
       (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
       (local.get $layout) (local.get $ea) (local.get $eb) (local.get $ec) (local.get $ed)))
@@ -4049,7 +4111,7 @@
       (if (ref.is_null (local.get $cell)) (then (return (i32.const -2))))
       (if (i32.eqz (ref.eq (call $dispatch-class-known (local.get $specializer)) (local.get $cell)))
         (then (return (i32.const -2))))
-      (local.set $cell (call $call-next-property-cell (local.get $properties) ,(clos-library-reference :object)))
+      (local.set $cell (call $generic-specializer-cell (local.get $properties)))
       (if (ref.is_null (local.get $cell)) (then (return (i32.const -2))))
       (local.set $cell (call $car (local.get $cell)))
       (if (i32.eqz (call $lisp-value-p (local.get $cell))) (then (return (i32.const -2))))
@@ -4745,7 +4807,8 @@
   ($generic-key-profile) ($generic-variable-plan) ($generic-variable-plan-ready-p) ($generic-variable-context) ($generic-variable-invoke)
   ($generic-variable-remember) ($generic-hinted-variable-plan) ($generic-variable-effective) ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($method-sequence-step) ($method-sequence) ($method-worker-call) ($prepare-method-worker) ($method-wide-worker)
-  ($method-select) ($method-select-next) ($method-selected-body) ($method-next-worker) ($method-next-fixed) ($method-next-captured)
+  ($method-select) ($method-select-next) ($method-selected-body) ($method-short-body)
+  ($method-next-worker) ($method-next-fixed) ($method-next-captured)
   ($method-fixed) ($method-captured)
   ($standard-method-function-cell) ($checked-method-triple)
   ($method-bound-call) ($method-bound-general) ($method-bound-invoke) ($method-binding)
@@ -4761,7 +4824,7 @@
   ($argument-context) ($argument-context-p) ($argument-context-arguments)
   ($context-argument) ($context-present) ($context-rest) ($check-effective-keywords)
   ($context-keyword-present) ($context-keyword-argument) ($effective-apply) ($keyword-effective-call)
-  ($context-invoke-method) ($call-next-property-cell) ($call-next-property) ($call-next-small-count) ($call-next-small-list-count)
+  ($context-invoke-method) ($call-next-property-cell) ($generic-specializer-cell) ($call-next-property) ($call-next-small-count) ($call-next-small-list-count)
   ($dispatch-ready-cpl) ($call-next-argument-ready-p) ($call-next-replacement-ready-p) ($call-next)
   ($make-funcallable) ($funcallable-state) ($live-dispatch-protocol-p) ($clos-protocol-changed)
   ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)

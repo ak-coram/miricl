@@ -37,10 +37,12 @@
   (setf *editor-threads* (delete-if-not #'live-thread-p *editor-threads*)
         *named-threads* (delete-if-not #'live-thread-p *named-threads* :key #'cdr)))
 
+(defun unregister-thread-locked (thread)
+  (setf *editor-threads* (delete thread *editor-threads*)
+        *named-threads* (delete thread *named-threads* :key #'cdr)))
+
 (defun remove-thread (thread)
-  (with-registry
-    (setf *editor-threads* (delete thread *editor-threads*)
-          *named-threads* (delete thread *named-threads* :key #'cdr)))
+  (with-registry (unregister-thread-locked thread))
   (miricl-threads:with-lock-held ((editor-thread-lock thread))
     (setf (editor-thread-messages thread) nil)))
 
@@ -127,11 +129,17 @@
   (miricl-threads:interrupt-thread (editor-thread-native thread) fn))
 
 (defimplementation kill-thread (thread)
-  (when (and (live-thread-p thread)
+  (when (and (editor-thread-p thread)
              (not (eq (editor-thread-native thread) (miricl-threads:current-thread))))
-    (handler-case (miricl-threads:destroy-thread (editor-thread-native thread))
-      (miricl-threads:thread-error (e)
-        (when (live-thread-p thread) (error e))))))
+    ;; Destruction can interrupt the reader as it enters REMOVE-THREAD,
+    ;; or a new worker before it has installed its cleanup. Retire both
+    ;; registrations when queuing cancellation. Normal cleanup can repeat
+    ;; this after unwinding and still owns the mailbox.
+    (with-registry
+      (when (live-thread-p thread)
+        (miricl-threads:destroy-thread (editor-thread-native thread)))
+      (unregister-thread-locked thread)))
+  (values))
 
 (defun stop-thread-group (group)
   (let ((threads (with-registry

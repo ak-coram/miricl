@@ -1677,7 +1677,9 @@ storage.
 A hit proposes a public unary effective function or a private plan.
 The runtime checks ownership, live history, table roots and mutation
 version, protocol and slot epochs, discriminator, actual classes and
-selected executable. Positive EQL keys check the current object.
+selected executable. A short EQL probe checks the complete profile
+while projecting the active positions. Positive EQL keys check the
+current object.
 Negative keys must exclude every current EQL specializer at that
 position. Comparisons beyond callback-free proof use ordinary dispatch.
 
@@ -1699,10 +1701,12 @@ generic function. Keyword and method checks still apply.
 Standard adapters can consume a packet. Custom effective methods receive
 the public list. Positional bodies can share literal defaults and bindings
 between public and selected calls. Fixed native methods take the lexical
-context in the first slot. After the live method lookup, up to fifteen
-arguments can follow it directly from the checked packet. If the entry
-checkpoint can run Lisp, ordinary application takes a snapshot first.
-More complex lambda lists use ordinary binders.
+context in the first slot. After the live method lookup, fixed calls
+can forward up to four checked operands directly. The runtime builds
+the lexical packet on commitment and pads unused positions with NIL.
+Packet calls can supply up to fifteen arguments after the context.
+If the entry checkpoint can run Lisp, ordinary application takes a
+snapshot first. More complex lambda lists use ordinary binders.
 Context omission needs [[*Executable permissions][proof for the actual entry and count]].
 
 A generic tail call with up to four arguments in a private packet

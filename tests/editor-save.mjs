@@ -48,6 +48,11 @@ async function exercise(image, stale) {
     }
     await run('(editor-idle)', /:EDITOR-IDLE/u);
     if (!stale) return {image: guest.saveImage(), ids};
+    // Keep the first save immediately after real socket shutdown. On the
+    // restored guest, exercise cancellation before a worker even starts.
+    for (const server of servers)
+      await run(`(editor-cancel-new-worker :${server})`, /:EDITOR-CANCELLED/u);
+    guest.saveImage();
   } finally {
     for (const peer of clients.values()) peer.socket.destroy();
     loopback.close();
@@ -55,6 +60,14 @@ async function exercise(image, stale) {
   }
 }
 
-const saved = await exercise(path.join(images, 'miricl.wasm'));
-await exercise(saved.image, saved.ids);
-console.log('Active editor save refusal, shutdown, inactive restore and restart passed.');
+try {
+  const saved = await exercise(path.join(images, 'miricl.wasm'));
+  await exercise(saved.image, saved.ids);
+  console.log('Active editor save refusal, shutdown, inactive restore and restart passed.');
+} catch (error) {
+  // Node can fill the CI log pipe with the embedded adapter URL before
+  // printing the exception. Keep the Lisp backtrace and JS locations.
+  console.error((error.stack ?? String(error)).replaceAll(/data:text\/javascript,[^\s:]+/gu, 'miricl.adapter'));
+  if (error.output) console.error(error.output);
+  process.exitCode = 1;
+}

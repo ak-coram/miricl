@@ -148,6 +148,9 @@
   (if (< price 8) 1 2))
 (defun nonempty-charge (lines)
   (if (not (endp lines)) 1 0))
+(defun sum-charges (items)
+  (if (endp items) 0
+      (+ (first items) (sum-charges (rest items)))))
 (defun charge-option (orders &optional (fee 5))
   (if (endp orders) fee 0))
 (defun charge-reader (fee)
@@ -175,6 +178,8 @@
 (small-charge "bad")
 ;;; negated
 (nonempty-charge 7)
+;;; dotted-charges
+(sum-charges '(1 2 . invalid))
 ;;; optional
 (charge-option 7)
 ;;; captured

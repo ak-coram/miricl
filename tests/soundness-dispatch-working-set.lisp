@@ -41,6 +41,20 @@
       (assert (and (eq saved (second *evicted-receivers*)) (null right) (next-method-p)))
       (call-next-method))))
 
+(defvar *deferred-packet*)
+(defgeneric deferred-packet (a b c d receiver))
+(defmethod deferred-packet (a b c d (receiver evicted-base))
+  (values a b c d receiver))
+(defmethod deferred-packet (a b c (d (eql :last)) (receiver evicted-a))
+  (setq receiver nil d nil)
+  (lambda ()
+    (assert (and (null receiver) (null d) (next-method-p)))
+    (call-next-method)))
+
+(defun check-deferred-packet ()
+  (assert (equal (multiple-value-list (funcall *deferred-packet*))
+                 (list :first nil :middle :last (first *evicted-receivers*)))))
+
 (defun deferred-read-fixture (wide)
   (let* ((left (first *evicted-receivers*)) (right (second *evicted-receivers*))
          (generic (if wide #'deferred-wide #'deferred-read))
@@ -189,6 +203,9 @@
   (check-wide-protocol)
   (check-class-pairs)
   (check-argument-counts)
+  (dotimes (i 3)
+    (setq *deferred-packet* (deferred-packet :first nil :middle :last (first *evicted-receivers*)))
+    (check-deferred-packet))
   (dotimes (pass 3)
     (loop for receiver in *evicted-receivers* for rank from 0 do
       (assert (equal (evicted-call receiver) (list :read rank)))
@@ -196,6 +213,7 @@
   t)
 
 (defun evicted-restored ()
+  (check-deferred-packet)
   (let ((receiver (first *evicted-receivers*)))
     (assert (equal (evicted-second-site receiver) '(:other 0)))
     (evicted-warm)

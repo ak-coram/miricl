@@ -6257,7 +6257,27 @@ local transfers alone. Visit all observers, including recursive edges."
       (wasm-call "native-vector-value"))
     (when (member service '(:checked-aref :poll-return1)) (wasm-call "native-return1"))))
 
-(defun emit-native-instruction (instruction &optional end)
+(defun native-following-marker-p (following end)
+  ;; A terminal projection can still supply the location for validating a
+  ;; raw return. Require an unavoidable later marker in this block. Cross
+  ;; only plain local moves or operations that set their own site if live.
+  (loop repeat 12 for next in following for op = (hir-instruction-opcode next)
+        for out = (hir-instruction-output next) do
+    (case op
+      ((:primary :copy :truth)
+       (let ((in (first (hir-instruction-inputs next))))
+         (unless (and (native-location-local-p in) (native-location-local-p out)
+                      (or (not (eq op :primary)) (native-value-slot *wasm-scalar-groups* in)))
+           (return nil))))
+      ((:function-reference :argument :capture :cell-read) nil)
+      ((:call :control-call :multiple-value-call :restart-signal :poll)
+       (unless (and (eq op :call) (member (gethash next *wasm-inline-simple-calls*) '(:car-cons :cdr-cons)))
+         (return (and (not (native-removable-p next)) (not (native-active-branch-test end next))
+                      (not (and out *wasm-hoisted-values* (native-value-slot *wasm-hoisted-values* out)))
+                      (or (not out) (native-location-local-p out))))))
+      (otherwise (return nil)))))
+
+(defun emit-native-instruction (instruction &optional end following)
   (declare (type simple-vector instruction) (type (or null simple-vector) end))
   ;; Suppress only exact calls consumed by the active branch plan. In
   ;; particular, checked comparisons remain globally nonremovable.
@@ -6326,9 +6346,19 @@ local transfers alone. Visit all observers, including recursive edges."
       (return-from emit-native-instruction nil))
     (when *wasm-location-builder*
       (let ((op (hir-instruction-opcode instruction)))
-        ;; Checked copies already emitted their own marker. A lexical cell
-        ;; represented by plain locals needs no site between observations.
+        ;; Checked copies already emitted their own marker. Direct cons reads
+        ;; and lexical cell moves introduce no observation when both ends
+        ;; are locals. Keep checked or guarded accesses, packet conversions
+        ;; and explicit transitions to spans without a source location.
         (unless (or (member op '(:constant :copy :primary :truth :values :value-ref))
+                    (and (eq op :call) (< (hir-function-debug-level *wasm-current-function*) 2)
+                         (member (gethash instruction *wasm-inline-simple-calls*) '(:car-cons :cdr-cons))
+                         (hir-location-p (hir-instruction-origin instruction))
+                         (native-value-slot *wasm-scalar-groups* output)
+                         (native-location-local-p output)
+                         (native-location-local-p (third inputs))
+                         (not (native-scalar-rest-plan instruction))
+                         (native-following-marker-p following end))
                     (and (member op '(:cell-new :cell-read :cell-write))
                          (< (hir-function-debug-level *wasm-current-function*) 2)
                          (native-value-slot *wasm-local-cells* (if (eq op :cell-new) output (first inputs)))
@@ -6991,8 +7021,8 @@ local transfers alone. Visit all observers, including recursive edges."
     (when (and *wasm-dynamic-bindings* (svref (car *wasm-dynamic-bindings*) (hir-block-id block)))
       (emit-native-restore (hir-block-environment block)))
     (when *wasm-location-builder* (setq *wasm-active-location* nil))
-    (dolist (instruction (hir-block-instructions block))
-      (emit-native-instruction instruction end))
+    (loop for tail on (hir-block-instructions block) do
+      (emit-native-instruction (car tail) end (cdr tail)))
     (let ((terminator (native-emitted-terminator block)))
       (when (and *wasm-location-builder* (native-transfer-location-p block terminator regions))
         (emit-native-location terminator))

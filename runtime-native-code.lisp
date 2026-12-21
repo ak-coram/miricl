@@ -9935,11 +9935,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (then (struct.get $walk $second (local.get $walk)))
     (else (struct.get $walk $first (local.get $walk)))))))
 
-(define-runtime-function $native-walk-push (($state externref) ($value externref)) (externref)
-  (:export-raw "native-walk-push")
-  (:locals ($walk (ref $walk)) ($last (ref null $cons)) ($new (ref $cons)))
-  #@(local.set $walk (call $native-walk-state (local.get $state)))
-  #@(local.set $new (ref.cast (ref $cons) (call $cons (call $native-checked-value (local.get $value)) (ref.null eq))))
+(define-runtime-function $native-walk-append (($walk (ref $walk)) ($value :nullable-object)) ()
+  (:locals ($last (ref null $cons)) ($new (ref $cons)))
+  #@(local.set $new (ref.cast (ref $cons) (call $cons (local.get $value) (ref.null eq))))
   #@(local.set $last (struct.get $walk $last (local.get $walk)))
   (wat-fail-when #@(i32.ne (ref.is_null (local.get $last))
     (ref.is_null (struct.get $walk $result (local.get $walk)))) :malformed-form)
@@ -9949,7 +9947,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ,(wat-fail-when #@(i32.eqz (ref.is_null (struct.get $cons $cdr
         (ref.as_non_null (local.get $last))))) :malformed-form)
       (struct.set $cons $cdr (ref.as_non_null (local.get $last)) (local.get $new))))
-  #@(struct.set $walk $last (local.get $walk) (local.get $new))
+  #@(struct.set $walk $last (local.get $walk) (local.get $new)))
+
+(define-runtime-function $native-walk-push (($state externref) ($value externref)) (externref)
+  (:export-raw "native-walk-push")
+  (:locals ($walk (ref $walk)))
+  #@(local.set $walk (call $native-walk-state (local.get $state)))
+  #@(call $native-walk-append (local.get $walk) (call $native-checked-value (local.get $value)))
   #@(extern.convert_any (struct.get $walk $result (local.get $walk))))
 
 ;; Resolve the actual bank and live private operation. A matching name,
@@ -10031,12 +10035,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 ;; MODE packs (+ - reverse-minus *) below the projection. Projections are
 ;; first, second, CAR of either, CDR of either, invariant and accumulator.
-;; Both projections must pass ingress, even if the body ignores one.
+;; A selected operand must be either an immediate or a physical cons
+;; containing an immediate. The caller validates any unselected operands.
 (define-runtime-section native-cursor-combine-wat ()
-  #@(if (i32.eqz (i32.and (ref.test (ref null i31) (local.get $first))
-                         (ref.test (ref null i31) (local.get $second))))
-    (then (br_if $invalid (i32.eqz (i32.and (call $lisp-value-p (local.get $first))
-                                           (call $lisp-value-p (local.get $second)))))))
   #@(if (i32.lt_u (local.get $mode) (i32.const 24))
     (then
       (local.set $term (select (result (ref null eq)) (local.get $second) (local.get $first)
@@ -10155,6 +10156,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
                   (local.set $offset (i32.shl (i32.add (local.get $slot) (local.get $lane)) (i32.const 1)))
                   (local.set $first (array.get $vector (local.get $pairs) (local.get $offset)))
                   (local.set $second (array.get $vector (local.get $pairs) (i32.add (local.get $offset) (i32.const 1))))
+                  (if (i32.eqz (i32.and (ref.test (ref null i31) (local.get $first))
+                                       (ref.test (ref null i31) (local.get $second))))
+                    (then (br_if $invalid (i32.eqz (i32.and (call $lisp-value-p (local.get $first))
+                                                           (call $lisp-value-p (local.get $second)))))))
                   ,(native-cursor-combine-wat)
                   (struct.set $strong-hash-scan $next (local.get $scan)
                     (i32.add (i32.add (local.get $next) (local.get $lane)) (i32.const 1)))
@@ -10197,10 +10202,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
                 (local.set $first (if (result (ref null eq)) (local.get $kind)
                   (then (local.get $source))
                   (else (struct.get $cons $car (ref.cast (ref $cons) (local.get $source))))))))
+            (if (i32.and (i32.ge_u (local.get $mode) (i32.const 24))
+                         (i32.eqz (ref.test (ref null i31) (local.get $first))))
+              (then (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $first))))))
             ,(native-cursor-combine-wat)
             (if (local.get $collect)
               (then
-                (drop (call $native-walk-push (local.get $state) (extern.convert_any (ref.i31 (i32.wrap_i64 (local.get $sum))))))
+                (call $native-walk-append (ref.as_non_null (local.get $walk)) (ref.i31 (i32.wrap_i64 (local.get $sum))))
                 (local.set $sum (local.get $fixed))))
             (local.set $index (i64.add (local.get $index) (i64.const 1)))
             (struct.set $walk $index (local.get $walk) (local.get $index))
@@ -10226,7 +10234,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (field $second (mut (ref null eq))) (field $result (mut (ref null $cons)))
       (field $last (mut (ref null $cons)))))
   ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-predicate) ($native-cursor-fold)
-  ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-push))
+  ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-append) ($native-walk-push))
 
 (define-runtime-section native-code-runtime-wat ()
   ;; A non-final sibling of final $vector distinguishes these reference

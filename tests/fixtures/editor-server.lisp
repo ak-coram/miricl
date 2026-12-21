@@ -42,6 +42,23 @@
   (funcall (find-symbol "STOP-SERVER" server) port)
   :editor-stopped)
 
+(defun editor-cancel-new-worker (server)
+  (let ((backend (ecase server (:swank :swank/backend) (:slynk :slynk-backend)))
+        (entered nil)
+        worker)
+    ;; Queue cancellation before the worker can install its unwind cleanup.
+    (miricl-threads:without-interrupts
+      (setf worker (funcall (find-symbol "SPAWN" backend) (lambda () (setf entered t))))
+      (funcall (find-symbol "REGISTER-THREAD" backend) 'cancel-test worker)
+      (funcall (find-symbol "KILL-THREAD" backend) worker))
+    (assert (handler-case
+                (progn (miricl-threads:join-thread
+                        (funcall (find-symbol "EDITOR-THREAD-NATIVE" backend) worker))
+                       nil)
+              (miricl-threads:abnormal-exit () t)))
+    (assert (not entered))
+    :editor-cancelled))
+
 (defun editor-authentication (server enabled)
   (setf (symbol-value (find-symbol "*CONNECTION-SECRET*" server))
         (and enabled "editor fixture λ"))

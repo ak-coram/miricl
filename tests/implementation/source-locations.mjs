@@ -257,6 +257,12 @@ function checkPredicates(vm) {
     assert.equal(source.slice(site.start, site.end), expression, report.text);
     assert.equal(site.excerpt, undefined);
   }
+  // The direct reads leave the recursive call visible in its caller.
+  const dotted = failure(vm, 'dotted-charges');
+  const sites = dotted.frames.filter(({site}) => site?.source === 'tests.lisp')
+    .map(({site}) => source.slice(site.start, site.end));
+  assert.equal(sites[0], '(endp items)', dotted.text);
+  assert.ok(sites.slice(1).includes('(sum-charges (rest items))'), dotted.text);
   const hidden = failure(vm, 'hidden-charge');
   assert.ok(!hidden.frames.some(row => row.site?.source === 'tests.lisp'), hidden.text);
   // An out-of-line callback may still have the enclosing MAPC as its caller.
