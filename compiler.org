@@ -2364,11 +2364,12 @@ An executable marker selects a location in the current activation.
 The portable interpreter reads the marker in its block. Native code calls
 the site import, and the final module decoder finds surviving markers
 after rewriting and relocation. To record a native site, the runtime
-checks the owner's live map. The per-thread backtrace ring can hold
-that map and the marker number alongside the owner until inspection,
-displacement or a marker that needs the general decoder. These operations
-materialize a separate frame so that reusing the slot cannot change a
-displaced caller's site.
+checks the owner's live map. Each thread keeps the owner, map and marker
+number together in a ring. The ring grows on demand from 64 to 512
+activations without changing slot offsets. Reports still show at
+most 64 frames. Inspection, displacement and markers that need the
+general decoder materialize a separate frame so that slot reuse cannot
+change a displaced caller's site.
 
 Error backtraces show the active expression in the innermost frame and
 the call site in each caller when those locations are available.

@@ -160,9 +160,8 @@
       (if (ref.is_null (local.get $function))
         (then (local.set $function (call $canonical-builtin-function (local.get $id) (i32.const 0)))))))
   #@(local.set $backtrace-depth (global.get $backtrace-depth))
-  #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-  #@(local.set $backtrace-frame (call $materialize-backtrace-frame (local.get $backtrace-slot)))
-  #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get $name))
+  #@(local.set $backtrace-frame (call $push-backtrace-frame
+    (local.tee $backtrace-slot ,(backtrace-slot-wat '(local.get $backtrace-depth))) (local.get $name)))
   #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const 1)))
   #@(call $clear-values)
   ;; TAIL is the collector's checked, owned overflow spine. Read its values

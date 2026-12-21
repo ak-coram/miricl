@@ -407,7 +407,7 @@
 ;; marker probe does not run Lisp or poll, so the slot remains current.
 (define-runtime-section active-frame-wat ()
   #@(if (i32.eqz (global.get $backtrace-depth)) (then (return)))
-  #@(local.set $slot (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)))
+  #@(local.set $slot ,(backtrace-slot-wat))
   #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot))))
 
 (define-runtime-section write-frame-location-wat (source &optional constructor)
@@ -498,11 +498,11 @@
         (br_if $miss (i32.or (i32.gt_u (local.get $count) (i32.const 4096))
                               (i32.gt_u (local.get $index) (local.get $count))))
         (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (global.get $backtrace-frames)
-          (i32.add (local.get $slot) (i32.const 64)))))
+          (i32.add (local.get $slot) (i32.const 1)))))
           (then (array.set $objects (global.get $backtrace-frames)
-            (i32.add (local.get $slot) (i32.const 64)) (local.get $map))))
+            (i32.add (local.get $slot) (i32.const 1)) (local.get $map))))
         (array.set $objects (global.get $backtrace-frames)
-          (i32.add (local.get $slot) (i32.const 128)) (ref.i31 (local.get $index)))
+          (i32.add (local.get $slot) (i32.const 2)) (ref.i31 (local.get $index)))
         (return))
       (ref.null eq)))
     (return_call $native-site-slow (local.get $function) (local.get $index) (local.get $slot)
@@ -528,7 +528,7 @@
     (if (global.get $backtrace-depth)
       (then
         (local.set $frame (array.get $objects (global.get $backtrace-frames)
-          (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))))
+          ,(backtrace-slot-wat)))
         (br_if $miss (ref.eq (local.get $code) (local.get $frame)))
         (if (call $located-frame-p (local.get $frame))
           (then (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $frame)))
@@ -4695,10 +4695,8 @@
   #@(local.set $name (call $native-checked-designator (local.get $function)))
   (wat-fail-when #@(i32.eqz (ref.test (ref $native-function) (local.get $name))) :malformed-form)
   #@(local.set $depth (global.get $backtrace-depth))
-  #@(local.set $frame (call $materialize-backtrace-frame
-    (i32.and (local.get $depth) (i32.const 63))))
-  #@(array.set $objects (global.get $backtrace-frames)
-    (i32.and (local.get $depth) (i32.const 63)) (local.get $name))
+  #@(local.set $frame (call $push-backtrace-frame
+    ,(backtrace-slot-wat '(local.get $depth)) (local.get $name)))
   #@(global.set $backtrace-depth (i32.add (local.get $depth) (i32.const 1)))
   #@(call $clear-values)
   #@(local.get $depth)
@@ -4713,7 +4711,7 @@
     #@(local.set $frame (call $native-checked-value (local.get $saved)))
     results
     #@(call $replace-backtrace-frame
-      (i32.and (local.get $depth) (i32.const 63)) (local.get $frame))
+      ,(backtrace-slot-wat '(local.get $depth)) (local.get $frame))
     #@(global.set $backtrace-depth (local.get $depth))))
 
 (define-runtime-function $native-frame-leave
@@ -4749,7 +4747,7 @@
   #@(call $thread-checkpoint)
   #@(if (global.get $backtrace-depth)
     (then (call $replace-backtrace-frame
-      (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+      ,(backtrace-slot-wat)
       ,(native-object '(local.get $function)))))
   #@(call $clear-values)
   #@(local.get $function))
@@ -5009,7 +5007,7 @@
                   (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (ref.null extern))))
               (if (global.get $backtrace-depth)
                 (then (call $replace-backtrace-frame
-                  (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
+                  ,(backtrace-slot-wat) (local.get $name))))
               (call $clear-values)
               (return_call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (local.get $count)
                 (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
@@ -5020,7 +5018,7 @@
           (br_if $not-direct (ref.is_null (struct.get $native-function $direct (ref.as_non_null (local.get $body)))))
           (if (global.get $backtrace-depth)
             (then (call $replace-backtrace-frame
-              (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
+              ,(backtrace-slot-wat) (local.get $name))))
           (call $clear-values)
           (return_call_ref $native-direct-entry
             (extern.convert_any (local.get $name)) (extern.convert_any (local.get $a))
@@ -5107,7 +5105,7 @@
       (br_if $ordinary (ref.test (ref $native-debug-function) (local.get $body)))
       (if (global.get $backtrace-depth)
         (then (call $replace-backtrace-frame
-          (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+          ,(backtrace-slot-wat)
           (local.get $body))))
       (call $clear-values)
       (return_call_ref $native-entry
@@ -5184,7 +5182,7 @@
           (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
         (if (global.get $backtrace-depth)
           (then (call $replace-backtrace-frame
-            (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $worker))))
+            ,(backtrace-slot-wat) (local.get $worker))))
         (call $clear-values)
         (return_call_ref $native-scalar-entry (extern.convert_any (local.get $worker))
           (i32.add (local.get $count) (i32.const 1)) (extern.convert_any (local.get $context))
@@ -5200,7 +5198,7 @@
         ;; Match native tail entry's frame/value contract before callbacks.
         (if (global.get $backtrace-depth)
           (then (call $replace-backtrace-frame
-            (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+            ,(backtrace-slot-wat)
             (local.get $gf))))
         (call $clear-values)
         (return (extern.convert_any (call $generic-recent-invoke-ready
@@ -5213,7 +5211,7 @@
     ;; interval. The dispatcher already supplied the cooperative checkpoint.
     (if (global.get $backtrace-depth)
       (then (call $replace-backtrace-frame
-        (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+        ,(backtrace-slot-wat)
         (local.get $body))))
     (call $clear-values)
     (return_call_ref $native-direct-entry
@@ -5920,7 +5918,7 @@
            (then
              (if (global.get $backtrace-depth)
                (then (call $replace-backtrace-frame
-                 (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)) (local.get $name))))
+                 ,(backtrace-slot-wat) (local.get $name))))
              (call $clear-values)
              (return_call_ref $native-wide-entry ,@',call-operands)))
          (local.set $proof (struct.get $native-direct-code $call-proof (local.get $direct)))

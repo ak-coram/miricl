@@ -2,14 +2,19 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-;; The private 64-frame ring has three lanes. A non-null map denotes a
-;; native site published on an unwrapped owner. Its i31 index and exact
-;; map are captured together. Replacement always discards that map and
-;; never retains an old owner. A stale immediate index retains no roots.
+;; Keep the diagnostic window at 64 frames. The private ring starts at
+;; that size but can retain 512 activations before displacing a caller.
+;; Consecutive owner, map and index cells keep slot addresses independent
+;; of growth, even across a callback, suspension or exceptional return.
+(defun backtrace-slot-wat (&optional (depth '(i32.sub (global.get $backtrace-depth) (i32.const 1))))
+  `(i32.mul (i32.and ,depth (i32.const 511)) (i32.const 3)))
+
+;; A non-null map denotes a native site published on an unwrapped owner.
+;; Replacement discards the map. A stale i31 index retains no roots.
 (define-runtime-function $replace-backtrace-frame (($slot i32) ($replacement :nullable-object)) ()
   #@(array.set $objects (global.get $backtrace-frames) (local.get $slot) (local.get $replacement))
   #@(array.set $objects (global.get $backtrace-frames)
-    (i32.add (local.get $slot) (i32.const 64)) (ref.null eq)))
+    (i32.add (local.get $slot) (i32.const 1)) (ref.null eq)))
 
 ;; Only diagnostics, a displaced caller, and the general marker decoder
 ;; need a wrapper. A displaced frame can cross the host boundary, so it
@@ -18,13 +23,37 @@
   (:locals ($map :nullable-object) ($frame :nullable-object))
   #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot)))
   #@(if (ref.is_null (local.tee $map (array.get $objects (global.get $backtrace-frames)
-    (i32.add (local.get $slot) (i32.const 64))))) (then (return (local.get $frame))))
+    (i32.add (local.get $slot) (i32.const 1))))) (then (return (local.get $frame))))
   #@(local.set $frame ,(wat-new-object #@(i32.const 9)
     :n #@(i31.get_u (ref.cast (ref i31) (array.get $objects (global.get $backtrace-frames)
-      (i32.add (local.get $slot) (i32.const 128)))))
+      (i32.add (local.get $slot) (i32.const 2)))))
     :a #@(local.get $frame) :b #@(local.get $map) :c #@(global.get $location-marker)))
   #@(call $replace-backtrace-frame (local.get $slot) (local.get $frame))
   #@(local.get $frame))
+
+(define-runtime-function $grow-backtrace-frames () ()
+  (:locals ($size i32) ($grown (ref $objects)))
+  ;; Push visits slots in order, even for paired applications. One
+  ;; doubling therefore fits the entire next triple, up to 1536 cells.
+  #@(local.set $size (array.len (global.get $backtrace-frames)))
+  #@(local.set $grown (array.new_default $objects (i32.add (local.get $size) (local.get $size))))
+  #@(array.copy $objects $objects (local.get $grown) (i32.const 0)
+    (global.get $backtrace-frames) (i32.const 0) (local.get $size))
+  ;; The running thread's last saved context may still hold the old
+  ;; array until the next switch. Release the copied references now.
+  #@(array.fill $objects (global.get $backtrace-frames) (i32.const 0) (ref.null eq) (local.get $size))
+  #@(global.set $backtrace-frames (local.get $grown)))
+
+(define-runtime-function $push-backtrace-frame (($slot i32) ($owner :nullable-object)) (:nullable-object)
+  #@(if (i32.ge_u (local.get $slot) (array.len (global.get $backtrace-frames)))
+    (then (call $grow-backtrace-frames)))
+  ;; Keep the previous owner on the stack. Only a displaced marked
+  ;; frame needs a wrapper and a map clear before installing the owner.
+  #@(if (result (ref null eq)) (ref.is_null (array.get $objects (global.get $backtrace-frames)
+    (i32.add (local.get $slot) (i32.const 1))))
+    (then (array.get $objects (global.get $backtrace-frames) (local.get $slot)))
+    (else (call $materialize-backtrace-frame (local.get $slot))))
+  #@(array.set $objects (global.get $backtrace-frames) (local.get $slot) (local.get $owner)))
 
 ;; Only resolve names on error. Active slots may hold function objects, but
 ;; snapshots retain names alone, never a closure's arguments or environment.
@@ -71,7 +100,7 @@
   #@(array.fill $objects (global.get $backtrace-sites) (i32.const 0) (ref.null eq) (i32.const 64))
   #@(block $done (loop $next (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
     (local.set $frame (call $materialize-backtrace-frame
-      (i32.and (i32.sub (i32.sub (global.get $backtrace-depth) (i32.const 1)) (local.get $i)) (i32.const 63))))
+      ,(backtrace-slot-wat '(i32.sub (i32.sub (global.get $backtrace-depth) (i32.const 1)) (local.get $i)))))
     (array.set $objects (global.get $backtrace-sites) (local.get $i) (call $frame-location (local.get $frame)))
     (array.set $objects (global.get $backtrace-saved) (local.get $i)
       (call $backtrace-name (call $frame-owner (local.get $frame))))
@@ -147,4 +176,5 @@
   #@(global $backtrace-saved (mut (ref $objects)) (array.new_default $objects (i32.const 64)))
   #@(global $backtrace-sites (mut (ref $objects)) (array.new_default $objects (i32.const 64)))
   ($replace-backtrace-frame) ($materialize-backtrace-frame)
+  ($grow-backtrace-frames) ($push-backtrace-frame)
   ($backtrace-name) ($capture-backtrace) ($print-backtrace-name) ($print-backtrace) ($format-backtrace))

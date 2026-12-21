@@ -4,19 +4,17 @@
 
 (defun wat-apply-frame (expression &optional (owner '$name) outer)
   ;; Reuse a bounded ring, restoring overwritten entries on return as well as
-  ;; nonlocal exits. No frame objects or argument lists are allocated here.
+  ;; nonlocal exits. Most pushes reuse a vacant slot.
   (runtime-wat-sequence
     #@(local.set $backtrace-depth (global.get $backtrace-depth))
-    #@(local.set $backtrace-slot (i32.and (local.get $backtrace-depth) (i32.const 63)))
-    #@(local.set $backtrace-frame (call $materialize-backtrace-frame (local.get $backtrace-slot)))
-    #@(array.set $objects (global.get $backtrace-frames) (local.get $backtrace-slot) (local.get ,(or outer owner)))
+    #@(local.set $backtrace-frame (call $push-backtrace-frame
+      (local.tee $backtrace-slot ,(backtrace-slot-wat '(local.get $backtrace-depth))) (local.get ,(or outer owner))))
     ;; Two adjacent Lisp activations can share the dynamic root snapshot
     ;; if no guest call or checkpoint can intervene. Keep both names live.
     (if outer
-        (runtime-wat-sequence
-          #@(local.set $inner-slot (i32.and (i32.add (local.get $backtrace-depth) (i32.const 1)) (i32.const 63)))
-          #@(local.set $inner-frame (call $materialize-backtrace-frame (local.get $inner-slot)))
-          #@(array.set $objects (global.get $backtrace-frames) (local.get $inner-slot) (local.get ,owner)))
+        #@(local.set $inner-frame (call $push-backtrace-frame
+          (local.tee $inner-slot ,(backtrace-slot-wat '(i32.add (local.get $backtrace-depth) (i32.const 1))))
+          (local.get ,owner)))
         "")
     #@(global.set $backtrace-depth (i32.add (local.get $backtrace-depth) (i32.const ,(if outer 2 1))))
     #@(call $clear-values)
@@ -855,7 +853,7 @@
           (then (if (i32.or (i32.eqz (ref.is_null (call $native-location-code (local.get $name))))
                             (i32.eq (call $value-n (local.get $name)) (i32.const 2147483641)))
             (then (call $replace-backtrace-frame
-              (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63))
+              ,(backtrace-slot-wat)
               (local.get $name))))))))
   #@(if (i32.ne (call $tag (local.get $name)) (i32.const 8))
       (then (global.set $undefined-name (local.get $name))

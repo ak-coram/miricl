@@ -456,7 +456,7 @@
     (local.set $n (i32.sub (local.get $n) (i32.const 1)))
     (if (local.get $live)
       (then
-        (local.set $index (i32.and (i32.sub (i32.sub (local.get $depth) (i32.const 1)) (local.get $n)) (i32.const 63)))
+        (local.set $index ,(backtrace-slot-wat '(i32.sub (i32.sub (local.get $depth) (i32.const 1)) (local.get $n))))
         (local.set $frame (call $materialize-backtrace-frame (local.get $index)))
         (local.set $out (call $cons (call $cons (call $backtrace-name (call $frame-owner (local.get $frame)))
           (call $frame-location (local.get $frame))) (local.get $out))))

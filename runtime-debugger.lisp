@@ -74,7 +74,7 @@
     (then
       (local.set $name (if (result (ref null eq)) (global.get $backtrace-depth)
         (then (call $backtrace-name (call $materialize-backtrace-frame
-          (i32.and (i32.sub (global.get $backtrace-depth) (i32.const 1)) (i32.const 63)))))
+          ,(backtrace-slot-wat))))
         (else (call $symbol (i32.const ,(runtime-symbol-id 'eval))))))
       (local.set $frame (call $vector-from-list
         (call $cons (local.get $name) (call $cons (ref.null eq)
