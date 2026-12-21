@@ -14,6 +14,11 @@
             [xs alias (next alias)]))
         [(range 30 35) (nthnext (vec (range 35)) 30)]))
 (def cursor-offset (atom 0))
+(def saved-pulls (atom []))
+(def saved-tail (lazy-seq (swap! saved-pulls conj :tail) (list false nil)))
+(def saved-view (with-meta saved-tail {:saved true}))
+(def saved-prefix (lazy-seq (swap! saved-pulls conj :head) (cons :now saved-tail)))
+(def saved-cursor (seq saved-prefix))
 
 (defprotocol Stored (stored [this]))
 (deftype Saved [v] Stored (stored [_] v) clojure.lang.IFn (invoke [_] v))
@@ -31,6 +36,13 @@
 ;; Only the guest function survives in a Var. Each invocation constructs fresh
 ;; host objects, including after the image is restored in a fresh JS realm.
 (defn saved-callback [x & args] (+ x 2))
+(def saved-functions
+  (let [make (fn [x]
+               (fn self ([n & more]
+                         (if (zero? n) [self x more] (self (dec n) x)))))
+        a (make nil)
+        b (make false)]
+    [a b (with-meta b {:saved true})]))
 (def saved-add +)
 (def saved-inc-prime inc')
 (defn saved-inline-increment [x] (inc' x))

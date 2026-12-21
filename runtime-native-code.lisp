@@ -626,40 +626,50 @@
 ;; ID zero selects scalar TYPEP literals. For setters, also check every
 ;; name and the canonical binding of the supplied accessor ID.
 (define-runtime-function $native-loop-literals-p (($owner externref) ($slots i32) ($id i32)) (i32)
-  (:locals ($bank (ref null $vector-base)) ($name :nullable-object) ($pair (ref $cons))
-           ($symbol (ref $obj)) ($length i32) ($index i32) ($fn :nullable-object))
-  #@(block $miss
+  (:locals ($bank (ref null $vector-base)) ($pair (ref $cons)) ($length i32) ($index i32)
+           ($setf (ref null $obj)) ($accessor (ref null $obj)) ($fn :nullable-object))
+  #@(block $miss (result (ref null eq))
     (call $native-transfer-bank (local.get $owner)) (local.set $length) (local.set $bank)
+    ;; No service can intervene. Validate both expected symbols once, then
+    ;; require those exact objects in every live pair. Avoid signaling ID
+    ;; or SYMBOLP on malformed speculative operands.
+    (if (local.get $id)
+      (then
+        (if (i32.ge_u (local.get $id) (i32.const ,(length *runtime-symbols*)))
+          (then (return (i32.const 0))))
+        ,@(loop for symbol in '($setf $accessor)
+                for id in (list `(i32.const ,(runtime-symbol-id 'setf)) '(local.get $id))
+                append `((local.set ,symbol (br_on_cast_fail $miss (ref null eq) (ref $obj)
+                           (array.get $objects (global.get $symbols) ,id)))
+                         (if (i32.or (i32.ne ,(wat-header-kind `(local.get ,symbol)) (i32.const 6))
+                                     (i32.ne (struct.get $obj $n (local.get ,symbol)) ,id))
+                           (then (return (i32.const 0))))))))
     (loop $next
       (local.set $index (i32.sub (i32.and (local.get $slots) (i32.const 255)) (i32.const 1)))
-      (br_if $miss (i32.ge_u (local.get $index) (local.get $length)))
-      (local.set $name (array.get $vector-base (local.get $bank) (local.get $index)))
+      (if (i32.ge_u (local.get $index) (local.get $length)) (then (return (i32.const 0))))
       ;; A physical cons passes both NATIVE-LITERAL and NATIVE-CHECKED-VALUE.
       ;; Scalar TYPEP then compares immediate bounds without reading the list.
-      (if (i32.eqz (local.get $id))
-        (then (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $name)))))
-        (else
-          ;; ID and SYMBOLP can signal on corrupt headers. Check both cells
-          ;; without invoking either, even for an impossible later reference.
-          ,@(loop for id in (list `(i32.const ,(runtime-symbol-id 'setf)) '(local.get $id))
-                  append `((br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $name))))
-                           (local.set $pair (ref.cast (ref $cons) (local.get $name)))
-                           (local.set $name (struct.get $cons $car (local.get $pair)))
-                           (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
-                           (local.set $symbol (ref.cast (ref $obj) (local.get $name)))
-                           (br_if $miss (i32.ne ,(wat-header-kind '(local.get $symbol)) (i32.const 6)))
-                           (br_if $miss (i32.ne (struct.get $obj $n (local.get $symbol)) ,id))
-                           (br_if $miss (i32.eqz (ref.eq (local.get $symbol) (call $symbol ,id))))
-                           (local.set $name (struct.get $cons $cdr (local.get $pair)))))
-          (br_if $miss (i32.eqz (ref.is_null (local.get $name))))))
+      (local.set $pair (br_on_cast_fail $miss (ref null eq) (ref $cons)
+        (array.get $vector-base (local.get $bank) (local.get $index))))
+      (if (local.get $id)
+        (then
+          (if (i32.eqz (ref.eq (struct.get $cons $car (local.get $pair)) (local.get $setf)))
+            (then (return (i32.const 0))))
+          (local.set $pair (br_on_cast_fail $miss (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $pair))))
+          (if (i32.eqz (i32.and (ref.eq (struct.get $cons $car (local.get $pair)) (local.get $accessor))
+                               (ref.is_null (struct.get $cons $cdr (local.get $pair)))))
+            (then (return (i32.const 0))))))
       (local.set $slots (i32.shr_u (local.get $slots) (i32.const 8)))
       (br_if $next (local.get $slots)))
     (if (i32.eqz (local.get $id)) (then (return (i32.const 1))))
-    (local.set $fn (call $symbol-index-get (global.get $setf-bindings) (local.get $id)))
-    (br_if $miss (i32.ne (call $native-function-header-code (local.get $fn))
-      (i32.sub (i32.const -1) (local.get $id))))
-    (return (ref.eq (local.get $fn) (array.get $objects (global.get $canonical-builtin-functions)
-      (i32.add (i32.shl (local.get $id) (i32.const 1)) (i32.const 1))))))
+    (local.set $fn (array.get $objects (struct.get $symbol-index $dense (global.get $setf-bindings))
+      (local.get $id)))
+    (return (i32.and (i32.eq (call $native-function-header-code (local.get $fn))
+                             (i32.sub (i32.const -1) (local.get $id)))
+      (ref.eq (local.get $fn) (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.add (i32.shl (local.get $id) (i32.const 1)) (i32.const 1)))))))
+  #@(drop)
   #@(i32.const 0))
 
 ;; Scalar path. Gather the old window, then commit its final field mapping.
@@ -968,12 +978,111 @@
 ;; binding and builtin header before charging its fixed success path.
 (define-runtime-function $native-transfer-reader-p (($id i32)) (i32)
   (:locals ($function :nullable-object))
+  ;; Callers establish a dense bootstrap ID before the first array read.
   #@(local.set $function (array.get $objects (global.get $canonical-builtin-functions)
     (i32.shl (local.get $id) (i32.const 1))))
   #@(i32.and (ref.eq (local.get $function)
-    (call $symbol-index-get (global.get $standard-function-bindings) (local.get $id)))
+    (array.get $objects (struct.get $symbol-index $dense (global.get $standard-function-bindings))
+      (local.get $id)))
     (i32.eq (call $native-function-header-code (local.get $function))
       (i32.add (local.get $id) (i32.const 1)))))
+
+;; A negative result leaves the checked sequence operation in charge.
+;; Read the live fill pointer only after validating the rank and extent.
+(define-runtime-function $native-loop-length (($x :nullable-object) ($text i32)) (i32)
+  (:locals ($array (ref $array)) ($size i32) ($kind i32) ($fill i32))
+  #@(block $miss
+    (if (ref.test (ref $packed-vector) (local.get $x))
+      (then (local.set $size (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $x))))
+            (local.set $kind (call $packed-kind (local.get $x))))
+      (else
+        (if (ref.test (ref $vector) (local.get $x))
+          (then (br_if $miss (local.get $text))
+            (return_call $vector-shape-length (ref.cast (ref $vector) (local.get $x)))))
+        (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $x))))
+        (local.set $array (ref.cast (ref $array) (local.get $x)))
+        (local.set $size (call $array-rank1-header-dimension (local.get $array)))
+        (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+        (local.set $kind (call $array-flags-kind (struct.get $obj $n (local.get $array))))
+        (br_if $miss (i32.gt_u (local.get $kind) (i32.const 38)))
+        (local.set $fill (struct.get $array $fill (local.get $array)))
+        (if (i32.ge_s (local.get $fill) (i32.const 0)) (then (local.set $size (local.get $fill))))))
+    (if (local.get $text)
+      (then (br_if $miss (i32.and (i32.ne (local.get $kind) (i32.const 1))
+                                  (i32.ne (local.get $kind) (i32.const 3))))))
+    (return (local.get $size)))
+  #@(i32.const -1))
+
+;; Only the caller commits polls and value cleanup. Nonpositive selectors
+;; represent existing inline calls. Positive selectors must be exact live
+;; standard readers, even when called by independently supplied Wasm.
+(define-runtime-function $native-loop-read (($value externref) ($code i32)) (externref i32)
+  (:export-raw "native-loop-read")
+  (:locals ($x :nullable-object) ($id i32) ($header (ref $obj)) ($size i32))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get $value)))))
+    (local.set $x ,(native-object '(local.get $value)))
+    (block $number
+      (block $length
+        (block $character
+          (br_if $length (i32.eqz (local.get $code)))
+          (br_if $character (i32.eq (local.get $code) (i32.const -2)))
+          ;; Only general and list LENGTH accept NIL without a traversal.
+          (if (i32.le_s (local.get $code) (i32.const 0))
+            (then
+              (if (i32.ne (local.get $code) (i32.const -1))
+                (then (br_if $miss (i32.ne (local.get $code) (i32.const -3)))
+                      (br_if $miss (i32.eqz (ref.is_null (local.get $x))))))
+              (br_if $number (ref.is_null (local.get $x))) (br $length)))
+          (br_if $miss (global.get $debug-evaluating))
+          (local.set $id (i32.sub (local.get $code) (i32.const 1)))
+          (block $allowed
+            ,(wat-symbol-branch '(local.get $id) (miricl-compiler::native-loop-readers)
+               (wat-fragment #@(br $allowed)))
+            (br $miss))
+          (br_if $miss (i32.eqz (call $native-transfer-reader-p (local.get $id))))
+          (br_if $length (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'length))))
+          ,(wat-symbol-branch '(local.get $id) '(char-code char-int) (wat-fragment #@(br $character)))
+          ,(wat-symbol-branch '(local.get $id) '(array-rank array-total-size)
+             (runtime-wat-sequence
+               #@(local.set $size (call $array-shape-query (local.get $id) (local.get $x)
+                 (ref.null eq) (i32.const 0)))
+               #@(br $number)))
+          (block $text
+            ;; STRING on a string returns it unchanged without clearing
+            ;; values. Admit it only when the group clear is a no-op.
+            (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'string)))
+              (then (if (i32.or (ref.test (ref $packed-vector) (local.get $x))
+                               (ref.test (ref $array) (local.get $x)))
+                      (then (br_if $miss (i32.eqz ,(values-cleared-p-wat))) (br $text)))))
+            (if (i32.eqz (ref.is_null (local.get $x)))
+              (then
+                (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $x))))
+                (local.set $header (ref.cast (ref $obj) (local.get $x)))
+                (br_if $miss (i32.ne ,(wat-header-kind '(local.get $header)) (i32.const 6)))
+                (br_if $miss (i32.eq (struct.get $obj $n (local.get $header)) (i32.const -1)))))
+            ,(wat-symbol-branch '(local.get $id) '(symbol-package keywordp)
+               (runtime-wat-sequence
+                 #@(local.set $x (call $symbol-home (local.get $x)))
+                 #@(if (i32.eqz (ref.is_null (local.get $x)))
+                   (then (br_if $miss (ref.is_null (call $package-node-header (local.get $x)
+                     (i32.const 12) (i32.const 1))))))
+                 #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'keywordp)))
+                   (then (local.set $x (call $bool (ref.eq (local.get $x) (global.get $keyword-package))))))
+                 #@(return (extern.convert_any (local.get $x)) (i32.const 1))))
+            (local.set $x (call $symbol-name (local.get $x))))
+          (br_if $miss (i32.lt_s (call $native-loop-length (local.get $x) (i32.const 1)) (i32.const 0)))
+          (return (extern.convert_any (local.get $x)) (i32.const 1)))
+        (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $x))))
+        (local.set $header (ref.cast (ref $obj) (local.get $x)))
+        (br_if $miss (i32.ne ,(wat-header-kind '(local.get $header)) (i32.const 16)))
+        (local.set $size (struct.get $obj $n (local.get $header)))
+        (br_if $miss ,(wat-invalid-character-code '(local.get $size)))
+        (br $number))
+      (local.set $size (call $native-loop-length (local.get $x) (i32.const 0))))
+    (br_if $miss (i32.lt_s (local.get $size) (i32.const 0)))
+    (return (extern.convert_any (ref.i31 (local.get $size))) (i32.const 1)))
+  #@(ref.null extern) #@(i32.const 0))
 
 ;; Read-only admission. A zero count leaves every ordinary observation to
 ;; the original loop. The low byte of MODE counts actual observations per
@@ -1107,7 +1216,13 @@
       (else
         (br_if $miss (local.get $axis))
         (if (ref.test (ref $packed-vector) (local.get $array))
-          (then (local.set $total (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $array)))))
+          (then
+            ;; The entire flat vector is its own region. A positive
+            ;; capacity checks the live hash, kind and exact block count
+            ;; and excludes the empty element type.
+            (local.set $total (call $packed-capacity (ref.cast (ref $packed-vector) (local.get $array))))
+            (local.set $kind (call $packed-kind (local.get $array)))
+            (local.set $data (call $packed-blocks (local.get $array))))
           (else
             (br_if $miss (i32.eqz (ref.test (ref $array) (local.get $array))))
             (local.set $header (ref.cast (ref $array) (local.get $array)))
@@ -1116,10 +1231,12 @@
               (else (call $array-header-extent (local.get $header)))))))
         (br_if $miss (i32.le_s (local.get $total) (i32.const 0)))
         (local.set $extent (local.get $total))))
-    (call $packed-region (local.get $array) (i32.const 0) (local.get $total) (i32.const 0))
-    (local.set $kind) (local.set $offset) (local.set $data)
-    (br_if $miss (ref.is_null (local.get $data)))
-    (local.set $origin (i32.add (local.get $origin) (local.get $offset)))
+    (if (ref.is_null (local.get $data))
+      (then
+        (call $packed-region (local.get $array) (i32.const 0) (local.get $total) (i32.const 0))
+        (local.set $kind) (local.set $offset) (local.set $data)
+        (br_if $miss (ref.is_null (local.get $data)))
+        (local.set $origin (i32.add (local.get $origin) (local.get $offset)))))
     (if (i32.eq (local.get $precision) (i32.const 2))
       (then (return (extern.convert_any (local.get $data)) (local.get $origin) (local.get $stride)
                     (call $native-packed-kind-layout (local.get $kind) (local.get $extent)))))
@@ -3342,22 +3459,35 @@
   #@(global.set $native-prepared-key (ref.null $native-prepare-key))
   #@(global.set $native-prepared-packet (ref.null $objects)))
 
-(define-runtime-section native-bulk-arguments-wat (args prepare)
-  (if prepare #@(call $native-forget-prepared) "")
+(define-runtime-section native-bulk-arguments-wat (args)
   (wat-fail-when #@(i32.ge_u
     (i32.sub (local.get $count) (i32.const ,(1+ (ash (length args) -1))))
     (i32.const ,(ash (length args) -1))) :malformed-form)
-  #@(local.set $packet (array.new_default $objects (local.get $count)))
-  (runtime-wat-forms
-    (loop for index from 0 below (length args) by 16 collect
-      `(call $native-fill-bulk (local.get $packet) (i32.const ,index)
-         ,@(loop for name in (nthcdr index args) repeat 16 collect `(local.get ,name)))))
-  (if prepare
-      (runtime-wat-sequence
-        #@(global.set $native-prepared-key (struct.new_default $native-prepare-key))
-        #@(global.set $native-prepared-packet (local.get $packet))
-        #@(extern.convert_any (global.get $native-prepared-key)))
-      #@(extern.convert_any (local.get $packet))))
+  ;; A full packet needs neither padding checks nor a second pass over
+  ;; the fresh storage. Both paths admit every actual in argument order.
+  #@(local.set $packet (if (result (ref $objects))
+    (i32.eq (local.get $count) (i32.const ,(length args)))
+    (then (array.new_fixed $objects ,(length args)
+      ,@(loop for name in args collect `(call $native-bulk-value (local.get ,name)))))
+    (else
+      (local.set $packet (array.new_default $objects (local.get $count)))
+      ,@(loop for index from 0 below (length args) by 16 collect
+          `(call $native-fill-bulk (local.get $packet) (i32.const ,index)
+             ,@(loop for name in (nthcdr index args) repeat 16 collect `(local.get ,name))))
+      (local.get $packet))))
+  #@(extern.convert_any (local.get $packet)))
+
+(define-runtime-section native-prepare32-wat (args)
+  ;; Invalidate before even the count check. A direct, intramodule call
+  ;; to the same checked constructor gives us a fresh, unexposed array.
+  ;; Both wide activations return before the separate dispatch operation.
+  #@(call $native-forget-prepared)
+  #@(local.set $packet (ref.cast (ref $objects) (any.convert_extern
+    (call $native-args32 (local.get $count)
+      ,@(loop for name in args collect `(local.get ,name))))))
+  #@(global.set $native-prepared-key (struct.new_default $native-prepare-key))
+  #@(global.set $native-prepared-packet (local.get $packet))
+  #@(extern.convert_any (global.get $native-prepared-key)))
 
 (defmacro define-native-bulk-arguments (name export width &optional prepare)
   (let ((args (loop for i below width collect (intern (format nil "$ARG~D" i) :miricl))))
@@ -3365,7 +3495,7 @@
          (($count i32) ,@(loop for arg in args collect (list arg 'externref))) (externref)
        (:export-raw ,export)
        (:locals ($packet (ref $objects)))
-       (native-bulk-arguments-wat ',args ,prepare))))
+       (,(if prepare 'native-prepare32-wat 'native-bulk-arguments-wat) ',args))))
 
 (define-native-bulk-arguments $native-args16 "native-args16" 16)
 (define-native-bulk-arguments $native-args32 "native-args32" 32)
@@ -3935,6 +4065,11 @@
     (then (call $validate-bit-integer-layout (local.get $index))))
   #@(i32.const -1))
 
+(defun native-aref-identity-wat (function write)
+  ;; Both callers check the function header at their own observation.
+  (wat-fragment #@(ref.eq ,function (array.get $objects (global.get $canonical-builtin-functions)
+    (i32.add (i32.const ,(* 2 (runtime-symbol-id 'aref))) ,write)))))
+
 ;; Each in-bounds fixed access owns one entry checkpoint. Probe without
 ;; signaling, then debit only if it cannot service Lisp. No path after a
 ;; debit resumes outer dispatch. Due service and misses take the original
@@ -3951,8 +4086,8 @@
         ;; A failed probe must leave argument conditions and pending work to CALL3.
         (br_if $miss (i32.ne (call $native-function-header-code (any.convert_extern (local.get $function)))
           (i32.const ,(- -1 (runtime-symbol-id 'aref)))))
-        (br_if $miss (i32.eqz (call $native-canonical-aref-p
-          (ref.cast (ref $obj) (any.convert_extern (local.get $function))) (i32.const 1))))
+        (br_if $miss (i32.eqz ,(native-aref-identity-wat
+          '(ref.cast (ref $obj) (any.convert_extern (local.get $function))) '(i32.const 1))))
         (br_if $miss (i32.eqz (call $lisp-value-p (any.convert_extern (local.get $value)))))
         (local.set $element (ref.cast (ref null eq) (any.convert_extern (local.get $value))))))
     (local.set $data (any.convert_extern (local.get $array)))
@@ -6095,11 +6230,26 @@
                  (then (br_if $skip-character (i32.eqz (call $lisp-value-p ,operand)))))))
         (return ,(if (eq demand :full) hit `(extern.convert_any ,hit))))))))
 
+;; A prefix uses the same nonservicing guards as a successful scalar read.
+;; The source, cursor and construction-time bounds must all still be live.
+(define-runtime-section flat-input-window-wat (input)
+  #@(br_if $miss (i32.eqz (ref.test (ref $obj) ,input)))
+  #@(local.set $stream (ref.cast (ref $obj) ,input))
+  #@(br_if $miss (i32.ne ,(wat-header-kind '(local.get $stream)) (i32.const 39)))
+  #@(br_if $miss (ref.eq (local.get $stream) (global.get $reader-stream)))
+  #@(br_if $miss (i32.eqz (ref.is_null (struct.get $obj $c (local.get $stream)))))
+  #@(local.set $position (struct.get $obj $n (local.get $stream)))
+  #@(local.set $end (call $string-input-limit (local.get $stream) (local.get $position)))
+  #@(br_if $miss (i32.lt_s (local.get $end) (i32.const 0)))
+  #@(br_if $miss (i32.eq (local.get $position) (local.get $end)))
+  #@(local.set $text (struct.get $obj $a (local.get $stream)))
+  #@(br_if $miss (i32.gt_s (local.get $end) (call $array-numeric-capacity (i32.const 1) (local.get $text)))))
+
 (define-runtime-function $fixed-input-character
     (($name :nullable-object) ($id i32) ($a (ref null any)) ($b (ref null any)) ($units i32))
     (:nullable-object)
   (:locals ($stream (ref $obj)) ($peek i32) ($position i32) ($end i32)
-           ($text :nullable-object) ($size i32) ($code i32))
+           ($text :nullable-object) ($code i32))
   ;; Only an open, inactive, flat string stream can succeed. EOF, views,
   ;; skipping peeks, designators and callback protocols retain framed APPLY.
   #@(block $miss
@@ -6114,18 +6264,7 @@
         (local.set $a (local.get $b)))
       (else (if (i32.eqz (ref.is_null (local.get $b)))
         (then (br_if $miss (i32.eqz (call $lisp-value-p (local.get $b))))))))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $a))))
-    (local.set $stream (ref.cast (ref $obj) (local.get $a)))
-    (br_if $miss (i32.ne ,(wat-header-kind '(local.get $stream)) (i32.const 39)))
-    (br_if $miss (ref.eq (local.get $stream) (global.get $reader-stream)))
-    (br_if $miss (i32.eqz (ref.is_null (struct.get $obj $c (local.get $stream)))))
-    (local.set $position (struct.get $obj $n (local.get $stream)))
-    (local.set $end (call $string-input-limit (local.get $stream) (local.get $position)))
-    (br_if $miss (i32.lt_s (local.get $end) (i32.const 0)))
-    (br_if $miss (i32.eq (local.get $position) (local.get $end)))
-    (local.set $text (struct.get $obj $a (local.get $stream)))
-    (local.set $size (call $array-numeric-capacity (i32.const 1) (local.get $text)))
-    (br_if $miss (i32.gt_s (local.get $end) (local.get $size)))
+    ,(flat-input-window-wat '(local.get $a))
     (local.set $code (call $packed-word32-get (call $packed-blocks (local.get $text)) (local.get $position)))
     (br_if $miss ,(wat-invalid-character-code '(local.get $code)))
     ;; A servicing observation must retry all checks through ordinary dispatch.
@@ -8940,8 +9079,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(i32.and
     (i32.eq (call $native-builtin-id (local.get $function))
       (select (i32.sub (i32.const -2) (local.get $id)) (local.get $id) (local.get $write)))
-    (ref.eq (local.get $function) (array.get $objects (global.get $canonical-builtin-functions)
-      (i32.add (i32.shl (local.get $id) (i32.const 1)) (local.get $write))))))
+    ,(native-aref-identity-wat '(local.get $function) '(local.get $write))))
 
 (define-runtime-function $native-check-aref-miss
     (($array :nullable-object) ($subscript :nullable-object)) ()
@@ -10190,6 +10328,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br_if $invalid (i32.eqz (ref.test (ref i31) (local.get $term))))
       (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $term))))))
     (else (if (i32.and (local.get $mode) (i32.const 4)) (then (local.set $value (local.get $sum))))))
+  (native-cursor-accumulate-wat))
+
+(define-runtime-section native-cursor-accumulate-wat ()
   #@(local.set $result (if (result i64) (i32.eqz (local.get $op))
     (then (i64.add (local.get $sum) (local.get $value)))
     (else (if (result i64) (i32.eq (local.get $op) (i32.const 3))
@@ -10201,7 +10342,89 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $sum (local.get $result))
   #@(local.set $spent (i32.add (local.get $spent) (local.get $fee))))
 
-;; A negative LITERAL designates a walk with one (-1) or two (-2) projections.
+;; READ-CHAR (-3) and READ-CHAR-NO-HANG (-4). Projection 0 is inline
+;; CHAR-CODE, 1 and 2 are standard CHAR-INT and CHAR-CODE. Each successful
+;; visit pays reader CALL and APPLY, binary CALL and latch. A standard
+;; character projection pays CALL and APPLY too. Bit 5 selects a checked
+;; captured location, which remains the result of the helper on both paths.
+(define-runtime-function $native-input-fold
+    (($literal i32) ($state externref) ($seed externref) ($mode i32) ($invariant externref) ($limit i32))
+    (externref i32)
+  (:locals ($stream (ref $obj)) ($position i32) ($end i32) ($text :nullable-object)
+           ($blocks (ref $array-blocks)) ($code i32) ($done i32) ($count i32) ($lane i32)
+           ($cell (ref null $vector)) ($item (ref null any)) ($sum i64) ($value i64)
+           ($op i32) ($result i64) ($spent i32) ($fee i32))
+  #@(block $miss
+    (br_if $miss (i32.gt_u (local.get $mode) (i32.const 63)))
+    (br_if $miss (i32.eqz (call $native-transfer-reader-p
+      (select (i32.const ,(runtime-symbol-id 'read-char)) (i32.const ,(runtime-symbol-id 'read-char-no-hang))
+        (i32.eq (local.get $literal) (i32.const -3))))))
+    ,(flat-input-window-wat '(any.convert_extern (local.get $state)))
+    (local.set $item (any.convert_extern (local.get $seed)))
+    (if (i32.and (local.get $mode) (i32.const 32))
+      (then
+        (br_if $miss (i32.eqz (call $cell-p (local.get $item))))
+        (local.set $cell (ref.cast (ref $vector) (local.get $item)))
+        (local.set $item (array.get $vector (local.get $cell) (i32.const 1)))))
+    (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $item))))
+    (local.set $sum (i64.extend_i32_s (i31.get_s (ref.cast (ref i31) (local.get $item)))))
+    (local.set $lane (i32.and (i32.shr_u (local.get $mode) (i32.const 2)) (i32.const 7)))
+    (local.set $op (i32.and (local.get $mode) (i32.const 3)))
+    (local.set $fee (i32.const 4))
+    (if (i32.eq (local.get $lane) (i32.const 6))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $invariant)))))
+        (local.set $value (i64.extend_i32_s (i31.get_s (ref.cast (ref i31)
+          (any.convert_extern (local.get $invariant)))))))
+      (else
+        (br_if $miss (i32.eqz (ref.is_null (local.get $invariant))))
+        (if (i32.eq (local.get $lane) (i32.const 7))
+          (then (br_if $miss (i32.eqz (ref.is_null (local.get $cell)))))
+          (else
+            (br_if $miss (i32.gt_u (local.get $lane) (i32.const 2)))
+            (if (local.get $lane)
+              (then
+                (br_if $miss (i32.eqz (call $native-transfer-reader-p
+                  (select (i32.const ,(runtime-symbol-id 'char-int)) (i32.const ,(runtime-symbol-id 'char-code))
+                    (i32.eq (local.get $lane) (i32.const 1))))))
+                (local.set $fee (i32.const 6))))))))
+    (local.set $count ,(wat-unsigned-min '(i32.div_u (local.get $limit) (local.get $fee))
+                                         '(i32.sub (local.get $end) (local.get $position))))
+    (br_if $miss (i32.eqz (local.get $count)))
+    (local.set $blocks (call $packed-blocks (local.get $text)))
+    (if (i32.and (i32.lt_u (local.get $lane) (i32.const 6)) (i32.ne (local.get $op) (i32.const 3)))
+      (then
+        ;; The reduction validates Unicode before summing unsigned lanes.
+        (call $native-reduction-prefix (local.get $blocks) (local.get $position) (local.get $count)
+          (i32.const 1) (i32.const ,(miricl-runtime::%array-upgrade-width-kind nil 32))
+          (i32.wrap_i64 (local.get $sum)) (i32.shl (i32.const 1) (i32.shl (local.get $op) (i32.const 3)))
+          (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))
+        (drop) (local.set $done) (local.set $sum (i64.extend_i32_s))
+        (local.set $spent (i32.mul (local.get $done) (local.get $fee))))
+      (else
+        (block $invalid (loop $read
+          (local.set $code (call $packed-word32-get (local.get $blocks)
+            (i32.add (local.get $position) (local.get $done))))
+          (br_if $invalid ,(wat-invalid-character-code '(local.get $code)))
+          (if (i32.lt_u (local.get $lane) (i32.const 6))
+            (then (local.set $value (i64.extend_i32_u (local.get $code)))))
+          (if (i32.eq (local.get $lane) (i32.const 7)) (then (local.set $value (local.get $sum))))
+          ,(native-cursor-accumulate-wat)
+          (br_if $read (i32.lt_u (local.tee $done (i32.add (local.get $done) (i32.const 1)))
+            (local.get $count)))))))
+    (br_if $miss (i32.eqz (local.get $done)))
+    ;; No callback or service separates admission, both writes and charge.
+    (local.set $end (i32.add (local.get $position) (local.get $done)))
+    (call $commit-input-position (local.get $stream) (local.get $end) (i32.sub (local.get $end) (i32.const 1)))
+    (if (ref.is_null (local.get $cell))
+      (then (local.set $seed (extern.convert_any (ref.i31 (i32.wrap_i64 (local.get $sum))))))
+      (else (array.set $vector (local.get $cell) (i32.const 1) (ref.i31 (i32.wrap_i64 (local.get $sum))))))
+    (call $native-work-complete (local.get $spent))
+    (call $clear-values)
+    (return (local.get $seed) (i32.const 0)))
+  #@(local.get $seed) #@(i32.const 1))
+
+;; A negative LITERAL designates a stream or a walk with one (-1) or two (-2) projections.
 ;; Otherwise it is a live function slot. Modes 32..55 collect the arithmetic
 ;; result with a fixed operand. Modes 64..127 select a predicate route with
 ;; bit 5 charging a fixed call. Each walk crosses the callback poll and latch,
@@ -10221,9 +10444,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($collect i32) ($fixed i64))
   #@(block $miss
     (br_if $miss (i32.or (i32.gt_u (local.get $mode) (i32.const 127))
-      (i32.lt_s (local.get $literal) (i32.const -2))))
-    (if (i32.ge_u (local.get $mode) (i32.const 32))
-      (then (br_if $miss (i32.ne (local.get $literal) (i32.const -1)))))
+      (i32.lt_s (local.get $literal) (i32.const -4))))
     (local.set $limit (call $native-loop-limit (i32.const 2147483647) (i32.const 1)))
     (br_if $miss (i32.lt_u (local.get $limit) (i32.const 2)))
     (br_if $miss (i32.eqz (ref.test (ref null $native-function) (any.convert_extern (local.get $owner)))))
@@ -10232,6 +10453,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i32.gt_u (local.get $highest) (i32.const 4096)))
     (if (local.get $highest) (then
       (br_if $miss (i32.eqz (call $native-sites-valid (local.get $owner) (local.get $highest))))))
+    (if (i32.lt_s (local.get $literal) (i32.const -2))
+      (then
+        (br_if $miss (i32.le_s (local.get $marker) (i32.const 0)))
+        (return_call $native-input-fold (local.get $literal) (local.get $state) (local.get $seed)
+          (local.get $mode) (local.get $invariant) (local.get $limit))))
+    (if (i32.ge_u (local.get $mode) (i32.const 32))
+      (then (br_if $miss (i32.ne (local.get $literal) (i32.const -1)))))
     (block $invalid
       (if (i32.lt_s (local.get $literal) (i32.const 0))
         (then
@@ -10368,11 +10596,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 
 (define-runtime-section native-walk-wat ()
+  ($native-loop-length) ($native-loop-read)
   #@(type $walk (struct (field $source (mut (ref null eq))) (field $mode i32)
       (field $limit i64) (field $index (mut i64)) (field $first (mut (ref null eq)))
       (field $second (mut (ref null eq))) (field $result (mut (ref null $cons)))
       (field $last (mut (ref null $cons)))))
-  ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-predicate) ($native-cursor-fold)
+  ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-predicate)
+  ($native-input-fold) ($native-cursor-fold)
   ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-append) ($native-walk-push))
 
 (define-runtime-section native-code-runtime-wat ()

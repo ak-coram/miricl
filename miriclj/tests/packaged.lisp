@@ -19,23 +19,15 @@
                               26 (miricl-mop:method-function method)) 0))))))))
 
 (defun check-packaged-core-worker ()
-  ;; A Clojure function's Var holds a frontend dispatch wrapper. JUXT itself
-  ;; creates a Clojure closure. Observe the arity worker it gives the wrapper.
-  (let ((dispatch (symbol-function 'dispatch-function))
-        (workers nil))
-    (unwind-protect
-         (progn
-           (setf (symbol-function 'dispatch-function)
-                 (lambda (name &rest entries)
-                   (dolist (entry entries) (push (third entry) workers))
-                   (apply dispatch name entries)))
-           (let ((closure (invoke-value (read-var "clojure.core/juxt")
-                                        (read-var "clojure.core/inc"))))
-             (assert (equal "[42]" (pr-value (invoke-value closure 41))))))
-      (setf (symbol-function 'dispatch-function) dispatch))
-    (assert workers)
-    (dolist (worker workers)
-      (assert (plusp (or (miricl-compiler::compiler-primitive 26 worker) 0))))))
+  ;; Check the actual arity workers retained by the closure returned by JUXT.
+  (let ((closure (invoke-value (read-var "clojure.core/juxt") (read-var "clojure.core/inc"))))
+    (assert (clj-function-p closure))
+    (let ((workers (mapcar #'cdr (clj-function-fixed closure))))
+      (when (clj-function-variadic closure) (push (clj-function-variadic closure) workers))
+      (assert workers)
+      (dolist (worker workers)
+        (assert (plusp (or (miricl-compiler::compiler-primitive 26 worker) 0)))))
+    (assert (equal "[42]" (pr-value (invoke-value closure 41))))))
 
 (defun check-packaged-calls (mode)
   (check-packaged-core-worker)

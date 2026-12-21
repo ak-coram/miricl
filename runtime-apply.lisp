@@ -819,6 +819,20 @@
   #@(if (local.get $extreme) (then (return (local.get $selected))))
   #@(call $bool (local.get $test)))
 
+;; A single &KEY parameter still accepts duplicates and :ALLOW-OTHER-KEYS.
+;; Check the whole tail before effects. The first matching cell distinguishes
+;; an explicit NIL from an absent argument.
+(define-runtime-function $single-keyword-value
+    (($args :nullable-object) ($id i32) ($default :nullable-object)) (:nullable-object)
+  (:locals ($key :nullable-object) ($cell :nullable-object))
+  #@(if (ref.is_null (local.get $args)) (then (return (local.get $default))))
+  #@(local.set $key (call $symbol (local.get $id)))
+  #@(drop (call $check-keywords-native (local.get $args)
+    (call $cons (local.get $key) (ref.null eq)) (i32.const 0)))
+  #@(local.set $cell (call $checked-property-cell (local.get $args) (local.get $key)))
+  #@(if (ref.is_null (local.get $cell)) (then (return (local.get $default))))
+  #@(call $car (local.get $cell)))
+
 (define-runtime-function $apply1
     (($name :nullable-object) ($args :nullable-object))
     (:nullable-object)
@@ -1069,6 +1083,29 @@
         (call $car (call $cdr (local.get $args))))))
     ((decode-float scale-float float-radix float-sign float-digits float-precision integer-decode-float)
       #@(return_call $float-property-apply (local.get $id) (local.get $args) (local.get $ieee)))
+    (close
+      (wat-arity 1 2147483647)
+      ;; Keep the live Gray bridge and its full result, even for a builtin
+      ;; function captured before the public binding became a generic.
+      #@(return_call $string-stream-operation (i32.const 2) (call $car (local.get $args))
+        (call $single-keyword-value (call $cdr (local.get $args))
+          (i32.const ,(runtime-symbol-id :abort)) (ref.null eq))))
+    (make-string-output-stream
+      #@(return_call $string-stream-operation (i32.const 0)
+        (call $single-keyword-value (local.get $args) (i32.const ,(runtime-symbol-id :element-type))
+          (call $symbol (i32.const ,(runtime-symbol-id 'character)))) (ref.null eq)))
+    (get-output-stream-string
+      (wat-arity 1)
+      #@(return_call $string-stream-operation (i32.const 1) (call $car (local.get $args)) (ref.null eq)))
+    ((clear-output finish-output force-output)
+      (wat-arity 0 1)
+      #@(drop (call $string-stream-operation
+        (select (i32.const 5) (select (i32.const 6) (i32.const 7)
+          (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'finish-output))))
+          (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'clear-output))))
+        (call $car (local.get $args)) (ref.null eq)))
+      #@(call $clear-values)
+      #@(return (ref.null eq)))
     ((make-concatenated-stream concatenated-stream-streams make-echo-stream echo-stream-input-stream echo-stream-output-stream
       make-broadcast-stream broadcast-stream-streams file-length file-position file-string-length stream-external-format read-byte write-byte
       make-two-way-stream two-way-stream-input-stream two-way-stream-output-stream
@@ -1076,6 +1113,11 @@
       output-stream-p stream-element-type interactive-stream-p)
       #@(return_call $constructed-stream-apply (local.get $id) (local.get $args))))
   (wat-symbol-case #@(local.get $id)
+    (make-list
+      (wat-arity 1 2147483647)
+      #@(return_call $make-list-native (call $car (local.get $args))
+        (call $single-keyword-value (call $cdr (local.get $args))
+          (i32.const ,(runtime-symbol-id :initial-element)) (ref.null eq))))
     (list*
       #@(return_call $list-star-native (local.get $args)))
     (fresh-line
@@ -1298,4 +1340,5 @@
   ($native-ieee-apply-tail)
   ($native-apply-list-selected) ($native-apply-list-ready) ($native-apply-list) ($native-apply-captured-list)
   ($native-short-apply-tail-p) ($native-prefixed-apply-ready)
-  ($array-packet-result) ($checked-numeric-layout) ($short-arithmetic) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison) ($apply1) ($apply1-mode))
+  ($array-packet-result) ($checked-numeric-layout) ($short-arithmetic) ($packet-arithmetic) ($numeric-pair-test) ($packet-comparison)
+  ($single-keyword-value) ($apply1) ($apply1-mode))

@@ -101,7 +101,28 @@
 (defun check-default-redefinition ()
   (let ((calls 0) (class (find-class 'default-child)))
     (let ((*compute* (lambda () :warm)))
-      (dotimes (i 3) (make-instance class :payload i)))
+      (dotimes (i 3) (make-instance class :payload i))
+      ;; While defaulting the outer call, install a hook and immediately
+      ;; reuse the same effective keys. Both calls must see the hook once.
+      (let ((method nil) (defaults 0))
+        (unwind-protect
+             (let* ((*compute*
+                      (lambda ()
+                        (incf defaults)
+                        (assert (= defaults 1))
+                        (setq method
+                              (eval '(defmethod shared-initialize :after
+                                         ((object default-child) (slots (eql t)) &key)
+                                       (incf (slot-value object 'serial)))))
+                        (let ((inner (make-instance class :payload :inner :serial 40)))
+                          (assert (= (slot-value inner 'serial) 41))
+                          (slot-value inner 'serial))))
+                    (outer (make-instance class :payload :outer)))
+               (assert (and (= defaults 1) (= (slot-value outer 'serial) 42)
+                            (eq (slot-value outer 'payload) :outer))))
+          (when method (remove-method #'shared-initialize method))))
+      (dotimes (i 3)
+        (assert (eq (slot-value (make-instance class :payload i) 'serial) :warm))))
     (let* ((*compute*
              (lambda ()
                (incf calls)

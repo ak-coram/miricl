@@ -1,10 +1,62 @@
 ;;;; Editable collections, persistent vector views and keyed reductions.
 (in-package :miriclj)
 
+(eval-when (:compile-toplevel :execute)
+  (defmacro live-transient-backing (edit)
+    `(or (clj-transient-backing ,edit)
+         (raise-clj :transient-access "Transient used after persistent!"))))
+
 (defun editable-backing (value)
   (unless (clj-transient-p value) (raise-clj :type "Expected a transient collection"))
-  (or (clj-transient-backing value)
-      (raise-clj :transient-access "Transient used after persistent!")))
+  (live-transient-backing value))
+
+;; (logical count . storage) owns the last block. Its storage has a full
+;; 32-slot tail even when partly occupied. Older blocks are immutable.
+(defun vector-buffer (storage)
+  (let ((tail (make-array 32 :initial-element nil)))
+    (if (simple-vector-p storage)
+        (cons (length storage) (replace tail storage))
+        (multiple-value-bind (shift root items) (checked-vector-shift storage)
+          (let ((n (vector-tree-size storage)))
+            (cons n (%vector-tree (+ (- n (length items)) 32) shift root (replace tail items))))))))
+
+(defun vector-buffer-tail (storage)
+  (if (simple-vector-p storage) storage (vector-tree-tail storage)))
+
+(defun vector-buffer-push (buffer item)
+  (let* ((n (car buffer)) (storage (cdr buffer)) (i (logand n 31)))
+    (if (and (zerop i) (plusp n))
+        ;; Publish a new count and block together on rollover.
+        (let ((next (make-array 32 :initial-element nil)))
+          (setf (svref next 0) item)
+          (cons (1+ n)
+                (if (simple-vector-p storage)
+                    (vector-push-tail n 5 nil storage next)
+                    (multiple-value-bind (shift root tail) (checked-vector-shift storage)
+                      (vector-push-tail n shift root tail next)))))
+        (progn
+          (setf (svref (vector-buffer-tail storage) i) item (car buffer) (1+ n))
+          buffer))))
+
+(eval-when (:compile-toplevel :execute)
+  (defmacro transient-vector-push (edit buffer item)
+    ;; Reuse the backing already checked for this edit. Only rollover
+    ;; replaces it, and every alias must see the replacement on return.
+    (let ((owner (gensym)) (old (gensym)) (next (gensym)))
+      `(let* ((,owner ,edit) (,old ,buffer) (,next (vector-buffer-push ,old ,item)))
+         (unless (eq ,old ,next) (setf (clj-transient-backing ,owner) ,next))
+         ,owner))))
+
+(defun transient-vector-conj (edit item)
+  ;; A source pull can edit or freeze the same handle between steps.
+  (transient-vector-push edit (live-transient-backing edit) item))
+
+(defun vector-buffer-storage (buffer)
+  (let ((n (car buffer)) (storage (cdr buffer)))
+    (if (simple-vector-p storage)
+        (subseq storage 0 n)
+        (multiple-value-bind (shift root tail) (checked-vector-shift storage)
+          (%vector-tree n shift root (subseq tail 0 (1+ (logand (1- n) 31))))))))
 
 (defun make-transient-value (value)
   (unless (and (collection-p value) (member (collection-kind value) '(:vector :set :map))
@@ -16,22 +68,23 @@
              (replace array storage)
              (%transient :map array (length storage))))
           ((eq kind :vector)
-           ;; A tree can be shared until the first persistent edit. Detach
-           ;; any flat array immediately, even if PERSISTENT! is called next.
-           (let ((data (vector-storage-for-update value)))
-             (%transient kind (%collection kind (if (simple-vector-p data) (copy-seq data) data)))))
+           ;; Detach live object arrays now, even for an unedited handle.
+           (%transient kind (vector-buffer (vector-storage-for-update value))))
           (t (%transient kind (fset2:make-transient storage))))))
 
 (defun transient-count (edit)
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
-    (cond (used (ash used -1)) ((eq :vector (clj-transient-kind edit)) (value-count backing))
+    (cond (used (ash used -1)) ((eq :vector (clj-transient-kind edit)) (car backing))
           (t (fset2:size backing)))))
 
 (defun transient-lookup (edit key)
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
     (cond (used (let ((i (array-map-index backing key used)))
                   (if i (values (aref backing (1+ i)) t) (values nil nil))))
-          ((eq :vector (clj-transient-kind edit)) (value-lookup backing key))
+          ((eq :vector (clj-transient-kind edit))
+           (let ((i (and (clj-integer-p key) (number-int-value key))))
+             (if (and i (<= 0 i) (< i (car backing)))
+                 (values (vector-item (cdr backing) i) t) (values nil nil))))
           (t (stored-map-lookup backing key)))))
 
 (defun transient-invoke (edit args)
@@ -60,7 +113,11 @@
                       (fset2:include! map (storage-object key) (storage-object val))
                       (return-from transient-assoc (%transient :map map)))))))
           ((eq :vector (clj-transient-kind edit))
-           (setf (clj-transient-backing edit) (assoc-pair backing key val)))
+           (multiple-value-bind (i n) (vector-assoc-position edit key)
+             (cond ((= i n) (transient-vector-push edit backing val))
+                   ((>= i (logand (1- n) -32))
+                    (setf (svref (vector-buffer-tail (cdr backing)) (logand i 31)) val))
+                   (t (setf (cdr backing) (vector-storage-with (cdr backing) i val))))))
           (t (fset2:include! backing (hash-map-key-for-update backing key) (storage-object val))))
     edit))
 
@@ -79,7 +136,8 @@
 
 (defun transient-conj (edit item)
   (let ((backing (editable-backing edit)))
-    (cond ((eq :map (clj-transient-kind edit))
+    (cond ((eq :vector (clj-transient-kind edit)) (transient-vector-push edit backing item))
+          ((eq :map (clj-transient-kind edit))
            (if (kindp item :vector)
                (progn (unless (= 2 (value-count item)) (raise-clj :argument "Map conj! requires a pair"))
                       (transient-assoc edit (value-get item 0) (value-get item 1)))
@@ -87,17 +145,14 @@
                      for entry = (seq-first s)
                      do (setf edit (transient-assoc edit (entry-part entry 0) (entry-part entry 1)))
                      finally (return edit))))
-          ((eq :set (clj-transient-kind edit))
-           (fset2:include! backing (hash-map-key-for-update backing item) (storage-object item)) edit)
-          (t (setf (clj-transient-backing edit) (conj-one backing item))
-             edit))))
+          (t (fset2:include! backing (hash-map-key-for-update backing item) (storage-object item)) edit))))
 
 (defcore-forward "transient" (1 1) make-transient-value)
 (defcore "persistent!" (1 1) (edit)
   (let* ((backing (editable-backing edit)) (used (clj-transient-used edit))
          (kind (clj-transient-kind edit))
          (result (cond (used (%collection :map (subseq backing 0 used)))
-                       ((eq kind :vector) backing)
+                       ((eq kind :vector) (%collection :vector (vector-buffer-storage backing)))
                        (t (%collection kind (fset2:make-persistent backing))))))
     (setf (clj-transient-backing edit) nil)
     result))
@@ -120,8 +175,13 @@
 (defcore "pop!" (1 1) (edit)
   (let ((backing (editable-backing edit)))
     (unless (eq (clj-transient-kind edit) :vector) (raise-clj :type "pop! requires a transient vector"))
-    (when (zerop (value-count backing)) (raise-clj :bounds "Cannot pop an empty vector"))
-    (setf (clj-transient-backing edit) (%collection :vector (vector-storage-pop (collection-storage backing))))
+    (let ((i (1- (car backing))))
+      (when (minusp i) (raise-clj :bounds "Cannot pop an empty vector"))
+      (if (and (plusp i) (zerop (logand i 31)))
+          ;; The previous full block might still belong to a persistent
+          ;; ancestor. Detach it before another edit can reach the block.
+          (setf (clj-transient-backing edit) (vector-buffer (vector-storage-pop (vector-buffer-storage backing))))
+          (setf (car backing) i (svref (vector-buffer-tail (cdr backing)) (logand i 31)) nil)))
     edit))
 
 (defcore "subvec" (2 3) (v start &optional (end nil supplied))
@@ -274,40 +334,70 @@
           ((sequence-vector-p source) (reduce-vector-storage step acc state nil))
           (t (raise-clj :bounds "Invalid indexed reduction source")))))
 
+(defun collect-vector-item (acc item)
+  ;; The initial persistent vector can wrap a live array. Detach only
+  ;; once the first item has actually been observed.
+  (vector-buffer-push (if (consp acc) acc (vector-buffer (vector-storage-for-update acc))) item))
+
 (defun reduce-storage (f init coll storage)
   (let* ((cursor (when (eq storage :cursor) (seq-value coll)))
          (step (binary-callable f)))
-    (cond ((eq storage :cursor)
-           (loop while (truthy-p cursor) do
-             (let* ((state (concrete-cursor-state cursor))
-                    (reducer (and (functionp state) (funcall state :reducer))))
-               (when (consp state) (return (reduce-indexed-position step init state)))
-               (if reducer
-                   ;; Only a fully consumed block can supply a raw tail.
-                   (multiple-value-bind (result more) (funcall reducer step init)
-                     (setf init result cursor (and more (seq-value more))))
-                   ;; A lazy seq can delegate to an effectful Seqable.
-                   ;; FIRST and NEXT each normalize the current value.
-                   (let ((item (if state (funcall state :first) (clj-first cursor))))
-                     (advance-reduction init (funcall step init item))
-                     (setf cursor (if state (funcall state :next) (clj-next cursor))))))
-                 finally (return init)))
-          ((eq storage :vector) (reduce-vector-storage step init coll nil))
-          ;; FSet owns its traversal loop. Only these callbacks need a nonlocal exit.
-          (t (block done
-               (flet ((advance (acc item)
-                        (advance-reduction acc (funcall step acc item) done)
-                        acc))
-                 (if (typep storage 'fset:map)
-                     (fset:reduce (if (kindp coll :map)
-                                      (lambda (acc key val)
-                                        (advance acc (entry-value (language-object key) (language-object val))))
-                                      (lambda (acc key val)
-                                        (declare (ignore val))
-                                        (advance acc (language-object key))))
-                                  storage :initial-value init)
-                     (fset:reduce (lambda (acc item) (advance acc (language-object item)))
-                                  storage :initial-value init))))))))
+    ;; Only the captured primitive cannot expose an intermediate vector.
+    ;; An explicit Var or a user reducer keeps its ordinary callbacks.
+    (if (and (eq step #'conj-one) (kindp init :vector)
+             (not (or (subvector-p init) (map-entry-p init))))
+        (let ((result (reduce-storage-steps #'collect-vector-item init coll storage cursor)))
+          (if (eq result init) init
+              (%collection :vector (vector-buffer-storage result) (value-meta init))))
+        ;; The exact primitive returns the same vector handle. Its kind
+        ;; is stable, but even a frozen handle is valid for an empty walk.
+        (reduce-storage-steps
+         (if (and (eq step #'transient-conj) (clj-transient-p init)
+                  (eq :vector (clj-transient-kind init)))
+             #'transient-vector-conj step)
+         init coll storage cursor))))
+
+(defun reduce-storage-steps (step init coll storage cursor)
+  (cond ((eq storage :cursor)
+         (loop while (truthy-p cursor) do
+           (let ((state (concrete-cursor-state cursor)))
+             (cond ((consp state)
+                    (unless (sequence-link-p state) (return (reduce-indexed-position step init state)))
+                    ;; Do not even ask for a sequence until the step has
+                    ;; returned and declined early termination.
+                    (let ((pair (sequence-link-data state)))
+                      (advance-reduction init (funcall step init (car pair)))
+                      (setf cursor (seq-value (cdr pair)))))
+                   (state
+                    (let ((reducer (funcall state :reducer)))
+                      (if reducer
+                          ;; Only a fully consumed block can supply a raw tail.
+                          (multiple-value-bind (result more) (funcall reducer step init)
+                            (setf init result cursor (and more (seq-value more))))
+                          (progn
+                            (advance-reduction init (funcall step init (funcall state :first)))
+                            (setf cursor (funcall state :next))))))
+                   (t
+                    ;; FIRST and NEXT each normalize a delegated lazy cursor.
+                    (advance-reduction init (funcall step init (clj-first cursor)))
+                    (setf cursor (clj-next cursor)))))
+               finally (return init)))
+        ((eq storage :vector) (reduce-vector-storage step init coll nil))
+        ;; FSet owns its traversal loop. Only these callbacks need a nonlocal exit.
+        (t (block done
+             (flet ((advance (acc item)
+                      (advance-reduction acc (funcall step acc item) done)
+                      acc))
+               (if (typep storage 'fset:map)
+                   (fset:reduce (if (kindp coll :map)
+                                    (lambda (acc key val)
+                                      (advance acc (entry-value (language-object key) (language-object val))))
+                                    (lambda (acc key val)
+                                      (declare (ignore val))
+                                      (advance acc (language-object key))))
+                                storage :initial-value init)
+                   (fset:reduce (lambda (acc item) (advance acc (language-object item)))
+                                storage :initial-value init)))))))
 
 (defcore "reduce-kv" (3 3) (f result coll)
   (if (implements-owner-p coll "clojure.lang.IKVReduce")

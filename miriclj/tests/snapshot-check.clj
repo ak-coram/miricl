@@ -10,6 +10,15 @@
 (assert (try (aset saved-grid 0 (int-array 1)) false (catch Exception _ true)))
 (assert (= [42 0] [(aget saved-grid 0 0) (aget saved-grid 1 0)]))
 (let [offset (swap! cursor-offset inc)]
+  (assert (and (realized? saved-prefix) (identical? saved-cursor (seq saved-prefix))))
+  (assert (identical? saved-tail (rest saved-cursor)))
+  (assert (and (not (realized? saved-view)) (not (realized? saved-tail))))
+  (assert (= [:head] @saved-pulls))
+  (when (> offset 1)
+    (assert (false? (first saved-view)))
+    (assert (and (realized? saved-tail) (nil? (meta saved-tail)) (:saved (meta saved-view))))
+    (assert (= [:now false nil] (reduce conj [] saved-prefix)))
+    (assert (= [:head :tail] @saved-pulls)))
   (doseq [[xs alias tail] held-cursors]
     (assert (identical? tail (rest xs)))
     (assert (identical? tail (next alias)))
@@ -18,6 +27,12 @@
 (assert (= [41] (saved-live-increment 41) (#'clojure.core/inc' 41)))
 (with-redefs [clojure.core/inc' saved-inc-prime]
   (assert (= "9223372036854775808N" (pr-str (saved-inline-increment 9223372036854775807)))))
+(let [[a b view] saved-functions
+      [fa x empty-tail] (a 0)
+      [fb y tail] (apply view [2])]
+  (assert (and (not (identical? a b)) (identical? a fa) (identical? b fb)))
+  (assert (and (nil? x) (nil? empty-tail) (false? y) (= [false] tail)))
+  (assert (and (nil? (meta b)) (:saved (meta view)))))
 [(identical? held-var #'basket)
  (identical? held-key :pear)
  (= (:source (meta (saved-lookup '(:pear)))) "market")

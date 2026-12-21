@@ -31,6 +31,16 @@
   (assert (= [:head nil false] (reduce conj [] (lazy-seq xs))))
   (assert (and (nil? (next single)) (= '() (rest single)))))
 
+;; APPLY can return a prefixed sequence while its original tail is pending.
+(let [late (lazy-seq (list false))
+      suffix (with-meta (cons nil late) {:owner :source})
+      xs (apply (fn [& args] args) :a :b suffix)]
+  (assert (identical? suffix (rest (rest xs))))
+  (assert (identical? late (rest suffix)))
+  (assert (not (realized? late)))
+  (assert (= [:a :b nil false] (reduce conj [] xs)))
+  (assert (realized? late)))
+
 (let [xs (range -9223372036854775808 9223372036854775807 9223372036854775807)
       seen (atom []) stop (reduced :done)]
   (assert (identical? stop (reduce (fn [_ x]
@@ -155,6 +165,14 @@
   (assert (= [[0 '(3)] [1 '(4)]] (reduce-kv f [] [3 4])))
   (assert (= :seed (reduce-kv 17 :seed []))))
 
+;; The first vector key is a zero timeout and the item is the default.
+(let [p (promise) v (volatile! :before)]
+  (assert (false? (reduce-kv deref p [false])))
+  (deliver p :ready)
+  (assert (= :ready (reduce-kv deref p [nil])))
+  (assert (false? (reduce vreset! v [false])))
+  (assert (false? @v)))
+
 (def ^:dynamic *kv-step* nil)
 (binding [*kv-step* (fn [_ key item]
                       (var-set #'*kv-step* (fn [acc k v] (reduced [acc k v])))
@@ -186,6 +204,29 @@
                                  (when (= x 3) (aset a 2 42))
                                  (conj items x)) [] xs)))
   (assert (= 42 (first tail))))
+
+;; The first append detaches the live destination. Later pulls can
+;; change the original array without changing the new vector.
+(let [a (object-array (range 33))
+      seed (with-meta (vec a) {:live true})
+      source (lazy-seq (aset a 0 :first)
+                       (cons nil (lazy-seq (aset a 0 :later) (list false))))
+      out (reduce conj seed source)]
+  (assert (identical? seed (reduce conj seed [])))
+  (assert (= :later (first seed)))
+  (assert (= [:first nil false] [(first out) (out 33) (out 34)]))
+  (assert (= (meta seed) (meta out))))
+
+;; A pull can freeze the destination after the previous append. The
+;; next step must reject the handle before consuming another item.
+(let [edit (transient (vec (range 32))) saved (atom nil)
+      pending (lazy-seq (list :unused))
+      xs (cons false (lazy-seq (reset! saved (persistent! edit))
+                               (cons nil pending)))]
+  (assert (try (reduce conj! edit xs) false (catch IllegalAccessError _ true)))
+  (assert (= (conj (vec (range 32)) false) @saved))
+  (assert (not (realized? pending)))
+  (assert (identical? edit (reduce conj! edit []))))
 
 (let [calls (atom 0)
       xs (cons 4 (lazy-seq (swap! calls inc) '(8)))

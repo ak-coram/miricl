@@ -115,6 +115,29 @@
   (assert (eq *soundness-named-scope* :outside))
   (assert (= (funcall entry 5 0) 5)))
 
+;; A handler sees the innermost binding, including during reentry.
+;; Transferring out restores the caller's binding and all five values.
+(let ((*compile-evaluations* t))
+  (eval '(defun soundness-named-binding (n seed)
+           (if (< n 1)
+               (values (+ seed *soundness-named-scope*) nil seed :four :last)
+               (let ((*soundness-named-scope* n))
+                 (soundness-named-binding (1- n) seed))))))
+(unwind-protect
+     (let ((fn #'soundness-named-binding) (*soundness-named-scope* :caller))
+       (assert (equal (multiple-value-list
+                       (catch 'binding-exit
+                         (handler-bind
+                             ((type-error
+                                (lambda (c)
+                                  (assert (eq (type-error-datum c) :bad))
+                                  (assert (= *soundness-named-scope* 1))
+                                  (throw 'binding-exit (funcall fn 4 7)))))
+                           (funcall fn 32 :bad))))
+                      '(8 nil 7 :four :last)))
+       (assert (eq *soundness-named-scope* :caller)))
+  (fmakunbound 'soundness-named-binding))
+
 ;; A single worker can both project a recursive result and preserve the
 ;; entire group. Reenter from a handler with the older frames still live.
 (let ((*compile-evaluations* t))

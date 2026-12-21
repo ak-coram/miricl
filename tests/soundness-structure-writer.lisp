@@ -131,15 +131,41 @@
   (assert (= calls 1))
   (assert (eql (soundness-boa-reentry-b (funcall ctor 1)) 42)))
 
+;; A's predicate runs after APPLY has supplied B. Changing the caller's
+;; argument list must preserve the identity of B's original value.
+(let* ((value (list :original))
+       (args (list :a 1 :b value))
+       (*structure-write-hook* (lambda () (setf (cadddr args) :changed)))
+       (item (apply (symbol-function 'make-soundness-key-reentry) args)))
+  (assert (eq (cadddr args) :changed))
+  (assert (eq (soundness-boa-reentry-b item) value)))
+
 ;; B's plist can be replaced by A's type predicate or B's own initializer.
 ;; A match before a malformed suffix must still validate the whole new root.
 (let* ((get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
        (raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
        (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%SET-RAW-SLOTS")))
-       (slots (funcall get (find-class 'soundness-boa-reentry) :slots))
+       (class (find-class 'soundness-boa-reentry))
+       (slots (funcall get class :slots))
        (slot (find 'b slots :key (lambda (item) (funcall get item :name))))
        (properties (funcall raw slot))
        (broken (copy-list properties)))
+  ;; Check every borrowed spine before looking for a key absent from a cycle.
+  (let ((ctor (symbol-function 'make-soundness-key-reentry))
+        (cycle (list :unknown t)))
+    (setf (cddr cycle) cycle)
+    (flet ((reject (owner key)
+             (let ((saved (funcall raw owner)))
+               (assert (unwind-protect
+                           (progn
+                             (funcall put owner (if key (list* key cycle saved) cycle))
+                             (handler-case (progn (funcall ctor :a 1) nil)
+                               (type-error (condition) (eq cycle (type-error-datum condition)))))
+                         (funcall put owner saved)))
+               (assert (eql (soundness-boa-reentry-b (funcall ctor :a 1)) 42)))))
+      (reject class nil)
+      (reject class :struct-initargs)
+      (reject slot :initargs)))
   (setf (cdr (last broken)) broken)
   (dolist (keyword-p '(nil t))
     (let ((ctor (symbol-function (if keyword-p 'make-soundness-key-reentry 'make-soundness-boa-reentry)))

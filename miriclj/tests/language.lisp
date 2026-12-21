@@ -151,6 +151,19 @@
     (check "(let [f (fn [& {:keys [a] :or {a :missing} :as opts}] [a (:b opts)])]
               [(f :a false :b 1 :a nil) (apply f (list :b 2))])"
            "[[nil 1] [:missing 2]]")
+    ;; SEQ? can replace the converter before destructuring reads it.
+    ;; Defaults run even when the map contains the requested key.
+    (check "(let [calls (atom 0)
+                  f (fn [& {:keys [a] :or {a (swap! calls inc)}}] a)
+                  convert #'clojure.core/seq-to-map-for-destructuring]
+              [(f)
+               (with-redefs [clojure.core/seq? (fn [xs]
+                              (alter-var-root convert (fn [_] (fn [ys] {:a (identical? xs ys)})))
+                              :yes)
+                             clojure.core/seq-to-map-for-destructuring (constantly {:a :stale})]
+                 (f :a :original))
+               (f :a nil) @calls])"
+           "[1 true nil 3]")
     (reject "((fn [& {:as opts}] opts) :a 1 :bad)")
     (check "(do (defmacro top-level-value [] 17) (top-level-value))" "17")
     (evaluate "(defn f [x] (inc x)) (def old f) (defn caller [] (f 2))")
@@ -246,6 +259,7 @@
            "[0 1 :other :map 4]")
     (dolist (source '("(loop [] (first))" "(loop [] (assoc {} :key))"
                       "(loop [] (assoc {} :a 1 :b))" "(loop [] (conj! (transient []) 1 2))"
+                      "(reduce deref (volatile! :before) [0])"
                       "(apply = [])" "(apply bit-xor [7])" "(apply range [0 1 1 1])"
                       "(:price)" "(:price {} :default :extra)"))
       (assert (handler-case (progn (evaluate source) nil)
@@ -316,6 +330,15 @@
     (evaluate "(def ^:dynamic *live* :root) (def ^:dynamic *op* inc)
                (def watched-live (fn [] *live*))
                (def held-op #'*op*)")
+    ;; APPLY with three leading arguments selects the Var before pulling
+    ;; the lazy tail. With four, SPREAD pulls it before selection.
+    (check "(let [old (fn [a b c d & xs] [:old d xs])
+                  changed (fn [a b c d & xs] [:new d xs])
+                  tail (fn [] (lazy-seq (var-set held-op changed) (list false nil)))]
+              (= [[[:old false [nil]] true] [[:new 4 [false nil]] true]]
+                 [(binding [*op* old] [(apply held-op 1 2 3 (tail)) (identical? changed *op*)])
+                  (binding [*op* old] [(apply held-op 1 2 3 4 (tail)) (identical? changed *op*)])]))"
+           "true")
     ;; The forward reference must see the initialized sibling. The held
     ;; Var observes the operand's change and the saved function stays put.
     (check "^{:miriclj/debug false}

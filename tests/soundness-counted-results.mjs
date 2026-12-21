@@ -30,8 +30,8 @@ export async function checkCountedResults(image) {
   const token = vm.javascript.makeText('result carrier reference');
   const ordinary = foreign.make(token);
   const malformedSlot = foreign.make(foreign.private());
-  const reject = operation => {
-    assert.throws(() => {
+  const reject = (...operations) => {
+    for (const operation of operations) assert.throws(() => {
       try {operation();}
       catch (cause) {
         assert.ok(cause instanceof WebAssembly.Exception, 'Malformed ingress signaled a Lisp condition');
@@ -138,10 +138,18 @@ export async function checkCountedResults(image) {
           assert.deepEqual(vm.javascript.list(preparedCall(values, current, 4), x => x), supplied);
           reject(() => preparedCapture(values, current));
           reject(() => preparedCall(values, previous, 0));
+          // Even a failed replacement invalidates the old key. Try it
+          // before the recovery evaluation can prepare another packet.
+          for (const malformed of [
+            () => prepare(minimum - 1, ...empty),
+            () => prepare(count, ...args.with(count >> 1, foreign.private())),
+          ]) {
+            const stale = fresh();
+            reject(malformed, () => preparedCapture(values, stale));
+          }
           for (const flags of [-1, 3, 7]) {
             const key = fresh();
-            reject(() => preparedCall(values, key, flags));
-            reject(() => preparedCall(values, key, 0));
+            reject(() => preparedCall(values, key, flags), () => preparedCall(values, key, 0));
           }
           for (const flags of [1, 2, 5, 6]) assert.equal(preparedCall(values, fresh(), flags), supplied[0]);
         }

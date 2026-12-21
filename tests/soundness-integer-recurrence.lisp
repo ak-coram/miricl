@@ -586,6 +586,38 @@
                  '(2 :stopped 3)))
   (assert (equal (nreverse seen) '(0 1 2))))
 
+;; Failed arithmetic consumes the character but leaves the accumulator
+;; unchanged. Another closure can repair it before the next grouped read.
+(let ((worker (compile-native
+               '(lambda (stream seed)
+                  (values (lambda ()
+                            (loop for ch = (read-char stream nil)
+                                  while ch do (setq seed (- (char-code ch) seed)))
+                            seed)
+                          (lambda () seed)
+                          (lambda (value) (setq seed value)))))))
+  (multiple-value-bind (run observe repair)
+      (funcall worker (make-string-input-stream "ABC") :bad)
+    (assert (handler-case (progn (funcall run) nil) (type-error () t)))
+    (assert (eq (funcall observe) :bad))
+    (funcall repair 7)
+    (assert (= (funcall run) (funcall observe) (- (char-code #\C) (- (char-code #\B) 7))))))
+
+;; A grouped name read can signal on a later element. Check the original
+;; datum and retry across the boundary for bignum promotion.
+(let ((walk (compile-native
+             '(lambda (items total)
+                (dolist (item items (values total items))
+                  (incf total (length (symbol-name item))))))))
+  (let* ((uninterned (make-symbol "END"))
+         (items (list :a nil uninterned))
+         (seed (- most-positive-fixnum 2)))
+    (assert (handler-case (progn (funcall walk (list :a 42) seed) nil)
+              (type-error (condition) (eql 42 (type-error-datum condition)))))
+    (multiple-value-bind (total original) (funcall walk items seed)
+      (assert (and (eq items original)
+                   (= total (+ seed (reduce #'+ items :key (lambda (item) (length (symbol-name item)))))))))))
+
 ;; A grouped cursor must leave the first overflowing or invalid term to
 ;; ordinary arithmetic. Equal values make the boundary independent of order.
 (let ((table (make-hash-table))

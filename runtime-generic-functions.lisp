@@ -45,6 +45,24 @@
     slot-definition-type slot-definition-initargs slot-definition-initfunction
     slot-boundp-using-class slot-value-using-class method-lambda-list class-default-initargs allocate-instance))
 (defparameter *setf-slot-protocol-binding-names* '(slot-value-using-class))
+(defparameter *constructor-protocol-binding-names* '(initialize-instance shared-initialize))
+
+;; Only these two operations leave positive or negative permissions in
+;; the allocation plan. MAKE-INSTANCE is selected anew at site admission.
+;; A binding write has already matched its ID. On a token write, match
+;; the actual owner against the current bindings, including aliases.
+(define-runtime-function $clear-constructor-plans (($owner :nullable-object)) ()
+  #@(if (ref.is_null (global.get $constructor-plans)) (then (return)))
+  #@(block $clear
+    (br_if $clear (ref.is_null (local.get $owner)))
+    ,@(loop for name in *constructor-protocol-binding-names* collect
+        `(br_if $clear (ref.eq (local.get $owner)
+          (call $symbol-index-get (global.get $function-bindings)
+            (i32.const ,(runtime-symbol-id name))))))
+    (return))
+  #@(global.set $constructor-plans (ref.null $objects))
+  #@(global.set $constructor-site-rows (ref.null $objects))
+  #@(global.set $constructor-site-misses (ref.null $constructor-misses)))
 
 (define-runtime-function $live-dispatch-protocol-p (($owner :nullable-object)) (i32)
   #@(if (ref.is_null (local.get $owner)) (then (return (i32.const 0))))
@@ -80,6 +98,8 @@
     (list
       (cons *dispatch-protocol-binding-names*
         (runtime-wat-sequence #@(return_call $clos-protocol-changed (i32.const 1) (i32.const 1))))
+      (cons *constructor-protocol-binding-names*
+        (runtime-wat-sequence #@(return_call $clear-constructor-plans (ref.null eq))))
       (cons *slot-protocol-binding-names*
         (runtime-wat-sequence #@(return_call $clos-protocol-changed (i32.const 0) (i32.const 1)))))))
 
@@ -701,39 +721,78 @@
   #@(return_call $method-bound-call (local.get $binder) (local.get $context)
     (ref.cast (ref $objects) (call $native-packet-tail (local.get $packet) (i32.const 1)))))
 
+;; Compare the actual symbol in the current bank, including after restore.
+(defun method-key-wat (key)
+  (let ((id (position key *runtime-symbols*)))
+    (if id
+        `(ref.as_non_null (array.get $objects (global.get $symbols) (i32.const ,id)))
+        (clos-library-reference key))))
+
+;; The owner and adapter are normally both functions. Preserve general
+;; value admission for other representations, including a detached owner.
+(defun method-callable-slot-wat ()
+  (wat-fragment
+    #@(block $admitted
+      (block $other (result (ref null eq))
+        (br_if $admitted (i32.eq (i32.and (struct.get $obj $tag
+          (br_on_cast_fail $other (ref null eq) (ref $obj) (struct.get $cons $car (local.get $cell))))
+          (i32.const 63)) (i32.const 8)))
+        (struct.get $cons $car (local.get $cell)))
+      (br_if $general (i32.eqz (call $lisp-value-p))))))
+
 ;; %ENSURE-METHOD builds four pairs and ADD-METHOD prepends the owner.
-;; Source locations and other metadata can precede them. Walk the live
-;; prefix within the same 32-pair limit, rejecting an earlier :FUNCTION.
-;; Check the complete suffix because a shared spine can change at any cell.
+;; A source location often precedes the owner. Check zero or one prefix
+;; pair directly, then share the entire live suffix with the bounded walk.
+;; Neither a stable root nor the old adapter excludes an interior edit.
 (define-runtime-function $standard-method-function-cell (($root :nullable-object)) ((ref null $cons))
   (:locals ($cell (ref $cons)) ($key :nullable-object) ($remaining i32))
   #@(block $general
-    (local.set $remaining (i32.const 27))
     (block $not-cons (result (ref null eq))
-      (local.set $cell (block $owner (result (ref $cons)) (loop $prefix
-        (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) (local.get $root)))
-        (local.set $key (struct.get $cons $car (local.get $cell)))
-        (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
-          (struct.get $cons $cdr (local.get $cell))))
-        (br_if $general (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
-        (if (ref.eq (local.get $key) ,(clos-library-reference :generic-function))
-          (then (br $owner (local.get $cell))))
-        (br_if $general (i32.eqz (local.get $remaining)))
-        (br_if $general (ref.eq (local.get $key) ,(clos-library-reference :function)))
-        (br_if $general (i32.eqz (call $lisp-value-p (local.get $key))))
-        (local.set $root (struct.get $cons $cdr (local.get $cell)))
-        (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
-        (br $prefix)) unreachable))
+      (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) (local.get $root)))
+      (local.set $key (struct.get $cons $car (local.get $cell)))
+      (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+        (struct.get $cons $cdr (local.get $cell))))
+      (block $owner
+        (br_if $owner (ref.eq (local.get $key) ,(method-key-wat :generic-function)))
+        (br_if $general (ref.eq (local.get $key) ,(method-key-wat :function)))
+        (block $extended
+          (br_if $extended (i32.eqz (ref.test (ref $obj) (local.get $key))))
+          (br_if $extended (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $key))) (i32.const 6)))
+          (br_if $extended (i32.eqz (ref.test (ref null $cons) (struct.get $cons $car (local.get $cell)))))
+          (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $cell))))
+          (br_if $extended (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell))
+            ,(method-key-wat :generic-function))))
+          (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $cell))))
+          (br $owner))
+        ;; Restart at the original root. Reserve five of the 32 pairs for
+        ;; :GENERIC-FUNCTION and the four required method properties.
+        (local.set $remaining (i32.const 27))
+        (loop $prefix
+          (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) (local.get $root)))
+          (local.set $key (struct.get $cons $car (local.get $cell)))
+          (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $cell))))
+          (br_if $owner (ref.eq (local.get $key) ,(method-key-wat :generic-function)))
+          (br_if $general (i32.eqz (local.get $remaining)))
+          (br_if $general (ref.eq (local.get $key) ,(method-key-wat :function)))
+          (br_if $general (i32.eqz (call $lisp-value-p (local.get $key))))
+          (br_if $general (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
+          (local.set $root (struct.get $cons $cdr (local.get $cell)))
+          (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+          (br $prefix)))
+      ,(method-callable-slot-wat)
       ,@(loop for key in '(:qualifiers :lambda-list :specializers :function)
               for next = '(struct.get $cons $cdr (local.get $cell))
               for value = '(struct.get $cons $car (local.get $cell))
               append
               `((local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,next))
-                (br_if $general (i32.eqz (ref.eq ,value ,(clos-library-reference key))))
+                (br_if $general (i32.eqz (ref.eq ,value ,(method-key-wat key))))
                 (local.set $cell (br_on_cast_fail $not-cons (ref null eq) (ref $cons) ,next))
-                (br_if $general (i32.eqz ,(if (eq key :function)
-                                             `(call $lisp-value-p ,value)
-                                             `(ref.test (ref null $cons) ,value))))))
+                ,(if (eq key :function)
+                     (method-callable-slot-wat)
+                     `(br_if $general (i32.eqz (ref.test (ref null $cons) ,value))))))
       (if (ref.is_null (struct.get $cons $cdr (local.get $cell))) (then (return (local.get $cell))))
       (br $general))
     (drop))
@@ -967,16 +1026,22 @@
 (define-runtime-function $call-next-property (($properties :nullable-object) ($key :nullable-object)) (:nullable-object)
   #@(call $car (call $call-next-property-cell (local.get $properties) (local.get $key))))
 
-;; INTERN-EQL-SPECIALIZER creates a single :OBJECT pair. Check the entire
-;; live spine before taking that shortcut. Extended or unusual layouts use
-;; the same bounded first-match reader as other metaobject properties.
+;; INTERN-EQL-SPECIALIZER installs :OBJECT and ADD-DIRECT-METHOD prepends
+;; :DIRECT-METHODS. Skip one complete nonmatching pair at most. Check the
+;; entire spine, restarting the bounded first-key reader on any other shape.
 (define-runtime-function $generic-specializer-cell (($properties :nullable-object)) ((ref null $cons))
   (:locals ($cell (ref $cons)) ($key :nullable-object))
   #@(local.set $key ,(clos-library-reference :object))
   #@(block $general
     (block $other (result (ref null eq))
       (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $properties)))
-      (br_if $general (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell)) (local.get $key))))
+      (if (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell)) (local.get $key)))
+        (then
+          (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $cell))))
+          (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons)
+            (struct.get $cons $cdr (local.get $cell))))
+          (br_if $general (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell)) (local.get $key))))))
       (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons)
         (struct.get $cons $cdr (local.get $cell))))
       (br_if $general (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $cell)))))
@@ -1360,8 +1425,15 @@
       ;; Delay allocating the former's packet until the direct call commits.
       (if (ref.is_null (local.get $packet))
         (then
+          ;; GENERIC-FIXED-TRANSFER-WAT receives four checked values,
+          ;; including padding. For a header, admission depends only on
+          ;; immutable physical type and tag. Recheck all other heap values
+          ;; here, since service can change vector trailers and packed hashes.
           ,@(loop for arg in '($a $b $c $d) collect
-              `(br_if $miss (i32.eqz (call $lisp-value-p (local.get ,arg)))))
+              `(block $ready
+                 (br_if $ready (ref.test (ref null i31) (local.get ,arg)))
+                 (br_if $ready (ref.test (ref $obj) (local.get ,arg)))
+                 (br_if $miss (i32.eqz (call $lisp-value-p (local.get ,arg))))))
           ,(native-bounded-work-debit-wat '(i32.const 1))
           (local.set $packet (call $generic-recent-small-packet (local.get $count)
             (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
@@ -1591,7 +1663,9 @@
                                 (41 synonym-stream) (42 random-state) (43 broadcast-stream)
                                 (44 file-stream) (45 concatenated-stream) (46 echo-stream))
         collect (cons (list tag) (wat-fragment #@(local.set $id (i32.const ,(runtime-symbol-id name))))))))
-  #@(call $named-class (call $symbol (local.get $id))))
+  ;; Only bootstrap symbol IDs reach here. Read the current class binding
+  ;; without converting a known ID to its symbol and back.
+  #@(return_call $symbol-index-get (global.get $class-bindings) (local.get $id)))
 
 ;; CLASS-OF and ordinary dispatch retain lazy condition class creation.
 (define-runtime-function $dispatch-class (($object :nullable-object)) (:nullable-object)
@@ -3039,13 +3113,13 @@
         collect
         `(if (i32.eqz (ref.is_null (local.get ,class)))
            (then
-             (if (i32.and (local.get $eqls) (i32.const ,bit))
+             (if (i32.and (local.get $layout) (i32.const ,bit))
                (then ,@(funcall body eql t)))
              ,@(funcall body class nil)))))
 
 (define-runtime-function $generic-tuple-key-p
     (($key :nullable-object) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
-     ($eqls i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object)) (i32)
+     ($layout i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object)) (i32)
   #@(block $miss
     ,@(generic-projected-tokens-wat
        (lambda (token eql)
@@ -3055,6 +3129,20 @@
              (struct.get $cons $car (ref.cast (ref $cons) (local.get $key))))))
            (local.set $key (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $key)))))))
     (return (ref.is_null (local.get $key))))
+  #@(i32.const 0))
+
+(define-runtime-function $generic-pair-key-p
+    (($key :nullable-object) ($first :nullable-object) ($last :nullable-object)) (i32)
+  (:locals ($cell (ref $cons)))
+  #@(block $other (result (ref null eq))
+    (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $key)))
+    (if (i32.eqz (ref.eq (local.get $first) (struct.get $cons $car (local.get $cell))))
+      (then (return (i32.const 0))))
+    (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons)
+      (struct.get $cons $cdr (local.get $cell))))
+    (return (i32.and (ref.eq (local.get $last) (struct.get $cons $car (local.get $cell)))
+      (ref.is_null (struct.get $cons $cdr (local.get $cell))))))
+  #@(drop)
   #@(i32.const 0))
 
 (define-runtime-function $generic-class-key-p
@@ -3096,16 +3184,27 @@
         (then (return (i32.shr_u (local.get $header) (i32.const 6)))))))
   #@(i32.const -1))
 
+;; Classes and positive EQL specializers both carry an instance serial.
+;; Only a negative EQL observation contributes the NIL identity word.
+(defun generic-projected-hash-wat (token nullable)
+  (let ((word `(call $generic-class-word (local.get ,token))))
+    `((local.set $component ,(if nullable
+          `(if (result i32) (ref.is_null (local.get ,token))
+             (then (i32.const 0)) (else ,word))
+          word))
+      (br_if $miss (i32.lt_s (local.get $component) (i32.const 0)))
+      (local.set $word (call $placement-spine-word (local.get $word) (local.get $component))))))
+
 ;; Read the current standard table. A short EQUAL key has a placement hash
 ;; even though its probe spine never exists. Complete identity comparisons
 ;; distinguish colliding tuples. An unfinished resize, unusual storage or a
 ;; longer collision chain goes through the full table reader.
 (define-runtime-function $generic-projected-lookup
     (($recent (ref $objects)) ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object)
-     ($eqls i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object))
+     ($layout i32) ($ea :nullable-object) ($eb :nullable-object) ($ec :nullable-object) ($ed :nullable-object))
     ((ref null $objects) :nullable-object)
   (:locals ($table (ref $hash-table)) ($storage (ref $vector)) ($pairs (ref $vector))
-           ($controls :nullable-object) ($key :nullable-object)
+           ($controls :nullable-object) ($key :nullable-object) ($first :nullable-object) ($last :nullable-object)
            ($object :nullable-object) ($row (ref $objects)) ($word i32) ($slot i32)
            ($mask i32) ($capacity i32) ($step i32) ($control i32) ($component i32))
   #@(block $miss
@@ -3120,15 +3219,29 @@
       (local.set $mask (i32.sub (local.get $capacity) (i32.const 1)))
       (br_if $miss (i32.and (local.get $mask) (local.get $capacity)))
       (local.set $word (i32.const ,+placement-hash-offset+))
-      ,@(generic-projected-tokens-wat
-         (lambda (token eql)
-           (if eql
-               ;; The resolver returns only NIL or a checked metaobject.
-               `((local.set $word (call $placement-spine-word (local.get $word)
-                    (call $placement-identity-word (local.get ,token)))))
-               `((local.set $component (call $generic-class-word (local.get ,token)))
-                 (br_if $miss (i32.lt_s (local.get $component) (i32.const 0)))
-                 (local.set $word (call $placement-spine-word (local.get $word) (local.get $component)))))))
+      ;; Two tokens mean one EQL axis or two class axes. Project once
+      ;; into key order and use the exact pair through every probe. LAST
+      ;; is the earliest constrained class, hence always non-NIL for a pair.
+      (if (i32.eq (i32.popcnt (i32.and (local.get $layout) (i32.const 4080))) (i32.const 2))
+        (then
+          (if (i32.and (local.get $layout) (i32.const 3840))
+            (then
+              (br_if $miss (i32.ne (i32.and (local.get $layout) (i32.const 3840))
+                (i32.shl (i32.and (local.get $layout) (i32.const 240)) (i32.const 4))))
+              (local.set $first (block $eql (result (ref null eq))
+                (br_on_non_null $eql (local.get $ea)) (br_on_non_null $eql (local.get $eb))
+                (br_on_non_null $eql (local.get $ec)) (local.get $ed))))
+            (else
+              (local.set $first (block $higher (result (ref null eq))
+                (br_on_non_null $higher (local.get $cd)) (br_on_non_null $higher (local.get $cc))
+                (local.get $cb)))
+              (br_if $miss (ref.is_null (local.get $first)))))
+          (local.set $last (block $lower (result (ref null eq))
+            (br_on_non_null $lower (local.get $ca)) (br_on_non_null $lower (local.get $cb))
+            (br_on_non_null $lower (local.get $cc)) (local.get $cd)))
+          ,@(generic-projected-hash-wat '$first t)
+          ,@(generic-projected-hash-wat '$last nil))
+        (else ,@(generic-projected-tokens-wat #'generic-projected-hash-wat)))
       (local.set $word (call $placement-mix-atom (local.get $word) (i32.const 0)))
       (local.set $slot (i32.and (call $hash-avalanche32 (local.get $word)) (local.get $mask)))
       (loop $flat
@@ -3137,8 +3250,10 @@
         (if (i32.gt_u (local.get $control) (i32.const 1))
           (then
             (local.set $key (array.get $vector (local.get $pairs) (i32.shl (local.get $slot) (i32.const 1))))
-            (br_if $found (call $generic-tuple-key-p (local.get $key) (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
-              (local.get $eqls) (local.get $ea) (local.get $eb) (local.get $ec) (local.get $ed)))))
+            (br_if $found (if (result i32) (ref.is_null (local.get $last))
+              (then (call $generic-tuple-key-p (local.get $key) (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
+                (local.get $layout) (local.get $ea) (local.get $eb) (local.get $ec) (local.get $ed)))
+              (else (call $generic-pair-key-p (local.get $key) (local.get $first) (local.get $last)))))))
         (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
         (br_if $flat (i32.lt_u (local.tee $step (i32.add (local.get $step) (i32.const 1))) (i32.const 8))))
       (br $miss))
@@ -3780,7 +3895,7 @@
             (br $full))
           (call $generic-projected-lookup (local.get $recent)
             (local.get $ca) (local.get $cb) (local.get $cc) (local.get $cd)
-            (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
+            (local.get $layout) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
           (local.set $observation) (local.set $row)
           (br_if $looked-up (i32.eqz (ref.is_null (local.get $row)))))
       ;; All short projections, including EQL, decline before a checkpoint
@@ -4800,7 +4915,7 @@
   ($generic-property-topology-p) ($generic-checked-metadata-cache) ($generic-metadata-properties)
   ($generic-hinted-plan) ($bound-specialized-access) ($generic-class-index-row) ($generic-argument-class)
   ($generic-class-key-p) ($generic-observed-key-p) ($generic-class-word) ($generic-projected-lookup)
-  ($generic-tuple-key-p) ($generic-project-specializer) ($generic-eql-projected-lookup)
+  ($generic-tuple-key-p) ($generic-pair-key-p) ($generic-project-specializer) ($generic-eql-projected-lookup)
   ($generic-single-class-key-p) ($generic-index-eligible-p) ($generic-index-current-p) ($generic-history-key) ($generic-index-key) ($generic-index-lookup)
   ($generic-index-reserve) ($generic-history-entry) ($generic-wide-projection) ($generic-wide-row) ($generic-prepend-history)
   ($generic-verified-primary) ($public-accessor-entry) ($public-accessor-apply) ($packet-effective-apply) ($apply-method-body) ($generic-public-effective) ($generic-fixed-plan) ($generic-index-continue-p) ($generic-specializer-eql) ($generic-eql-key-current-p)
@@ -4827,7 +4942,7 @@
   ($context-invoke-method) ($call-next-property-cell) ($generic-specializer-cell) ($call-next-property) ($call-next-small-count) ($call-next-small-list-count)
   ($dispatch-ready-cpl) ($call-next-argument-ready-p) ($call-next-replacement-ready-p) ($call-next)
   ($make-funcallable) ($funcallable-state) ($live-dispatch-protocol-p) ($clos-protocol-changed)
-  ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)
+  ($clear-constructor-plans) ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)
   ($generic-default-discriminator-p) ($change-funcallable-storage) ($snapshot-instance)
   ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-variable-arity-ready-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-recent-context) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-apply)
   ($standard-property-generic-p) ($find-instance-slot) ($instance-slot-operation-general) ($restore-saved-slots) ($property-effective) ($ensure-instance-layout))

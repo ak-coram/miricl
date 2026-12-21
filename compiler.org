@@ -495,13 +495,15 @@ When promotion is possible it checks for overflow before committing
 the iteration. It publishes only completed iterations and leaves the
 first failing step to ordinary code.
 
-For small list loops the Wasm backend can follow one path of guarded
-cons reads and integer updates within the work allowance. A physical
-check covers only the tested value and its unchanged copies. The path
-can change locals but cannot call Lisp or write shared state. On a
-failed guard it restores every overwritten input live at the loop
-header, including those needed only on another exit. Ordinary code
-restarts that iteration and handles promotion, errors and termination.
+For small list loops the Wasm backend can group cons reads, simple
+queries and integer updates along one path. It can read a symbol's name
+or home package, a vector's active length, an array's shape or a
+character's code. A check covers only the tested value and its
+unchanged copies. The path can change locals but cannot call Lisp or
+write shared state. A failed check restores every overwritten input
+live at the loop header, including those needed only on another exit.
+Ordinary code retries the iteration and handles promotion, errors and
+termination.
 
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
@@ -825,8 +827,11 @@ Remaining direct DEFUN and resolved lexical self calls can enter the
 executing function's fixed worker. Eligible tail calls replace the caller
 frame. Non-tail calls keep the callee frame visible while checking and
 collecting the primary value, the complete group or its requested
-components. A recursive singleton proof needs a concrete producer and
-agreement across call plans. Failed use or executable audits retry
+components. A direct DEFUN self call can cross a special binding when
+the caller saves its active environment and restores it on return or
+transfer. Other callers cannot assume that worker leaves the dynamic
+roots unchanged. A recursive singleton proof needs a concrete producer
+and agreement across call plans. Failed use or executable audits retry
 ordinary emission without dependent proofs.
 
 For small numeric bodies with one result, a fixed worker can store
@@ -1300,8 +1305,11 @@ The loop pass groups complete visits whose checkpoints cannot run Lisp.
 One list, simple vector or strong hash table can feed an immediate
 integer sum, difference or product. Explicit hash iterators need a
 verified success test. A list collector can append each arithmetic
-result with the other operand held fixed. The pass checks that skipped
-temporaries are dead when ordinary traversal resumes.
+result with the other operand held fixed. A [[*Stream transfers][flat string input stream]]
+can supply character codes or advance a counter per successful read.
+The accumulator and stream position advance together, even when a
+closure shares the accumulator. The pass checks that skipped temporaries
+are dead when ordinary traversal resumes.
 
 Single-sequence quantifiers can group continuing visits for fixed
 comparisons and type tests. Vector scans recheck active storage and
@@ -1636,10 +1644,12 @@ variables, computed parameter defaults and special bindings use the
 general binder. All positional defaults precede type checks. Retained
 names recover current descriptors after finalization.
 
-Constructors read each slot's name and type together after any earlier
-type predicates. Keyword constructors use the leftmost supplied value,
-including NIL. If a default runs, the constructor checks the current
-slot type again because the initializer can replace its property list.
+Constructors recognize the usual order of DEFSTRUCT class and slot
+properties by checking every pair and the end of the list. Other
+layouts use a checked search. Keyword constructors take the leftmost
+supplied value, including NIL. Before calling Lisp they preserve any
+arguments needed by later slots. They read each slot after earlier
+type predicates and recheck its type after running a default.
 
 A private marker represents unbound storage. EQUALP compares effective
 slots of same-class structures. Ordinary copies own independent storage
@@ -1767,7 +1777,9 @@ initarg keys. Each slot takes the leftmost supplied alias. Defaults merge
 once and a miss continues with the same effective arguments. Each instance
 gets private storage. Method-specific keywords or larger arguments use
 ordinary construction. Inherited methods and class slots can still use
-planned allocation with live initialization.
+planned allocation with live initialization. Changes to INITIALIZE-INSTANCE
+or SHARED-INITIALIZE discard both constructor plans and miss hints so
+each class can regain direct filling when a hook no longer applies.
 
 The runtime retains the standard Lisp bodies for computing applicable
 methods, effective methods and discriminating functions outside the saved
@@ -2205,6 +2217,15 @@ can share that selection. Recursive cells, mutable fields and calls
 under source debugging keep ordinary dispatch. Selection never invokes
 the callback. A held Var still reads its binding after argument evaluation.
 
+For a single signature the frontend constructs a fixed or variadic
+function directly. Multiple signatures share a dispatch table.
+Fixed arities take precedence over a variadic entry with the same
+required arguments. A selected variadic call passes the required
+arguments and a rest sequence, or =nil= for an empty rest. =apply= can
+share a list suffix without modifying it. With one to three explicit
+arguments it reads a held Var or Ref before pulling a lazy final
+operand. Other arities sequence that operand first.
+
 For an anonymous zero-argument function passed to the built-in lazy
 sequence constructor, the frontend can pass the worker directly.
 It checks the captured constructor by identity. A replacement receives
@@ -2221,9 +2242,19 @@ escapes still produces a Clojure Boolean.
 
 Short persistent vectors use a simple vector. Larger vectors share a
 32-way tree of full blocks and keep the last block in a separate tail.
-An edit copies the tail or the affected path. A vector over an object
-array keeps the live array until an edit or conversion to a transient
-detaches it. Subvectors retain their base and bounds.
+A persistent edit copies the tail or the affected path. A vector over
+an object array keeps the live array until an edit or conversion to a
+transient detaches it. Subvectors retain their base and bounds.
+
+A transient vector owns its editable tail and shares older blocks
+until an edit copies their path. Popping into an older block detaches
+it before further edits. Freezing trims the tail and invalidates the
+handle. The =conj!= worker reads the current backing on each step
+because a source pull can edit or freeze the handle.
+
+When reducing into a plain vector, the exact =conj= worker can use a
+private editable tail from the first append. An empty input preserves
+identity. Other callbacks can retain intermediate vectors.
 
 Counted integer ranges and vector sequences memoize one successor per
 position. Metadata aliases share that position. A range stores the
@@ -2239,7 +2270,7 @@ comparison once per search and keeps the original key on replacement.
 =keys= and =vals= traverse the corresponding slots in insertion order.
 The cursor can bound a reduction privately while remaining uncounted.
 Keyword, symbol and map calls share lookup with =get=. Built-in
-collections handle it directly. Records and user types dispatch through
+collections and =nil= handle it directly. Records and user types dispatch through
 the current =ILookup= method for the requested arity.
 
 Miriclj uses miricl strings and characters. String positions count
@@ -2248,6 +2279,15 @@ Decoding JS text or escaped source combines valid UTF-16 pairs and
 rejects isolated surrogates. Mutable character arrays store scalar
 codes in unsigned 32-bit slots to distinguish them from strings. Numeric
 =get= keys use 32-bit narrowing, while =nth= checks the index range.
+
+A lazy sequence and its metadata aliases share one cell. A successful
+pull stores the result and releases the thunk. A failed pull leaves
+the thunk available for retry. Conversion of the result to a sequence
+can run user code again.
+
+Given a sequence tail, =cons= stores the head and tail directly.
+=rest= returns that tail without forcing it. =next= asks for its
+sequence on each observation, even if the tail has already been realized.
 
 Single-input =map= and =filter= defer work until a caller requests a
 result. A counted integer range or forward vector cursor supplies up
@@ -2272,8 +2312,8 @@ implementation.
 
 Traversal uses the same callback selection. =map= supplies one argument,
 =reduce= two and built-in =reduce-kv= three. A registered worker requires
-exact callable identity. Other callbacks retain public invocation, and
-=IKVReduce= receives the original callback.
+exact callable identity. If selection fails, invocation follows ordinary
+dispatch. =IKVReduce= receives the original callback.
 
 *** Debugging and conditions
 

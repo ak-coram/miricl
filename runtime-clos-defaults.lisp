@@ -400,15 +400,24 @@
     ;; A signaling check must leave the preceding complete proof in place.
     (local.set $mask (call $initialization-certify (local.get $headers)
       (i32.or (i32.const ,(initialization-mask)) (local.get $dispatch)) (ref.null eq) (i32.const 0)))
-    ;; Retain a typed projection only when every required operation was
-    ;; admitted for every class. A partial set keeps its per-operation mask.
+    ;; A complete universal mask is a dense prefix, extended by the
+    ;; dispatch operations after restore or a protocol edit. Build the
+    ;; private projection before publication. Partial proofs stay sparse.
     (global.set $initialization-bundle (ref.null $initialization-bundle))
-    (if (i32.eq (local.get $mask) (i32.const ,(logior (initialization-mask) (initialization-dispatch-mask))))
-      (then (global.set $initialization-bundle
-        (array.new_fixed $initialization-bundle ,(+ (length *initialization-slot-protocol*) (length *initialization-dispatch-protocol*))
-          ,@(loop for op in (append *initialization-slot-protocol* *initialization-dispatch-protocol*)
-                  for i from (length *initialization-roots*)
-                  collect `(ref.cast (ref $initialization-check) (array.get $objects (local.get $headers) (i32.const ,i))))))))
+    (if (i32.eq (local.get $mask) (i32.or (i32.const ,(initialization-mask)) (local.get $dispatch)))
+      (then
+        (local.set $i (i32.popcnt (local.get $mask)))
+        (local.set $bundle (array.new $initialization-bundle
+          (ref.cast (ref $initialization-check) (array.get $objects (local.get $headers)
+            (i32.const ,(length *initialization-roots*))))
+          (local.get $i)))
+        (block $copied (loop $copy
+          (br_if $copied (i32.eqz (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+          (array.set $initialization-bundle (local.get $bundle) (local.get $i)
+            (ref.cast (ref $initialization-check) (array.get $objects (local.get $headers)
+              (i32.add (i32.const ,(length *initialization-roots*)) (local.get $i)))))
+          (br $copy)))
+        (global.set $initialization-bundle (local.get $bundle))))
     (global.set $initialization-scopes (ref.null $objects))
     (global.set $initialization-epoch (global.get $slot-access-token))
     (global.set $initialization-headers (local.get $headers))
@@ -417,13 +426,14 @@
   #@(if (i32.ne (i32.and (global.get $initialization-standard) (local.get $dispatch)) (local.get $dispatch))
     (then (return (i32.const 0))))
   #@(local.set $needed (i32.or (local.get $needed) (local.get $dispatch)))
-  ;; A complete constructor still reads each mutable executable and root.
-  ;; No callback or service can separate this pass from its consumer.
-  #@(if (i32.eq (local.get $needed) (i32.const ,(logior (initialization-mask) (initialization-dispatch-mask))))
+  ;; Recheck the adapter and body opcodes as in the sparse path. After a
+  ;; restore or dispatch edit, also verify the owner, metadata roots and
+  ;; method function. No service or callback separates these checks from use.
+  #@(if (i32.eq (local.get $needed) (global.get $initialization-standard))
     (then (if (i32.eqz (ref.is_null (global.get $initialization-bundle))) (then
       (local.set $bundle (ref.as_non_null (global.get $initialization-bundle)))
       (loop $check
-        (if (i32.eqz (call $initialization-current-p (array.get $initialization-bundle (local.get $bundle) (local.get $i)) (i32.const 1)))
+        (if (i32.eqz (call $initialization-current-p (array.get $initialization-bundle (local.get $bundle) (local.get $i)) (local.get $dispatch)))
           (then (global.set $initialization-headers (ref.null $objects)) (return (i32.const 0))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br_if $check (i32.lt_u (local.get $i) (array.len (local.get $bundle)))))
@@ -1295,9 +1305,13 @@
     (br_if $miss (i32.eqz (ref.eq (struct.get $constructor-plan $layout (local.get $plan)) (local.get $layout))))
     (if (i32.and (i32.eqz (ref.is_null (struct.get $constructor-plan $shared (local.get $plan))))
           (i32.eqz (ref.is_null (struct.get $constructor-plan $init (local.get $plan)))))
-      (then (local.set $direct (i32.and
-        (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $init (local.get $plan))))
-        (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $shared (local.get $plan))))))))
+      (then
+        ;; A checked method or property root may change independently of
+        ;; a token. Rebuild stale proofs after ordinary initialization.
+        ;; A plan with no proof still supports allocation and live dispatch.
+        (br_if $miss (i32.eqz (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $init (local.get $plan))))))
+        (br_if $miss (i32.eqz (call $constructor-binding-current (ref.as_non_null (struct.get $constructor-plan $shared (local.get $plan))))))
+        (local.set $direct (i32.const 1))))
     (local.set $object (call $new-dense-instance (local.get $class) (struct.get $constructor-plan $descriptor (local.get $plan))))
     (local.set $locations (ref.cast (ref $objects) (struct.get $obj $c (ref.cast (ref $obj) (local.get $object)))))
     (if (i32.and (local.get $direct) (i32.eqz (struct.get $constructor-plan $shared-storage (local.get $plan))))
@@ -2224,12 +2238,19 @@
     (return (call $dense-values (local.get $object))))
   #@(ref.null $objects))
 
+(defun constructor-make-binding-wat (receiver)
+  (wat-fragment #@(br_on_null $miss
+    (call $constructor-default-binding ,(clos-library-reference 'make-instance)
+      (call $dispatch-class-known (local.get ,receiver)) (i32.const 0)
+      (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%standard-make-instance)))))))
+
 (define-runtime-function $constructor-site-build
     (($owner :nullable-object) ($designator :nullable-object) ($packet (ref $objects))) ((ref null $constructor-site))
   (:locals ($prior (ref null $constructor-misses)) ($row (ref $constructor-site)) ($class :nullable-object) ($name :nullable-object) ($root :nullable-object)
            ($cell :nullable-object) ($defaults :nullable-object) ($entry :nullable-object) ($key :nullable-object)
            ($d :nullable-object) ($z :nullable-object) ($fn :nullable-object) ($args :nullable-object)
-           ($hit (ref null $constructor-plan)) ($plan (ref $constructor-plan)) ($binding (ref null $initialization-check))
+           ($hit (ref null $constructor-plan)) ($plan (ref $constructor-plan))
+           ($binding (ref $initialization-check)) ($symbol-make (ref $initialization-check))
            ($slot (ref $objects)) ($slots (ref $objects)) ($template (ref $objects)) ($moves (ref $digits))
            ($type :nullable-object) ($id i32) ($predicate i32)
            ($constants :nullable-object) ($i i32) ($arity i32) ($pos :nullable-object) ($offset i32) ($key-index i32))
@@ -2310,16 +2331,20 @@
         (global.set $constructor-site-retry (i32.const 32))
         (br $miss)))
     (struct.set $constructor-site $plan (local.get $row) (local.get $plan))
-    ;; The symbol method redispatches on the class; authenticate both
-    ;; applicable methods even when both currently share an executable.
-    ,@(loop for (field value) in '(($make $class) ($symbol-make $designator))
-            for form = `(block
-              (local.set $binding (call $constructor-default-binding ,(clos-library-reference 'make-instance)
-                (call $dispatch-class-known (local.get ,value)) (i32.const 0)
-                (i32.const ,(+ +clos-primitive-base+ (clos-primitive-op '%%standard-make-instance)))))
-              (br_if $miss (ref.is_null (local.get $binding)))
-              (struct.set $constructor-site ,field (local.get $row) (local.get $binding)))
-            collect (if (eq field '$make) form `(if (i32.eqz (ref.eq (local.get $class) (local.get $designator))) (then ,form))))
+    ;; Prove applicability separately for the class and symbol. Neither
+    ;; selection can call Lisp or poll. For the same generic state and
+    ;; method the two proofs then describe identical live locations.
+    (local.set $binding ,(constructor-make-binding-wat '$class))
+    (struct.set $constructor-site $make (local.get $row) (local.get $binding))
+    (if (i32.eqz (ref.eq (local.get $class) (local.get $designator))) (then
+      (local.set $symbol-make ,(constructor-make-binding-wat '$designator))
+      (if (i32.and
+            (ref.eq (struct.get $initialization-check $state (local.get $binding))
+                    (struct.get $initialization-check $state (local.get $symbol-make)))
+            (ref.eq (struct.get $initialization-check $method (local.get $binding))
+                    (struct.get $initialization-check $method (local.get $symbol-make))))
+        (then (local.set $symbol-make (local.get $binding))))
+      (struct.set $constructor-site $symbol-make (local.get $row) (local.get $symbol-make))))
     ;; Validate the live layout and executables before inspecting slot constants.
     ;; Template construction from here to publication cannot call Lisp or poll.
     (br_if $miss (i32.eqz (call $constructor-site-current (local.get $row) (local.get $owner))))
@@ -2384,18 +2409,19 @@
     (local.set $name (struct.get $constructor-site $name (local.get $row)))
     (br_if $miss (i32.eqz (ref.eq (local.get $class)
       (call $symbol-index-get (global.get $class-bindings) ,(checked-class-name-id-wat)))))
+    (local.set $binding (ref.as_non_null (struct.get $constructor-site $make (local.get $row))))
     (local.set $symbol-make (struct.get $constructor-site $symbol-make (local.get $row)))
     (if (i32.eqz (ref.is_null (local.get $symbol-make))) (then
       (if (i32.eqz (ref.eq (local.get $name) (struct.get $constructor-site $designator (local.get $row))))
         (then (br_if $miss (i32.eqz (ref.eq (local.get $class) (call $named-class (struct.get $constructor-site $designator (local.get $row))))))))
-      (br_if $miss (i32.eqz (call $constructor-binding-current (ref.as_non_null (local.get $symbol-make)))))))
+      (if (i32.eqz (ref.eq (local.get $binding) (local.get $symbol-make)))
+        (then (br_if $miss (i32.eqz (call $constructor-binding-current (ref.as_non_null (local.get $symbol-make)))))))))
     (br_if $miss (i32.eqz (ref.eq (struct.get $constructor-site $class-root (local.get $row)) (struct.get $obj $b (local.get $class)))))
     (br_if $miss (ref.is_null (struct.get $cons $car (struct.get $constructor-site $finalized (local.get $row)))))
     (local.set $entry (struct.get $cons $car (struct.get $constructor-site $layout (local.get $row))))
     (if (ref.is_null (local.get $entry))
       (then (local.set $entry (call $constructor-property (local.get $class) ,(clos-library-reference :empty-layout)))))
     (br_if $miss (i32.eqz (ref.eq (local.get $entry) (struct.get $constructor-plan $layout (local.get $plan)))))
-    (local.set $binding (ref.as_non_null (struct.get $constructor-site $make (local.get $row))))
     (br_if $miss (i32.eqz (ref.eq (struct.get $generic-state $owner
       (struct.get $initialization-check $state (local.get $binding))) (local.get $owner))))
     (br_if $miss (i32.eqz (call $constructor-binding-current (local.get $binding))))
@@ -2680,7 +2706,7 @@
     (field $method (ref $obj)) (field $root (ref null eq)) (field $cell (ref $cons))
     (field $name (ref null $obj)) (field $token-cell (ref null $cons)) (field $token (ref null eq))
     (field $discriminator-cell (ref null $cons)) (field $discriminator (ref null eq))))
-  #@(type $initialization-bundle (array (ref $initialization-check)))
+  #@(type $initialization-bundle (array (mut (ref $initialization-check))))
   #@(global $initialization-bundle (mut (ref null $initialization-bundle)) (ref.null $initialization-bundle))
   #@(type $constructor-plan (struct (field $class (ref null eq)) (field $keys (ref $objects))
     (field $layout (ref null eq)) (field $descriptor (ref $objects)) (field $slots (ref $objects)) (field $count i32) (field $shared-storage i32)

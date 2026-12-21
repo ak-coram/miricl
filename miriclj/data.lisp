@@ -195,6 +195,15 @@
 (defstruct (list-link (:constructor list-link (head tail count))) head tail count)
 (defparameter *empty-list* (%collection :list nil))
 
+;; Only the shape is shared. The prototype never holds a cursor or
+;; metadata, and the fresh copy stays private until its storage is set.
+(defparameter *sequence-prototype* (%collection :seq nil))
+
+(defun sequence-wrapper (storage)
+  (let ((result (copy-collection *sequence-prototype*)))
+    (setf (collection-storage result) storage)
+    result))
+
 (defstruct (clj-function (:constructor make-clj-function
                             (name fixed variadic limit &optional meta receiver-arities)))
   name fixed variadic limit meta receiver-arities)
@@ -333,12 +342,23 @@
           (cond (child (vector-node-with node i child))
                 ((plusp i) (subseq node 0 i)))))))
 
+(defun vector-push-tail (size shift root tail next)
+  ;; TAIL is a complete, detached block. Only the path to its new
+  ;; position changes. NEXT starts a fresh tail or an editable block.
+  (let ((start (- size 32)))
+    (when (= start (ash 32 shift))
+      (when (= shift 30) (raise-clj :bounds "Vector exceeds maximum tree height"))
+      (setf root (vector root))
+      (incf shift 5))
+    (%vector-tree (+ size (length next)) shift
+                  (if root (vector-path-with root shift start tail) (vector tail)) next)))
+
 (defun vector-storage-with (storage index item)
   ;; NIL as the index denotes CONJ. ASSOC may also append at the end.
   (if (simple-vector-p storage)
       (let ((i (or index (length storage))))
         (if (= i 32)
-            (%vector-tree 33 5 (vector (copy-seq storage)) (vector item))
+            (vector-push-tail 32 5 nil (copy-seq storage) (vector item))
             (vector-node-with storage i item)))
       (let* ((shift (checked-vector-shift storage)) (size (vector-tree-size storage)) (i (or index size))
              (tail (vector-tree-tail storage)) (start (- size (length tail)))
@@ -347,10 +367,7 @@
                (let ((block (vector-node-with (vector-block storage i) (logand 31 i) item)))
                  (%vector-tree size shift (vector-path-with root shift i block) tail)))
               ((= i (+ start 32))
-               (when (= start (ash 32 shift))
-                 (setf root (vector root))
-                 (incf shift 5))
-               (%vector-tree (1+ size) shift (vector-path-with root shift start tail) (vector item)))
+               (vector-push-tail size shift root tail (vector item)))
               (t (%vector-tree (if (= i size) (1+ size) size) shift root
                                (vector-node-with tail (- i start) item)))))))
 
@@ -366,29 +383,35 @@
                        (%vector-tree size (- shift 5) (svref new 0) last)
                        (%vector-tree size shift new last))))))))
 
-(defstruct (deferred-sequence (:constructor make-deferred-sequence (thunk)))
-  thunk value)
+;; In a :SEQ wrapper a two-slot simple vector is a deferred cell.
+;; Metadata aliases retain the same cell after its thunk is released.
+(defun deferred-sequence-p (state)
+  (and (simple-vector-p state) (eql (length state) 2)))
+
+(defmacro deferred-sequence-thunk (state) `(svref ,state 0))
+(defmacro deferred-sequence-value (state) `(svref ,state 1))
 
 (defun lazy-sequence (thunk)
-  (%collection :seq (make-deferred-sequence thunk)))
+  (sequence-wrapper (vector thunk nil)))
 
 (defun sequence-cons (head tail)
-  ;; A supplied head and raw tail need no getter closures or cache.
-  ;; NEXT must still normalize the tail anew on every observation.
-  (%collection :seq
-               (lambda (request)
-                 (ecase request
-                   ((:reducer :count :chunked :chunk) nil)
-                   (:first head)
-                   ((:rest :peek-rest) tail)
-                   (:next (seq-value tail))))))
+  ;; A link has a supplied head and a raw tail. An indexed position
+  ;; has :PENDING, NIL or a successor collection in the tag slot.
+  (sequence-wrapper (list* :link head tail)))
+
+(defmacro sequence-link-p (state) `(eq (car ,state) :link))
+
+(defun sequence-link-data (state)
+  (let ((pair (cdr state)))
+    (unless (consp pair) (raise-clj :bounds "Invalid sequence link"))
+    pair))
 
 (defun sequence-node (first-function next-function &optional lazy)
   ;; FIRST may view a live array. Retain the successor once reached, including
   ;; the empty tail, so traversals sharing a seq also share its realization.
   ;; PEEK-REST can walk stored entries but must stop before a generator.
   (let ((next nil))
-    (%collection :seq
+    (sequence-wrapper
                  (lambda (request)
                    (ecase request
                      ((:reducer :count :chunked :chunk) nil)
@@ -421,7 +444,7 @@
         (let ((result (copy-collection cursor)))
           (setf (collection-storage result) storage (collection-meta result) nil)
           result)
-        (%collection :seq storage))))
+        (sequence-wrapper storage))))
 
 (defun indexed-stride (source) (if (integerp source) source (sequence-vector-step source)))
 
@@ -446,27 +469,35 @@
       (setf (position-tail state) tail))
     (position-tail state)))
 
-;; CURSOR names the current lexical binding. Give ordinary cursors their
-;; own direct call and avoid calling a worker for a cached tail or range head.
+;; CURSOR names the current lexical binding. REST and the printer need
+;; the original tail. Only NEXT asks if it is nonempty, on every read.
 (defmacro cursor-read (request cursor &optional (storage `(collection-storage ,cursor)))
   (let ((state (gensym)) (source (gensym)) (i (gensym)) (tail (gensym)))
     `(let ((,state ,storage))
-       (if (consp ,state)
-           ,(ecase request
-              (:first
-               `(let ((,source (position-source ,state)) (,i (position-index ,state)))
-                  (if (integerp ,source) ,i (indexed-item ,i ,source))))
-              ((:rest :next :peek-rest)
-               `(let ((,tail (position-tail ,state)))
-                  (if (eq ,tail :pending) (indexed-tail ,state ,cursor) ,tail))))
-           (funcall ,state ,request)))))
+       (cond ((not (consp ,state))
+              (unless (functionp ,state) (raise-clj :type "Expected a concrete sequence cursor"))
+              (funcall ,state ,request))
+             ((sequence-link-p ,state)
+              ,(ecase request
+                 (:first `(car (sequence-link-data ,state)))
+                 ((:rest :peek-rest) `(cdr (sequence-link-data ,state)))
+                 (:next `(seq-value (cdr (sequence-link-data ,state))))))
+             (t ,(ecase request
+                   (:first
+                    `(let ((,source (position-source ,state)) (,i (position-index ,state)))
+                       (if (integerp ,source) ,i (indexed-item ,i ,source))))
+                   ((:rest :next :peek-rest)
+                    `(let ((,tail (position-tail ,state)))
+                       (if (eq ,tail :pending) (indexed-tail ,state ,cursor) ,tail)))))))))
 
 (defun cursor-count (state)
-  (if (consp state) (position-count state) (and (functionp state) (funcall state :count))))
+  (if (consp state) (unless (sequence-link-p state) (position-count state))
+      (and (functionp state) (funcall state :count))))
 
 (defun cursor-chunked (state)
   (if (consp state)
-      (let ((source (position-source state))) (or (integerp source) (sequence-vector-chunked source)))
+      (unless (sequence-link-p state)
+        (let ((source (position-source state))) (or (integerp source) (sequence-vector-chunked source))))
       (funcall state :chunked)))
 
 (defun cursor-chunk (state)
@@ -504,7 +535,7 @@
   ;; callback returns, since the source may be a live array.
   (let ((request (gensym)) (tail (gensym))
         (step (gensym)) (acc (gensym)) (start (gensym)) (left (gensym)))
-    `(%collection :seq
+    `(sequence-wrapper
                   (let ((,tail :pending))
                     (lambda (,request)
                       (ecase ,request
@@ -551,10 +582,14 @@
                        (lambda () (hash-map-seq storage map-p (1+ index) size)))))))
 
 (defun realize-deferred-sequence (state)
-  ;; Cache each successful realization and release its captured inputs.
-  (when (deferred-sequence-thunk state)
-    (setf (deferred-sequence-value state) (invoke-value-0 (deferred-sequence-thunk state))
-          (deferred-sequence-thunk state) nil))
+  (unless (deferred-sequence-p state) (raise-clj :type "Invalid deferred sequence cell"))
+  ;; A failed pull keeps the thunk. Publish its primary result before
+  ;; releasing it. Subsequent Seqable conversion can fail or change.
+  (let ((thunk (deferred-sequence-thunk state)))
+    (when thunk
+      (setf (deferred-sequence-value state)
+            (if (functionp thunk) (funcall thunk) (invoke-value-0 thunk))
+            (deferred-sequence-thunk state) nil)))
   (deferred-sequence-value state))
 
 (defmacro with-seq-storage ((value state) concrete on-list fallback)
@@ -564,8 +599,7 @@
     `(loop for ,kind = (and (collection-p ,value) (collection-kind ,value))
            while (eq ,kind :seq) do
            (let ((,state (collection-storage ,value)))
-             (when (or (consp ,state) (functionp ,state) (not (deferred-sequence-p ,state)))
-               (return ,concrete))
+             (when (or (consp ,state) (functionp ,state)) (return ,concrete))
              (setf ,value (realize-deferred-sequence ,state)))
            finally (return (if (eq ,kind :list)
                                (let ((,state (collection-storage ,value))) ,on-list)
@@ -900,15 +934,16 @@
   (multiple-value-bind (result present) (value-lookup value key)
     (if present result default)))
 
-;; Only the private collection representation has a fixed lookup contract.
-;; Records, deftype and reify receivers keep the live ILookup overload.
+;; Private collections and NIL have fixed lookup contracts. ILookup
+;; belongs to generated classes and cannot be extended to NIL. Keep
+;; records, deftype and reify on their respective live overloads.
 (defun lookup-two (receiver key)
   (if (collection-p receiver)
       (if (eq (collection-kind receiver) :map)
           ;; All persistent map backings return NIL on a miss.
           (values (map-lookup receiver key))
           (built-in-value-get receiver key))
-      (protocol-lookup-two receiver key)))
+      (when receiver (protocol-lookup-two receiver key))))
 
 (defun lookup-three (receiver key default)
   (if (collection-p receiver)
@@ -916,7 +951,7 @@
           (multiple-value-bind (item present) (map-lookup receiver key)
             (if present item default))
           (built-in-value-get receiver key default))
-      (protocol-lookup-three receiver key default)))
+      (if receiver (protocol-lookup-three receiver key default) default)))
 
 (defun value-get (value key &optional (default nil supplied))
   (if supplied (lookup-three value key default) (lookup-two value key)))
@@ -1149,23 +1184,38 @@
                    do (setf table (fset2:with table (storage-object (aref pairs j)) (storage-object (aref pairs (1+ j)))))
                    finally (return (fset2:with table (storage-object key) (storage-object val))))))))
 
-(defun array-map-from-pairs (items &optional reject-duplicates)
+(defun array-map-from-even-pairs (items size reject-duplicates)
+  ;; The caller checked SIZE against the private spine before any key
+  ;; comparison. Keep reading the keys in order, even after callbacks.
   ;; Explicit array-map keeps its insertion order even for large argument lists.
   ;; Only an assoc which adds a new key promotes the result to a hash map.
-  (when (oddp (length items)) (raise-clj :arity "Map constructor expects key/value pairs"))
-  (let ((pairs (make-array (length items))) (used 0))
-    (loop for (key val) on items by #'cddr for i = (array-map-index pairs key used) do
+  (let ((pairs (make-array size)) (used 0))
+    (loop for (key val) on items by #'cddr
+          ;; An empty prefix has no duplicates. MAP-ENTRY keys still
+          ;; require the shape check in FLAT-VECTOR-ITEMS.
+          for i = (when (or (plusp used) (map-entry-p key)) (array-map-index pairs key used)) do
       (cond (i (when reject-duplicates (raise-clj :argument "Duplicate map key ~A" (pr-value key)))
-               (setf (aref pairs (1+ i)) val))
-            (t (setf (aref pairs used) key (aref pairs (1+ used)) val)
+               (setf (svref pairs (1+ i)) val))
+            (t (setf (svref pairs used) key (svref pairs (1+ used)) val)
                (incf used 2))))
-    (%collection :map (if (= used (length pairs)) pairs (subseq pairs 0 used)))))
+    (%collection :map (if (= used size) pairs (subseq pairs 0 used)))))
+
+(defun array-map-from-pairs (items)
+  (let ((size (length items)))
+    (when (oddp size) (raise-clj :arity "Map constructor expects key/value pairs"))
+    (array-map-from-even-pairs items size nil)))
 
 (defun hash-map-key-for-update (storage key)
   (let ((candidate (storage-object key)))
     (multiple-value-bind (val found existing) (fset2:lookup storage candidate)
       (declare (ignore val))
       (if found existing candidate))))
+
+(defun vector-assoc-position (value key)
+  (unless (clj-integer-p key) (raise-clj :type "Vector index must be an integer"))
+  (let ((i (number-int-value key)) (size (value-count value)))
+    (unless (<= 0 i size) (raise-clj :bounds "Vector index ~D outside [0,~D]" i size))
+    (values i size)))
 
 (defun assoc-pair (value key element)
   (cond ((or (null value) (kindp value :map))
@@ -1177,13 +1227,10 @@
                               (with-tree-order value (fset2:with old (storage-object key) (storage-object element)))))))
            (if (eq old new) value (map-or-set-with-storage value :map new (value-meta value)))))
         ((kindp value :vector)
-         (unless (clj-integer-p key) (raise-clj :type "Vector index must be an integer"))
-         (setf key (number-int-value key))
-         (let ((size (value-count value)))
-           (unless (<= 0 key size) (raise-clj :bounds "Vector index ~D outside [0,~D]" key size))
+         (multiple-value-bind (i size) (vector-assoc-position value key)
            (when (subvector-p value)
-             (return-from assoc-pair (subvector-assoc value key element size)))
-           (%collection :vector (vector-storage-with (vector-storage-for-update value) key element)
+             (return-from assoc-pair (subvector-assoc value i element size)))
+           (%collection :vector (vector-storage-with (vector-storage-for-update value) i element)
                         (value-meta value))))
         ((record-value-p value) (record-assoc value key element))
         (t (raise-clj :type "assoc requires a map, vector or nil"))))
@@ -1199,8 +1246,9 @@
     (:list (if items (%collection :list items) *empty-list*))
     (:vector (vector-value items))
     (:map
-     (when (oddp (length items)) (raise-clj :reader "Map literal requires an even number of forms"))
-     (when (<= (length items) +array-map-slots+) (return-from make-data (array-map-from-pairs items t)))
+     (let ((size (length items)))
+       (when (oddp size) (raise-clj :reader "Map literal requires an even number of forms"))
+       (when (<= size +array-map-slots+) (return-from make-data (array-map-from-even-pairs items size t))))
      (loop with map = (%collection :map (empty-map-storage))
            for (k v) on items by #'cddr do
              (when (nth-value 1 (value-lookup map k)) (raise-clj :argument "Duplicate map key ~A" (pr-value k)))
@@ -1256,24 +1304,36 @@
                    (clj-function-name function))
         (raise-clj :arity "Wrong number of arguments (~D) for ~A" user-count (clj-function-name function)))))
 
-(defun invoke-clj-variadic (function count args more)
-  ;; MORE is the nonempty suffix of an applied sequence after LIMIT leading
-  ;; arguments. A direct invocation instead supplies all arguments in ARGS.
-  (let ((limit (clj-function-limit function)) (variadic (clj-function-variadic function)))
-    (cond ((and variadic (>= count limit))
-           ;; Copy the required arguments once. Only advance the local
-           ;; cursor, since an escaping rest list can share this spine.
-           (values (apply variadic
-                          (loop for i from 0 to limit
-                                collect (if (< i limit) (pop args)
-                                            (or more (and args (%collection :list args))))))))
-          (t (wrong-function-arity function count more)))))
+;; Private generators only run while compiling or loading this source.
+(eval-when (:compile-toplevel :execute)
+  (defmacro invoke-list-worker (worker limit args more)
+    ;; Advance only the local cursor. MORE can preserve the original
+    ;; applied suffix, including metadata. The final slot is always rest.
+    (let ((tail `(or ,more (and ,args (%collection :list ,args)))))
+      `(values
+        (case ,limit
+          ,@(loop for n from 0 to 7
+                  collect `(,n (funcall ,worker ,@(loop repeat n collect `(pop ,args)) ,tail)))
+          (otherwise
+           (apply ,worker (loop for i from 0 to ,limit
+                                collect (if (< i ,limit) (pop ,args) ,tail)))))))))
 
-(defun invoke-clj-function (function args &optional more)
-  (let* ((count (length args))
-         (fixed (and (null more) (assoc count (clj-function-fixed function)))))
-    (if fixed (values (apply (cdr fixed) args))
-        (invoke-clj-variadic function count args more))))
+(defun invoke-clj-variadic (function count args more)
+  (let ((limit (clj-function-limit function)) (variadic (clj-function-variadic function)))
+    (if (and variadic (>= count limit))
+        (invoke-list-worker variadic limit args more)
+        (wrong-function-arity function count more))))
+
+(defun invoke-clj-function (function args)
+  ;; No fixed arity exceeds the variadic prefix. Stop there if a suffix
+  ;; exists. Otherwise count exactly for fixed ties and arity errors.
+  (let* ((limit (clj-function-limit function))
+         (extra (and (clj-function-variadic function) (nthcdr limit args))))
+    (if extra
+        (invoke-clj-variadic function limit args (%collection :list extra))
+        (let* ((count (length args)) (fixed (assoc count (clj-function-fixed function))))
+          (if fixed (values (apply (cdr fixed) args))
+              (invoke-clj-variadic function count args nil))))))
 
 (defun invoke-other-value (callable args)
   (cond ((foreign-value-p callable) (foreign-call-list callable :js-undefined args))
@@ -1307,26 +1367,47 @@
         ((clj-function-p callable) (invoke-clj-function callable args))
         (t (invoke-other-value callable args))))
 
-(defmacro define-positional-invoker (name &rest args)
-  `(defun ,name (callable ,@args)
-     (cond ((functionp callable) (values (funcall callable ,@args)))
-           ((clj-function-p callable)
-            (let ((fixed (assoc ,(length args) (clj-function-fixed callable))))
-              (if fixed (values (funcall (cdr fixed) ,@args))
-                  (invoke-clj-variadic callable ,(length args) (list ,@args) nil))))
-           ,@(when (<= 1 (length args) 2)
-               (let ((lookup (if (cdr args) 'lookup-three 'lookup-two)))
-                 `(((named-value-p callable) (,lookup ,(car args) callable ,@(cdr args)))
-                   ((kindp callable :map) (,lookup callable ,@args)))))
-           ;; Select only after invoking the dispatch function. Both stages
-           ;; use the ordinary positional entry, including live Var handling.
-           ((clj-multifn-p callable)
-            (let ((dispatch (,name (clj-multifn-dispatch callable) ,@args)))
-              (,name (require-multimethod callable dispatch) ,@args)))
-           (t (invoke-other-value callable (list ,@args))))))
+(eval-when (:compile-toplevel :execute)
+  (defmacro positional-rest-call (worker limit &rest args)
+    ;; A Clojure variadic entry takes exactly LIMIT operands and a sequence.
+    ;; Its caller has already checked the required arity.
+    `(values
+      (case ,limit
+        ,@(loop for n from 0 to (length args) for tail = (nthcdr n args)
+                collect `(,n (funcall ,worker ,@(subseq args 0 n)
+                                      ,(when tail `(%collection :list (list ,@tail)))))))))
 
-;; Forward fixed calls through eight operands without building a rest list
-;; and spreading it again. Larger calls and APPLY use the list entry.
+  (defmacro define-positional-invoker (name &rest args)
+    (let ((n (length args)))
+      `(defun ,name (callable ,@args)
+         (cond ((functionp callable) (values (funcall callable ,@args)))
+               ((clj-function-p callable)
+                (let ((fixed (assoc ,n (clj-function-fixed callable))))
+                  (if fixed (values (funcall (cdr fixed) ,@args))
+                      ;; Keep direct calls when every prefix plus rest fits
+                      ;; four slots. Wider misses share the list reader.
+                      ,(if (<= n 3)
+                           `(let ((worker (clj-function-variadic callable))
+                                  (limit (clj-function-limit callable)))
+                              (if (and worker (<= limit ,n))
+                                  (positional-rest-call worker limit ,@args)
+                                  (wrong-function-arity callable ,n nil)))
+                           `(invoke-clj-variadic callable ,n (list ,@args) nil)))))
+               ,@(when (<= 1 n 2)
+                   (let ((lookup (if (cdr args) 'lookup-three 'lookup-two)))
+                     `(((named-value-p callable) (,lookup ,(car args) callable ,@(cdr args)))
+                       ((kindp callable :map) (,lookup callable ,@args)))))
+               ;; Select only after invoking the dispatch function. Both stages
+               ;; use the ordinary positional entry, including live Var handling.
+               ((clj-multifn-p callable)
+                (let ((dispatch (,name (clj-multifn-dispatch callable) ,@args)))
+                  (,name (require-multimethod callable dispatch) ,@args)))
+               ((clj-ref-p callable) (,name (read-transactional-ref callable) ,@args))
+               ((and (fboundp 'clj-var-p) (clj-var-p callable))
+                (,name (var-value callable) ,@args))
+               (t (invoke-other-value callable (list ,@args))))))))
+
+;; Forward fixed and selected calls through eight operands.
 (define-positional-invoker invoke-value-0)
 (define-positional-invoker invoke-value-1 x)
 (define-positional-invoker invoke-value-2 x y)
@@ -1530,32 +1611,45 @@
   (if (null tail) (%collection :list (list head))
       (sequence-cons head (sequence-tail tail))))
 
-(defun apply-values (function &rest arguments)
-  (let* ((prefix (butlast arguments)) (seq (car (last arguments)))
-         (items (and (clj-function-p function) (flat-list-items seq)))
-         (room (and items (- (clj-function-limit function) (length prefix)))))
-    ;; When the worker consumes the whole prefix, no CONS node can
-    ;; escape. Extend only BUTLAST's fresh copy and keep the original
-    ;; tail (including metadata) when the prefix fills all required slots.
-    (when (and room (>= room 0))
-      (let ((args (nconc prefix (loop repeat room while items collect (pop items)))))
-        (return-from apply-values
-          (invoke-clj-function function args
-            (cond ((zerop room) seq) (items (%collection :list items)))))))
+(defun apply-prefix (function prefix count seq)
+  ;; PREFIX is a fresh, reversed list of COUNT explicit arguments. Splice
+  ;; only when all of it is consumed. Never change a shared list spine.
+  (let* ((limit (and (clj-function-p function) (clj-function-limit function)))
+         (items (and limit (<= count limit) (flat-list-items seq))))
+    (when items
+      (let* ((extra (nthcdr (- limit count) items))
+             (args (if prefix (nreconc prefix items) items)))
+        (return-from apply-prefix
+          (if extra
+              (invoke-clj-variadic function limit args
+                (if (= count limit) seq (%collection :list extra)))
+              (invoke-clj-function function args)))))
     ;; Clojure's longer APPLY arity uses SPREAD, which sequences its final
     ;; operand. The one-, two- and three-item prefixes use CONS directly.
-    (when (nthcdr 3 prefix) (setf seq (seq-value seq)))
-    (dolist (item (reverse prefix)) (setf seq (cons-value item seq)))
+    (when (> count 3) (setf seq (seq-value seq)))
+    (dolist (item prefix) (setf seq (cons-value item seq)))
     (setf seq (seq-value seq))
     (loop while (or (clj-var-p function) (clj-ref-p function))
           do (setf function (if (clj-var-p function) (var-value function) (read-transactional-ref function))))
     (cond ((clj-function-p function)
-           (let ((args (loop repeat (clj-function-limit function) while seq
-                             collect (prog1 (seq-first seq) (setf seq (seq-next seq))))))
-             (invoke-clj-function function args seq)))
+           (let* ((required (clj-function-limit function))
+                  (args (loop repeat required while seq
+                              collect (prog1 (seq-first seq) (setf seq (seq-next seq))))))
+             (if seq (invoke-clj-variadic function required args seq)
+                 (invoke-clj-function function args))))
           ((implements-owner-p function "clojure.lang.IFn")
            (call-interface "clojure.lang.IFn" "applyTo" function seq))
           (t (apply #'invoke-value function (data-items seq))))))
+
+(defun apply-values (function &rest arguments)
+  (let ((prefix nil) (count 0))
+    (loop while (cdr arguments) do (push (pop arguments) prefix) (incf count))
+    (apply-prefix function prefix count (car arguments))))
+
+(defun apply-values-2 (function seq) (apply-prefix function nil 0 seq))
+(defun apply-values-3 (function x seq) (apply-prefix function (list x) 1 seq))
+(defun apply-values-4 (function x y seq) (apply-prefix function (list y x) 2 seq))
+(defun apply-values-5 (function x y z seq) (apply-prefix function (list z y x) 3 seq))
 
 (defvar *core-functions* (make-hash-table :test 'equal))
 (defun core-function (name) (gethash name *core-functions*))
@@ -1638,34 +1732,46 @@
           (gethash key *core-call-workers*) plan))
   function)
 
+(eval-when (:compile-toplevel :execute)
+  (defmacro positional-rest-worker (worker limit arity)
+    ;; One closure per selected arity, created at the loop or callback site.
+    `(case ,arity
+       ,@(loop for n from 0 to 8 for args = (loop repeat n collect (gensym "ARG"))
+               collect `(,n (lambda ,args (positional-rest-call ,worker ,limit ,@args)))))))
+
 (defun positional-worker (callable arity)
   (cond ((functionp callable)
          (let ((entries (gethash callable *core-callable-plans*)))
            (or (and entries (null (cdr entries)) (positional-plan-worker (cdar entries) arity))
                callable)))
-        ((clj-function-p callable) (cdr (assoc arity (clj-function-fixed callable))))))
+        ((clj-function-p callable)
+         (or (cdr (assoc arity (clj-function-fixed callable)))
+             (let ((worker (clj-function-variadic callable))
+                   (limit (clj-function-limit callable)))
+               (when (and worker (<= limit arity))
+                 (positional-rest-worker worker limit arity)))))))
 
-(defmacro define-callback-selector (name invoke &rest parameters)
-  (let ((arity (length parameters)))
-    `(defun ,name (callable)
-       ;; Variadics and bad arities follow the same convention as ordinary invocation.
-       ;; A held Var reads its binding on every callback.
-       (or (positional-worker callable ,arity)
-           (cond ((clj-function-p callable)
-                  (lambda ,parameters (invoke-clj-variadic callable ,arity (list ,@parameters) nil)))
-                 ((clj-var-p callable)
-                  (lambda ,parameters (,invoke (var-value callable) ,@parameters)))
-                 (t (lambda ,parameters (,invoke callable ,@parameters))))))))
+(eval-when (:compile-toplevel :execute)
+  (defmacro define-callback-selector (name invoke &rest parameters)
+    (let ((arity (length parameters)))
+      `(defun ,name (callable)
+         ;; Delay errors until invocation. A held Var reads its binding on every callback.
+         (or (positional-worker callable ,arity)
+             (cond ((clj-var-p callable)
+                    (lambda ,parameters (,invoke (var-value callable) ,@parameters)))
+                   (t (lambda ,parameters (,invoke callable ,@parameters)))))))))
 
 (define-callback-selector unary-callable invoke-value-1 x)
 (define-callback-selector binary-callable invoke-value-2 a b)
 (define-callback-selector ternary-callable invoke-value-3 a b c)
 
-(defmacro defcore-forward (name (minimum maximum) first &rest more)
+(defmacro defcore-forward (name (minimum maximum &optional guarded) first &rest more)
   ;; Each worker receives the original operands in order. A single worker
   ;; can serve an entire interval, including optional and variadic entries.
   ;; For an unbounded interval FIRST handles the public entry and overflow,
   ;; with optional exact workers starting at MINIMUM.
+  ;; GUARDED also permits a live call to use the worker after comparing
+  ;; the captured operator with this installation's primitive.
   (let* ((args (gensym "ARGS"))
          (fixed (and maximum (= minimum maximum)))
          (parameters (loop repeat minimum collect (gensym "ARG")))
@@ -1686,7 +1792,7 @@
                (t `(if (<= ,minimum (length ,args) ,@(when maximum (list maximum)))
                        (apply #',first ,args)
                        (core-arity-error ,name ,args)))))
-      nil ',(unless maximum first) ',(append (make-list minimum) workers))))
+      ,guarded ',(unless maximum first) ',(append (make-list minimum) workers))))
 
 (defcore-forward "get" (2 3) lookup-two lookup-three)
 (defcore "get-in" (2 3) (v keys &optional (default nil supplied))
@@ -1708,8 +1814,12 @@
   (reduce #'conj-one items :initial-value v))
 (register-core-workers "conj" (core-function "conj") nil nil '(nil nil conj-one))
 (defcore-forward "count" (1 1) value-count)
-(defcore-forward "seq" (1 1) seq-value)
-(defcore "seq?" (1 1) (v) (clj-bool (or (kindp v :list) (kindp v :seq))))
+
+(defun clj-seq-test (v)
+  (clj-bool (and (collection-p v) (case (collection-kind v) ((:list :seq) t)))))
+
+(defcore-forward "seq" (1 1 t) seq-value)
+(defcore-forward "seq?" (1 1 t) clj-seq-test)
 (defcore "seqable?" (1 1) (v)
   (clj-bool (or (null v) (collection-p v) (vectorp (array-elements v)) (record-value-p v)
                 (implements-owner-p v "clojure.lang.Seqable"))))
@@ -1755,15 +1865,15 @@
 (defun clj-next (v)
   (with-seq-storage (v state) (cursor-read :next v state) (list-storage-next state)
     (seq-value (seq-tail (seq-from-collection v)))))
-(defcore-forward "first" (1 1) clj-first)
-(defcore-forward "rest" (1 1) clj-rest)
-(defcore-forward "next" (1 1) clj-next)
+(defcore-forward "first" (1 1 t) clj-first)
+(defcore-forward "rest" (1 1 t) clj-rest)
+(defcore-forward "next" (1 1 t) clj-next)
 
 (defun sequence-chunk (items index more)
   ;; MORE is the pending tail shared by all suffixes of this block.
   ;; Expose only its unconsumed portion to the next map or reduction.
   (let ((tail nil))
-    (%collection :seq
+    (sequence-wrapper
                  (lambda (request)
                    (ecase request
                      (:first (svref items index))
@@ -1847,7 +1957,7 @@
       (walk input))))
 
 (defcore-forward "nth" (2 3) checked-nth)
-(defcore-forward "apply" (2 nil) apply-values)
+(defcore-forward "apply" (2 nil) apply-values apply-values-2 apply-values-3 apply-values-4 apply-values-5)
 (defcore "list*" (1 nil) (&rest xs)
   (let* ((prefix (butlast xs)) (tail (car (last xs))))
     (when (or (null prefix) (nthcdr 3 prefix)) (setf tail (seq-value tail)))

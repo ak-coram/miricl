@@ -473,14 +473,14 @@
 (defun emit-data (kind values)
   (named-hir 'make-data (constant-hir kind) (miriclj.hir::call-named 'list values)))
 
-(defcore "seq-to-map-for-destructuring" (1 1) (value)
-  (let ((items (flat-list-items value)))
+(defun seq-to-map-for-destructuring (value)
+  (let* ((items (flat-list-items value)) (size (and items (length items))))
     ;; An even rest list already has the constructor's pair order.
-    (if (and items (evenp (length items)))
-        (array-map-from-pairs items)
+    (if (and size (evenp size))
+        (array-map-from-even-pairs items size nil)
         (let* ((cursor (seq-value value)) (second (seq-next cursor)) (pairs nil))
           (cond ((null cursor) (%collection :map #()))
-                ((null second) (seq-first cursor))
+                ((null second) (values (seq-first cursor)))
                 (t (loop while cursor do
                      (let ((key (seq-first cursor)))
                        (if second
@@ -491,6 +491,8 @@
                              (push (entry-part entry 0) pairs) (push (entry-part entry 1) pairs))))
                      (setf cursor (seq-next second) second (seq-next cursor)))
                    (array-map-from-pairs (nreverse pairs))))))))
+
+(defcore-forward "seq-to-map-for-destructuring" (1 1 t) seq-to-map-for-destructuring)
 
 (defun binding-call (name &rest args)
   (make-data :list (cons (%name :symbol name) args)))
@@ -740,7 +742,7 @@
 (defun async-hint-p (form)
   (and form (form-meta form) (truthy-p (value-get (form-meta form) (keyword-value "async")))))
 
-(defun lower-arity (name params body environment &optional callback)
+(defun lower-arity (name params body environment &optional single-name callback)
   (when (async-hint-p params)
     (compile-error-at params "Place ^:async on fn or the function name, not a parameter vector"))
   (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
@@ -773,8 +775,13 @@
       ;; Wrap each entry before installing it so direct, variadic and Var
       ;; calls use the same async boundary. RECUR stays inside the worker.
       (when *async-function* (setq worker (named-hir 'async-worker worker)))
-      (values (if callback
-                  (named-hir 'private-callback callback (constant-hir name) worker (constant-hir (not (null receiver))))
+      ;; Only a multi-arity function needs an entry list for DISPATCH-FUNCTION.
+      (values (if single-name
+                  (let ((flag (constant-hir (not (null receiver)))))
+                    (if callback
+                        (named-hir 'private-callback callback single-name worker flag)
+                        (named-hir (if rest 'variadic-clj-function 'fixed-clj-function)
+                                   single-name (constant-hir count) worker flag)))
                   (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
                          (when receiver (list (constant-hir t)))))
               count rest))))
@@ -785,6 +792,14 @@
   ;; transient binding so closures with captured values can be collected.
   (when name (unwind-protect (setf (fdefinition name) worker) (fmakunbound name)))
   worker)
+
+(defun fixed-clj-function (name count worker receiver)
+  (name-clj-worker name worker)
+  (make-clj-function name (list (cons count worker)) nil count nil (when receiver (list count))))
+
+(defun variadic-clj-function (name count worker receiver)
+  (name-clj-worker name worker)
+  (make-clj-function name nil worker count nil (when receiver (list :variadic))))
 
 (defun dispatch-function (name &rest entries)
   (let ((fixed nil) (variadic nil) (limit 0) (receiver-arities nil))
@@ -800,7 +815,7 @@
   ;; A replaced constructor may expose the thunk as an ordinary Clojure function.
   (if (eq callable #'lazy-sequence)
       (name-clj-worker name worker)
-      (dispatch-function name (list 0 nil worker receiver))))
+      (fixed-clj-function name 0 worker receiver)))
 
 (defun bind-function-cell (name environment &optional source)
   ;; A named FN* or LETFN* may close over an uninitialized function cell.
@@ -830,17 +845,15 @@
          ;; A native worker gets this name when NAME-CLJ-WORKER installs
          ;; it. HIR frames use the entry's own symbol even without a site.
          (entry-name (make-symbol *diagnostic-name*))
-         (debug-name (unless callback (constant-hir entry-name)))
+         (debug-name (constant-hir entry-name))
          (*definition-name* nil)
          (environment (if self (bind-function-cell self environment) environment))
          (*bind-captured-call* (captured-call-binder environment))
          (function
            (cond ((null args) (compile-error-at form "Missing function signature"))
-                 (callback (lower-arity entry-name (car args) (cdr args) environment callback))
                  ((eq (form-kind (first args)) :vector)
-                  (named-hir 'dispatch-function debug-name
-                    (lower-arity entry-name (car args) (cdr args) environment)))
-                 (t (let ((entries nil) (counts nil) (variadic nil))
+                  (lower-arity entry-name (car args) (cdr args) environment debug-name callback))
+                 (t (let ((single (null (cdr args))) (entries nil) (counts nil) (variadic nil))
                       (dolist (signature args)
                         (when (async-hint-p signature)
                           (compile-error-at signature "Place ^:async on fn or the function name for all arities"))
@@ -848,14 +861,15 @@
                           (compile-error-at signature "Invalid function signature"))
                         (let ((parts (form-value signature)))
                           (multiple-value-bind (entry count rest)
-                              (lower-arity entry-name (car parts) (cdr parts) environment)
+                              (lower-arity entry-name (car parts) (cdr parts) environment (and single debug-name))
                             (when (or (and rest variadic) (and (not rest) (member count counts)))
                               (syntax-error-at :arity signature "Duplicate function arity"))
                             (if rest (setq variadic count) (push count counts))
                             (push entry entries))))
                       (when (and variadic (some (lambda (n) (> n variadic)) counts))
                         (syntax-error-at :arity form "Fixed arity exceeds variadic required arity"))
-                      (apply #'named-hir 'dispatch-function debug-name (nreverse entries)))))))
+                      (if single (car entries)
+                          (apply #'named-hir 'dispatch-function debug-name (nreverse entries))))))))
     (when self (miricl-compiler::hir-write-variable self function environment))
     function))
 
@@ -1385,7 +1399,7 @@
     (unless locals (return-from lower-loop-call (funcall ordinary)))
     ;; Resolve the first captured callable just as for a reduction step.
     ;; Cache its positional entry only for that identity. A failed selection
-    ;; disables the site without retaining a collection or variadic closure.
+    ;; disables the site without retaining a collection or an unhandled callable.
     (flet ((initialize ()
              (let ((entry (named-hir 'positional-worker callable (constant-hir (length arguments)))))
                (miricl-compiler::hir-write-variable owner
